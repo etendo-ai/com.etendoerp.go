@@ -106,6 +106,17 @@ import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
  * checks the field name and falls through ({@code null}) for every other selector field this
  * entity exposes, so no other column or window is affected.
  *
+ * <p>On CALLOUT ({@code afterHandle()}, ETP-5673): drops {@code ismulticurrencyenabled} from the
+ * callout response through {@link ContactsCalloutSupport#stripNonColumnCalloutKeys}. Core's Payment
+ * Method callout ({@code SE_PaymentMethod_FinAccount}, on {@code paymentMethod} and
+ * {@code pOPaymentMethod}) always returns that key, which is not a column of {@code C_BPartner};
+ * applied to the form it never matches the saved record, so the form stayed dirty forever. A
+ * callout is a POST, so this branch also returns before the write-path post-processing (post-create
+ * searchKey sync, VIES toast), which never applied to a callout. {@code handle()} needs no branch:
+ * the callout hook context carries no request body, so it already falls through. The
+ * {@code customer} and {@code vendorCreditor} entities get the same strip from
+ * {@link ContactsCustomerHandler} and {@link ContactsVendorCreditorHandler}.
+ *
  * <p>Registered via {@code JAVA_QUALIFIER = 'businessPartnerHandler'} on the
  * ETGO_SF_ENTITY record for the contacts spec's businessPartner entity.
  */
@@ -688,6 +699,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
 
   @Override
   public NeoResponse afterHandle(NeoContext ctx) {
+    if (ctx.getEndpointType() == NeoEndpointType.CALLOUT) {
+      // A callout is a POST but never a save: the write-path post-processing below must not run on
+      // it. The only callout post-processing is the non-column key strip (ETP-5673).
+      return ContactsCalloutSupport.stripNonColumnCalloutKeys(ctx);
+    }
     String method = ctx.getHttpMethod();
     if ("GET".equals(method)) {
       // A list GET can ask for its child records (ETP-4997); a single-record GET gets the
