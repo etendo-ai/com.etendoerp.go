@@ -30,7 +30,9 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.hql.internal.ast.ASTQueryTranslatorFactory;
@@ -38,16 +40,24 @@ import org.hibernate.hql.spi.QueryTranslator;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
+import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
+import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.common.plm.Product;
+import org.openbravo.model.common.plm.ProductCategory;
+
+import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoListPage;
+import com.etendoerp.go.schemaforge.ProductDefaultsHandler;
 
 /**
- * ETP-5977 POC, H7 and H8: filtering and sorting Product by an attribute in plain HQL, with pagination, against the
- * synthetic dataset of {@code etp-5977-poc/sql/10-dataset.sql} (client A). Also writes the exact SQL Hibernate emits to
- * {@code build/poc/*.sql} so the evidence log measures that SQL and not a hand-written equivalent.
+ * ETP-5977 POC, H7 and H8: filtering and sorting Product by an attribute in plain HQL, with pagination. Creates a
+ * small isolated client A fixture so correctness tests do not depend on an external dataset. Also writes the exact SQL
+ * Hibernate emits to {@code build/poc/*.sql}; this fixture is for query correctness, not scale measurements.
  *
  * @covers com.etendoerp.go.attributes.ProductAttributeRules
  */
@@ -56,23 +66,64 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
   private static final Path OUT = Path.of("build", "poc");
   private static final int PAGE = 50;
+  private static final int MATCHING_PRODUCTS = PAGE * 4;
 
+  private final String marker = "ETP5977QUERY_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
   private String defNumber;
   private String defText;
+  private String sampleProduct;
+  private String sampleCategory;
+  private final List<String> sampleDefinitions = new ArrayList<>();
 
   @Before
   public void setUpContext() {
-    OBContext.setOBContext("100", "42D0EEB1C66F497A90DD526DC597E6F0", CLIENT_A, "19404EAD144C49A0AF37D54377CF452D");
-    OBContext.setAdminMode(false);
-    defNumber = singleString("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_A + "' and value = 'WINE_n1'");
-    defText = singleString("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_A + "' and value = 'WINE_t1'");
+    asClientA();
+    sampleCategory = newCategory();
+    defText = newDefinition("t1", "T", 10);
+    sampleDefinitions.add(defText);
+    for (int i = 2; i <= 4; i++) {
+      sampleDefinitions.add(newDefinition("t" + i, "T", i * 10));
+    }
+    defNumber = newDefinition("n1", "N", 50);
+    sampleDefinitions.add(defNumber);
+    for (int i = 2; i <= 4; i++) {
+      sampleDefinitions.add(newDefinition("n" + i, "N", i * 10 + 40));
+    }
+    OBDal.getInstance().flush();
+
+    sampleProduct = newProduct("SAMPLE");
+    for (int i = 0; i < sampleDefinitions.size(); i++) {
+      String definition = sampleDefinitions.get(i);
+      if (i < 4) {
+        newValue(sampleProduct, definition, "sample-text-" + i, null);
+      } else {
+        newValue(sampleProduct, definition, null, BigDecimal.valueOf(i));
+      }
+    }
+
+    for (int i = 0; i < MATCHING_PRODUCTS; i++) {
+      String product = newProduct("MATCH_" + i);
+      newValue(product, defNumber, null, BigDecimal.valueOf(100 + (i % 11)));
+      newValue(product, defText, "t1-4" + String.format("%04d", i), null);
+    }
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
   }
 
   @After
-  public void leaveAdminMode() {
-    while (OBContext.getOBContext() != null && OBContext.getOBContext().isInAdministratorMode()) {
-      OBContext.restorePreviousMode();
-    }
+  public void cleanUpFixtures() {
+    OBDal.getInstance().rollbackAndClose();
+    leaveAdminMode();
+    asClientA();
+    exec("delete from etgo_product_attr_val where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+        + marker + "%')");
+    exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+        + marker + "%')");
+    exec("delete from etgo_attr_def where value like '" + marker + "%'");
+    exec("delete from m_product where value like '" + marker + "%'");
+    exec("delete from m_product_category where value like '" + marker + "%'");
+    leaveAdminMode();
   }
 
   // ---- H7 ----
@@ -173,12 +224,10 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void valuesOfOneProductAndDefinitionsOfOneCategoryAreCaptured() throws IOException {
-    String product = singleString("select m_product_id from m_product where value = 'POC-A-000001'");
-    String category = singleString("select m_product_category_id from m_product where value = 'POC-A-000001'");
     OBQuery<com.etendoerp.go.schemaforge.data.ETGOProductAttrVal> values = OBDal.getInstance().createQuery(
         com.etendoerp.go.schemaforge.data.ETGOProductAttrVal.class,
         "as v where v.product.id = :p order by v.attributeDefinition.sequenceNumber");
-    values.setNamedParameter("p", product);
+    values.setNamedParameter("p", sampleProduct);
     assertEquals(8, values.list().size());
     capture("h4-values-of-product", values.createQuery(), false);
 
@@ -186,9 +235,35 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         com.etendoerp.go.schemaforge.data.ETGOAttrDef.class,
         "as d where d.active = true and exists (select 1 from ETGO_AttrDefCategory c where c.attributeDefinition = d"
             + " and c.productCategory.id = :c and c.active = true) order by d.sequenceNumber");
-    defs.setNamedParameter("c", category);
+    defs.setNamedParameter("c", sampleCategory);
     assertEquals(8, defs.list().size());
     capture("h6-definitions-of-category", defs.createQuery(), false);
+  }
+
+  @Test
+  public void neoProductListPageFiltersSortsAndReturnsExactCount() {
+    Map<String, String> params = Map.of(
+        "attrFilterDef", defNumber,
+        "attrFilterMin", "100",
+        "attrFilterMax", "110",
+        "attrSortDef", defNumber,
+        "attrSortDir", "desc",
+        "_startRow", "0",
+        "_endRow", "9",
+        "_noCount", "false");
+    NeoContext context = NeoContext.builder()
+        .specName("product")
+        .entityName("Product")
+        .queryParams(params)
+        .build();
+
+    NeoListPage page = new ProductDefaultsHandler().listPage(context);
+
+    List<String> expectedIds = nativeIds("select v.m_product_id from etgo_product_attr_val v"
+        + " where v.etgo_attr_def_id = '" + defNumber + "' and v.value_number between 100 and 110"
+        + " order by v.value_number desc, v.m_product_id asc limit 10");
+    assertEquals(expectedIds, page.getIds());
+    assertEquals(MATCHING_PRODUCTS, page.getTotalRows());
   }
 
   // ---- helpers ----
@@ -199,6 +274,78 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
       q.setNamedParameter((String) nameValue[i], nameValue[i + 1]);
     }
     return q.createQuery();
+  }
+
+  private String newCategory() {
+    ProductCategory category = OBProvider.getInstance().get(ProductCategory.class);
+    category.setSearchKey(marker + "_CATEGORY");
+    category.setName(marker + "_CATEGORY");
+    category.setPlannedMargin(BigDecimal.ZERO);
+    OBDal.getInstance().save(category);
+    return category.getId();
+  }
+
+  private String newDefinition(String code, String type, int sequence) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrDef definition = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
+    definition.setSearchKey(marker + "_" + code);
+    definition.setName(marker + "_" + code);
+    definition.setTable(OBDal.getInstance().get(Table.class, "208"));
+    definition.setDataType(type);
+    definition.setMandatory(false);
+    definition.setSequenceNumber(BigDecimal.valueOf(sequence));
+    OBDal.getInstance().save(definition);
+
+    com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory scope = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory.class);
+    scope.setAttributeDefinition(definition);
+    scope.setProductCategory(OBDal.getInstance().get(ProductCategory.class, sampleCategory));
+    OBDal.getInstance().save(scope);
+    return definition.getId();
+  }
+
+  private String newProduct(String suffix) {
+    Product base = OBDal.getInstance().getSession()
+        .createQuery("from Product p where p.client.id = :client and p.searchKey not like 'POC-%'"
+            + " and p.searchKey not like :marker", Product.class)
+        .setParameter("client", CLIENT_A).setParameter("marker", marker + "%").setMaxResults(1).uniqueResult();
+    if (base == null) {
+      throw new IllegalStateException("No base Product is available for client " + CLIENT_A);
+    }
+    Product product = (Product) DalUtil.copy(base, false);
+    product.setSearchKey(marker + "_" + suffix);
+    product.setName(marker + "_" + suffix);
+    product.setProductCategory(OBDal.getInstance().get(ProductCategory.class, sampleCategory));
+    OBDal.getInstance().save(product);
+    return product.getId();
+  }
+
+  private void newValue(String productId, String definitionId, String text, BigDecimal number) {
+    com.etendoerp.go.schemaforge.data.ETGOProductAttrVal value = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOProductAttrVal.class);
+    value.setProduct(OBDal.getInstance().get(Product.class, productId));
+    value.setAttributeDefinition(OBDal.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
+    value.setTextValue(text);
+    value.setNumberValue(number);
+    OBDal.getInstance().save(value);
+  }
+
+  private static void asClientA() {
+    OBContext.setOBContext("100", "42D0EEB1C66F497A90DD526DC597E6F0", CLIENT_A,
+        "19404EAD144C49A0AF37D54377CF452D");
+    OBContext.setAdminMode(false);
+  }
+
+  private static void leaveAdminMode() {
+    while (OBContext.getOBContext() != null && OBContext.getOBContext().isInAdministratorMode()) {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  private void exec(String sql) {
+    OBDal.getInstance().getSession().createNativeQuery(sql).executeUpdate();
+    OBDal.getInstance().commitAndClose();
   }
 
   /**

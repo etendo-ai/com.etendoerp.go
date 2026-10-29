@@ -53,6 +53,10 @@
         <default><![CDATA[N]]></default>
         <onCreateDefault/>
       </column>
+      <column name="ISGLOBAL" primaryKey="false" required="true" type="CHAR" size="1" autoIncrement="false">
+        <default><![CDATA[Y]]></default>
+        <onCreateDefault/>
+      </column>
       <column name="SEQNO" primaryKey="false" required="false" type="DECIMAL" autoIncrement="false">
         <default/>
         <onCreateDefault/>
@@ -73,6 +77,7 @@
       </unique>
       <check name="ETGO_ATTR_DEF_ACT_CHK"><![CDATA[ISACTIVE IN ('Y', 'N')]]></check>
       <check name="ETGO_ATTR_DEF_MAND_CHK"><![CDATA[ISMANDATORY IN ('Y', 'N')]]></check>
+      <check name="ETGO_ATTR_DEF_GLOBAL_CHK"><![CDATA[ISGLOBAL IN ('Y', 'N')]]></check>
       <check name="ETGO_ATTR_DEF_TYPE_CHK"><![CDATA[DATA_TYPE IN ('T', 'N', 'D', 'L', 'R')]]></check>
     </table>
   </database>

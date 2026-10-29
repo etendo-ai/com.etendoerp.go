@@ -49,6 +49,10 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="VALUE_DATE" primaryKey="false" required="false" type="DATE" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <column name="VALUE_BPARTNER_ID" primaryKey="false" required="false" type="VARCHAR" size="32" autoIncrement="false">
         <default/>
         <onCreateDefault/>
@@ -78,6 +82,11 @@
         <index-column name="VALUE_TEXT" operatorClass="text_pattern_ops"/>
         <whereClause><![CDATA[VALUE_TEXT IS NOT NULL]]></whereClause>
       </index>
+      <index name="ETGO_PAV_DATE_IDX" unique="false">
+        <index-column name="ETGO_ATTR_DEF_ID"/>
+        <index-column name="VALUE_DATE"/>
+        <whereClause><![CDATA[VALUE_DATE IS NOT NULL]]></whereClause>
+      </index>
       <unique name="ETGO_PAV_UQ">
         <unique-column name="M_PRODUCT_ID"/>
         <unique-column name="ETGO_ATTR_DEF_ID"/>
@@ -93,6 +102,10 @@ CASE
 END +
 CASE
     WHEN VALUE_BPARTNER_ID IS NULL THEN 0
+    ELSE 1
+END +
+CASE
+    WHEN VALUE_DATE IS NULL THEN 0
     ELSE 1
 END) <= 1]]></check>
       <check name="ETGO_PRODUCT_ATTR_VAL_ACT_CHK"><![CDATA[ISACTIVE IN ('Y', 'N')]]></check>

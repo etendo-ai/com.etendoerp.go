@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.attributes;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -63,8 +62,9 @@ public final class ProductAttributeListHql {
     if (StringUtils.isNotBlank(readPredicate)) {
       where.add("(" + readPredicate + ")");
     }
-    if (request.getFilterDefinition() != null) {
-      where.add(filter(request, binds));
+    int filterIndex = 0;
+    for (ProductAttributeListRequest.Filter filter : request.getFilters()) {
+      where.add(filter(filter, filterIndex++, binds));
     }
     String whereClause = String.join(" and ", where);
     Map<String, Object> countBinds = new HashMap<>(binds);
@@ -72,37 +72,72 @@ public final class ProductAttributeListHql {
     String join = "";
     String order = " order by e.id";
     if (request.getSortDefinition() != null) {
-      join = " left join e.eTGOProductAttrValList v with v.attributeDefinition.id = :sortDef";
+      ProductAttributeListRequest.Definition sortDefinition = request.getSortDefinition();
+      join = " left join e.eTGOProductAttrValList v with v.attributeDefinition.id = :sortDef and "
+          + scopePredicate(sortDefinition, "e", "sortScopeDef", binds);
       binds.put("sortDef", request.getSortDefinition().getId());
-      String column = request.getSortDefinition().isNumber() ? "v.numberValue" : "v.textValue";
+      String column = request.getSortDefinition().isNumber() ? "v.numberValue"
+          : request.getSortDefinition().isDate() ? "v.dateValue" : "v.textValue";
       order = " order by " + column + (request.isDescending() ? " desc" : " asc") + " nulls last, e.id";
     }
     return new ProductAttributeListHql("select e.id from Product e" + join + " where " + whereClause + order,
         "select count(e.id) from Product e where " + whereClause, binds, countBinds);
   }
 
-  private static String filter(ProductAttributeListRequest r, Map<String, Object> binds) {
-    binds.put("fd", r.getFilterDefinition().getId());
+  private static String filter(ProductAttributeListRequest.Filter filter, int index, Map<String, Object> binds) {
+    ProductAttributeListRequest.Definition definition = filter.getDefinition();
+    String suffix = String.valueOf(index);
+    String definitionBind = "filterDef" + suffix;
+    binds.put(definitionBind, definition.getId());
     List<String> cond = new ArrayList<>();
-    if (r.getMin() != null) {
-      cond.add("f.numberValue >= :fmin");
-      binds.put("fmin", r.getMin());
+    if (filter.getMinNumber() != null) {
+      cond.add("f" + suffix + ".numberValue >= :fmin" + suffix);
+      binds.put("fmin" + suffix, filter.getMinNumber());
     }
-    if (r.getMax() != null) {
-      cond.add("f.numberValue <= :fmax");
-      binds.put("fmax", r.getMax());
+    if (filter.getMaxNumber() != null) {
+      cond.add("f" + suffix + ".numberValue <= :fmax" + suffix);
+      binds.put("fmax" + suffix, filter.getMaxNumber());
     }
-    if (r.getPrefix() != null) {
-      cond.add("f.textValue like :fprefix escape '!'");
-      binds.put("fprefix", escapeLike(r.getPrefix()) + "%");
+    if (filter.getMinDate() != null) {
+      cond.add("f" + suffix + ".dateValue >= :fdateMin" + suffix);
+      binds.put("fdateMin" + suffix, filter.getMinDate());
     }
-    if (r.getEquals() != null) {
-      boolean number = r.getFilterDefinition().isNumber();
-      cond.add((number ? "f.numberValue" : "f.textValue") + " = :feq");
-      binds.put("feq", number ? new BigDecimal(r.getEquals().trim()) : r.getEquals());
+    if (filter.getMaxDate() != null) {
+      cond.add("f" + suffix + ".dateValue <= :fdateMax" + suffix);
+      binds.put("fdateMax" + suffix, filter.getMaxDate());
     }
-    return "exists (select 1 from ETGO_ProductAttrVal f where f.product = e and f.attributeDefinition.id = :fd and "
-        + String.join(" and ", cond) + ")";
+    if (filter.getPrefix() != null) {
+      cond.add("f" + suffix + ".textValue like :fprefix" + suffix + " escape '!'");
+      binds.put("fprefix" + suffix, escapeLike(filter.getPrefix()) + "%");
+    }
+    if (filter.getEquals() != null) {
+      String valueProperty = definition.isNumber() ? "numberValue"
+          : definition.isDate() ? "dateValue" : "textValue";
+      cond.add("f" + suffix + "." + valueProperty + " = :feq" + suffix);
+      Object value = definition.isNumber() ? new java.math.BigDecimal(filter.getEquals().trim())
+          : definition.isDate() ? java.time.LocalDate.parse(filter.getEquals()) : filter.getEquals();
+      binds.put("feq" + suffix, value);
+    }
+    String alias = "f" + suffix;
+    return "exists (select 1 from ETGO_ProductAttrVal " + alias + " where " + alias + ".product = e and "
+        + alias + ".attributeDefinition.id = :" + definitionBind + " and " + String.join(" and ", cond) + ") and "
+        + scopePredicate(definition, "e", "filterScopeDef" + suffix, binds);
+  }
+
+  private static String scopePredicate(ProductAttributeListRequest.Definition definition, String rowAlias,
+      String definitionBind, Map<String, Object> binds) {
+    binds.put(definitionBind, definition.getId());
+    String scopeBase = "select 1 from ETGO_AttrDefCategory s where s.attributeDefinition.id = :"
+        + definitionBind + " and s.client.id = s.attributeDefinition.client.id";
+    String noScopes = "(exists (select 1 from ETGO_AttrDef d where d.id = :" + definitionBind
+        + " and d.global = true) and not exists (" + scopeBase + "))";
+    if (StringUtils.isBlank(definition.getCategorizerProperty())) {
+      return noScopes;
+    }
+    String matchingScope = "exists (" + scopeBase + " and s.active = true"
+        + " and coalesce(s.categorizerValueID, s.productCategory.id) = "
+        + rowAlias + "." + definition.getCategorizerProperty() + ".id)";
+    return "(" + noScopes + " or " + matchingScope + ")";
   }
 
   static String escapeLike(String value) {

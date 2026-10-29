@@ -20,13 +20,21 @@ package com.etendoerp.go.attributes;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.math.BigDecimal;
+import java.util.UUID;
+
 import org.hibernate.query.NativeQuery;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
+import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.common.plm.Product;
+import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
@@ -35,8 +43,8 @@ import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
 /**
  * ETP-5977, H3: a session of client A cannot update or delete an attribute record of client B. The gap is core's
  * {@code DefaultJsonDataService#remove}/{@code update}, which load by id without a client filter; the guard is a DAL
- * observer, so it is exercised here at the DAL, the layer every channel shares. Uses the client B rows of the POC
- * dataset (sql/10-dataset.sql) and never commits.
+ * observer, so it is exercised here at the DAL, the layer every channel shares. Creates isolated fixtures for both
+ * clients so the test does not depend on an external dataset.
  *
  * @covers com.etendoerp.go.attributes.AttributeTenantWriteGuard
  */
@@ -44,28 +52,58 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
   private static final String CLIENT_B = "4028E6C72959682B01295A070852010D";
+  private static final String USER = "100";
+  private static final String ROLE_A = "42D0EEB1C66F497A90DD526DC597E6F0";
+  private static final String ORG_A = "19404EAD144C49A0AF37D54377CF452D";
+  private static final String ROLE_B = "4028E6C72959682B01295A071429011E";
+  private static final String ORG_B = "43D590B4814049C6B85C6545E8264E37";
 
+  private final String marker = "ETP5977TG_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
   private String bValue;
   private String bDefinition;
   private String bScope;
   private String aValue;
 
   @Before
-  public void asClientA() {
-    OBContext.setOBContext("100", "42D0EEB1C66F497A90DD526DC597E6F0", CLIENT_A, "19404EAD144C49A0AF37D54377CF452D");
-    OBContext.setAdminMode(false);
-    bValue = one("select etgo_product_attr_val_id from etgo_product_attr_val where ad_client_id = '" + CLIENT_B + "' limit 1");
-    bDefinition = one("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_B + "' limit 1");
-    bScope = one("select etgo_attr_def_category_id from etgo_attr_def_category where ad_client_id = '" + CLIENT_B + "' limit 1");
-    aValue = one("select etgo_product_attr_val_id from etgo_product_attr_val where ad_client_id = '" + CLIENT_A + "' limit 1");
+  public void setUpFixtures() {
+    asClientB();
+    String bCategory = newCategory("B_CATEGORY");
+    String bDef = newDefinition("B_DEFINITION", bCategory);
+    String bProduct = newProduct("B_PRODUCT", bCategory, CLIENT_B);
+    newValue(bProduct, bDef);
+    OBDal.getInstance().commitAndClose();
+
+    asClientA();
+    String aCategory = newCategory("A_CATEGORY");
+    String aDef = newDefinition("A_DEFINITION", aCategory);
+    String aProduct = newProduct("A_PRODUCT", aCategory, CLIENT_A);
+    newValue(aProduct, aDef);
+    OBDal.getInstance().commitAndClose();
+
+    asClientA();
+    bValue = one("select etgo_product_attr_val_id from etgo_product_attr_val where ad_client_id = '" + CLIENT_B
+        + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
+    bDefinition = one("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_B
+        + "' and value like '" + marker + "_B_DEFINITION'");
+    bScope = one("select etgo_attr_def_category_id from etgo_attr_def_category where etgo_attr_def_id = '"
+        + bDefinition + "'");
+    aValue = one("select etgo_product_attr_val_id from etgo_product_attr_val where ad_client_id = '" + CLIENT_A
+        + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
   }
 
   @After
-  public void rollBack() {
+  public void cleanUp() {
     OBDal.getInstance().rollbackAndClose();
-    while (OBContext.getOBContext() != null && OBContext.getOBContext().isInAdministratorMode()) {
-      OBContext.restorePreviousMode();
-    }
+    leaveAdminMode();
+    asClientA();
+    exec("delete from etgo_product_attr_val where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+        + marker + "%')");
+    exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+        + marker + "%')");
+    exec("delete from etgo_attr_def where value like '" + marker + "%'");
+    exec("delete from m_product where value like '" + marker + "%'");
+    exec("delete from m_product_category where value like '" + marker + "%'");
+    leaveAdminMode();
   }
 
   @Test
@@ -126,5 +164,76 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
   private static String one(String sql) {
     return (String) ((NativeQuery<?>) OBDal.getInstance().getSession().createNativeQuery(sql)).uniqueResult();
+  }
+
+  private String newCategory(String suffix) {
+    ProductCategory category = OBProvider.getInstance().get(ProductCategory.class);
+    category.setSearchKey(marker + "_" + suffix);
+    category.setName(marker + "_" + suffix);
+    category.setPlannedMargin(BigDecimal.ZERO);
+    OBDal.getInstance().save(category);
+    return category.getId();
+  }
+
+  private String newDefinition(String suffix, String categoryId) {
+    ETGOAttrDef definition = OBProvider.getInstance().get(ETGOAttrDef.class);
+    definition.setSearchKey(marker + "_" + suffix);
+    definition.setName(marker + "_" + suffix);
+    definition.setTable(OBDal.getInstance().get(Table.class, "208"));
+    definition.setDataType("T");
+    definition.setMandatory(false);
+    OBDal.getInstance().save(definition);
+
+    ETGOAttrDefCategory scope = OBProvider.getInstance().get(ETGOAttrDefCategory.class);
+    scope.setAttributeDefinition(definition);
+    scope.setProductCategory(OBDal.getInstance().get(ProductCategory.class, categoryId));
+    OBDal.getInstance().save(scope);
+    OBDal.getInstance().flush();
+    return definition.getId();
+  }
+
+  private String newProduct(String suffix, String categoryId, String clientId) {
+    Product base = OBDal.getInstance().getSession()
+        .createQuery("from Product p where p.client.id = :client and p.searchKey not like :marker", Product.class)
+        .setParameter("client", clientId).setParameter("marker", marker + "%").setMaxResults(1).uniqueResult();
+    if (base == null) {
+      throw new IllegalStateException("No base Product is available for client " + clientId);
+    }
+    Product product = (Product) DalUtil.copy(base, false);
+    product.setSearchKey(marker + "_" + suffix);
+    product.setName(marker + "_" + suffix);
+    product.setProductCategory(OBDal.getInstance().get(ProductCategory.class, categoryId));
+    OBDal.getInstance().save(product);
+    return product.getId();
+  }
+
+  private void newValue(String productId, String definitionId) {
+    ETGOProductAttrVal value = OBProvider.getInstance().get(ETGOProductAttrVal.class);
+    value.setProduct(OBDal.getInstance().get(Product.class, productId));
+    value.setAttributeDefinition(OBDal.getInstance().get(ETGOAttrDef.class, definitionId));
+    value.setTextValue("fixture");
+    OBDal.getInstance().save(value);
+    OBDal.getInstance().flush();
+  }
+
+  private static void asClientA() {
+    OBContext.setOBContext(USER, ROLE_A, CLIENT_A, ORG_A);
+    OBContext.setAdminMode(false);
+  }
+
+  private static void asClientB() {
+    OBContext.setOBContext(USER, ROLE_B, CLIENT_B, ORG_B);
+    OBContext.setAdminMode(false);
+  }
+
+  private static void leaveAdminMode() {
+    while (OBContext.getOBContext() != null && OBContext.getOBContext().isInAdministratorMode()) {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  private void exec(String sql) {
+    OBDal.getInstance().getSession().createNativeQuery(sql).executeUpdate();
+    OBDal.getInstance().commitAndClose();
   }
 }

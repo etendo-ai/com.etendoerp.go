@@ -1,8 +1,6 @@
 /*
  * *************************************************************************
- * The contents of this file are subject to the Etendo License
- * (the "License"), you may not use this file except in compliance with
- * the License.
+ * The contents of this file are subject to the Etendo License (the "License").
  * You may obtain a copy of the License at
  * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
  * Software distributed under the License is distributed on an
@@ -18,20 +16,21 @@
 package com.etendoerp.go.attributes;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
-/**
- * The attribute part of a Product list request (ETP-5977, H9): what to filter by and what to sort by, parsed from the
- * query parameters and checked for shape. Pure: the definitions are resolved through a function the caller supplies, so
- * nothing here touches the database.
- *
- * <p>Parameters: {@code attrFilterDef} with one or more of {@code attrFilterMin}/{@code attrFilterMax} (numbers),
- * {@code attrFilterPrefix} (text prefix) or {@code attrFilterEq}; {@code attrSortDef} with {@code attrSortDir}
- * ({@code asc} default, or {@code desc}). None of them carries HQL.</p>
- */
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
+
+/** Parses and validates Product attribute filter/sort query parameters without accessing the DAL. */
 public final class ProductAttributeListRequest {
 
+  static final String FILTERS = "attrFilters";
   static final String FILTER_DEF = "attrFilterDef";
   static final String FILTER_MIN = "attrFilterMin";
   static final String FILTER_MAX = "attrFilterMax";
@@ -39,129 +38,202 @@ public final class ProductAttributeListRequest {
   static final String FILTER_EQ = "attrFilterEq";
   static final String SORT_DEF = "attrSortDef";
   static final String SORT_DIR = "attrSortDir";
+  private static final int MAX_FILTERS = 20;
 
   /** A definition the caller has already checked (exists, active, targets Product, readable client). */
   public static final class Definition {
     private final String id;
     private final boolean number;
+    private final boolean date;
+    private final boolean enumeration;
+    private final String categorizerProperty;
 
     public Definition(String id, boolean number) {
+      this(id, number, null);
+    }
+
+    public Definition(String id, boolean number, String categorizerProperty) {
+      this(id, number, false, false, categorizerProperty);
+    }
+
+    public Definition(String id, boolean number, boolean date, boolean enumeration, String categorizerProperty) {
       this.id = id;
       this.number = number;
+      this.date = date;
+      this.enumeration = enumeration;
+      this.categorizerProperty = categorizerProperty;
     }
 
-    public String getId() {
-      return id;
-    }
-
-    public boolean isNumber() {
-      return number;
-    }
+    public String getId() { return id; }
+    public boolean isNumber() { return number; }
+    public boolean isDate() { return date; }
+    public boolean isEnumeration() { return enumeration; }
+    public String getCategorizerProperty() { return categorizerProperty; }
   }
 
-  private Definition filterDefinition;
-  private BigDecimal min;
-  private BigDecimal max;
-  private String prefix;
-  private String equalsValue;
+  /** A single AND-ed filter condition. */
+  public static final class Filter {
+    private final Definition definition;
+    private final BigDecimal minNumber;
+    private final BigDecimal maxNumber;
+    private final LocalDate minDate;
+    private final LocalDate maxDate;
+    private final String prefix;
+    private final String equals;
+
+    private Filter(Definition definition, BigDecimal minNumber, BigDecimal maxNumber, LocalDate minDate,
+        LocalDate maxDate, String prefix, String equals) {
+      this.definition = definition;
+      this.minNumber = minNumber;
+      this.maxNumber = maxNumber;
+      this.minDate = minDate;
+      this.maxDate = maxDate;
+      this.prefix = prefix;
+      this.equals = equals;
+    }
+
+    public Definition getDefinition() { return definition; }
+    public BigDecimal getMinNumber() { return minNumber; }
+    public BigDecimal getMaxNumber() { return maxNumber; }
+    public LocalDate getMinDate() { return minDate; }
+    public LocalDate getMaxDate() { return maxDate; }
+    public String getPrefix() { return prefix; }
+    public String getEquals() { return equals; }
+  }
+
+  private final List<Filter> filters = new ArrayList<>();
   private Definition sortDefinition;
   private boolean descending;
 
-  private ProductAttributeListRequest() {
-  }
+  private ProductAttributeListRequest() { }
 
-  /** @return true when the request names an attribute filter or sort. */
+  /** @return true when the request names any attribute filter or sort. */
   public static boolean applies(Map<String, String> params) {
-    return params != null && (params.containsKey(FILTER_DEF) || params.containsKey(SORT_DEF));
+    return params != null && (params.containsKey(FILTERS) || params.containsKey(FILTER_DEF)
+        || params.containsKey(SORT_DEF));
   }
 
-  /**
-   * @param params      the request's query parameters
-   * @param definitions resolves a definition id (already format-checked) to a usable definition, or throws
-   *                    {@link IllegalArgumentException}
-   * @throws IllegalArgumentException when a parameter is invalid
-   */
   public static ProductAttributeListRequest parse(Map<String, String> params,
       Function<String, Definition> definitions) {
-    ProductAttributeListRequest r = new ProductAttributeListRequest();
-    if (params.containsKey(FILTER_DEF)) {
-      r.filterDefinition = definitions.apply(checkedId(params.get(FILTER_DEF), FILTER_DEF));
-      r.parseFilter(params);
+    ProductAttributeListRequest request = new ProductAttributeListRequest();
+    if (params.containsKey(FILTERS)) {
+      request.parseArray(params.get(FILTERS), definitions);
+    } else if (params.containsKey(FILTER_DEF)) {
+      Definition definition = definitions.apply(checkedId(params.get(FILTER_DEF), FILTER_DEF));
+      request.filters.add(parseFilter(definition, params.get(FILTER_MIN), params.get(FILTER_MAX),
+          params.get(FILTER_PREFIX), params.get(FILTER_EQ), params.containsKey(FILTER_MIN),
+          params.containsKey(FILTER_MAX), params.containsKey(FILTER_PREFIX), params.containsKey(FILTER_EQ)));
     }
     if (params.containsKey(SORT_DEF)) {
-      r.sortDefinition = definitions.apply(checkedId(params.get(SORT_DEF), SORT_DEF));
-      String dir = params.getOrDefault(SORT_DIR, "asc").toLowerCase();
-      if (!"asc".equals(dir) && !"desc".equals(dir)) {
+      request.sortDefinition = definitions.apply(checkedId(params.get(SORT_DEF), SORT_DEF));
+      String direction = params.getOrDefault(SORT_DIR, "asc").toLowerCase();
+      if (!"asc".equals(direction) && !"desc".equals(direction)) {
         throw new IllegalArgumentException(SORT_DIR + " must be asc or desc");
       }
-      r.descending = "desc".equals(dir);
+      request.descending = "desc".equals(direction);
     }
-    return r;
+    return request;
   }
 
-  private void parseFilter(Map<String, String> params) {
-    boolean bounds = params.containsKey(FILTER_MIN) || params.containsKey(FILTER_MAX);
-    if (bounds && !filterDefinition.isNumber()) {
-      throw new IllegalArgumentException(FILTER_MIN + "/" + FILTER_MAX + " applies to numeric attributes only");
+  private void parseArray(String raw, Function<String, Definition> definitions) {
+    final JSONArray array;
+    try {
+      array = new JSONArray(raw);
+    } catch (JSONException e) {
+      throw new IllegalArgumentException(FILTERS + " must be a JSON array of filter objects");
     }
-    if (params.containsKey(FILTER_PREFIX) && filterDefinition.isNumber()) {
-      throw new IllegalArgumentException(FILTER_PREFIX + " applies to text attributes only");
+    if (array.length() > MAX_FILTERS) {
+      throw new IllegalArgumentException(FILTERS + " supports at most " + MAX_FILTERS + " filters");
     }
-    min = params.containsKey(FILTER_MIN) ? decimal(params.get(FILTER_MIN), FILTER_MIN) : null;
-    max = params.containsKey(FILTER_MAX) ? decimal(params.get(FILTER_MAX), FILTER_MAX) : null;
-    prefix = params.get(FILTER_PREFIX);
-    if (params.containsKey(FILTER_EQ)) {
-      equalsValue = params.get(FILTER_EQ);
-      if (filterDefinition.isNumber()) {
-        decimal(equalsValue, FILTER_EQ);
+    for (int index = 0; index < array.length(); index++) {
+      Object item = array.opt(index);
+      if (!(item instanceof JSONObject)) {
+        throw new IllegalArgumentException(FILTERS + " entries must be objects");
+      }
+      JSONObject json = (JSONObject) item;
+      String id = checkedId(json.optString("definitionId", null), FILTERS + "[" + index + "].definitionId");
+      Definition definition = definitions.apply(id);
+      filters.add(parseFilter(definition, optional(json, "min"), optional(json, "max"),
+          optional(json, "prefix"), optional(json, "equals"), json.has("min"), json.has("max"),
+          json.has("prefix"), json.has("equals")));
+    }
+  }
+
+  private static String optional(JSONObject json, String key) {
+    Object value = json.opt(key);
+    return value == null || value == JSONObject.NULL ? null : String.valueOf(value);
+  }
+
+  private static Filter parseFilter(Definition definition, String min, String max, String prefix, String equals,
+      boolean hasMin, boolean hasMax, boolean hasPrefix, boolean hasEquals) {
+    if (hasPrefix && (definition.isNumber() || definition.isDate() || definition.isEnumeration())) {
+      throw new IllegalArgumentException("prefix applies to text attributes only");
+    }
+    if ((hasMin || hasMax) && !definition.isNumber() && !definition.isDate()) {
+      throw new IllegalArgumentException("min/max applies to numeric or date attributes only");
+    }
+    if (hasEquals && (hasMin || hasMax || hasPrefix)) {
+      throw new IllegalArgumentException("equals cannot be combined with a range or prefix in one filter");
+    }
+    BigDecimal minNumber = null;
+    BigDecimal maxNumber = null;
+    LocalDate minDate = null;
+    LocalDate maxDate = null;
+    if (definition.isNumber()) {
+      minNumber = hasMin ? decimal(min, "min") : null;
+      maxNumber = hasMax ? decimal(max, "max") : null;
+      if (hasEquals) {
+        decimal(equals, "equals");
+      }
+      if (minNumber != null && maxNumber != null && minNumber.compareTo(maxNumber) > 0) {
+        throw new IllegalArgumentException("min must not be greater than max");
+      }
+    } else if (definition.isDate()) {
+      minDate = hasMin ? date(min, "min") : null;
+      maxDate = hasMax ? date(max, "max") : null;
+      if (hasEquals) {
+        date(equals, "equals");
+      }
+      if (minDate != null && maxDate != null && minDate.isAfter(maxDate)) {
+        throw new IllegalArgumentException("min date must not be after max date");
       }
     }
-    if (min == null && max == null && prefix == null && equalsValue == null) {
-      throw new IllegalArgumentException(FILTER_DEF + " needs " + FILTER_MIN + ", " + FILTER_MAX + ", "
-          + FILTER_PREFIX + " or " + FILTER_EQ);
+    String normalizedPrefix = hasPrefix ? prefix : null;
+    String normalizedEquals = hasEquals ? equals : null;
+    if (hasPrefix && (normalizedPrefix == null || normalizedPrefix.isBlank())) {
+      throw new IllegalArgumentException("prefix must not be empty");
     }
+    if (hasEquals && (normalizedEquals == null || normalizedEquals.isBlank())) {
+      throw new IllegalArgumentException("equals must not be empty");
+    }
+    if (!hasMin && !hasMax && !hasPrefix && !hasEquals) {
+      throw new IllegalArgumentException("each attribute filter needs min, max, prefix or equals");
+    }
+    return new Filter(definition, minNumber, maxNumber, minDate, maxDate, normalizedPrefix, normalizedEquals);
   }
 
-  private static String checkedId(String id, String param) {
+  private static String checkedId(String id, String parameter) {
     if (id == null || !id.matches("[0-9A-Fa-f]{32}")) {
-      throw new IllegalArgumentException(param + " is not a valid attribute definition id");
+      throw new IllegalArgumentException(parameter + " is not a valid attribute definition id");
     }
     return id;
   }
 
-  private static BigDecimal decimal(String value, String param) {
-    try {
-      return new BigDecimal(value.trim());
-    } catch (NumberFormatException | NullPointerException e) {
-      throw new IllegalArgumentException(param + " is not a number");
+  private static BigDecimal decimal(String value, String parameter) {
+    try { return new BigDecimal(value.trim()); }
+    catch (NumberFormatException | NullPointerException e) {
+      throw new IllegalArgumentException(parameter + " is not a number");
     }
   }
 
-  public Definition getFilterDefinition() {
-    return filterDefinition;
+  private static LocalDate date(String value, String parameter) {
+    try { return LocalDate.parse(value); }
+    catch (DateTimeParseException | NullPointerException e) {
+      throw new IllegalArgumentException(parameter + " must be a date in yyyy-MM-dd format");
+    }
   }
 
-  public BigDecimal getMin() {
-    return min;
-  }
-
-  public BigDecimal getMax() {
-    return max;
-  }
-
-  public String getPrefix() {
-    return prefix;
-  }
-
-  public String getEquals() {
-    return equalsValue;
-  }
-
-  public Definition getSortDefinition() {
-    return sortDefinition;
-  }
-
-  public boolean isDescending() {
-    return descending;
-  }
+  public List<Filter> getFilters() { return filters; }
+  public Definition getSortDefinition() { return sortDefinition; }
+  public boolean isDescending() { return descending; }
 }

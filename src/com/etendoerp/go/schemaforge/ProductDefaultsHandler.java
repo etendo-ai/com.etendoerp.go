@@ -42,6 +42,7 @@ import org.openbravo.model.materialmgmt.cost.Costing;
 import org.openbravo.model.pricing.pricelist.PriceListVersion;
 import org.openbravo.model.pricing.pricelist.ProductPrice;
 
+import com.etendoerp.go.attributes.ProductAttributeGridPayload;
 import com.etendoerp.go.attributes.ProductAttributeListQuery;
 
 /**
@@ -218,7 +219,13 @@ public class ProductDefaultsHandler implements NeoHandler {
       if (METHOD_POST.equals(context.getHttpMethod())) {
         seedDefaultPrices(context);
       }
-      return annotateCostPresence(context, hideSystemCategoryProducts(context));
+      NeoResponse result = annotateCostPresence(context, hideSystemCategoryProducts(context));
+      if (METHOD_GET.equals(context.getHttpMethod()) && !context.isReadById()
+          && ProductAttributeGridPayload.requested(context)) {
+        NeoResponse target = result != null ? result : context.getPreviousResult();
+        return ProductAttributeGridPayload.attach(context, target);
+      }
+      return result;
     }
     return null;
   }

@@ -18,6 +18,7 @@
 package com.etendoerp.go.attributes;
 
 import java.math.BigDecimal;
+import java.util.Date;
 
 /**
  * Pure rules for configurable product attributes (ETP-5977 POC). Kept free of DAL so each rule has a
@@ -29,21 +30,26 @@ public final class ProductAttributeRules {
   public static final String TYPE_TEXT = "T";
   /** Data type code for a numeric attribute. */
   public static final String TYPE_NUMBER = "N";
+  /** Data type code for a calendar-date attribute. */
+  public static final String TYPE_DATE = "D";
+  /** Data type code for an enumeration attribute. */
+  public static final String TYPE_ENUM = "L";
   /** AD table the pilot supports. */
   public static final String PRODUCT_TABLE_NAME = "M_Product";
 
   private ProductAttributeRules() {
   }
 
-  /** @return true for the data types the pilot stores (the others are reserved for later). */
+  /** @return true for the data types currently stored by the pilot. */
   public static boolean isSupportedType(String dataType) {
-    return TYPE_TEXT.equals(dataType) || TYPE_NUMBER.equals(dataType);
+    return TYPE_TEXT.equals(dataType) || TYPE_NUMBER.equals(dataType) || TYPE_DATE.equals(dataType)
+        || TYPE_ENUM.equals(dataType);
   }
 
   /** @return an error message, or null when the definition type is acceptable. */
   public static String checkDefinitionType(String dataType) {
     return isSupportedType(dataType) ? null
-        : "Attribute data type '" + dataType + "' is not supported yet (supported: T, N)";
+        : "Attribute data type '" + dataType + "' is not supported yet (supported: T, N, D, L)";
   }
 
   /** @return an error message, or null when the definition targets the pilot entity. */
@@ -58,14 +64,26 @@ public final class ProductAttributeRules {
    * @return an error message, or null when the value is acceptable
    */
   public static String checkValueColumns(String dataType, String text, BigDecimal number) {
-    if (text != null && number != null) {
-      return "Only one of text value and number value may be set";
+    return checkValueColumns(dataType, text, number, null);
+  }
+
+  /** Checks that exactly the value column matching the definition type is set. */
+  public static String checkValueColumns(String dataType, String text, BigDecimal number, Date date) {
+    int populated = (text == null ? 0 : 1) + (number == null ? 0 : 1) + (date == null ? 0 : 1);
+    if (populated > 1) {
+      return "Only one typed value column may be set";
     }
     if (TYPE_TEXT.equals(dataType)) {
       return text == null ? "A text attribute needs a text value" : null;
     }
     if (TYPE_NUMBER.equals(dataType)) {
       return number == null ? "A numeric attribute needs a number value" : null;
+    }
+    if (TYPE_DATE.equals(dataType)) {
+      return date == null ? "A date attribute needs a date value" : null;
+    }
+    if (TYPE_ENUM.equals(dataType)) {
+      return text == null ? "An enum attribute needs a text value" : null;
     }
     return checkDefinitionType(dataType);
   }

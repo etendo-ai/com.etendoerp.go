@@ -91,7 +91,10 @@ public final class ProductAttributeListQuery {
     if (!usable) {
       throw new IllegalArgumentException("The attribute definition is not an active definition of this client");
     }
-    return new ProductAttributeListRequest.Definition(def.getId(), "N".equals(def.getDataType()));
+    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(def.getTable());
+    String dataType = def.getDataType();
+    return new ProductAttributeListRequest.Definition(def.getId(), "N".equals(dataType), "D".equals(dataType),
+        "L".equals(dataType), categorizer == null ? null : categorizer.getSourceProperty());
   }
 
   private static int parseInt(String value, int fallback) {

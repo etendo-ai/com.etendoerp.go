@@ -18,6 +18,7 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -52,6 +53,7 @@ import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
  *
  * @covers com.etendoerp.go.attributes.ProductAttributeValueEventHandler
  * @covers com.etendoerp.go.attributes.AttributeDefinitionEventHandler
+ * @covers com.etendoerp.go.schemaforge.data.ETGOProductAttrVal
  */
 public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
 
@@ -145,6 +147,30 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     String product = newProduct("P4", catWine);
     newValue(product, defText, "red", null);
     commit();
+  }
+
+  @Test
+  public void aProductAttributeCanBeCreatedReadUpdatedAndDeletedThroughDal() {
+    String product = newProduct("CRUD", catWine);
+    String valueId = newValue(product, defText, "created", null);
+    commit();
+
+    ETGOProductAttrVal created = OBDal.getInstance().get(ETGOProductAttrVal.class, valueId);
+    assertEquals(product, created.getProduct().getId());
+    assertEquals(defText, created.getAttributeDefinition().getId());
+    assertEquals("created", created.getTextValue());
+
+    created.setTextValue("updated");
+    commit();
+    ETGOProductAttrVal updated = OBDal.getInstance().get(ETGOProductAttrVal.class, valueId);
+    assertEquals("updated", updated.getTextValue());
+
+    OBDal.getInstance().remove(updated);
+    commit();
+
+    assertNull(OBDal.getInstance().get(ETGOProductAttrVal.class, valueId));
+    assertEquals(0L, count("select count(*) from etgo_product_attr_val where etgo_product_attr_val_id = '"
+        + valueId + "'"));
   }
 
   @Test
