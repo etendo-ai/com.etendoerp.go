@@ -41,19 +41,19 @@ import org.openbravo.base.weld.test.WeldBaseTest;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
-import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
+import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
  * ETP-5977 POC, H2 and H5 against the real database: the DAL entities, the cascade from Product to
  * its attribute values, and every value and lifecycle rule enforced by
- * {@link ProductAttributeValueEventHandler} and {@link AttributeDefinitionEventHandler}.
+ * {@link AttributeValueEventHandler} and {@link AttributeDefinitionEventHandler}.
  *
  * <p>Fixtures are committed (the cascade and FK checks need real commits) and removed by marker in
  * {@link #cleanUp()} with native SQL.
  *
- * @covers com.etendoerp.go.attributes.ProductAttributeValueEventHandler
+ * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
  * @covers com.etendoerp.go.attributes.AttributeDefinitionEventHandler
- * @covers com.etendoerp.go.schemaforge.data.ETGOProductAttrVal
+ * @covers com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue
  */
 public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
 
@@ -86,8 +86,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   public void cleanUp() {
     OBDal.getInstance().rollbackAndClose();
     leaveAdminMode();
-    exec("delete from etgo_product_attr_val where m_product_id in (select m_product_id from m_product where value like '" + MARK + "%')");
-    exec("delete from etgo_product_attr_val where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
+    exec("delete from etgo_attr_record_value where record_id in (select m_product_id from m_product where value like '" + MARK + "%')");
+    exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
     exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
     exec("delete from etgo_attr_def where value like '" + MARK + "%'");
     exec("delete from m_product where value like '" + MARK + "%'");
@@ -104,40 +104,37 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   // ---- H2 ----
 
   @Test
-  public void deletingAProductThroughDalRemovesItsValues() {
+  public void deletingAProductThroughDalLeavesGenericValuesWithoutForeignKeyCascade() {
     String product = newProduct("P1", catWine);
     newValue(product, defText, "red", null);
     newValue(product, defNum, null, new BigDecimal("12.5"));
     commit();
-    assertEquals(2L, count("select count(*) from etgo_product_attr_val where m_product_id = '" + product + "'"));
+    assertEquals(2L, count("select count(*) from etgo_attr_record_value where record_id = '" + product + "'"));
 
     OBDal.getInstance().remove(OBDal.getInstance().get(Product.class, product));
     commit();
 
-    assertEquals(0L, count("select count(*) from etgo_product_attr_val where m_product_id = '" + product + "'"));
+    assertEquals("polymorphic RECORD_ID has no business-record FK or cascade", 2L,
+        count("select count(*) from etgo_attr_record_value where record_id = '" + product + "'"));
+    exec("delete from etgo_attr_record_value where record_id = '" + product + "'");
   }
 
   @Test
-  public void aDirectSqlDeleteOfAProductIsCascadedByTheForeignKey() {
+  public void aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId() {
     String product = newProduct("P2", catWine);
     newValue(product, defText, "red", null);
     commit();
     exec("delete from m_product where m_product_id = '" + product + "'");
-    assertEquals(0L, count("select count(*) from etgo_product_attr_val where m_product_id = '" + product + "'"));
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where record_id = '" + product + "'"));
+    exec("delete from etgo_attr_record_value where record_id = '" + product + "'");
   }
 
   @Test
-  public void noOrphanValuesExistAfterTheCascades() {
-    assertEquals(0L, count("select count(*) from etgo_product_attr_val v left join m_product p on p.m_product_id = v.m_product_id where p.m_product_id is null"));
-  }
-
-  @Test
-  public void theProductExposesItsValuesAsAChildCollection() {
+  public void aGenericValueCanBeFoundByItsRecordId() {
     String product = newProduct("P3", catWine);
     newValue(product, defText, "red", null);
     commit();
-    Product loaded = OBDal.getInstance().get(Product.class, product);
-    assertEquals(1, loaded.getETGOProductAttrValList().size());
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where record_id = '" + product + "'"));
   }
 
   // ---- H5: value rules ----
@@ -155,21 +152,21 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     String valueId = newValue(product, defText, "created", null);
     commit();
 
-    ETGOProductAttrVal created = OBDal.getInstance().get(ETGOProductAttrVal.class, valueId);
-    assertEquals(product, created.getProduct().getId());
+    ETGOAttrRecordValue created = OBDal.getInstance().get(ETGOAttrRecordValue.class, valueId);
+    assertEquals(product, created.get("recordId"));
     assertEquals(defText, created.getAttributeDefinition().getId());
     assertEquals("created", created.getTextValue());
 
     created.setTextValue("updated");
     commit();
-    ETGOProductAttrVal updated = OBDal.getInstance().get(ETGOProductAttrVal.class, valueId);
+    ETGOAttrRecordValue updated = OBDal.getInstance().get(ETGOAttrRecordValue.class, valueId);
     assertEquals("updated", updated.getTextValue());
 
     OBDal.getInstance().remove(updated);
     commit();
 
-    assertNull(OBDal.getInstance().get(ETGOProductAttrVal.class, valueId));
-    assertEquals(0L, count("select count(*) from etgo_product_attr_val where etgo_product_attr_val_id = '"
+    assertNull(OBDal.getInstance().get(ETGOAttrRecordValue.class, valueId));
+    assertEquals(0L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '"
         + valueId + "'"));
   }
 
@@ -215,10 +212,17 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   }
 
   @Test
-  public void aDefinitionOnAnotherEntityIsRejected() {
-    ETGOAttrDef def = OBDal.getInstance().get(ETGOAttrDef.class, defText);
-    def.setTable(OBDal.getInstance().get(Table.class, "259")); // C_Order
-    assertRejected("only support M_Product", () -> OBDal.getInstance().flush());
+  public void aDefinitionCanTargetBusinessPartner() {
+    ETGOAttrDef def = OBProvider.getInstance().get(ETGOAttrDef.class);
+    def.setSearchKey(MARK + "_BPARTNER_" + UUID.randomUUID().toString().substring(0, 6));
+    def.setName(def.getSearchKey());
+    def.setTable(OBDal.getInstance().get(Table.class, "291")); // C_BPartner
+    def.setDataType("T");
+    def.setMandatory(false);
+    def.setGlobal(true);
+    OBDal.getInstance().save(def);
+    OBDal.getInstance().flush();
+    assertEquals("291", def.getTable().getId());
   }
 
   @Test
@@ -227,8 +231,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     String p2 = newProduct("P11", catWine);
     String value = newValue(p1, defText, "red", null);
     commit();
-    ETGOProductAttrVal v = OBDal.getInstance().get(ETGOProductAttrVal.class, value);
-    v.setProduct(OBDal.getInstance().get(Product.class, p2));
+    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
+    v.set("recordId", p2);
     assertRejected("cannot be changed", () -> OBDal.getInstance().flush());
   }
 
@@ -260,9 +264,9 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     exec("delete from etgo_attr_def_category where etgo_attr_def_id = '" + defText + "'");
     OBDal.getInstance().getSession().clear();
 
-    assertEquals(1L, count("select count(*) from etgo_product_attr_val where etgo_product_attr_val_id = '" + keep + "'"));
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + keep + "'"));
     assertRejected("does not apply to the category", () -> newValue(other, defText, "white", null));
-    ETGOProductAttrVal kept = OBDal.getInstance().get(ETGOProductAttrVal.class, keep);
+    ETGOAttrRecordValue kept = OBDal.getInstance().get(ETGOAttrRecordValue.class, keep);
     kept.setTextValue("changed");
     assertRejected("does not apply to the category", () -> OBDal.getInstance().flush());
   }
@@ -275,8 +279,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     exec("update m_product set m_product_category_id = '" + catElec + "' where m_product_id = '" + product + "'");
     OBDal.getInstance().getSession().clear();
 
-    assertEquals(1L, count("select count(*) from etgo_product_attr_val where etgo_product_attr_val_id = '" + value + "'"));
-    ETGOProductAttrVal v = OBDal.getInstance().get(ETGOProductAttrVal.class, value);
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + value + "'"));
+    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
     v.setTextValue("changed");
     assertRejected("does not apply to the category", () -> OBDal.getInstance().flush());
   }
@@ -289,8 +293,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     exec("update etgo_attr_def set isactive = 'N' where etgo_attr_def_id = '" + defText + "'");
     OBDal.getInstance().getSession().clear();
 
-    assertEquals(1L, count("select count(*) from etgo_product_attr_val where etgo_product_attr_val_id = '" + value + "'"));
-    ETGOProductAttrVal v = OBDal.getInstance().get(ETGOProductAttrVal.class, value);
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + value + "'"));
+    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
     v.setTextValue("changed");
     assertRejected("is not active", () -> OBDal.getInstance().flush());
   }
@@ -337,7 +341,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().save(d);
     ETGOAttrDefCategory s = OBProvider.getInstance().get(ETGOAttrDefCategory.class);
     s.setAttributeDefinition(d);
-    s.setProductCategory(OBDal.getInstance().get(ProductCategory.class, category));
+    s.set("categorizerValueID", OBDal.getInstance().get(ProductCategory.class, category).getId());
     OBDal.getInstance().save(s);
     return d.getId();
   }
@@ -356,8 +360,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   }
 
   private String newValue(String product, String def, String text, BigDecimal number) {
-    ETGOProductAttrVal v = OBProvider.getInstance().get(ETGOProductAttrVal.class);
-    v.setProduct(OBDal.getInstance().get(Product.class, product));
+    ETGOAttrRecordValue v = OBProvider.getInstance().get(ETGOAttrRecordValue.class);
+    v.set("recordId", product);
     v.setAttributeDefinition(OBDal.getInstance().get(ETGOAttrDef.class, def));
     v.setTextValue(text);
     v.setNumberValue(number);

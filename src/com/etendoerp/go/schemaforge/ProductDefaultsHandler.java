@@ -42,8 +42,8 @@ import org.openbravo.model.materialmgmt.cost.Costing;
 import org.openbravo.model.pricing.pricelist.PriceListVersion;
 import org.openbravo.model.pricing.pricelist.ProductPrice;
 
-import com.etendoerp.go.attributes.ProductAttributeGridPayload;
-import com.etendoerp.go.attributes.ProductAttributeListQuery;
+import com.etendoerp.go.attributes.AttributeGridPayload;
+import com.etendoerp.go.attributes.AttributeListQuery;
 
 /**
  * NeoHandler for the {@code product} header entity (ETP-4670).
@@ -196,14 +196,14 @@ public class ProductDefaultsHandler implements NeoHandler {
 
   /**
    * ETP-5977: sort and filter the Product list by an attribute value. Only a request that names an
-   * attribute parameter is touched; see {@link ProductAttributeListQuery}.
+   * attribute parameter is touched; see {@link AttributeListQuery}.
    */
   @Override
   public NeoListPage listPage(NeoContext context) {
     if (context == null || !SPEC.equals(context.getSpecName())) {
       return null;
     }
-    return ProductAttributeListQuery.page(context,
+    return AttributeListQuery.page(context,
         NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
   }
 
@@ -219,13 +219,7 @@ public class ProductDefaultsHandler implements NeoHandler {
       if (METHOD_POST.equals(context.getHttpMethod())) {
         seedDefaultPrices(context);
       }
-      NeoResponse result = annotateCostPresence(context, hideSystemCategoryProducts(context));
-      if (METHOD_GET.equals(context.getHttpMethod()) && !context.isReadById()
-          && ProductAttributeGridPayload.requested(context)) {
-        NeoResponse target = result != null ? result : context.getPreviousResult();
-        return ProductAttributeGridPayload.attach(context, target);
-      }
-      return result;
+      return annotateCostPresence(context, hideSystemCategoryProducts(context));
     }
     return null;
   }

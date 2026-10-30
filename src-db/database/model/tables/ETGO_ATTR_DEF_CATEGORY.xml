@@ -37,11 +37,7 @@
         <default/>
         <onCreateDefault/>
       </column>
-      <column name="M_PRODUCT_CATEGORY_ID" primaryKey="false" required="false" type="VARCHAR" size="32" autoIncrement="false">
-        <default/>
-        <onCreateDefault/>
-      </column>
-      <column name="VALUE_ID" primaryKey="false" required="false" type="VARCHAR" size="32" autoIncrement="false">
+      <column name="VALUE_ID" primaryKey="false" required="true" type="VARCHAR" size="32" autoIncrement="false">
         <default/>
         <onCreateDefault/>
       </column>
@@ -54,13 +50,6 @@
       <foreign-key foreignTable="AD_ORG" name="ETGO_ATTR_DEF_CAT_ORG_FK">
         <reference local="AD_ORG_ID" foreign="AD_ORG_ID"/>
       </foreign-key>
-      <foreign-key foreignTable="M_PRODUCT_CATEGORY" name="ETGO_ATTR_DEF_CAT_PC_FK">
-        <reference local="M_PRODUCT_CATEGORY_ID" foreign="M_PRODUCT_CATEGORY_ID"/>
-      </foreign-key>
-      <unique name="ETGO_ATTR_DEF_CAT_UQ">
-        <unique-column name="ETGO_ATTR_DEF_ID"/>
-        <unique-column name="M_PRODUCT_CATEGORY_ID"/>
-      </unique>
       <unique name="ETGO_ATTR_DEF_CAT_VALUE_UQ">
         <unique-column name="ETGO_ATTR_DEF_ID"/>
         <unique-column name="VALUE_ID"/>

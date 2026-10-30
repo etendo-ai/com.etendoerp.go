@@ -19,6 +19,7 @@ import org.openbravo.dal.service.OBDal;
 import com.etendoerp.go.auth.EnvironmentAuthOutcome;
 import com.etendoerp.go.auth.EnvironmentRequestAuthenticator;
 import com.etendoerp.go.auth.SurfacePolicy;
+import com.etendoerp.go.attributes.AttributeGridPayload;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAuditTokenRefresh;
 import com.etendoerp.go.schemaforge.util.NeoHandlerResolutionCache;
@@ -127,7 +128,7 @@ class NeoServletSupport {
         if (StringUtils.isNotBlank(javaQualifier)) {
           log.warn("No handler found for qualifier '{}', falling back to default", javaQualifier);
         }
-        return defaultStep.apply(context);
+        return attachAttributeGrid(context, defaultStep.apply(context));
       }
 
       NeoResponse preResult = preDispatch.response();
@@ -196,7 +197,16 @@ class NeoServletSupport {
         .response();
     NeoResponse effective = afterResult != null ? afterResult : previousResult;
     NeoAuditTokenRefresh.refreshInResponse(context, effective);
-    return effective;
+    return attachAttributeGrid(context, effective);
+  }
+
+  /** Structural NEO list enrichment requested explicitly by the attributes workbench. */
+  private static NeoResponse attachAttributeGrid(NeoContext context, NeoResponse response) {
+    if (context != null && "GET".equals(context.getHttpMethod()) && !context.isReadById()
+        && AttributeGridPayload.requested(context)) {
+      return AttributeGridPayload.attach(context, response);
+    }
+    return response;
   }
 
   /**

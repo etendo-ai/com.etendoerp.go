@@ -30,11 +30,8 @@ import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.base.structure.BaseOBObject;
-import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
-import org.hibernate.criterion.Restrictions;
 import org.openbravo.model.ad.datamodel.Table;
-import org.openbravo.model.common.plm.ProductCategory;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.service.json.JsonUtils;
 
@@ -43,17 +40,13 @@ import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
-import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
 
 /**
- * Adds the data needed by the Product attributes workbench to one paginated Product list response.
- * The Product rows and their count/order still come from the normal NEO list path, including
- * {@link ProductAttributeListQuery} when an attribute filter or sort is requested.
+ * Adds definitions and attribute values to a paginated NEO list response for the AD table in its context.
  */
-public final class ProductAttributeGridPayload {
+public final class AttributeGridPayload {
 
   public static final String REQUEST_PARAMETER = "attrGrid";
-  private static final String PRODUCT_TABLE = ProductAttributeRules.PRODUCT_TABLE_NAME;
   private static final String FIELD_RESPONSE = "response";
   private static final String FIELD_DATA = "data";
   private static final int MAX_CATEGORIZER_OPTIONS = 500;
@@ -68,11 +61,11 @@ public final class ProductAttributeGridPayload {
     }
   }
 
-  private ProductAttributeGridPayload() {
+  private AttributeGridPayload() {
   }
 
   /**
-   * Whether this Product list request asks for the workbench payload.
+   * Whether this list request asks for the configurable-attributes payload.
    *
    * @param context the NEO request
    * @return {@code true} only for the explicit workbench request
@@ -83,10 +76,10 @@ public final class ProductAttributeGridPayload {
   }
 
   /**
-   * Adds page-only attribute values plus readable definitions, scopes and categories to the
-   * response. All related values are restricted to Product ids already present on this page.
+   * Adds page-only attribute values plus readable definitions, scopes and options to the response.
+   * Related values are restricted to record ids already present on this page.
    *
-   * @param context the Product list request
+   * @param context the NEO entity list request
    * @param target the normal NEO list response
    * @return the same response with a {@code response.attributeGrid} object
    */
@@ -104,39 +97,48 @@ public final class ProductAttributeGridPayload {
       OBContext obContext = OBContext.getOBContext();
       List<String> clients = Arrays.asList(obContext.getReadableClients());
       List<String> orgs = Arrays.asList(obContext.getReadableOrganizations());
-      List<String> productIds = new ArrayList<>();
+      Table targetTable = context.getAdTab() == null ? null : context.getAdTab().getTable();
+      org.openbravo.base.model.Entity targetEntity = AttributeTargetResolver.entity(targetTable);
+      List<String> recordIds = new ArrayList<>();
       for (int i = 0; i < rows.length(); i++) {
         JSONObject row = rows.optJSONObject(i);
         if (row != null && StringUtils.isNotBlank(row.optString("id", null))) {
-          productIds.add(row.optString("id"));
+          recordIds.add(row.optString("id"));
         }
       }
 
-      List<ETGOAttrDef> definitions = definitions(clients, orgs);
+      List<ETGOAttrDef> definitions = definitions(targetTable, clients, orgs);
       List<String> definitionIds = definitions.stream().map(ETGOAttrDef::getId)
           .collect(Collectors.toList());
+      Set<String> readableIds = AttributeTargetResolver.readableRecordIds(targetTable, recordIds, clients, orgs);
+      if (readableIds.size() != new HashSet<>(recordIds).size()) {
+        throw new OBException("The NEO page contains a record outside the target table or readable tenant scope");
+      }
       String currentClientId = obContext.getCurrentClient().getId();
-      Table productTable = productTable();
-      AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(productTable);
+      AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(targetTable);
       OptionSet optionSet = options(categorizer, currentClientId, orgs);
       JSONObject categorizerJson = categorizer(categorizer, optionSet);
       JSONArray definitionsJson = definitions(definitions, definitionIds, clients, orgs, categorizer, optionSet.values);
       attachEnumOptions(definitionsJson, enumOptions(definitionIds, clients, orgs));
       Map<String, Boolean> globalByDefinition = globalFlags(definitionsJson);
-      attachCategorizer(rows, productIds, categorizer, clients, orgs);
-      attachValues(rows, productIds, definitionIds, clients, orgs, categorizer, globalByDefinition);
+      attachCategorizer(rows, recordIds, targetEntity.getName(), categorizer, clients, orgs);
+      attachValues(rows, recordIds, definitionIds, clients, orgs, categorizer, globalByDefinition);
 
       JSONObject grid = new JSONObject();
+      grid.put("tableId", targetTable.getId());
+      grid.put("tableName", targetTable.getDBTableName());
+      grid.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
+          .findIdentifierProperty(targetEntity));
       grid.put("categorizer", categorizerJson == null ? JSONObject.NULL : categorizerJson);
       grid.put("definitions", definitionsJson);
       response.put("attributeGrid", grid);
       return target;
     } catch (JSONException e) {
-      throw new OBException("Could not build Product attribute grid response", e);
+      throw new OBException("Could not build configurable attribute grid response", e);
     }
   }
 
-  private static List<ETGOAttrDef> definitions(List<String> clients, List<String> orgs) {
+  private static List<ETGOAttrDef> definitions(Table targetTable, List<String> clients, List<String> orgs) {
     if (clients.isEmpty() || orgs.isEmpty()) {
       return List.of();
     }
@@ -148,9 +150,9 @@ public final class ProductAttributeGridPayload {
     query.setParameterList("orgs", orgs);
     query.setHibernateFlushMode(FlushMode.MANUAL);
     return query.list().stream()
-        .filter(definition -> definition.getTable() != null
-            && PRODUCT_TABLE.equalsIgnoreCase(definition.getTable().getDBTableName()))
-        .filter(definition -> ProductAttributeRules.isSupportedType(definition.getDataType()))
+        .filter(definition -> definition.getTable() != null && targetTable != null
+            && targetTable.getId().equals(definition.getTable().getId()))
+        .filter(definition -> ConfigurableAttributeRules.isSupportedType(definition.getDataType()))
         .collect(Collectors.toList());
   }
 
@@ -209,8 +211,6 @@ public final class ProductAttributeGridPayload {
         if (valueName == null && categorizer != null) {
           BaseOBObject target = AttributeCategorizer.value(categorizer, valueId, definition.getClient().getId());
           valueName = target == null ? valueId : String.valueOf(target.get(categorizer.getDisplayProperty()));
-        } else if (valueName == null && scope.getProductCategory() != null) {
-          valueName = scope.getProductCategory().getName();
         }
         scopeNames.put(valueName == null ? valueId : valueName);
       }
@@ -252,18 +252,11 @@ public final class ProductAttributeGridPayload {
   private static void attachEnumOptions(JSONArray definitions, Map<String, JSONArray> options) throws JSONException {
     for (int i = 0; i < definitions.length(); i++) {
       JSONObject definition = definitions.optJSONObject(i);
-      if (definition != null && ProductAttributeRules.TYPE_ENUM.equals(definition.optString("dataType"))) {
+      if (definition != null && ConfigurableAttributeRules.TYPE_ENUM.equals(definition.optString("dataType"))) {
         JSONArray choices = options.get(definition.optString("id"));
         definition.put("options", choices == null ? new JSONArray() : choices);
       }
     }
-  }
-
-  private static Table productTable() {
-    OBCriteria<Table> criteria = OBDal.getInstance().createCriteria(Table.class);
-    criteria.add(Restrictions.eq("dBTableName", PRODUCT_TABLE));
-    criteria.setMaxResults(1);
-    return (Table) criteria.uniqueResult();
   }
 
   private static OptionSet options(AttributeCategorizer.Config categorizer, String clientId,
@@ -323,17 +316,17 @@ public final class ProductAttributeGridPayload {
     return result;
   }
 
-  private static void attachCategorizer(JSONArray rows, List<String> productIds,
+  private static void attachCategorizer(JSONArray rows, List<String> recordIds, String targetEntityName,
       AttributeCategorizer.Config config, List<String> clients, List<String> orgs) throws JSONException {
-    if (config == null || productIds.isEmpty() || clients.isEmpty() || orgs.isEmpty()) {
+    if (config == null || recordIds.isEmpty() || clients.isEmpty() || orgs.isEmpty()) {
       return;
     }
     String path = config.getSourceProperty();
-    String hql = "select p.id, p." + path + ".id, p." + path + "." + config.getDisplayProperty()
-        + " from Product p where p.id in (:ids) and p.client.id in (:clients)"
-        + " and p.organization.id in (:orgs)";
+    String hql = "select e.id, e." + path + ".id, e." + path + "." + config.getDisplayProperty()
+        + " from " + targetEntityName + " e where e.id in (:ids) and e.client.id in (:clients)"
+        + " and e.organization.id in (:orgs)";
     Query<Object[]> query = OBDal.getInstance().getSession().createQuery(hql, Object[].class);
-    query.setParameterList("ids", productIds);
+    query.setParameterList("ids", recordIds);
     query.setParameterList("clients", clients);
     query.setParameterList("orgs", orgs);
     query.setHibernateFlushMode(FlushMode.MANUAL);
@@ -352,25 +345,25 @@ public final class ProductAttributeGridPayload {
     }
   }
 
-  private static void attachValues(JSONArray rows, List<String> productIds, List<String> definitionIds,
+  private static void attachValues(JSONArray rows, List<String> recordIds, List<String> definitionIds,
       List<String> clients, List<String> orgs, AttributeCategorizer.Config categorizer,
       Map<String, Boolean> globalByDefinition) throws JSONException {
-    if (productIds.isEmpty() || definitionIds.isEmpty() || clients.isEmpty() || orgs.isEmpty()) {
+    if (recordIds.isEmpty() || definitionIds.isEmpty() || clients.isEmpty() || orgs.isEmpty()) {
       return;
     }
-    Map<String, JSONObject> rowsByProductId = new HashMap<>();
+    Map<String, JSONObject> rowsByRecordId = new HashMap<>();
     for (int i = 0; i < rows.length(); i++) {
       JSONObject row = rows.optJSONObject(i);
       if (row != null) {
-        rowsByProductId.put(row.optString("id"), row);
+        rowsByRecordId.put(row.optString("id"), row);
       }
     }
-    Query<ETGOProductAttrVal> query = OBDal.getInstance().getSession().createQuery(
-        "select v from ETGO_ProductAttrVal v where v.active = true"
-            + " and v.product.id in (:products) and v.attributeDefinition.id in (:definitions)"
+    Query<BaseOBObject> query = OBDal.getInstance().getSession().createQuery(
+        "select v from ETGO_Attr_Record_Value v where v.active = true"
+            + " and v.recordId in (:records) and v.attributeDefinition.id in (:definitions)"
             + " and v.client.id in (:clients) and v.organization.id in (:orgs)",
-        ETGOProductAttrVal.class);
-    query.setParameterList("products", productIds);
+        BaseOBObject.class);
+    query.setParameterList("records", recordIds);
     query.setParameterList("definitions", definitionIds);
     query.setParameterList("clients", clients);
     query.setParameterList("orgs", orgs);
@@ -378,7 +371,7 @@ public final class ProductAttributeGridPayload {
     Map<String, List<String>> scopesByDefinition = new HashMap<>();
     Set<String> definitionsWithScopeRows = new HashSet<>();
     Query<Object[]> scopes = OBDal.getInstance().getSession().createQuery(
-        "select s.attributeDefinition.id, s.categorizerValueID, s.productCategory.id, s.active from ETGO_AttrDefCategory s"
+        "select s.attributeDefinition.id, s.categorizerValueID, s.active from ETGO_AttrDefCategory s"
             + " where s.attributeDefinition.id in (:definitions)"
             + " and s.client.id = s.attributeDefinition.client.id"
             + " and s.client.id in (:clients) and s.organization.id in (:orgs)", Object[].class);
@@ -389,24 +382,23 @@ public final class ProductAttributeGridPayload {
     for (Object[] scope : scopes.list()) {
       String defId = String.valueOf(scope[0]);
       definitionsWithScopeRows.add(defId);
-      String valueId = scope[1] == null ? (scope[2] == null ? null : String.valueOf(scope[2]))
-          : String.valueOf(scope[1]);
-      if (Boolean.TRUE.equals(scope[3]) && valueId != null) {
+      String valueId = scope[1] == null ? null : String.valueOf(scope[1]);
+      if (Boolean.TRUE.equals(scope[2]) && valueId != null) {
         scopesByDefinition.computeIfAbsent(defId, ignored -> new ArrayList<>()).add(valueId);
       }
     }
-    for (ETGOProductAttrVal value : query.list()) {
-      String productClientId = value.getProduct().getClient().getId();
-      if (!productClientId.equals(value.getClient().getId())
-          || !productClientId.equals(value.getAttributeDefinition().getClient().getId())) {
+    for (BaseOBObject value : query.list()) {
+      String recordId = String.valueOf(value.get("recordId"));
+      ETGOAttrDef attributeDefinition = (ETGOAttrDef) value.get("attributeDefinition");
+      if (!((BaseOBObject) value.get("client")).getId().equals(attributeDefinition.getClient().getId())) {
         continue;
       }
-      JSONObject row = rowsByProductId.get(value.getProduct().getId());
+      JSONObject row = rowsByRecordId.get(recordId);
       if (row == null) {
         continue;
       }
-      List<String> scopedValues = scopesByDefinition.getOrDefault(value.getAttributeDefinition().getId(), List.of());
-      String definitionId = value.getAttributeDefinition().getId();
+      List<String> scopedValues = scopesByDefinition.getOrDefault(attributeDefinition.getId(), List.of());
+      String definitionId = attributeDefinition.getId();
       if (!Boolean.TRUE.equals(globalByDefinition.get(definitionId))
           || definitionsWithScopeRows.contains(definitionId)) {
         JSONObject rowCategorizer = row.optJSONObject("_categorizer");
@@ -421,13 +413,16 @@ public final class ProductAttributeGridPayload {
         row.put("_attributes", attributes);
       }
       JSONObject attributeValue = new JSONObject();
-      Object attributeRawValue = value.getNumberValue() != null ? value.getNumberValue()
-          : value.getDateValue() != null ? calendarDate(value.getDateValue()) : value.getTextValue();
+      Object numberValue = value.get("numberValue");
+      Object dateValue = value.get("dateValue");
+      Object attributeRawValue = numberValue != null ? numberValue
+          : dateValue != null ? calendarDate((java.util.Date) dateValue) : value.get("textValue");
       attributeValue.put("value", attributeRawValue == null ? JSONObject.NULL : attributeRawValue);
       attributeValue.put("id", value.getId());
-      attributeValue.put("updated", value.getUpdated() == null ? JSONObject.NULL
-          : JsonUtils.convertToCorrectXSDFormat(JsonUtils.createDateTimeFormat().format(value.getUpdated())));
-      attributes.put(value.getAttributeDefinition().getId(), attributeValue);
+      java.util.Date updated = (java.util.Date) value.get("updated");
+      attributeValue.put("updated", updated == null ? JSONObject.NULL
+          : JsonUtils.convertToCorrectXSDFormat(JsonUtils.createDateTimeFormat().format(updated)));
+      attributes.put(attributeDefinition.getId(), attributeValue);
     }
   }
 
@@ -446,8 +441,7 @@ public final class ProductAttributeGridPayload {
     if (StringUtils.isNotBlank(scope.getCategorizerValueID())) {
       return scope.getCategorizerValueID();
     }
-    ProductCategory legacyCategory = scope.getProductCategory();
-    return legacyCategory == null ? null : legacyCategory.getId();
+    return null;
   }
 
   private static String calendarDate(java.util.Date value) {

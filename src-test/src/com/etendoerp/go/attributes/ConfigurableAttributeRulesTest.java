@@ -28,59 +28,52 @@ import java.math.BigDecimal;
 import org.junit.Test;
 
 /**
- * The pure rules of configurable product attributes (ETP-5977): which definition types the POC stores, which entity a
- * definition may target, and which value column a type accepts.
+ * The pure rules of configurable attributes (ETP-5977): supported types and typed-value validation.
  *
- * @covers com.etendoerp.go.attributes.ProductAttributeRules
+ * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
  */
-public class ProductAttributeRulesTest {
+public class ConfigurableAttributeRulesTest {
 
   @Test
   public void textAndNumberAreTheSupportedTypes() {
-    assertTrue(ProductAttributeRules.isSupportedType("T"));
-    assertTrue(ProductAttributeRules.isSupportedType("N"));
+    assertTrue(ConfigurableAttributeRules.isSupportedType("T"));
+    assertTrue(ConfigurableAttributeRules.isSupportedType("N"));
   }
 
   @Test
   public void reservedAndUnknownTypesAreRefused() {
     for (String type : new String[] { "D", "L", "R", "X", "", null }) {
-      assertFalse(String.valueOf(type), ProductAttributeRules.isSupportedType(type));
-      assertNotNull(ProductAttributeRules.checkDefinitionType(type));
+      assertFalse(String.valueOf(type), ConfigurableAttributeRules.isSupportedType(type));
+      assertNotNull(ConfigurableAttributeRules.checkDefinitionType(type));
     }
   }
 
   @Test
-  public void onlyProductIsAValidTargetAndTheNameIsCaseInsensitive() {
-    assertNull(ProductAttributeRules.checkDefinitionTable("M_Product"));
-    assertNull(ProductAttributeRules.checkDefinitionTable("m_product"));
-    assertTrue(ProductAttributeRules.checkDefinitionTable("C_Order").contains("M_Product"));
-  }
-
   @Test
   public void aTextDefinitionNeedsExactlyATextValue() {
-    assertNull(ProductAttributeRules.checkValueColumns("T", "red", null));
-    assertTrue(ProductAttributeRules.checkValueColumns("T", null, BigDecimal.ONE).contains("text value"));
-    assertTrue(ProductAttributeRules.checkValueColumns("T", null, null).contains("text value"));
+    assertNull(ConfigurableAttributeRules.checkValueColumns("T", "red", null));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("T", null, BigDecimal.ONE).contains("text value"));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("T", null, null).contains("text value"));
   }
 
   @Test
   public void aNumberDefinitionNeedsExactlyANumberValue() {
-    assertNull(ProductAttributeRules.checkValueColumns("N", null, new BigDecimal("12.5")));
-    assertNull(ProductAttributeRules.checkValueColumns("N", null, BigDecimal.ZERO));
-    assertTrue(ProductAttributeRules.checkValueColumns("N", "x", null).contains("number value"));
-    assertTrue(ProductAttributeRules.checkValueColumns("N", null, null).contains("number value"));
+    assertNull(ConfigurableAttributeRules.checkValueColumns("N", null, new BigDecimal("12.5")));
+    assertNull(ConfigurableAttributeRules.checkValueColumns("N", null, BigDecimal.ZERO));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("N", "x", null).contains("number value"));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("N", null, null).contains("number value"));
   }
 
   @Test
   public void bothValueColumnsSetIsRefusedWhateverTheType() {
     assertEquals("Only one of text value and number value may be set",
-        ProductAttributeRules.checkValueColumns("T", "x", BigDecimal.ONE));
+        ConfigurableAttributeRules.checkValueColumns("T", "x", BigDecimal.ONE));
     assertEquals("Only one of text value and number value may be set",
-        ProductAttributeRules.checkValueColumns("N", "x", BigDecimal.ONE));
+        ConfigurableAttributeRules.checkValueColumns("N", "x", BigDecimal.ONE));
   }
 
   @Test
   public void aValueForAReservedTypeIsRefusedAsAnUnsupportedType() {
-    assertTrue(ProductAttributeRules.checkValueColumns("R", "x", null).contains("not supported"));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("R", "x", null).contains("not supported"));
   }
 }

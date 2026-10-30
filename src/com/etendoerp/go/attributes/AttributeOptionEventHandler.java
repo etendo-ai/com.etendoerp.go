@@ -72,7 +72,7 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     stampAuditIdentity(event, option, update);
     ETGOAttrDef definition = (ETGOAttrDef) event.getCurrentState(
         option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_ATTRIBUTEDEFINITION));
-    if (definition == null || !ProductAttributeRules.TYPE_ENUM.equals(definition.getDataType())) {
+    if (definition == null || !ConfigurableAttributeRules.TYPE_ENUM.equals(definition.getDataType())) {
       throw new OBException("Enum options require an enum attribute definition");
     }
     if (!definition.getClient().getId().equals(option.getClient().getId())
@@ -126,14 +126,14 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
       return;
     }
     Query<Long> used = OBDal.getInstance().getSession().createQuery(
-        "select count(v.id) from ETGO_ProductAttrVal v where v.attributeDefinition.id = :definition"
+        "select count(v.id) from ETGO_Attr_Record_Value v where v.attributeDefinition.id = :definition"
             + " and v.textValue = :value and v.client.id = :client", Long.class);
     used.setParameter("definition", definition.getId());
     used.setParameter("value", key);
     used.setParameter("client", definition.getClient().getId());
     used.setHibernateFlushMode(FlushMode.MANUAL);
     if (used.uniqueResult() > 0) {
-      throw new OBException("An enum option cannot be changed or removed while products use it");
+      throw new OBException("An enum option cannot be changed or removed while records use it");
     }
   }
 }

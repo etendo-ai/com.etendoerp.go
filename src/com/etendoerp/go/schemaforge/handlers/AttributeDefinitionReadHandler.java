@@ -18,30 +18,41 @@
 package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import org.apache.commons.lang3.StringUtils;
-import org.hibernate.criterion.Restrictions;
 import org.openbravo.dal.core.OBContext;
-import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.model.ad.datamodel.Table;
+import org.hibernate.criterion.Order;
+import org.hibernate.criterion.Restrictions;
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
+import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.attributes.AttributeTargetResolver;
+import org.openbravo.base.model.Entity;
 
 import com.etendoerp.go.attributes.AttributeCategorizer;
-import com.etendoerp.go.attributes.ProductAttributeRules;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
- * Lets the client learn at runtime which attributes apply to a Product categorizer value (ETP-5977, H6).
+ * Lets the client learn at runtime which attributes apply to a configured table/categorizer value (ETP-5977).
  * A definition with no scope rows is global; a scoped definition is returned only for a matching value.
  */
 @NeoExtension(spec = "attribute-definition", entity = "attributeDefinition")
 public class AttributeDefinitionReadHandler implements NeoHandler {
 
   static final String PARAM = "attrValue";
+  static final String TABLE_PARAM = "attrTable";
+  static final String TARGETS_PARAM = "attributeTargets";
 
   @Override
   public NeoResponse handle(NeoContext context) {
@@ -49,21 +60,85 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
   }
 
   @Override
+  public NeoResponse afterHandle(NeoContext context) {
+    if (context == null || context.getEndpointType() != NeoEndpointType.CRUD
+        || !"GET".equals(context.getHttpMethod()) || context.isReadById()
+        || context.getQueryParams() == null
+        || !"true".equalsIgnoreCase(context.getQueryParams().get(TARGETS_PARAM))) {
+      return null;
+    }
+    try {
+      Map<String, SFEntity> targets = new LinkedHashMap<>();
+      var candidates = OBDal.getInstance().createCriteria(SFEntity.class);
+      candidates.add(Restrictions.eq("active", true));
+      candidates.add(Restrictions.eq("included", true));
+      candidates.add(Restrictions.eq("get", true));
+      candidates.addOrder(Order.asc("name"));
+      for (SFEntity candidate : candidates.list()) {
+        if (candidate.getADTab() == null || candidate.getADTab().getTable() == null
+            || candidate.getETGOSFSpec() == null || candidate.getETGOSFSpec().getADWindow() == null
+            || !NeoAccessHelper.hasWindowAccess(candidate.getETGOSFSpec().getADWindow().getId(), "GET")) {
+          continue;
+        }
+        Table table = candidate.getADTab().getTable();
+        try {
+          AttributeTargetResolver.entity(table);
+        } catch (RuntimeException unsupported) {
+          continue;
+        }
+        targets.putIfAbsent(table.getId(), candidate);
+      }
+      JSONArray rows = new JSONArray();
+      for (Map.Entry<String, SFEntity> target : targets.entrySet()) {
+        SFEntity entity = target.getValue();
+        Table table = entity.getADTab().getTable();
+        Entity dalEntity = AttributeTargetResolver.entity(table);
+        JSONObject row = new JSONObject();
+        row.put("tableId", table.getId());
+        row.put("tableName", table.getDBTableName());
+        row.put("label", table.getName());
+        row.put("spec", entity.getETGOSFSpec().getName());
+        row.put("entity", entity.getName());
+        row.put("url", "/sws/neo/" + entity.getETGOSFSpec().getName() + "/" + entity.getName());
+        row.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
+            .findIdentifierProperty(dalEntity));
+        AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(table);
+        row.put("categorizer", categorizer == null ? JSONObject.NULL : categorizer.getColumn().getName());
+        rows.put(row);
+      }
+      JSONObject body = new JSONObject();
+      JSONObject response = new JSONObject();
+      response.put("data", rows);
+      response.put("status", 0);
+      body.put("response", response);
+      return NeoResponse.ok(body);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not build configurable attribute target metadata", e);
+    }
+  }
+
+  @Override
   public List<String> readPredicates(NeoContext context) {
+    String tableId = context.getQueryParams() == null ? null : context.getQueryParams().get(TABLE_PARAM);
     String category = context.getQueryParams() == null ? null : context.getQueryParams().get(PARAM);
-    if (StringUtils.isBlank(category)) {
+    if (StringUtils.isBlank(tableId)) {
       return List.of();
+    }
+    if (!tableId.matches("[A-Za-z0-9_-]{1,32}")) {
+      throw new IllegalArgumentException(TABLE_PARAM + " is not a valid AD table id");
+    }
+    Table targetTable = OBDal.getInstance().get(Table.class, tableId);
+    AttributeTargetResolver.entity(targetTable);
+    String tableIdLiteral = targetTable.getId().replace("'", "''");
+    if (StringUtils.isBlank(category)) {
+      return List.of("e.active = true and e.table.id = '" + tableIdLiteral + "'");
     }
     if (!category.matches("[A-Za-z0-9_-]{1,32}")) {
       throw new IllegalArgumentException(PARAM + " is not a valid categorizer value id");
     }
-    OBCriteria<Table> tables = OBDal.getInstance().createCriteria(Table.class);
-    tables.add(Restrictions.eq("dBTableName", ProductAttributeRules.PRODUCT_TABLE_NAME));
-    tables.setMaxResults(1);
-    Table productTable = (Table) tables.uniqueResult();
-    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(productTable);
+    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(targetTable);
     if (categorizer == null) {
-      throw new IllegalArgumentException(PARAM + " cannot be used because Product has no configured categorizer");
+      throw new IllegalArgumentException(PARAM + " cannot be used because this table has no configured categorizer");
     }
     BaseOBObject value = AttributeCategorizer.value(categorizer, category,
         OBContext.getOBContext().getCurrentClient().getId());
@@ -71,9 +146,9 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
       throw new IllegalArgumentException(PARAM + " does not name a categorizer value of this client");
     }
     String resolvedValueId = value.getId().toString().replace("'", "''");
-    return List.of("e.active = true and ((e.global = true and not exists (select 1 from ETGO_AttrDefCategory c"
+    return List.of("e.active = true and e.table.id = '" + tableIdLiteral + "' and ((e.global = true and not exists (select 1 from ETGO_AttrDefCategory c"
         + " where c.attributeDefinition = e)) or exists (select 1 from ETGO_AttrDefCategory c where c.attributeDefinition = e"
         + " and c.client.id = c.attributeDefinition.client.id"
-        + " and coalesce(c.categorizerValueID, c.productCategory.id) = '" + resolvedValueId + "' and c.active = true))");
+        + " and c.categorizerValueID = '" + resolvedValueId + "' and c.active = true))");
   }
 }

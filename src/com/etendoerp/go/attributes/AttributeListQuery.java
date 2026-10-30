@@ -26,37 +26,41 @@ import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.base.model.Entity;
+import org.openbravo.model.ad.datamodel.Table;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoListPage;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 
 /**
- * Filter and sort the Product list by an attribute value through NEO (ETP-5977, H9): the DAL side. Parsing is
- * {@link ProductAttributeListRequest}, the HQL is {@link ProductAttributeListHql}; this class resolves the definitions
+ * Filter and sort a NEO entity list by an attribute value (ETP-5977, H9): the DAL side. Parsing is
+ * {@link AttributeListRequest}, the HQL is {@link AttributeListHql}; this class resolves the definitions
  * the request names, runs the two queries and returns the page. A request with no attribute parameter is not touched.
  */
-public final class ProductAttributeListQuery {
+public final class AttributeListQuery {
 
   private static final int MAX_PAGE = 1000;
 
-  private ProductAttributeListQuery() {
+  private AttributeListQuery() {
   }
 
   /**
-   * @param context       the REST list read context of the Product spec
+   * @param context       the REST list read context; its AD tab identifies the target table
    * @param readPredicate the entity's own read predicate over alias {@code e} (HQL, server built), or blank
    * @return the page, or {@code null} when the request names no attribute filter or sort
    * @throws IllegalArgumentException when an attribute parameter is invalid
    */
   public static NeoListPage page(NeoContext context, String readPredicate) {
     Map<String, String> q = context.getQueryParams();
-    if (!ProductAttributeListRequest.applies(q)) {
+    if (!AttributeListRequest.applies(q)) {
       return null;
     }
-    ProductAttributeListRequest request = ProductAttributeListRequest.parse(q, ProductAttributeListQuery::definition);
+    Table targetTable = context.getAdTab() == null ? null : context.getAdTab().getTable();
+    Entity targetEntity = AttributeTargetResolver.entity(targetTable);
+    AttributeListRequest request = AttributeListRequest.parse(q, id -> definition(id, targetTable));
     OBContext obContext = OBContext.getOBContext();
-    ProductAttributeListHql hql = ProductAttributeListHql.build(request, readPredicate,
+    AttributeListHql hql = AttributeListHql.build(request, targetEntity.getName(), readPredicate,
         Arrays.asList(obContext.getReadableClients()), Arrays.asList(obContext.getReadableOrganizations()));
 
     int start = parseInt(q.get("_startRow"), 0);
@@ -82,18 +86,18 @@ public final class ProductAttributeListQuery {
     return new NeoListPage(page, total);
   }
 
-  /** The definition must exist, be active, target Product and belong to a client the session may read. */
-  private static ProductAttributeListRequest.Definition definition(String id) {
+  /** The definition must be active, target the current AD table and belong to a readable client. */
+  private static AttributeListRequest.Definition definition(String id, Table targetTable) {
     ETGOAttrDef def = OBDal.getInstance().get(ETGOAttrDef.class, id);
     boolean usable = def != null && def.isActive()
-        && ProductAttributeRules.PRODUCT_TABLE_NAME.equalsIgnoreCase(def.getTable().getDBTableName())
+        && def.getTable() != null && targetTable != null && def.getTable().getId().equals(targetTable.getId())
         && Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(def.getClient().getId());
     if (!usable) {
       throw new IllegalArgumentException("The attribute definition is not an active definition of this client");
     }
     AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(def.getTable());
     String dataType = def.getDataType();
-    return new ProductAttributeListRequest.Definition(def.getId(), "N".equals(dataType), "D".equals(dataType),
+    return new AttributeListRequest.Definition(def.getId(), "N".equals(dataType), "D".equals(dataType),
         "L".equals(dataType), categorizer == null ? null : categorizer.getSourceProperty());
   }
 

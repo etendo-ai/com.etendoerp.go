@@ -38,7 +38,7 @@ import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
-import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
+import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
  * ETP-5977, H3: a session of client A cannot update or delete an attribute record of client B. The gap is core's
@@ -81,13 +81,13 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().commitAndClose();
 
     asClientA();
-    bValue = one("select etgo_product_attr_val_id from etgo_product_attr_val where ad_client_id = '" + CLIENT_B
+    bValue = one("select etgo_attr_record_value_id from etgo_attr_record_value where ad_client_id = '" + CLIENT_B
         + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
     bDefinition = one("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_B
         + "' and value like '" + marker + "_B_DEFINITION'");
     bScope = one("select etgo_attr_def_category_id from etgo_attr_def_category where etgo_attr_def_id = '"
         + bDefinition + "'");
-    aValue = one("select etgo_product_attr_val_id from etgo_product_attr_val where ad_client_id = '" + CLIENT_A
+    aValue = one("select etgo_attr_record_value_id from etgo_attr_record_value where ad_client_id = '" + CLIENT_A
         + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
   }
 
@@ -96,7 +96,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().rollbackAndClose();
     leaveAdminMode();
     asClientA();
-    exec("delete from etgo_product_attr_val where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+    exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
         + marker + "%')");
     exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
         + marker + "%')");
@@ -108,7 +108,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
   @Test
   public void deletingAValueOfAnotherClientIsRefused() {
-    ETGOProductAttrVal v = OBDal.getInstance().get(ETGOProductAttrVal.class, bValue);
+    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, bValue);
     assertRefused(() -> {
       OBDal.getInstance().remove(v);
       OBDal.getInstance().flush();
@@ -117,7 +117,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
   @Test
   public void updatingAValueOfAnotherClientIsRefused() {
-    ETGOProductAttrVal v = OBDal.getInstance().get(ETGOProductAttrVal.class, bValue);
+    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, bValue);
     assertRefused(() -> {
       v.setActive(false);
       OBDal.getInstance().flush();
@@ -144,7 +144,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
   @Test
   public void updatingAValueOfOwnClientIsAllowed() {
-    ETGOProductAttrVal v = OBDal.getInstance().get(ETGOProductAttrVal.class, aValue);
+    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, aValue);
     v.setActive(!v.isActive());
     OBDal.getInstance().flush(); // rolled back in @After
   }
@@ -186,7 +186,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
     ETGOAttrDefCategory scope = OBProvider.getInstance().get(ETGOAttrDefCategory.class);
     scope.setAttributeDefinition(definition);
-    scope.setProductCategory(OBDal.getInstance().get(ProductCategory.class, categoryId));
+    scope.set("categorizerValueID", OBDal.getInstance().get(ProductCategory.class, categoryId).getId());
     OBDal.getInstance().save(scope);
     OBDal.getInstance().flush();
     return definition.getId();
@@ -208,8 +208,8 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
   }
 
   private void newValue(String productId, String definitionId) {
-    ETGOProductAttrVal value = OBProvider.getInstance().get(ETGOProductAttrVal.class);
-    value.setProduct(OBDal.getInstance().get(Product.class, productId));
+    ETGOAttrRecordValue value = OBProvider.getInstance().get(ETGOAttrRecordValue.class);
+    value.set("recordId", productId);
     value.setAttributeDefinition(OBDal.getInstance().get(ETGOAttrDef.class, definitionId));
     value.setTextValue("fixture");
     OBDal.getInstance().save(value);

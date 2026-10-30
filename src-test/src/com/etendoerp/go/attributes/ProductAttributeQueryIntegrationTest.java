@@ -47,6 +47,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
@@ -59,7 +60,7 @@ import com.etendoerp.go.schemaforge.ProductDefaultsHandler;
  * small isolated client A fixture so correctness tests do not depend on an external dataset. Also writes the exact SQL
  * Hibernate emits to {@code build/poc/*.sql}; this fixture is for query correctness, not scale measurements.
  *
- * @covers com.etendoerp.go.attributes.ProductAttributeRules
+ * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
  */
 public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
@@ -116,11 +117,12 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().rollbackAndClose();
     leaveAdminMode();
     asClientA();
-    exec("delete from etgo_product_attr_val where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+    exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
         + marker + "%')");
     exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
         + marker + "%')");
     exec("delete from etgo_attr_def where value like '" + marker + "%'");
+    exec("delete from c_bpartner where value like '" + marker + "%'");
     exec("delete from m_product where value like '" + marker + "%'");
     exec("delete from m_product_category where value like '" + marker + "%'");
     leaveAdminMode();
@@ -130,11 +132,11 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void numericRangeFilterReturnsTheExpectedRowsOnEveryPage() throws IOException {
-    String where = "as e where exists (select 1 from ETGO_ProductAttrVal v where v.product = e and v.attributeDefinition.id = :d"
+    String where = "as e where exists (select 1 from ETGO_Attr_Record_Value v where v.recordId = e.id and v.attributeDefinition.id = :d"
         + " and v.numberValue between :a and :b) order by e.id";
     BigDecimal a = new BigDecimal("100");
     BigDecimal b = new BigDecimal("110");
-    long expected = nativeCount("select count(*) from etgo_product_attr_val where etgo_attr_def_id = '" + defNumber
+    long expected = nativeCount("select count(*) from etgo_attr_record_value where etgo_attr_def_id = '" + defNumber
         + "' and value_number between 100 and 110");
     assertTrue("the range must match something", expected > PAGE * 3);
 
@@ -146,8 +148,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
       q.setFirstResult(page * PAGE);
       q.setMaxResult(PAGE);
       List<String> actual = ids(q.list());
-      List<String> sql = nativeIds("select m_product_id from etgo_product_attr_val where etgo_attr_def_id = '" + defNumber
-          + "' and value_number between 100 and 110 order by m_product_id limit " + PAGE + " offset " + page * PAGE);
+      List<String> sql = nativeIds("select record_id from etgo_attr_record_value where etgo_attr_def_id = '" + defNumber
+          + "' and value_number between 100 and 110 order by record_id limit " + PAGE + " offset " + page * PAGE);
       assertEquals("page " + page, sql, actual);
     }
 
@@ -161,9 +163,9 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void textPrefixFilterReturnsTheExpectedRowsOnEveryPage() throws IOException {
-    String where = "as e where exists (select 1 from ETGO_ProductAttrVal v where v.product = e and v.attributeDefinition.id = :d"
+    String where = "as e where exists (select 1 from ETGO_Attr_Record_Value v where v.recordId = e.id and v.attributeDefinition.id = :d"
         + " and v.textValue like :p) order by e.id";
-    long expected = nativeCount("select count(*) from etgo_product_attr_val where etgo_attr_def_id = '" + defText
+    long expected = nativeCount("select count(*) from etgo_attr_record_value where etgo_attr_def_id = '" + defText
         + "' and value_text like 't1-4%'");
     assertTrue(expected > PAGE * 3);
     for (int page = 0; page < 4; page++) {
@@ -172,8 +174,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
       q.setNamedParameter("p", "t1-4%");
       q.setFirstResult(page * PAGE);
       q.setMaxResult(PAGE);
-      assertEquals("page " + page, nativeIds("select m_product_id from etgo_product_attr_val where etgo_attr_def_id = '"
-          + defText + "' and value_text like 't1-4%' order by m_product_id limit " + PAGE + " offset " + page * PAGE),
+      assertEquals("page " + page, nativeIds("select record_id from etgo_attr_record_value where etgo_attr_def_id = '"
+          + defText + "' and value_text like 't1-4%' order by record_id limit " + PAGE + " offset " + page * PAGE),
           ids(q.list()));
     }
     OBQuery<Product> counter = OBDal.getInstance().createQuery(Product.class, where.replace(" order by e.id", ""));
@@ -187,7 +189,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void sortByAttributeWithLeftJoinWithWalksEveryProductExactlyOnce() throws IOException {
-    String hql = "select e from Product e left join e.eTGOProductAttrValList v with v.attributeDefinition.id = :d"
+    String hql = "select e from Product e left join ETGO_Attr_Record_Value v with v.recordId = e.id"
+        + " and v.attributeDefinition.id = :d"
         + " where e.client.id = :c order by v.numberValue, e.id";
     long total = nativeCount("select count(*) from m_product where ad_client_id = '" + CLIENT_A + "'");
     Set<String> seen = new HashSet<>();
@@ -206,8 +209,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals("every product exactly once", total, seen.size());
 
     // Compare the walked order with the same ordering done in SQL: null values are last (PostgreSQL ASC default).
-    List<String> sql = nativeIds("select p.m_product_id from m_product p left join etgo_product_attr_val v"
-        + " on v.m_product_id = p.m_product_id and v.etgo_attr_def_id = '" + defNumber + "'"
+    List<String> sql = nativeIds("select p.m_product_id from m_product p left join etgo_attr_record_value v"
+        + " on v.record_id = p.m_product_id and v.etgo_attr_def_id = '" + defNumber + "'"
         + " where p.ad_client_id = '" + CLIENT_A + "' order by v.value_number, p.m_product_id");
     assertEquals(sql, order);
     org.hibernate.query.Query<Product> sortQuery = OBDal.getInstance().getSession().createQuery(hql, Product.class)
@@ -215,18 +218,55 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     capture("h8-sort-number", sortQuery);
     // Mitigation under test: sort the narrow id projection, then load the page's products by id.
     capture("h8-sort-number-ids", OBDal.getInstance().getSession().createQuery(
-        "select e.id from Product e left join e.eTGOProductAttrValList v with v.attributeDefinition.id = :d"
+        "select e.id from Product e left join ETGO_Attr_Record_Value v with v.recordId = e.id"
+            + " and v.attributeDefinition.id = :d"
             + " where e.client.id = :c order by v.numberValue, e.id", String.class)
         .setParameter("d", defNumber).setParameter("c", CLIENT_A));
+  }
+
+  @Test
+  public void businessPartnerSupportsGenericValueCrudAndAttributeFilterSort() {
+    String definitionId = newGlobalDefinitionForTable("291", "bp-text", "T");
+    String first = newBusinessPartner("BP_A");
+    String second = newBusinessPartner("BP_B");
+    newValue(first, definitionId, marker + "_A", null);
+    newValue(second, definitionId, marker + "_B", null);
+    OBDal.getInstance().flush();
+
+    com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue stored = OBDal.getInstance().getSession()
+        .createQuery("from ETGO_Attr_Record_Value v where v.recordId = :record and v.attributeDefinition.id = :definition",
+            com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class)
+        .setParameter("record", first).setParameter("definition", definitionId).uniqueResult();
+    assertEquals(marker + "_A", stored.getTextValue());
+    stored.setTextValue(marker + "_Z");
+    OBDal.getInstance().flush();
+
+    Map<String, String> params = Map.of("attrFilters", "[{\"definitionId\":\"" + definitionId
+        + "\",\"prefix\":\"" + marker + "_\"}]", "attrSortDef", definitionId);
+    AttributeListRequest request = AttributeListRequest.parse(params,
+        id -> new AttributeListRequest.Definition(id, false, false, false, null));
+    AttributeListHql hql = AttributeListHql.build(request, "BusinessPartner", null,
+        List.of(CLIENT_A), Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    org.hibernate.query.Query<String> page = OBDal.getInstance().getSession()
+        .createQuery(hql.getIdsHql(), String.class);
+    for (Map.Entry<String, Object> bind : hql.getIdsBinds().entrySet()) {
+      page.setParameter(bind.getKey(), bind.getValue());
+    }
+    assertEquals(List.of(second, first), page.list());
+
+    OBDal.getInstance().remove(stored);
+    OBDal.getInstance().flush();
+    assertEquals(1L, nativeCount("select count(*) from etgo_attr_record_value where record_id = '" + second
+        + "' and etgo_attr_def_id = '" + definitionId + "'"));
   }
 
   // ---- H4 / H6 read queries (captured for the SQL timing) ----
 
   @Test
   public void valuesOfOneProductAndDefinitionsOfOneCategoryAreCaptured() throws IOException {
-    OBQuery<com.etendoerp.go.schemaforge.data.ETGOProductAttrVal> values = OBDal.getInstance().createQuery(
-        com.etendoerp.go.schemaforge.data.ETGOProductAttrVal.class,
-        "as v where v.product.id = :p order by v.attributeDefinition.sequenceNumber");
+    OBQuery<com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue> values = OBDal.getInstance().createQuery(
+        com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class,
+        "as v where v.recordId = :p order by v.attributeDefinition.sequenceNumber");
     values.setNamedParameter("p", sampleProduct);
     assertEquals(8, values.list().size());
     capture("h4-values-of-product", values.createQuery(), false);
@@ -234,7 +274,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     OBQuery<com.etendoerp.go.schemaforge.data.ETGOAttrDef> defs = OBDal.getInstance().createQuery(
         com.etendoerp.go.schemaforge.data.ETGOAttrDef.class,
         "as d where d.active = true and exists (select 1 from ETGO_AttrDefCategory c where c.attributeDefinition = d"
-            + " and c.productCategory.id = :c and c.active = true) order by d.sequenceNumber");
+            + " and c.categorizerValueID = :c and c.active = true) order by d.sequenceNumber");
     defs.setNamedParameter("c", sampleCategory);
     assertEquals(8, defs.list().size());
     capture("h6-definitions-of-category", defs.createQuery(), false);
@@ -259,9 +299,9 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
     NeoListPage page = new ProductDefaultsHandler().listPage(context);
 
-    List<String> expectedIds = nativeIds("select v.m_product_id from etgo_product_attr_val v"
+    List<String> expectedIds = nativeIds("select v.record_id from etgo_attr_record_value v"
         + " where v.etgo_attr_def_id = '" + defNumber + "' and v.value_number between 100 and 110"
-        + " order by v.value_number desc, v.m_product_id asc limit 10");
+        + " order by v.value_number desc, v.record_id asc limit 10");
     assertEquals(expectedIds, page.getIds());
     assertEquals(MATCHING_PRODUCTS, page.getTotalRows());
   }
@@ -299,9 +339,37 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory scope = OBProvider.getInstance()
         .get(com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory.class);
     scope.setAttributeDefinition(definition);
-    scope.setProductCategory(OBDal.getInstance().get(ProductCategory.class, sampleCategory));
+    scope.set("categorizerValueID", OBDal.getInstance().get(ProductCategory.class, sampleCategory).getId());
     OBDal.getInstance().save(scope);
     return definition.getId();
+  }
+
+  private String newGlobalDefinitionForTable(String tableId, String code, String type) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrDef definition = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
+    definition.setSearchKey(marker + "_" + code);
+    definition.setName(marker + "_" + code);
+    definition.setTable(OBDal.getInstance().get(Table.class, tableId));
+    definition.setDataType(type);
+    definition.setMandatory(false);
+    definition.setGlobal(true);
+    OBDal.getInstance().save(definition);
+    return definition.getId();
+  }
+
+  private String newBusinessPartner(String suffix) {
+    BusinessPartner base = OBDal.getInstance().getSession()
+        .createQuery("from BusinessPartner bp where bp.client.id = :client and bp.searchKey not like :marker",
+            BusinessPartner.class)
+        .setParameter("client", CLIENT_A).setParameter("marker", marker + "%").setMaxResults(1).uniqueResult();
+    if (base == null) {
+      throw new IllegalStateException("No base Business Partner is available for client " + CLIENT_A);
+    }
+    BusinessPartner partner = (BusinessPartner) DalUtil.copy(base, false);
+    partner.setSearchKey(marker + "_" + suffix);
+    partner.setName(marker + "_" + suffix);
+    OBDal.getInstance().save(partner);
+    return partner.getId();
   }
 
   private String newProduct(String suffix) {
@@ -321,9 +389,9 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   }
 
   private void newValue(String productId, String definitionId, String text, BigDecimal number) {
-    com.etendoerp.go.schemaforge.data.ETGOProductAttrVal value = OBProvider.getInstance()
-        .get(com.etendoerp.go.schemaforge.data.ETGOProductAttrVal.class);
-    value.setProduct(OBDal.getInstance().get(Product.class, productId));
+    com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue value = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class);
+    value.set("recordId", productId);
     value.setAttributeDefinition(OBDal.getInstance()
         .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
     value.setTextValue(text);

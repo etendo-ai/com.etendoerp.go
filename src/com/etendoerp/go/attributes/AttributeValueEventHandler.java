@@ -37,25 +37,25 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
-import org.openbravo.model.common.plm.Product;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
-import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
 
 /**
- * Enforces the value-side rules of ETP-5977 on {@code ETGO_ProductAttrVal}: the definition targets
- * Product, belongs to the same client as the product, is active and scoped to the Product's configured
- * categorizer value, and the value column matches the definition type. A value whose definition lost its scope
+ * Enforces the value-side rules on the generic record-value entity: the definition's AD table resolves to a
+ * tenant-owned DAL entity, the target record belongs to the same client and configured categorizer scope,
+ * and the value column matches the definition type. A value whose definition lost its scope
  * or was deactivated stays in the table but cannot be written again.
  */
-public class ProductAttributeValueEventHandler extends EntityPersistenceEventObserver {
+public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
+
+  private static final String VALUE_ENTITY = "ETGO_Attr_Record_Value";
 
   private static Entity[] entities;
 
   @Override
   protected Entity[] getObservedEntities() {
     if (entities == null) {
-      entities = new Entity[] { ModelProvider.getInstance().getEntity(ETGOProductAttrVal.ENTITY_NAME) };
+      entities = new Entity[] { ModelProvider.getInstance().getEntity(VALUE_ENTITY) };
     }
     return entities;
   }
@@ -73,15 +73,22 @@ public class ProductAttributeValueEventHandler extends EntityPersistenceEventObs
       return;
     }
     Entity entity = event.getTargetInstance().getEntity();
-    Product product = (Product) event.getCurrentState(entity.getProperty(ETGOProductAttrVal.PROPERTY_PRODUCT));
-    ETGOAttrDef def = (ETGOAttrDef) event.getCurrentState(
-        entity.getProperty(ETGOProductAttrVal.PROPERTY_ATTRIBUTEDEFINITION));
-    Client valueClient = (Client) event.getCurrentState(entity.getProperty(ETGOProductAttrVal.PROPERTY_CLIENT));
-    Organization valueOrganization = (Organization) event.getCurrentState(
-        entity.getProperty(ETGOProductAttrVal.PROPERTY_ORGANIZATION));
-    if (valueClient == null || !product.getClient().getId().equals(valueClient.getId())
-        || !product.getClient().getId().equals(def.getClient().getId())) {
-      throw new OBException("The attribute value, definition and product must belong to the same client");
+    ETGOAttrDef def = (ETGOAttrDef) event.getCurrentState(entity.getProperty("attributeDefinition"));
+    if (def == null || def.getTable() == null) {
+      throw new OBException("An active attribute definition is required");
+    }
+    String recordId = (String) event.getCurrentState(entity.getProperty("recordId"));
+    BaseOBObject record = AttributeTargetResolver.record(def.getTable(), recordId,
+        def.getClient().getId(), AttributeTargetResolver.readableOrganizations());
+    if (record == null) {
+      throw new OBException("The target record does not exist within the definition client and readable organizations");
+    }
+    Client valueClient = (Client) event.getCurrentState(entity.getProperty("client"));
+    Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
+    String recordClientId = ((BaseOBObject) record.get("client")).getId().toString();
+    if (valueClient == null || !recordClientId.equals(valueClient.getId())
+        || !recordClientId.equals(def.getClient().getId())) {
+      throw new OBException("The attribute value, definition and target record must belong to the same client");
     }
     if (valueOrganization == null
         || !java.util.Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
@@ -89,24 +96,22 @@ public class ProductAttributeValueEventHandler extends EntityPersistenceEventObs
       throw new OBException("The attribute value is outside the readable organizations");
     }
     if (update) {
-      rejectIfChanged((EntityUpdateEvent) event, entity.getProperty(ETGOProductAttrVal.PROPERTY_PRODUCT));
+    rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));
       rejectIfChanged((EntityUpdateEvent) event,
-          entity.getProperty(ETGOProductAttrVal.PROPERTY_ATTRIBUTEDEFINITION));
+          entity.getProperty("attributeDefinition"));
     }
-    fail(ProductAttributeRules.checkDefinitionTable(def.getTable().getDBTableName()));
     if (!def.isActive()) {
       throw new OBException("The attribute definition '" + def.getSearchKey() + "' is not active");
     }
-    if (!isScopedTo(def, product)) {
-      throw new OBException("The attribute '" + def.getSearchKey() + "' does not apply to the categorizer value of product "
-          + product.getSearchKey());
+    if (!isScopedTo(def, record)) {
+      throw new OBException("The attribute '" + def.getSearchKey() + "' does not apply to this record's categorizer value");
     }
-    fail(ProductAttributeRules.checkValueColumns(def.getDataType(),
-        (String) event.getCurrentState(entity.getProperty(ETGOProductAttrVal.PROPERTY_TEXTVALUE)),
-        (BigDecimal) event.getCurrentState(entity.getProperty(ETGOProductAttrVal.PROPERTY_NUMBERVALUE)),
-        (Date) event.getCurrentState(entity.getProperty(ETGOProductAttrVal.PROPERTY_DATEVALUE))));
-    if (ProductAttributeRules.TYPE_ENUM.equals(def.getDataType())) {
-      String optionValue = (String) event.getCurrentState(entity.getProperty(ETGOProductAttrVal.PROPERTY_TEXTVALUE));
+    fail(ConfigurableAttributeRules.checkValueColumns(def.getDataType(),
+        (String) event.getCurrentState(entity.getProperty("textValue")),
+        (BigDecimal) event.getCurrentState(entity.getProperty("numberValue")),
+        (Date) event.getCurrentState(entity.getProperty("dateValue"))));
+    if (ConfigurableAttributeRules.TYPE_ENUM.equals(def.getDataType())) {
+      String optionValue = (String) event.getCurrentState(entity.getProperty("textValue"));
       Query<Long> option = OBDal.getInstance().getSession().createQuery(
           "select count(o.id) from ETGO_Attr_Def_Option o where o.attributeDefinition.id = :definition"
               + " and o.value = :value and o.active = true and o.client.id = :client"
@@ -126,16 +131,23 @@ public class ProductAttributeValueEventHandler extends EntityPersistenceEventObs
   private static void rejectIfChanged(EntityUpdateEvent event, Property property) {
     Object before = event.getPreviousState(property);
     Object now = event.getCurrentState(property);
-    String beforeId = before == null ? null : ((BaseOBObject) before).getId().toString();
-    String nowId = now == null ? null : ((BaseOBObject) now).getId().toString();
+    String beforeId = idOf(before);
+    String nowId = idOf(now);
     if (beforeId != null && !beforeId.equals(nowId)) {
       throw new OBException("The " + property.getName() + " of an attribute value cannot be changed");
     }
   }
 
-  private static boolean isScopedTo(ETGOAttrDef def, Product product) {
+  private static String idOf(Object value) {
+    if (value instanceof BaseOBObject) {
+      return ((BaseOBObject) value).getId().toString();
+    }
+    return value == null ? null : String.valueOf(value);
+  }
+
+  private static boolean isScopedTo(ETGOAttrDef def, BaseOBObject record) {
     Query<Object[]> q = OBDal.getInstance().getSession().createQuery(
-        "select coalesce(c.categorizerValueID, c.productCategory.id), c.active from ETGO_AttrDefCategory c"
+        "select c.categorizerValueID, c.active from ETGO_AttrDefCategory c"
             + " where c.attributeDefinition.id = :d and c.client.id = c.attributeDefinition.client.id", Object[].class);
     q.setParameter("d", def.getId());
     q.setHibernateFlushMode(FlushMode.MANUAL);
@@ -147,7 +159,7 @@ public class ProductAttributeValueEventHandler extends EntityPersistenceEventObs
     if (categorizer == null) {
       return false;
     }
-    Object current = product.get(categorizer.getSourceProperty());
+    Object current = record.get(categorizer.getSourceProperty());
     String currentId = current instanceof BaseOBObject ? ((BaseOBObject) current).getId().toString() : null;
     if (currentId == null) {
       return false;

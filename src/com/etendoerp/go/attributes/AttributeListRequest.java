@@ -27,8 +27,8 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
-/** Parses and validates Product attribute filter/sort query parameters without accessing the DAL. */
-public final class ProductAttributeListRequest {
+/** Parses and validates attribute filter/sort query parameters without accessing the DAL. */
+public final class AttributeListRequest {
 
   static final String FILTERS = "attrFilters";
   static final String FILTER_DEF = "attrFilterDef";
@@ -40,7 +40,7 @@ public final class ProductAttributeListRequest {
   static final String SORT_DIR = "attrSortDir";
   private static final int MAX_FILTERS = 20;
 
-  /** A definition the caller has already checked (exists, active, targets Product, readable client). */
+  /** A definition the caller has already checked (exists, active, targets the current table, readable client). */
   public static final class Definition {
     private final String id;
     private final boolean number;
@@ -105,7 +105,7 @@ public final class ProductAttributeListRequest {
   private Definition sortDefinition;
   private boolean descending;
 
-  private ProductAttributeListRequest() { }
+  private AttributeListRequest() { }
 
   /** @return true when the request names any attribute filter or sort. */
   public static boolean applies(Map<String, String> params) {
@@ -113,9 +113,9 @@ public final class ProductAttributeListRequest {
         || params.containsKey(SORT_DEF));
   }
 
-  public static ProductAttributeListRequest parse(Map<String, String> params,
+  public static AttributeListRequest parse(Map<String, String> params,
       Function<String, Definition> definitions) {
-    ProductAttributeListRequest request = new ProductAttributeListRequest();
+    AttributeListRequest request = new AttributeListRequest();
     if (params.containsKey(FILTERS)) {
       request.parseArray(params.get(FILTERS), definitions);
     } else if (params.containsKey(FILTER_DEF)) {

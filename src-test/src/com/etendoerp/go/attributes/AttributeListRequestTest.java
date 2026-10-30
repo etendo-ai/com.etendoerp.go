@@ -34,20 +34,20 @@ import org.junit.Test;
  * Parsing and shape checks of the attribute part of a Product list request, and the HQL built from it (ETP-5977, H9).
  * Pure: definitions come from a stub, nothing touches the database or the session.
  *
- * @covers com.etendoerp.go.attributes.ProductAttributeListRequest
- * @covers com.etendoerp.go.attributes.ProductAttributeListHql
+ * @covers com.etendoerp.go.attributes.AttributeListRequest
+ * @covers com.etendoerp.go.attributes.AttributeListHql
  */
-public class ProductAttributeListRequestTest {
+public class AttributeListRequestTest {
 
   private static final String NUM = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
   private static final String TXT = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
-  private static ProductAttributeListRequest.Definition stub(String id) {
+  private static AttributeListRequest.Definition stub(String id) {
     if (NUM.equals(id)) {
-      return new ProductAttributeListRequest.Definition(NUM, true);
+      return new AttributeListRequest.Definition(NUM, true);
     }
     if (TXT.equals(id)) {
-      return new ProductAttributeListRequest.Definition(TXT, false);
+      return new AttributeListRequest.Definition(TXT, false);
     }
     throw new IllegalArgumentException("unknown definition");
   }
@@ -60,8 +60,8 @@ public class ProductAttributeListRequestTest {
     return m;
   }
 
-  private static ProductAttributeListRequest parse(String... kv) {
-    return ProductAttributeListRequest.parse(params(kv), ProductAttributeListRequestTest::stub);
+  private static AttributeListRequest parse(String... kv) {
+    return AttributeListRequest.parse(params(kv), AttributeListRequestTest::stub);
   }
 
   private static void assertInvalid(String expected, String... kv) {
@@ -75,15 +75,15 @@ public class ProductAttributeListRequestTest {
 
   @Test
   public void aRequestWithoutAttributeParametersIsNotTouched() {
-    assertFalse(ProductAttributeListRequest.applies(null));
-    assertFalse(ProductAttributeListRequest.applies(params("_startRow", "0", "_sortBy", "name")));
-    assertTrue(ProductAttributeListRequest.applies(params("attrSortDef", NUM)));
-    assertTrue(ProductAttributeListRequest.applies(params("attrFilterDef", NUM)));
+    assertFalse(AttributeListRequest.applies(null));
+    assertFalse(AttributeListRequest.applies(params("_startRow", "0", "_sortBy", "name")));
+    assertTrue(AttributeListRequest.applies(params("attrSortDef", NUM)));
+    assertTrue(AttributeListRequest.applies(params("attrFilterDef", NUM)));
   }
 
   @Test
   public void aNumericRangeIsParsedToDecimals() {
-    ProductAttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "100", "attrFilterMax", "110.5");
+    AttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "100", "attrFilterMax", "110.5");
     assertEquals(new BigDecimal("100"), r.getMin());
     assertEquals(new BigDecimal("110.5"), r.getMax());
     assertNull(r.getPrefix());
@@ -122,9 +122,9 @@ public class ProductAttributeListRequestTest {
 
   @Test
   public void everyRequestValueIsABindParameterNotHql() {
-    ProductAttributeListRequest r = parse("attrFilterDef", TXT, "attrFilterPrefix", "x' or '1'='1", "attrSortDef", NUM,
+    AttributeListRequest r = parse("attrFilterDef", TXT, "attrFilterPrefix", "x' or '1'='1", "attrSortDef", NUM,
         "attrSortDir", "desc");
-    ProductAttributeListHql hql = ProductAttributeListHql.build(r, "e.x = 1", List.of("C"), List.of("O"));
+    AttributeListHql hql = AttributeListHql.build(r, "Product", "e.x = 1", List.of("C"), List.of("O"));
     assertFalse(hql.getIdsHql(), hql.getIdsHql().contains("x' or"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("f.textValue like :fprefix escape '!'"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("v.attributeDefinition.id = :sortDef"));
@@ -135,18 +135,19 @@ public class ProductAttributeListRequestTest {
 
   @Test
   public void theCountQueryHasTheFilterButNeitherJoinNorOrder() {
-    ProductAttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "1", "attrSortDef", NUM);
-    ProductAttributeListHql hql = ProductAttributeListHql.build(r, null, List.of("C"), List.of("O"));
+    AttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "1", "attrSortDef", NUM);
+    AttributeListHql hql = AttributeListHql.build(r, "BusinessPartner", null, List.of("C"), List.of("O"));
     assertTrue(hql.getCountHql(), hql.getCountHql().startsWith("select count(e.id) from Product e where "));
     assertTrue(hql.getCountHql(), hql.getCountHql().contains("f.numberValue >= :fmin"));
     assertFalse(hql.getCountHql(), hql.getCountHql().contains("left join"));
     assertFalse(hql.getCountHql(), hql.getCountHql().contains("order by"));
     assertFalse(hql.getCountBinds().containsKey("sortDef"));
+    assertTrue(hql.getCountHql(), hql.getCountHql().contains("from BusinessPartner e"));
   }
 
   @Test
   public void sessionTenantFiltersAndTheReadPredicateAreAlwaysApplied() {
-    ProductAttributeListHql hql = ProductAttributeListHql.build(parse("attrSortDef", NUM), "e.y = 2", List.of("C"),
+    AttributeListHql hql = AttributeListHql.build(parse("attrSortDef", NUM), "BusinessPartner", "e.y = 2", List.of("C"),
         List.of("O"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("e.client.id in (:clients) and e.organization.id in (:orgs)"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("(e.y = 2)"));
@@ -154,6 +155,6 @@ public class ProductAttributeListRequestTest {
 
   @Test
   public void likeWildcardsInAPrefixAreEscaped() {
-    assertEquals("a!%b!_c!!", ProductAttributeListHql.escapeLike("a%b_c!"));
+    assertEquals("a!%b!_c!!", AttributeListHql.escapeLike("a%b_c!"));
   }
 }

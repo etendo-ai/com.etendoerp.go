@@ -26,18 +26,18 @@ import java.util.Map;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * Builds the HQL of the attribute-aware Product list (ETP-5977, H9) from a parsed
- * {@link ProductAttributeListRequest}. Pure: no session, no request. Every request value is a bind parameter; the only
+ * Builds the HQL of an attribute-aware NEO entity list (ETP-5977, H9) from a parsed
+ * {@link AttributeListRequest}. Pure: no session, no request. Every request value is a bind parameter; the only
  * text spliced into the HQL is the server-built read predicate passed in by the caller.
  */
-public final class ProductAttributeListHql {
+public final class AttributeListHql {
 
   private final String idsHql;
   private final String countHql;
   private final Map<String, Object> idsBinds;
   private final Map<String, Object> countBinds;
 
-  private ProductAttributeListHql(String idsHql, String countHql, Map<String, Object> idsBinds,
+  private AttributeListHql(String idsHql, String countHql, Map<String, Object> idsBinds,
       Map<String, Object> countBinds) {
     this.idsHql = idsHql;
     this.countHql = countHql;
@@ -51,8 +51,8 @@ public final class ProductAttributeListHql {
    * @param clients       the readable client ids of the session
    * @param orgs          the readable organization ids of the session
    */
-  public static ProductAttributeListHql build(ProductAttributeListRequest request, String readPredicate,
-      Collection<String> clients, Collection<String> orgs) {
+  public static AttributeListHql build(AttributeListRequest request, String targetEntityName,
+      String readPredicate, Collection<String> clients, Collection<String> orgs) {
     Map<String, Object> binds = new HashMap<>();
     List<String> where = new ArrayList<>();
     where.add("e.client.id in (:clients)");
@@ -63,7 +63,7 @@ public final class ProductAttributeListHql {
       where.add("(" + readPredicate + ")");
     }
     int filterIndex = 0;
-    for (ProductAttributeListRequest.Filter filter : request.getFilters()) {
+    for (AttributeListRequest.Filter filter : request.getFilters()) {
       where.add(filter(filter, filterIndex++, binds));
     }
     String whereClause = String.join(" and ", where);
@@ -72,20 +72,21 @@ public final class ProductAttributeListHql {
     String join = "";
     String order = " order by e.id";
     if (request.getSortDefinition() != null) {
-      ProductAttributeListRequest.Definition sortDefinition = request.getSortDefinition();
-      join = " left join e.eTGOProductAttrValList v with v.attributeDefinition.id = :sortDef and "
+      AttributeListRequest.Definition sortDefinition = request.getSortDefinition();
+      join = " left join ETGO_Attr_Record_Value v with v.recordId = e.id and v.attributeDefinition.id = :sortDef"
+          + " and v.client.id = e.client.id and v.organization.id in (:orgs) and "
           + scopePredicate(sortDefinition, "e", "sortScopeDef", binds);
       binds.put("sortDef", request.getSortDefinition().getId());
       String column = request.getSortDefinition().isNumber() ? "v.numberValue"
           : request.getSortDefinition().isDate() ? "v.dateValue" : "v.textValue";
       order = " order by " + column + (request.isDescending() ? " desc" : " asc") + " nulls last, e.id";
     }
-    return new ProductAttributeListHql("select e.id from Product e" + join + " where " + whereClause + order,
-        "select count(e.id) from Product e where " + whereClause, binds, countBinds);
+    return new AttributeListHql("select e.id from " + targetEntityName + " e" + join + " where " + whereClause + order,
+        "select count(e.id) from " + targetEntityName + " e where " + whereClause, binds, countBinds);
   }
 
-  private static String filter(ProductAttributeListRequest.Filter filter, int index, Map<String, Object> binds) {
-    ProductAttributeListRequest.Definition definition = filter.getDefinition();
+  private static String filter(AttributeListRequest.Filter filter, int index, Map<String, Object> binds) {
+    AttributeListRequest.Definition definition = filter.getDefinition();
     String suffix = String.valueOf(index);
     String definitionBind = "filterDef" + suffix;
     binds.put(definitionBind, definition.getId());
@@ -119,12 +120,13 @@ public final class ProductAttributeListHql {
       binds.put("feq" + suffix, value);
     }
     String alias = "f" + suffix;
-    return "exists (select 1 from ETGO_ProductAttrVal " + alias + " where " + alias + ".product = e and "
+    return "exists (select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
+        + " and " + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:orgs) and "
         + alias + ".attributeDefinition.id = :" + definitionBind + " and " + String.join(" and ", cond) + ") and "
         + scopePredicate(definition, "e", "filterScopeDef" + suffix, binds);
   }
 
-  private static String scopePredicate(ProductAttributeListRequest.Definition definition, String rowAlias,
+  private static String scopePredicate(AttributeListRequest.Definition definition, String rowAlias,
       String definitionBind, Map<String, Object> binds) {
     binds.put(definitionBind, definition.getId());
     String scopeBase = "select 1 from ETGO_AttrDefCategory s where s.attributeDefinition.id = :"
@@ -135,7 +137,7 @@ public final class ProductAttributeListHql {
       return noScopes;
     }
     String matchingScope = "exists (" + scopeBase + " and s.active = true"
-        + " and coalesce(s.categorizerValueID, s.productCategory.id) = "
+        + " and s.categorizerValueID = "
         + rowAlias + "." + definition.getCategorizerProperty() + ".id)";
     return "(" + noScopes + " or " + matchingScope + ")";
   }

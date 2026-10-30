@@ -20,11 +20,8 @@ package com.etendoerp.go.attributes;
 import java.math.BigDecimal;
 import java.util.Date;
 
-/**
- * Pure rules for configurable product attributes (ETP-5977 POC). Kept free of DAL so each rule has a
- * plain unit test; the event handlers only gather the facts and call these methods.
- */
-public final class ProductAttributeRules {
+/** Pure type rules for table-scoped configurable attributes. */
+public final class ConfigurableAttributeRules {
 
   /** Data type code for a text attribute. */
   public static final String TYPE_TEXT = "T";
@@ -34,10 +31,7 @@ public final class ProductAttributeRules {
   public static final String TYPE_DATE = "D";
   /** Data type code for an enumeration attribute. */
   public static final String TYPE_ENUM = "L";
-  /** AD table the pilot supports. */
-  public static final String PRODUCT_TABLE_NAME = "M_Product";
-
-  private ProductAttributeRules() {
+  private ConfigurableAttributeRules() {
   }
 
   /** @return true for the data types currently stored by the pilot. */
@@ -50,12 +44,6 @@ public final class ProductAttributeRules {
   public static String checkDefinitionType(String dataType) {
     return isSupportedType(dataType) ? null
         : "Attribute data type '" + dataType + "' is not supported yet (supported: T, N, D, L)";
-  }
-
-  /** @return an error message, or null when the definition targets the pilot entity. */
-  public static String checkDefinitionTable(String tableName) {
-    return PRODUCT_TABLE_NAME.equalsIgnoreCase(tableName) ? null
-        : "Attribute definitions only support " + PRODUCT_TABLE_NAME + " in this version, not " + tableName;
   }
 
   /**

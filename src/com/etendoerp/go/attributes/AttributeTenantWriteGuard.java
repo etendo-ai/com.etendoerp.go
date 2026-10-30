@@ -34,7 +34,6 @@ import org.openbravo.dal.core.OBContext;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
-import com.etendoerp.go.schemaforge.data.ETGOProductAttrVal;
 
 /**
  * Tenant ownership on update and delete for the configurable-attribute entities (ETP-5977, H3).
@@ -57,7 +56,7 @@ public class AttributeTenantWriteGuard extends EntityPersistenceEventObserver {
     if (entities == null) {
       ModelProvider mp = ModelProvider.getInstance();
       entities = new Entity[] { mp.getEntity(ETGOAttrDef.ENTITY_NAME), mp.getEntity(ETGOAttrDefCategory.ENTITY_NAME),
-          mp.getEntity(ETGOAttrDefOption.ENTITY_NAME), mp.getEntity(ETGOProductAttrVal.ENTITY_NAME) };
+          mp.getEntity(ETGOAttrDefOption.ENTITY_NAME), mp.getEntity("ETGO_Attr_Record_Value") };
     }
     return entities;
   }
