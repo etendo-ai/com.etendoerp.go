@@ -77,6 +77,8 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
       for (SFEntity candidate : candidates.list()) {
         if (candidate.getADTab() == null || candidate.getADTab().getTable() == null
             || candidate.getETGOSFSpec() == null || candidate.getETGOSFSpec().getADWindow() == null
+            || StringUtils.isBlank(candidate.getName())
+            || StringUtils.isBlank(candidate.getETGOSFSpec().getName())
             || !NeoAccessHelper.hasWindowAccess(candidate.getETGOSFSpec().getADWindow().getId(), "GET")) {
           continue;
         }
@@ -93,13 +95,18 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
         SFEntity entity = target.getValue();
         Table table = entity.getADTab().getTable();
         Entity dalEntity = AttributeTargetResolver.entity(table);
+        String tableName = StringUtils.firstNonBlank(table.getDBTableName(), dalEntity.getTableName(),
+            dalEntity.getName(), table.getId());
+        String label = StringUtils.firstNonBlank(table.getName(), dalEntity.getName(), tableName);
+        String specName = entity.getETGOSFSpec().getName();
+        String entityName = StringUtils.firstNonBlank(entity.getName(), dalEntity.getName());
         JSONObject row = new JSONObject();
         row.put("tableId", table.getId());
-        row.put("tableName", table.getDBTableName());
-        row.put("label", table.getName());
-        row.put("spec", entity.getETGOSFSpec().getName());
-        row.put("entity", entity.getName());
-        row.put("url", "/sws/neo/" + entity.getETGOSFSpec().getName() + "/" + entity.getName());
+        row.put("tableName", tableName);
+        row.put("label", label);
+        row.put("spec", specName);
+        row.put("entity", entityName);
+        row.put("url", "/sws/neo/" + specName + "/" + entityName);
         row.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
             .findIdentifierProperty(dalEntity));
         AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(table);
