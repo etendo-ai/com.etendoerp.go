@@ -352,7 +352,13 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
       SupportIntegrationClient.createAdkSession(userId, conv.getId(), locale, userEmail, ctx.clientId,
           environment);
-      String aiReplyText = SupportIntegrationClient.sendToAdk(userId, conv.getId(), firstMessage, attachments);
+      // App context for ValerIA (see SupportAppContext): screen/record/actions/errors from the
+      // front plus server-side account facts, prepended to the text as a delimited block.
+      String contextBlock = SupportAppContext.buildBlock(
+          body.optJSONObject(SupportAppContext.FIELD_CONTEXT),
+          SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId, environment, locale));
+      String aiReplyText = SupportIntegrationClient.sendToAdk(userId, conv.getId(),
+          contextBlock + SupportAppContext.scrubUserText(firstMessage), attachments);
       if (aiReplyText == null) aiReplyText = AI_STUB_REPLY;
 
       Date aiNow = new Date();
@@ -493,7 +499,16 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       // the ADK via the reliable text-marker channel, since stateDelta can't be trusted for this
       // field either (see HUMAN_TAKEOVER_SYNC_MARKER's javadoc). Idempotent when it was already
       // false, so it's safe to prepend on every turn rather than only right after a reset.
-      String textForAdk = HUMAN_TAKEOVER_SYNC_MARKER + text;
+      // App context block (see SupportAppContext) goes AFTER every VALERIA_* marker and right
+      // before the user's text: the ADK strips the markers first (each anchored at the start),
+      // then the context block. The user's own text is scrubbed of the block delimiters.
+      String contextBlock = SupportAppContext.buildBlock(
+          body.optJSONObject(SupportAppContext.FIELD_CONTEXT),
+          SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId,
+              SupportIntegrationClient.resolveEnvironment(request.getServerName()),
+              body.optString("locale", null)));
+      String textForAdk = HUMAN_TAKEOVER_SYNC_MARKER + contextBlock
+          + SupportAppContext.scrubUserText(text);
       // Conversation was reopened and no new ticket has been created yet (the ADK's own session
       // state still has the OLD, already-resolved ticket key cached — it has no idea the DB-side
       // link was cleared). Reset ALL of the ticket-lifecycle state via the text marker (not

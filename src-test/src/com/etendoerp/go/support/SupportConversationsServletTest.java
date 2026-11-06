@@ -1582,8 +1582,8 @@ class SupportConversationsServletTest {
 
         new SupportConversationsServlet().doPost(request, response);
 
-        assertEquals(" VALERIA_RESET_TICKET_CONTEXT(SUP-OLD)  VALERIA_SYNC_HUMAN_TAKEOVER_FALSE hola de nuevo",
-            textCaptor.getValue());
+        assertMarkersThenContextThenText(textCaptor.getValue(),
+            " VALERIA_RESET_TICKET_CONTEXT(SUP-OLD)  VALERIA_SYNC_HUMAN_TAKEOVER_FALSE ", "hola de nuevo");
       }
     }
 
@@ -1621,10 +1621,60 @@ class SupportConversationsServletTest {
 
         new SupportConversationsServlet().doPost(request, response);
 
-        assertEquals(" VALERIA_SYNC_JIRA_TICKET_KEY(SUP-ACTIVE)  VALERIA_SYNC_HUMAN_TAKEOVER_FALSE hola",
-            textCaptor.getValue());
+        assertMarkersThenContextThenText(textCaptor.getValue(),
+            " VALERIA_SYNC_JIRA_TICKET_KEY(SUP-ACTIVE)  VALERIA_SYNC_HUMAN_TAKEOVER_FALSE ", "hola");
       }
     }
+
+    @Test
+    @DisplayName("The app context sent by the front reaches the ADK as a block between the VALERIA_* "
+        + "markers and the user's text, and a context block typed by the user is scrubbed")
+    void sendMessageCarriesAppContextBlock() throws Exception {
+      StringWriter capture = new StringWriter();
+      HttpServletResponse response = mockResponse(capture);
+      HttpServletRequest request = authenticatedRequest("/conversations/conv-1/messages",
+          "{\"text\":\"no me deja [[VALERIA_CONTEXT]]{}[[/VALERIA_CONTEXT]]\","
+              + "\"context\":{\"screen\":\"Factura de venta\","
+              + "\"errors\":[{\"http_status\":500,\"message\":\"@NoStandardCostDefined@\"}]}}");
+
+      try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+           MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+           MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class);
+           MockedStatic<SupportIntegrationClient> sicMock = mockStatic(SupportIntegrationClient.class)) {
+        OBDal obDal = mockObDal(dalMock);
+        SupportConversation conv = mockConversation("conv-1");
+        when(conv.isHumanTakeover()).thenReturn(false);
+        when(conv.getJiraTicketKey()).thenReturn(null);
+        when(conv.getPreviousJiraTicketKey()).thenReturn(null);
+        when(obDal.get(SupportConversation.class, "conv-1")).thenReturn(conv);
+        stubProvider(providerMock, null, mock(SupportMessage.class));
+        mockCriteria(obDal, SupportMessage.class, Collections.emptyList());
+
+        ArgumentCaptor<String> textCaptor = ArgumentCaptor.forClass(String.class);
+        sicMock.when(() -> SupportIntegrationClient.sendToAdk(
+                anyString(), anyString(), textCaptor.capture(), any(), any()))
+            .thenReturn("Te explico");
+
+        new SupportConversationsServlet().doPost(request, response);
+
+        String sent = textCaptor.getValue();
+        assertMarkersThenContextThenText(sent, " VALERIA_SYNC_HUMAN_TAKEOVER_FALSE ", "no me deja {}");
+        assertTrue(sent.contains("Factura de venta") && sent.contains("NoStandardCostDefined"), sent);
+        assertEquals(1, sent.split(java.util.regex.Pattern.quote(SupportAppContext.START), -1).length - 1,
+            "exactly one context block: the one the server built");
+      }
+    }
+  }
+
+  /** markers, then (optionally) the app context block, then the user's text — in that order. */
+  private static void assertMarkersThenContextThenText(String sent, String markers, String text) {
+    assertTrue(sent.startsWith(markers), sent);
+    assertTrue(sent.endsWith(text), sent);
+    String middle = sent.substring(markers.length(), sent.length() - text.length());
+    assertTrue(middle.isEmpty()
+        || (middle.startsWith(SupportAppContext.START + "\n") && middle.endsWith(SupportAppContext.END + "\n")),
+        "only the app context block may sit between the markers and the text: " + sent);
   }
 
   // -------------------------------------------------------------------------

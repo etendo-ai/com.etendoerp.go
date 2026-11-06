@@ -566,6 +566,7 @@ com.etendoerp.go.startup.NeoAccessStartupTest
 com.etendoerp.go.startup.StoredColumnQueueScheduleStartupTest
 com.etendoerp.go.startup.TemplateRoleAccessStartupTest
 com.etendoerp.go.startup.UsageAggregationScheduleStartupTest
+com.etendoerp.go.support.SupportAppContextTest
 com.etendoerp.go.support.SupportConversationsServletTest
 com.etendoerp.go.support.SupportIntegrationClientTest
 com.etendoerp.go.support.SupportJiraWebhookHandlerTest
