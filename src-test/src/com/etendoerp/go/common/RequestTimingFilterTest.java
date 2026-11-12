@@ -18,11 +18,17 @@
 package com.etendoerp.go.common;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -35,6 +41,8 @@ import javax.servlet.ServletResponse;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.ThreadContext;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -69,7 +77,7 @@ class RequestTimingFilterTest {
   private FilterChain chain;
 
   @Test
-  @DisplayName("Always delegates and never touches the request or response (clobbers nothing)")
+  @DisplayName("Always delegates; the response only gets the request id header (clobbers nothing)")
   void passesThroughUnchangedAndDoesNotTouchResponse() throws Exception {
     RequestTimingFilter filter = new RequestTimingFilter(NEVER_SLOW);
 
@@ -80,7 +88,8 @@ class RequestTimingFilterTest {
     // A fast request is never inspected and the response is never written to.
     verify(httpRequest, never()).getMethod();
     verify(httpRequest, never()).getRequestURI();
-    verifyNoInteractions(httpResponse);
+    verify(httpResponse).setHeader(eq("X-Request-Id"), anyString());
+    verifyNoMoreInteractions(httpResponse);
   }
 
   @Test
@@ -97,8 +106,9 @@ class RequestTimingFilterTest {
     // The slow branch builds the log line from the method and URI.
     verify(httpRequest).getMethod();
     verify(httpRequest).getRequestURI();
-    // Even when reporting, the response is left untouched.
-    verifyNoInteractions(httpResponse);
+    // Even when reporting, the response only gets the request id header.
+    verify(httpResponse).setHeader(eq("X-Request-Id"), anyString());
+    verifyNoMoreInteractions(httpResponse);
   }
 
   @Test
@@ -164,5 +174,60 @@ class RequestTimingFilterTest {
 
     verify(chain, times(1)).doFilter(httpRequest, httpResponse);
     verify(httpRequest, never()).getMethod();
+  }
+
+  // --- request id (ValerIA capa 2) ------------------------------------------------------------
+
+  @AfterEach
+  void clearThreadContext() {
+    ThreadContext.clearMap();
+  }
+
+  @Test
+  @DisplayName("The front's X-Request-Id is used, logged during the request and echoed back")
+  void frontRequestIdIsUsedDuringTheRequestAndEchoed() throws Exception {
+    when(httpRequest.getHeader("X-Request-Id")).thenReturn("3f2a9c1e-7b4d-4e8a-9f10-1234567890ab");
+    String[] seen = new String[1];
+    org.mockito.Mockito.doAnswer(inv -> {
+      seen[0] = ThreadContext.get("rid");
+      return null;
+    }).when(chain).doFilter(httpRequest, httpResponse);
+
+    new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+    assertEquals("3f2a9c1e-7b4d-4e8a-9f10-1234567890ab", seen[0]);
+    verify(httpResponse).setHeader("X-Request-Id", "3f2a9c1e-7b4d-4e8a-9f10-1234567890ab");
+    // Pooled threads: nothing left behind for the next request.
+    assertNull(ThreadContext.get("rid"));
+  }
+
+  @Test
+  @DisplayName("A malformed front id is ignored in favour of the ALB trace root")
+  void malformedIdFallsBackToAlbTraceRoot() {
+    when(httpRequest.getHeader("X-Request-Id")).thenReturn("bad id\nwith newline");
+    when(httpRequest.getHeader("X-Amzn-Trace-Id"))
+        .thenReturn("Self=1-abc;Root=1-67891233-abcdef012345678912345678;Parent=x");
+
+    assertEquals("1-67891233-abcdef012345678912345678",
+        RequestTimingFilter.resolveRequestId(httpRequest));
+  }
+
+  @Test
+  @DisplayName("Without any header a fresh UUID is generated")
+  void noHeaderGeneratesUuid() {
+    String id = RequestTimingFilter.resolveRequestId(httpRequest);
+
+    assertTrue(id.matches("[0-9a-f-]{36}"), id);
+  }
+
+  @Test
+  @DisplayName("A nested pass (forward/include) restores the outer request id")
+  void nestedPassRestoresOuterId() throws Exception {
+    ThreadContext.put("rid", "outer-request-id");
+    when(httpRequest.getHeader("X-Request-Id")).thenReturn("inner-request-id");
+
+    new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+    assertEquals("outer-request-id", ThreadContext.get("rid"));
   }
 }
