@@ -13903,8 +13903,47 @@ How:
   not below it). Without a sent discount the stored one is reset to 0: it was the previous
   product's.
 
-Known gap: on invoice lines, an update can persist a `lineNetAmount` of 0 or keep a stale
-`grossAmount` (any update, not only a product change; ETP-6477).
+##### Invoice-line amounts on every update (ETP-6477)
+
+An update of a sales or purchase invoice line used to store a `lineNetAmount` of 0 or keep a stale
+`grossAmount`, on any update, not only a product change (2 × 0.83 patched to quantity 3: net 0,
+gross 1.66 instead of 2.49 / 2.49). Two causes, one per channel, both fixed in
+`InvoiceLineAmountSupport` (called by `SalesInvoiceLineHandler` and `PurchaseInvoiceLineHandler`;
+nothing changed in shared code):
+
+- **REST: the derivation after the pre-hook saw a sparse body.** `deriveAmountsOnUpdate` derives
+  the net, gross and tax base over the stored line overlaid with the patch, but they are read-only,
+  so `filterWriteRequest` drops them and `NeoCommercialLinePolicy.injectCommercialAmounts` derives
+  them again over the body alone. A quantity-only patch had no price there (net 0, old gross); a
+  price, discount or tax patch had no quantity (net and gross unchanged). Now
+  `completeAmountInputsOnUpdate` carries into the body the stored quantity, `unitPrice`,
+  `grossUnitPrice` and tax it lacks, as ETP-6012 does for order lines
+  (`StoredLine.carryAmountInputsInto`). On a product change only the quantity is carried
+  (`carryQuantityInto`, ETP-6107): the stored price and tax are the previous product's, and the
+  re-fire brings the new tax. A body with a `unitPrice` does not get the stored `grossUnitPrice`
+  (it would be stale). On a tax-included price list the carried `grossUnitPrice` is the input, so
+  a tax-only patch keeps the gross (`grossUnitPrice × quantity`); not measured live, the tenant used
+  has no tax-included list. The carried values equal the stored ones, so the re-fire fires nothing for
+  them (see *The callout re-fire* above).
+- **MCP: a 0 from the re-fire was taken as the caller's amount.** MCP re-fires before the pre-hook,
+  and the product callout's chained `SL_Invoice_Amt` publishes `inplinenetamt` and `inptaxbaseamt`
+  computed from the selector's price, which is 0 on invoice lines. `deriveAmountsOnUpdate` kept any
+  amount in the body as sent, so a product change stored net 0 next to the right gross. A 0
+  `lineNetAmount`, `grossAmount` or `taxableAmount` on an update is now server-derived and derived
+  again, as `dropZeroGrossOnUpdate` does on order lines. A non-zero amount in the body is still
+  kept.
+
+Measured on the local F&B tenant (US organization), REST and MCP, sales and purchase, each patch
+compared with a line created directly with the same final data: `lineNetAmount` and `grossAmount`
+match for quantity, price, discount, tax, product, and product + price.
+
+Known gap (not fixed here): on REST, a quantity, price or discount update still leaves
+`TaxBaseAmt` (`taxableAmount`) at its previous value; MCP stores the new net. It is read-only, so
+`filterWriteRequest` drops the value the pre-hook writes, and the callout re-fire does not replace
+it. `C_INVOICELINE_TRG2` passes it to `C_INVOICELINETAX_INSERT` only as the alternate tax base, so
+the invoice's taxes and totals, which come from `LineNetAmt`, are right. The REST create path has its own
+cases: a line created with a 10 % discount stored 1.50 for a net of 1.49, and one created with an
+explicit tax stored 0.
 
 ##### Where a caller's value is replaced
 
