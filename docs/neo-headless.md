@@ -13937,7 +13937,7 @@ Measured on the local F&B tenant (US organization), REST and MCP, sales and purc
 compared with a line created directly with the same final data: `lineNetAmount` and `grossAmount`
 match for quantity, price, discount, tax, product, and product + price.
 
-Known gap (not fixed here): on REST, a quantity, price or discount update still leaves
+Known gap (not fixed here, ETP-6481): on REST, a quantity, price or discount update still leaves
 `TaxBaseAmt` (`taxableAmount`) at its previous value; MCP stores the new net. It is read-only, so
 `filterWriteRequest` drops the value the pre-hook writes, and the callout re-fire does not replace
 it. `C_INVOICELINE_TRG2` passes it to `C_INVOICELINETAX_INSERT` only as the alternate tax base, so
