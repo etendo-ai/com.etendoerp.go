@@ -106,35 +106,6 @@ public class AccountingKpiTelemetryTest {
     AccountingKpiTelemetry.setTelemetryService(null);
     AccountingKpiTelemetry.resetStateForTests();
     AccountingKpiTelemetry.endRestRequest();
-    System.clearProperty(AccountingKpiTelemetry.PROP_INTERNAL_DOMAINS);
-  }
-
-  // ── isInternalDomain ─────────────────────────────────────────────────────────────────────────
-
-  @Test
-  public void isInternalDomainIsTrueForTheThreeDefaultDomains() {
-    assertTrue(AccountingKpiTelemetry.isInternalDomain("a@etendo.software"));
-    assertTrue(AccountingKpiTelemetry.isInternalDomain("a@etendo.ai"));
-    assertTrue(AccountingKpiTelemetry.isInternalDomain("  A@SmfConsulting.ES "));
-  }
-
-  @Test
-  public void isInternalDomainIsFalseForLookalikesAndBlanks() {
-    assertFalse(AccountingKpiTelemetry.isInternalDomain("a@notetendo.ai"));
-    assertFalse(AccountingKpiTelemetry.isInternalDomain("a@etendo.ai.evil.com"));
-    assertFalse(AccountingKpiTelemetry.isInternalDomain("etendo.ai@gmail.com"));
-    assertFalse(AccountingKpiTelemetry.isInternalDomain("no-at-sign"));
-    assertFalse(AccountingKpiTelemetry.isInternalDomain(""));
-    assertFalse(AccountingKpiTelemetry.isInternalDomain(null));
-  }
-
-  @Test
-  public void theSystemPropertyReplacesTheDefaultList() {
-    System.setProperty(AccountingKpiTelemetry.PROP_INTERNAL_DOMAINS, "corp.example, other.example");
-
-    assertTrue(AccountingKpiTelemetry.isInternalDomain("a@corp.example"));
-    assertTrue(AccountingKpiTelemetry.isInternalDomain("a@other.example"));
-    assertFalse(AccountingKpiTelemetry.isInternalDomain("a@etendo.ai"));
   }
 
   // ── Props and privacy ────────────────────────────────────────────────────────────────────────

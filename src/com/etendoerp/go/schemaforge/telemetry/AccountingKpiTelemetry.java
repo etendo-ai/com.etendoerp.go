@@ -75,10 +75,10 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  * outside a request (async batch worker, Etendo Classic, background posting) is seen on the
  * tenant's NEXT NEO write and carries that write's {@code source}/{@code operation}.</p>
  *
- * <p><b>{@code internal}</b> is {@code true} when the tenant owner's e-mail domain is in
- * {@value #PROP_INTERNAL_DOMAINS} (default {@value #DEFAULT_INTERNAL_DOMAINS}). The owner is the
- * earliest-created active user of the tenant with an e-mail. The address is read on the sender
- * thread, reduced to a boolean, cached per tenant, and never leaves the server.</p>
+ * <p><b>{@code internal}</b> is {@code true} when the tenant owner's e-mail domain is one of the
+ * configured internal domains — the rule and its per-tenant cache live in
+ * {@link NeoInternalTenant}. The address is read on the sender thread, reduced to a boolean, and
+ * never leaves the server.</p>
  *
  * <p>No personal data: only the tenant id as {@code account_id}.</p>
  *
@@ -120,9 +120,6 @@ public final class AccountingKpiTelemetry {
   static final String MARKER_FIRST_DOC = "ETGO_KpiFirstDocSent";
   static final String REVIEW_REQUIRED_ATTRIBUTE = "ETGO_CalendarReviewRequired";
 
-  static final String PROP_INTERNAL_DOMAINS = NeoInternalTenant.PROP_INTERNAL_DOMAINS;
-  static final String ENV_INTERNAL_DOMAINS = NeoInternalTenant.ENV_INTERNAL_DOMAINS;
-  static final String DEFAULT_INTERNAL_DOMAINS = NeoInternalTenant.DEFAULT_INTERNAL_DOMAINS;
 
   /**
    * The period-controlled document tables: every one has {@code Processed} and {@code Posted}
@@ -159,8 +156,6 @@ public final class AccountingKpiTelemetry {
   static final long PROBE_DELAY_SECONDS = 5L;
   private static volatile long probeDelayMillis = TimeUnit.SECONDS.toMillis(PROBE_DELAY_SECONDS);
   private static final java.util.concurrent.ScheduledThreadPoolExecutor DELAYER = buildDelayer();
-  /** The {@code internal} cache lives in {@link NeoInternalTenant} (shared since ETP-6365). */
-  static final long INTERNAL_FALSE_TTL_MS = NeoInternalTenant.INTERNAL_FALSE_TTL_MS;
   private static final String PROP_SOURCE = "source";
 
   private static final ThreadLocal<RestRequest> REST_REQUEST = new ThreadLocal<>();
@@ -546,10 +541,6 @@ public final class AccountingKpiTelemetry {
       log.debug("Accounting KPI telemetry: could not write marker {}: {}", attribute,
           e.getMessage());
     }
-  }
-
-  static boolean isInternalDomain(String email) {
-    return NeoInternalTenant.isInternalDomain(email);
   }
 
   private static Connection openConnection() throws SQLException {

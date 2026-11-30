@@ -41,17 +41,19 @@ import org.mockito.MockedStatic;
 import org.openbravo.database.ExternalConnectionPool;
 
 /**
- * Unit tests for the public entry {@link NeoInternalTenant#isInternal(String)}, the one a sender
+ * Unit tests for {@link NeoInternalTenant}: the domain rule ({@code isInternalDomain}, default
+ * list and system-property override) and the public entry
+ * {@link NeoInternalTenant#isInternal(String)}, the one a sender
  * thread calls with no connection of its own (the Currency Conversion KPI): it opens its own pool
  * connection only when the tenant's answer is not cached, answers {@code false} without a pool or
  * when the owner cannot be read — without caching that answer — and caches {@code false} for the
  * TTL and {@code true} forever.
  *
  * <p>A class of its own: {@code NeoInternalTenant} was extracted from
- * {@code AccountingKpiTelemetry}. {@code AccountingKpiTelemetryTest} keeps the domain rule and the
- * cases that go through that class's own connection; the TTL case moved here, against the entry
- * that owns the cache. Everything runs on the test thread, so the {@link ExternalConnectionPool}
- * static mock applies.
+ * {@code AccountingKpiTelemetry}. {@code AccountingKpiTelemetryTest} keeps the cases that go
+ * through that class's own connection; the domain rule ({@code isInternalDomain}) and the TTL case
+ * moved here, against the class that owns them. Everything runs on the test thread, so the
+ * {@link ExternalConnectionPool} static mock applies.
  *
  * @covers com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant
  */
@@ -71,6 +73,7 @@ public class NeoInternalTenantTest {
   public void tearDown() {
     poolStatic.close();
     NeoInternalTenant.resetForTests();
+    System.clearProperty(NeoInternalTenant.PROP_INTERNAL_DOMAINS);
   }
 
   @Test
@@ -139,6 +142,34 @@ public class NeoInternalTenantTest {
     until.put(CLIENT, 0L);
     assertTrue(NeoInternalTenant.isInternal(CLIENT));
     verify(internal, times(1)).getConnection();
+  }
+
+  // ── isInternalDomain (moved from AccountingKpiTelemetryTest) ───────────────────────────
+
+  @Test
+  public void isInternalDomainIsTrueForTheThreeDefaultDomains() {
+    assertTrue(NeoInternalTenant.isInternalDomain("a@etendo.software"));
+    assertTrue(NeoInternalTenant.isInternalDomain("a@etendo.ai"));
+    assertTrue(NeoInternalTenant.isInternalDomain("  A@SmfConsulting.ES "));
+  }
+
+  @Test
+  public void isInternalDomainIsFalseForLookalikesAndBlanks() {
+    assertFalse(NeoInternalTenant.isInternalDomain("a@notetendo.ai"));
+    assertFalse(NeoInternalTenant.isInternalDomain("a@etendo.ai.evil.com"));
+    assertFalse(NeoInternalTenant.isInternalDomain("etendo.ai@gmail.com"));
+    assertFalse(NeoInternalTenant.isInternalDomain("no-at-sign"));
+    assertFalse(NeoInternalTenant.isInternalDomain(""));
+    assertFalse(NeoInternalTenant.isInternalDomain(null));
+  }
+
+  @Test
+  public void theSystemPropertyReplacesTheDefaultList() {
+    System.setProperty(NeoInternalTenant.PROP_INTERNAL_DOMAINS, "corp.example, other.example");
+
+    assertTrue(NeoInternalTenant.isInternalDomain("a@corp.example"));
+    assertTrue(NeoInternalTenant.isInternalDomain("a@other.example"));
+    assertFalse(NeoInternalTenant.isInternalDomain("a@etendo.ai"));
   }
 
   /** A pool whose connection answers the owner query with {@code ownerEmail}. */
