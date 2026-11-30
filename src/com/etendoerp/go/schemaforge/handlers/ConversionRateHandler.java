@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -176,6 +177,20 @@ public class ConversionRateHandler extends AbstractNeoHandler {
   @Override
   public Map<String, NeoActionContract> actionContracts() {
     return ConversionRateFlagGate.declaredContracts(featureEnabled());
+  }
+
+  /**
+   * The currencies whose rate against {@code orgCurrencyId} is downloaded automatically: the
+   * "auto" set of {@code currentRates}, read by {@link ConversionRateStore#autoCurrencyIds}. Public
+   * so the Currency Conversion KPI ({@code CurrencyConversionKpiTelemetry}) classifies a currency
+   * exactly as this window does instead of repeating the rule (ETP-6365).
+   *
+   * @param clientId      the tenant
+   * @param orgCurrencyId the organization currency
+   * @return the ids of the automatic currencies; empty without the downloader module
+   */
+  public static Set<String> autoCurrencyIds(String clientId, String orgCurrencyId) {
+    return new ConversionRateStore().autoCurrencyIds(clientId, orgCurrencyId);
   }
 
   /** The {@code currency-conversion-v2} flag for the request user; a seam for unit tests. */

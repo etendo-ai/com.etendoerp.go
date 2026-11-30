@@ -240,7 +240,9 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
     AbstractOrderHeaderHandler.applyTotalDiscountBeforeComplete(context, totalDiscountService, true);
-    NeoResponse completionResponse = completeInvoiceIfNeeded(context);
+    // ETP-6365 KPI: backend_foreign_currency_invoice_completed, emitted by this customization.
+    NeoResponse completionResponse = CurrencyConversionKpiTelemetry.trackInvoiceCompletion(
+        context, () -> completeInvoiceIfNeeded(context));
     if (completionResponse != null) {
       return completionResponse;
     }
