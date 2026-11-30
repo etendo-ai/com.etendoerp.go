@@ -191,10 +191,11 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
                 + "counts toward the opening balance instead of the period activity (default: "
                 + "true)."),
         NeoReportParam.optional(PARAM_INCLUDE_CLOSING_ENTRIES, NeoReportParam.TYPE_BOOLEAN,
-            "Whether regularization (R) and closing (C) entries count as period movements, except "
-                + "those dated on or after dateTo (default: false, as in Classic: they are left "
-                + "out of the debit/credit columns and the closing balance is opening + debit - "
-                + "credit).")));
+            "Whether opening (O), regularization (R) and closing (C) entries inside the range "
+                + "count as period movements (R and C only when dated before dateTo). Default: "
+                + "false, as in Classic: they are left out of the debit/credit columns (an O "
+                + "entry on dateFrom still follows openingEntryAmount) and the closing balance "
+                + "is opening + debit - credit).")));
   }
 
   @Override
