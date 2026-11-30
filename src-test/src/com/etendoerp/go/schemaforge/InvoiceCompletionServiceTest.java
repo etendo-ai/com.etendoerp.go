@@ -26,6 +26,7 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -331,7 +332,9 @@ public class InvoiceCompletionServiceTest {
       InOrder order = Mockito.inOrder(dal, session, processInvoiceUtil);
       order.verify(dal).flush();
       order.verify(session).clear();
-      order.verify(dal).getConnection();
+      // every read of the invoice comes after the clear: the KPI status read (ETP-6365) and the
+      // Verifactu native UPDATE both take the connection
+      order.verify(dal, atLeastOnce()).getConnection();
       order.verify(processInvoiceUtil).process(
           eq("inv-stale-tax"), eq("CO"), eq(""), eq(""), eq(""), any(), any());
     }
