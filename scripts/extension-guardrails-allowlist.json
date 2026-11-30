@@ -83,8 +83,7 @@
     "WidgetRecentInvoicesHandler",
     "WidgetRevenueTrendHandler",
     "WidgetTopClientsHandler",
-    "YearAccountingHandler",
-    "YearCloseHandler"
+    "YearAccountingHandler"
   ],
   "qualifierReads": {
     "src/com/etendoerp/go/mcp/McpHookExecutor.java": 2,

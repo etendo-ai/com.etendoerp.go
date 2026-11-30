@@ -31,7 +31,6 @@ import static org.mockito.Mockito.when;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 
 import org.junit.Test;
@@ -41,14 +40,12 @@ import org.mockito.Mockito;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.security.OrganizationStructureProvider;
-import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.ad_actionButton.CreateRegFactAcct;
 import org.openbravo.erpCommon.ad_actionButton.DropRegFactAcct;
 import org.openbravo.erpCommon.utility.OBError;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.calendar.Calendar;
-import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.model.financialmgmt.calendar.Year;
 import org.openbravo.service.db.DalConnectionProvider;
 
@@ -63,6 +60,8 @@ import org.openbravo.service.db.DalConnectionProvider;
  * logic that creates real Fact_Acct/accounting entries, and this module has no established
  * safe-rollback convention for that (see Task 7's finding — the one existing {@code OBBaseTest}
  * in this module needs a manual {@code rollbackAndClose()} and is {@code @Ignore}d for flakiness).
+ *
+ * @covers com.etendoerp.go.schemaforge.YearCloseHandler
  */
 public class YearCloseHandlerTest {
 
@@ -82,137 +81,151 @@ public class YearCloseHandlerTest {
         .recordId(null).requestBody(body).build();
   }
 
-  private Period periodWithStatus(String openClose) {
-    Period period = mock(Period.class);
-    when(period.getOpenClose()).thenReturn(openClose);
-    return period;
-  }
+  /** Handler whose DB-touching steps are replaced by recorders; Classic's result is canned. */
+  private static class RecordingHandler extends YearCloseHandler {
+    final List<String> calls = new java.util.ArrayList<>();
+    List<String> snapshot = Arrays.asList("pc1", "pc2");
+    OBError createResult;
+    Exception createThrows;
+    OBError dropResult;
+    boolean revertSucceeds = true;
+    List<String> reopened;
 
-  @Test
-  public void rejectsCloseYearWhenAPeriodIsStillOpen() throws Exception {
-    YearCloseHandler handler = new YearCloseHandler();
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
-      ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
-      OBDal dal = mock(OBDal.class);
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
-
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      List<Period> periods = Arrays.asList(periodWithStatus("O"), periodWithStatus("C"));
-      when(criteria.list()).thenReturn(periods);
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_CLOSE_YEAR));
-
-      assertEquals(409, r.getHttpStatus());
-      assertTrue(r.getBody().getJSONObject("error").getString("message").toLowerCase()
-          .contains("period"));
+    @Override
+    List<String> openControlIds(Year year) {
+      calls.add("snapshot");
+      return snapshot;
     }
-  }
 
-  @Test
-  public void rejectsCloseYearWhenYearHasNoPeriods() throws Exception {
-    YearCloseHandler handler = new YearCloseHandler();
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
-      ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
-      OBDal dal = mock(OBDal.class);
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
-
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      when(criteria.list()).thenReturn(Collections.emptyList());
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_CLOSE_YEAR));
-
-      assertEquals(409, r.getHttpStatus());
+    @Override
+    void closeOpenPeriods(Year year, List<String> openControlIds) {
+      calls.add("closePeriods");
     }
-  }
 
-  @Test
-  public void closesYearWhenAllPeriodsAreClosedOrPermanentlyClosed() throws Exception {
-    OBError successResult = new OBError();
-    successResult.setType("Success");
-    successResult.setMessage("Success");
-
-    YearCloseHandler handler = new YearCloseHandler() {
-      @Override
-      OBError invokeCreateRegFactAcct(Year year) {
-        return successResult;
+    @Override
+    OBError invokeCreateRegFactAcct(Year year) throws Exception {
+      calls.add("classicClose");
+      if (createThrows != null) {
+        throw createThrows;
       }
-    };
+      return createResult;
+    }
 
+    @Override
+    OBError invokeDropRegFactAcct(Year year) {
+      calls.add("classicUndo");
+      return dropResult;
+    }
+
+    @Override
+    boolean reopenControls(Year year, List<String> controlIds) {
+      calls.add("reopen");
+      reopened = controlIds;
+      return revertSucceeds;
+    }
+
+    @Override
+    void normalizePeriodControls(Year year) {
+      calls.add("normalize");
+    }
+  }
+
+  private static OBError obError(String type, String message) {
+    OBError e = new OBError();
+    e.setType(type);
+    e.setMessage(message);
+    return e;
+  }
+
+  private NeoResponse run(YearCloseHandler handler, String action) {
     try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
       ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
       OBDal dal = mock(OBDal.class);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
-
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      List<Period> periods = Arrays.asList(periodWithStatus("C"), periodWithStatus("P"));
-      when(criteria.list()).thenReturn(periods);
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_CLOSE_YEAR));
-
-      assertEquals(200, r.getHttpStatus());
-      assertEquals("success", r.getBody().getString("status"));
+      when(dal.get(eq(Year.class), anyString())).thenReturn(mock(Year.class));
+      return handler.handle(buildContext(action));
     }
+  }
+
+  @Test
+  public void closeYearClosesOpenPeriodsBeforeClassicRuns() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Success", "Success");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(200, r.getHttpStatus());
+    assertEquals(Arrays.asList("snapshot", "closePeriods", "classicClose"), handler.calls);
+  }
+
+  @Test
+  public void closeYearIsNotRefusedWhenPeriodsAreOpen() throws Exception {
+    // Regression: the old guard read C_Period.OpenClose (a next-action flag) and returned 409.
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Success", "Success");
+
+    assertEquals(200, run(handler, YearCloseHandler.ACTION_CLOSE_YEAR).getHttpStatus());
+  }
+
+  @Test
+  public void classicErrorReopensExactlyTheSnapshotAndReturnsClassicMessage() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Error", "next period missing");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(400, r.getHttpStatus());
+    assertEquals("next period missing", r.getBody().getJSONObject("error").getString("message"));
+    assertEquals(Arrays.asList("pc1", "pc2"), handler.reopened);
+  }
+
+  @Test
+  public void classicExceptionReopensTheSnapshot() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createThrows = new IllegalStateException("boom");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(500, r.getHttpStatus());
+    assertEquals(Arrays.asList("pc1", "pc2"), handler.reopened);
+  }
+
+  @Test
+  public void failedRevertIsReportedInTheError() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.createResult = obError("Error", "not balanced");
+    handler.revertSucceeds = false;
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    String message = r.getBody().getJSONObject("error").getString("message");
+    assertTrue(message, message.startsWith("not balanced"));
+    assertTrue(message, message.contains("some periods stayed closed"));
+  }
+
+  @Test
+  public void undoCloseYearHasNoPeriodGuardAndResyncsOpenClose() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.dropResult = obError("Success", "Success");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_UNDO_CLOSE_YEAR);
+
+    assertEquals(200, r.getHttpStatus());
+    assertEquals(Arrays.asList("classicUndo", "normalize"), handler.calls);
   }
 
   @Test
   public void undoCloseYearTranslatesErrorResultTo400() throws Exception {
-    OBError errorResult = new OBError();
-    errorResult.setType("Error");
-    errorResult.setMessage("boom");
+    RecordingHandler handler = new RecordingHandler();
+    handler.dropResult = obError("Error", "boom");
 
-    YearCloseHandler handler = new YearCloseHandler() {
-      @Override
-      OBError invokeDropRegFactAcct(Year year) {
-        return errorResult;
-      }
-    };
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_UNDO_CLOSE_YEAR);
 
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
-      ctxMock.when(OBContext::setAdminMode).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
-
-      OBDal dal = mock(OBDal.class);
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
-
-      Year year = mock(Year.class);
-      when(dal.get(eq(Year.class), anyString())).thenReturn(year);
-
-      OBCriteria<Period> criteria = mock(OBCriteria.class);
-      when(dal.createCriteria(Period.class)).thenReturn(criteria);
-      when(criteria.add(any())).thenReturn(criteria);
-      List<Period> periods = Collections.singletonList(periodWithStatus("P"));
-      when(criteria.list()).thenReturn(periods);
-
-      NeoResponse r = handler.handle(buildContext(YearCloseHandler.ACTION_UNDO_CLOSE_YEAR));
-
-      assertEquals(400, r.getHttpStatus());
-      assertEquals("boom", r.getBody().getJSONObject("error").getString("message"));
-    }
+    assertEquals(400, r.getHttpStatus());
+    assertEquals("boom", r.getBody().getJSONObject("error").getString("message"));
+    assertEquals(Arrays.asList("classicUndo"), handler.calls);
   }
 
   @Test

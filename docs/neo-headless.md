@@ -9727,7 +9727,7 @@ Then set `JAVA_QUALIFIER = 'myCustomHandler'` on the corresponding ETGO_SF_Entit
 
 **Advanced pattern — legacy `ad_actionButton` servlets with no `CallProcess` path:** most custom
 handlers either call `CallProcess` (stored-procedure AD Processes) or run their own HQL query.
-`YearCloseHandler` (`calendar` spec, `JAVA_QUALIFIER = 'year-close'`) is the first case in this
+`YearCloseHandler` (`fiscal-calendar` spec, `@NeoExtension(spec = "fiscal-calendar", entity = "year")`) is the first case in this
 module of a third shape: AD Processes 800036/800038 ("Close Year"/"Undo Close Year") are legacy
 classname-based `ad_actionButton` servlets with `AD_Process.procedurename = NULL` — `CallProcess`
 has no code path for these at all. The handler invokes the servlet's private `processButton(...)`
