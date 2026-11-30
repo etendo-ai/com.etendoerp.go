@@ -127,6 +127,7 @@ public class YearCloseHandler implements NeoHandler {
   private static final String ACTION_CLOSE = "C";
   private static final String PROCESS_167_ID = "167";
   private static final String STATUS_NEVER_OPENED = "N";
+  private static final String FAILED_PREFIX = " failed: ";
   // C_PERIOD_PROCESS close flips every control of the year that is not P (so N ones too).
   private static final String CLOSABLE_CONTROLS_HQL = "select pc.id, pc.periodStatus from "
       + PeriodControl.ENTITY_NAME + " pc where pc.period.year.id = :yearId "
@@ -184,7 +185,7 @@ public class YearCloseHandler implements NeoHandler {
       }
     } catch (Exception e) {
       log.error("Error executing {} for year {}", action, yearId, e);
-      return NeoResponse.error(500, action + " failed: " + e.getMessage());
+      return NeoResponse.error(500, action + FAILED_PREFIX + e.getMessage());
     }
   }
 
@@ -309,14 +310,14 @@ public class YearCloseHandler implements NeoHandler {
       log.error("Closing the periods of year {} failed", yearId, e);
       rollback();
       // Nothing was committed: no period stays closed.
-      return NeoResponse.error(500, ACTION_CLOSE_YEAR + " failed: " + e.getMessage());
+      return NeoResponse.error(500, ACTION_CLOSE_YEAR + FAILED_PREFIX + e.getMessage());
     }
     OBError result;
     try {
       result = invokeCreateRegFactAcct(year);
     } catch (Exception e) {
       log.error("Classic close failed for year {}", yearId, e);
-      return NeoResponse.error(500, ACTION_CLOSE_YEAR + " failed: " + e.getMessage()
+      return NeoResponse.error(500, ACTION_CLOSE_YEAR + FAILED_PREFIX + e.getMessage()
           + revertNote(restoreControls(year, snapshot)));
     }
     if (isError(result)) {
