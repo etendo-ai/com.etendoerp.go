@@ -11757,6 +11757,15 @@ rows differs (period-activity `BETWEEN` vs Balance Sheet's cumulative `<=`, `rep
 to its Node counterpart — see each handler's own class javadoc for what must be mirrored by hand
 on either side.
 
+**Deliberate divergence — the report roots (ETP-6083, QA CP-4).** Node's `buildAccountReportTree`
+takes a `listRoots` option, set from the balance-sheet contract's `listReportRoots: true`. With it,
+each report root ("A - ACTIVO" / "P - PATRIMONIO NETO Y PASIVO") is listed as an indent-0 row worth
+its formula TOTAL child (marked `isReportRoot`), so the SPA can fold the Balance by "Masa".
+`AccountReportTree.java` does not port this: it still treats every root as a container that is
+never a row, so `generate_balance_sheet` starts at the groups ("A.A", "A.B", "A.TOTAL", …). Its
+amounts are unaffected, and the side totals are still there as the `A.TOTAL` / `P.TOTAL` rows. Port
+the option only if an MCP client needs the Masa level.
+
 `generate_balance_sheet`'s and `generate_profit_loss`'s responses share the exact same shape — a
 flattened, document-ordered list of account-tree rows (`node_id`, `value`, `name`, `element`
 (`"<value> - <name>"`), `elementLevel`, `level` (indent depth), `amount`, `amount_ref` when
