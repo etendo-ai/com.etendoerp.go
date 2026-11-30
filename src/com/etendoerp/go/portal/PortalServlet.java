@@ -187,7 +187,11 @@ public class PortalServlet extends HttpBaseServlet {
   private static final String STATE_EXPIRED = "expired";
   private static final String STATE_UNAVAILABLE = "unavailable";
   private static final String STATE_RENEWED = "renewed";
+  /** The link was sent to nobody of the customer's: it is never renewed (ETP-6209 QA/PO). */
+  private static final String STATE_NOT_RENEWABLE = "notRenewable";
   private static final String FIELD_RENEWAL = "renewal";
+  /** Present, {@code true}, only when some of the link's recipients were left out of a renewal. */
+  private static final String FIELD_PARTIAL = "partial";
   private static final String RENEWAL_SENT = "sent";
   private static final String RENEWAL_RECENTLY_SENT = "recentlySent";
   private static final String FIELD_TENANT_NAME = "tenantName";
@@ -384,16 +388,26 @@ public class PortalServlet extends HttpBaseServlet {
   }
 
   /**
-   * Emails a new link for an expired one, to the expired link's own recipients.
+   * Emails a new link for an expired one, to those of the expired link's own recipients that are
+   * the customer's email or an active contact person's ({@link PortalRenewalRecipients}).
    *
    * <pre>
    * 401 {"error": "This link is no longer valid"}          unknown, pending, deactivated
    * 200 {"state": "renewed", "renewal": "sent"}            a new link went out
    * 200 {"state": "renewed", "renewal": "recentlySent"}    one went out recently; nothing sent now
+   * 200 {"state": "renewed", "renewal": "sent"|"recentlySent", "partial": true}
+   *                                                        as above, to the customer's registered
+   *                                                        addresses only: some recipients of the
+   *                                                        link were left out
+   * 200 {"state": "notRenewable"}                          the link was sent to nobody of the
+   *                                                        customer's: never renewed, nothing sent;
+   *                                                        ask the issuing company to resend it
    * 200 {"state": "unavailable"}                           blocked, inactive or plan expired
    * 200 {"state": "valid"}                                 the link has not expired
    * 503 {"error": "..."}                                   the email could not be sent; retry
    * </pre>
+   *
+   * <p>{@code partial} is omitted, never {@code false}, when every recipient qualified.
    */
   private void handleRenew(HttpServletRequest request, HttpServletResponse response)
       throws IOException, JSONException {
@@ -401,7 +415,8 @@ public class PortalServlet extends HttpBaseServlet {
       sendError(response, HTTP_TOO_MANY_REQUESTS, MSG_TOO_MANY_REQUESTS);
       return;
     }
-    PortalLinkService.RenewalOutcome outcome = linkService.renew(resolveToken(request), resolveClient(request));
+    PortalLinkService.RenewalOutcome outcome = linkService.renew(resolveToken(request),
+        resolveClient(request));
     if (outcome == PortalLinkService.RenewalOutcome.INVALID) {
       rejectInvalidLink(response);
       return;
@@ -412,12 +427,14 @@ public class PortalServlet extends HttpBaseServlet {
       return;
     }
     JSONObject body = new JSONObject();
-    if (outcome == PortalLinkService.RenewalOutcome.SENT) {
+    if (outcome.isRenewed()) {
       body.put(FIELD_STATE, STATE_RENEWED);
-      body.put(FIELD_RENEWAL, RENEWAL_SENT);
-    } else if (outcome == PortalLinkService.RenewalOutcome.RECENTLY_SENT) {
-      body.put(FIELD_STATE, STATE_RENEWED);
-      body.put(FIELD_RENEWAL, RENEWAL_RECENTLY_SENT);
+      body.put(FIELD_RENEWAL, outcome.isRecentlySent() ? RENEWAL_RECENTLY_SENT : RENEWAL_SENT);
+      if (outcome.isPartial()) {
+        body.put(FIELD_PARTIAL, true);
+      }
+    } else if (outcome == PortalLinkService.RenewalOutcome.NOT_RENEWABLE) {
+      body.put(FIELD_STATE, STATE_NOT_RENEWABLE);
     } else if (outcome == PortalLinkService.RenewalOutcome.UNAVAILABLE) {
       body.put(FIELD_STATE, STATE_UNAVAILABLE);
     } else {
