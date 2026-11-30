@@ -54,6 +54,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
@@ -136,6 +137,9 @@ class RemittanceHeaderHandlerTest {
     doReturn(true).when(handler).provisionIfNeverLinked(anyString());
     doReturn(false).when(handler).isNeverLinkedBankAccount(any());
     doReturn(true).when(handler).canReadAccountOrganization(any());
+    // ETP-6247: SEPA remittances are EUR only. Every account is in euros unless a test says
+    // otherwise; the predicate itself is specified in RemittanceSepaProvisioningTest.
+    doReturn(true).when(handler).isEurAccount(any());
     org.mockito.Mockito.doNothing().when(handler).rollbackRefusedWrite();
 
     OBContext obContext = mock(OBContext.class);
@@ -389,6 +393,9 @@ class RemittanceHeaderHandlerTest {
     assertTrue(query.hql.contains(RemittanceSepaProvisioning.activeRemittanceLinkExists("a")),
         query.hql);
     assertTrue(query.hql.contains("a.active = true"), query.hql);
+    // ETP-6247: only accounts in euros are offered.
+    assertTrue(query.hql.contains("a.currency.id = :eur"), query.hql);
+    assertEquals(RemittanceFileReadiness.EUR_ID, query.params.get("eur"));
     assertEquals("B", query.params.get("bank"));
     assertEquals(RemittanceSepaProvisioning.PARAM_SCHEME, query.params.get("marker"));
     assertEquals(CLIENT_ID, query.params.get("client"));
@@ -735,6 +742,23 @@ class RemittanceHeaderHandlerTest {
     }
   }
 
+  /** ETP-6247: an account not in euros is offered no type, and no type query runs. */
+  @Test
+  void theTypeSelectorOffersNoTypeForAnAccountNotInEuros() throws Exception {
+    FIN_FinancialAccount usd = stubAccount(true);
+    doReturn(false).when(handler).isEurAccount(usd);
+    doReturn(request(Map.of("FIN_Financial_Account_ID", new String[] { ACC_ID })))
+        .when(handler).currentRequest();
+
+    NeoResponse response = handler.handle(selector("remittanceType"));
+
+    assertEquals(200, response.getHttpStatus());
+    assertEquals(0, response.getBody().getJSONArray("items").length());
+    assertEquals(0, response.getBody().getLong("totalCount"));
+    assertTrue(queries.isEmpty(), "no type query for an account not in euros");
+    verify(handler, never()).isNeverLinkedBankAccount(any());
+  }
+
   @Test
   void theTypeSelectorIsEmptyWithoutAnAccount() throws Exception {
     doReturn(request(Map.of("FIN_Financial_Account_ID", new String[] { "  " })))
@@ -833,6 +857,96 @@ class RemittanceHeaderHandlerTest {
     FIN_FinancialAccount remittanceAccount = bankAccount(ACC_ID, "BBVA", ES_IBAN);
     doReturn(true).when(handler).hasRemittanceMethods(remittanceAccount);
     assertNull(handler.accountRefusal(remittanceAccount));
+  }
+
+  /**
+   * ETP-6247: an account not in euros is refused NotEur by both account rules, right after the
+   * Bank check (a Cash account in dollars is still NotBank) and before the IBAN and the link
+   * checks, so no link query runs for it.
+   */
+  @Test
+  void bothAccountRulesRefuseAnAccountNotInEurosRightAfterTheBankCheck() {
+    FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", null);
+    doReturn(false).when(handler).isEurAccount(usd);
+
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, handler.accountRefusal(usd));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, handler.accountRefusal(usd, true));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, handler.eligibilityRefusal(usd));
+    assertEquals("ETGO_RemittanceAccountNotEur", RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR);
+
+    FIN_FinancialAccount cashUsd = bankAccount(ACC_ID, "Caja", ES_IBAN);
+    when(cashUsd.getType()).thenReturn("C");
+    doReturn(false).when(handler).isEurAccount(cashUsd);
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK, handler.accountRefusal(cashUsd));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK,
+        handler.eligibilityRefusal(cashUsd));
+
+    verify(handler, never()).hasRemittanceMethods(any());
+    verify(handler, never()).isNeverLinkedBankAccount(any());
+    for (String lang : new String[] { "en", "es" }) {
+      assertTrue(java.util.ResourceBundle.getBundle(
+          "com.etendoerp.go.schemaforge.messages.neo_hints", new java.util.Locale(lang))
+          .containsKey(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR), lang);
+    }
+  }
+
+  /**
+   * ETP-6247: a create or an update naming an account not in euros is refused NotEur, and the
+   * lazy provisioning it runs first (the real seam and the real static, not stubbed) writes
+   * nothing: no client setup, no link.
+   */
+  @Test
+  void aWriteWithAnAccountNotInEurosIsRefusedNotEurAndProvisionsNothing() throws Exception {
+    FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", ES_IBAN);
+    Currency dollar = mock(Currency.class);
+    when(dollar.getId()).thenReturn("100");
+    when(usd.getCurrency()).thenReturn(dollar);
+    when(usd.isActive()).thenReturn(true);
+    doReturn(usd).when(handler).loadAccount(ACC_ID);
+    org.mockito.Mockito.doCallRealMethod().when(handler).provisionIfNeverLinked(anyString());
+    org.mockito.Mockito.doCallRealMethod().when(handler).isEurAccount(any());
+    RemittanceType type = stubType();
+    Remittance stored = stubStored(false);
+    when(stored.getRemittanceType()).thenReturn(type);
+    when(type.getId()).thenReturn(TYPE_ID);
+
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      NeoResponse create = handler.handle(create(validBody()));
+      NeoResponse update = handler.handle(context("PATCH", NeoEndpointType.CRUD,
+          new JSONObject().put("financialAccount", ACC_ID), REM_ID));
+
+      for (NeoResponse response : List.of(create, update)) {
+        assertEquals(422, response.getHttpStatus(), String.valueOf(response.getBody()));
+        assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, messageKey(response));
+      }
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.isNeverLinkedBankAccount(any()),
+          never());
+    }
+    verify(handler, never()).isTypeAvailable(any(), any());
+  }
+
+  /**
+   * ETP-6247: prepareRemittanceAccount on an account not in euros: the provisioning answers
+   * NOT_NEEDED without writing, and the action answers 422 NotEur, rolled back.
+   */
+  @Test
+  void prepareRemittanceAccountRefusesAnAccountNotInEuros() throws Exception {
+    FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", ES_IBAN);
+    doReturn(usd).when(handler).loadAccount(ACC_ID);
+    doReturn(false).when(handler).isEurAccount(usd);
+    doReturn(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+        .provisionAccountForRemittances(usd);
+
+    NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID)));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, messageKey(response));
+    verify(handler).rollbackRefusedWrite();
+    verify(handler, never()).hasRemittanceMethods(any());
   }
 
   /** The IBAN is read as the account form reads it: spaces and case do not matter. */

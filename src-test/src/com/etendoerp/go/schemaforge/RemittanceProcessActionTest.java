@@ -53,6 +53,8 @@ import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.common.currency.Currency;
+import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.process.REMRemittanceProcess;
 import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
@@ -245,6 +247,33 @@ class RemittanceProcessActionTest {
     assertEquals(422, response.getHttpStatus());
     assertEquals(RemittanceProcessAction.MSG_ALREADY_PROCESSED, messageKey(response));
     actionStatic.verify(() -> RemittanceProcessAction.run(anyString(), anyString()), never());
+  }
+
+  /**
+   * ETP-6247: SEPA remittances are EUR only. A draft saved on an account not in euros is refused
+   * 422 ETGO_RemittanceAccountNotEur before anything is written: no reset of the automatic
+   * settlement, no Classic run (so no payment). An account in euros goes on.
+   */
+  @Test
+  void aRemittanceOnAnAccountNotInEurosIsRefused422BeforeAnythingIsWritten() throws Exception {
+    Remittance remittance = remittance(false);
+    when(remittance.isETARAutomaticprocess()).thenReturn(true);
+    FIN_FinancialAccount dollars = accountIn("100");
+    when(remittance.getFinancialAccount()).thenReturn(dollars);
+
+    NeoResponse response = RemittanceProcessAction.process(remittance, new JSONObject());
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceAccountNotEur", messageKey(response));
+    verify(remittance, never()).setETARAutomaticprocess(Mockito.anyBoolean());
+    actionStatic.verify(() -> RemittanceProcessAction.run(anyString(), anyString()), never());
+
+    stubRun(success("ok"));
+    reloaded("PR");
+    Remittance euros = remittance(false);
+    FIN_FinancialAccount inEuros = accountIn("102");
+    when(euros.getFinancialAccount()).thenReturn(inEuros);
+    assertEquals(200, RemittanceProcessAction.process(euros, new JSONObject()).getHttpStatus());
   }
 
   @Test
@@ -532,6 +561,14 @@ class RemittanceProcessActionTest {
     ok.setType("Success");
     ok.setMessage(message);
     return ok;
+  }
+
+  private static FIN_FinancialAccount accountIn(String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    when(account.getCurrency()).thenReturn(currency);
+    return account;
   }
 
   private static Remittance remittance(boolean processed) {

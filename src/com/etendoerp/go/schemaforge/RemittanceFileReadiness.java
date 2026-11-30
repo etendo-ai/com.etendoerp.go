@@ -242,7 +242,7 @@ final class RemittanceFileReadiness {
     if (bic != null && !SEPAUtil.validateSwiftCode(bic)) {
       problems.account(account.getId(), MSG_ACCOUNT_INVALID_BIC, account.getName(), bic);
     }
-    if (account.getCurrency() == null || !EUR_ID.equals(account.getCurrency().getId())) {
+    if (!RemittanceSepaProvisioning.isEurAccount(account)) {
       problems.account(account.getId(), MSG_ACCOUNT_NOT_EUR, account.getName());
     }
     if (RemittanceSepaProvisioning.SCHEME_CORE.equals(scheme)) {

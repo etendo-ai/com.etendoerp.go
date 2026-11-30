@@ -64,7 +64,8 @@ import com.etendoerp.go.mcp.McpToolRouterTestAccess;
  *   <li><b>Selector.</b> Offered: active Bank accounts with an active link to a remittance payment
  *       method, with or without a valid IBAN, each marked {@code ibanValid}. Not offered: a Bank
  *       account without the links, one whose links are inactive, and an account that is no longer
- *       Bank. Search and paging cut the same list, so {@code totalCount} and {@code hasMore}
+ *       Bank, nor (ETP-6247) an account not in euros, which the lazy provisioning leaves without
+ *       links. Search and paging cut the same list, so {@code totalCount} and {@code hasMore}
  *       describe it. The link condition is the real HQL fragment
  *       ({@link RemittanceSepaProvisioning#activeRemittanceLinkExists}) on real rows.</li>
  *   <li><b>sepaFileData.</b> An organization the tenant does not own (another client's, or an
@@ -97,6 +98,7 @@ import com.etendoerp.go.mcp.McpToolRouterTestAccess;
 public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest {
 
   private static final String EURO_ID = "102";
+  private static final String DOLLAR_ID = "100";
   private static final String SPAIN_ID = "106";
   private static final String VALID_ES_IBAN = "ES9121000418450200051332";
   private static final String OTHER_ES_IBAN = "ES7921000813610123456789";
@@ -191,6 +193,32 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     assertEquals("a second call does nothing",
         RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
         RemittanceSepaProvisioning.provisionIfNeverLinked(account));
+  }
+
+  /**
+   * ETP-6247: SEPA remittances are EUR only. A Bank account in dollars is never offered, linked or
+   * not, and the lazy provisioning leaves a never-linked one without links.
+   */
+  @Test
+  public void anAccountNotInEurosIsNeitherOfferedNorProvisioned() throws Exception {
+    FIN_FinancialAccount euro = linkedBankAccount("1 euros");
+    FIN_FinancialAccount linkedDollar = bankAccount("2 dolares enlazada", DOLLAR_ID);
+    RemittanceSepaProvisioning.ensureAccountLinks(linkedDollar);
+    FIN_FinancialAccount neverLinkedDollar = bankAccount("3 dolares sin enlaces", DOLLAR_ID);
+
+    JSONObject page = selector(marker, null, null);
+
+    JSONArray items = page.getJSONArray("items");
+    assertEquals(items.toString(), 1, items.length());
+    assertEquals(euro.getId(), items.getJSONObject(0).getString("id"));
+    assertEquals(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceSepaProvisioning.provisionIfNeverLinked(neverLinkedDollar));
+    assertTrue("no link was written",
+        RemittanceSepaProvisioning.isNeverLinkedBankAccount(neverLinkedDollar));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR,
+        handler().eligibilityRefusal(neverLinkedDollar));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR,
+        handler().eligibilityRefusal(linkedDollar));
   }
 
   // ---------------------------------------------------------------- sepaFileData
@@ -306,8 +334,12 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
   }
 
   private FIN_FinancialAccount bankAccount(String name) {
+    return bankAccount(name, EURO_ID);
+  }
+
+  private FIN_FinancialAccount bankAccount(String name, String currencyId) {
     return FinancialAccountSupport.createAccount(client, org,
-        OBDal.getInstance().get(Currency.class, EURO_ID), marker + " " + name,
+        OBDal.getInstance().get(Currency.class, currencyId), marker + " " + name,
         FinancialAccountHandler.TYPE_BANK);
   }
 

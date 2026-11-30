@@ -54,6 +54,8 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract.Param;
  * {@code status} {@code NOT_NEEDED} or {@code PROVISIONED}. An account that is not, or cannot be
  * made, a remittance account answers 422 with the account rule's key
  * ({@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_BANK} for a Cash or Card account,
+ * {@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_EUR} for an account not in euros, which the
+ * provisioning never touches (ETP-6247, {@link RemittanceSepaProvisioning#isEurAccount}),
  * {@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_ALLOWED} otherwise: provisioning failed, left it
  * unlinked, or its links were deactivated when it left Bank), and nothing it wrote is kept: the
  * refusal is built first, then the transaction is rolled back unless a batch owns it (the batch
@@ -80,8 +82,10 @@ final class RemittanceAccountPreparation {
             + "it has none, then links the account to the two remittance payment methods. Call it "
             + "before saving a remittance with a financialAccount the remittanceType selector "
             + "offers no type for (a Bank account created before remittances were enabled). "
+            + "Only accounts in euros (EUR) can be used for remittances. "
             + "Idempotent. Returns status NOT_NEEDED (already set up) or PROVISIONED, and "
             + "accountId. 422 ETGO_RemittanceAccountNotBank for a Cash or Card account, "
+            + "ETGO_RemittanceAccountNotEur for an account not in euros (nothing is set up), "
             + "ETGO_RemittanceAccountNotAllowed when the account cannot be set up; nothing is "
             + "kept then.",
         Param.required(P_ACCOUNT_ID, NeoActionContract.TYPE_STRING,
@@ -149,8 +153,9 @@ final class RemittanceAccountPreparation {
     if (outcome == LazyProvisioning.UNLINKABLE) {
       return refuse(handler, RemittanceHeaderHandler.MSG_ACCOUNT_NOT_ALLOWED);
     }
-    // NOT_NEEDED also covers a Cash/Card account and one whose links were deactivated when it
-    // left Bank: neither can be remitted on, so say so instead of answering "nothing to do".
+    // NOT_NEEDED also covers a Cash/Card account, an account not in euros (ETP-6247) and one whose
+    // links were deactivated when it left Bank: none can be remitted on, so say so instead of
+    // answering "nothing to do".
     String refusal = handler.eligibilityRefusal(account);
     if (refusal != null) {
       return refuse(handler, refusal);

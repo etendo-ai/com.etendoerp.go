@@ -54,6 +54,7 @@ import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.system.Language;
 import org.openbravo.model.ad.utility.Sequence;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.gl.GLCategory;
@@ -868,6 +869,38 @@ class RemittanceSepaProvisioningTest {
     assertFalse(RemittanceSepaProvisioning.hasRemittanceMethodLink(null));
   }
 
+  /**
+   * ETP-6247: the one EUR predicate of the remittance rules. Only {@code C_Currency_ID} 102 is
+   * euros; another currency, no currency and no account are not.
+   */
+  @Test
+  void isEurAccountIsTrueOnlyForAnAccountInEuros() {
+    assertTrue(RemittanceSepaProvisioning.isEurAccount(inCurrency(account("ACC"), "102")));
+    assertEquals("102", RemittanceFileReadiness.EUR_ID);
+    assertFalse(RemittanceSepaProvisioning.isEurAccount(inCurrency(account("ACC"), "100")));
+    assertFalse(RemittanceSepaProvisioning.isEurAccount(account("ACC")), "no currency");
+    assertFalse(RemittanceSepaProvisioning.isEurAccount(null));
+  }
+
+  /**
+   * ETP-6247: the lazy provisioning never touches an account not in euros: NOT_NEEDED before the
+   * never-linked query, no client setup, no link, nothing created.
+   */
+  @Test
+  void provisionIfNeverLinkedLeavesAnAccountNotInEurosUntouched() {
+    FIN_FinancialAccount usd = inCurrency(account("ACC-USD"), "100");
+    when(usd.isActive()).thenReturn(true);
+    when(usd.getType()).thenReturn(RemittanceSepaProvisioning.TYPE_BANK);
+
+    assertEquals(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceSepaProvisioning.provisionIfNeverLinked(usd));
+
+    verify(session, never()).createQuery(anyString(), any(Class.class));
+    assertTrue(queries.isEmpty(), "no lookup at all");
+    assertTrue(created.isEmpty(), "nothing created");
+    verify(dal, never()).save(any());
+  }
+
   @Test
   @SuppressWarnings("unchecked")
   void countOpenRemittancesCountsTheOpenStatusesOfMarkedTypesOnTheAccount() {
@@ -969,6 +1002,13 @@ class RemittanceSepaProvisioningTest {
     when(account.getId()).thenReturn(id);
     when(account.getClient()).thenReturn(client);
     when(account.getOrganization()).thenReturn(mock(Organization.class));
+    return account;
+  }
+
+  private static FIN_FinancialAccount inCurrency(FIN_FinancialAccount account, String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    when(account.getCurrency()).thenReturn(currency);
     return account;
   }
 

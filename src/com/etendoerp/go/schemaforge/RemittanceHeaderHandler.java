@@ -57,7 +57,8 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *   <li><b>Flag.</b> With {@code sepa-remittances} off every request (CRUD, defaults, selectors,
  *       callouts) answers 403 {@code feature_disabled}.</li>
  *   <li><b>Remittance account</b> ({@link #accountRefusal}): a Bank account
- *       ({@value #MSG_ACCOUNT_NOT_BANK}) with a valid IBAN for its country
+ *       ({@value #MSG_ACCOUNT_NOT_BANK}) in euros ({@value #MSG_ACCOUNT_NOT_EUR}, ETP-6247,
+ *       {@link RemittanceSepaProvisioning#isEurAccount}) with a valid IBAN for its country
  *       ({@value #MSG_ACCOUNT_IBAN_REQUIRED}, the same pair check as the account form,
  *       {@link FinancialAccountCountrySupport#validateIbanCountryPair}) that has the remittance
  *       payment methods linked ({@value #MSG_ACCOUNT_NOT_ALLOWED}). A Bank account gets those links
@@ -66,9 +67,12 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       it off (a <i>never-linked</i> Bank account, CP-16 of ETP-6148), is offered by both
  *       selectors (pure reads) and gets the methods on the first header write that names it
  *       ({@link #provisionIfNeverLinked}, before any entity of the write is loaded); if that fails
- *       the write answers {@value #MSG_ACCOUNT_NOT_ALLOWED}. Flag-gated (the whole header is), no
- *       currency filter. An account whose links were deactivated when it left Bank is not
- *       re-provisioned.</li>
+ *       the write answers {@value #MSG_ACCOUNT_NOT_ALLOWED}. Flag-gated (the whole header is).
+ *       EUR only: an account in another currency is never offered, never provisioned, and refused
+ *       with {@value #MSG_ACCOUNT_NOT_EUR} by every write that sets the account or type, by
+ *       {@code prepareRemittanceAccount} / {@code sepaFileData}, and by {@code process} /
+ *       {@code confirm}. An account whose links were
+ *       deactivated when it left Bank is not re-provisioned.</li>
  *   <li><b>Defaults</b> never prefill an account that is not a remittance account, an account
  *       without a valid IBAN included ({@link #afterHandle}).</li>
  *   <li><b>Writes.</b> The account must be a remittance account (above, 422) and the type must be a
@@ -80,10 +84,11 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       generic create.</li>
  *   <li><b>Selectors</b>, served here rather than through a {@code SelectorContextPolicy}, which
  *       would leak into every financial-account selector of the instance: {@code financialAccount}
- *       offers the Bank accounts with the remittance payment methods, with or without a valid
- *       IBAN, each item marked {@code ibanValid} / {@code iban} ({@link #eligibilityRefusal});
+ *       offers the Bank accounts in euros with the remittance payment methods, with or without a
+ *       valid IBAN, each item marked {@code ibanValid} / {@code iban} ({@link #eligibilityRefusal});
  *       {@code remittanceType} only the provisioned types linked to the account the form already holds (request parameter
- *       {@value #PARAM_ACCOUNT}, the field's {@code dependsOn.filterKey}). No account, no types.</li>
+ *       {@value #PARAM_ACCOUNT}, the field's {@code dependsOn.filterKey}). No account, or an
+ *       account not in euros, no types.</li>
  *   <li><b>Callouts</b> are answered here and never reach Classic's. The header's only callout,
  *       {@code REM_RemittanceType_FinAccount} on the type, rebuilds the account combo from the
  *       type (the reverse of this window's order, where the type depends on the account) and sets
@@ -167,6 +172,11 @@ public class RemittanceHeaderHandler implements NeoHandler {
   static final String MSG_ACCOUNT_NOT_ALLOWED = "ETGO_RemittanceAccountNotAllowed";
   static final String MSG_ACCOUNT_NOT_BANK = "ETGO_RemittanceAccountNotBank";
   static final String MSG_ACCOUNT_IBAN_REQUIRED = "ETGO_RemittanceAccountIbanRequired";
+  /**
+   * ETP-6247: the account is not in euros, the only currency of a SEPA remittance account.
+   * Catalog-only ({@code neo_hints}), no {@code AD_MESSAGE} row.
+   */
+  static final String MSG_ACCOUNT_NOT_EUR = "ETGO_RemittanceAccountNotEur";
   /** {@code FIN_FINANCIAL_ACCOUNT.TYPE} of a bank account. */
   static final String TYPE_BANK = "B";
   static final String MSG_TYPE_NOT_AVAILABLE = "ETGO_RemittanceTypeNotAvailable";
@@ -330,8 +340,8 @@ public class RemittanceHeaderHandler implements NeoHandler {
 
   /**
    * Why {@code account} cannot hold a remittance, or {@code null} when it can: a Bank account
-   * ({@value #MSG_ACCOUNT_NOT_BANK}) with a valid IBAN for its country
-   * ({@value #MSG_ACCOUNT_IBAN_REQUIRED}) and the remittance payment methods linked
+   * ({@value #MSG_ACCOUNT_NOT_BANK}) in euros ({@value #MSG_ACCOUNT_NOT_EUR}) with a valid IBAN for
+   * its country ({@value #MSG_ACCOUNT_IBAN_REQUIRED}) and the remittance payment methods linked
    * ({@value #MSG_ACCOUNT_NOT_ALLOWED}). Checked in that order, cheapest first; the link check is
    * the only query.
    *
@@ -351,8 +361,9 @@ public class RemittanceHeaderHandler implements NeoHandler {
    * @return the {@code AD_MESSAGE} key of the refusal, or {@code null}
    */
   String accountRefusal(FIN_FinancialAccount account, boolean remittanceHasIban) {
-    if (!TYPE_BANK.equals(account.getType())) {
-      return MSG_ACCOUNT_NOT_BANK;
+    String kindRefusal = accountKindRefusal(account);
+    if (kindRefusal != null) {
+      return kindRefusal;
     }
     if (!remittanceHasIban && !hasValidIban(account)) {
       return MSG_ACCOUNT_IBAN_REQUIRED;
@@ -365,23 +376,41 @@ public class RemittanceHeaderHandler implements NeoHandler {
 
   /**
    * Why {@code account} cannot be chosen for a remittance at all, or {@code null} when it can: the
-   * account selector's rule, and the {@code sepaFileData} action's. A Bank account
-   * ({@value #MSG_ACCOUNT_NOT_BANK}) with the remittance payment methods linked
-   * ({@value #MSG_ACCOUNT_NOT_ALLOWED}), or a never-linked Bank account that the first header
-   * write provisions (CP-16 of ETP-6148); the IBAN is NOT required here, since the user can give
-   * the account one from the remittance header. Saving the remittance still needs it
+   * account selector's rule, and the {@code sepaFileData} and {@code prepareRemittanceAccount}
+   * actions'. A Bank account ({@value #MSG_ACCOUNT_NOT_BANK}) in euros
+   * ({@value #MSG_ACCOUNT_NOT_EUR}) with the remittance payment methods linked
+   * ({@value #MSG_ACCOUNT_NOT_ALLOWED}), or a never-linked Bank account in euros that the first
+   * header write provisions (CP-16 of ETP-6148); the IBAN is NOT required here, since the user can
+   * give the account one from the remittance header. Saving the remittance still needs it
    * ({@link #accountRefusal}).
    *
    * @param account the financial account
    * @return the {@code AD_MESSAGE} key of the refusal, or {@code null}
    */
   String eligibilityRefusal(FIN_FinancialAccount account) {
-    if (!TYPE_BANK.equals(account.getType())) {
-      return MSG_ACCOUNT_NOT_BANK;
+    String kindRefusal = accountKindRefusal(account);
+    if (kindRefusal != null) {
+      return kindRefusal;
     }
     // CP-16 of ETP-6148: a never-linked Bank account is eligible; the first write provisions it.
     return hasRemittanceMethods(account) || isNeverLinkedBankAccount(account) ? null
         : MSG_ACCOUNT_NOT_ALLOWED;
+  }
+
+  /**
+   * The first two account rules, shared by {@link #accountRefusal} and
+   * {@link #eligibilityRefusal} so they cannot disagree: a Bank account
+   * ({@value #MSG_ACCOUNT_NOT_BANK}), then in euros ({@value #MSG_ACCOUNT_NOT_EUR}, ETP-6247). No
+   * query.
+   *
+   * @param account the financial account
+   * @return the {@code AD_MESSAGE} key of the refusal, or {@code null}
+   */
+  private String accountKindRefusal(FIN_FinancialAccount account) {
+    if (!TYPE_BANK.equals(account.getType())) {
+      return MSG_ACCOUNT_NOT_BANK;
+    }
+    return isEurAccount(account) ? null : MSG_ACCOUNT_NOT_EUR;
   }
 
   /**
@@ -463,6 +492,11 @@ public class RemittanceHeaderHandler implements NeoHandler {
     return RemittanceSepaProvisioning.hasRemittanceMethodLink(account);
   }
 
+  /** Seam over {@link RemittanceSepaProvisioning#isEurAccount} (ETP-6247). */
+  boolean isEurAccount(FIN_FinancialAccount account) {
+    return RemittanceSepaProvisioning.isEurAccount(account);
+  }
+
   /** Seam: rolls back a refused write, unless a batch owns the transaction (it rolls back all). */
   void rollbackRefusedWrite() {
     NeoErrorResponses.rollbackUnlessBatchOwned();
@@ -511,7 +545,10 @@ public class RemittanceHeaderHandler implements NeoHandler {
    * failure, an account still unlinked afterwards, or a never-linked account of an organization
    * the caller cannot read ({@link #canReadAccountOrganization}; the provisioning runs in admin
    * mode) answers {@code false}, and the caller refuses the write with
-   * {@value #MSG_ACCOUNT_NOT_ALLOWED} and rolls back. A linked account is never refused here.
+   * {@value #MSG_ACCOUNT_NOT_ALLOWED} and rolls back. A linked account is never refused here. An
+   * account not in euros is never provisioned (ETP-6247: the provisioning answers
+   * {@code NOT_NEEDED} without writing) and passes here, so the write's own account rule
+   * ({@link #accountRefusal}) refuses it with {@value #MSG_ACCOUNT_NOT_EUR}.
    *
    * @param accountId the account id the write body names
    * @return {@code false} only when the account needed the methods and did not get them

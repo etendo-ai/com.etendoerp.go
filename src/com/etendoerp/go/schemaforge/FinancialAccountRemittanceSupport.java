@@ -30,13 +30,15 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
 /**
- * ETP-6148 — a new Bank financial account gets the two SEPA remittance payment methods, while the
- * {@code sepa-remittances} flag is on for the acting user. There is no per-account switch: every
- * Bank account created with the flag on is a remittance account, Cash and Card accounts never are.
- * Accounts created before, or with the flag off, are not revisited here: they get the methods
- * lazily, on the first remittance header write that names them (CP-16 of ETP-6148,
- * {@link RemittanceSepaProvisioning#provisionIfNeverLinked}); the remittance selectors offer them
- * before that.
+ * ETP-6148 — a new Bank financial account in euros gets the two SEPA remittance payment methods,
+ * while the {@code sepa-remittances} flag is on for the acting user. There is no per-account
+ * switch: every Bank account in euros created with the flag on is a remittance account; Cash and
+ * Card accounts never are, and (ETP-6247, product decision of 2026-11-30: SEPA remittances are
+ * EUR only) neither is a Bank account in any other currency
+ * ({@link RemittanceSepaProvisioning#isEurAccount}). Accounts created before, or with the flag
+ * off, are not revisited here: they get the methods lazily, on the first remittance header write
+ * that names them (CP-16 of ETP-6148, {@link RemittanceSepaProvisioning#provisionIfNeverLinked},
+ * which applies the same EUR rule); the remittance selectors offer them before that.
  *
  * <p>Entity behaviour of the account creation flows, so it lives with them and nowhere shared.
  * Two callers, both evaluating the flag at request entry, as the account owner:
@@ -80,14 +82,41 @@ class FinancialAccountRemittanceSupport {
   private static final String SQLSTATE_UNIQUE = "23505";
 
   /**
-   * Whether an account of {@code type} created now gets the remittance payment methods: a Bank
-   * account while the flag is on. Evaluated at request entry.
+   * Whether an account of {@code type} and {@code currencyId} created now gets the remittance
+   * payment methods: a Bank account in euros while the flag is on. Evaluated at request entry.
    *
-   * @param type the account type ({@code B}, {@code C}, {@code CA})
-   * @return {@code true} for a Bank account with the flag on
+   * <p>ETP-6247: a currency that is known and is not the euro
+   * ({@value RemittanceFileReadiness#EUR_ID}) never applies, so neither the client setup nor the
+   * links run for it. An unknown currency ({@code null}) keeps the type-and-flag rule: no create
+   * path reaches here without one (the REST/MCP create refuses a missing or unknown currency
+   * before this runs, the bank-connection create resolves it from the bank's ISO code, and
+   * {@code C_Currency_ID} is mandatory on the table), so {@code null} only means the caller could
+   * not read it, and refusing there would silently drop the methods of a EUR account. Remittance
+   * use is still EUR-only downstream: the selectors, writes and actions check the account's
+   * currency themselves.
+   *
+   * @param type       the account type ({@code B}, {@code C}, {@code CA})
+   * @param currencyId the account's {@code C_Currency_ID}, {@code null} when unknown
+   * @return {@code true} for a Bank account in euros (or of unknown currency) with the flag on
    */
-  boolean appliesTo(String type) {
-    return FinancialAccountHandler.TYPE_BANK.equals(type) && isFlagEnabled();
+  boolean appliesTo(String type, String currencyId) {
+    boolean euroOrUnknown = currencyId == null
+        || RemittanceSepaProvisioning.isEurCurrency(currencyId);
+    return FinancialAccountHandler.TYPE_BANK.equals(type) && euroOrUnknown && isFlagEnabled();
+  }
+
+  /**
+   * Whether a persisted account gets the remittance payment methods: a Bank account in euros
+   * ({@link RemittanceSepaProvisioning#isEurAccount}) while the flag is on. Unlike
+   * {@link #appliesTo(String, String)}, a persisted account carries its currency, so a missing one
+   * is not euros here.
+   *
+   * @param account the account, not {@code null}
+   * @return whether it gets the remittance payment methods
+   */
+  boolean appliesTo(FIN_FinancialAccount account) {
+    return FinancialAccountHandler.TYPE_BANK.equals(account.getType())
+        && RemittanceSepaProvisioning.isEurAccount(account) && isFlagEnabled();
   }
 
   /**
@@ -105,11 +134,11 @@ class FinancialAccountRemittanceSupport {
    * the generic CRUD inserted (and, outside a batch, committed) the account; the client setup it
    * relies on was committed with it by {@link #prepareClient}.
    *
-   * @param account the persisted account; {@code null}, a non-Bank account or the flag off is a
-   *     no-op
+   * @param account the persisted account; {@code null}, a non-Bank account, an account not in
+   *     euros or the flag off is a no-op
    */
   void linkNewAccount(FIN_FinancialAccount account) {
-    if (account == null || !appliesTo(account.getType())) {
+    if (account == null || !appliesTo(account)) {
       return;
     }
     ensureAccountLinks(account);
@@ -121,10 +150,10 @@ class FinancialAccountRemittanceSupport {
    *
    * @param account the created and flushed account
    * @return a 409 response on a provisioning conflict (the transaction is rolled back), or
-   *     {@code null} when it was provisioned or does not apply
+   *     {@code null} when it was provisioned or does not apply (not Bank, not in euros, flag off)
    */
   NeoResponse provisionNewAccount(FIN_FinancialAccount account) {
-    if (account == null || !appliesTo(account.getType())) {
+    if (account == null || !appliesTo(account)) {
       return null;
     }
     return provision(() -> provisionAccount(account));
@@ -281,7 +310,7 @@ class FinancialAccountRemittanceSupport {
   }
 
   /**
-   * Create post-hook: after a successful create, links a new Bank account to the two SEPA
+   * Create post-hook: after a successful create, links a new Bank account in euros to the two SEPA
    * remittance payment methods while the {@code sepa-remittances} flag is on
    * ({@link #linkNewAccount}). Outside a batch the account is already committed, so a failure is
    * logged, not answered: the account stays usable, without the remittance methods, and is then

@@ -99,6 +99,11 @@ public final class RemittanceSepaProvisioning {
   public static final String PARAM_SCHEME = "ETGO_SEPA_SCHEME";
   /** HQL parameter the {@link #activeRemittanceLinkExists} fragment binds the marker name to. */
   public static final String PARAM_MARKER = "marker";
+  /**
+   * ETP-6247: {@code C_Currency_ID} of the euro, the only currency of a SEPA remittance account
+   * ({@link #isEurAccount}); for HQL filters outside this package.
+   */
+  public static final String EUR_CURRENCY_ID = RemittanceFileReadiness.EUR_ID;
   /** HQL parameter names shared by the lookups of this class. */
   private static final String Q_CLIENT = "client";
   private static final String Q_ACCOUNT = "account";
@@ -726,9 +731,41 @@ public final class RemittanceSepaProvisioning {
     return count == null || count == 0;
   }
 
+  /**
+   * ETP-6247 — whether {@code account} is in euros ({@code C_Currency_ID}
+   * {@value RemittanceFileReadiness#EUR_ID}), the only currency a SEPA remittance account may have
+   * (product decision of 2026-11-30). The one predicate every remittance rule reads: the account
+   * selector (as HQL, {@code a.currency.id = :eur}), the header write and the
+   * {@code prepareRemittanceAccount} / {@code sepaFileData} refusals
+   * ({@link RemittanceHeaderHandler#eligibilityRefusal}), the lazy and the creation-time
+   * provisioning, the «Procesar» / «Confirmar» guard and the file readiness. No currency, or no
+   * account, is not euros.
+   *
+   * @param account the financial account, may be {@code null}
+   * @return whether its currency is the euro
+   */
+  public static boolean isEurAccount(FIN_FinancialAccount account) {
+    return account != null && account.getCurrency() != null
+        && isEurCurrency(account.getCurrency().getId());
+  }
+
+  /**
+   * ETP-6247 — whether {@code currencyId} is the euro ({@value #EUR_CURRENCY_ID}): the string form of
+   * {@link #isEurAccount}, for a caller that holds only the currency id (an account create body).
+   *
+   * @param currencyId a {@code C_Currency_ID}, may be {@code null}
+   * @return whether it is the euro; {@code null} is not
+   */
+  public static boolean isEurCurrency(String currencyId) {
+    return EUR_CURRENCY_ID.equals(currencyId);
+  }
+
   /** What {@link #provisionIfNeverLinked} did. */
   public enum LazyProvisioning {
-    /** Not a never-linked Bank account (already linked, not Bank, inactive): nothing to do. */
+    /**
+     * Not a never-linked Bank account in euros (already linked, not Bank, inactive, or not in
+     * euros): nothing to do.
+     */
     NOT_NEEDED,
     /** Linked now. */
     PROVISIONED,
@@ -742,14 +779,18 @@ public final class RemittanceSepaProvisioning {
    * per-client lock and a dozen lookups) runs ONLY when the client has no remittance types yet
    * ({@link #isClientProvisioned}); otherwise only the account's links are created
    * ({@link #ensureAccountLinks}), so a write never pays the full client setup twice. Idempotent:
-   * an account with links answers {@link LazyProvisioning#NOT_NEEDED} after one count query. No
-   * currency filter. The caller (the header write) checks the flag and handles a failure.
+   * an account with links answers {@link LazyProvisioning#NOT_NEEDED} after one count query.
+   * ETP-6247: only an account in euros ({@link #isEurAccount}) is provisioned; any other answers
+   * {@link LazyProvisioning#NOT_NEEDED} with nothing written, and the caller refuses it through
+   * {@link RemittanceHeaderHandler#eligibilityRefusal} / {@link RemittanceHeaderHandler#accountRefusal}
+   * ({@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_EUR}). The caller (the header write) checks
+   * the flag and handles a failure.
    *
    * @param account the financial account, may be {@code null}
    * @return what was done
    */
   public static LazyProvisioning provisionIfNeverLinked(FIN_FinancialAccount account) {
-    if (!isNeverLinkedBankAccount(account)) {
+    if (!isEurAccount(account) || !isNeverLinkedBankAccount(account)) {
       return LazyProvisioning.NOT_NEEDED;
     }
     if (!isClientProvisioned(account.getClient())) {
