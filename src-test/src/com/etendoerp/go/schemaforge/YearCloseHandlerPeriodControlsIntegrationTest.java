@@ -67,6 +67,7 @@ public class YearCloseHandlerPeriodControlsIntegrationTest extends OBBaseTest {
         "select pc.period.year.id from " + PeriodControl.ENTITY_NAME
             + " pc where pc.periodStatus = 'O' and pc.period.year.client.id = :c order by pc.period.year.id")
         .setParameter("c", QA_TEST_CLIENT_ID).setMaxResults(1).uniqueResult();
+    assertNotNull("The database must hold a year with open period controls", yearId);
     year = OBDal.getInstance().get(Year.class, yearId);
     assertNotNull("The database must hold a year with open period controls", year);
     controlIds = ids("pc.periodStatus = 'O'", 4);
