@@ -59,7 +59,9 @@ import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
  *   <li><b>Use.</b> {@link #validate} answers valid, expired, unavailable (the customer is
  *       blocked, inactive, or the issuing company's plan expired — decision D-1) or invalid.</li>
  *   <li><b>Renew.</b> {@link #renew} emails a new link to the expired link's own To and CC, never
- *       to whoever opened it.</li>
+ *       to whoever opened it — and only to those of them that are still the customer's email or
+ *       an active contact person's ({@link PortalRenewalRecipients}). A link sent to nobody of the
+ *       customer's is never renewed: it lives its normal lifetime and then stays expired.</li>
  * </ol>
  *
  * <p><b>The {@code bp-portal-link} gate is checked inside {@link #mintForSend}, before anything
@@ -89,7 +91,14 @@ public class PortalLinkService {
     UNAVAILABLE
   }
 
-  /** What a renewal attempt did. */
+  /**
+   * What a renewal attempt did.
+   *
+   * <p>The {@code *_PARTIAL} values are their plain counterparts when some of the expired link's
+   * recipients are no longer the customer's own addresses and were left out
+   * ({@link PortalRenewalRecipients#isPartial()}); use {@link #isRenewed()},
+   * {@link #isRecentlySent()} and {@link #isPartial()} rather than comparing values one by one.
+   */
   public enum RenewalOutcome {
     /** Unknown or unusable token: the same answer as an invalid link. */
     INVALID,
@@ -97,12 +106,44 @@ public class PortalLinkService {
     NOT_EXPIRED,
     /** A new link was emailed. */
     SENT,
+    /** A new link was emailed, to the customer's own addresses among the link's recipients only. */
+    SENT_PARTIAL,
     /** A new link was emailed recently (cool-down, daily limit, or the email service's own). */
     RECENTLY_SENT,
+    /** As {@link #RECENTLY_SENT}, and some of the link's recipients do not qualify for it. */
+    RECENTLY_SENT_PARTIAL,
     /** The customer is blocked or inactive, or the issuing company's plan expired. */
     UNAVAILABLE,
+    /**
+     * None of the link's recipients is the customer's email or one of its active contact persons':
+     * the link is never renewed, nothing was sent (see {@link PortalRenewalRecipients}).
+     */
+    NOT_RENEWABLE,
     /** The email could not be sent; worth retrying. */
-    FAILED
+    FAILED;
+
+    /** @return {@code true} when a new link went out now or recently */
+    public boolean isRenewed() {
+      return this == SENT || this == SENT_PARTIAL || isRecentlySent();
+    }
+
+    /** @return {@code true} when nothing was sent now because one went out recently */
+    public boolean isRecentlySent() {
+      return this == RECENTLY_SENT || this == RECENTLY_SENT_PARTIAL;
+    }
+
+    /** @return {@code true} when some of the link's recipients were left out of the renewal */
+    public boolean isPartial() {
+      return this == SENT_PARTIAL || this == RECENTLY_SENT_PARTIAL;
+    }
+
+    static RenewalOutcome sent(boolean partial) {
+      return partial ? SENT_PARTIAL : SENT;
+    }
+
+    static RenewalOutcome recentlySent(boolean partial) {
+      return partial ? RECENTLY_SENT_PARTIAL : RECENTLY_SENT;
+    }
   }
 
   /** A link minted for an email: its row id and the absolute URL to put in the email. */
@@ -196,6 +237,8 @@ public class PortalLinkService {
   private static final String ERROR_COOLDOWN = "COOLDOWN";
   private static final String ERROR_DAILY_LIMIT = "DAILY_LIMIT";
   private static final String ERROR_SEND_FAILED = "SEND_FAILED";
+  /** Renewal refused: no recipient of the link is the customer's email or a contact person's. */
+  static final String ERROR_RECIPIENT_NOT_CONTACT = "RECIPIENT_NOT_CONTACT";
   private static final Duration ONE_DAY = Duration.ofDays(1);
 
   private final PortalAccessChecks accessChecks;
@@ -269,11 +312,14 @@ public class PortalLinkService {
   }
 
   /**
-   * Mints the pending link a renewal email will carry: same document, Business Partner,
-   * recipients and language as the expired link, chained to it.
+   * Mints the pending link a renewal email will carry: same document, Business Partner and
+   * language as the expired link, chained to it, recorded with the recipients the renewal email
+   * actually goes to — the expired link's To and CC filtered by {@link #renewalRecipients}, so a
+   * renewed link is itself renewed to the same people.
    *
    * @param expiredLinkId the link that was opened after it expired
-   * @return the minted link, or empty when the expired link cannot be read
+   * @return the minted link, or empty when the expired link cannot be read or none of its
+   *     recipients qualifies
    */
   public Optional<MintedLink> mintRenewal(String expiredLinkId) {
     OBContext.setAdminMode(true);
@@ -283,6 +329,10 @@ public class PortalLinkService {
         return Optional.empty();
       }
       PortalLink source = expired.get();
+      PortalRenewalRecipients recipients = renewalRecipients(source);
+      if (recipients.isEmpty()) {
+        return Optional.empty();
+      }
       PortalLinkDal.NewLink link = new PortalLinkDal.NewLink();
       link.id = SequenceIdData.getUUID();
       link.client = OBDal.getInstance().get(Client.class, source.getClientId());
@@ -295,8 +345,8 @@ public class PortalLinkService {
       link.parentLinkId = source.getId();
       link.rootLinkId = source.getRootLinkId();
       link.contractName = RENEWAL_CONTRACT;
-      link.recipientsTo = source.getRecipientsTo();
-      link.recipientsCc = source.getRecipientsCc();
+      link.recipientsTo = recipients.getTo();
+      link.recipientsCc = recipients.getCc();
       link.language = source.getLanguage();
       return insert(link);
     } catch (RuntimeException e) {
@@ -472,14 +522,25 @@ public class PortalLinkService {
   }
 
   /**
-   * Emails a new link for an expired one, to the expired link's own To and CC.
+   * Emails a new link for an expired one, to those of the expired link's own To and CC that are
+   * the customer's own addresses.
    *
    * <p>In order: the token must name a sent link; the customer must not be blocked or inactive and
    * the issuing company's plan must be current (story item 5) — checked before expiry, so a closed
-   * customer is told "unavailable" whatever the link's age; the link must have expired; the
-   * per-link cool-down (15 minutes by default, decided by the PO) and the optional
-   * per-Business-Partner daily ceiling (off by default) must allow it. Each refusal is recorded as
-   * a {@code portal.link.renewed} error event with its reason.
+   * customer is told "unavailable" whatever the link's age; the link must have expired; at least
+   * one of its recipients must be, now, the customer's email or an active contact person's
+   * ({@link PortalRenewalRecipients}) — otherwise {@link RenewalOutcome#NOT_RENEWABLE}, checked
+   * before the row lock since nothing will be sent; the per-link cool-down (15 minutes by default,
+   * decided by the PO) and the optional per-Business-Partner daily ceiling (off by default) must
+   * allow it. Each refusal is recorded as a {@code portal.link.renewed} error event with its
+   * reason ({@code RECIPIENT_NOT_CONTACT} for a link sent to nobody of the customer's).
+   *
+   * <p><b>Partial renewals.</b> When only some recipients qualify, the new link goes to those only
+   * and the outcome is {@link RenewalOutcome#SENT_PARTIAL} (or
+   * {@link RenewalOutcome#RECENTLY_SENT_PARTIAL}), so the portal can say the new link went to the
+   * customer's registered addresses. The same filter is applied again, against the same data,
+   * when the renewal email resolves its recipients and when its link is minted
+   * ({@link #renewalRecipients}): the email contract never takes recipients from its command.
    *
    * <p><b>The cool-down holds across concurrent requests and across nodes.</b> The expired link's
    * row is locked ({@code SELECT … FOR UPDATE}) before the limits are read, so a second open of the
@@ -527,37 +588,84 @@ public class PortalLinkService {
       return RenewalOutcome.INVALID;
     }
     PortalLink expired = sent.get();
-    Optional<String> blocked = accessChecks.blockReasonOrClosed(expired.getClientId(),
-        expired.getBusinessPartnerId());
-    if (blocked.isPresent()) {
-      log.info("Portal link {} was not renewed: {}", expired.getId(), blocked.get());
-      PortalUsageEvents.renewalRefused(expired, blocked.get());
-      return RenewalOutcome.UNAVAILABLE;
+    Optional<RenewalOutcome> closed = closedOrNotExpired(expired);
+    if (closed.isPresent()) {
+      return closed.get();
     }
-    if (!expired.isExpiredAt(clock.instant())) {
-      return RenewalOutcome.NOT_EXPIRED;
+    // Checked before the lock: nothing will be sent, so there is nothing to serialize.
+    PortalRenewalRecipients recipients = renewalRecipients(expired);
+    if (recipients.isEmpty()) {
+      log.info("Portal link {} was not renewed: no recipient is the customer's", expired.getId());
+      PortalUsageEvents.renewalRefused(expired, ERROR_RECIPIENT_NOT_CONTACT);
+      return RenewalOutcome.NOT_RENEWABLE;
     }
+    boolean partial = recipients.isPartial();
     // Held until this request's transaction commits; see the method javadoc.
     PortalLinkDal.lockForRenewal(expired.getId());
     Optional<String> limited = limitReached(expired, clock.instant());
     if (limited.isPresent()) {
       PortalUsageEvents.renewalRefused(expired, limited.get());
-      return RenewalOutcome.RECENTLY_SENT;
+      return RenewalOutcome.recentlySent(partial);
     }
+    return sendRenewal(expired, partial);
+  }
+
+  /**
+   * The first two refusals, in order: blocked or closed customer (whatever the link's age), then
+   * a link that has not expired.
+   */
+  private Optional<RenewalOutcome> closedOrNotExpired(PortalLink expired) {
+    Optional<String> blocked = accessChecks.blockReasonOrClosed(expired.getClientId(),
+        expired.getBusinessPartnerId());
+    if (blocked.isPresent()) {
+      log.info("Portal link {} was not renewed: {}", expired.getId(), blocked.get());
+      PortalUsageEvents.renewalRefused(expired, blocked.get());
+      return Optional.of(RenewalOutcome.UNAVAILABLE);
+    }
+    if (!expired.isExpiredAt(clock.instant())) {
+      return Optional.of(RenewalOutcome.NOT_EXPIRED);
+    }
+    return Optional.empty();
+  }
+
+  private RenewalOutcome sendRenewal(PortalLink expired, boolean partial) {
     String status = renewalSender.apply(expired);
     if (TransactionalEmailService.STATUS_SENT.equals(status)) {
-      return RenewalOutcome.SENT;
+      return RenewalOutcome.sent(partial);
     }
     // The email did not leave: its pending row must not count against the cool-down.
     PortalLinkDal.deactivatePendingRenewalsOf(expired.getId());
     if (TransactionalEmailService.STATUS_DUPLICATE.equals(status)
         || TransactionalEmailService.STATUS_THROTTLED.equals(status)) {
       PortalUsageEvents.renewalRefused(expired, status);
-      return RenewalOutcome.RECENTLY_SENT;
+      return RenewalOutcome.recentlySent(partial);
     }
     log.warn("Renewal email for portal link {} was not sent: {}", expired.getId(), status);
     PortalUsageEvents.renewalRefused(expired, ERROR_SEND_FAILED);
     return RenewalOutcome.FAILED;
+  }
+
+  /**
+   * Who a renewal of this link may go to: its To and CC filtered by the customer's current email
+   * and its active contact persons' emails ({@link PortalRenewalRecipients}). Read from the
+   * database on every call, so it always reflects the data as it is now.
+   *
+   * <p>Used by {@link #renew} to decide, by {@link #mintRenewal} to record the new link's
+   * recipients and by the {@code portal-link-renewal} email contract to address the email — the
+   * one filter for all three.
+   *
+   * @param link the expired link
+   * @return the recipients a renewal may go to; {@link PortalRenewalRecipients#isEmpty()} when the
+   *     link is not renewable
+   */
+  public PortalRenewalRecipients renewalRecipients(PortalLink link) {
+    OBContext.setAdminMode(true);
+    try {
+      return PortalRenewalRecipients.of(link,
+          PortalLinkDal.findCustomerEmails(link.getClientId(), link.getBusinessPartnerId()));
+    } finally {
+      OBContext.restorePreviousMode();
+    }
   }
 
   /**

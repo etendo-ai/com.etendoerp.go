@@ -33,6 +33,7 @@ import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.portal.PortalLink;
 import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.portal.PortalLogoReference;
+import com.etendoerp.go.portal.PortalRenewalRecipients;
 import com.etendoerp.go.portal.PortalRenewalScope;
 import com.etendoerp.go.schemaforge.email.EmailAuthorizationResult;
 import com.etendoerp.go.schemaforge.email.EmailContract;
@@ -60,7 +61,10 @@ import com.etendoerp.go.schemaforge.email.render.ValidityWindow;
  * the command carries only that link's id ({@code linkId}), the document id (so the send files
  * under the document's history) and the tenant. The new link goes to exactly the expired link's
  * To and CC — never to whoever opened it — so a leaked link can at worst re-mail the original
- * customer, never hand its holder a fresh one.
+ * customer, never hand its holder a fresh one. Of those, only the addresses that are still the
+ * customer's email or an active contact person's receive it
+ * ({@code PortalLinkService#renewalRecipients}, the same filter the service decided with): a CC
+ * becomes the To when no To qualifies, and a link with no qualifying recipient is never renewed.
  *
  * <p><b>Only {@code PortalLinkService#renew} may trigger it.</b> This contract sits in the same
  * registry the {@code /sws/neo/email-contracts/{contract}/send} endpoint dispatches to; without a
@@ -151,12 +155,14 @@ final class PortalLinkRenewalEmailContract implements EmailContract {
     if (!link.isPresent()) {
       return EmailRecipientResolution.rejected(409, MESSAGE_NO_LINK);
     }
-    List<String> to = validOnly(link.get().getRecipientsTo());
+    // Only the link's recipients that are still the customer's own addresses (ETP-6209 QA/PO).
+    PortalRenewalRecipients qualifying = linkService.renewalRecipients(link.get());
+    List<String> to = validOnly(qualifying.getTo());
     if (to.isEmpty()) {
       return EmailRecipientResolution.noRecipient("The portal link has no valid recipient");
     }
     return EmailRecipientResolution.serverResolved(
-        EmailRecipientSet.of(to, validOnly(link.get().getRecipientsCc())));
+        EmailRecipientSet.of(to, validOnly(qualifying.getCc())));
   }
 
   @Override
@@ -172,7 +178,7 @@ final class PortalLinkRenewalEmailContract implements EmailContract {
     if (!minted.isPresent()) {
       return EmailContractResolution.rejected(400,
           TransactionalEmailService.STATUS_VALIDATION_FAILED,
-          "A portal link could not be built: the app base URL may not be configured");
+          "The renewed portal link could not be minted");
     }
     PortalLink link = expired.get();
     String language = link.getLanguage();
