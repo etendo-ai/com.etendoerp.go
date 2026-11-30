@@ -50,6 +50,8 @@ name: Full Pipeline Pilot
 #                                  results.json, each attempt's raw output and the gateway log; the
 #                                  env logs, openbravo.log with NeoRecordVersion at DEBUG, and the
 #                                  Tomcat output of both starts (tomcat-sepa-off.log, tomcat.log)
+# Both log artifacts are public (public repo): the secrets the job and the suite held are redacted
+# from them before the upload (scripts/redact-ci-logs.py, scripts/public-api-e2e-ci.mjs).
 #
 # Secrets: ETENDOBOT_TOKEN reads etendo_core, schema_forge, etendo-localenv, the GitHub modules,
 # com.etendoerp.jenkins.pipelines and the npm packages; NEXUS_USER/NEXUS_PASSWORD resolve
@@ -544,6 +546,16 @@ jobs:
           retention-days: ${{ env.RETENTION_DAYS }}
           if-no-files-found: ignore
 
+      # The repo is public and so are its artifacts: openbravo.log is uploaded since ETP-6471, so the
+      # secrets this job holds are redacted from every file below first (see scripts/redact-ci-logs.py).
+      - name: Redact secrets from the logs to upload
+        if: always()
+        env:
+          REDACT_ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          REDACT_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          REDACT_LOCALENV_CACHE_RO_SECRET: ${{ secrets.LOCALENV_CACHE_RO_SECRET }}
+        run: python3 etendo_core/modules/com.etendoerp.go/scripts/redact-ci-logs.py etendo_core/build/local-env/catalina/logs etendo_core/build/local-env/*.log*
+
       - name: Upload the environment logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -728,7 +740,11 @@ jobs:
       # Signs in, creates two API keys, starts the gateway on a free port, runs the suite and always
       # deletes the keys. Its own timer stops it before the job's limit, so the cleanup still runs.
       # A failing file is run once more by the script; a test that passes only then is flaky
-      # (<flakyFailure> in junit.xml), shown in the summary, never as a clean pass.
+      # (<flakyFailure> in junit.xml), shown in the summary, never as a clean pass. At the end the
+      # script redacts every credential it held (API key secrets, session cookies, CSRF tokens, the
+      # password) in its results and in PUBLIC_API_E2E_REDACT_PATHS.
+      # The same steps run in com.etendoerp.go's full-pipeline-pilot.yml and etendo_schema_forge's
+      # full-pipeline.yml (ETP-6471): change both.
       - name: Public API E2E (structured-address-for-sepa off)
         if: steps.changes.outputs.run == 'true'
         working-directory: etendo_core/schema_forge
@@ -738,6 +754,7 @@ jobs:
           PUBLIC_API_E2E_PASSWORD: ${{ secrets.PUBLIC_API_E2E_PASSWORD }}
           PUBLIC_API_E2E_RESULTS_DIR: ${{ runner.temp }}/public-api-e2e/sepa-off
           PUBLIC_API_E2E_STRUCTURED_ADDRESS: 'off'
+          PUBLIC_API_E2E_REDACT_PATHS: ${{ github.workspace }}/etendo_core/build/local-env/catalina/logs:${{ github.workspace }}/etendo_core/build/local-env/tomcat.log
           PUBLIC_API_E2E_TIMEOUT_MINUTES: '25'
         run: make public-api-e2e-ci
 
@@ -745,27 +762,31 @@ jobs:
       # account); on 2026-11-30 this lane was green, every flag off, while the suite failed there.
       # The flag is read when Tomcat starts, so the second run restarts it with the flag on: about a
       # minute, against 6 to 12 for a second environment. It runs when the first run failed too.
-      # The on state needs ETP-6491 in the schema_forge checkout (street_name in the manifest, and
-      # the fixtures that send it); without it every address create answers 400, so the run is
-      # skipped with a warning. Drop this check once ETP-6491 is on develop and main.
+      # The on state needs ETP-6491 in the schema_forge the suite comes from (street_name in the
+      # manifest, and the fixtures that send it); without it every address create answers 400, so
+      # the run is skipped with a warning. Drop this check once ETP-6491 is on develop and main.
+      # The proof that the flag reached Tomcat is the contacts check PUBLIC_API_E2E_STRUCTURED_ADDRESS
+      # turns on, which needs schema_forge with ETP-6471 (3b00bac44 or later): an older one ignores
+      # the variable. So schema_forge's ETP-6471 merges before com.etendoerp.go's.
       - name: Can the suite run with structured-address-for-sepa on?
         id: sepa-on
         if: ${{ !cancelled() && steps.gateway.outcome == 'success' }}
         working-directory: etendo_core/schema_forge
         env:
-          SF_BRANCH: ${{ steps.build-env.outputs.schema_forge_branch }}
+          SF_REF: ${{ steps.build-env.outputs.schema_forge_branch }}
         run: |
           if grep -q '"street_name"' public-api/base.v1.json; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
-            msg="structured-address-for-sepa on: not run, schema_forge $SF_BRANCH predates ETP-6491 (no street_name in public-api/base.v1.json)."
+            msg="structured-address-for-sepa on: not run, schema_forge $SF_REF predates ETP-6491 (no street_name in public-api/base.v1.json)."
             echo "::warning::$msg"
             echo "> $msg" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # local-env truncates tomcat.log on every start: the first run's copy is kept beside it.
       - name: Restart Tomcat with structured-address-for-sepa on
+        id: restart-on
         if: ${{ !cancelled() && steps.sepa-on.outputs.run == 'true' }}
         working-directory: etendo_core
         env:
@@ -788,7 +809,7 @@ jobs:
       # PUBLIC_API_E2E_STRUCTURED_ADDRESS=on makes the contacts flow check that a read carries
       # street_name, so a flag that did not reach Tomcat fails here instead of re-running "off".
       - name: Public API E2E (structured-address-for-sepa on)
-        if: ${{ !cancelled() && steps.sepa-on.outputs.run == 'true' }}
+        if: ${{ !cancelled() && steps.restart-on.outcome == 'success' }}
         working-directory: etendo_core/schema_forge
         env:
           NEO_BASE_URL: http://localhost:8080/etendo
@@ -796,6 +817,7 @@ jobs:
           PUBLIC_API_E2E_PASSWORD: ${{ secrets.PUBLIC_API_E2E_PASSWORD }}
           PUBLIC_API_E2E_RESULTS_DIR: ${{ runner.temp }}/public-api-e2e/sepa-on
           PUBLIC_API_E2E_STRUCTURED_ADDRESS: 'on'
+          PUBLIC_API_E2E_REDACT_PATHS: ${{ github.workspace }}/etendo_core/build/local-env/catalina/logs:${{ github.workspace }}/etendo_core/build/local-env/tomcat.log
           PUBLIC_API_E2E_TIMEOUT_MINUTES: '25'
         run: make public-api-e2e-ci
 
@@ -806,6 +828,7 @@ jobs:
         env:
           RESULTS: ${{ runner.temp }}/public-api-e2e
           SEPA_ON: ${{ steps.sepa-on.outputs.run }}
+          RESTART_ON: ${{ steps.restart-on.outcome }}
         run: |
           python3 - <<'PY'
           import html, os, xml.etree.ElementTree as ET
@@ -816,6 +839,10 @@ jobs:
               label = f'structured-address-for-sepa {state}'
               if state == 'on' and os.environ.get('SEPA_ON') != 'true':
                   out.append(f'**{label}**: not run.')
+                  continue
+              if state == 'on' and os.environ.get('RESTART_ON') != 'success':
+                  out.append(f'**{label}**: not run, Tomcat did not restart with the flag on (see "Restart Tomcat with structured-address-for-sepa on").')
+                  print(f'::error title=Public API E2E::{label} not run: Tomcat did not restart with the flag on.')
                   continue
               try:
                   root = ET.parse(os.path.join(os.environ['RESULTS'], f'sepa-{state}', 'junit.xml')).getroot()
@@ -841,6 +868,18 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               summary.write(text)
           PY
+
+      # Both repos are public, and so are their artifacts. The script above redacted what it held;
+      # this redacts the secrets the job holds from every file uploaded below, rotated .gz included.
+      # A hit is replaced and reported as a warning, never printed.
+      - name: Redact secrets from the logs to upload
+        if: always() && steps.changes.outputs.run == 'true'
+        env:
+          REDACT_PUBLIC_API_E2E_PASSWORD: ${{ secrets.PUBLIC_API_E2E_PASSWORD }}
+          REDACT_ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          REDACT_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          REDACT_LOCALENV_CACHE_RO_SECRET: ${{ secrets.LOCALENV_CACHE_RO_SECRET }}
+        run: python3 etendo_core/modules/com.etendoerp.go/scripts/redact-ci-logs.py "$RUNNER_TEMP/public-api-e2e" etendo_core/build/local-env/catalina/logs etendo_core/build/local-env/*.log*
 
       # catalina/logs holds openbravo.log, the application log (tomcat.log is only the JVM's
       # stdout: startup and what log4j does not take). Rotated files (.gz, .log.1) included.
