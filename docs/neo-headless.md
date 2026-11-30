@@ -11736,6 +11736,10 @@ report-contract.json` SQL the two Node report engines (`schema_forge`'s Vite dev
 table already uses — adding a spec/entity row did not change that report's access boundary, only
 added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual implementation
 (Node/SQL-placeholder for the SPA, Java/bind-parameter for MCP) of the same query.
+ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
+(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, except R/C dated
+on or after `dateTo`), and `generate_balance_sheet` counts R/C entries only when dated before each end
+date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
@@ -11921,9 +11925,9 @@ line-capped — `lines` array), so those numbers stay numerically correct even w
 `bpartner`/`product`/`project`/`costcenter` (mirroring the contract's `groupByValue`/
 `groupByField` parameter pairs) and nests accounts inside each dimension group exactly like
 `report-grouping.js`'s `buildNestedGroups` does for the SPA. See `GeneralLedgerReportHandler`'s
-own class javadoc for the full parameter list, the `factaccttype NOT IN ('R', 'C')` scope (the
-contract's own main-query filter — its `openingQuery` deliberately carries NO `factaccttype`
-filter at all, exactly reproduced here), and the org-filter semantics (exact-match, same as
+own class javadoc for the full parameter list, the entry-type scope (since ETP-6065 every
+`factaccttype` is listed, R, C and O included, as in Classic; the `openingQuery` carries no
+`factaccttype` filter either), and the org-filter semantics (exact-match, same as
 `report-trial-balance`/`report-journal-entries`).
 
 This resolution logic lives in `com.etendoerp.go.schemaforge.util.ReportAccessCatalog` — a shared
