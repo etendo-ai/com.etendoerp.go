@@ -265,6 +265,15 @@ SELECT DISTINCT ps.c_invoice_id FROM fin_payment_schedule ps
    AND ps.c_invoice_id IS NOT NULL
 ```
 
+**Declarative form — `TARGET_LINK_COLUMN_ID`.** When the source row carries the target's FK, set
+the FK column instead of writing a resolver: the generator renders it (`COALESCE(NEW.fk, OLD.fk)
+FROM dual` for an `IsParent = 'Y'` FK, the Pattern 2 `UNION` form otherwise), so `FROM dual` can
+never be forgotten. Real example, ETP-6148: `REM_Remittance.EM_Etgo_Line_Count` /
+`EM_Etgo_Total_Amt` each depend on `REM_RemittanceLine` with `TARGET_LINK_COLUMN_ID` =
+`REM_RemittanceLine.REM_Remittance_ID`, watching `IsActive` (and `Amount` for the total). The
+source table belongs to another module (`org.openbravo.module.remittance`), so GO declares it in
+`AD_MODULE_DEPENDENCY`.
+
 No dependency is needed on a middle table whose rows are never re-pointed on their own
 (`fin_payment_detail`: it is linked and unlinked through the schedule detail, which is watched).
 The target's own table needs none either here: the function reads no `C_Invoice` column, and a new

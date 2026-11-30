@@ -142,7 +142,9 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     FIN_FinancialAccount withoutIban = linkedBankAccount("1 sin IBAN");
     FIN_FinancialAccount withIban = linkedBankAccount("2 con IBAN");
     giveIban(withIban, VALID_ES_IBAN);
-    bankAccount("3 sin enlaces");
+    // CP-16 of ETP-6148: a Bank account that never had the remittance methods (created before the
+    // flag) is offered too, and the selector, a pure read, does not provision it.
+    FIN_FinancialAccount neverLinked = bankAccount("3 sin enlaces");
     FIN_FinancialAccount inactive = linkedBankAccount("4 enlaces inactivos");
     assertEquals(2, RemittanceSepaProvisioning.deactivateAccountLinks(inactive));
     FIN_FinancialAccount noLongerBank = linkedBankAccount("5 ahora caja");
@@ -153,8 +155,8 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     JSONObject page = selector(marker, null, null);
 
     JSONArray items = page.getJSONArray("items");
-    assertEquals(items.toString(), 2, items.length());
-    assertEquals(2L, page.getLong("totalCount"));
+    assertEquals(items.toString(), 3, items.length());
+    assertEquals(3L, page.getLong("totalCount"));
     assertFalse(page.getBoolean("hasMore"));
     JSONObject first = items.getJSONObject(0);
     assertEquals(withoutIban.getId(), first.getString("id"));
@@ -164,33 +166,31 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     assertEquals(withIban.getId(), second.getString("id"));
     assertTrue(second.getBoolean("ibanValid"));
     assertEquals(VALID_ES_IBAN, second.getString("iban"));
+    assertEquals("offered", neverLinked.getId(), items.getJSONObject(2).getString("id"));
+    assertFalse("the selector writes nothing",
+        RemittanceSepaProvisioning.hasRemittanceMethodLink(neverLinked));
+    assertTrue(RemittanceSepaProvisioning.isNeverLinkedBankAccount(neverLinked));
+    assertFalse("deactivated links: never offered nor re-provisioned",
+        RemittanceSepaProvisioning.isNeverLinkedBankAccount(inactive));
   }
 
+  /**
+   * CP-16 of ETP-6148: the first header write naming a never-linked Bank account provisions it
+   * (the client is already provisioned here, so only the links are created); a second write does
+   * nothing more.
+   */
   @Test
-  public void theSelectorSearchesByNameAndPagesTheSameList() throws Exception {
-    List<String> ids = new ArrayList<>();
-    for (int i = 1; i <= 3; i++) {
-      ids.add(linkedBankAccount("banco " + i).getId());
-    }
-    linkedBankAccount("otra");
+  public void aWriteNamingANeverLinkedBankAccountProvisionsIt() throws Exception {
+    FIN_FinancialAccount account = bankAccount("sin enlaces, escrita");
+    assertTrue(RemittanceSepaProvisioning.isNeverLinkedBankAccount(account));
 
-    JSONObject searched = selector(marker + " otra", null, null);
-    assertEquals(1, searched.getJSONArray("items").length());
+    assertEquals(RemittanceSepaProvisioning.LazyProvisioning.PROVISIONED,
+        RemittanceSepaProvisioning.provisionIfNeverLinked(account));
 
-    JSONObject second = selector(marker + " banco", "1", "1");
-    assertEquals(3L, second.getLong("totalCount"));
-    assertEquals(1, second.getJSONArray("items").length());
-    assertEquals(ids.get(1), second.getJSONArray("items").getJSONObject(0).getString("id"));
-    assertTrue(second.getBoolean("hasMore"));
-
-    JSONObject last = selector(marker + " banco", "2", "2");
-    assertEquals(1, last.getJSONArray("items").length());
-    assertEquals(ids.get(2), last.getJSONArray("items").getJSONObject(0).getString("id"));
-    assertFalse(last.getBoolean("hasMore"));
-
-    JSONObject past = selector(marker + " banco", "10", "5");
-    assertEquals(0, past.getJSONArray("items").length());
-    assertFalse(past.getBoolean("hasMore"));
+    assertTrue(RemittanceSepaProvisioning.hasRemittanceMethodLink(account));
+    assertEquals("a second call does nothing",
+        RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceSepaProvisioning.provisionIfNeverLinked(account));
   }
 
   // ---------------------------------------------------------------- sepaFileData

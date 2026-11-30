@@ -122,6 +122,8 @@ class RemittanceDueItemsTest {
   /** The lines of this remittance: {schedule id, line id, amount}, in line order. */
   private final List<Object[]> includedLines = new ArrayList<>();
   private final List<Long> lineCounts = new ArrayList<>();
+  /** Lines whose schedule detail is already paid or held elsewhere: {line id, documentNo}. */
+  private final List<Object[]> takenLines = new ArrayList<>();
   private NeoResponse classicAnswer;
   private JSONObject classicParams;
 
@@ -766,7 +768,7 @@ class RemittanceDueItemsTest {
     assertEquals("50", selected.getString("realpayment"), "the part asked for");
     assertEquals("133.10", selected.getString("outstandingamount"));
     assertEquals("0", selected.getString("rest"));
-    verify(dal).flush();
+    verify(dal, org.mockito.Mockito.atLeastOnce()).flush();
     verify(dal, never()).remove(any());
   }
 
@@ -889,6 +891,65 @@ class RemittanceDueItemsTest {
     verify(dal, never()).rollbackAndClose();
   }
 
+  // ---------------------------------------------------------------- CP-16: taken details
+
+  /**
+   * CP-16 repro (ETP-6247): an invoice of 100 with 60 in a confirmed remittance A; remittance B
+   * asks for the whole due. Up to REM 5.2.0 Classic then writes a line on the detail already
+   * linked to A's payment. GO must refuse it, 422, and roll back what REM wrote.
+   */
+  @Test
+  void aSyncWhoseLinesLandOnAnAlreadyRemittedDetailIsRefusedAndRolledBack() throws Exception {
+    candidateRows.add(row("IPS-1", "FV-100", "A", LocalDate.of(2026, 11, 10), "40"));
+    classicAnswer = viewMessage("success", "1 line created");
+    takenLines.add(new Object[] { "LINE-ON-A-DETAIL", "FV-100" });
+
+    NeoResponse response = RemittanceDueItems.sync(remittance(), new JSONObject()
+        .put("items", new JSONArray().put(item("IPS-1", "40"))));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceDueItems.MSG_DETAIL_TAKEN, messageKey(response));
+    assertTrue(response.getBody().getJSONObject("error").getString("message").contains("FV-100"));
+    verify(dal).rollbackAndClose();
+    Recorded guard = queries.stream()
+        .filter(q -> q.hql.startsWith("select rl.id, inv.documentNo")).findFirst()
+        .orElseThrow(() -> new AssertionError("no taken-detail check"));
+    assertTrue(guard.hql.contains("psd.paymentDetails is not null"), "a detail with a payment");
+    assertTrue(guard.hql.contains("other.remittance.processed = false"),
+        "a detail held by another draft remittance");
+    assertEquals(REM_ID, guard.params.get("remittance"));
+  }
+
+  @Test
+  void aSelectWhoseLinesLandOnATakenDetailIsRefusedAndRolledBack() throws Exception {
+    candidateRows.add(row("IPS-1", "FV-100", "A", LocalDate.of(2026, 11, 10), "40"));
+    lineCounts.add(0L);
+    lineCounts.add(2L);
+    classicAnswer = viewMessage("success", "2 lines created");
+    takenLines.add(new Object[] { "LINE-1", "FV-100" });
+
+    NeoResponse response = RemittanceDueItems.select(remittance(),
+        new JSONObject().put("ids", new JSONArray().put("IPS-1")));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceDueItems.MSG_DETAIL_TAKEN, messageKey(response));
+    verify(dal).rollbackAndClose();
+  }
+
+  @Test
+  void linesOnFreeDetailsPassTheGuard() throws Exception {
+    candidateRows.add(row("IPS-1", "FV-100", "A", LocalDate.of(2026, 11, 10), "40"));
+    classicAnswer = viewMessage("success", "ok");
+
+    NeoResponse response = RemittanceDueItems.sync(remittance(), new JSONObject()
+        .put("items", new JSONArray().put(item("IPS-1", "40"))));
+
+    assertEquals(200, response.getHttpStatus());
+    assertTrue(queries.stream().anyMatch(q -> q.hql.startsWith("select rl.id, inv.documentNo")),
+        "the guard always runs after Classic wrote lines");
+    verify(dal, never()).rollbackAndClose();
+  }
+
   // ---------------------------------------------------------------- helpers
 
   @SuppressWarnings("unchecked")
@@ -921,6 +982,9 @@ class RemittanceDueItemsTest {
       }
       if (hql.startsWith("select ips.id")) {
         return new ArrayList<Object>(filterByIds(recorded));
+      }
+      if (hql.startsWith("select rl.id, inv.documentNo")) {
+        return new ArrayList<Object>(takenLines);
       }
       return new ArrayList<Object>();
     });

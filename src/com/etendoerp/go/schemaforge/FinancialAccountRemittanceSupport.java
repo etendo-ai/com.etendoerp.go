@@ -33,7 +33,10 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
  * ETP-6148 — a new Bank financial account gets the two SEPA remittance payment methods, while the
  * {@code sepa-remittances} flag is on for the acting user. There is no per-account switch: every
  * Bank account created with the flag on is a remittance account, Cash and Card accounts never are.
- * Accounts created before, or with the flag off, are not revisited (no backfill).
+ * Accounts created before, or with the flag off, are not revisited here: they get the methods
+ * lazily, on the first remittance header write that names them (CP-16 of ETP-6148,
+ * {@link RemittanceSepaProvisioning#provisionIfNeverLinked}); the remittance selectors offer them
+ * before that.
  *
  * <p>Entity behaviour of the account creation flows, so it lives with them and nowhere shared.
  * Two callers, both evaluating the flag at request entry, as the account owner:

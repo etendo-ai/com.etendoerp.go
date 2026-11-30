@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 
 import org.apache.commons.lang3.StringUtils;
@@ -115,6 +116,7 @@ final class RemittanceDueItems {
   static final String MSG_NOT_AVAILABLE = "ETGO_RemittanceDueItemNotAvailable";
   static final String MSG_SELECTION_FAILED = "ETGO_RemittanceDueItemsSelectionFailed";
   static final String MSG_NOT_INCLUDED = "ETGO_RemittanceDueItemNotIncluded";
+  static final String MSG_DETAIL_TAKEN = "ETGO_RemittanceDueDetailAlreadyTaken";
   private static final String KEY_INVALID_IDS = "invalidIds";
   private static final String KEY_ERROR = "error";
   private static final String KEY_MESSAGE = "message";
@@ -323,6 +325,10 @@ final class RemittanceDueItems {
       return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_SELECTION_FAILED,
           failure);
     }
+    NeoResponse taken = refuseTakenDetails(remittance);
+    if (taken != null) {
+      return taken;
+    }
     long created = Math.max(0L, countLines(remittance) - before);
     JSONObject body = new JSONObject();
     body.put("created", created);
@@ -482,6 +488,10 @@ final class RemittanceDueItems {
         return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_SELECTION_FAILED,
             failure);
       }
+      NeoResponse taken = refuseTakenDetails(remittance);
+      if (taken != null) {
+        return taken;
+      }
       message = RemittanceDueSelection.successText(result, plan.created + (long) plan.updated);
     }
     JSONObject body = new JSONObject();
@@ -490,6 +500,56 @@ final class RemittanceDueItems {
     body.put("removed", plan.removed);
     body.put(KEY_MESSAGE, message);
     return NeoResponse.ok(body);
+  }
+
+  /**
+   * CP-16 guard (ETP-6247), independent of the REM version: after Classic's
+   * {@code REMSelectInvoicesAndOrders} wrote the lines, every line of {@code remittance} must point
+   * to a FREE schedule detail: not linked to a payment ({@code paymentDetails is null}) and not
+   * held by another unprocessed remittance. Up to REM 5.2.0, {@code addPaymentsToDetail} took every
+   * detail of the due when the amount asked equalled the due's pending amount, including the part
+   * already remitted and confirmed elsewhere (REM fixed it in 5.2.1, ETP-5827); a GO candidate
+   * check alone cannot see that, since it runs before REM picks the details. A taken detail rolls
+   * the whole operation back and answers 422 {@value #MSG_DETAIL_TAKEN}, {0} = the invoices.
+   *
+   * @param remittance the remittance the selection wrote to
+   * @return the 422, or {@code null} when every line points to a free detail
+   */
+  static NeoResponse refuseTakenDetails(Remittance remittance) {
+    OBDal.getInstance().flush();
+    List<Object[]> taken = takenDetailLines(remittance);
+    if (taken.isEmpty()) {
+      return null;
+    }
+    Set<String> documents = new TreeSet<>();
+    List<String> lineIds = new ArrayList<>();
+    for (Object[] row : taken) {
+      lineIds.add((String) row[0]);
+      if (row[1] != null) {
+        documents.add((String) row[1]);
+      }
+    }
+    log.warn("remittance {}: lines {} point to schedule details already paid or in another draft"
+        + " remittance (REM older than 5.2.1?); rolled back", remittance.getId(), lineIds);
+    rollback();
+    return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_DETAIL_TAKEN,
+        documents.isEmpty() ? "-" : String.join(", ", documents));
+  }
+
+  /**
+   * @return {@code {lineId, invoice documentNo}} of each line of {@code remittance} whose schedule
+   *     detail is linked to a payment or is in another unprocessed remittance
+   */
+  static List<Object[]> takenDetailLines(Remittance remittance) {
+    return session().createQuery("select rl.id, inv.documentNo from "
+        + RemittanceLine.ENTITY_NAME + " as rl join rl.paymentScheduleDetail as psd"
+        + " left join psd.invoicePaymentSchedule as ips left join ips.invoice as inv"
+        + " where rl.remittance.id = :remittance and (psd.paymentDetails is not null"
+        + " or exists (select 1 from " + RemittanceLine.ENTITY_NAME + " as other"
+        + " where other.paymentScheduleDetail.id = psd.id and other.remittance.id <> :remittance"
+        + " and other.remittance.processed = false))", Object[].class)
+        .setParameter(Q_REMITTANCE, remittance.getId())
+        .list();
   }
 
   /**

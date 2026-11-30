@@ -85,14 +85,18 @@ final class RemittanceHeaderSelectors {
   /**
    * The accounts a remittance can be made on ({@link RemittanceHeaderHandler#eligibilityRefusal})
    * that the user can read: active Bank accounts with an active link to a remittance payment
-   * method, WITH OR WITHOUT a valid IBAN — the remittance header lets the user give the account
-   * one. The link condition is {@link RemittanceSepaProvisioning#activeRemittanceLinkExists}, the
-   * one {@link RemittanceSepaProvisioning#hasRemittanceMethodLink} runs, so the selector and the
-   * write check cannot disagree. Every item carries {@code ibanValid}
-   * ({@link RemittanceHeaderHandler#hasValidIban}) and the stored {@code iban} (or {@code null}), so
-   * the SPA can mark the accounts that still need one. A client has a handful of bank accounts:
-   * every candidate is read, and the page is cut from that one list, so {@code totalCount} and
-   * {@code hasMore} describe the same set as the items.
+   * method, plus (CP-16 of ETP-6148) the never-linked Bank accounts, created before the flag or
+   * with it off, that have no remittance-method link at all; the first header write that names
+   * one provisions it ({@link RemittanceHeaderWrites}). An account whose links were deactivated
+   * when it left Bank is not offered. A pure read: nothing is written here. WITH OR WITHOUT a
+   * valid IBAN: the remittance header lets the user give the account one. The link conditions are
+   * {@link RemittanceSepaProvisioning#activeRemittanceLinkExists} and
+   * {@link RemittanceSepaProvisioning#anyRemittanceLinkExists}, the ones the write checks run, so
+   * the selector and the write cannot disagree. Every item carries {@code ibanValid}
+   * ({@link RemittanceHeaderHandler#hasValidIban}) and the stored {@code iban} (or {@code null}),
+   * so the SPA can mark the accounts that still need one. A client has a handful of bank
+   * accounts: every candidate is read, and the page is cut from that one list, so
+   * {@code totalCount} and {@code hasMore} describe the same set as the items.
    */
   private static NeoResponse accountSelector(RemittanceHeaderHandler handler)
       throws JSONException {
@@ -100,7 +104,8 @@ final class RemittanceHeaderSelectors {
     String hql = "select a from " + FIN_FinancialAccount.ENTITY_NAME + " as a"
         + " where a.client.id = :client and a.active = true and a.type = :bank"
         + " and a.organization.id in (:orgs)"
-        + " and " + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
+        + " and (" + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
+        + " or not " + RemittanceSepaProvisioning.anyRemittanceLinkExists("a") + ")"
         + (page.search != null ? " and lower(a.name) like :search" : "")
         + " order by a.name, a.id";
     org.hibernate.query.Query<FIN_FinancialAccount> rows = OBDal.getInstance().getSession()
@@ -129,7 +134,11 @@ final class RemittanceHeaderSelectors {
 
   /**
    * The provisioned remittance types linked to the account the form already holds (parameter
-   * {@value RemittanceHeaderHandler#PARAM_ACCOUNT}). No account, no types. Read from the hook
+   * {@value RemittanceHeaderHandler#PARAM_ACCOUNT}). No account, no types. For a never-linked Bank
+   * account (CP-16 of ETP-6148) the client's provisioned types, without the link condition: the
+   * ones the header write links the account to. A client never provisioned has none, so nothing is
+   * offered; the write that names the account then runs the client setup (see
+   * {@link RemittanceHeaderWrites}). A pure read. Read from the hook
    * context's query parameters first, then from the HTTP request: the MCP's
    * {@code etendo_selectors} has no HTTP request of its own and hands its {@code recordContext}
    * over as query parameters only, so reading the request alone answered no types there (ETP-5850).
@@ -145,13 +154,16 @@ final class RemittanceHeaderSelectors {
     if (accountId == null) {
       return page.response(new JSONArray(), 0L);
     }
+    // CP-16 of ETP-6148: a never-linked Bank account has no link yet; it is offered the client's
+    // provisioned types, the ones the header write will link it to. A pure read.
+    boolean neverLinked = handler.isNeverLinkedBankAccount(handler.loadAccount(accountId));
     String where = " from " + RemittanceType.ENTITY_NAME + " as t"
         + " where t.client.id = :client and t.active = true"
         + " and exists (select 1 from " + RemittanceTypeParameter.ENTITY_NAME + " as p"
         + "   where p.remittanceType.id = t.id and p.name = :marker)"
-        + " and exists (select 1 from " + FinAccPaymentMethod.ENTITY_NAME + " as l"
-        + "   where l.account.id = :account and l.paymentMethod.id = t.paymentMethod.id"
-        + "   and l.active = true)"
+        + (neverLinked ? "" : " and exists (select 1 from " + FinAccPaymentMethod.ENTITY_NAME
+            + " as l where l.account.id = :account and l.paymentMethod.id = t.paymentMethod.id"
+            + " and l.active = true)")
         + (page.search != null ? " and lower(t.name) like :search" : "");
     org.hibernate.query.Query<Long> count = OBDal.getInstance().getSession()
         .createQuery("select count(t.id)" + where, Long.class);
@@ -161,7 +173,9 @@ final class RemittanceHeaderSelectors {
       query.setParameter(Q_CLIENT, handler.currentClientId());
       query.setParameter(RemittanceSepaProvisioning.PARAM_MARKER,
           RemittanceSepaProvisioning.PARAM_SCHEME);
-      query.setParameter("account", accountId);
+      if (!neverLinked) {
+        query.setParameter("account", accountId);
+      }
       if (page.search != null) {
         query.setParameter(Q_SEARCH, page.likePattern());
       }

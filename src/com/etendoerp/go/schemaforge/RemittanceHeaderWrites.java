@@ -59,6 +59,13 @@ final class RemittanceHeaderWrites {
     if (!create && !update && !delete) {
       return null;
     }
+    if (create) {
+      // No stored record to check: the account is set up first, before anything is loaded.
+      NeoResponse provisioning = provisionNamedAccount(handler, context.getRequestBody());
+      if (provisioning != null) {
+        return provisioning;
+      }
+    }
     Remittance stored = create ? null : handler.loadRemittance(context.getRecordId());
     if (!create && stored == null) {
       return null; // the generic CRUD answers the missing record
@@ -70,10 +77,48 @@ final class RemittanceHeaderWrites {
     if (delete || body == null) {
       return null;
     }
+    if (update) {
+      // After the processed check, so a refused update never provisions anything. A failure
+      // returns at once: the stored remittance loaded above is not used after the rollback.
+      NeoResponse provisioning = provisionNamedAccount(handler, body);
+      if (provisioning != null) {
+        return provisioning;
+      }
+    }
     if (create) {
       RemittanceNameCallout.fillSuggestedName(handler, body);
     }
     return validateFields(handler, body, stored, create);
+  }
+
+  /**
+   * CP-16 of ETP-6148 — the account half of the account-and-type rule, the fallback of the
+   * {@code prepareRemittanceAccount} action: when the body names a never-linked Bank account
+   * (created before the {@code sepa-remittances} flag, or with it off) of an organization the
+   * caller can read, its remittance methods are provisioned
+   * ({@link RemittanceHeaderHandler#provisionIfNeverLinked}); the selectors only offer it. Runs
+   * first on a create (nothing loaded yet) and right after the processed check on an update, so a
+   * refused update never provisions. When it fails, or the account's organization is not
+   * readable, the answer is 422 {@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_ALLOWED}, built
+   * from the message catalog BEFORE the rollback (the rollback closes the session) and returned
+   * at once, so no entity loaded before the failure is used after it. Inside a batch the rollback
+   * is the batch's: a failed operation rolls the whole set back, so the dirty session is never
+   * committed. An account already linked costs one count query and nothing else.
+   *
+   * @return the 422, or {@code null} to go on
+   */
+  private static NeoResponse provisionNamedAccount(RemittanceHeaderHandler handler,
+      JSONObject body) {
+    String accountId = body != null && body.has(RemittanceHeaderHandler.FIELD_ACCOUNT)
+        ? RemittanceHeaderHandler.idOf(body.opt(RemittanceHeaderHandler.FIELD_ACCOUNT))
+        : null;
+    if (accountId == null || handler.provisionIfNeverLinked(accountId)) {
+      return null;
+    }
+    NeoResponse refusal = NeoMessageText.error(SC_UNPROCESSABLE,
+        RemittanceHeaderHandler.MSG_ACCOUNT_NOT_ALLOWED);
+    handler.rollbackRefusedWrite();
+    return refusal;
   }
 
   /**

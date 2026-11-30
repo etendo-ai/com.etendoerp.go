@@ -297,8 +297,9 @@ final class RemittanceFileReadiness {
 
   /**
    * The lines of one due ({@code FIN_Payment_Schedule}) and what they remit together. REM refuses
-   * to process lines whose amounts add up to more than the due's outstanding amount even when each
-   * line alone fits, so the sum is checked too.
+   * to process lines whose amounts add up to more than the due's free amount even when each line
+   * alone fits, so the sum is checked too. The limit is the free part of the due
+   * ({@link InvoiceRemittance#payableAmount}), not its outstanding amount (CP-16).
    */
   static final class DueTotal {
     final RemittanceFileProblems.LineRef first;
@@ -316,11 +317,18 @@ final class RemittanceFileReadiness {
   private static void addToDue(Map<String, DueTotal> dues, RemittanceLine line) {
     FIN_PaymentScheduleDetail psd = line.getPaymentScheduleDetail();
     FIN_PaymentSchedule due = psd != null ? psd.getInvoicePaymentSchedule() : null;
-    if (due == null || due.getOutstandingAmount() == null) {
+    BigDecimal free = RemittanceFileLineCheck.freeAmount(psd);
+    if (due == null || free == null) {
       return;
     }
+    // CP-16: the free part of the due (details without a payment), not its outstanding amount,
+    // which still counts what a confirmed remittance holds. A line on a taken detail has a limit of
+    // 0; it is reported on its own by RemittanceFileLineCheck and the due total is skipped.
     DueTotal totalOfDue = dues.computeIfAbsent(due.getId(),
-        id -> new DueTotal(refOf(line, due.getInvoice()), due.getOutstandingAmount()));
+        id -> new DueTotal(refOf(line, due.getInvoice()), InvoiceRemittance.payableAmount(due)));
+    if (free.signum() == 0 && psd.getPaymentDetails() != null) {
+      totalOfDue.everyLineFits = false;
+    }
     BigDecimal amount = line.getAmount();
     totalOfDue.lineIds.add(line.getId());
     totalOfDue.everyLineFits &= amount != null && amount.signum() > 0
@@ -340,7 +348,7 @@ final class RemittanceFileReadiness {
 
   /**
    * Reports, once per due, the dues with several lines that each fit but together exceed the
-   * outstanding amount; a line that does not fit on its own is already reported by
+   * free amount; a line that does not fit on its own is already reported by
    * {@link RemittanceFileLineCheck}.
    */
   private static void checkDueTotals(Map<String, DueTotal> dues, RemittanceFileProblems problems)

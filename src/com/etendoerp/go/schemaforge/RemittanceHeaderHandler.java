@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
 import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,9 +62,13 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       {@link FinancialAccountCountrySupport#validateIbanCountryPair}) that has the remittance
  *       payment methods linked ({@value #MSG_ACCOUNT_NOT_ALLOWED}). A Bank account gets those links
  *       when it is created with the {@code sepa-remittances} flag on
- *       ({@link FinancialAccountRemittanceSupport}); an older one has none (no backfill), and would
- *       only fail later, at «Procesar», in Classic's {@code checkPMSetup}, so it is neither offered
- *       nor accepted.</li>
+ *       ({@link FinancialAccountRemittanceSupport}). An older one, created before the flag or with
+ *       it off (a <i>never-linked</i> Bank account, CP-16 of ETP-6148), is offered by both
+ *       selectors (pure reads) and gets the methods on the first header write that names it
+ *       ({@link #provisionIfNeverLinked}, before any entity of the write is loaded); if that fails
+ *       the write answers {@value #MSG_ACCOUNT_NOT_ALLOWED}. Flag-gated (the whole header is), no
+ *       currency filter. An account whose links were deactivated when it left Bank is not
+ *       re-provisioned.</li>
  *   <li><b>Defaults</b> never prefill an account that is not a remittance account, an account
  *       without a valid IBAN included ({@link #afterHandle}).</li>
  *   <li><b>Writes.</b> The account must be a remittance account (above, 422) and the type must be a
@@ -106,10 +111,15 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       {@code R}; 422 when not processed, collected/paid/voided, or refused by REM.</li>
  *   <li><b>«Confirmar», «Enviada al banco», «Cobrada»</b> (ETP-6247): {@code confirm} processes the
  *       remittance WITHOUT the automatic settlement (payments Remitted, invoices unpaid, status
- *       {@code PR}) and stores its SEPA file; {@code markSent} ({@code PR -> SB}, informational) and
+ *       {@code PR}) and stores its SEPA file; {@code markSent} ({@code PR -> SB},
+ *       informational), its undo {@code markPendingSend} ({@code SB -> PR}) and
  *       {@code markCollected} (settles every payment on the due date, {@code CT}/{@code PT}) are
  *       {@link RemittanceStatusAction}. A remittance created through GO keeps
  *       {@code EM_Etar_Automaticprocess = N} until collected.</li>
+ *   <li><b>«Preparar cuenta»</b> (CP-16 of ETP-6148): declared write action
+ *       {@code prepareRemittanceAccount} ({@link RemittanceAccountPreparation}) sets up a
+ *       never-linked Bank account before the remittance is saved, so the type selector has types
+ *       to offer.</li>
  *   <li><b>Due date</b>: a new or changed {@code dueDate} earlier than today (server calendar day,
  *       JVM default time zone) is refused with 422 {@value #MSG_DUE_DATE_PAST}; an unchanged past
  *       date of an existing remittance is accepted ({@link RemittanceHeaderWrites}).</li>
@@ -279,6 +289,7 @@ public class RemittanceHeaderHandler implements NeoHandler {
     RemittanceFileAction.addContracts(contracts);
     RemittanceStatusAction.addContracts(contracts);
     RemittanceReturnAction.addContracts(contracts);
+    RemittanceAccountPreparation.addContract(contracts);
     return contracts;
   }
 
@@ -356,8 +367,9 @@ public class RemittanceHeaderHandler implements NeoHandler {
    * Why {@code account} cannot be chosen for a remittance at all, or {@code null} when it can: the
    * account selector's rule, and the {@code sepaFileData} action's. A Bank account
    * ({@value #MSG_ACCOUNT_NOT_BANK}) with the remittance payment methods linked
-   * ({@value #MSG_ACCOUNT_NOT_ALLOWED}); the IBAN is NOT required here, since the user can give the
-   * account one from the remittance header. Saving the remittance still needs it
+   * ({@value #MSG_ACCOUNT_NOT_ALLOWED}), or a never-linked Bank account that the first header
+   * write provisions (CP-16 of ETP-6148); the IBAN is NOT required here, since the user can give
+   * the account one from the remittance header. Saving the remittance still needs it
    * ({@link #accountRefusal}).
    *
    * @param account the financial account
@@ -367,7 +379,9 @@ public class RemittanceHeaderHandler implements NeoHandler {
     if (!TYPE_BANK.equals(account.getType())) {
       return MSG_ACCOUNT_NOT_BANK;
     }
-    return hasRemittanceMethods(account) ? null : MSG_ACCOUNT_NOT_ALLOWED;
+    // CP-16 of ETP-6148: a never-linked Bank account is eligible; the first write provisions it.
+    return hasRemittanceMethods(account) || isNeverLinkedBankAccount(account) ? null
+        : MSG_ACCOUNT_NOT_ALLOWED;
   }
 
   /**
@@ -447,6 +461,73 @@ public class RemittanceHeaderHandler implements NeoHandler {
 
   boolean hasRemittanceMethods(FIN_FinancialAccount account) {
     return RemittanceSepaProvisioning.hasRemittanceMethodLink(account);
+  }
+
+  /** Seam: rolls back a refused write, unless a batch owns the transaction (it rolls back all). */
+  void rollbackRefusedWrite() {
+    NeoErrorResponses.rollbackUnlessBatchOwned();
+  }
+
+  /**
+   * Seam: whether {@code account} is a never-linked Bank account
+   * ({@link RemittanceSepaProvisioning#isNeverLinkedBankAccount}). A pure read; the type selector
+   * uses it to offer the client's remittance types for such an account.
+   */
+  boolean isNeverLinkedBankAccount(FIN_FinancialAccount account) {
+    return RemittanceSepaProvisioning.isNeverLinkedBankAccount(account);
+  }
+
+  /**
+   * Whether the caller's role can read the account's organization
+   * ({@code OBContext.getReadableOrganizations()}), the rule the account selector applies. The
+   * provisioning runs in admin mode, so this is checked before it, on top of the tenant check of
+   * {@link #loadAccount}.
+   *
+   * @param account the financial account
+   * @return whether its organization is readable
+   */
+  boolean canReadAccountOrganization(FIN_FinancialAccount account) {
+    String orgId = account.getOrganization() != null ? account.getOrganization().getId() : null;
+    return orgId != null && Arrays.asList(
+        OBContext.getOBContext().getReadableOrganizations()).contains(orgId);
+  }
+
+  /**
+   * Seam over {@link RemittanceSepaProvisioning#provisionIfNeverLinked}, shared by the header write
+   * fallback ({@link #provisionIfNeverLinked}) and the {@code prepareRemittanceAccount} action
+   * ({@link RemittanceAccountPreparation}). May throw; each caller handles a failure.
+   *
+   * @param account the financial account, may be {@code null}
+   * @return what was done
+   */
+  RemittanceSepaProvisioning.LazyProvisioning provisionAccountForRemittances(
+      FIN_FinancialAccount account) {
+    return RemittanceSepaProvisioning.provisionIfNeverLinked(account);
+  }
+
+  /**
+   * Seam, CP-16 of ETP-6148: provisions the account a header write names when it is a never-linked
+   * Bank account ({@link RemittanceSepaProvisioning#provisionIfNeverLinked}). Never throws: a
+   * failure, an account still unlinked afterwards, or a never-linked account of an organization
+   * the caller cannot read ({@link #canReadAccountOrganization}; the provisioning runs in admin
+   * mode) answers {@code false}, and the caller refuses the write with
+   * {@value #MSG_ACCOUNT_NOT_ALLOWED} and rolls back. A linked account is never refused here.
+   *
+   * @param accountId the account id the write body names
+   * @return {@code false} only when the account needed the methods and did not get them
+   */
+  boolean provisionIfNeverLinked(String accountId) {
+    try {
+      FIN_FinancialAccount account = loadAccount(accountId);
+      if (account != null && !canReadAccountOrganization(account)) {
+        return !isNeverLinkedBankAccount(account);
+      }
+      return provisionAccountForRemittances(account)
+          != RemittanceSepaProvisioning.LazyProvisioning.UNLINKABLE;
+    } catch (RuntimeException e) {
+      log.warn("Lazy remittance provisioning failed for account {}", accountId, e);
+      return false;
+    }
   }
 
   RemittanceType loadType(String id) {

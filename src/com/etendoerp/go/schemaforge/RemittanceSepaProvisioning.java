@@ -131,6 +131,8 @@ public final class RemittanceSepaProvisioning {
   static final String REMITTANCE_TABLE_ID = "FF8080812E6C2859012E6D0271E1009D";
 
   private static final String ORG_STAR = "0";
+  /** {@code FIN_Financial_Account.Type} of a Bank account. */
+  static final String TYPE_BANK = "B";
   private static final String EXECUTION_AUTOMATIC = "A";
   private static final String EXECUTION_MANUAL = "M";
   /** The module's return method: deposit and withdrawal use of its reference data. */
@@ -679,6 +681,106 @@ public final class RemittanceSepaProvisioning {
         + " where rl.account.id = " + accountAlias + ".id and rl.active = true"
         + " and rp.remittanceType.paymentMethod.id = rl.paymentMethod.id"
         + " and rp.name = :" + PARAM_MARKER + ")";
+  }
+
+  /**
+   * The HQL condition true when the account aliased {@code accountAlias} has ANY link, active or
+   * not, to a method a marked remittance type points at: the account was provisioned once. The
+   * caller binds {@value #PARAM_MARKER} to {@link #PARAM_SCHEME}. An account without one is a
+   * <i>never-linked</i> Bank account (CP-16 of ETP-6148): the remittance selectors offer it and the
+   * header write provisions it ({@link #provisionIfNeverLinked}). An account whose links were
+   * deactivated when it left Bank has links, so it stays out (the decision documented on
+   * {@link #deactivateAccountLinks}).
+   *
+   * @param accountAlias the HQL alias of the {@code FIN_Financial_Account} in the outer query
+   * @return the {@code exists (…)} condition
+   */
+  static String anyRemittanceLinkExists(String accountAlias) {
+    return "exists (select 1 from " + FinAccPaymentMethod.ENTITY_NAME + " as al, "
+        + RemittanceTypeParameter.ENTITY_NAME + " as ap"
+        + " where al.account.id = " + accountAlias + ".id"
+        + " and ap.remittanceType.paymentMethod.id = al.paymentMethod.id"
+        + " and ap.name = :" + PARAM_MARKER + ")";
+  }
+
+  /**
+   * Whether {@code account} is a never-linked Bank account: active, type Bank and without any
+   * remittance-method link ({@link #anyRemittanceLinkExists}). Created before the
+   * {@code sepa-remittances} flag was on, or with it off, since
+   * {@link FinancialAccountRemittanceSupport} only provisions on create. A pure read.
+   *
+   * @param account the financial account, may be {@code null}
+   * @return whether it never had the remittance methods
+   */
+  public static boolean isNeverLinkedBankAccount(FIN_FinancialAccount account) {
+    if (account == null || StringUtils.isBlank(account.getId())
+        || !Boolean.TRUE.equals(account.isActive()) || !TYPE_BANK.equals(account.getType())) {
+      return false;
+    }
+    Long count = OBDal.getInstance().getSession().createQuery(
+        "select count(a.id) from " + FIN_FinancialAccount.ENTITY_NAME + " as a"
+            + " where a.id = :" + Q_ACCOUNT + " and " + anyRemittanceLinkExists("a"), Long.class)
+        .setParameter(Q_ACCOUNT, account.getId())
+        .setParameter(PARAM_MARKER, PARAM_SCHEME)
+        .uniqueResult();
+    return count == null || count == 0;
+  }
+
+  /** What {@link #provisionIfNeverLinked} did. */
+  public enum LazyProvisioning {
+    /** Not a never-linked Bank account (already linked, not Bank, inactive): nothing to do. */
+    NOT_NEEDED,
+    /** Linked now. */
+    PROVISIONED,
+    /** Still without an active remittance-method link after the attempt. */
+    UNLINKABLE
+  }
+
+  /**
+   * CP-16 of ETP-6148 — provisions a never-linked Bank account ({@link #isNeverLinkedBankAccount})
+   * the first time a remittance header write names it. The client setup ({@link #ensureClient},
+   * per-client lock and a dozen lookups) runs ONLY when the client has no remittance types yet
+   * ({@link #isClientProvisioned}); otherwise only the account's links are created
+   * ({@link #ensureAccountLinks}), so a write never pays the full client setup twice. Idempotent:
+   * an account with links answers {@link LazyProvisioning#NOT_NEEDED} after one count query. No
+   * currency filter. The caller (the header write) checks the flag and handles a failure.
+   *
+   * @param account the financial account, may be {@code null}
+   * @return what was done
+   */
+  public static LazyProvisioning provisionIfNeverLinked(FIN_FinancialAccount account) {
+    if (!isNeverLinkedBankAccount(account)) {
+      return LazyProvisioning.NOT_NEEDED;
+    }
+    if (!isClientProvisioned(account.getClient())) {
+      ensureClient(account.getClient());
+    }
+    ensureAccountLinks(account);
+    if (!hasRemittanceMethodLink(account)) {
+      log.warn("Lazy remittance provisioning left account {} without remittance methods",
+          account.getId());
+      return LazyProvisioning.UNLINKABLE;
+    }
+    log.info("Provisioned remittance methods lazily on account {}", account.getId());
+    return LazyProvisioning.PROVISIONED;
+  }
+
+  /**
+   * Whether the client already has both remittance types ({@link #findType} for
+   * {@value #SCHEME_CORE} and {@value #SCHEME_SCT}), each with a payment method: what
+   * {@link #ensureAccountLinks} needs.
+   *
+   * @param client the tenant
+   * @return whether {@link #ensureClient} has run for it
+   */
+  static boolean isClientProvisioned(Client client) {
+    for (String scheme : SCHEMES) {
+      RemittanceType type = findType(client, scheme);
+      if (type == null || type.getPaymentMethod() == null) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
