@@ -475,7 +475,7 @@ public class AccountingKpiTelemetryTest {
     drain();
     assertEquals("false is cached within the TTL", 1, ownerReads());
 
-    Map<String, Long> until = staticField("INTERNAL_UNTIL");
+    Map<String, Long> until = staticField(NeoInternalTenant.class, "INTERNAL_UNTIL");
     until.put(client, System.currentTimeMillis() - 1); // the 1 h TTL has elapsed
     db.ownerEmail = "owner@etendo.ai";
     AccountingKpiTelemetry.productiveEnvironmentCreated(client);
@@ -781,7 +781,13 @@ public class AccountingKpiTelemetryTest {
 
   @SuppressWarnings("unchecked")
   private static <T> T staticField(String name) throws Exception {
-    Field field = AccountingKpiTelemetry.class.getDeclaredField(name);
+    return staticField(AccountingKpiTelemetry.class, name);
+  }
+
+  /** The {@code internal} cache moved to {@link NeoInternalTenant} (ETP-6365). */
+  @SuppressWarnings("unchecked")
+  private static <T> T staticField(Class<?> owner, String name) throws Exception {
+    Field field = owner.getDeclaredField(name);
     field.setAccessible(true);
     return (T) field.get(null);
   }

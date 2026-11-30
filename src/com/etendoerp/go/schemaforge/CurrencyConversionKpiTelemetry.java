@@ -39,11 +39,14 @@ import java.util.function.Supplier;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.ad.system.Client;
+import org.openbravo.model.common.enterprise.DocumentType;
 
 import com.etendoerp.go.schemaforge.handlers.ConversionRateHandler;
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoRoleGroups;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
@@ -63,18 +66,23 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  *       {@code updateManualRate}, a delete, a preview or a refusal. Properties {@code account_id},
  *       {@code currency}, {@code channel}, {@code flag_enabled} (always {@code true}: the action is
  *       gated by {@code currency-conversion-v2}) and {@code role_groups}.</li>
- *   <li>{@code backend_foreign_currency_invoice_completed} — {@link #trackInvoiceCompletion},
- *       called explicitly by the {@code sales-invoice} and {@code purchase-invoice} header
- *       customizations around their {@code documentAction} {@code CO}. Emitted only when this
- *       request moved the invoice into {@code CO} (it was not {@code CO} before, the completion
- *       answered below 400 and the stored status is now {@code CO}), its currency differs from
- *       its organization's currency and {@code currency-conversion-v2} is on for the account.
- *       Properties {@code account_id}, {@code currency}, {@code invoice_type}
- *       ({@code sales|purchase}, from {@code IsSOTrx}), {@code currency_origin}
- *       ({@code auto} when the currency is one the downloader fetches — the same
- *       {@code autoCurrencyIds} the conversion-rates window uses — else {@code manual}),
- *       {@code channel}, {@code flag_enabled} and {@code role_groups}.</li>
+ *   <li>{@code backend_foreign_currency_invoice_completed} — {@link #invoiceCompleted}, called by
+ *       {@code InvoiceCompletionService} after every completion it runs: the header
+ *       {@code documentAction} {@code CO} of {@code sales-invoice} / {@code purchase-invoice} and
+ *       the create-and-complete flows (order, shipment, quotation, purchase creation, invoice
+ *       inbox). One place for every path, so one completion is one event. Emitted only when that
+ *       completion moved the invoice into {@code CO} (it was not {@code CO} before, the process
+ *       answered below 400 and the stored status is now {@code CO}), the invoice is not a return
+ *       or credit note ({@link #isReturn}), its currency differs from its organization's currency
+ *       and {@code currency-conversion-v2} is on for the account. Properties {@code account_id},
+ *       {@code currency}, {@code invoice_type} ({@code sales|purchase}, from {@code IsSOTrx}),
+ *       {@code currency_origin} ({@code auto} when the currency is one the downloader fetches —
+ *       the same {@code autoCurrencyIds} the conversion-rates window uses — else
+ *       {@code manual}), {@code channel}, {@code flag_enabled} and {@code role_groups}.</li>
  * </ul>
+ *
+ * <p>Both events also carry {@code internal} ({@link NeoInternalTenant}, read on the sender
+ * thread) and the common identity, {@code tenant_type} included.</p>
  *
  * <p><b>Counts only.</b> No amount, document number, record id or name ever leaves this class;
  * {@link NeoTelemetryService} drops any key it does not allow.</p>
@@ -97,6 +105,7 @@ public final class CurrencyConversionKpiTelemetry {
   static final String PROP_CHANNEL = "channel";
   static final String PROP_FLAG_ENABLED = "flag_enabled";
   static final String PROP_ROLE_GROUPS = "role_groups";
+  static final String PROP_INTERNAL = "internal";
   static final String INVOICE_TYPE_SALES = "sales";
   static final String INVOICE_TYPE_PURCHASE = "purchase";
   static final String ORIGIN_AUTO = "auto";
@@ -104,7 +113,8 @@ public final class CurrencyConversionKpiTelemetry {
   static final String STATUS_COMPLETE = "CO";
 
   private static final String INVOICE_STATE_SQL =
-      "SELECT i.docstatus, i.issotrx, i.c_currency_id, c.iso_code, i.ad_org_id, i.ad_client_id"
+      "SELECT i.docstatus, i.issotrx, i.c_currency_id, c.iso_code, i.ad_org_id, i.ad_client_id,"
+          + " COALESCE(NULLIF(i.c_doctype_id, '0'), i.c_doctypetarget_id)"
           + " FROM c_invoice i LEFT JOIN c_currency c ON c.c_currency_id = i.c_currency_id"
           + " WHERE i.c_invoice_id = ?";
   private static final String FLAG_MEMO_KEY =
@@ -125,7 +135,7 @@ public final class CurrencyConversionKpiTelemetry {
 
   /** The stored columns the invoice event is decided from. */
   record InvoiceState(String docStatus, boolean sales, String currencyId, String isoCode,
-      String orgId, String clientId) {
+      String orgId, String clientId, String docTypeId) {
   }
 
   // --- backend_manual_currency_created ---------------------------------------------------------
@@ -165,34 +175,14 @@ public final class CurrencyConversionKpiTelemetry {
   // --- backend_foreign_currency_invoice_completed ---------------------------------------------
 
   /**
-   * Runs the invoice completion and, when it completed a foreign-currency invoice with the flag
-   * on, schedules {@code backend_foreign_currency_invoice_completed}. The completion's answer is
-   * returned unchanged; telemetry never throws.
+   * The stored status of the invoice right before {@code InvoiceCompletionService} runs the
+   * completion process ({@code ""} when null), or {@code null} when it cannot be read — then no
+   * event is sent for this completion. Never throws.
    *
-   * @param context    the request context; carries the invoice id
-   * @param completion the completion step of the header customization
-   * @return what {@code completion} answered
+   * @param invoiceId the invoice about to be completed
+   * @return the status before, or {@code null}
    */
-  static NeoResponse trackInvoiceCompletion(NeoContext context, Supplier<NeoResponse> completion) {
-    boolean completeAction = isCompleteAction(context);
-    String statusBefore = completeAction ? statusBefore(context.getRecordId()) : null;
-    NeoResponse response = completion.get();
-    if (completeAction && statusBefore != null) {
-      afterCompletion(context.getRecordId(), statusBefore, response);
-    }
-    return response;
-  }
-
-  private static boolean isCompleteAction(NeoContext context) {
-    try {
-      return context != null && InvoiceCalloutHelper.isInvoiceCompleteAction(context);
-    } catch (RuntimeException e) {
-      return false;
-    }
-  }
-
-  /** The stored status before the completion ({@code ""} when null), or {@code null} if unread. */
-  private static String statusBefore(String invoiceId) {
+  static String statusBeforeCompletion(String invoiceId) {
     try {
       InvoiceState before = queryState(invoiceId);
       if (before == null) {
@@ -205,10 +195,18 @@ public final class CurrencyConversionKpiTelemetry {
     }
   }
 
-  private static void afterCompletion(String invoiceId, String statusBefore,
-      NeoResponse response) {
+  /**
+   * Called once by {@code InvoiceCompletionService} after the completion process answered: when
+   * that completion moved a non-return invoice in a foreign currency into {@code CO} with the flag
+   * on, schedules {@code backend_foreign_currency_invoice_completed}. Never throws.
+   *
+   * @param invoiceId    the invoice
+   * @param statusBefore what {@link #statusBeforeCompletion} answered
+   * @param response     the completion's answer
+   */
+  static void invoiceCompleted(String invoiceId, String statusBefore, NeoResponse response) {
     try {
-      if (STATUS_COMPLETE.equals(statusBefore) || response == null
+      if (statusBefore == null || STATUS_COMPLETE.equals(statusBefore) || response == null
           || response.getHttpStatus() >= 400) {
         return;
       }
@@ -219,7 +217,7 @@ public final class CurrencyConversionKpiTelemetry {
       String orgCurrencyId = orgCurrencyId(now.orgId(), now.clientId());
       String currency = isoKey(now.isoCode());
       if (currency == null || orgCurrencyId == null || orgCurrencyId.equals(now.currencyId())
-          || !flagEnabled(now.clientId())) {
+          || isReturn(now) || !flagEnabled(now.clientId())) {
         return;
       }
       boolean auto = autoCurrencyIds(now.clientId(), orgCurrencyId).contains(now.currencyId());
@@ -229,6 +227,30 @@ public final class CurrencyConversionKpiTelemetry {
           now.clientId());
     } catch (Exception e) {
       log.debug("Foreign currency invoice telemetry skipped: {}", e.getMessage());
+    }
+  }
+
+  /**
+   * Whether the invoice is a return or a credit note: its document type is a rectificative one by
+   * the rule behind {@code arInvoiceSubtype} / {@code apInvoiceSubtype}
+   * ({@link SalesInvoiceHeaderHandler#isRectificativeDocType},
+   * {@link PurchaseInvoiceHeaderHandler#isRectificativeDocType}), or a corrective one
+   * ({@link RectificativeSupport#isCorrective}: {@code IsReturn} or rectificative). An unknown type
+   * is not a return.
+   */
+  private static boolean isReturn(InvoiceState state) {
+    if (state.docTypeId() == null) {
+      return false;
+    }
+    OBContext.setAdminMode(true);
+    try {
+      DocumentType docType = OBDal.getInstance().get(DocumentType.class, state.docTypeId());
+      boolean rectificative = state.sales()
+          ? SalesInvoiceHeaderHandler.isRectificativeDocType(docType)
+          : PurchaseInvoiceHeaderHandler.isRectificativeDocType(docType);
+      return rectificative || RectificativeSupport.isCorrective(docType);
+    } finally {
+      OBContext.restorePreviousMode();
     }
   }
 
@@ -305,7 +327,7 @@ public final class CurrencyConversionKpiTelemetry {
           return null;
         }
         return new InvoiceState(rs.getString(1), "Y".equals(rs.getString(2)), rs.getString(3),
-            rs.getString(4), rs.getString(5), rs.getString(6));
+            rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7));
       }
     }
   }
@@ -369,6 +391,7 @@ public final class CurrencyConversionKpiTelemetry {
     try {
       SENDER.execute(() -> {
         try {
+          properties.put(PROP_INTERNAL, NeoInternalTenant.isInternal(clientId));
           NeoTelemetryIdentity.runWith(identity, () -> service.emit(event, properties, clientId));
         } catch (RuntimeException e) {
           log.debug("Currency conversion telemetry: emit failed: {}", e.getMessage());

@@ -914,7 +914,8 @@
       "paths": [
         "src/com/etendoerp/go/schemaforge/CurrencyConversionV2Flag.java",
         "src/com/etendoerp/go/schemaforge/handlers/ConversionRateFlagGate.java",
-        "src/com/etendoerp/go/schemaforge/CurrencyConversionKpiTelemetry.java"
+        "src/com/etendoerp/go/schemaforge/CurrencyConversionKpiTelemetry.java",
+        "src/com/etendoerp/go/schemaforge/InvoiceCompletionService.java"
       ],
       "testSpecs": {
         "unit": [
@@ -939,7 +940,7 @@
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/CurrencyConversionKpiTelemetryTest.java",
             "expected": true,
-            "note": "ETP-6365 KPI telemetry (tester-go): backend_manual_currency_created once per createManualCurrency only (not createManualRate/updateManualRate/preview/refusal), ISO key trimmed+upper; backend_foreign_currency_invoice_completed only on a DR->CO transition with status < 400, foreign currency, flag on; invoice_type sales/purchase, currency_origin auto/manual from autoCurrencyIds; no amount/record id; NeoTelemetryService keeps currency/invoice_type/currency_origin and drops out-of-vocabulary values."
+            "note": "ETP-6365 KPI telemetry (tester-go): backend_manual_currency_created once per createManualCurrency only (not createManualRate/updateManualRate/preview/refusal), ISO key trimmed+upper; backend_foreign_currency_invoice_completed from InvoiceCompletionService only (single emission point) on a non-CO->CO transition with status < 400, foreign currency, not a return/credit note (rectificative doc type rule or isCorrective), flag on; invoice_type sales/purchase, currency_origin auto/manual from autoCurrencyIds; internal on both events (NeoInternalTenant); no amount/record id; NeoTelemetryService keeps currency/invoice_type/currency_origin and drops out-of-vocabulary values."
           }
         ],
         "e2e": []

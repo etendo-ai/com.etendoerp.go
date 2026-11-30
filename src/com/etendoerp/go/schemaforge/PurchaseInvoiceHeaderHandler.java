@@ -280,9 +280,7 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
     AbstractOrderHeaderHandler.applyTotalDiscountBeforeComplete(context, totalDiscountService, true);
-    // ETP-6365 KPI: backend_foreign_currency_invoice_completed, emitted by this customization.
-    NeoResponse completionResponse = CurrencyConversionKpiTelemetry.trackInvoiceCompletion(
-        context, () -> completeInvoiceIfNeeded(context));
+    NeoResponse completionResponse = completeInvoiceIfNeeded(context);
     if (completionResponse != null) {
       return completionResponse;
     }
@@ -502,13 +500,27 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
    */
   @Override
   protected String classifyDocType(DocumentType dt) {
+    return isRectificativeDocType(dt) ? SUBTYPE_RECTIFICATIVA : SUBTYPE_FAC;
+  }
+
+  /**
+   * The AP rectificative rule behind {@link #classifyDocType}, callable without a handler instance
+   * — the AP twin of {@code SalesInvoiceHeaderHandler.isRectificativeDocType}; the Currency
+   * Conversion KPI uses both to leave returns and credit notes out (ETP-6365).
+   *
+   * @param dt the document type, may be {@code null}
+   * @return {@code true} for the unified rectificative type, APC, and API with {@code IsReturn}
+   */
+  static boolean isRectificativeDocType(DocumentType dt) {
+    if (dt == null) {
+      return false;
+    }
     if (RectificativeSupport.isRectificative(dt)) {
-      return SUBTYPE_RECTIFICATIVA;
+      return true;
     }
     String category = dt.getDocumentCategory();
-    if ("APC".equals(category)) return SUBTYPE_RECTIFICATIVA;
-    if ("API".equals(category) && Boolean.TRUE.equals(dt.isReturn())) return SUBTYPE_RECTIFICATIVA;
-    return SUBTYPE_FAC;
+    return "APC".equals(category)
+        || ("API".equals(category) && Boolean.TRUE.equals(dt.isReturn()));
   }
 
   /**
