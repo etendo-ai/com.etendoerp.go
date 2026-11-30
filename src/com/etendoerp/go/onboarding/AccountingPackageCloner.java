@@ -51,10 +51,8 @@ class AccountingPackageCloner {
 
     final Map<String, TaxCategory> taxCategoriesBySourceId = cloneTaxCategories(candidate,
         targetOrganization);
-    final Map<String, org.openbravo.model.common.businesspartner.TaxCategory> bpTaxCategoriesBySourceId =
-        cloneBusinessPartnerTaxCategories(candidate, targetOrganization);
     final Map<String, TaxRate> taxesBySourceId = cloneTaxes(candidate, targetOrganization,
-        taxCategoriesBySourceId, bpTaxCategoriesBySourceId);
+        taxCategoriesBySourceId);
 
     restoreTaxRelationships(candidate, taxesBySourceId);
     cloneTaxZones(candidate, targetOrganization, taxesBySourceId);
@@ -107,38 +105,13 @@ class AccountingPackageCloner {
   }
 
   /**
-   * Clones the BP tax categories the source organization itself owns. Since ETP-6428 a GO tenant
-   * owns none: the categories are System rows (ad_client_id = '0', shipped with the system taxes
-   * by the Spanish_Fiscal_Taxes_Go dataset), so the map stays empty and {@link #cloneTaxes} keeps
-   * the source tax's System category. The per-client copies older tenants carried are deactivated
-   * by the R59 data-fix, and {@link #list} only reads active rows, so they are not copied into a
-   * new organization either.
+   * Clones the source organization's taxes into the target organization. The BP tax category is
+   * kept as is and never cloned: since ETP-6428 C_BP_TaxCategory is a System/Client table (access
+   * level 6) whose rows are System data shipped with the system taxes, so DAL refuses a copy in a
+   * non-'0' organization, and the source tax's category is already visible to the target.
    */
-  private Map<String, org.openbravo.model.common.businesspartner.TaxCategory> cloneBusinessPartnerTaxCategories(
-      AccountingPackageCandidate candidate, Organization targetOrganization) {
-    final Map<String, org.openbravo.model.common.businesspartner.TaxCategory> clonesBySourceId =
-        new HashMap<>();
-    final List<org.openbravo.model.common.businesspartner.TaxCategory> sourceTaxCategories = list(
-        org.openbravo.model.common.businesspartner.TaxCategory.class,
-        "as e where e.organization.id = :orgId order by e.name asc, e.id asc",
-        PARAM_ORG_ID, candidate.getSourceOrganization().getId());
-
-    for (org.openbravo.model.common.businesspartner.TaxCategory sourceTaxCategory : sourceTaxCategories) {
-      final org.openbravo.model.common.businesspartner.TaxCategory clonedTaxCategory =
-          (org.openbravo.model.common.businesspartner.TaxCategory) DalUtil.copy(sourceTaxCategory,
-              false);
-      clonedTaxCategory.setClient(targetOrganization.getClient());
-      clonedTaxCategory.setOrganization(targetOrganization);
-      OBDal.getInstance().save(clonedTaxCategory);
-      clonesBySourceId.put(sourceTaxCategory.getId(), clonedTaxCategory);
-    }
-
-    return clonesBySourceId;
-  }
-
   private Map<String, TaxRate> cloneTaxes(AccountingPackageCandidate candidate,
-      Organization targetOrganization, Map<String, TaxCategory> taxCategoriesBySourceId,
-      Map<String, org.openbravo.model.common.businesspartner.TaxCategory> bpTaxCategoriesBySourceId) {
+      Organization targetOrganization, Map<String, TaxCategory> taxCategoriesBySourceId) {
     final Map<String, TaxRate> clonesBySourceId = new HashMap<>();
     final List<TaxRate> sourceTaxes = list(TaxRate.class,
         "as e where e.organization.id = :orgId order by e.lineNo asc, e.name asc, e.id asc",
@@ -152,13 +125,7 @@ class AccountingPackageCloner {
       final TaxCategory clonedTaxCategory = sourceTaxCategory == null ? null
           : taxCategoriesBySourceId.get(sourceTaxCategory.getId());
       clonedTax.setTaxCategory(clonedTaxCategory != null ? clonedTaxCategory : sourceTaxCategory);
-      final org.openbravo.model.common.businesspartner.TaxCategory sourceBPTaxCategory =
-          sourceTax.getBusinessPartnerTaxCategory();
-      final org.openbravo.model.common.businesspartner.TaxCategory clonedBPTaxCategory =
-          sourceBPTaxCategory == null ? null
-              : bpTaxCategoriesBySourceId.get(sourceBPTaxCategory.getId());
-      clonedTax.setBusinessPartnerTaxCategory(
-          clonedBPTaxCategory != null ? clonedBPTaxCategory : sourceBPTaxCategory);
+      clonedTax.setBusinessPartnerTaxCategory(sourceTax.getBusinessPartnerTaxCategory());
       clonedTax.setParentTaxRate(null);
       clonedTax.setTaxBase(null);
       OBDal.getInstance().save(clonedTax);
