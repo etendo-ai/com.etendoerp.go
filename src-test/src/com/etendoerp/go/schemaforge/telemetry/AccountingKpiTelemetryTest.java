@@ -61,6 +61,9 @@ import org.openbravo.model.ad.system.Client;
  * installed <em>on that thread</em> (Mockito static mocks are thread-bound) and each test drains
  * the single-thread queue before asserting.</p>
  *
+ * <p>The {@code internal} cache itself (TTL of a {@code false}, {@code true} forever) is specified
+ * in {@code NeoInternalTenantTest}, against the class that owns it.</p>
+ *
  * @covers com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry
  */
 public class AccountingKpiTelemetryTest {
@@ -461,35 +464,6 @@ public class AccountingKpiTelemetryTest {
     assertEquals(events.toString(), 1, events.size());
   }
 
-  private long ownerReads() {
-    return db.sqls.stream().filter(q -> q.contains("FROM ad_user")).count();
-  }
-
-  @Test
-  public void aFalseInternalAnswerIsReReadAfterItsTtlButATrueOneNever() throws Exception {
-    db.reviewRequired = true;
-    db.ownerEmail = "owner@customer.com";
-    AccountingKpiTelemetry.productiveEnvironmentCreated(client);
-    drain();
-    AccountingKpiTelemetry.productiveEnvironmentCreated(client);
-    drain();
-    assertEquals("false is cached within the TTL", 1, ownerReads());
-
-    Map<String, Long> until = staticField(NeoInternalTenant.class, "INTERNAL_UNTIL");
-    until.put(client, System.currentTimeMillis() - 1); // the 1 h TTL has elapsed
-    db.ownerEmail = "owner@etendo.ai";
-    AccountingKpiTelemetry.productiveEnvironmentCreated(client);
-    drain();
-    assertEquals("false is re-read after the TTL", 2, ownerReads());
-    assertEquals(Boolean.TRUE, events.get(2).getProperties().get("internal"));
-
-    until.put(client, 0L);
-    AccountingKpiTelemetry.productiveEnvironmentCreated(client);
-    drain();
-    assertEquals("true is never re-read", 2, ownerReads());
-    assertEquals(Boolean.TRUE, events.get(3).getProperties().get("internal"));
-  }
-
   @Test
   public void theSystemClientIsProbedAtMostOncePer60sAndThenNegativelyCached() throws Exception {
     db.reviewRequired = false;
@@ -781,13 +755,7 @@ public class AccountingKpiTelemetryTest {
 
   @SuppressWarnings("unchecked")
   private static <T> T staticField(String name) throws Exception {
-    return staticField(AccountingKpiTelemetry.class, name);
-  }
-
-  /** The {@code internal} cache moved to {@link NeoInternalTenant} (ETP-6365). */
-  @SuppressWarnings("unchecked")
-  private static <T> T staticField(Class<?> owner, String name) throws Exception {
-    Field field = owner.getDeclaredField(name);
+    Field field = AccountingKpiTelemetry.class.getDeclaredField(name);
     field.setAccessible(true);
     return (T) field.get(null);
   }

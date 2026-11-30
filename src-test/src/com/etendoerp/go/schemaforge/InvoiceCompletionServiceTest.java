@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -33,12 +34,14 @@ import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.servlet.http.HttpServletResponse;
 
 import org.hibernate.Session;
 import org.junit.After;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -60,6 +63,11 @@ import org.openbravo.model.ad.ui.Process;
  * there they assert the <em>delegation</em> from the handler — they are not duplicates.
  *
  * <p>Everything is exercised with {@link MockedStatic}: no CDI container, no database.
+ *
+ * <p>ETP-6365: every completion run here hands its status before and its answer to
+ * {@link CurrencyConversionKpiTelemetry#invoiceCompleted} exactly once (the single emission point
+ * of {@code backend_foreign_currency_invoice_completed}), and none when the completion is refused
+ * by a plan quota or fails; the answer is returned unchanged.
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceCompletionService
  */
@@ -619,6 +627,110 @@ public class InvoiceCompletionServiceTest {
       } catch (NeoQuotaCreateCheck.Refused refused) {
         assertEquals(403, refused.response().getHttpStatus());
       }
+    }
+  }
+
+  // ── ETP-6365: the Currency Conversion KPI hears every completion once ─────────
+
+  /** Runs {@code body} with the completion's static collaborators stubbed around {@code util}. */
+  private static void withCompletionMocks(ProcessInvoiceUtil util, Runnable body) {
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(util);
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Process process = mock(Process.class);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(process);
+      body.run();
+    }
+  }
+
+  private static ProcessInvoiceUtil processAnswering(String invoiceId, OBError result) {
+    ProcessInvoiceUtil util = mock(ProcessInvoiceUtil.class);
+    when(util.process(eq(invoiceId), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenReturn(result);
+    return util;
+  }
+
+  @Test
+  public void completeInvoice_reportsTheStatusBeforeAndItsOwnAnswerToTheKpiOnce() {
+    ProcessInvoiceUtil util = processAnswering("inv-kpi", successResult("Document completed"));
+    AtomicReference<NeoResponse> returned = new AtomicReference<>();
+
+    try (MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+        Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      kpi.when(() -> CurrencyConversionKpiTelemetry.statusBeforeCompletion("inv-kpi"))
+          .thenReturn("DR");
+
+      withCompletionMocks(util,
+          () -> returned.set(InvoiceCompletionService.completeInvoice("inv-kpi", null)));
+
+      ArgumentCaptor<NeoResponse> heard = ArgumentCaptor.forClass(NeoResponse.class);
+      kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(eq("inv-kpi"), eq("DR"),
+          heard.capture()), Mockito.times(1));
+      assertEquals(HttpServletResponse.SC_OK, returned.get().getHttpStatus());
+      assertSame("the answer is returned unchanged", heard.getValue(), returned.get());
+    }
+  }
+
+  /** The create-and-complete flows go through the same single emission point. */
+  @Test
+  public void completeInvoiceOrThrow_reportsTheCompletionToTheKpiOnce() {
+    ProcessInvoiceUtil util = processAnswering("inv-kpi-throw",
+        successResult("Document completed"));
+
+    try (MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+        Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      kpi.when(() -> CurrencyConversionKpiTelemetry.statusBeforeCompletion("inv-kpi-throw"))
+          .thenReturn("");
+
+      withCompletionMocks(util,
+          () -> InvoiceCompletionService.completeInvoiceOrThrow("inv-kpi-throw", null));
+
+      ArgumentCaptor<NeoResponse> heard = ArgumentCaptor.forClass(NeoResponse.class);
+      kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(eq("inv-kpi-throw"),
+          eq(""), heard.capture()), Mockito.times(1));
+      assertEquals(HttpServletResponse.SC_OK, heard.getValue().getHttpStatus());
+    }
+  }
+
+  /**
+   * No completion to count when a plan quota refuses it (on both entry points) or the process
+   * throws: the refusal and the 500 are answered as before, and the KPI hears nothing.
+   */
+  @Test
+  public void aQuotaRefusalOrAFailedProcessReportsNothingToTheKpi() {
+    ProcessInvoiceUtil failing = mock(ProcessInvoiceUtil.class);
+    when(failing.process(eq("inv-kpi-boom"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenThrow(new IllegalStateException("connection reset"));
+
+    try (MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+        Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      AtomicReference<NeoResponse> refused = new AtomicReference<>();
+      withCompletionMocks(processRefusedByTheQuotaHook("inv-kpi-quota"),
+          () -> refused.set(InvoiceCompletionService.completeInvoice("inv-kpi-quota", null)));
+      assertEquals(403, refused.get().getHttpStatus());
+
+      withCompletionMocks(processRefusedByTheQuotaHook("inv-kpi-quota-throw"), () -> {
+        try {
+          InvoiceCompletionService.completeInvoiceOrThrow("inv-kpi-quota-throw", null);
+          fail("expected the quota refusal");
+        } catch (NeoQuotaCreateCheck.Refused expected) {
+          assertEquals(403, expected.response().getHttpStatus());
+        }
+      });
+
+      AtomicReference<NeoResponse> failed = new AtomicReference<>();
+      withCompletionMocks(failing,
+          () -> failed.set(InvoiceCompletionService.completeInvoice("inv-kpi-boom", null)));
+      assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, failed.get().getHttpStatus());
+
+      kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(any(), any(), any()),
+          Mockito.never());
     }
   }
 }
