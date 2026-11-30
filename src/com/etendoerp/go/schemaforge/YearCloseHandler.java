@@ -21,7 +21,9 @@ import static com.etendoerp.go.schemaforge.util.NeoMessageTranslator.safeParseTr
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.apache.logging.log4j.LogManager;
@@ -29,6 +31,7 @@ import org.apache.logging.log4j.Logger;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.ad_actionButton.CreateRegFactAcct;
 import org.openbravo.erpCommon.ad_actionButton.DropRegFactAcct;
@@ -121,14 +124,15 @@ public class YearCloseHandler implements NeoHandler {
   private static final int MIN_FISCAL_YEAR = 1900;
   private static final int MAX_FISCAL_YEAR = 2999;
 
-  private static final String STATUS_OPEN = "O";
   private static final String ACTION_CLOSE = "C";
   private static final String PROCESS_167_ID = "167";
-  private static final String OPEN_CONTROL_IDS_HQL = "select pc.id from "
-      + PeriodControl.ENTITY_NAME + " pc where pc.period.year.id = :yearId and pc.periodStatus = '"
-      + STATUS_OPEN + "'";
-  private static final String REOPEN_CONTROLS_HQL = "update " + PeriodControl.ENTITY_NAME
-      + " set periodStatus = '" + STATUS_OPEN + "' where id in (:ids)";
+  private static final String STATUS_NEVER_OPENED = "N";
+  // C_PERIOD_PROCESS close flips every control of the year that is not P (so N ones too).
+  private static final String CLOSABLE_CONTROLS_HQL = "select pc.id, pc.periodStatus from "
+      + PeriodControl.ENTITY_NAME + " pc where pc.period.year.id = :yearId "
+      + "and pc.periodStatus not in ('C', 'P')";
+  private static final String RESTORE_CONTROLS_HQL = "update " + PeriodControl.ENTITY_NAME
+      + " set periodStatus = :status, openClose = :openClose where id in (:ids)";
 
   private final FiscalYearPeriodsHandler fiscalYearPeriodsHandler = new FiscalYearPeriodsHandler();
 
@@ -291,24 +295,34 @@ public class YearCloseHandler implements NeoHandler {
   }
 
   /**
-   * Closes the open periods of the year, then runs Classic's close. On a Classic error or
-   * exception the controls closed here (and only those) are reopened.
+   * Closes the open periods of the year, then runs Classic's close. The period close is committed
+   * before Classic runs (Classic works on its own connection and updates the same control rows, so
+   * holding their locks would self-deadlock). On a Classic error or exception the controls closed
+   * here (and only those) are restored to their previous status.
    */
   private NeoResponse closeYear(Year year) {
-    List<String> closedIds = openControlIds(year);
+    String yearId = year.getId();
+    Map<String, String> snapshot = closableControls(year);
+    try {
+      closeOpenPeriods(year, snapshot);
+    } catch (Exception e) {
+      log.error("Closing the periods of year {} failed", yearId, e);
+      rollback();
+      // Nothing was committed: no period stays closed.
+      return NeoResponse.error(500, ACTION_CLOSE_YEAR + " failed: " + e.getMessage());
+    }
     OBError result;
     try {
-      closeOpenPeriods(year, closedIds);
       result = invokeCreateRegFactAcct(year);
     } catch (Exception e) {
-      log.error("Classic close failed for year {}", year.getId(), e);
+      log.error("Classic close failed for year {}", yearId, e);
       return NeoResponse.error(500, ACTION_CLOSE_YEAR + " failed: " + e.getMessage()
-          + revertNote(reopenControls(year, closedIds)));
+          + revertNote(restoreControls(year, snapshot)));
     }
     if (isError(result)) {
-      boolean reverted = reopenControls(year, closedIds);
+      boolean restored = restoreControls(year, snapshot);
       return NeoResponse.error(400, safeParseTranslation(result.getMessage())
-          + revertNote(reverted));
+          + revertNote(restored));
     }
     return translateResult(result, ACTION_CLOSE_YEAR);
   }
@@ -317,15 +331,21 @@ public class YearCloseHandler implements NeoHandler {
     return result != null && "Error".equals(result.getType());
   }
 
-  private static String revertNote(boolean reverted) {
-    return reverted ? "" : " (some periods stayed closed)";
+  /** The period close is committed by then, so a failed restore really leaves periods closed. */
+  private static String revertNote(boolean restored) {
+    return restored ? "" : " (some periods stayed closed)";
   }
 
-  /** Ids of the year's period controls still in status O (the ones the close will flip). */
-  @SuppressWarnings("unchecked")
-  List<String> openControlIds(Year year) {
-    return OBDal.getInstance().getSession().createQuery(OPEN_CONTROL_IDS_HQL)
+  /** Id to status of the year's controls the close will flip (O and N; C and P are skipped). */
+  Map<String, String> closableControls(Year year) {
+    @SuppressWarnings("unchecked")
+    List<Object[]> rows = OBDal.getInstance().getSession().createQuery(CLOSABLE_CONTROLS_HQL)
         .setParameter("yearId", year.getId()).list();
+    Map<String, String> snapshot = new LinkedHashMap<>();
+    for (Object[] row : rows) {
+      snapshot.put((String) row[0], (String) row[1]);
+    }
+    return snapshot;
   }
 
   /**
@@ -334,8 +354,8 @@ public class YearCloseHandler implements NeoHandler {
    * every org under the log's org and skips the permanently closed ones. The process only
    * recomputes {@code C_Period.OpenClose} for a non-null period, hence the normalize.
    */
-  void closeOpenPeriods(Year year, List<String> openControlIds) {
-    if (openControlIds.isEmpty()) {
+  void closeOpenPeriods(Year year, Map<String, String> snapshot) {
+    if (snapshot.isEmpty()) {
       return;
     }
     Period last = lastPeriod(year);
@@ -363,6 +383,17 @@ public class YearCloseHandler implements NeoHandler {
       throw new IllegalStateException(safeParseTranslation(pInstance.getErrorMsg()));
     }
     normalizePeriodControls(year);
+    commit();
+  }
+
+  /** Commits the DAL transaction and keeps the session (Classic runs on its own connection). */
+  void commit() {
+    OBDal.getInstance().flush();
+    SessionHandler.getInstance().commitAndStart();
+  }
+
+  void rollback() {
+    OBDal.getInstance().rollbackAndClose();
   }
 
   private Period lastPeriod(Year year) {
@@ -375,17 +406,27 @@ public class YearCloseHandler implements NeoHandler {
     return periods.get(0);
   }
 
-  /** Sets exactly the given controls back to O; returns false (after logging) if that fails. */
-  boolean reopenControls(Year year, List<String> controlIds) {
+  /**
+   * Sets exactly the snapshot's controls back to their previous status (O or N) with the
+   * {@code OpenClose} Classic holds for it (O: C, N: O), resyncs the period flags and commits.
+   * Returns false (after logging) if that fails.
+   */
+  boolean restoreControls(Year year, Map<String, String> snapshot) {
     try {
-      if (!controlIds.isEmpty()) {
-        OBDal.getInstance().getSession().createQuery(REOPEN_CONTROLS_HQL)
-            .setParameterList("ids", controlIds).executeUpdate();
+      Map<String, List<String>> byStatus = new LinkedHashMap<>();
+      snapshot.forEach((id, status) ->
+          byStatus.computeIfAbsent(status, k -> new java.util.ArrayList<>()).add(id));
+      for (Map.Entry<String, List<String>> e : byStatus.entrySet()) {
+        OBDal.getInstance().getSession().createQuery(RESTORE_CONTROLS_HQL)
+            .setParameter("status", e.getKey())
+            .setParameter("openClose", STATUS_NEVER_OPENED.equals(e.getKey()) ? "O" : "C")
+            .setParameterList("ids", e.getValue()).executeUpdate();
       }
       normalizePeriodControls(year);
+      commit();
       return true;
     } catch (Exception e) {
-      log.error("Could not reopen the periods of year {} after a failed close", year.getId(), e);
+      log.error("Could not restore the periods of year {} after a failed close", year.getId(), e);
       return false;
     }
   }

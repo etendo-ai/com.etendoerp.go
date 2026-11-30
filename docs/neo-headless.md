@@ -8263,6 +8263,15 @@ REST and the SPA are unchanged.
 The shared refusal of `read_only_field` (§4.12.11) stays in English, like every shared refusal;
 the fiscal refusals of `FiscalSifGuard` and `configureFiscalSystem` are in the request language.
 
+**Declared divergence: `closeYear` / `undoCloseYear` inside `etendo_batch` (ETP-6065).** The year
+close closes the open periods of the year and **commits** that change before running Classic's
+`CreateRegFactAcct` (Classic works on its own connection and updates the same period-control rows,
+so holding their locks would deadlock). `CreateRegFactAcct`/`DropRegFactAcct` commit on their own
+connection as well. Inside a batch, a later failing operation therefore does NOT roll back the
+period close or the accounting entries these two actions created or dropped. The batch is not
+refused; a failing Classic close restores the periods it closed, but nothing restores them after
+a later batch failure.
+
 #### 4.12.10 An excluded field does not exist, on every verb (ETP-5335, IMP-39)
 
 **A field the spec excludes is absent from `etendo_schema`, refused by `etendo_list` as a filter, and

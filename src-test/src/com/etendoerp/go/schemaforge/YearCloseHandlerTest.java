@@ -32,6 +32,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 import org.mockito.MockedConstruction;
@@ -84,22 +85,36 @@ public class YearCloseHandlerTest {
   /** Handler whose DB-touching steps are replaced by recorders; Classic's result is canned. */
   private static class RecordingHandler extends YearCloseHandler {
     final List<String> calls = new java.util.ArrayList<>();
-    List<String> snapshot = Arrays.asList("pc1", "pc2");
+    Map<String, String> snapshot = new java.util.LinkedHashMap<>();
     OBError createResult;
     Exception createThrows;
     OBError dropResult;
     boolean revertSucceeds = true;
-    List<String> reopened;
+    Map<String, String> restored;
+    Exception closePeriodsThrows;
+
+    RecordingHandler() {
+      snapshot.put("pc1", "O");
+      snapshot.put("pc2", "N");
+    }
 
     @Override
-    List<String> openControlIds(Year year) {
+    Map<String, String> closableControls(Year year) {
       calls.add("snapshot");
       return snapshot;
     }
 
     @Override
-    void closeOpenPeriods(Year year, List<String> openControlIds) {
+    void closeOpenPeriods(Year year, Map<String, String> snapshot) {
       calls.add("closePeriods");
+      if (closePeriodsThrows != null) {
+        throw new IllegalStateException(closePeriodsThrows.getMessage());
+      }
+    }
+
+    @Override
+    void rollback() {
+      calls.add("rollback");
     }
 
     @Override
@@ -118,9 +133,9 @@ public class YearCloseHandlerTest {
     }
 
     @Override
-    boolean reopenControls(Year year, List<String> controlIds) {
-      calls.add("reopen");
-      reopened = controlIds;
+    boolean restoreControls(Year year, Map<String, String> snapshot) {
+      calls.add("restore");
+      restored = snapshot;
       return revertSucceeds;
     }
 
@@ -178,7 +193,9 @@ public class YearCloseHandlerTest {
 
     assertEquals(400, r.getHttpStatus());
     assertEquals("next period missing", r.getBody().getJSONObject("error").getString("message"));
-    assertEquals(Arrays.asList("pc1", "pc2"), handler.reopened);
+    assertEquals("O", handler.restored.get("pc1"));
+    assertEquals("N", handler.restored.get("pc2"));
+    assertEquals(2, handler.restored.size());
   }
 
   @Test
@@ -189,7 +206,7 @@ public class YearCloseHandlerTest {
     NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
 
     assertEquals(500, r.getHttpStatus());
-    assertEquals(Arrays.asList("pc1", "pc2"), handler.reopened);
+    assertEquals("N", handler.restored.get("pc2"));
   }
 
   @Test
@@ -203,6 +220,60 @@ public class YearCloseHandlerTest {
     String message = r.getBody().getJSONObject("error").getString("message");
     assertTrue(message, message.startsWith("not balanced"));
     assertTrue(message, message.contains("some periods stayed closed"));
+  }
+
+  @Test
+  public void failureWhileClosingPeriodsRollsBackAndNeverRunsClassic() throws Exception {
+    RecordingHandler handler = new RecordingHandler();
+    handler.closePeriodsThrows = new IllegalStateException("process failed");
+
+    NeoResponse r = run(handler, YearCloseHandler.ACTION_CLOSE_YEAR);
+
+    assertEquals(500, r.getHttpStatus());
+    String message = r.getBody().getJSONObject("error").getString("message");
+    assertTrue(message, !message.contains("stayed closed"));
+    assertEquals(Arrays.asList("snapshot", "closePeriods", "rollback"), handler.calls);
+  }
+
+  @Test
+  public void restoreControlsPutsEachStatusBackWithItsOwnOpenClose() {
+    List<String> committed = new java.util.ArrayList<>();
+    YearCloseHandler handler = new YearCloseHandler() {
+      @Override
+      void normalizePeriodControls(Year year) {
+        committed.add("normalize");
+      }
+
+      @Override
+      void commit() {
+        committed.add("commit");
+      }
+    };
+    Map<String, String> snapshot = new java.util.LinkedHashMap<>();
+    snapshot.put("pc1", "O");
+    snapshot.put("pc2", "N");
+    snapshot.put("pc3", "O");
+
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      org.hibernate.Session session = mock(org.hibernate.Session.class);
+      when(dal.getSession()).thenReturn(session);
+      org.hibernate.query.Query query = mock(org.hibernate.query.Query.class);
+      when(session.createQuery(anyString())).thenReturn(query);
+      when(query.setParameter(anyString(), any())).thenReturn(query);
+      when(query.setParameterList(anyString(), any(java.util.Collection.class))).thenReturn(query);
+
+      assertTrue(handler.restoreControls(mock(Year.class), snapshot));
+
+      Mockito.verify(query).setParameter("status", "O");
+      Mockito.verify(query).setParameter("status", "N");
+      Mockito.verify(query).setParameter("openClose", "C");
+      Mockito.verify(query).setParameter("openClose", "O");
+      Mockito.verify(query).setParameterList("ids", Arrays.asList("pc1", "pc3"));
+      Mockito.verify(query).setParameterList("ids", Arrays.asList("pc2"));
+      assertEquals(Arrays.asList("normalize", "commit"), committed);
+    }
   }
 
   @Test
