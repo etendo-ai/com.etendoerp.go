@@ -8263,6 +8263,15 @@ REST and the SPA are unchanged.
 The shared refusal of `read_only_field` (§4.12.11) stays in English, like every shared refusal;
 the fiscal refusals of `FiscalSifGuard` and `configureFiscalSystem` are in the request language.
 
+**Declared divergence: `closeYear` / `undoCloseYear` inside `etendo_batch` (ETP-6065).** The year
+close closes the open periods of the year and **commits** that change before running Classic's
+`CreateRegFactAcct` (Classic works on its own connection and updates the same period-control rows,
+so holding their locks would deadlock). `CreateRegFactAcct`/`DropRegFactAcct` commit on their own
+connection as well. Inside a batch, a later failing operation therefore does NOT roll back the
+period close or the accounting entries these two actions created or dropped. The batch is not
+refused; a failing Classic close restores the periods it closed, but nothing restores them after
+a later batch failure.
+
 #### 4.12.10 An excluded field does not exist, on every verb (ETP-5335, IMP-39)
 
 **A field the spec excludes is absent from `etendo_schema`, refused by `etendo_list` as a filter, and
@@ -9727,7 +9736,7 @@ Then set `JAVA_QUALIFIER = 'myCustomHandler'` on the corresponding ETGO_SF_Entit
 
 **Advanced pattern — legacy `ad_actionButton` servlets with no `CallProcess` path:** most custom
 handlers either call `CallProcess` (stored-procedure AD Processes) or run their own HQL query.
-`YearCloseHandler` (`calendar` spec, `JAVA_QUALIFIER = 'year-close'`) is the first case in this
+`YearCloseHandler` (`fiscal-calendar` spec, `@NeoExtension(spec = "fiscal-calendar", entity = "year")`) is the first case in this
 module of a third shape: AD Processes 800036/800038 ("Close Year"/"Undo Close Year") are legacy
 classname-based `ad_actionButton` servlets with `AD_Process.procedurename = NULL` — `CallProcess`
 has no code path for these at all. The handler invokes the servlet's private `processButton(...)`
@@ -11727,6 +11736,10 @@ report-contract.json` SQL the two Node report engines (`schema_forge`'s Vite dev
 table already uses — adding a spec/entity row did not change that report's access boundary, only
 added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual implementation
 (Node/SQL-placeholder for the SPA, Java/bind-parameter for MCP) of the same query.
+ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
+(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, except R/C dated
+on or after `dateTo`), and `generate_balance_sheet` counts R/C entries only when dated before each end
+date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
@@ -11912,9 +11925,9 @@ line-capped — `lines` array), so those numbers stay numerically correct even w
 `bpartner`/`product`/`project`/`costcenter` (mirroring the contract's `groupByValue`/
 `groupByField` parameter pairs) and nests accounts inside each dimension group exactly like
 `report-grouping.js`'s `buildNestedGroups` does for the SPA. See `GeneralLedgerReportHandler`'s
-own class javadoc for the full parameter list, the `factaccttype NOT IN ('R', 'C')` scope (the
-contract's own main-query filter — its `openingQuery` deliberately carries NO `factaccttype`
-filter at all, exactly reproduced here), and the org-filter semantics (exact-match, same as
+own class javadoc for the full parameter list, the entry-type scope (since ETP-6065 every
+`factaccttype` is listed, R, C and O included, as in Classic; the `openingQuery` carries no
+`factaccttype` filter either), and the org-filter semantics (exact-match, same as
 `report-trial-balance`/`report-journal-entries`).
 
 This resolution logic lives in `com.etendoerp.go.schemaforge.util.ReportAccessCatalog` — a shared

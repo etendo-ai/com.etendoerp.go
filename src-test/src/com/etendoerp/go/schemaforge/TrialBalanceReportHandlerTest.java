@@ -105,6 +105,25 @@ class TrialBalanceReportHandlerTest {
         groupBy.getAllowedValues());
   }
 
+  @Test
+  @DisplayName("declares includeClosingEntries as an optional boolean")
+  void reportParametersDeclaresIncludeClosingEntries() {
+    NeoReportParam p = handler.reportParameters().orElseThrow().stream()
+        .filter(x -> "includeClosingEntries".equals(x.getName())).findFirst().orElseThrow();
+
+    assertFalse(p.isRequired());
+  }
+
+  @Test
+  @DisplayName("activity leaves O/R/C out by default and counts R/C before dateTo when asked")
+  void activityPredicateIsClassicByDefault() {
+    String a = TrialBalanceReportHandler.ACTIVITY_PREDICATE;
+
+    assertTrue(a.contains("NOT (fa.factaccttype = 'O' OR fa.factaccttype IN ('R', 'C'))"));
+    assertTrue(a.contains(":includeClosingEntries = true AND (fa.factaccttype NOT IN ('R', 'C') "
+        + "OR fa.dateacct < :dateTo)"));
+  }
+
   // -------------------------------------------------------------------------
   // GET — describe
   // -------------------------------------------------------------------------
