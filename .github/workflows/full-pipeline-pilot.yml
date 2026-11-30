@@ -548,16 +548,21 @@ jobs:
 
       # The repo is public and so are its artifacts: openbravo.log is uploaded since ETP-6471, so the
       # secrets this job holds are redacted from every file below first (see scripts/redact-ci-logs.py).
+      # The upload below runs only when this step succeeded (the script fails closed).
       - name: Redact secrets from the logs to upload
+        id: redact-logs
         if: always()
         env:
           REDACT_ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          REDACT_NEXUS_USER: ${{ secrets.NEXUS_USER }}
           REDACT_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          REDACT_LOCALENV_CACHE_RO_KEY: ${{ secrets.LOCALENV_CACHE_RO_KEY }}
           REDACT_LOCALENV_CACHE_RO_SECRET: ${{ secrets.LOCALENV_CACHE_RO_SECRET }}
+          REDACT_BITBUCKET_SSH_KEY: ${{ secrets.BITBUCKET_SSH_KEY }}
         run: python3 etendo_core/modules/com.etendoerp.go/scripts/redact-ci-logs.py etendo_core/build/local-env/catalina/logs etendo_core/build/local-env/*.log*
 
       - name: Upload the environment logs
-        if: always()
+        if: always() && steps.redact-logs.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: local-env-logs
@@ -872,19 +877,27 @@ jobs:
       # Both repos are public, and so are their artifacts. The script above redacted what it held;
       # this redacts the secrets the job holds from every file uploaded below, rotated .gz included.
       # A hit is replaced and reported as a warning, never printed.
+      # Every secret either job (this one or its twin in the other repo) holds; one the repo lacks
+      # is empty and ignored. The upload below runs only when this step succeeded: the script
+      # empties or deletes a file it cannot redact, and fails only when it could do neither.
       - name: Redact secrets from the logs to upload
+        id: redact
         if: always() && steps.changes.outputs.run == 'true'
         env:
           REDACT_PUBLIC_API_E2E_PASSWORD: ${{ secrets.PUBLIC_API_E2E_PASSWORD }}
           REDACT_ETENDOBOT_TOKEN: ${{ secrets.ETENDOBOT_TOKEN }}
+          REDACT_NEXUS_USER: ${{ secrets.NEXUS_USER }}
           REDACT_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          REDACT_LOCALENV_CACHE_RO_KEY: ${{ secrets.LOCALENV_CACHE_RO_KEY }}
           REDACT_LOCALENV_CACHE_RO_SECRET: ${{ secrets.LOCALENV_CACHE_RO_SECRET }}
+          REDACT_BITBUCKET_SSH_KEY: ${{ secrets.BITBUCKET_SSH_KEY }}
+          REDACT_CORE_DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
         run: python3 etendo_core/modules/com.etendoerp.go/scripts/redact-ci-logs.py "$RUNNER_TEMP/public-api-e2e" etendo_core/build/local-env/catalina/logs etendo_core/build/local-env/*.log*
 
       # catalina/logs holds openbravo.log, the application log (tomcat.log is only the JVM's
       # stdout: startup and what log4j does not take). Rotated files (.gz, .log.1) included.
       - name: Upload the results
-        if: always() && steps.changes.outputs.run == 'true'
+        if: always() && steps.changes.outputs.run == 'true' && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: public-api-e2e
