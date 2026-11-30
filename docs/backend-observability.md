@@ -41,6 +41,8 @@ Current constants:
 - `backend_bank_bounce_pair_restored` (ETP-5581)
 - `backend_bank_bounce_suggestions_applied` (ETP-5581)
 - `backend_remittance_file_generated` (ETP-6247)
+- `backend_manual_currency_created` (ETP-6365)
+- `backend_foreign_currency_invoice_completed` (ETP-6365)
 - `backend_portal_document_sent` (ETP-6209)
 - `backend_portal_document_downloaded` (ETP-6209)
 - `backend_quotation_decided` (ETP-6209)
@@ -150,9 +152,12 @@ Allowed low-cardinality keys:
 - `change_trigger`
 - `channel`
 - `confidence` (ETP-5581)
+- `currency` — an ISO code, three upper-case letters or digits; any other value is dropped (ETP-6365)
+- `currency_origin` — only `manual` or `auto` (ETP-6365)
 - `decision` (ETP-5581)
 - `detection_signal` (ETP-5581)
 - `direction` — only `AR` or `AP`, any other value is dropped (ETP-6247)
+- `invoice_type` — only `sales` or `purchase` (ETP-6365)
 - `internal` (ETP-6230) — boolean: the tenant owner's e-mail domain is internal (see *Accounting Calendar KPIs*)
 - `entity`
 - `entityType`
@@ -372,6 +377,8 @@ property `etendo.go.kpi.internal.email.domains` / env `ETGO_KPI_INTERNAL_EMAIL_D
 of the tenant with an e-mail. The sender reads it, reduces it to a boolean and caches it per tenant (`true` for good, `false` for 1 hour, since a tenant with no e-mail user may get one);
 the address is never sent. Reports filter `internal != true`. Interim until the platform's
 test-account mark exists.
+Implemented once in `NeoInternalTenant` (telemetry package) since ETP-6365, which the Currency
+Conversion KPIs share; the behaviour of these events is unchanged.
 
 **Refusal detection.** REST: `NeoServlet.writeResponse`, status >= 400, `messageKeys` flat, under
 `error`, or under `error.detail.error` (batch envelope). MCP: the tool answer's JSON text (or, on a
@@ -670,6 +677,76 @@ afterwards would still have emitted it. A download is refused inside a batch (42
 | `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity (see *Common identity on every event*), captured on the request thread before the send is handed to the sender thread; the remittance KPI counts distinct `ad_user_id` |
 
 No record id, document number, amount or name.
+
+## Currency Conversion KPIs (ETP-6365)
+
+The success metric of «Conversión de divisas» (issue etendo-ai#202): the share of the manual
+currencies created in a month that get at least one completed sales or purchase invoice in that
+currency within 30 days of their creation. Universe: accounts with `currency-conversion-v2` on.
+The collector joins the second event to the first by (`account_id`, `currency`), so both carry the
+currency as the **same string**: the ISO code, trimmed and upper-cased. Counts only — no amount,
+rate, document number or record id is ever sent.
+
+Both are emitted by `CurrencyConversionKpiTelemetry` (`com.etendoerp.go.schemaforge`), with the
+pattern of `RemittanceFileTelemetry`: the properties and the common identity are read on the
+request thread, the send goes through `NeoBatchScope.runAfterCommit` (inside a batch, after the
+batch commits; outside, right after the action succeeded and **before the request's own commit**,
+best effort), on one bounded background thread (queue 1000, dropped when full). Telemetry never
+throws into the request; its SQL reads run under a savepoint.
+
+`backend_manual_currency_created` — a manual currency was created («Nueva divisa»,
+`createManualCurrency` of `conversion-rates/conversionRate`), on any channel (window popup, REST,
+MCP). Called by `ConversionRateWriteActions` once the rate and its inverse are written. Never for
+`createManualRate`, `updateManualRate`, a delete, `previewManualRate` or a refused action. The
+action is gated by `currency-conversion-v2`, so `flag_enabled` is always `true`.
+
+| Property | Value |
+|---|---|
+| `account_id` | the tenant (`AD_Client_ID`) the rate was written for |
+| `currency` | ISO code of the new currency (e.g. `CHF`) |
+| `channel` | `ui` or `mcp` (`NeoWriteChannel`, as the bounce and remittance KPIs) |
+| `flag_enabled` | always `true` |
+| `role_groups` | list, see *Payload Safety*; omitted when no role can be read |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`, the rule of *Accounting Calendar KPIs*), read on the sender thread |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread |
+
+`backend_foreign_currency_invoice_completed` — a sales or purchase invoice (`C_Invoice`) whose
+currency differs from its organization's currency (`OBCurrencyUtils.getOrgCurrency`, else the
+client's) was completed through NEO, on any channel (REST, MCP, batch) and by any path: the header
+`documentAction` `CO` of `sales-invoice` / `purchase-invoice`, and the create-and-complete flows
+(`CreateDraftInvoiceHandler` from an order, shipment or quotation, `CreatePurchaseInvoiceHandler`,
+the invoice inbox confirmation). All of them complete through `InvoiceCompletionService`, which is
+the **single emission point**: it reads the status right before the completion process and calls
+`CurrencyConversionKpiTelemetry.invoiceCompleted` once after it, so one completion is one event
+and no path can emit twice. It is emitted only when that completion moved the invoice into `CO`
+(the stored status was not `CO` before, the process answered below 400 and the stored status is
+`CO` afterwards), so a draft save, a void, a failed or refused completion and a re-run on a
+completed invoice send nothing; and only when `currency-conversion-v2` is on for the account
+(`CurrencyConversionV2Flag`, the evaluation the gate uses, memoized once per batch).
+
+**Returns and credit notes are excluded**, whichever path completes them (the return flows of
+`ReturnInvoiceSupport` included). The criterion is the invoice's document type, by the rule that
+gives an invoice the `RECTIFICATIVA` subtype (`arInvoiceSubtype` / `apInvoiceSubtype`):
+`SalesInvoiceHeaderHandler.isRectificativeDocType` (rectificative type, `ARC`, `ARI_RM`) and
+`PurchaseInvoiceHeaderHandler.isRectificativeDocType` (rectificative type, `APC`, `API` with
+`IsReturn`), plus `RectificativeSupport.isCorrective` (`IsReturn` or rectificative). Limitation: in a
+deployment without the SIF module (no `EM_Etsg_Isrectificative` column) a return invoice built on
+a plain `ARI`/`API` type with `IsReturn = 'N'` cannot be told apart from a normal invoice and is
+counted.
+
+| Property | Value |
+|---|---|
+| `account_id` | the tenant (`AD_Client_ID`) of the invoice |
+| `currency` | ISO code of the invoice currency |
+| `invoice_type` | `sales` (`IsSOTrx = 'Y'`) or `purchase` |
+| `currency_origin` | `auto` when the currency is downloaded automatically for the organization currency (`ConversionRateHandler.autoCurrencyIds`, the set `currentRates` labels `AUTO`), else `manual` |
+| `channel` | `ui` or `mcp` |
+| `flag_enabled` | always `true` |
+| `role_groups` | list, see *Payload Safety* |
+| `internal` | boolean, as in `backend_manual_currency_created` |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread |
+
+Use `internal = false` to leave internal tenants out of the KPI.
 
 ## Adding Authoritative Backend KPIs
 
