@@ -106,6 +106,14 @@ class AccountingPackageCloner {
     return clonesBySourceId;
   }
 
+  /**
+   * Clones the BP tax categories the source organization itself owns. Since ETP-6428 a GO tenant
+   * owns none: the categories are System rows (ad_client_id = '0', shipped with the system taxes
+   * by the Spanish_Fiscal_Taxes_Go dataset), so the map stays empty and {@link #cloneTaxes} keeps
+   * the source tax's System category. The per-client copies older tenants carried are deactivated
+   * by the R59 data-fix, and {@link #list} only reads active rows, so they are not copied into a
+   * new organization either.
+   */
   private Map<String, org.openbravo.model.common.businesspartner.TaxCategory> cloneBusinessPartnerTaxCategories(
       AccountingPackageCandidate candidate, Organization targetOrganization) {
     final Map<String, org.openbravo.model.common.businesspartner.TaxCategory> clonesBySourceId =
