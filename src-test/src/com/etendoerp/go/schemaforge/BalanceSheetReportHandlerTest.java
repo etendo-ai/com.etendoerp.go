@@ -18,6 +18,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mockStatic;
@@ -133,5 +134,33 @@ class BalanceSheetReportHandlerTest {
     String groupBy = handler.outerGroupBy();
     assertTrue(groupBy.contains("ev.showvaluecond") && groupBy.contains("ev.issummary"),
         "aggregated query must group by the new columns");
+  }
+
+  @Test
+  @DisplayName("amountCase counts R/C entries only before each end date (closing-aware)")
+  void amountCaseIsClosingAware() {
+    String sql = handler.amountCase("yearId", false, null, true, "dateTo");
+
+    assertTrue(sql.contains("fa.factaccttype NOT IN ('R', 'C') OR fa.dateacct < (SELECT MAX("),
+        "year end bound: " + sql);
+    assertTrue(sql.contains("fa.factaccttype NOT IN ('R', 'C') OR fa.dateacct < :dateTo"),
+        "dateTo bound: " + sql);
+  }
+
+  @Test
+  @DisplayName("amountCase without dateTo only applies the year-end closing predicate")
+  void amountCaseWithoutDateToHasOnlyYearEndPredicate() {
+    String sql = handler.amountCase("yearId", false, null, false, null);
+
+    assertTrue(sql.contains("OR fa.dateacct < (SELECT MAX("));
+    assertFalse(sql.contains(":dateTo"));
+  }
+
+  @Test
+  @DisplayName("facts CTEs no longer exclude R/C globally")
+  void factsCtesDoNotExcludeClosingEntriesGlobally() {
+    String sql = handler.factsCtes("1", "0", "");
+
+    assertFalse(sql.contains("NOT IN ('R', 'C')"));
   }
 }
