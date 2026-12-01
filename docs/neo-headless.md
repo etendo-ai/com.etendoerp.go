@@ -3073,14 +3073,49 @@ not recorded by `CopilotToolUsageRecorder` (the client calls the service directl
 Classic's «Remittance» window (`org.openbravo.module.remittance`, window
 `FF8080812E71F7C7012E71FD0499001B`) served as the spec `remittance`: header `remittance`
 (`REM_Remittance`) and `lines` (`REM_RemittanceLine`, only «A remesar» editable). Behind the per-account flag
-`sepa-remittances` (`SepaRemittancesFlag`, off by default). `com.etendoerp.go` adds no column to
-the remittance tables: everything is Classic's model. The one remittance column it adds is on the
-invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed remittance* below).
+`sepa-remittances` (`SepaRemittancesFlag`, off by default). Everything is Classic's model except
+three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
+`STORED-COMPUTED-COLUMNS.md`):
+- `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed remittance* below);
+- `REM_Remittance.EM_Etgo_Line_Count` (DAL/NEO property `etgoLineCount`, function
+  `ETGO_GET_REM_LINE_COUNT`) and `REM_Remittance.EM_Etgo_Total_Amt` (`etgoTotalAmt`,
+  `ETGO_GET_REM_TOTAL_AMT`), ETP-6148 CP-8: the number of active lines and the sum of their
+  `Amount`, 0 without lines, for the remittance list (filterable and sortable). One dependency
+  each on `REM_RemittanceLine` through `TARGET_LINK_COLUMN_ID` = `REM_Remittance_ID` (a parent
+  FK, so the `COALESCE(NEW, OLD)` resolver), insert/delete plus updates of `IsActive` (and
+  `Amount` for the total). Read-only (the DAL maps them `insert=false update=false`).
+  Because these columns read a table of `org.openbravo.module.remittance`, that module is
+  declared in GO's `AD_MODULE_DEPENDENCY` (from 5.2.1, MAJOR), not only in `build.gradle`.
 
-- **No per-account switch.** Every **Bank** (`B`) financial account created while the flag is on for
-  the acting user gets the two remittance payment methods; Cash and Card accounts never do. Accounts
-  created before, or with the flag off, are not revisited — there is no backfill and no data-fix.
-  Three creation paths, all through `RemittanceSepaProvisioning`:
+- **EUR only (ETP-6247, product decision 2026-11-30).** Only a financial account in euros
+  (`C_Currency_ID = '102'`) can be used for a SEPA remittance. One predicate,
+  `RemittanceSepaProvisioning.isEurAccount` (its HQL form `a.currency.id = :eur` in the account
+  selector and the onboarding, `isEurCurrency` for a bare currency id), drives every rule: the
+  `financialAccount` selector lists only EUR accounts; the `remittanceType` selector answers an
+  empty page for an account in another currency; every header write that sets the account or the
+  type (`accountRefusal`), `prepareRemittanceAccount` and `sepaFileData` (`eligibilityRefusal`)
+  answer `422 ETGO_RemittanceAccountNotEur` right after the Bank check; neither the lazy
+  provisioning (`provisionIfNeverLinked`, `NOT_NEEDED` with nothing written), the creation-time
+  provisioning (`FinancialAccountRemittanceSupport.appliesTo`) nor the onboarding
+  (`OnboardingRemittanceSetupService`, which links only the tenant's EUR Bank accounts) ever gives
+  a non-EUR account the remittance methods; and a draft saved on a non-EUR account
+  before the rule is refused by `process` and `confirm`
+  (`RemittanceProcessAction.nonEurAccountRefusal`) with the same 422 before any payment is created
+  (nothing written, so nothing to roll back). The file readiness keeps its own per-account
+  problem `ETGO_RemittanceFileAccountNotEur`. Invoices already follow the account currency
+  (`RemittanceDueItems` requires invoice currency = account currency); there is no currency
+  conversion. `ETGO_RemittanceAccountNotEur` is catalog-only (`neo_hints`), no `AD_MESSAGE` row.
+- **No per-account switch.** Every **Bank** (`B`) financial account **in euros** created while the
+  flag is on for the acting user gets the two remittance payment methods; Cash and Card accounts,
+  and Bank accounts in any other currency, never do. On create the currency is the validated body
+  `currency` (REST/MCP; a create without one is refused earlier) or the bank account's ISO code
+  (Bank connection). A persisted account with no currency is not EUR; only a create body whose
+  currency cannot be read (no path reaches the check without one) keeps the type-and-flag rule,
+  since every downstream rule checks the currency again. There
+  is no data-fix: an account created before, or with the flag off, gets them **lazily, from
+  `prepareRemittanceAccount` or on the first remittance header write that names it** (CP-16 of
+  ETP-6148, below). Three creation paths, all
+  through `RemittanceSepaProvisioning`:
   - `financial-account/account` create (REST single and batch, MCP), `FinancialAccountHandler` with
     `FinancialAccountRemittanceSupport`: the flag is read in the pre-hook, which runs
     `ensureClient` last, after every validation, in the transaction that inserts the account — a
@@ -3094,6 +3129,46 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     «Cuenta de Banco» (Bank, no IBAN). `OnboardingRemittanceSetupService` runs after the sample data,
     after the commit, best effort, reading the flag for the account receiving the tenant (the
     onboarding runs as System, so a DAL observer could not read it).
+- **Never-linked Bank accounts (CP-16 of ETP-6148).** A Bank account created before the flag was
+  on, or with it off, has no remittance-method link at all, active or not
+  (`RemittanceLazyProvisioning.isNeverLinkedBankAccount`, condition `anyRemittanceLinkExists`).
+  - **Selectors, pure reads.** The `financialAccount` selector lists it next to the linked
+    accounts (`activeRemittanceLinkExists OR NOT anyRemittanceLinkExists`), and `eligibilityRefusal`
+    (also behind `sepaFileData`) accepts it. The `remittanceType` selector offers it the client's
+    provisioned types without the link condition: the types the write will link it to. A client
+    that was never provisioned has no types, so nothing is offered until the action below runs.
+  - **`prepareRemittanceAccount`** (declared write action of the header,
+    `RemittanceAccountPreparation`; POST `{accountId}` at the top level, like `sepaFileData`; record
+    id = the remittance or `new`, not read). The SPA calls it on every account pick, and agents
+    before saving with an account the type selector offers no type for. It runs
+    `provisionIfNeverLinked` and answers `{status: NOT_NEEDED | PROVISIONED, accountId}`. Errors:
+    405 for anything but POST, 403 with the flag off, the contract's 422 without `accountId`, 404
+    for an account the tenant does not own or whose organization the caller cannot read
+    (`getReadableOrganizations`, the account selector's rule; the provisioning runs in admin
+    mode). 422 `ETGO_RemittanceAccountNotBank` for a Cash or
+    Card account. 422 `ETGO_RemittanceAccountNotEur` for an account not in euros (nothing is set
+    up). 422 `ETGO_RemittanceAccountNotAllowed` when provisioning fails or leaves the
+    account unlinked, or for a Bank account whose links were deactivated. Every 422 is built
+    before the rollback, and nothing is kept (inside a batch, the batch rolls the whole set back).
+    Idempotent.
+  - **Fallback: the header write provisions it**
+    (`RemittanceHeaderWrites.provisionNamedAccount`, a create or update whose body names
+    `financialAccount`): first on a create, before anything is loaded; on an update right after
+    the processed check, so a refused update never provisions. A never-linked account of an
+    organization the caller cannot read is refused (`ETGO_RemittanceAccountNotAllowed`) without
+    provisioning. `provisionIfNeverLinked` runs `ensureClient` only when the client has no
+    remittance types yet (`isClientProvisioned`), then `ensureAccountLinks`. An account already linked costs
+    one count query. A failure, or an account still unlinked afterwards, answers 422
+    `ETGO_RemittanceAccountNotAllowed` (built from the catalog before the rollback) and rolls back,
+    unless a batch owns the transaction, in which case the failed operation rolls the whole batch
+    back. Because the provisioning runs before the field checks, a write refused later (for
+    example the generic 400 for a missing `remittanceType`) still leaves the client set up and the
+    account linked outside a batch, so the type selector offers the types on the next call.
+  - EUR only (ETP-6247, the bullet above): a never-linked account in another currency is neither
+    offered nor provisioned, and `prepareRemittanceAccount` / the header write answer
+    `422 ETGO_RemittanceAccountNotEur` without writing a link. An account whose links were deactivated
+    when it left Bank keeps its (inactive) links, so it is neither offered nor re-provisioned (the
+    type-change rule below).
 - **Type change.** A Bank account with open remittances (REM status `PE`/`PR`/`SB`/`CP`/`PP`, of a
   provisioned type) cannot leave Bank: an update that changes `type` away from `B` answers
   `422 ETGO_RemittanceAccountTypeChangeBlocked` with the count
@@ -3120,15 +3195,17 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
   the setup Classic's `checkPMSetup` requires; links are never removed, only deactivated when the
   account leaves Bank (above).
 - **Header** (`RemittanceHeaderHandler`, `@NeoExtension(spec = "remittance", entity =
-  "remittance")`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
-  Bank account (else `422 ETGO_RemittanceAccountNotBank`) with a valid IBAN for its country — the
+  "remittance")`; its account rules and their seams live in the base class `RemittanceAccountRules`,
+  the lazy provisioning in `RemittanceLazyProvisioning`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
+  Bank account (else `422 ETGO_RemittanceAccountNotBank`) in euros (else
+  `422 ETGO_RemittanceAccountNotEur`, ETP-6247) with a valid IBAN for its country — the
   account form's own pair check, `FinancialAccountCountrySupport.validateIbanCountryPair` (else
   `422 ETGO_RemittanceAccountIbanRequired`) — and an active link to a remittance method (else
   `422 ETGO_RemittanceAccountNotAllowed`). The link requirement keeps out the Bank accounts created
   before the feature, which have no methods and would only fail later, at «Procesar», in
   `checkPMSetup`. Writes need a remittance account and a provisioned type linked to it (`422`); a
   processed remittance is not editable (`422`). Selectors are served in `handle()`:
-  `financialAccount` offers the active Bank accounts with an active remittance-method link, **with
+  `financialAccount` offers the active Bank accounts in euros with an active remittance-method link, **with
   or without a valid IBAN** (the header lets the user give the account one, below); the link
   condition is `RemittanceSepaProvisioning.activeRemittanceLinkExists`, the same one
   `hasRemittanceMethodLink` runs, and every item is `{id, label, iban (raw or null), ibanValid}`
@@ -3357,6 +3434,22 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
   case change; the IBAN is not otherwise validated here. IBANs stored before ETP-6247 keep their
   spaces until the account is saved again; the remittance `fileReadiness` reports them
   (`ETGO_RemittanceFileLineInvalidIban`).
+- **Editing a customer bank account keeps the row** (ETP-6247; same customization). On `PUT`/`PATCH`
+  of an existing account, `ContactBankAccountHandler` loads the account and then its parent
+  business partner before the generic write — the order Classic's `JsonToDataConverter` produces
+  when it resolves `businessPartner`. Without it, an edit such as `{swiftCode}` alone deleted the
+  account: the `etabam` observer `BankAccountDefaultValidator.onUpdate` calls
+  `businessPartner.getBusinessPartnerBankAccountList().remove(current)` on the live bag (mapped
+  `cascade="all,delete-orphan"`), GO's filtered body never resolves `businessPartner`, and at flush
+  Hibernate orphan-deleted the row. Scoped to this entity; removable once `etabam` stops mutating
+  the live bag or a generic load-order fix lands in the write path. Any other write whose saved row
+  is gone when `NeoBatchJsonDataService.refreshBobsFromDb` re-reads it is now a `422
+  business_rule` with `messageKeys: ["ETGO_RecordRemovedOnSave"]` (catalog-only key, worded from
+  `neo_hints_<lang>.properties`) instead of a 500 `"refreshedBob" is null`; the rollback is the one
+  every failed write already gets (core's `JsonUtils.convertExceptionToJson`; a batch rolls back the
+  whole set). A
+  catalog-only key of a `MessageKeyedException` is shown with its catalog text instead of the
+  generic business-rule sentence (`NeoErrorClassifier.displayMessage`).
 - **Customer SEPA mandate** (contacts `businessPartner`, `BusinessPartnerHandler` →
   `ContactSepaMandateDefaults`, every write channel: REST single, `/batch`, MCP). The OBSEPAD
   columns `EM_Obsepad_Mandate_Identifier` (`obsepadMandateIdentifier`, max 35) and
@@ -3371,11 +3464,13 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     the stored one, cut to 35) when there is one, the date with the contact's `Created` date;
   - a value the caller sends always wins, and a stored non-empty value is never overwritten — a
     later change of the tax ID keeps the identifier, which must stay a stable mandate reference;
-  - **limitation — a clear is not remembered.** A body that sends a mandate key empty or `null`
-    clears it for that save, but no column records that the clear was intended, so the next save
-    that does not send the key fills it again from the tax ID / creation date. A mandate cannot be
-    left empty for good on a customer while the flag is on. Accepted (ETP-6148); a marker column
-    was ruled out;
+  - **an identifier sent empty or `null` is refilled in that same save** (CP-7, ETP-6148,
+    «Rellenar al guardar»): a customer with a tax ID never keeps an empty mandate reference, so the
+    identifier takes the tax ID (cut to 35). Without a tax ID the clear is kept;
+  - **limitation — a date clear is not remembered.** A body that sends the signature date empty or
+    `null` clears it for that save, but no column records that the clear was intended, so the next
+    save that does not send the key fills it again from the creation date. Accepted (ETP-6148); a
+    marker column was ruled out;
   - a non-customer gets nothing: a **create** of a non-customer drops both keys (they can only come
     from the form's DEFAULTS, fetched before the user picks the type); an update of one keeps what
     it carries;
@@ -3475,6 +3570,22 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     `{created, updated, removed, message}`, counted in dues. Removal is explicit on purpose: the
     dialog is paginated and searchable, so "whatever is not in the list" would drop every due off
     the loaded page.
+  - **Taken-detail guard (CP-16, ETP-6247), both actions.** After REM wrote the lines, every line
+    of the remittance must point to a FREE schedule detail: no payment linked
+    (`paymentDetails is null`) and not held by another unprocessed remittance
+    (`RemittanceTakenDetailsGuard.refuse`). Otherwise the whole operation is rolled back, 422
+    `ETGO_RemittanceDueDetailAlreadyTaken` ({0} = the invoice numbers). Up to REM 5.2.0
+    `REMSelectInvoicesAndOrders.addPaymentsToDetail` took every detail of the due when the amount
+    asked equalled its pending amount, including the part already in a confirmed remittance (fixed
+    in REM 5.2.1, ETP-5827, now GO's floor); the guard keeps GO safe whatever REM version runs.
+    **Readiness** (`fileReadiness`, the checks of `confirm`) compares each line, and the sum of a
+    due's lines, against the FREE part of the due (`InvoiceRemittance.payableAmount`: its details
+    without a payment; 0 for a line whose own detail already has one), never against
+    `FIN_PAYMENT_SCHEDULE.outstandingAmount`, which still counts what a confirmed but uncollected
+    remittance holds (`ETGO_RemittanceFileLineAmountInvalid` with that free amount as the max).
+    That free amount does NOT subtract the details held by another draft remittance (they have no
+    payment yet); the taken-detail guard only catches a line on the very same detail another
+    draft holds, not two drafts sharing a due's free amount through different details.
 - **SEPA file (ETP-6247)** — three declared actions of the header (`RemittanceFileAction`), record
   id = the remittance, flag-gated (403), all channels:
   - `fileReadiness` (read; GET or POST `{}`; `RemittanceFileReadiness`) → `{ready, scheme (CORE |
@@ -3626,14 +3737,22 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     create (`markAutomaticOnCreate`, removed); remittances created then and still unprocessed are
     reset to `'N'` by `confirm` / `process`.
   - **Step-by-step flow: `PE` → `PR` → `SB` → `CT`/`PT`** (`RemittanceStatusAction`, ETP-6247).
-    Both actions are POST, no parameters, flag-gated (403), 405 otherwise, 404 unknown remittance.
-    Both lock the remittance row (`lockRemittance`, `SELECT … FOR UPDATE` + refresh) BEFORE checking
+    The three actions are POST, no parameters, flag-gated (403), 405 otherwise, 404 unknown
+    remittance. All lock the remittance row (`lockRemittance`, `SELECT … FOR UPDATE` + refresh) BEFORE checking
     its status, as `confirm` / `downloadFile` / `saveCreditorId` do: two concurrent «Cobrada» (or
     «Enviada» racing «Cobrada») cannot both pass the check and settle twice; the second waits and
     then sees the status the first one left:
     - `markSent` («Enviada al banco») — `PR → SB`, purely informational: only the status changes
       (`RemittanceStatusUtil.markSentToBank`); no payment, settlement or accounting row is touched.
       422 `ETGO_RemittanceMarkSentNotAllowed` unless the remittance is processed and `PR`. → `{status: "SB"}`.
+    - `markPendingSend` («Volver a pendiente de envío», ETP-6247) — `SB → PR`, the undo of `markSent`:
+      only the status changes back, nothing else was written by `markSent`. The status is refreshed
+      first, so a remittance that moved on (settled, returned) is refused. Written from GO
+      (`RemittanceStatusAction.markBackToProcessed`, the mirror of `RemittanceStatusUtil
+      .markSentToBank`; REM's `refresh` keeps `SB` on purpose and cannot be used). 422
+      `ETGO_RemittanceMarkPendingSendNotAllowed` unless the remittance is processed and `SB`
+      (from `CT`/`PT` it can never go back). → `{status: "PR"}`. From `PR` the remittance can be
+      sent again (`markSent`) or collected directly (`markCollected`).
     - `markCollected` («Cobrada») — from `PR` or `SB`; one transaction, all or nothing. Settles every
       distinct payment of the remittance on the remittance **due date** (always, whatever the type's
       `ETAR_SETTLE_ON_DUEDATE` says; a remittance without a due date falls back to the invoice date)

@@ -25,7 +25,9 @@ import java.util.Set;
 
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.businesspartner.BankAccount;
+import org.openbravo.model.common.businesspartner.BusinessPartner;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
@@ -48,11 +50,17 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * column {@code Iban}), in the body or its {@code {"data": {...}}} envelope: an absent key,
  * {@code null} or a non-string value is left to the generic write. Nothing else of the request
  * changes.
+ *
+ * <p><b>Update load order (ETP-6247).</b> An update of an existing account (PUT/PATCH) loads the
+ * account and then its parent business partner before the generic write runs — the order Classic's
+ * {@code JsonToDataConverter} produces when it resolves the {@code businessPartner} reference. See
+ * {@link #loadParentAfterAccount(String)} for why GO has to reproduce it.
  */
 @NeoExtension(spec = "contacts", entity = "bankAccount")
 public class ContactBankAccountHandler implements NeoHandler {
 
   private static final Set<String> WRITE_METHODS = Set.of("POST", "PUT", "PATCH");
+  private static final Set<String> UPDATE_METHODS = Set.of("PUT", "PATCH");
   /** The DAL property; its AD column {@code Iban} and any other casing match too. */
   static final String IBAN_KEY = BankAccount.PROPERTY_IBAN;
 
@@ -63,7 +71,49 @@ public class ContactBankAccountHandler implements NeoHandler {
     if (crud && WRITE_METHODS.contains(context.getHttpMethod())) {
       normalizeIban(context.getRequestBody());
     }
+    if (crud && UPDATE_METHODS.contains(context.getHttpMethod())) {
+      loadParentAfterAccount(context.getRecordId());
+    }
     return null;
+  }
+
+  /**
+   * Loads the bank account being updated and then its parent business partner, so the partner's
+   * bank-account bag is created after the account is already in the session — the order Classic
+   * produces, and the one in which the save keeps the row.
+   *
+   * <p><b>Why.</b> The {@code etabam} module (Advanced Bank Account Management) observes every
+   * {@code BankAccount} update ({@code BankAccountDefaultValidator.onUpdate}) and calls
+   * {@code businessPartner.getBusinessPartnerBankAccountList().remove(current)} on the live
+   * Hibernate bag, which DAL maps {@code cascade="all,delete-orphan"}. GO's update body is filtered
+   * to the editable fields, so {@code businessPartner} never reaches the converter and nothing loads
+   * the partner after the account: the write preflight loads the account alone, and at flush the
+   * stale bag makes Hibernate orphan-delete the row the user was editing. The save then failed with
+   * {@code "refreshedBob" is null} ({@code NeoBatchJsonDataService#refreshBobsFromDb}), while the
+   * same edit worked in Classic, whose converter loads the account and then resolves its
+   * {@code businessPartner}.
+   *
+   * <p>Removable once {@code etabam} stops mutating the live bag, or once a generic fix for this
+   * load order lands in the write path; this customization only covers the contact bank account.
+   *
+   * <p>Null-safe: no id, or an id that names no account, does nothing — the generic path answers.
+   *
+   * @param recordId the id of the account being updated, may be {@code null}
+   */
+  static void loadParentAfterAccount(String recordId) {
+    if (recordId == null || recordId.isBlank()) {
+      return;
+    }
+    BankAccount account = OBDal.getInstance().get(BankAccount.class, recordId);
+    if (account == null) {
+      return;
+    }
+    BusinessPartner partner = account.getBusinessPartner();
+    if (partner != null) {
+      // OBDal#get on an id whose proxy is in the session initializes that proxy, exactly as
+      // Classic's JsonToDataConverter#getBaseOBObjectFromId does when it resolves the reference.
+      OBDal.getInstance().get(BusinessPartner.class, partner.getId());
+    }
   }
 
   /**
