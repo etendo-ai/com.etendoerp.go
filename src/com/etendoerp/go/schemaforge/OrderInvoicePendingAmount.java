@@ -49,19 +49,24 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *   discount lines at completion;</li>
  *   <li>tax per tax on the discounted base, at the currency's precision, and the total =
  *   discounted bases + taxes. A summary tax ({@code IsSummary}, e.g. «21 % − 24 % retención»)
- *   is never applied by its own rate, which is meaningless (ETP-6323): its active child taxes are
- *   applied one by one in line order, each rounded on its own (one {@code C_InvoiceTax} per child),
- *   a cascading child on the base plus the taxes before it, and a tax computed on another tax
- *   ({@code BaseAmount} TAX / LNATAX) on that tax's amount — the rule of the core function
- *   {@code C_GET_TAX_AMT_FROM_NET}, mirrored by {@link #taxAmount}.</li>
+ *   is never applied by its own rate, which is meaningless (ETP-6323): its child taxes — all of
+ *   them, active or not, as {@code C_INVOICELINETAX_INSERT} loops them — are applied one by one in
+ *   line order, each rounded on its own (one {@code C_InvoiceTax} per child), a cascading child on
+ *   the base plus the taxes before it, and a tax computed on another tax ({@code BaseAmount} TAX /
+ *   LNATAX) on that tax's amount — the invoice's rule ({@code C_INVOICELINETAX_INSERT}, arithmetic
+ *   of {@code C_GET_TAX_AMT_FROM_NET}), mirrored by {@link #taxAmount}.</li>
  * </ol>
  *
  * <p>Known limits, all ± rounding or configuration the generated invoice resolves itself: a price
  * list with prices including tax (the invoice derives its net from the gross price, here the net
  * unit price is used), a tax on an alternate base ({@code BaseAmount} TBA / TBATAX, taken here on
  * the line net), a shipment line the native copy would take whole where the pending quantity is
- * smaller, and a shipment invoiced with another Tarifa than its order's (its order-linked lines keep
- * the order line's price). Pure arithmetic in {@link #total}; nothing here selects an entity.</p>
+ * smaller, a shipment invoiced with another Tarifa than its order's (its order-linked lines keep
+ * the order line's price), the same child tax also used directly on another line (the invoice
+ * merges both into one {@code C_InvoiceTax} row and rounds once, here it is rounded per group —
+ * cents at most), and a cascading child with two or more earlier taxes at document level (the
+ * {@code C_INVOICELINETAX_TRG} trigger takes {@code MAX(TaxAmt) + MAX(base)} of the earlier ones,
+ * here their sum). Pure arithmetic in {@link #total}; nothing here selects an entity.</p>
  */
 final class OrderInvoicePendingAmount {
 
@@ -71,8 +76,8 @@ final class OrderInvoicePendingAmount {
   private static final int DEFAULT_PRECISION = 2;
   /** {@code C_Tax.BaseAmount} values whose base is (or includes) another tax's amount. */
   private static final Set<String> BASE_ON_TAX = Set.of("TAX", "LNATAX", "TBATAX");
-  /** {@code C_Tax.BaseAmount} value whose base is ONLY another tax's amount (no line net). */
-  private static final String BASE_TAX_ONLY = "TAX";
+  /** {@code C_Tax.BaseAmount} values whose base starts from the line net. */
+  private static final Set<String> BASE_ON_NET = Set.of("LNA", "LNATAX", "TBA", "TBATAX");
   /** Guards a misconfigured cycle of summary parents or tax bases. */
   private static final int MAX_TAX_DEPTH = 10;
 
@@ -173,14 +178,17 @@ final class OrderInvoicePendingAmount {
   }
 
   /**
-   * The tax {@code tax} puts on {@code base}, as the core function {@code C_GET_TAX_AMT_FROM_NET}
-   * computes it (core has no Java counterpart; that function is the canonical rule): a summary tax
-   * is the sum of its active children in line order, never its own rate.
+   * The tax {@code tax} puts on {@code base}, as the invoice's {@code C_INVOICELINETAX_INSERT}
+   * applies it (the arithmetic of {@code C_GET_TAX_AMT_FROM_NET}; core has no Java counterpart): a
+   * summary tax is the sum of ALL its children in line order — the insert does not filter on
+   * {@code IsActive} — never its own rate.
    *
    * @param tax       the tax; {@code null} means none
    * @param base      the (already discounted) taxable base
    * @param precision the currency's standard precision
    * @return the tax amount, at {@code precision}
+   * @throws IllegalStateException when summary parents or tax bases nest deeper than
+   *     {@value #MAX_TAX_DEPTH} levels (a configuration cycle)
    */
   static BigDecimal taxAmount(TaxRate tax, BigDecimal base, int precision) {
     return taxAmount(tax, base, precision, BigDecimal.ZERO, 0);
@@ -188,18 +196,26 @@ final class OrderInvoicePendingAmount {
 
   private static BigDecimal taxAmount(TaxRate tax, BigDecimal base, int precision,
       BigDecimal accumulated, int depth) {
-    if (tax == null || depth > MAX_TAX_DEPTH) {
+    if (tax == null) {
       return BigDecimal.ZERO;
+    }
+    if (depth > MAX_TAX_DEPTH) {
+      // A cycle of summary parents or tax bases: no figure is better than a wrong one. The
+      // callers leave the annotation out on any exception.
+      throw new IllegalStateException("Tax nesting too deep: " + tax.getId());
     }
     if (Boolean.TRUE.equals(tax.isSummaryLevel())) {
       BigDecimal sum = BigDecimal.ZERO;
-      for (TaxRate child : activeChildrenInLineOrder(tax)) {
+      for (TaxRate child : childrenInLineOrder(tax)) {
         sum = sum.add(taxAmount(child, base, precision, accumulated.add(sum), depth + 1));
       }
       return sum;
     }
     String baseAmount = tax.getBaseAmount();
-    BigDecimal taxBase = BASE_TAX_ONLY.equals(baseAmount) ? BigDecimal.ZERO : base;
+    // As the DB functions: LNA / LNATAX (and TBA / TBATAX, see the known limits) start from the
+    // line net; anything else — TAX, or no value at all — from 0.
+    BigDecimal taxBase = baseAmount != null && BASE_ON_NET.contains(baseAmount) ? base
+        : BigDecimal.ZERO;
     if (baseAmount != null && BASE_ON_TAX.contains(baseAmount)) {
       taxBase = taxBase.add(taxAmount(tax.getTaxBase(), base, precision, accumulated, depth + 1));
     }
@@ -210,13 +226,13 @@ final class OrderInvoicePendingAmount {
     return taxBase.multiply(rate).divide(HUNDRED, precision, RoundingMode.HALF_UP);
   }
 
-  private static List<TaxRate> activeChildrenInLineOrder(TaxRate parent) {
-    List<TaxRate> children = new ArrayList<>();
-    for (TaxRate child : parent.getFinancialMgmtTaxRateParentTaxRateList()) {
-      if (Boolean.TRUE.equals(child.isActive())) {
-        children.add(child);
-      }
-    }
+  /**
+   * Every child of {@code parent}, active or not, in line order: {@code C_INVOICELINETAX_INSERT}
+   * (and {@code C_ORDERLINETAX_INSERT}) loop {@code WHERE Parent_Tax_ID = p_tax_id ORDER BY Line}
+   * with no {@code IsActive} filter, so the invoice applies a deactivated child too.
+   */
+  private static List<TaxRate> childrenInLineOrder(TaxRate parent) {
+    List<TaxRate> children = new ArrayList<>(parent.getFinancialMgmtTaxRateParentTaxRateList());
     children.sort(Comparator.comparing(TaxRate::getLineNo,
         Comparator.nullsLast(Comparator.naturalOrder())));
     return children;

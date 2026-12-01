@@ -51,16 +51,17 @@ public class OrderInvoicePendingAmountTest {
     return new OrderInvoicePendingAmount.Part(tax, new BigDecimal(net), simpleTax(tax, rate));
   }
 
+  /** A tax on the line net ({@code BaseAmount} LNA, the column's default — never null in the DB). */
   private static TaxRate simpleTax(String id, String rate) {
     TaxRate tax = mock(TaxRate.class);
     when(tax.getId()).thenReturn(id);
     when(tax.getRate()).thenReturn(new BigDecimal(rate));
+    when(tax.getBaseAmount()).thenReturn("LNA");
     return tax;
   }
 
   private static TaxRate childTax(String id, String rate, long lineNo, boolean cascade) {
     TaxRate tax = simpleTax(id, rate);
-    when(tax.isActive()).thenReturn(true);
     when(tax.getLineNo()).thenReturn(lineNo);
     when(tax.isCascade()).thenReturn(cascade);
     return tax;
@@ -197,6 +198,7 @@ public class OrderInvoicePendingAmountTest {
     TaxRate tax = mock(TaxRate.class);
     when(tax.getId()).thenReturn("tax-21");
     when(tax.getRate()).thenReturn(new BigDecimal("21"));
+    when(tax.getBaseAmount()).thenReturn("LNA");
     OrderLine invoiced = line("l1", "9.995", tax);
     OrderLine notPending = line("l2", "50", tax);
     OrderLine zero = line("l3", "50", tax);
