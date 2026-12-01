@@ -378,6 +378,36 @@ class NeoTelemetryServiceTest {
   }
 
   /**
+   * ETP-6365 Currency Conversion KPI: {@code currency} keeps only an ISO-shaped code (the join key
+   * of its two events), never free text; {@code invoice_type} and {@code currency_origin} keep
+   * only a word of their vocabulary. {@code direction} is guarded above, through the same rule.
+   */
+  @Test
+  void theCurrencyConversionKeysKeepOnlyAnIsoCodeAndTheirVocabulary() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED, mapOf(
+        "currency", "CHF", "invoice_type", "purchase", "currency_origin", "manual"));
+    Map<String, Object> kept = sink.last().getProperties();
+    assertEquals("CHF", kept.get("currency"));
+    assertEquals("purchase", kept.get("invoice_type"));
+    assertEquals("manual", kept.get("currency_origin"));
+
+    Object[][] dropped = {
+        { "currency", "chf" }, { "currency", "CHFX" }, { "currency", "Swiss franc" },
+        { "currency", 756 }, { "invoice_type", "Sales" }, { "invoice_type", "credit" },
+        { "currency_origin", "AUTO" }, { "currency_origin", "downloaded" },
+    };
+    for (Object[] c : dropped) {
+      service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED,
+          mapOf(c[0], c[1]));
+      assertFalse(sink.last().getProperties().containsKey((String) c[0]),
+          "must drop " + c[0] + "=" + c[1]);
+    }
+  }
+
+  /**
    * ETP-6209 portal session KPIs: the session pseudonym passes as a string, in_universe and
    * is_origin_doc must be real booleans, and the other keys keep only a value of their vocabulary.
    */

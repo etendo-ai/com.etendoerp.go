@@ -30,7 +30,10 @@ import org.openbravo.model.ad.system.Language;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 
 /**
  * Human-readable tool titles advertised as {@code title} in {@code tools/list} (MCP 2025-06-18),
@@ -147,6 +150,23 @@ final class McpToolTitles {
    * @return the window name, or {@code null}
    */
   static String windowNameForSpec(SFSpec spec) {
+    return windowNameForSpec(spec, null);
+  }
+
+  /**
+   * {@link #windowNameForSpec(SFSpec)}, unless the customization of the spec's header entity
+   * names the window otherwise ({@link NeoHandler#windowDisplayName()}, ETP-6365) — then that name.
+   * Total by design.
+   *
+   * @param spec   the spec
+   * @param header the spec's header entity, or {@code null} to skip the customization
+   * @return the window name, or {@code null}
+   */
+  static String windowNameForSpec(SFSpec spec, SFEntity header) {
+    String customized = customizedWindowName(header);
+    if (customized != null) {
+      return customized;
+    }
     try {
       Window window = spec.getADWindow();
       if (window == null) {
@@ -157,6 +177,24 @@ final class McpToolTitles {
           context != null ? context.getLanguage() : null);
     } catch (RuntimeException e) {
       log.debug("Could not resolve the AD window name for spec '{}'", spec.getName(), e);
+      return null;
+    }
+  }
+
+  /**
+   * The window name the header entity's customization declares, or {@code null} when there is no
+   * entity, no customization, no name, or the lookup fails.
+   */
+  static String customizedWindowName(SFEntity header) {
+    if (header == null) {
+      return null;
+    }
+    try {
+      NeoHandler handler = NeoHandlerLookup.forEntityQuietly(header);
+      return handler == null ? null
+          : handler.windowDisplayName().map(StringUtils::trimToNull).orElse(null);
+    } catch (RuntimeException e) {
+      log.debug("Could not resolve the customized window name of entity '{}'", header.getName(), e);
       return null;
     }
   }

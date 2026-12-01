@@ -27,6 +27,7 @@ import org.openbravo.model.common.order.Order;
 import com.etendoerp.go.schemaforge.NeoBatchScope;
 import com.etendoerp.go.schemaforge.QuotationDecisions;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -68,6 +69,10 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  * {@code environment}. Every failure is logged and swallowed. <b>No record identifier leaves this
  * class</b>: the only id is the tenant as {@code account_id}; the customer appears only as
  * {@code third_party}, a keyed pseudonym that cannot be turned back into its id.</p>
+ *
+ * <p><b>Every event carries {@code internal}</b> ({@link NeoInternalTenant}, read on the sender
+ * thread through its own connection, cached per tenant): {@code true} for a tenant owned by an
+ * internal e-mail domain, so the KPIs can leave the team's own tenants out (ETP-6365 criterion).</p>
  */
 public final class PortalKpiTelemetry {
 
@@ -95,6 +100,8 @@ public final class PortalKpiTelemetry {
   static final String KEY_PORTAL_SESSION = "portal_session";
   /** Whether the session counts for the value-session KPI. */
   static final String KEY_IN_UNIVERSE = "in_universe";
+  /** Whether the tenant is internal ({@link NeoInternalTenant}), on every event. */
+  static final String KEY_INTERNAL = "internal";
   /** Signing purpose of the {@code third_party} pseudonym: valid for nothing else. */
   static final String THIRD_PARTY_PURPOSE = "kpi-third-party:v1";
 
@@ -555,6 +562,7 @@ public final class PortalKpiTelemetry {
     try {
       SENDER.execute(() -> {
         try {
+          properties.put(KEY_INTERNAL, NeoInternalTenant.isInternal(clientId));
           NeoTelemetryIdentity.runWith(identity, () -> telemetry().emit(event, properties,
               clientId));
         } catch (RuntimeException e) {
