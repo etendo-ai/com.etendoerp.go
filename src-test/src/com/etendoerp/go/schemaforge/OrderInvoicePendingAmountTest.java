@@ -19,6 +19,8 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -88,12 +90,17 @@ public class OrderInvoicePendingAmountTest {
    * where the parent rate gave 0 (the 2.566,37 € the modal showed). A cascading child applies on
    * the base plus the taxes before it, in line order whatever order the list comes in:
    * 10 % → 10.00, then 5 % cascade on 110.00 → 5.50. A simple tax is unchanged: 21 % of 2009.40
-   * = 421.974 → 421.97.
+   * = 421.974 → 421.97. A tax computed on another tax ({@code BaseAmount}): TAX 10 % takes the
+   * referenced 21 % of 100.00 (21.00) as its whole base → 2.10; LNATAX 10 % takes the net plus it,
+   * 121.00 → 12.10. Two taxes based on each other are a configuration cycle: no figure, it throws.
    */
   @Test
-  public void taxAmount_summaryTaxUsesItsChildrenInLineOrderHonouringCascade() {
+  public void taxAmount_summaryChildrenInLineOrderAndTaxOnTaxBases() {
     TaxRate cascade5 = childTax("c5", "5", 20L, true);
     TaxRate first10 = childTax("f10", "10", 10L, false);
+    TaxRate vat21 = simpleTax("vat21", "21");
+    TaxRate onTax10 = taxOnTax("onTax10", "TAX", vat21);
+    TaxRate onNetAndTax10 = taxOnTax("onNetAndTax10", "LNATAX", vat21);
     Object[][] cases = {
         // name, tax, base, expected
         { "withholding summary (21 % - 24 %)", withholdingSummaryTax(), "135.00", "-4.05" },
@@ -101,11 +108,31 @@ public class OrderInvoicePendingAmountTest {
             "100.00", "15.50" },
         { "simple tax, as before", simpleTax("s21", "21"), "2009.40", "421.97" },
         { "no tax", null, "10.00", "0" },
+        { "BaseAmount TAX: on the referenced tax only", onTax10, "100.00", "2.10" },
+        { "BaseAmount LNATAX: on net plus the referenced tax", onNetAndTax10, "100.00", "12.10" },
     };
     for (Object[] c : cases) {
       assertEquals((String) c[0], new BigDecimal((String) c[3]),
           OrderInvoicePendingAmount.taxAmount((TaxRate) c[1], new BigDecimal((String) c[2]), 2));
     }
+
+    TaxRate cycleA = taxOnTax("cycleA", "TAX", null);
+    TaxRate cycleB = taxOnTax("cycleB", "TAX", cycleA);
+    when(cycleA.getTaxBase()).thenReturn(cycleB);
+    try {
+      OrderInvoicePendingAmount.taxAmount(cycleA, new BigDecimal("100.00"), 2);
+      fail("a nesting cycle gives no figure");
+    } catch (IllegalStateException expected) {
+      assertTrue(expected.getMessage(), expected.getMessage().startsWith("Tax nesting too deep"));
+    }
+  }
+
+  /** A 10 % tax whose {@code BaseAmount} references {@code baseTax}'s amount. */
+  private static TaxRate taxOnTax(String id, String baseAmount, TaxRate baseTax) {
+    TaxRate tax = simpleTax(id, "10");
+    when(tax.getBaseAmount()).thenReturn(baseAmount);
+    when(tax.getTaxBase()).thenReturn(baseTax);
+    return tax;
   }
 
   /**
