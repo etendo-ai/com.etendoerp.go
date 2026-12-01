@@ -44,6 +44,11 @@ import org.junit.jupiter.api.Test;
  * {@link SupportKnownErrors}, {@link SupportBackendLogs} and {@link SupportDiagnostics}. GitHub and
  * Datadog are replaced by {@link FakeHttp}, and the settings by a fixed {@link SupportDiagnosticsConfig},
  * so nothing touches the network or the machine's own settings.
+ *
+ * @covers com.etendoerp.go.support.SupportDiagnostics
+ * @covers com.etendoerp.go.support.SupportGithubInsights
+ * @covers com.etendoerp.go.support.SupportKnownErrors
+ * @covers com.etendoerp.go.support.SupportBackendLogs
  */
 class SupportDiagnosticsTest {
 
@@ -880,6 +885,11 @@ class SupportDiagnosticsTest {
     @Test
     @DisplayName("Bounded pool: when every thread is busy and the queue is full, a task is refused and its part reads empty")
     void boundedPool() throws Exception {
+      // Its own pool, with the production bounds: saturating the shared one would make this test depend
+      // on the tasks every other test left running there.
+      java.util.concurrent.ExecutorService shared = SupportDiagnostics.pool;
+      java.util.concurrent.ExecutorService own = SupportDiagnostics.newPool();
+      SupportDiagnostics.pool = own;
       java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
       List<java.util.concurrent.Future<String>> held = new ArrayList<>();
       try {
@@ -892,11 +902,14 @@ class SupportDiagnosticsTest {
         java.util.concurrent.Future<String> refused = SupportDiagnostics.submit(() -> "never");
         assertTrue(refused.isDone(), "refused at once, no new thread");
         assertEquals("empty", SupportDiagnostics.await(refused, System.nanoTime() + 1_000_000_000L, "empty", "test"));
+        release.countDown();
+        for (java.util.concurrent.Future<String> f : held) {
+          assertEquals("x", f.get(5, java.util.concurrent.TimeUnit.SECONDS));
+        }
       } finally {
         release.countDown();
-      }
-      for (java.util.concurrent.Future<String> f : held) {
-        assertEquals("x", f.get(5, java.util.concurrent.TimeUnit.SECONDS));
+        SupportDiagnostics.pool = shared;
+        own.shutdownNow();
       }
     }
 

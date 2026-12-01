@@ -114,17 +114,21 @@ final class SupportDiagnostics {
    * task that finds no thread and no room in the queue is refused ({@link #submit}) and its part
    * reads empty, as on a timeout. Daemon threads, so they never hold the JVM.
    */
-  private static final ThreadPoolExecutor POOL = newPool();
+  static volatile ExecutorService pool = newPool();
 
-  private static ThreadPoolExecutor newPool() {
-    ThreadPoolExecutor pool = new ThreadPoolExecutor(POOL_MAX_THREADS, POOL_MAX_THREADS, 30, TimeUnit.SECONDS,
+  /**
+   * A new pool with the production bounds. Package-private: a test that saturates the pool swaps in
+   * its own through {@link #pool}, so it never competes with the other tests for the shared threads.
+   */
+  static ThreadPoolExecutor newPool() {
+    ThreadPoolExecutor created = new ThreadPoolExecutor(POOL_MAX_THREADS, POOL_MAX_THREADS, 30, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(POOL_QUEUE), r -> {
           Thread t = new Thread(r, "support-diagnostics");
           t.setDaemon(true);
           return t;
         });
-    pool.allowCoreThreadTimeOut(true);
-    return pool;
+    created.allowCoreThreadTimeOut(true);
+    return created;
   }
 
   // --- Rate limit per user ---
@@ -198,7 +202,7 @@ final class SupportDiagnostics {
    */
   static <T> Future<T> submit(Callable<T> task) {
     try {
-      return POOL.submit(task);
+      return pool.submit(task);
     } catch (RejectedExecutionException e) {
       log.warn("Diagnostics pool is full: a part is skipped");
       CompletableFuture<T> refused = new CompletableFuture<>();
