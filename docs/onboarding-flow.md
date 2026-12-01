@@ -632,6 +632,34 @@ References from sample rows to base rows carry GOClient ids and resolve through 
 | Organization | 4 partners, 3 products, the warehouse and its locator at org `0` | Every row at the tenant's business org. A partner at `0` fails the import: `EM_Etgo_Identifier` is generated from a transactional sequence onboarding only creates for the business org |
 | Per-entity posting accounts | GOClient's `*_ACCT` rows | Provisioned by `OnboardingAccountingWiringService#provisionSampleDataPostingAccounts` from the tenant's defaults (`A_ASSET_ACCT` is imported: the wiring has no asset statement) |
 | Document sequences | Still at 1000000 / 10000000 despite documents up to 1000010 | Moved past the highest imported number, so the first real document never repeats a sample number |
+| Dates (ETP-6495) | Fixed, up to `DATE_ANCHOR` (2026-04-16) | Every date moved by the same number of days so `DATE_ANCHOR` lands on the import date; spacing and time of day are kept, `9999-*` sentinels are not moved. The dashboard widgets measure windows ending now, so fixed dates would leave them empty once they age out |
+| Calendar (ETP-6495) | Has the years its documents fall in | Before the import, `OnboardingPeriodControlService#openPeriodsCovering` ensures every year from `EARLIEST_DATE` (shifted) to the import date and opens its never-opened periods. Needed because the demo trial window runs before the sample-data import and only ensures the trial's years |
+
+**What the dashboard shows (ETP-6495).** The sample data is built so a new demo opens on a green
+dashboard in every range of the period selector (month, 30 / 90 days, year, 12 months): positive
+net result, revenue above the previous period, positive "Caja" balance and more pending collections
+than payments. Its pieces: a large collected sale on the anchor day (it covers the 207 k€ purchase
+of the same day, which a "this month" window opened on the 1st sees alone), small collected sales
+at anchor − 28/30/31/120/365/370 days so every comparison window has a smaller previous period,
+and one draft of each document (sales/purchase order, sales/purchase invoice, goods
+shipment/receipt). `OnboardingSampleDataDefinitionTest#testTheShiftedSampleDataKeepsTheDashboardGreenOnEverySignupDay`
+replays the widget windows over five years of signup days and fails if a dataset change turns any
+of them red.
+
+**Changing the sample data.** Author the documents in GOClient on a throwaway local environment
+(through the NEO API, with explicit dates no later than `DATE_ANCHOR`; the price lists start on
+2026-01-01, so an earlier sale needs explicit line prices), then `./gradlew export.sample.data
+-Dclient=GOClient -Dmodule=com.etendoerp.go`. **Never commit that export as is**: it serializes the
+whole environment, so it also carries drift unrelated to the change (extension columns of other
+modules, role access rows, scheduler state, rows the environment lacks shown as deletions). Keep
+`HEAD` and add only the new rows (minus columns the file does not have) plus the derived totals the
+new documents move (`FIN_FINANCIAL_ACCOUNT.CURRENTBALANCE`, `M_STORAGE_DETAIL.QTYONHAND` /
+`PREQTYONHAND`, `C_BPARTNER.SO_CREDITUSED`). Never take `AD_SEQUENCE.CURRENTNEXT`: sequences must
+ship unused (`OnboardingDatasetCorrectionsSampleDataTest`); the sample-data service moves them past
+the imported numbers after the import. Leave `FACT_ACCT` out and
+the new documents `POSTED='N'`, and move load-day technical dates (`CREATED`, `UPDATED`, SII /
+TicketBAI registration) to the anchor day so the shift never puts them after the import date.
+Update `DATE_ANCHOR` / `EARLIEST_DATE` if the new documents fall outside them (a test enforces it).
 
 **Idempotent.** A tenant whose `AD_REF_DATA_LOADED` already maps any GOClient business partner is
 left untouched (`Outcome.ALREADY_PRESENT`).

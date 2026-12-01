@@ -54,6 +54,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
@@ -78,6 +79,8 @@ import org.openbravo.module.remittance.RemittanceType;
  * every query and its parameters.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.RemittanceAccountRules
+ * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderWrites
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderSelectors
  * @covers com.etendoerp.go.schemaforge.RemittanceNameCallout
@@ -130,6 +133,16 @@ class RemittanceHeaderHandlerTest {
     doReturn(TODAY).when(handler).today();
     // Granted by default; the account-default permission tests (W5) deny it themselves.
     doReturn(true).when(handler).canWriteFinancialAccount();
+    // CP-16 of ETP-6148: the lazy provisioning seams; their own rules are in
+    // RemittanceHeaderHandlerAccountsIntegrationTest. Stubbed so the recorded queries stay the
+    // selector's and the write's own.
+    doReturn(true).when(handler).provisionIfNeverLinked(anyString());
+    doReturn(false).when(handler).isNeverLinkedBankAccount(any());
+    doReturn(true).when(handler).canReadAccountOrganization(any());
+    // ETP-6247: SEPA remittances are EUR only. Every account is in euros unless a test says
+    // otherwise; the predicate itself is specified in RemittanceSepaProvisioningTest.
+    doReturn(true).when(handler).isEurAccount(any());
+    org.mockito.Mockito.doNothing().when(handler).rollbackRefusedWrite();
 
     OBContext obContext = mock(OBContext.class);
     when(obContext.getReadableOrganizations()).thenReturn(new String[] { "0", "ORG-1" });
@@ -382,10 +395,278 @@ class RemittanceHeaderHandlerTest {
     assertTrue(query.hql.contains(RemittanceSepaProvisioning.activeRemittanceLinkExists("a")),
         query.hql);
     assertTrue(query.hql.contains("a.active = true"), query.hql);
+    // ETP-6247: only accounts in euros are offered.
+    assertTrue(query.hql.contains("a.currency.id = :eur"), query.hql);
+    assertEquals(RemittanceFileReadiness.EUR_ID, query.params.get("eur"));
     assertEquals("B", query.params.get("bank"));
     assertEquals(RemittanceSepaProvisioning.PARAM_SCHEME, query.params.get("marker"));
     assertEquals(CLIENT_ID, query.params.get("client"));
     assertEquals(List.of("0", "ORG-1"), query.params.get("orgs"));
+  }
+
+  /**
+   * CP-16 of ETP-6148: the selectors are pure reads. The account selector also lists the
+   * never-linked Bank accounts (no remittance-method link at all); the type selector offers a
+   * never-linked account the client's provisioned types, without the link condition. Neither
+   * provisions anything.
+   */
+  @Test
+  void theSelectorsOfferNeverLinkedAccountsWithoutProvisioning() throws Exception {
+    doReturn(request(Map.of())).when(handler).currentRequest();
+    handler.handle(selector("financialAccount"));
+    String accounts = queries.get(0).hql;
+    assertTrue(accounts.contains("(" + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
+        + " or not " + RemittanceLazyProvisioning.anyRemittanceLinkExists("a") + ")"), accounts);
+
+    queries.clear();
+    FIN_FinancialAccount account = stubAccount(true);
+    doReturn(true).when(handler).isNeverLinkedBankAccount(account);
+    doReturn(request(Map.of("FIN_Financial_Account_ID", new String[] { ACC_ID })))
+        .when(handler).currentRequest();
+    handler.handle(selector("remittanceType"));
+    assertEquals(2, queries.size());
+    for (Recorded query : queries) {
+      assertTrue(query.hql.contains("p.name = :marker"), query.hql);
+      assertFalse(query.hql.contains("l.account.id"), "no link condition: " + query.hql);
+      assertFalse(query.params.containsKey("account"));
+    }
+    verify(handler, never()).provisionIfNeverLinked(anyString());
+  }
+
+  /** CP-16 of ETP-6148: a write naming an account provisions it first, before loading anything. */
+  @Test
+  void aWriteProvisionsTheNamedAccountBeforeAnyEntityIsLoaded() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    RemittanceType type = stubType();
+    doReturn(true).when(handler).isTypeAvailable(account, type);
+
+    assertNull(handler.handle(create(validBody())));
+
+    org.mockito.InOrder order = org.mockito.Mockito.inOrder(handler);
+    order.verify(handler).provisionIfNeverLinked(ACC_ID);
+    order.verify(handler).loadAccount(ACC_ID);
+    verify(handler, never()).rollbackRefusedWrite();
+  }
+
+  /**
+   * W1b: a provisioning that fails (or leaves the account unlinked) ends in a clean 422
+   * ETGO_RemittanceAccountNotAllowed: the refusal is built first, the write is rolled back, and
+   * nothing of the write is loaded or used afterwards (an update has only loaded its stored
+   * remittance, for the processed check, and does not touch it again).
+   */
+  @Test
+  void aFailedProvisioningIsA422AccountNotAllowedAndRollsBack() throws Exception {
+    doReturn(false).when(handler).provisionIfNeverLinked(ACC_ID);
+
+    NeoResponse create = handler.handle(create(validBody()));
+    assertEquals(422, create.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_ALLOWED, create.getBody()
+        .getJSONObject("error").getJSONArray("messageKeys").getString(0));
+
+    verify(handler, never()).loadRemittance(any());
+
+    Remittance stored = stubStored(false);
+    NeoContext update = context("PATCH", NeoEndpointType.CRUD,
+        new JSONObject().put("financialAccount", ACC_ID), REM_ID);
+    assertEquals(422, handler.handle(update).getHttpStatus());
+
+    verify(handler, org.mockito.Mockito.times(2)).rollbackRefusedWrite();
+    verify(handler, never()).loadAccount(any());
+    verify(handler, never()).loadType(any());
+    verify(stored, never()).getFinancialAccount();
+  }
+
+  // ---------------------------------------------------------------- prepareRemittanceAccount
+
+  @Test
+  void prepareRemittanceAccountIsADeclaredWriteWithARequiredAccountId() {
+    com.etendoerp.go.schemaforge.util.NeoActionContract contract =
+        handler.actionContracts().get("prepareRemittanceAccount");
+    assertTrue(contract.isMutating());
+    assertEquals(1, contract.getParams().size());
+    assertTrue(RemittanceHeaderActions.serves("prepareRemittanceAccount"));
+  }
+
+  @Test
+  void prepareRemittanceAccountProvisionsANeverLinkedAccount() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    when(account.getId()).thenReturn(ACC_ID);
+    when(account.getType()).thenReturn("B");
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED).when(handler)
+        .provisionAccountForRemittances(account);
+    doReturn(null).when(handler).eligibilityRefusal(account);
+
+    NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID)));
+
+    assertEquals(200, response.getHttpStatus(), String.valueOf(response.getBody()));
+    assertEquals("PROVISIONED", response.getBody().getString("status"));
+    assertEquals(ACC_ID, response.getBody().getString("accountId"));
+    verify(handler, never()).rollbackRefusedWrite();
+  }
+
+  @Test
+  void prepareRemittanceAccountOnALinkedAccountIsNotNeeded() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    when(account.getId()).thenReturn(ACC_ID);
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+        .provisionAccountForRemittances(account);
+    doReturn(null).when(handler).eligibilityRefusal(account);
+
+    NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID)));
+
+    assertEquals("NOT_NEEDED", response.getBody().getString("status"));
+  }
+
+  /** UNLINKABLE, or a provisioning that throws: a clean 422 AccountNotAllowed, rolled back. */
+  @Test
+  void prepareRemittanceAccountThatCannotLinkIsA422AndRollsBack() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    when(account.getId()).thenReturn(ACC_ID);
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.UNLINKABLE).when(handler)
+        .provisionAccountForRemittances(account);
+    JSONObject body = new JSONObject().put("accountId", ACC_ID);
+
+    NeoResponse unlinkable = handler.handle(action("POST", "prepareRemittanceAccount", body));
+    assertEquals(422, unlinkable.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_ALLOWED, messageKey(unlinkable));
+
+    doThrow(new IllegalStateException("lock")).when(handler)
+        .provisionAccountForRemittances(account);
+    NeoResponse failed = handler.handle(action("POST", "prepareRemittanceAccount", body));
+    assertEquals(422, failed.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_ALLOWED, messageKey(failed));
+
+    verify(handler, org.mockito.Mockito.times(2)).rollbackRefusedWrite();
+    verify(handler, never()).eligibilityRefusal(account);
+  }
+
+  /** A Cash/Card account (NOT_NEEDED for provisioning) is refused with the account rule's key. */
+  @Test
+  void prepareRemittanceAccountRefusesAnAccountThatIsNotBank() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    when(account.getId()).thenReturn(ACC_ID);
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+        .provisionAccountForRemittances(account);
+    doReturn(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK).when(handler)
+        .eligibilityRefusal(account);
+
+    NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID)));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK, messageKey(response));
+  }
+
+  @Test
+  void prepareRemittanceAccountRefusesAGetAMissingIdAndAnUnknownAccount() throws Exception {
+    assertEquals(405, handler.handle(action("GET", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID))).getHttpStatus());
+    assertEquals(422, handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject())).getHttpStatus());
+    doReturn(null).when(handler).loadAccount("NOPE");
+    assertEquals(404, handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", "NOPE"))).getHttpStatus());
+    verify(handler, never()).provisionAccountForRemittances(any());
+  }
+
+  /** Off flag: 403, nothing provisioned. */
+  @Test
+  void prepareRemittanceAccountIsFlagGated() throws Exception {
+    doReturn(false).when(handler).isFlagEnabled();
+
+    assertEquals(403, handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID))).getHttpStatus());
+    verify(handler, never()).provisionAccountForRemittances(any());
+  }
+
+  /** W3: a refused update of a processed remittance never provisions the account it names. */
+  @Test
+  void anUpdateOfAProcessedRemittanceIsRefusedBeforeAnyProvisioning() throws Exception {
+    stubStored(true);
+
+    NeoResponse response = handler.handle(context("PATCH", NeoEndpointType.CRUD,
+        new JSONObject().put("financialAccount", ACC_ID), REM_ID));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_PROCESSED, messageKey(response));
+    verify(handler, never()).provisionIfNeverLinked(anyString());
+  }
+
+  /** W3: an accepted update provisions after the processed check; a create provisions first. */
+  @Test
+  void anUpdateProvisionsAfterTheProcessedCheckAndACreateFirst() throws Exception {
+    stubStored(false);
+    stubAccount(true);
+    handler.handle(context("PATCH", NeoEndpointType.CRUD,
+        new JSONObject().put("financialAccount", ACC_ID), REM_ID));
+    org.mockito.InOrder update = org.mockito.Mockito.inOrder(handler);
+    update.verify(handler).loadRemittance(REM_ID);
+    update.verify(handler).provisionIfNeverLinked(ACC_ID);
+
+    org.mockito.Mockito.clearInvocations(handler);
+    handler.handle(create(validBody()));
+    verify(handler, never()).loadRemittance(any());
+    org.mockito.InOrder create = org.mockito.Mockito.inOrder(handler);
+    create.verify(handler).provisionIfNeverLinked(ACC_ID);
+    create.verify(handler).loadAccount(ACC_ID);
+  }
+
+  /**
+   * W2: the write seam refuses (false) a never-linked account of an organization the caller cannot
+   * read, without provisioning it; a linked account there is left to the other rules.
+   */
+  @Test
+  void theWriteSeamRefusesANeverLinkedAccountOfAnUnreadableOrganization() {
+    org.mockito.Mockito.doCallRealMethod().when(handler).provisionIfNeverLinked(anyString());
+    FIN_FinancialAccount account = stubAccount(true);
+    doReturn(false).when(handler).canReadAccountOrganization(account);
+    doReturn(true).when(handler).isNeverLinkedBankAccount(account);
+
+    assertFalse(handler.provisionIfNeverLinked(ACC_ID));
+
+    doReturn(false).when(handler).isNeverLinkedBankAccount(account);
+    assertTrue(handler.provisionIfNeverLinked(ACC_ID));
+    verify(handler, never()).provisionAccountForRemittances(any());
+  }
+
+  /** W2: the action answers an account of an unreadable organization 404, like a foreign one. */
+  @Test
+  void prepareRemittanceAccountOfAnUnreadableOrganizationIsA404() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    doReturn(false).when(handler).canReadAccountOrganization(account);
+
+    NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID)));
+
+    assertEquals(404, response.getHttpStatus());
+    verify(handler, never()).provisionAccountForRemittances(any());
+  }
+
+  /** The readable-organization rule reads the role's readable organizations. */
+  @Test
+  void canReadAccountOrganizationUsesTheReadableOrganizations() {
+    org.mockito.Mockito.doCallRealMethod().when(handler).canReadAccountOrganization(any());
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    org.openbravo.model.common.enterprise.Organization org =
+        mock(org.openbravo.model.common.enterprise.Organization.class);
+    when(account.getOrganization()).thenReturn(org);
+    when(org.getId()).thenReturn("ORG-1");
+    assertTrue(handler.canReadAccountOrganization(account));
+    when(org.getId()).thenReturn("ORG-OTHER");
+    assertFalse(handler.canReadAccountOrganization(account));
+    when(account.getOrganization()).thenReturn(null);
+    assertFalse(handler.canReadAccountOrganization(account));
+  }
+
+  /** The real seam never throws: an exception while provisioning answers {@code false}. */
+  @Test
+  void theProvisioningSeamTurnsAFailureIntoFalse() {
+    org.mockito.Mockito.doCallRealMethod().when(handler).provisionIfNeverLinked(anyString());
+    doThrow(new IllegalStateException("db down")).when(handler).loadAccount(ACC_ID);
+
+    assertFalse(handler.provisionIfNeverLinked(ACC_ID));
   }
 
   @Test
@@ -463,6 +744,23 @@ class RemittanceHeaderHandlerTest {
     for (Recorded query : queries) {
       assertEquals(ACC_ID, query.params.get("account"));
     }
+  }
+
+  /** ETP-6247: an account not in euros is offered no type, and no type query runs. */
+  @Test
+  void theTypeSelectorOffersNoTypeForAnAccountNotInEuros() throws Exception {
+    FIN_FinancialAccount usd = stubAccount(true);
+    doReturn(false).when(handler).isEurAccount(usd);
+    doReturn(request(Map.of("FIN_Financial_Account_ID", new String[] { ACC_ID })))
+        .when(handler).currentRequest();
+
+    NeoResponse response = handler.handle(selector("remittanceType"));
+
+    assertEquals(200, response.getHttpStatus());
+    assertEquals(0, response.getBody().getJSONArray("items").length());
+    assertEquals(0, response.getBody().getLong("totalCount"));
+    assertTrue(queries.isEmpty(), "no type query for an account not in euros");
+    verify(handler, never()).isNeverLinkedBankAccount(any());
   }
 
   @Test
@@ -563,6 +861,98 @@ class RemittanceHeaderHandlerTest {
     FIN_FinancialAccount remittanceAccount = bankAccount(ACC_ID, "BBVA", ES_IBAN);
     doReturn(true).when(handler).hasRemittanceMethods(remittanceAccount);
     assertNull(handler.accountRefusal(remittanceAccount));
+  }
+
+  /**
+   * ETP-6247: an account not in euros is refused NotEur by both account rules, right after the
+   * Bank check (a Cash account in dollars is still NotBank) and before the IBAN and the link
+   * checks, so no link query runs for it.
+   */
+  @Test
+  void bothAccountRulesRefuseAnAccountNotInEurosRightAfterTheBankCheck() {
+    FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", null);
+    doReturn(false).when(handler).isEurAccount(usd);
+
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, handler.accountRefusal(usd));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, handler.accountRefusal(usd, true));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, handler.eligibilityRefusal(usd));
+    assertEquals("ETGO_RemittanceAccountNotEur", RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR);
+
+    FIN_FinancialAccount cashUsd = bankAccount(ACC_ID, "Caja", ES_IBAN);
+    when(cashUsd.getType()).thenReturn("C");
+    doReturn(false).when(handler).isEurAccount(cashUsd);
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK, handler.accountRefusal(cashUsd));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK,
+        handler.eligibilityRefusal(cashUsd));
+
+    verify(handler, never()).hasRemittanceMethods(any());
+    verify(handler, never()).isNeverLinkedBankAccount(any());
+    for (String lang : new String[] { "en", "es" }) {
+      assertTrue(java.util.ResourceBundle.getBundle(
+          "com.etendoerp.go.schemaforge.messages.neo_hints", new java.util.Locale(lang))
+          .containsKey(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR), lang);
+    }
+  }
+
+  /**
+   * ETP-6247: a create or an update naming an account not in euros is refused NotEur, and the
+   * lazy provisioning it runs first (the real seam and the real static, not stubbed) writes
+   * nothing: no client setup, no link.
+   */
+  @Test
+  void aWriteWithAnAccountNotInEurosIsRefusedNotEurAndProvisionsNothing() throws Exception {
+    FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", ES_IBAN);
+    Currency dollar = mock(Currency.class);
+    when(dollar.getId()).thenReturn("100");
+    when(usd.getCurrency()).thenReturn(dollar);
+    when(usd.isActive()).thenReturn(true);
+    doReturn(usd).when(handler).loadAccount(ACC_ID);
+    org.mockito.Mockito.doCallRealMethod().when(handler).provisionIfNeverLinked(anyString());
+    org.mockito.Mockito.doCallRealMethod().when(handler).isEurAccount(any());
+    RemittanceType type = stubType();
+    Remittance stored = stubStored(false);
+    when(stored.getRemittanceType()).thenReturn(type);
+    when(type.getId()).thenReturn(TYPE_ID);
+
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS);
+        MockedStatic<RemittanceLazyProvisioning> lazy =
+            mockStatic(RemittanceLazyProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      NeoResponse create = handler.handle(create(validBody()));
+      NeoResponse update = handler.handle(context("PATCH", NeoEndpointType.CRUD,
+          new JSONObject().put("financialAccount", ACC_ID), REM_ID));
+
+      for (NeoResponse response : List.of(create, update)) {
+        assertEquals(422, response.getHttpStatus(), String.valueOf(response.getBody()));
+        assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, messageKey(response));
+      }
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()), never());
+      lazy.verify(() -> RemittanceLazyProvisioning.isNeverLinkedBankAccount(any()),
+          never());
+    }
+    verify(handler, never()).isTypeAvailable(any(), any());
+  }
+
+  /**
+   * ETP-6247: prepareRemittanceAccount on an account not in euros: the provisioning answers
+   * NOT_NEEDED without writing, and the action answers 422 NotEur, rolled back.
+   */
+  @Test
+  void prepareRemittanceAccountRefusesAnAccountNotInEuros() throws Exception {
+    FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", ES_IBAN);
+    doReturn(usd).when(handler).loadAccount(ACC_ID);
+    doReturn(false).when(handler).isEurAccount(usd);
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+        .provisionAccountForRemittances(usd);
+
+    NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",
+        new JSONObject().put("accountId", ACC_ID)));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, messageKey(response));
+    verify(handler).rollbackRefusedWrite();
+    verify(handler, never()).hasRemittanceMethods(any());
   }
 
   /** The IBAN is read as the account form reads it: spaces and case do not matter. */
@@ -1161,9 +1551,9 @@ class RemittanceHeaderHandlerTest {
   @Test
   void thePastDueDateRefusalIsWordedInTheRequestLanguage() throws Exception {
     String[][] expected = {
-        { "es_ES", "La fecha de cargo/abono no puede ser anterior a hoy." },
-        { "es_AR", "La fecha de cargo/abono no puede ser anterior a hoy." },
-        { "en_US", "The charge / credit date cannot be earlier than today." }, };
+        { "es_ES", "La fecha esperada no puede ser anterior a hoy." },
+        { "es_AR", "La fecha esperada no puede ser anterior a hoy." },
+        { "en_US", "The expected date cannot be earlier than today." }, };
     for (String[] row : expected) {
       try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoLanguage> language =
           mockStatic(com.etendoerp.go.schemaforge.util.NeoLanguage.class)) {
@@ -1195,7 +1585,8 @@ class RemittanceHeaderHandlerTest {
     assertTrue(handler.servesActions());
     assertEquals(List.of("availableDueItems", "selectDueItems", "syncDueItems", "process",
         "reactivate", "sepaFileData", "saveCreditorId", "fileReadiness", "confirm", "downloadFile",
-        "markSent", "markCollected", "returnState", "returnLines"),
+        "markSent", "markCollected", "markPendingSend", "returnState", "returnLines",
+        "prepareRemittanceAccount"),
         new ArrayList<>(handler.actionContracts().keySet()));
   }
 

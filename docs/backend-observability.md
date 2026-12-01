@@ -295,6 +295,8 @@ the Mixpanel sink*), so a duplicate submission is dropped by Mixpanel; there is 
 | `types_source` | per flag `explicit` (caller sent it), `inherited` (taken from the category — flag on only), `default` (neither: AD/mandatory defaults `IsCustomer=Y`, `IsVendor=N`; always the case for an omitted flag while the flag is off, and with it on when the category defines no type); `mixed` when the two flags differ |
 | `channel` | see below |
 | `flag_enabled` | `contact-category-type` as evaluated for this write |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`, the rule of *Accounting Calendar KPIs*), read on the sender thread with its own pool connection, never in the request's transaction |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread before the send is deferred |
 
 `backend_contact_type_changed` — an existing contact's `IsCustomer`/`IsVendor` actually changed
 (compared stored-before vs stored-after) and the write was committed. Not sent for a write that
@@ -308,7 +310,7 @@ leaves both unchanged, for a rejected write, nor for SQL data-fixes (they bypass
 | `days_since_created` | whole days between the contact's `Created` and now, computed in the backend |
 | `change_trigger` | `category_change` when the same write moved the contact to another category, else `checkbox` |
 | `change_origin` | `system` when the backend re-inherited the types from the new category (flag on, write carried neither flag), else `user` (the caller sent them — the Contacts form sends its overwritten checkboxes on a category change, so that case reads `category_change` + `user`) |
-| `channel`, `flag_enabled` | as above |
+| `channel`, `flag_enabled`, `internal`, common identity | as above |
 
 `channel` is what the server can actually tell apart (`NeoWriteChannel`): `rest` (single
 `/sws/neo` write — the SPA form and any other REST client are indistinguishable), `mcp` (MCP tool
@@ -317,6 +319,10 @@ included, not distinguishable from each other), `mcp_batch` (`etendo_batch`, syn
 UI from document vs OCR apart would need a client-sent marker; none exists today.
 
 Contacts created outside NEO CRUD (demo-data transfer, onboarding sample data) emit nothing.
+
+**KPI scope (ETP-6365 criterion).** The contact-category KPIs count only productive tenants and
+leave internal ones out: filter `tenant_type = productive` and `internal != true`. `internal` is
+sent since this change (ETP-5791); earlier events do not carry it.
 
 ## Accounting Calendar KPIs (ETP-6230)
 
@@ -475,6 +481,15 @@ KPIs. Every event carries only allowlisted keys; the portal visit and email even
 | `backend_portal_etendo_click` | `account_id`, `portal_session`, `in_universe`, `reference` (`learnMore`, `startFree`), `location` (`header`, `mobile`, `rail`) | `POST /sws/portal/events/etendo-click` (portal token, rate limited), once per (session, `reference`) — stamps `LEARN_MORE_CLICK_AT` / `START_FREE_CLICK_AT`, plus `ETENDO_CLICK_AT` for the session's first. A later click on the same `reference` from another `location` is not visible: only the first click's `location` is recorded. The endpoint only resumes a live session (never mints one); with none, the click is dropped. No URL, no recipient data, no cookie |
 | `backend_portal_email_sent` | `account_id`, `piece` (`document_send`, `link_renewal`, `decision_accept`, `decision_reject`), `doc_type` (`document_send` only) | every portal email that actually left, on delivery after its commit: `PortalLinkService#confirm` for a document send carrying a portal link (`SEND`) and a renewal (`RENEWAL`); `PortalDecisionService#markSent` for a decision confirmation. Throttled, duplicate or failed sends never fire. Every send counts (unlike `backend_portal_document_sent`, first per document, unchanged) |
 | `backend_quotation_decided` | `account_id`, `decision` (`accepted`, `rejected`), `source` (`portal`, `app`) | `portal`: a portal decision applied by its confirmation (`appliedNow`), **once per quotation and only for a quotation emailed with a portal link** — the quotation has a confirmed `SEND` link and this is its first `CONFIRMED` portal decision (checked read-only after the commit; a shared-link or other-document entry, or a second decision after a re-open, never fires), so the numerator stays inside the `backend_portal_document_sent` denominator. `app`: a rejection (`RejectQuotationHandler#reject`, so also MCP and `DocAction = RJ`), or a conversion into an order (`Convertquotation`) or an invoice (`createDraftInvoice` on a quotation) — **not** when the quotation was `ETGO_AC`, i.e. already accepted from the portal and counted then |
+
+**Every event above also carries `internal`** (boolean, since 2026-11-30): `true` when the
+tenant's owner is on an internal e-mail domain (`NeoInternalTenant`, the same rule as the
+*Currency Conversion* and *Accounting Calendar* KPIs; domains in
+`etendo.go.kpi.internal.email.domains`). It is read on the `portal-kpi-telemetry` sender thread
+through its own pool connection and cached per tenant, so it never touches the request's
+transaction. The portal KPIs in etendo-kpis count only productive tenants (`tenant_type`) that are
+not internal (Isa's criterion on ETP-6365); events sent before this property existed have no
+`internal` and still count.
 
 `type` is the portal document kind in lower case: `invoice`, `quotation`, `order`, `shipment`. A
 credit note is an `invoice`: the portal kinds do not tell them apart, and the PO's invoice metric

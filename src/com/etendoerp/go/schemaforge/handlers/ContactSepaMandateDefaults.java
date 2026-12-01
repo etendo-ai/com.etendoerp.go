@@ -55,11 +55,12 @@ import com.etendoerp.go.schemaforge.TenantOwnership;
  *       in the database AND that the body does not send is filled — the identifier with the
  *       current tax ID (the one the body sends, else the stored one) when there is one, the date
  *       with the contact's {@code Created} date.</li>
- *   <li>A value the caller sends always wins. An <b>explicit clear</b> (the body sends the key
- *       empty) is respected for that save, but <b>not remembered</b>: there is no column marking
- *       the mandate as cleared on purpose, so the next save that does not send the key fills it
- *       again from the tax ID / creation date. Clearing a mandate for good is not possible
- *       through this rule.</li>
+ *   <li>A non-blank value the caller sends always wins. An <b>explicitly blank identifier</b>
+ *       (the body sends the key empty) is refilled with the tax ID, as on a create (CP-7,
+ *       ETP-6148): a customer with a tax ID never keeps an empty mandate reference; without a
+ *       tax ID the clear is kept. An explicitly blank <b>signature date</b> is respected for that
+ *       save, but <b>not remembered</b>: the next save that does not send the key fills it again
+ *       from the creation date.</li>
  *   <li>A non-blank stored value is never overwritten, so a later change of the tax ID keeps
  *       the mandate identifier, which must stay a stable mandate reference.</li>
  *   <li>A contact that is not a customer gets nothing; a create of a non-customer drops the two
@@ -183,8 +184,9 @@ public final class ContactSepaMandateDefaults {
   }
 
   /**
-   * Update of a customer: each field empty in the database AND not sent is filled. A field the
-   * body sends, even empty (an explicit clear), is the caller's decision for this save. A missing
+   * Update of a customer: each field empty in the database AND not sent is filled. A non-blank
+   * value the body sends is the caller's decision; an identifier sent blank is refilled from the
+   * tax ID (CP-7), a date sent blank stays blank for this save. A missing
    * record (or a blank id) is the generic CRUD's to answer.
    */
   private static void applyOnUpdate(List<JSONObject> sections, String recordId)
@@ -199,9 +201,16 @@ public final class ContactSepaMandateDefaults {
     }
     JSONObject target = sections.get(sections.size() - 1);
     String taxId = text(effective(sections, List.of(FIELD_TAX_ID), persisted.taxId()));
-    if (!sends(sections, MANDATE_ID_KEYS) && text(persisted.mandateId()) == null
-        && taxId != null) {
-      target.put(FIELD_MANDATE_ID, mandateIdOf(taxId));
+    if (taxId != null) {
+      if (!sends(sections, MANDATE_ID_KEYS)) {
+        if (text(persisted.mandateId()) == null) {
+          target.put(FIELD_MANDATE_ID, mandateIdOf(taxId));
+        }
+      } else if (text(effective(sections, MANDATE_ID_KEYS, null)) == null) {
+        // CP-7 (ETP-6148): an explicitly blank identifier is refilled from the tax ID, as a
+        // create does; a customer with a tax ID never keeps an empty mandate reference.
+        putReplacing(sections, target, MANDATE_ID_KEYS, mandateIdOf(taxId));
+      }
     }
     if (!sends(sections, MANDATE_DATE_KEYS) && text(persisted.mandateDate()) == null
         && persisted.created() != null) {

@@ -31,7 +31,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.module.remittance.RemittanceType;
 
 /**
- * ETP-6148 — the suggested name of a remittance, from its due date (the charge / credit date) and
+ * ETP-6148 — the suggested name of a remittance, from its due date (the expected date) and
  * its type: «Cobros noviembre 2026», «Pagos noviembre 2026», «Remesa noviembre 2026» when no type
  * is chosen yet; «Collections / Payments / Remittance November 2026» in English.
  *

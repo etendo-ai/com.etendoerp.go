@@ -124,6 +124,8 @@ public class FinancialAccountHandlerTest {
   private static final String SPEC = "financial-account";
   private static final String CLIENT_ID = "23C59575B9CF467C9620760EB255B389";
   private static final String EUR_ID = "102";
+  /** A currency other than the euro (C_Currency_ID of the US dollar). */
+  private static final String USD_ID = "100";
   private static final String ACC_ID = "acc-1";
   private static final String ES_IBAN = "ES9121000418450200051332";
   private static final String ES_COUNTRY_ID = "106";
@@ -2283,7 +2285,6 @@ public class FinancialAccountHandlerTest {
 
   private static final String ORG_ID = "root-org";
   private static final Set<String> ORGS = new HashSet<>(Arrays.asList("0", ORG_ID));
-  private static final String USD_ID = "100";
   /** Login-org functional currency the summary converts into (ETP-5580). */
   private static final FinancialAccountsPageHandler.OrgCurrency ORG_EUR =
       new FinancialAccountsPageHandler.OrgCurrency(EUR_ID, "EUR", 2);
@@ -2855,6 +2856,20 @@ public class FinancialAccountHandlerTest {
     verify(support, never()).ensureClient(any());
   }
 
+  /**
+   * ETP-6247: SEPA remittances are EUR only. A Bank create in another currency, flag on, sets
+   * nothing up: no client setup in the pre-hook.
+   */
+  @Test
+  public void testRemittanceBankCreateNotInEurosSkipsTheProvisioning() throws Exception {
+    FinancialAccountRemittanceSupport support = stubRemittance(true);
+    stubValidCreate();
+    doReturn(mock(Currency.class)).when(handler).loadCurrency(USD_ID);
+
+    assertNull(handler.validateAndEnrichCreate(validCreateBody().put("currency", USD_ID)));
+    verify(support, never()).ensureClient(any());
+  }
+
   /** A Cash account never gets the remittance methods, flag on or off. */
   @Test
   public void testRemittanceCashCreateSkipsTheProvisioning() throws Exception {
@@ -2997,8 +3012,7 @@ public class FinancialAccountHandlerTest {
       throws Exception {
     FinancialAccountRemittanceSupport support = stubRemittance(true);
     NeoContext ctx = createdContext();
-    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
-    when(account.getType()).thenReturn("B");
+    FIN_FinancialAccount account = accountOfType("B");
     doReturn(account).when(handler).loadAccount(ACC_ID);
 
     try (MockedStatic<FinancialAccountSupport> accountSupport =
@@ -3029,13 +3043,27 @@ public class FinancialAccountHandlerTest {
     verify(support, never()).ensureAccountLinks(any());
   }
 
+  /** ETP-6247: a Bank account not in euros gets no links after its create, flag on. */
+  @Test
+  public void testRemittanceAfterCreateSkipsABankAccountNotInEuros() throws Exception {
+    FinancialAccountRemittanceSupport support = stubRemittance(true);
+    NeoContext ctx = createdContext();
+    FIN_FinancialAccount account = inCurrency(accountWithoutCurrency("B"), USD_ID);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
+
+    try (MockedStatic<FinancialAccountSupport> ignored =
+        mockStatic(FinancialAccountSupport.class)) {
+      assertNull(handler.afterHandle(ctx));
+    }
+    verify(support, never()).ensureAccountLinks(any());
+  }
+
   /** A link failure after the create is logged, not answered: the account is already saved. */
   @Test
   public void testRemittanceAfterCreateSwallowsALinkFailure() throws Exception {
     FinancialAccountRemittanceSupport support = stubRemittance(true);
     NeoContext ctx = createdContext();
-    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
-    when(account.getType()).thenReturn("B");
+    FIN_FinancialAccount account = accountOfType("B");
     doReturn(account).when(handler).loadAccount(ACC_ID);
     doThrow(new IllegalStateException("link boom")).when(support).ensureAccountLinks(any());
 
@@ -3056,9 +3084,21 @@ public class FinancialAccountHandlerTest {
     return support;
   }
 
+  /** An account of {@code type} in euros (ETP-6247: only EUR accounts get the remittance methods). */
   private static FIN_FinancialAccount accountOfType(String type) {
+    return inCurrency(accountWithoutCurrency(type), EUR_ID);
+  }
+
+  private static FIN_FinancialAccount accountWithoutCurrency(String type) {
     FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
     when(account.getType()).thenReturn(type);
+    return account;
+  }
+
+  private static FIN_FinancialAccount inCurrency(FIN_FinancialAccount account, String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    when(account.getCurrency()).thenReturn(currency);
     return account;
   }
 
@@ -3072,9 +3112,28 @@ public class FinancialAccountHandlerTest {
       FinancialAccountRemittanceSupport support = supportWithFlag(flagOn);
       for (String type : new String[] { "B", "C", "CA", null }) {
         assertEquals("type " + type + ", flag " + flagOn, flagOn && "B".equals(type),
-            support.appliesTo(type));
+            support.appliesTo(type, EUR_ID));
       }
     }
+  }
+
+  /**
+   * ETP-6247: SEPA remittances are EUR only. A Bank account in another currency never applies,
+   * flag on. For a create body's currency id, an unknown one (null) keeps the type-and-flag rule
+   * (no create path reaches here without one); a persisted account with no currency is not EUR.
+   */
+  @Test
+  public void testRemittanceAppliesToOnlyBankAccountsInEuros() {
+    FinancialAccountRemittanceSupport on = supportWithFlag(true);
+    assertTrue(on.appliesTo("B", EUR_ID));
+    assertFalse(on.appliesTo("B", USD_ID));
+    assertTrue("unknown body currency: type and flag decide", on.appliesTo("B", null));
+    assertTrue(on.appliesTo(accountOfType("B")));
+    assertFalse(on.appliesTo(inCurrency(accountWithoutCurrency("B"), USD_ID)));
+    assertFalse("a persisted account without currency is not EUR",
+        on.appliesTo(accountWithoutCurrency("B")));
+    assertFalse(on.appliesTo(accountOfType("C")));
+    assertFalse(supportWithFlag(false).appliesTo(accountOfType("B")));
   }
 
   /**
@@ -3095,6 +3154,8 @@ public class FinancialAccountHandlerTest {
         null)) {
       assertNull(on.provisionNewAccount(other));
     }
+    // ETP-6247: a Bank account not in euros (the bank connection's currency) is not provisioned.
+    assertNull(on.provisionNewAccount(inCurrency(accountWithoutCurrency("B"), USD_ID)));
     FinancialAccountRemittanceSupport off = supportWithFlag(false);
     assertNull(off.provisionNewAccount(bank));
 

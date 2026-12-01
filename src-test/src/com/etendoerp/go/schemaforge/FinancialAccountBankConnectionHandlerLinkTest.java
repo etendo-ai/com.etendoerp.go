@@ -389,7 +389,7 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
   public void testCreateAndLinkProvisionsABankAccountForRemittancesBeforeLinkingIt()
       throws Exception {
     List<String> steps = new java.util.ArrayList<>();
-    FIN_FinancialAccount created = mock(FIN_FinancialAccount.class);
+    FIN_FinancialAccount created = accountIn("102");
 
     NeoResponse response = createAndLinkRecording("B", true, steps, created, null);
 
@@ -405,7 +405,7 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
   public void testCreateAndLinkSkipsTheSaltEdgeLinkWhenTheRemittanceProvisioningConflicts()
       throws Exception {
     List<String> steps = new java.util.ArrayList<>();
-    FIN_FinancialAccount created = mock(FIN_FinancialAccount.class);
+    FIN_FinancialAccount created = accountIn("102");
     Mockito.doNothing().when(handler.remittanceSupport).rollback();
     RuntimeException duplicate = new org.openbravo.base.exception.OBException("flush failed",
         new java.sql.SQLException("duplicate key value violates unique constraint", "23505"));
@@ -419,7 +419,10 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     verify(handler.remittanceSupport).rollback();
   }
 
-  /** A Card account, or the flag off, is linked to Salt Edge without remittance provisioning. */
+  /**
+   * A Card account, the flag off, or (ETP-6247) a Bank account not in euros, is linked to Salt
+   * Edge without remittance provisioning.
+   */
   @Test
   public void testCreateAndLinkNeverProvisionsACardAccountOrWithTheFlagOff() throws Exception {
     List<String> card = new java.util.ArrayList<>();
@@ -431,6 +434,21 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     assertEquals(201, createAndLinkRecording("B", false, flagOff,
         mock(FIN_FinancialAccount.class), null).getHttpStatus());
     assertEquals(List.of("saltEdgeLink"), flagOff);
+
+    // ETP-6247: SEPA remittances are EUR only; a Bank account in dollars is not provisioned.
+    List<String> dollars = new java.util.ArrayList<>();
+    assertEquals(201, createAndLinkRecording("B", true, dollars, accountIn("100"), null)
+        .getHttpStatus());
+    assertEquals(List.of("saltEdgeLink"), dollars);
+  }
+
+  /** A created account in the currency {@code currencyId}. */
+  private static FIN_FinancialAccount accountIn(String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    when(account.getCurrency()).thenReturn(currency);
+    return account;
   }
 
   /**
