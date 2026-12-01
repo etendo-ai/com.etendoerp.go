@@ -102,11 +102,9 @@ final class SupportGithubInsights {
   /** CamelCase identifiers (DocumentPostingService, ad_column...) are technical, not for the customer. */
   private static final Pattern TECH_TOKEN = Pattern.compile(
       "\\b[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*\\b|\\b[A-Za-z]+_\\w+\\b");
-  /** The last dangling connector, with the punctuation after it; {@link #DANGLING_MORE} strips the ones before. */
-  private static final Pattern DANGLING = Pattern.compile(
-      "\\s+(?:en|de|del|la|el|los|las|a|al|con|para|por|y|o)\\s*[:.,;-]*$", Pattern.CASE_INSENSITIVE);
-  private static final Pattern DANGLING_MORE = Pattern.compile(
-      "\\s+(?:en|de|del|la|el|los|las|a|al|con|para|por|y|o)$", Pattern.CASE_INSENSITIVE);
+  /** Connectors that must not end a cleaned title ("falla de" once the technical name is gone). */
+  private static final Set<String> DANGLING_WORDS = Set.of(
+      "en", "de", "del", "la", "el", "los", "las", "a", "al", "con", "para", "por", "y", "o");
   private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
   /** Masks of the issue text. The last one removes internal ticket keys (ETP-6046, EGS-587...). */
@@ -166,16 +164,30 @@ final class SupportGithubInsights {
     }
     t = TECH_TOKEN.matcher(t).replaceAll("");
     t = WHITESPACE.matcher(t).replaceAll(" ").trim();
-    Matcher tail = DANGLING.matcher(t);
-    if (tail.find()) {
-      t = t.substring(0, tail.start());
-      tail = DANGLING_MORE.matcher(t);
-      while (tail.find()) {
-        t = t.substring(0, tail.start());
-        tail = DANGLING_MORE.matcher(t);
-      }
+    int end = t.length();
+    while (end > 0 && ":.,;-".indexOf(t.charAt(end - 1)) >= 0) {
+      end--;
     }
+    t = stripDanglingWords(t, end);
     return t.trim();
+  }
+
+  /**
+   * Cuts the connectors ({@link #DANGLING_WORDS}) that end {@code t[0, end)}, together with the
+   * punctuation that followed the last one. Returns {@code t} unchanged when it does not end in one.
+   */
+  private static String stripDanglingWords(String t, int end) {
+    String head = t.substring(0, end).stripTrailing();
+    boolean cut = false;
+    while (true) {
+      int space = head.lastIndexOf(' ');
+      if (space < 0 || !DANGLING_WORDS.contains(head.substring(space + 1).toLowerCase(Locale.ROOT))) {
+        break;
+      }
+      head = head.substring(0, space).stripTrailing();
+      cut = true;
+    }
+    return cut ? head : t;
   }
 
   /** Masked, one line, at most {@code limit} characters. */

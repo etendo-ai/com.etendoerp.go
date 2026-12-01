@@ -540,7 +540,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       // If ticket is assigned to a human agent, block AI response
       if (Boolean.TRUE.equals(conv.isHumanTakeover())) {
         // Human agent is handling this — forward user message to Jira, send no AI reply.
-        SupportMessageFlow.forwardToHuman(store, conv, ctx, text, attachments);
+        SupportMessageFlow.forwardToHuman(conv, ctx, text, attachments);
       } else {
         String aiReplyText = SupportMessageFlow.askAdk(store, request, ctx, conv, body, convId, text);
         Date aiNow = new Date();

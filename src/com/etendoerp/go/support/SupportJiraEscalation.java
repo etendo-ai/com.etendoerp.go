@@ -666,47 +666,18 @@ final class SupportJiraEscalation {
     if (c.has("screen")) {
       lines.add("**Pantalla:** " + c.optString("screen"));
     }
-    appendRecord(lines, c.optJSONObject("record"));
+    SupportNoteSections.appendRecord(lines, c.optJSONObject("record"));
     JSONArray actions = c.optJSONArray("actions");
     if (actions != null && actions.length() > 0) {
       lines.add("**Últimas acciones:** " + join(actions, " → "));
     }
-    appendAccount(lines, c.optJSONObject("account"));
+    SupportNoteSections.appendAccount(lines, c.optJSONObject("account"));
     appendErrors(lines, c.optJSONArray("errors"), datadogBaseUrl);
     appendFindings(lines, c.optJSONArray("findings"));
     if (lines.size() <= 2) {
       lines.add("(La aplicación no envió contexto en esta conversación.)");
     }
     return String.join("\n", lines);
-  }
-
-  private static void appendRecord(List<String> lines, JSONObject rec) {
-    if (rec == null) {
-      return;
-    }
-    StringBuilder d = new StringBuilder();
-    for (String f : new String[] { "type", "identifier" }) {
-      if (rec.has(f)) {
-        d.append(d.length() > 0 ? " " : "").append(rec.optString(f));
-      }
-    }
-    if (rec.has("status")) {
-      d.append(" (estado: ").append(rec.optString("status")).append(')');
-    }
-    lines.add("**Registro abierto:** " + d);
-  }
-
-  private static void appendAccount(List<String> lines, JSONObject acc) {
-    if (acc == null || acc.length() == 0) {
-      return;
-    }
-    List<String> parts = new ArrayList<>();
-    java.util.Iterator<?> it = acc.keys();
-    while (it.hasNext()) {
-      String k = String.valueOf(it.next());
-      parts.add(k + ": " + acc.optString(k));
-    }
-    lines.add("**Cuenta:** " + String.join(", ", parts));
   }
 
   private static void appendFindings(List<String> lines, JSONArray findings) {

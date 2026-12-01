@@ -42,13 +42,12 @@ final class SupportMessageFlow {
    * An attachment-only message (no text) needs a descriptive fallback: Jira rejects a blank comment
    * body, so without this the message would silently never reach the ticket.
    *
-   * @param store the conversation store
    * @param conv the conversation under human takeover
    * @param ctx the authenticated identity
    * @param text the user's message text (may be empty)
    * @param attachments the message's attachments, or {@code null}
    */
-  static void forwardToHuman(SupportConversationStore store, SupportConversation conv,
+  static void forwardToHuman(SupportConversation conv,
       SupportConversationsServlet.AuthContext ctx, String text, JSONArray attachments) {
     final String finalKey = conv.getJiraTicketKey();
     final String finalText = text.isEmpty()

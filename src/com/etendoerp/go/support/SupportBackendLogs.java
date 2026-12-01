@@ -58,6 +58,8 @@ import org.codehaus.jettison.json.JSONObject;
  * any failure means "no server log".
  */
 final class SupportBackendLogs {
+  private static final String LEVEL_ERROR = "ERROR";
+
 
   private static final Logger log = LogManager.getLogger(SupportBackendLogs.class);
 
@@ -254,7 +256,7 @@ final class SupportBackendLogs {
         lines.add(line);
       }
     }
-    lines.sort(Comparator.comparingInt(l -> l.level.equals("ERROR") ? 0 : 1));  // stable: keeps time order
+    lines.sort(Comparator.comparingInt(l -> l.level.equals(LEVEL_ERROR) ? 0 : 1));  // stable: keeps time order
     return lines.size() > MAX_LINES ? new ArrayList<>(lines.subList(0, MAX_LINES)) : lines;
   }
 
@@ -263,7 +265,7 @@ final class SupportBackendLogs {
     JSONObject attrs = sub(event, FIELD_ATTRIBUTES);
     JSONObject inner = sub(attrs, FIELD_ATTRIBUTES);
     String level = firstNonEmpty(text(inner, "level"), text(attrs, "status")).toUpperCase(Locale.ROOT);
-    if (!level.equals("ERROR") && !level.equals("WARN") && !level.equals("WARNING") && !level.equals("FATAL")) {
+    if (!level.equals(LEVEL_ERROR) && !level.equals("WARN") && !level.equals("WARNING") && !level.equals("FATAL")) {
       return null;
     }
     JSONObject etendo = sub(inner, "etendo");
@@ -275,7 +277,7 @@ final class SupportBackendLogs {
       return null;
     }
     String known = text(etendo, "error_known");
-    String normalized = level.equals("FATAL") ? "ERROR" : level.replace("WARNING", "WARN");
+    String normalized = level.equals("FATAL") ? LEVEL_ERROR : level.replace("WARNING", "WARN");
     return new Line(normalized, component.length() > 80 ? component.substring(0, 80) : component,
         mask(msg), known.isEmpty() || known.equals("nuevo") ? null : mask(known), known.equals("nuevo"),
         OWNER.get(text(etendo, "error_owner")));
