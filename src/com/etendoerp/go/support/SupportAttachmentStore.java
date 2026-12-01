@@ -167,8 +167,6 @@ final class SupportAttachmentStore {
         : new FileAttribute<?>[0];
     return Files.createTempDirectory("support-attachment", attrs);
   }
-    return Files.createTempDirectory("support-attachment");
-  }
 
   /**
    * A name for the file that no attachment of the record has yet. The core overwrites an attachment of
