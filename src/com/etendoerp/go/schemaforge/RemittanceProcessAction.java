@@ -31,6 +31,7 @@ import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceLine;
 import org.openbravo.module.remittance.process.REMRemittanceProcess;
@@ -96,7 +97,8 @@ final class RemittanceProcessAction {
     contracts.put(ACTION, NeoActionContract.write(ACTION,
         "Processes the remittance with the remittance module's own process (the «Process "
             + "Remittance» button): creates the payments of its lines (status Remitted, nothing "
-            + "settled) and marks it processed; its status becomes PR. Refused when it is already processed or has no lines. Returns "
+            + "settled) and marks it processed; its status becomes PR. Refused when it is already processed, has no lines, or "
+            + "its account is not in euros (422 ETGO_RemittanceAccountNotEur, nothing created). Returns "
             + "status (the remittance status code) and message.",
         groupingParam())
         .withIdDescription("the id of the remittance")
@@ -138,6 +140,10 @@ final class RemittanceProcessAction {
     if (Boolean.TRUE.equals(remittance.isProcessed())) {
       return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_ALREADY_PROCESSED);
     }
+    NeoResponse notEur = nonEurAccountRefusal(remittance);
+    if (notEur != null) {
+      return notEur;
+    }
     if (countLines(remittance) == 0) {
       return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_NO_LINES);
     }
@@ -145,6 +151,28 @@ final class RemittanceProcessAction {
         GROUPING_NONE);
     disableAutomaticSettlement(remittance);
     return runAndAnswer(remittance, grouping, MSG_PROCESS_FAILED);
+  }
+
+  /**
+   * ETP-6247 — SEPA remittances are EUR only: a draft whose account is not in euros
+   * ({@link RemittanceSepaProvisioning#isEurAccount}; one saved before the rule, since every write
+   * now refuses such an account) cannot be processed. Answered 422
+   * {@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_EUR} BEFORE anything is written — no payment,
+   * no settlement flag reset — so there is nothing to roll back, the same as the other up-front
+   * refusals. Shared by «Procesar» ({@link #process}) and «Confirmar»
+   * ({@link RemittanceFileAction#confirm}). A remittance without an account is left to REM, which
+   * refuses it (the column is mandatory).
+   *
+   * @param remittance the remittance about to be processed
+   * @return the refusal, or {@code null} to go on
+   */
+  static NeoResponse nonEurAccountRefusal(Remittance remittance) {
+    FIN_FinancialAccount account = remittance.getFinancialAccount();
+    if (account == null || RemittanceSepaProvisioning.isEurAccount(account)) {
+      return null;
+    }
+    return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE,
+        RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR);
   }
 
   /**

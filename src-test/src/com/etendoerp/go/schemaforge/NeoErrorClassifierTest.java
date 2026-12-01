@@ -307,6 +307,64 @@ class NeoErrorClassifierTest {
       }
     }
 
+    /**
+     * ETP-6247: a GO-authored key with no AD_MESSAGE row cannot be translated from the database;
+     * its catalog text is shown instead of the generic sentence.
+     */
+    @Test
+    @DisplayName("a keyed refusal whose key only the GO catalog words shows the catalog text")
+    void catalogOnlyKeyShowsTheCatalogText() {
+      MessageKeyedException keyed = mock(MessageKeyedException.class);
+      when(keyed.getMessageKey()).thenReturn("ETGO_RecordRemovedOnSave");
+      Classification c = NeoErrorClassifier.classify(keyed, "PUT");
+
+      try (MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class);
+          MockedStatic<org.openbravo.dal.core.OBContext> ctx =
+              mockStatic(org.openbravo.dal.core.OBContext.class)) {
+        msg.when(() -> OBMessageUtils.translateError(any(), any(), any(), anyString()))
+            .thenReturn(new OBError());
+
+        // No request language here: the English catalog applies.
+        assertEquals("The record could not be saved: a system process removed it while saving it.",
+            NeoErrorClassifier.displayMessage(c));
+      }
+    }
+
+    /** A catalog pattern with placeholders has no arguments here: never a literal {0}. */
+    @Test
+    @DisplayName("a keyed refusal whose catalog text has placeholders keeps the generic text")
+    void catalogTextWithPlaceholdersKeepsTheGenericText() {
+      MessageKeyedException keyed = mock(MessageKeyedException.class);
+      when(keyed.getMessageKey()).thenReturn("ETGO_ConvRateCurrencyInvalid");
+      Classification c = NeoErrorClassifier.classify(keyed, "PUT");
+
+      try (MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class);
+          MockedStatic<org.openbravo.dal.core.OBContext> ctx =
+              mockStatic(org.openbravo.dal.core.OBContext.class)) {
+        msg.when(() -> OBMessageUtils.translateError(any(), any(), any(), anyString()))
+            .thenReturn(new OBError());
+
+        assertEquals(NeoErrorClassifier.MSG_BUSINESS_RULE, NeoErrorClassifier.displayMessage(c));
+      }
+    }
+
+    @Test
+    @DisplayName("a keyed refusal whose key no source words keeps the generic text")
+    void unknownKeyKeepsTheGenericText() {
+      MessageKeyedException keyed = mock(MessageKeyedException.class);
+      when(keyed.getMessageKey()).thenReturn("NoSuchKeyAnywhere");
+      Classification c = NeoErrorClassifier.classify(keyed, "PUT");
+
+      try (MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class);
+          MockedStatic<org.openbravo.dal.core.OBContext> ctx =
+              mockStatic(org.openbravo.dal.core.OBContext.class)) {
+        msg.when(() -> OBMessageUtils.translateError(any(), any(), any(), anyString()))
+            .thenReturn(new OBError());
+
+        assertEquals(NeoErrorClassifier.MSG_BUSINESS_RULE, NeoErrorClassifier.displayMessage(c));
+      }
+    }
+
     @Test
     @DisplayName("a check violation without its own AD message shows a generic text, no names")
     void untranslatedCheckIsGeneric() {

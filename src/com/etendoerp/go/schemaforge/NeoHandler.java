@@ -598,6 +598,22 @@ public interface NeoHandler {
   }
 
   /**
+   * The name the user knows this customization's window by, in the request language, when it is
+   * not the AD window name (ETP-6365: a window renamed only while a per-account flag is on).
+   *
+   * <p>Read by the MCP only, for {@code windowName} in {@code etendo_discover} and the
+   * {@code etendo://specs} resources, on the spec's header (level 0) entity. The SPA names its
+   * menu entries itself.</p>
+   *
+   * <p>Returns {@code Optional.empty()} by default: the translated AD window name stays.</p>
+   *
+   * @return the name to advertise, or empty to keep the AD window name
+   */
+  default Optional<String> windowDisplayName() {
+    return Optional.empty();
+  }
+
+  /**
    * Declares the input parameters this handler accepts when generating a report, i.e. the body
    * keys it actually reads.
    *

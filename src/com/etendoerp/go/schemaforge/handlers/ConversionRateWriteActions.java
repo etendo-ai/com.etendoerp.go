@@ -26,6 +26,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.model.common.currency.ConversionRate;
 import org.openbravo.model.common.currency.Currency;
 
+import com.etendoerp.go.schemaforge.CurrencyConversionKpiTelemetry;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.handlers.ConversionRateRules.Range;
@@ -149,7 +150,19 @@ final class ConversionRateWriteActions {
         : CreateMode.NEW_RATE;
     ConversionRate forward = writes.applyCreate(writes.planCreate(writes.parseCreate(params,
         mode)));
-    return ConversionRateActions.wrap(ConversionRateResponses.recordJson(forward, store));
+    NeoResponse created = ConversionRateActions.wrap(ConversionRateResponses.recordJson(forward,
+        store));
+    if (mode == CreateMode.NEW_CURRENCY) {
+      // ETP-6365 KPI: once per successful "Nueva divisa"; never for a new rate of a known one.
+      CurrencyConversionKpiTelemetry.manualCurrencyCreated(clientIdOf(forward, store),
+          forward.getToCurrency() != null ? forward.getToCurrency().getISOCode() : null);
+    }
+    return created;
+  }
+
+  /** The tenant the rate was written for, else the request's client. */
+  private static String clientIdOf(ConversionRate forward, ConversionRateStore store) {
+    return forward.getClient() != null ? forward.getClient().getId() : store.currentClientId();
   }
 
   private static NeoResponse updateRate(String recordId, JSONObject params,

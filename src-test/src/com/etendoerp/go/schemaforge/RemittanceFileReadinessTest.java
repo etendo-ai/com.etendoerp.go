@@ -535,15 +535,29 @@ class RemittanceFileReadinessTest {
     assertEquals(0, problems().length());
   }
 
-  /** A due whose outstanding amount is unknown is not summed. */
+  /**
+   * CP-16 (ETP-6247): the sum is checked against the FREE part of the due, not its outstanding
+   * amount. Invoice of 100 with 60 in a confirmed remittance: outstanding still 100, free 40. Two
+   * lines of 30 and 20 each fit alone but together exceed the 40.
+   */
   @Test
-  void aDueWithoutOutstandingIsNotSummed() throws Exception {
+  void theSumIsCheckedAgainstTheFreePartNotTheOutstanding() throws Exception {
     FIN_PaymentSchedule due = due("DUE-1", "100");
-    when(due.getOutstandingAmount()).thenReturn(null);
-    lines.add(lineOf("L1", due, "60"));
-    lines.add(lineOf("L2", due, "50"));
+    FIN_PaymentScheduleDetail remitted = mock(FIN_PaymentScheduleDetail.class);
+    when(remitted.getAmount()).thenReturn(new BigDecimal("60"));
+    when(remitted.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+    FIN_PaymentScheduleDetail free = mock(FIN_PaymentScheduleDetail.class);
+    when(free.getAmount()).thenReturn(new BigDecimal("40"));
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList())
+        .thenReturn(new ArrayList<>(List.of(remitted, free)));
+    lines.add(lineOf("L1", due, "30"));
+    lines.add(lineOf("L2", due, "20"));
 
-    assertEquals(0, problems().length());
+    JSONArray problems = problems();
+
+    assertEquals(1, problems.length(), problems.toString());
+    assertEquals("40", problems.getJSONObject(0).getJSONArray("params").getString(2));
   }
 
   private void givenScheme(String scheme) {
@@ -595,6 +609,11 @@ class RemittanceFileReadinessTest {
     when(due.getId()).thenReturn(id);
     when(due.getInvoice()).thenReturn(invoice);
     when(due.getOutstandingAmount()).thenReturn(new BigDecimal(outstanding));
+    // Its whole outstanding is free (no detail linked to a payment): the CP-16 limit.
+    FIN_PaymentScheduleDetail free = mock(FIN_PaymentScheduleDetail.class);
+    when(free.getAmount()).thenReturn(new BigDecimal(outstanding));
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList())
+        .thenReturn(new ArrayList<>(List.of(free)));
     return due;
   }
 
