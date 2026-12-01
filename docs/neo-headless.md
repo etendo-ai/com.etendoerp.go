@@ -9318,7 +9318,9 @@ default (an unknown or inactive code is ignored silently). The public API gatewa
 clients as BCP 47 (`es-ES`, see `schema_forge/docs/public-api.md` §4.13). The SPA does not read it,
 so it is not in `Access-Control-Expose-Headers`. Every authenticated REST answer also carries
 `Vary: Accept-Language` (added with `addHeader`, so an existing `Vary` is kept), so a shared cache
-never mixes languages. MCP answers carry neither header.
+never mixes languages. Both are set only once authentication succeeded: a `401` from
+`authenticateRequest` and the routes `handleUnauthenticatedRoute` answers carry neither header;
+neither do MCP answers.
 
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
 existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
