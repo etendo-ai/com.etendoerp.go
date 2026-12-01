@@ -106,7 +106,7 @@ final class McpDiscoverTool {
    * @param includedEntities the entities this role may see ({@code null} for a non-W spec)
    */
   private static JSONObject describeSpec(SFSpec spec, String specType,
-      List<SFEntity> includedEntities) throws JSONException {
+      List<SFEntity> includedEntities) throws Exception {
     boolean window = "W".equals(specType);
     JSONArray entities = window
         ? McpToolRouterSupport.buildEntitySummaryArray(includedEntities) : null;
