@@ -84,7 +84,8 @@ final class RemittanceFileLineCheck {
    *
    * @param line        an active line of the remittance
    * @param collection  whether the remittance collects (CORE) rather than pays (SCT)
-   * @param checkAmount whether to check the amount against the due's outstanding amount
+   * @param checkAmount whether to check the amount against the free part of the due
+   *     ({@link #freeAmount})
    * @param problems    where the problems go
    */
   static void check(RemittanceLine line, boolean collection, boolean checkAmount,
@@ -116,11 +117,31 @@ final class RemittanceFileLineCheck {
   // The checks
   // ---------------------------------------------------------------------------
 
+  /**
+   * CP-16 (ETP-6247): the most a line on {@code psd} may remit, the FREE part of its due, never
+   * {@code FIN_PAYMENT_SCHEDULE.outstandingAmount} (which still counts a part already sitting in a
+   * confirmed remittance, since a remitted payment does not pay the invoice): {@code 0} when the
+   * line's own detail is already linked to a payment (a line written by REM older than 5.2.1),
+   * otherwise {@link InvoiceRemittance#payableAmount} of the due (its details without a payment).
+   *
+   * @param psd the line's schedule detail, may be {@code null}
+   * @return the limit, or {@code null} when the line has no invoice due (not checked)
+   */
+  static BigDecimal freeAmount(FIN_PaymentScheduleDetail psd) {
+    FIN_PaymentSchedule due = psd != null ? psd.getInvoicePaymentSchedule() : null;
+    if (due == null) {
+      return null;
+    }
+    if (psd.getPaymentDetails() != null) {
+      return BigDecimal.ZERO;
+    }
+    return InvoiceRemittance.payableAmount(due);
+  }
+
   private static void checkAmount(RemittanceLine line, FIN_PaymentScheduleDetail psd, LineRef ref,
       RemittanceFileProblems problems) throws JSONException {
     BigDecimal amount = line.getAmount();
-    FIN_PaymentSchedule due = psd != null ? psd.getInvoicePaymentSchedule() : null;
-    BigDecimal outstanding = due != null ? due.getOutstandingAmount() : null;
+    BigDecimal outstanding = freeAmount(psd);
     boolean positive = amount != null && amount.signum() > 0;
     boolean withinDue = outstanding == null || RemittanceLineAmount.isValid(amount, outstanding);
     if (!positive || !withinDue) {

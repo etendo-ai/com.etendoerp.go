@@ -341,25 +341,43 @@ class ContactSepaMandateDefaultsTest {
   }
 
   /**
-   * An explicit clear (the key sent empty) is respected for that save, even with the field empty
-   * in the database; the other field, not sent, is still filled. No marker remembers the clear, so
-   * a later save that does not send the key fills it again (see the class javadoc).
+   * CP-7 (ETP-6148) repro: a customer with a tax ID whose mandate identifier is sent blank (the
+   * user emptied it and saved) gets the tax ID back, as on a create, whether the database held
+   * nothing or an old reference, and under every spelling of the key. An explicitly blank
+   * signature date is still respected for that save.
    */
   @Test
-  void anExplicitClearStaysClearedInThatSave() throws Exception {
+  void anExplicitlyBlankIdentifierIsRefilledFromTheTaxId() throws Exception {
     persisted("Y", "B12345678", null, null, "2024-01-01");
     JSONObject body = new JSONObject().put(MANDATE_ID, "");
 
     ContactSepaMandateDefaults.apply(body, true, false, RECORD_ID, TODAY);
 
-    assertEquals("", body.getString(MANDATE_ID));
+    assertEquals("B12345678", body.getString(MANDATE_ID));
     assertEquals("2024-01-01", body.getString(MANDATE_DATE));
 
     persisted("Y", "B12345678", "MANDATE-OLD", "2024-06-30", "2024-01-01");
     JSONObject clearing = new JSONObject().put(MANDATE_ID, JSONObject.NULL).put(MANDATE_DATE, "");
     ContactSepaMandateDefaults.apply(clearing, true, false, RECORD_ID, TODAY);
-    assertTrue(clearing.isNull(MANDATE_ID));
-    assertEquals("", clearing.getString(MANDATE_DATE));
+    assertEquals("B12345678", clearing.getString(MANDATE_ID));
+    assertEquals("", clearing.getString(MANDATE_DATE), "a date sent blank stays blank");
+
+    JSONObject column = new JSONObject().put("EM_Obsepad_Mandate_Identifier", "  ")
+        .put("taxID", "B99999999");
+    ContactSepaMandateDefaults.apply(column, true, false, RECORD_ID, TODAY);
+    assertEquals("B99999999", column.getString(MANDATE_ID), "the tax ID the save sends");
+    assertFalse(column.has("EM_Obsepad_Mandate_Identifier"), "the blank spelling is replaced");
+  }
+
+  /** Without a tax ID there is nothing to refill: the blank identifier is kept for that save. */
+  @Test
+  void anExplicitlyBlankIdentifierWithoutATaxIdStaysBlank() throws Exception {
+    persisted("Y", null, "MANDATE-OLD", "2024-06-30", "2024-01-01");
+    JSONObject body = new JSONObject().put(MANDATE_ID, "");
+
+    ContactSepaMandateDefaults.apply(body, true, false, RECORD_ID, TODAY);
+
+    assertEquals("", body.getString(MANDATE_ID));
   }
 
   @Test

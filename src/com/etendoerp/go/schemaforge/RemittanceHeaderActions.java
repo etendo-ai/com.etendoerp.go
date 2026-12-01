@@ -52,7 +52,8 @@ final class RemittanceHeaderActions {
   static boolean serves(String action) {
     return RemittanceSepaFileData.serves(action) || RemittanceFileAction.serves(action)
         || RemittanceStatusAction.serves(action) || RemittanceReturnAction.serves(action)
-        || RemittanceDueItems.serves(action) || RemittanceProcessAction.serves(action);
+        || RemittanceDueItems.serves(action) || RemittanceProcessAction.serves(action)
+        || RemittanceAccountPreparation.serves(action);
   }
 
   /**
@@ -76,6 +77,9 @@ final class RemittanceHeaderActions {
     }
     if (RemittanceReturnAction.serves(action)) {
       return RemittanceReturnAction.handle(handler, context);
+    }
+    if (RemittanceAccountPreparation.serves(action)) {
+      return RemittanceAccountPreparation.handle(handler, context);
     }
     return handleDueItems(handler, context);
   }

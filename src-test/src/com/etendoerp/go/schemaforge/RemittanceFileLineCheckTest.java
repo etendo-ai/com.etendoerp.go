@@ -60,7 +60,8 @@ import com.etendoerp.go.schemaforge.util.NeoLanguage;
  * default or latest) and its account number (accountNo, the IBAN of an IBAN-format account, REM's
  * zeros), the IBAN (missing, or not as the schema takes it verbatim: a space), the BIC format, the
  * mandate (collections only), the partner's tax ID and address (as {@link SEPAUtil} words it),
- * and the amount against the due's outstanding amount (skipped once the remittance is processed).
+ * and the amount against the FREE part of the due, never its outstanding amount (skipped once
+ * the remittance is processed).
  *
  * <p>{@link SEPAUtil} and {@link RemittanceUtils} are mocked statically: their own rules are
  * Classic's; this class pins which of them each line check asks and what it reports.
@@ -109,6 +110,10 @@ class RemittanceFileLineCheckTest {
     when(due.getOutstandingAmount()).thenReturn(new BigDecimal("100"));
     psd = mock(FIN_PaymentScheduleDetail.class);
     when(psd.getInvoicePaymentSchedule()).thenReturn(due);
+    // The free part of the due (details without a payment) is the limit: the whole 100 here.
+    when(psd.getAmount()).thenReturn(new BigDecimal("100"));
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList())
+        .thenReturn(new ArrayList<>(List.of(psd)));
     line = mock(RemittanceLine.class);
     when(line.getId()).thenReturn("L1");
     when(line.getPaymentScheduleDetail()).thenReturn(psd);
@@ -277,6 +282,42 @@ class RemittanceFileLineCheckTest {
     assertEquals(List.of(RemittanceFileLineCheck.MSG_AMOUNT_INVALID), codes(check(false, true)));
     when(line.getAmount()).thenReturn(new BigDecimal("100"));
     assertEquals(0, check(false, true).length(), "the whole outstanding is fine");
+  }
+
+  /**
+   * CP-16 (ETP-6247): an invoice of 100 with 60 in a confirmed remittance; the due's outstanding is
+   * still 100 (a remitted payment does not pay it) but only 40 is free. A line of 100 is refused
+   * with the free 40 as the limit, a line of 40 passes.
+   */
+  @Test
+  void theLimitIsTheFreePartOfTheDueNotItsOutstanding() throws Exception {
+    FIN_PaymentScheduleDetail remitted = mock(FIN_PaymentScheduleDetail.class);
+    when(remitted.getAmount()).thenReturn(new BigDecimal("60"));
+    when(remitted.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+    when(psd.getAmount()).thenReturn(new BigDecimal("40"));
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList())
+        .thenReturn(new ArrayList<>(List.of(remitted, psd)));
+
+    when(line.getAmount()).thenReturn(new BigDecimal("100"));
+    JSONArray problems = check(false, true);
+    assertEquals(List.of(RemittanceFileLineCheck.MSG_AMOUNT_INVALID), codes(problems));
+    assertEquals("40", problems.getJSONObject(0).getJSONArray("params").getString(2));
+
+    when(line.getAmount()).thenReturn(new BigDecimal("40"));
+    assertEquals(0, check(false, true).length(), "the free part fits");
+  }
+
+  /** A line whose own detail already has a payment (written by REM < 5.2.1) can remit nothing. */
+  @Test
+  void aLineOnADetailAlreadyLinkedToAPaymentIsReportedWithALimitOfZero() throws Exception {
+    when(psd.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+
+    JSONArray problems = check(false, true);
+
+    assertEquals(List.of(RemittanceFileLineCheck.MSG_AMOUNT_INVALID), codes(problems));
+    assertEquals("0", problems.getJSONObject(0).getJSONArray("params").getString(2));
   }
 
   /** Once processed, the payments have settled the dues: the amount is not checked. */
