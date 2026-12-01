@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -30,6 +31,8 @@ import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
+import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
+import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 
 /**
  * The amount "Generar factura" would invoice now (ETP-5828): priced like the generated invoice —
@@ -45,7 +48,118 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
 public class OrderInvoicePendingAmountTest {
 
   private static OrderInvoicePendingAmount.Part part(String tax, String net, String rate) {
-    return new OrderInvoicePendingAmount.Part(tax, new BigDecimal(net), new BigDecimal(rate));
+    return new OrderInvoicePendingAmount.Part(tax, new BigDecimal(net), simpleTax(tax, rate));
+  }
+
+  private static TaxRate simpleTax(String id, String rate) {
+    TaxRate tax = mock(TaxRate.class);
+    when(tax.getId()).thenReturn(id);
+    when(tax.getRate()).thenReturn(new BigDecimal(rate));
+    return tax;
+  }
+
+  private static TaxRate childTax(String id, String rate, long lineNo, boolean cascade) {
+    TaxRate tax = simpleTax(id, rate);
+    when(tax.isActive()).thenReturn(true);
+    when(tax.getLineNo()).thenReturn(lineNo);
+    when(tax.isCascade()).thenReturn(cascade);
+    return tax;
+  }
+
+  /** A summary tax whose own rate is deliberately wrong: it must never be applied. */
+  private static TaxRate summaryTax(String id, List<TaxRate> children) {
+    TaxRate tax = simpleTax(id, "21");
+    when(tax.isSummaryLevel()).thenReturn(true);
+    when(tax.getFinancialMgmtTaxRateParentTaxRateList()).thenReturn(children);
+    return tax;
+  }
+
+  /** «Servicios prestados nacional 21%-24%R»: summary, children +21 % and −24 %, both line 10. */
+  private static TaxRate withholdingSummaryTax() {
+    TaxRate plus21 = childTax("plus21", "21", 10L, false);
+    TaxRate minus24 = childTax("minus24", "-24", 10L, false);
+    return summaryTax("svc-21-24", List.of(plus21, minus24));
+  }
+
+  /**
+   * ETP-6323 repro (Bug 1): the tax of a base under a summary tax is its children's, never the
+   * parent's own rate (0, 12 or 21 in the data). 135.00 under 21 % − 24 %: 28.35 − 32.40 = −4.05,
+   * where the parent rate gave 0 (the 2.566,37 € the modal showed). A cascading child applies on
+   * the base plus the taxes before it, in line order whatever order the list comes in:
+   * 10 % → 10.00, then 5 % cascade on 110.00 → 5.50. A simple tax is unchanged: 21 % of 2009.40
+   * = 421.974 → 421.97.
+   */
+  @Test
+  public void taxAmount_summaryTaxUsesItsChildrenInLineOrderHonouringCascade() {
+    TaxRate cascade5 = childTax("c5", "5", 20L, true);
+    TaxRate first10 = childTax("f10", "10", 10L, false);
+    Object[][] cases = {
+        // name, tax, base, expected
+        { "withholding summary (21 % - 24 %)", withholdingSummaryTax(), "135.00", "-4.05" },
+        { "cascading child, listed first", summaryTax("casc", List.of(cascade5, first10)),
+            "100.00", "15.50" },
+        { "simple tax, as before", simpleTax("s21", "21"), "2009.40", "421.97" },
+        { "no tax", null, "10.00", "0" },
+    };
+    for (Object[] c : cases) {
+      assertEquals((String) c[0], new BigDecimal((String) c[3]),
+          OrderInvoicePendingAmount.taxAmount((TaxRate) c[1], new BigDecimal((String) c[2]), 2));
+    }
+  }
+
+  /**
+   * ETP-6323 repro (Bug 1), PV1000118: 6 × 300.00 and 6 × 34.90 at 21 %, 3 × 45.00 (50.00 − 10 %)
+   * under «21%-24%R». 2009.40 + 421.97 + 135.00 − 4.05 = 2562.32, the order total — not 2566.37.
+   */
+  @Test
+  public void forOrder_summaryWithholdingTaxMatchesTheOrderTotal() {
+    TaxRate vat21 = simpleTax("vat21", "21");
+    OrderLine monitor = line("l1", "300.00", vat21);
+    OrderLine cable = line("l2", "34.90", vat21);
+    OrderLine service = line("l3", "45.00", withholdingSummaryTax());
+    Order order = order(null, monitor, cable, service);
+
+    assertEquals(new BigDecimal("2562.32"), OrderInvoicePendingAmount.forOrder(order,
+        Map.of("l1", new BigDecimal("6"), "l2", new BigDecimal("6"), "l3", new BigDecimal("3"))));
+  }
+
+  /**
+   * ETP-6323 repro (Bug 2), shipment 1000100 of PV1000118 without the service line: its own two
+   * lines, 1800.00 + 209.40 at 21 % = 2431.37 (FV1000292), not the order's 2562.32. Partly
+   * invoiced, only the pending quantity counts (2 monitors: 600.00 + 126.00 = 726.00); a line with
+   * nothing pending or without an order line adds nothing; no order, no amount.
+   */
+  @Test
+  public void forShipment_pricesTheShipmentsPendingLinesNotTheOrder() {
+    TaxRate vat21 = simpleTax("vat21", "21");
+    OrderLine monitor = line("l1", "300.00", vat21);
+    OrderLine cable = line("l2", "34.90", vat21);
+    OrderLine service = line("l3", "45.00", withholdingSummaryTax());
+    Order order = order(null, monitor, cable, service);
+    ShipmentInOutLine s1 = shipmentLine("s1", "6", monitor);
+    ShipmentInOutLine s2 = shipmentLine("s2", "6", cable);
+    ShipmentInOutLine noOrderLine = shipmentLine("s3", "4", null);
+    ShipmentInOut shipment = mock(ShipmentInOut.class);
+    when(shipment.getSalesOrder()).thenReturn(order);
+    when(shipment.getMaterialMgmtShipmentInOutLineList())
+        .thenReturn(List.of(s1, s2, noOrderLine));
+
+    Object[][] cases = {
+        // name, pending per shipment line, expected
+        { "nothing invoiced yet", Map.of("s1", new BigDecimal("6"), "s2", new BigDecimal("6"),
+            "s3", new BigDecimal("4")), "2431.37" },
+        { "partly invoiced", Map.of("s1", new BigDecimal("2")), "726.00" },
+        { "fully invoiced", Map.of(), "0.00" },
+    };
+    for (Object[] c : cases) {
+      @SuppressWarnings("unchecked")
+      Map<String, BigDecimal> pending = (Map<String, BigDecimal>) c[1];
+      assertEquals((String) c[0], new BigDecimal((String) c[2]),
+          OrderInvoicePendingAmount.forShipment(shipment, pending));
+    }
+
+    ShipmentInOut withoutOrder = mock(ShipmentInOut.class);
+    assertNull(OrderInvoicePendingAmount.forShipment(withoutOrder, Map.of()));
   }
 
   /**
@@ -97,6 +211,25 @@ public class OrderInvoicePendingAmountTest {
         Map.of("l1", new BigDecimal("2"), "l3", BigDecimal.ZERO)));
     assertEquals("nothing pending", new BigDecimal("0.00"),
         OrderInvoicePendingAmount.forOrder(order, Map.of()));
+  }
+
+  private static Order order(BigDecimal discount, OrderLine... lines) {
+    Currency currency = mock(Currency.class);
+    when(currency.getStandardPrecision()).thenReturn(2L);
+    Order order = mock(Order.class);
+    when(order.getCurrency()).thenReturn(currency);
+    when(order.getEtgoTotalDiscount()).thenReturn(discount);
+    when(order.getOrderLineList()).thenReturn(List.of(lines));
+    return order;
+  }
+
+  private static ShipmentInOutLine shipmentLine(String id, String movementQty, OrderLine ol) {
+    ShipmentInOutLine line = mock(ShipmentInOutLine.class);
+    when(line.getId()).thenReturn(id);
+    when(line.isActive()).thenReturn(true);
+    when(line.getMovementQuantity()).thenReturn(new BigDecimal(movementQty));
+    when(line.getSalesOrderLine()).thenReturn(ol);
+    return line;
   }
 
   private static OrderLine line(String id, String unitPrice, TaxRate tax) {
