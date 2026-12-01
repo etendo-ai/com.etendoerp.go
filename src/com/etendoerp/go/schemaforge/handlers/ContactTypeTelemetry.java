@@ -369,18 +369,21 @@ public final class ContactTypeTelemetry {
   private static void send(NeoTelemetryService service, NeoTelemetryIdentity identity,
       String event, Map<String, Object> properties, String clientId) {
     try {
-      SENDER.execute(() -> {
-        try {
-          Map<String, Object> withInternal = new LinkedHashMap<>(properties);
-          withInternal.put(PROP_INTERNAL, NeoInternalTenant.isInternal(clientId));
-          NeoTelemetryIdentity.runWith(identity,
-              () -> service.emit(event, withInternal, clientId));
-        } catch (RuntimeException e) {
-          log.debug("Contact telemetry: emit failed: {}", e.getMessage());
-        }
-      });
+      SENDER.execute(() -> emitWithInternal(service, identity, event, properties, clientId));
     } catch (RejectedExecutionException e) {
       log.debug("Contact telemetry queue full; dropping {}", event);
+    }
+  }
+
+  /** Runs on the sender thread: adds {@code internal} and emits. Never throws. */
+  private static void emitWithInternal(NeoTelemetryService service, NeoTelemetryIdentity identity,
+      String event, Map<String, Object> properties, String clientId) {
+    Map<String, Object> withInternal = new LinkedHashMap<>(properties);
+    try {
+      withInternal.put(PROP_INTERNAL, NeoInternalTenant.isInternal(clientId));
+      NeoTelemetryIdentity.runWith(identity, () -> service.emit(event, withInternal, clientId));
+    } catch (RuntimeException e) {
+      log.debug("Contact telemetry: emit failed for {}: {}", event, e.getMessage());
     }
   }
 
