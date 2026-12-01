@@ -654,7 +654,9 @@ whole environment, so it also carries drift unrelated to the change (extension c
 modules, role access rows, scheduler state, rows the environment lacks shown as deletions). Keep
 `HEAD` and add only the new rows (minus columns the file does not have) plus the derived totals the
 new documents move (`FIN_FINANCIAL_ACCOUNT.CURRENTBALANCE`, `M_STORAGE_DETAIL.QTYONHAND` /
-`PREQTYONHAND`, `AD_SEQUENCE.CURRENTNEXT`, `C_BPARTNER.SO_CREDITUSED`). Leave `FACT_ACCT` out and
+`PREQTYONHAND`, `C_BPARTNER.SO_CREDITUSED`). Never take `AD_SEQUENCE.CURRENTNEXT`: sequences must
+ship unused (`OnboardingDatasetCorrectionsSampleDataTest`); the sample-data service moves them past
+the imported numbers after the import. Leave `FACT_ACCT` out and
 the new documents `POSTED='N'`, and move load-day technical dates (`CREATED`, `UPDATED`, SII /
 TicketBAI registration) to the anchor day so the shift never puts them after the import date.
 Update `DATE_ANCHOR` / `EARLIEST_DATE` if the new documents fall outside them (a test enforces it).
