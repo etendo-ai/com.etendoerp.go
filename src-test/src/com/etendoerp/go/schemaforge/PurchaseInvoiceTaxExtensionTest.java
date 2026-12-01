@@ -20,13 +20,17 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
+import java.util.Collections;
 import java.util.Date;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -36,9 +40,11 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.invoice.InvoiceTax;
+import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.sii.data.AEATSIIConfig;
 import org.openbravo.module.sii.utils.SIIUtils;
 
@@ -46,7 +52,8 @@ import org.openbravo.module.sii.utils.SIIUtils;
  * Unit tests for {@link PurchaseInvoiceTaxExtension}, the {@code purchase-invoice/tax}
  * customization: automatic tax rows ({@code Recalculate = 'Y'}) cannot be edited or deleted,
  * manual rows can, a create is always a manual row, and on a Múltiple DUA import (F5/LC) every
- * tax row must carry DUA and Fecha DUA.
+ * tax row must carry DUA and Fecha DUA. QA CP-21a: only import taxes are offered, and the tax
+ * amount is base x rate (the compensatory "=0%" rows excepted).
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceTaxExtension
  */
@@ -54,6 +61,9 @@ public class PurchaseInvoiceTaxExtensionTest {
 
   private static final String INVOICE_ID = "pinv-tax";
   private static final String TAX_ID = "itax-1";
+  private static final String IMPORT_TAX_ID = "tax-import-21";
+  private static final String COMPENSATORY_TAX_ID = "tax-import-21-0";
+  private static final String LEASE_TAX_ID = "tax-lease";
 
   private MockedStatic<OBDal> obDal;
   private MockedStatic<OBContext> obContext;
@@ -102,6 +112,21 @@ public class PurchaseInvoiceTaxExtensionTest {
     when(taxRow.isRecalculate()).thenReturn(false);
     when(dal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
     when(dal.get(InvoiceTax.class, TAX_ID)).thenReturn(taxRow);
+    // QA CP-21a: the invoice currency (price precision 2) and the purchase taxes on offer.
+    Currency currency = mock(Currency.class);
+    when(currency.getPricePrecision()).thenReturn(2L);
+    when(invoice.getCurrency()).thenReturn(currency);
+    mockTax(dal, IMPORT_TAX_ID, "Importaciones 21%", "21");
+    mockTax(dal, COMPENSATORY_TAX_ID, "Importaciones 21%=0%", "0");
+    mockTax(dal, LEASE_TAX_ID, "Arrendamientos 21% -19%R", "21");
+  }
+
+  private static TaxRate mockTax(OBDal dal, String id, String name, String rate) {
+    TaxRate tax = mock(TaxRate.class);
+    when(tax.getName()).thenReturn(name);
+    when(tax.getRate()).thenReturn(new BigDecimal(rate));
+    when(dal.get(TaxRate.class, id)).thenReturn(tax);
+    return tax;
   }
 
   @After
@@ -330,5 +355,107 @@ public class PurchaseInvoiceTaxExtensionTest {
 
     assertNull(extension.handle(action));
     Mockito.verifyNoInteractions(OBDal.getInstance());
+  }
+
+  // ── QA CP-21a: import taxes only ─────────────────────────────────────────────────────────
+
+  @Test
+  public void aNonImportTaxIsNotOffered() {
+    assertEquals(Optional.of(Boolean.FALSE), extension.offersReference(
+        PurchaseInvoiceTaxExtension.FIELD_TAX, LEASE_TAX_ID, Collections.emptyMap()));
+  }
+
+  @Test
+  public void anImportTaxIsLeftToTheGenericSelector() {
+    assertEquals(Optional.empty(), extension.offersReference(
+        PurchaseInvoiceTaxExtension.FIELD_TAX, IMPORT_TAX_ID, Collections.emptyMap()));
+  }
+
+  @Test
+  public void aCompensatoryImportTaxIsLeftToTheGenericSelector() {
+    assertEquals(Optional.empty(), extension.offersReference(
+        PurchaseInvoiceTaxExtension.FIELD_TAX, COMPENSATORY_TAX_ID, Collections.emptyMap()));
+  }
+
+  @Test
+  public void anotherReferenceIsLeftToTheGenericSelector() {
+    assertEquals(Optional.empty(), extension.offersReference(
+        PurchaseInvoiceTaxExtension.FIELD_INVOICE, INVOICE_ID, Collections.emptyMap()));
+  }
+
+  @Test
+  public void importTaxNamesAreRecognisedWithoutCaseOrAccents() {
+    assertTrue(PurchaseInvoiceTaxExtension.isImportTaxName("Compras IGIC IMPORTACIÓN 7%"));
+    assertFalse(PurchaseInvoiceTaxExtension.isImportTaxName("Arrendamientos 21% -19%R"));
+    assertTrue(PurchaseInvoiceTaxExtension.isCompensatoryTaxName("Importaciones 21% = 0% ISP"));
+    assertFalse(PurchaseInvoiceTaxExtension.isCompensatoryTaxName("Importaciones 21%"));
+  }
+
+  // ── QA CP-21a: the tax amount is base x rate ─────────────────────────────────────────────
+
+  @Test
+  public void aCreateWithAMismatchingTaxAmountSavesBaseTimesRate() throws Exception {
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAX, IMPORT_TAX_ID)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 1000)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT, 999);
+
+    assertNull(extension.handle(crud("POST", null, body)));
+    assertEquals(new BigDecimal("210.00"),
+        body.get(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
+  }
+
+  @Test
+  public void aCreateWithoutTaxAmountGetsBaseTimesRateRounded() throws Exception {
+    JSONObject body = newRow()
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAX, new JSONObject().put("id", IMPORT_TAX_ID))
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, "333.33");
+
+    assertNull(extension.handle(crud("POST", null, body)));
+    assertEquals(new BigDecimal("70.00"),
+        body.get(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
+  }
+
+  @Test
+  public void aCompensatoryRowKeepsTheAmountItWasSent() throws Exception {
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAX, COMPENSATORY_TAX_ID)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, -1000)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT, 0);
+
+    assertNull(extension.handle(crud("POST", null, body)));
+    assertEquals(0, body.get(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
+  }
+
+  @Test
+  public void anUpdateOfTheBaseRecomputesTheStoredRowAmount() throws Exception {
+    TaxRate importTax = OBDal.getInstance().get(TaxRate.class, IMPORT_TAX_ID);
+    when(taxRow.getTax()).thenReturn(importTax);
+    JSONObject body = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 500);
+
+    assertNull(extension.handle(crud("PATCH", TAX_ID, body)));
+    assertEquals(new BigDecimal("105.00"),
+        body.get(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
+  }
+
+  @Test
+  public void anUpdateOfTheAmountAloneIsBroughtBackToBaseTimesRate() throws Exception {
+    TaxRate importTax = OBDal.getInstance().get(TaxRate.class, IMPORT_TAX_ID);
+    when(taxRow.getTax()).thenReturn(importTax);
+    when(taxRow.getTaxableAmount()).thenReturn(new BigDecimal("1000"));
+    JSONObject body = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT, 999);
+
+    assertNull(extension.handle(crud("PATCH", TAX_ID, body)));
+    assertEquals(new BigDecimal("210.00"),
+        body.get(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
+  }
+
+  @Test
+  public void theTaxAmountIsGovernedOnACreateThatNamesTaxAndBase() throws Exception {
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAX, IMPORT_TAX_ID)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 1000)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT, 210);
+
+    assertTrue(extension.governedCreateFields(crud("POST", null, body))
+        .contains(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
+    assertTrue(extension.governedCreateFields(crud("POST", null, newRow())).isEmpty());
   }
 }
