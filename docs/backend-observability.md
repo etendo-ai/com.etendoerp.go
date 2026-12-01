@@ -295,6 +295,8 @@ the Mixpanel sink*), so a duplicate submission is dropped by Mixpanel; there is 
 | `types_source` | per flag `explicit` (caller sent it), `inherited` (taken from the category — flag on only), `default` (neither: AD/mandatory defaults `IsCustomer=Y`, `IsVendor=N`; always the case for an omitted flag while the flag is off, and with it on when the category defines no type); `mixed` when the two flags differ |
 | `channel` | see below |
 | `flag_enabled` | `contact-category-type` as evaluated for this write |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`, the rule of *Accounting Calendar KPIs*), read on the sender thread with its own pool connection, never in the request's transaction |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread before the send is deferred |
 
 `backend_contact_type_changed` — an existing contact's `IsCustomer`/`IsVendor` actually changed
 (compared stored-before vs stored-after) and the write was committed. Not sent for a write that
@@ -308,7 +310,7 @@ leaves both unchanged, for a rejected write, nor for SQL data-fixes (they bypass
 | `days_since_created` | whole days between the contact's `Created` and now, computed in the backend |
 | `change_trigger` | `category_change` when the same write moved the contact to another category, else `checkbox` |
 | `change_origin` | `system` when the backend re-inherited the types from the new category (flag on, write carried neither flag), else `user` (the caller sent them — the Contacts form sends its overwritten checkboxes on a category change, so that case reads `category_change` + `user`) |
-| `channel`, `flag_enabled` | as above |
+| `channel`, `flag_enabled`, `internal`, common identity | as above |
 
 `channel` is what the server can actually tell apart (`NeoWriteChannel`): `rest` (single
 `/sws/neo` write — the SPA form and any other REST client are indistinguishable), `mcp` (MCP tool
@@ -317,6 +319,10 @@ included, not distinguishable from each other), `mcp_batch` (`etendo_batch`, syn
 UI from document vs OCR apart would need a client-sent marker; none exists today.
 
 Contacts created outside NEO CRUD (demo-data transfer, onboarding sample data) emit nothing.
+
+**KPI scope (ETP-6365 criterion).** The contact-category KPIs count only productive tenants and
+leave internal ones out: filter `tenant_type = productive` and `internal != true`. `internal` is
+sent since this change (ETP-5791); earlier events do not carry it.
 
 ## Accounting Calendar KPIs (ETP-6230)
 
