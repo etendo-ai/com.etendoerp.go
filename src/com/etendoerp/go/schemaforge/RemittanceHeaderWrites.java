@@ -436,7 +436,7 @@ final class RemittanceHeaderWrites {
   }
 
   /**
-   * A new or changed due date (the charge / credit date) cannot be earlier than today, the
+   * A new or changed due date (the expected date) cannot be earlier than today, the
    * server's calendar day in the JVM default time zone ({@link RemittanceHeaderHandler#today()}).
    * Checked only when the body carries {@code dueDate} and, on update, only when it differs from
    * the stored day, so a remittance whose stored date is already in the past stays editable in its

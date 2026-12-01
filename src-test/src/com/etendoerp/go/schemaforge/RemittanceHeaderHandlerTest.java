@@ -1545,9 +1545,9 @@ class RemittanceHeaderHandlerTest {
   @Test
   void thePastDueDateRefusalIsWordedInTheRequestLanguage() throws Exception {
     String[][] expected = {
-        { "es_ES", "La fecha de cargo/abono no puede ser anterior a hoy." },
-        { "es_AR", "La fecha de cargo/abono no puede ser anterior a hoy." },
-        { "en_US", "The charge / credit date cannot be earlier than today." }, };
+        { "es_ES", "La fecha esperada no puede ser anterior a hoy." },
+        { "es_AR", "La fecha esperada no puede ser anterior a hoy." },
+        { "en_US", "The expected date cannot be earlier than today." }, };
     for (String[] row : expected) {
       try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoLanguage> language =
           mockStatic(com.etendoerp.go.schemaforge.util.NeoLanguage.class)) {
