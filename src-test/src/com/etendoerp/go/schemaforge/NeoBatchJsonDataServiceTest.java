@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -252,6 +253,63 @@ class NeoBatchJsonDataServiceTest {
   }
 
   @Test
+  @DisplayName("a delete inside a batch flushes into the batch's transaction instead of committing")
+  void batchDeleteJoinsTheCallerTransaction() throws Exception {
+    Session session = mock(Session.class);
+    when(dal.getSession()).thenReturn(session);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      BatchService.beginCallerOwnedTransaction();
+      try {
+        JSONObject result = new JSONObject(service.remove(params()));
+
+        assertEquals(JsonConstants.RPCREQUEST_STATUS_SUCCESS, result
+            .getJSONObject(JsonConstants.RESPONSE_RESPONSE).getInt(JsonConstants.RESPONSE_STATUS));
+      } finally {
+        BatchService.endCallerOwnedTransaction();
+      }
+      verify(dal, never()).commitAndClose();
+      InOrder order = inOrder(dal, session);
+      order.verify(dal).flush();
+      order.verify(session).clear();
+      order.verify(dal).remove(bob);
+      order.verify(dal).flush();
+    }
+  }
+
+  @Test
+  @DisplayName("a referenced row deleted inside a batch is refused 409 by its own operation")
+  void batchDeleteOfAReferencedRowIsRecordInUse() throws Exception {
+    // The FK check fires when the delete is flushed, the second flush of the operation.
+    doNothing().doThrow(new GenericJDBCException("could not execute statement",
+        new SQLException("ERROR: is still referenced from table \"c_orderline\"", "23503")))
+        .when(dal).flush();
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      BatchService.beginCallerOwnedTransaction();
+      JSONObject result;
+      try {
+        result = new JSONObject(service.remove(params()));
+      } finally {
+        BatchService.endCallerOwnedTransaction();
+      }
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertNotNull(classification);
+      assertEquals(409, classification.getInt("status"));
+      assertEquals(NeoErrorClassifier.CODE_RECORD_IN_USE, classification.getString("code"));
+      verify(dal, never()).commitAndClose();
+    }
+  }
+
+  @Test
   @DisplayName("a deferred trigger refusing the commit of a single write is still classified")
   void commitTimeRefusalIsClassified() throws Exception {
     doThrow(new GenericJDBCException("could not commit",
@@ -274,6 +332,79 @@ class NeoBatchJsonDataServiceTest {
       JSONObject classification = NeoErrorResponses.classificationOf(
           result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
       assertEquals(NeoErrorClassifier.CODE_BUSINESS_RULE, classification.getString("code"));
+    }
+  }
+
+  /**
+   * ETP-6247: a row the save itself removed (the etabam observer orphan-deleted a contact's bank
+   * account through its partner's bag) is no longer in the database when the write re-reads it.
+   * Core dereferenced the missing object and failed with a NullPointerException, answered as an
+   * unexplained 500; it is now a keyed 422 worded from the catalog, answered through the same
+   * failure path (and so the same rollback) as any other failed write, without committing.
+   */
+  @Test
+  @DisplayName("a saved row the save removed is a keyed refusal, not a NullPointerException")
+  void savedRowRemovedBySaveIsAKeyedRefusal() throws Exception {
+    when(dal.get("Order", "A")).thenReturn(null);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.getAdditionalProperties(any())).thenReturn(Collections.emptyList());
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(new org.openbravo.erpCommon.utility.OBError());
+
+      JSONObject result = new JSONObject(service.update(params(), "{\"data\":{\"id\":\"A\"}}"));
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertNotNull(classification);
+      assertEquals(422, classification.getInt("status"));
+      assertEquals(NeoErrorClassifier.CODE_BUSINESS_RULE, classification.getString("code"));
+      assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
+          classification.getJSONArray("messageKeys").getString(0));
+      // No request language in a unit test: the English catalog words it, never the generic text.
+      assertEquals("The record could not be saved: a system process removed it while saving it.",
+          classification.getString("message"));
+      verify(dal, never()).commitAndClose();
+      verify(service, never()).doPostAction(any(), anyString(), any(), anyString());
+    }
+  }
+
+  @Test
+  @DisplayName("a saved row the save removed inside a batch is the same keyed refusal, not committed")
+  void savedRowRemovedInsideABatchIsAKeyedRefusal() throws Exception {
+    when(dal.get("Order", "A")).thenReturn(null);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(new org.openbravo.erpCommon.utility.OBError());
+      BatchService.beginCallerOwnedTransaction();
+      JSONObject result;
+      try {
+        result = new JSONObject(service.update(params(), "{\"data\":{\"id\":\"A\"}}"));
+      } finally {
+        BatchService.endCallerOwnedTransaction();
+      }
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertEquals(422, classification.getInt("status"));
+      assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
+          classification.getJSONArray("messageKeys").getString(0));
+      verify(dal, never()).commitAndClose();
     }
   }
 }

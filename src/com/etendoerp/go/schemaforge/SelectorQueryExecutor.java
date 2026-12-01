@@ -32,6 +32,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.base.structure.IdentifierProvider;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import com.etendoerp.go.schemaforge.selector.meta.RichFieldMeta;
@@ -46,6 +47,8 @@ final class SelectorQueryExecutor {
 
   private static final Logger log = LogManager.getLogger(SelectorQueryExecutor.class);
   static final String PARAM_SEARCH = "search";
+  /** Companion of {@link #PARAM_SEARCH}: the ASCII-upper / non-ASCII-wildcard form, see {@link SelectorOrgFilter#searchLoosePattern}. */
+  static final String PARAM_SEARCH_LOOSE = "searchLoose";
   static final String ORDER_BY = " ORDER BY ";
   private static final String PARAM_SEARCH_LANG = "searchLang";
   private static final String FIELD_LABEL = "label";
@@ -95,8 +98,9 @@ final class SelectorQueryExecutor {
     @SuppressWarnings("unchecked")
     Set<String> searchMatchIds = extraFilterParams != null
         ? (Set<String>) extraFilterParams.get(PARAM_SEARCH_MATCH_IDS) : null;
-    Map<String, Object> safeExtraParams = withoutKey(withoutKey(extraFilterParams, PARAM_LANGUAGE),
-        PARAM_SEARCH_MATCH_IDS);
+    SelectorQueryBuilder.HqlWithParams orgOrder = OrgPreference.orgPreferenceOrder(meta, "e", extraFilterParams);
+    Map<String, Object> safeExtraParams = withoutKey(withoutKey(withoutKey(extraFilterParams,
+        PARAM_LANGUAGE), PARAM_SEARCH_MATCH_IDS), OrgPreference.PARAM_PREFER_ORG);
 
     StringBuilder hql = new StringBuilder();
     Map<String, Object> queryParams = new HashMap<>();
@@ -139,16 +143,19 @@ final class SelectorQueryExecutor {
     OBQuery<BaseOBObject> countQuery = OBDal.getInstance().createQuery(meta.entityName, whereStr);
     NeoSelectorExecutionHelper.bindNamedParameters(countQuery, queryParams);
     if (StringUtils.isNotBlank(search)) {
-      countQuery.setNamedParameter(PARAM_SEARCH, "%" + search.toLowerCase() + "%");
+      countQuery.setNamedParameter(PARAM_SEARCH, SelectorOrgFilter.searchPattern(search));
+      countQuery.setNamedParameter(PARAM_SEARCH_LOOSE, SelectorOrgFilter.searchLoosePattern(search));
     }
     int totalCount = countQuery.count();
 
     // ETP-5903 — the id breaks display ties so a row can never sit on two pages or on none.
-    String dataWhere = whereStr + " ORDER BY e." + meta.displayProperty + ", e.id";
+    String dataWhere = whereStr + OrgPreference.orderBy(orgOrder, "e", meta.displayProperty);
     OBQuery<BaseOBObject> dataQuery = OBDal.getInstance().createQuery(meta.entityName, dataWhere);
     NeoSelectorExecutionHelper.bindNamedParameters(dataQuery, queryParams);
+    OrgPreference.bindOrgOrder(dataQuery, orgOrder);
     if (StringUtils.isNotBlank(search)) {
-      dataQuery.setNamedParameter(PARAM_SEARCH, "%" + search.toLowerCase() + "%");
+      dataQuery.setNamedParameter(PARAM_SEARCH, SelectorOrgFilter.searchPattern(search));
+      dataQuery.setNamedParameter(PARAM_SEARCH_LOOSE, SelectorOrgFilter.searchLoosePattern(search));
     }
     dataQuery.setMaxResult(limit);
     dataQuery.setFirstResult(offset);
@@ -169,6 +176,10 @@ final class SelectorQueryExecutor {
       throws Exception {
     JSONArray items = new JSONArray();
     final boolean hasDottedDisplay = meta.displayProperty != null && meta.displayProperty.contains(".");
+    if (!hasDottedDisplay) {
+      // a dotted display only falls back to the identifier, so preloading would add loads
+      IdentifierProvider.getInstance().preloadTranslations(rows);
+    }
     for (BaseOBObject bob : rows) {
       JSONObject item = new JSONObject();
       item.put("id", SelectorRowMapper.normalizeEntityId(bob.getId().toString()));
@@ -187,6 +198,8 @@ final class SelectorQueryExecutor {
       String search, int limit, int offset, String validationFilter,
       String contextOrganizationId, Map<String, Object> extraFilterParams) throws Exception {
 
+    SelectorQueryBuilder.HqlWithParams orgOrder = OrgPreference.orgPreferenceOrder(meta, "e", extraFilterParams);
+    extraFilterParams = withoutKey(extraFilterParams, OrgPreference.PARAM_PREFER_ORG);
     if (meta.isCustomQuery && StringUtils.isNotBlank(meta.customHql)) {
       return executeCustomHqlQuery(meta, search, limit, offset, validationFilter,
           contextOrganizationId, extraFilterParams);
@@ -215,18 +228,20 @@ final class SelectorQueryExecutor {
     NeoSelectorExecutionHelper.bindNamedParameters(countQuery, whereClause.getParams());
     NeoSelectorExecutionHelper.bindNamedParameters(countQuery, extraFilterParams);
     if (hasSearch) {
-      countQuery.setNamedParameter(PARAM_SEARCH, "%" + search.toLowerCase() + "%");
+      countQuery.setNamedParameter(PARAM_SEARCH, SelectorOrgFilter.searchPattern(search));
+      countQuery.setNamedParameter(PARAM_SEARCH_LOOSE, SelectorOrgFilter.searchLoosePattern(search));
     }
     int totalCount = countQuery.count();
 
     // ETP-5903 — the id breaks display ties so a row can never sit on two pages or on none.
-    String dataWhere = effectiveWhere + ORDER_BY + alias + "." + meta.displayProperty + ", " + alias
-        + ".id";
+    String dataWhere = effectiveWhere + OrgPreference.orderBy(orgOrder, alias, meta.displayProperty);
     OBQuery<BaseOBObject> dataQuery = OBDal.getInstance().createQuery(meta.entityName, dataWhere);
     NeoSelectorExecutionHelper.bindNamedParameters(dataQuery, whereClause.getParams());
+    OrgPreference.bindOrgOrder(dataQuery, orgOrder);
     NeoSelectorExecutionHelper.bindNamedParameters(dataQuery, extraFilterParams);
     if (hasSearch) {
-      dataQuery.setNamedParameter(PARAM_SEARCH, "%" + search.toLowerCase() + "%");
+      dataQuery.setNamedParameter(PARAM_SEARCH, SelectorOrgFilter.searchPattern(search));
+      dataQuery.setNamedParameter(PARAM_SEARCH_LOOSE, SelectorOrgFilter.searchLoosePattern(search));
     }
     dataQuery.setMaxResult(limit);
     dataQuery.setFirstResult(offset);
@@ -243,6 +258,7 @@ final class SelectorQueryExecutor {
   static JSONArray buildRichItems(List<BaseOBObject> rows, SelectorMeta meta)
       throws Exception {
     JSONArray items = new JSONArray();
+    preloadIdentifierTranslations(rows, meta.gridFields);
     for (BaseOBObject bob : rows) {
       JSONObject item = new JSONObject();
       item.put("id", resolveRichItemId(bob, meta));
@@ -339,7 +355,7 @@ final class SelectorQueryExecutor {
     if (extraFilterParams != null) {
       fromParams.putAll(extraFilterParams);
     }
-    String searchParam = hasSearch ? "%" + search.toLowerCase() + "%" : null;
+    String searchParam = hasSearch ? search : null;
 
     String displayOrder = alias + "." + meta.displayProperty;
     // Decided up front, with no query: no fallback on failure. A failing Hibernate query marks the
@@ -558,7 +574,8 @@ final class SelectorQueryExecutor {
       Map<String, Object> params, String searchParam) {
     NeoSelectorExecutionHelper.bindNamedParameters(query, params);
     if (searchParam != null) {
-      query.setParameter(PARAM_SEARCH, searchParam);
+      query.setParameter(PARAM_SEARCH, SelectorOrgFilter.searchPattern(searchParam));
+      query.setParameter(PARAM_SEARCH_LOOSE, SelectorOrgFilter.searchLoosePattern(searchParam));
     }
   }
 
@@ -696,20 +713,33 @@ final class SelectorQueryExecutor {
     return SelectorRowMapper.normalizeEntityId(bob.getId().toString());
   }
 
-  private static Object resolvePropertyValue(BaseOBObject bob, String propertyPath) {
-    try {
-      String[] parts = propertyPath.split("\\.");
-      Object current = bob;
-      for (String part : parts) {
-        if (current == null) {
-          return null;
-        }
-        if (current instanceof BaseOBObject) {
-          current = ((BaseOBObject) current).get(part);
-        } else {
-          return current;
+  /**
+   * ETP-6103 — looks up in one query per translation entity the translations that the labels of the
+   * page would otherwise look up one row at a time: the rows' own identifiers and the objects their
+   * grid fields show. A grid path that cannot be walked is skipped here, as its cell shows null.
+   */
+  private static void preloadIdentifierTranslations(List<BaseOBObject> rows,
+      List<RichFieldMeta> gridFields) {
+    List<Object> objects = new ArrayList<>(rows);
+    for (BaseOBObject bob : rows) {
+      for (RichFieldMeta fieldMeta : gridFields) {
+        try {
+          Object leaf = resolvePath(bob, fieldMeta.property);
+          if (leaf instanceof BaseOBObject) {
+            objects.add(leaf);
+          }
+        } catch (Exception e) {
+          log.debug("Could not resolve property {} on {}: {}",
+              fieldMeta.property, bob.getId(), e.getMessage());
         }
       }
+    }
+    IdentifierProvider.getInstance().preloadTranslations(objects);
+  }
+
+  private static Object resolvePropertyValue(BaseOBObject bob, String propertyPath) {
+    try {
+      Object current = resolvePath(bob, propertyPath);
       if (current instanceof BaseOBObject) {
         return ((BaseOBObject) current).getIdentifier();
       }
@@ -719,6 +749,18 @@ final class SelectorQueryExecutor {
           propertyPath, bob.getId(), e.getMessage());
       return null;
     }
+  }
+
+  /** Walks a dotted path, stopping at the first null or non-object hop. */
+  private static Object resolvePath(BaseOBObject bob, String propertyPath) {
+    Object current = bob;
+    for (String part : propertyPath.split("\\.")) {
+      if (!(current instanceof BaseOBObject)) {
+        return current;
+      }
+      current = ((BaseOBObject) current).get(part);
+    }
+    return current;
   }
 
   /**

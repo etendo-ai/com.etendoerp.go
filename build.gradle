@@ -67,20 +67,55 @@ sourceSets {
 ext.ddJavaAgentVersion = '1.66.0'
 
 dependencies {
-    implementation('com.etendoerp:openapi:[3.0.0,)')
-    implementation('com.etendoerp:webhookevents:[3.0.0,)')
-    implementation('com.etendoerp:copilot.extensions:[4.0.0,)')
+    implementation('com.etendoerp:openapi:3.2.0')
+    implementation('com.etendoerp:webhookevents:3.1.0')
+    implementation('com.etendoerp:copilot.extensions:4.4.0')
     implementation('com.etendoerp:copilot.toolpack:[3.3.0,)')
     implementation('com.etendoerp:db.extended:[1.3.7,)')
-    implementation('com.etendoerp:localization.spain.extensions:[4.0.0,)')
+    implementation('com.etendoerp:localization.spain.extensions:4.5.1')
     implementation('com.etendoerp:bulk.posting.es_es:1.4.0')
     implementation('com.etendoerp:bulk.posting:3.0.0')
-    implementation('com.etendoerp:psd2.bank.integration:[2.0.0,)')
+    // ETP-6463 — 2.3.1 is the first PSD2 release whose BankIntegrationUrlUtils.buildBaseUrl() adds
+    // context.name only when context.url does not already end with it (Issue #151). PisPaymentBridge
+    // relies on it for the PIS return URL fallback and no longer collapses a repeated context path
+    // itself, so an older PSD2 would send the bank to /etendo/etendo/sws/pis-return again.
+    // Declared only here, with no AD_MODULE_DEPENDENCY row (as the SII and Verifactu extensions).
+    implementation('com.etendoerp:psd2.bank.integration:[2.3.1,)')
     implementation('io.modelcontextprotocol.sdk:mcp:1.1.1')
-    implementation('com.etendoerp:docker:[3.0.0,)')
-    implementation('com.etendoerp:accounting.dimensions.assets:[3.0.0,)')
-    implementation('com.etendoerp:accounting.dimensions.assets.template:[3.0.0,)')
-    implementation('com.etendoerp:payment.removal:[3.0.0,)')
+    implementation('com.etendoerp:docker:3.3.0')
+    implementation('com.etendoerp:accounting.dimensions.assets:3.2.0')
+    implementation('com.etendoerp:accounting.dimensions.assets.template:3.2.0')
+    implementation('com.etendoerp:payment.removal:3.2.0')
+    // ETP-6148 — SEPA remittances. com.etendoerp.go points ETGO_SF_* rows at the Classic Remittance
+    // window, reads and filters by REM_REMITTANCE.REMITTANCE_STATUS (added and maintained by the
+    // remittance module itself, ETP-6148) and reads the OBSEPAD mandate columns of C_BPARTNER.
+    // ETP-6247 — the floor is 5.2.1: up to 5.2.0 REMSelectInvoicesAndOrders.getScheduleDetailList
+    // did not skip the schedule details already linked to a payment, so the part of an invoice
+    // already in a confirmed remittance could be remitted again (CP-16; fixed in REM 5.2.1,
+    // ETP-5827). GO also guards it on its own (RemittanceTakenDetailsGuard.refuse), so an older
+    // REM never double-remits, but 5.2.1 is the version GO is tested against.
+    // com.etendoerp.automated.remittance must not pin an older REM either (it must require 5.2.1 or
+    // later, never an exact 5.2.0), or the resolution conflicts with this floor.
+    // ETP-6247 (CP-8) — the dependency is ALSO declared in the AD (AD_MODULE_DEPENDENCY, row
+    // org.openbravo.module.remittance): GO now adds two stored computed columns to REM_REMITTANCE
+    // (EM_Etgo_Line_Count, EM_Etgo_Total_Amt) that read REM_REMITTANCELINE, and the
+    // stored-computed-column engine refuses a dependency on a table of an undeclared module. This
+    // replaces the earlier decision of a Gradle-only dependency for the remittance module; every
+    // build that installs com.etendoerp.go must install it.
+    implementation('org.openbravo:module.remittance:[5.2.1,)')
+    implementation('org.openbravo:sepa.iso20022:[2.0.0,)')
+    implementation('org.openbravo:sepa.iso20022.coredirectdebit.customertobank:[2.0.0,)')
+    // ETP-6247 — «Confirmar» writes the payment remittance's file with Classic's pain.001.001.09
+    // generator (CreditTransfer), named by class on the provisioned SCT remittance type.
+    implementation('org.openbravo:sepa.iso20022.credittransfer.customertobank:[2.0.0,)')
+    // ETP-6148 — the remittance spec's ETGO_SF_FIELD rows reference columns of the automated
+    // remittance module (REM_Remittance.EM_Etar_Automaticprocess,
+    // REM_RemittanceLine_Cancel.EM_Etar_ReturnReceipt),
+    // and the automated-remittance work (returns and settlements) is planned on top of it. Without
+    // the module installed, update.database fails on ETGO_SF_FLD_COL_FK. Same Gradle-only pattern
+    // as the remittance module above: no AD_MODULE_DEPENDENCY row. It pins
+    // org.openbravo:module.remittance:5.2.0 exactly, which the range above resolves to.
+    implementation('com.etendoerp:automated.remittance:[3.2.0,)')
     implementation('com.google.api-client:google-api-client:2.8.1')
     // Feature flags: OpenFeature is the application-facing API. GoFeatureFlags.createProvider() is
     // the single registration point that chooses the control plane — Datadog when switched on and
@@ -252,6 +287,21 @@ rootProject.afterEvaluate { rootProj ->
 }
 
 /**
+ * ETP-6069 — how many JVMs {@code goTestUnit} runs side by side.
+ *
+ * <p>One by default, the serial run. Measured on 12 cores: 1 fork 341 s, 2 forks ~250 s, more
+ * forks no faster. Not worth it yet: with more than one fork, which classes share a JVM depends on
+ * scheduling, so a leak {@code StaticStateLeakListener} cannot repair (a failed static
+ * initializer, see {@code docs/test-jvm-isolation.md}) would turn into a CI failure nobody can
+ * reproduce. {@code -PgoTestUnitForks=N} runs N forks, for a local run or once those leaks are
+ * fixed at their source.</p>
+ */
+def goTestUnitForks = { rootProj ->
+    def requested = rootProj.findProperty('goTestUnitForks')
+    return requested == null ? 1 : Math.max(1, requested.toString().toInteger())
+}
+
+/**
  * ETP-5695 — {@code goTestUnit}: the database-free half of this module's Java suite.
  *
  * <p>The module's test classes split cleanly in two. A few dozen reach {@code OBBaseTest} or
@@ -316,8 +366,8 @@ rootProject.afterEvaluate { rootProj ->
         t.maxHeapSize = rootTest.maxHeapSize
         t.workingDir = rootTest.workingDir
         t.environment(rootTest.environment)
-        t.maxParallelForks = rootTest.maxParallelForks
         t.forkEvery = rootTest.forkEvery
+        t.maxParallelForks = goTestUnitForks(rootProj)
     }
 
     // goTestUnit's own coverage, read by scripts/check-diff-coverage.py. jacocoRootReport merges

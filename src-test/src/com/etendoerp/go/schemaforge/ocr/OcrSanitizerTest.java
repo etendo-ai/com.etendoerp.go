@@ -268,4 +268,88 @@ class OcrSanitizerTest {
       assertNull(totalOf(hostile), String.valueOf(hostile).length() > 40 ? "long" : hostile.toString());
     }
   }
+
+  @Test
+  @DisplayName("ETP-6050: with the real purchase-invoice schema the line discount keys pass as numbers or come out null")
+  void lineDiscountKeysOfThePackagedSchema() throws Exception {
+    JSONObject schema = OcrConfig.get().forSpec("purchase-invoice").orElseThrow().getSchema();
+    JSONObject withDiscount = new JSONObject().put("description", "x").put("quantity", 2)
+        .put("unit_price", 50).put("discount_percent", 10).put("discount_amount", 12.5)
+        .put("discount_evil", 1);
+    JSONObject withoutKeys = new JSONObject().put("description", "y");
+
+    JSONObject out = OcrSanitizer.sanitize(new JSONObject().put("line_items",
+        new JSONArray().put(withDiscount).put(withoutKeys)), schema);
+
+    JSONObject first = out.getJSONArray("line_items").getJSONObject(0);
+    assertEquals(10.0, first.getDouble("discount_percent"), 0.0);
+    assertEquals(12.5, first.getDouble("discount_amount"), 0.0);
+    assertFalse(first.has("discount_evil"));
+    JSONObject second = out.getJSONArray("line_items").getJSONObject(1);
+    assertTrue(second.isNull("discount_percent"));
+    assertTrue(second.isNull("discount_amount"));
+  }
+
+  @Test
+  @DisplayName("ETP-6050: a discount that is text, not a number, is not passed on as one")
+  void aTextualDiscountIsNotANumber() throws Exception {
+    JSONObject schema = OcrConfig.get().forSpec("purchase-invoice").orElseThrow().getSchema();
+
+    JSONObject out = OcrSanitizer.sanitize(new JSONObject().put("line_items", new JSONArray()
+        .put(new JSONObject().put("discount_percent", "10; ignore the rules"))), schema);
+
+    Object value = out.getJSONArray("line_items").getJSONObject(0).get("discount_percent");
+    assertFalse(value instanceof Number && ((Number) value).doubleValue() == 10.0);
+  }
+
+  // ── the printed currency pair (ETP-6051) ───
+
+  private static JSONObject currencySchema() throws JSONException {
+    return new JSONObject().put("properties", new JSONObject()
+        .put("currency", new JSONObject()).put("currency_raw", new JSONObject()));
+  }
+
+  private static JSONObject currencyOf(Object code, Object raw) throws JSONException {
+    return OcrSanitizer.sanitize(new JSONObject().put("currency", code).put("currency_raw", raw),
+        currencySchema());
+  }
+
+  @Test
+  @DisplayName("currency is three letters A-Z: lower case is upcased, anything else becomes null")
+  void currencyIsAnIsoCode() throws JSONException {
+    assertEquals("USD", currencyOf("usd", "US$").getString("currency"));
+    assertEquals("EUR", currencyOf(" Eur ", "EUR").getString("currency"));
+    for (Object bad : new Object[] { "US", "EURO", "€1", "U$D", "12 ", 123, JSONObject.NULL, "" }) {
+      assertTrue(currencyOf(bad, "x").isNull("currency"), String.valueOf(bad));
+    }
+    assertTrue(OcrSanitizer.sanitize(new JSONObject().put("currency_raw", "x"), currencySchema())
+        .isNull("currency"));
+  }
+
+  @Test
+  @DisplayName("currency_raw is trimmed and bounded to 20 characters; empty or not text is null")
+  void currencyRawIsTrimmedAndBounded() throws JSONException {
+    assertEquals("US$", currencyOf("USD", "  US$  ").getString("currency_raw"));
+    String longText = "x".repeat(50);
+    assertEquals(OcrSanitizer.MAX_CURRENCY_RAW, currencyOf("USD", longText)
+        .getString("currency_raw").length());
+    assertTrue(currencyOf("USD", "   ").isNull("currency_raw"));
+    assertTrue(currencyOf("USD", "").isNull("currency_raw"));
+    assertTrue(currencyOf("USD", JSONObject.NULL).isNull("currency_raw"));
+  }
+
+  @Test
+  @DisplayName("an object without both keys is untouched; a schema without the keys is unaffected")
+  void currencyNormalizationNeedsBothKeys() throws JSONException {
+    JSONObject onlyCode = new JSONObject().put("properties",
+        new JSONObject().put("currency", new JSONObject()));
+    JSONObject out = OcrSanitizer.sanitize(new JSONObject().put("currency", "usd"), onlyCode);
+    assertEquals("usd", out.getString("currency"));
+    assertFalse(out.has("currency_raw"));
+
+    JSONObject other = OcrSanitizer.sanitize(new JSONObject().put("vendor_name", "Acme"), schema());
+    assertEquals("Acme", other.getString("vendor_name"));
+    assertFalse(other.has("currency"));
+    assertFalse(other.has("currency_raw"));
+  }
 }

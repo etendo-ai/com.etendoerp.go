@@ -2111,18 +2111,24 @@ public class CreatePurchaseInvoiceHandlerTest {
   }
 
   /**
-   * ETP-5840, table-driven: an invoice generated from a purchase order in a foreign currency
-   * WITHOUT a rate is refused before completing — 422 {@code exchange_rate_missing_on_complete} with
-   * its identity, the generation rolled back, the completion never run. With a rate it completes as
-   * before; the goods-receipt route is not checked. The organization currency is {@code eur}.
+   * ETP-5840, table-driven: an invoice generated from a purchase order or (ETP-6365) goods
+   * receipts — one or several — in a foreign currency WITHOUT a rate is refused before completing —
+   * 422 {@code exchange_rate_missing_on_complete} with its identity, the generation rolled back, the
+   * completion never run. With a rate it completes as before. Every receipt route first stores the
+   * invoice's own rate ({@code propagateOrderRateToInvoice}). The organization currency is
+   * {@code eur}.
    */
   @Test
   public void handleCreate_foreignInvoiceWithoutRate_isRefusedAndRolledBack() throws Exception {
     Object[][] cases = {
-        // name, spec, rate, expected status
-        { "purchase order, no rate", "purchase-order", null, 422 },
-        { "purchase order, with rate", "purchase-order", new BigDecimal("1.1"), 201 },
-        { "goods receipt is not checked", "goods-receipt", null, 201 },
+        // name, spec, rate, expected status, receiptIds (receipt routes only)
+        { "purchase order, no rate", "purchase-order", null, 422, null },
+        { "purchase order, with rate", "purchase-order", new BigDecimal("1.1"), 201, null },
+        { "one receipt, no rate", "goods-receipt", null, 422, null },
+        { "one receipt, with rate", "goods-receipt", new BigDecimal("1.1"), 201, null },
+        { "several receipts, no rate", "goods-receipt", null, 422, List.of("src-1", "src-2") },
+        { "several receipts, with rate", "goods-receipt", new BigDecimal("1.1"), 201,
+            List.of("src-1", "src-2") },
     };
     for (Object[] c : cases) {
       String name = (String) c[0];
@@ -2153,10 +2159,15 @@ public class CreatePurchaseInvoiceHandlerTest {
         when(dal.get(eq(Invoice.class), eq("ap-inv-fx"))).thenReturn(completed);
 
         CreatePurchaseInvoiceHandler handler;
+        RoutingHandler routing = null;
+        JSONObject body = null;
         if ("goods-receipt".equals(c[1])) {
-          RoutingHandler routing = new RoutingHandler();
+          routing = new RoutingHandler();
           routing.invoiceToReturn = created;
           handler = routing;
+          if (c[4] != null) {
+            body = new JSONObject().put("receiptIds", new JSONArray((List<?>) c[4]));
+          }
         } else {
           CompletingHandler completing = new CompletingHandler();
           completing.createdInvoice = created;
@@ -2167,9 +2178,14 @@ public class CreatePurchaseInvoiceHandlerTest {
           NeoResponse response = handler.handle(NeoContext.builder()
               .endpointType(NeoEndpointType.ACTION).httpMethod("POST")
               .fieldName("createPurchaseInvoice").specName((String) c[1]).recordId("src-1")
-              .build());
+              .requestBody(body).build());
 
           assertEquals(name, c[3], response.getHttpStatus());
+          if (routing != null) {
+            assertSame(name + ": the receipt route must store the invoice's own rate", created,
+                routing.rateOf);
+            assertEquals(name, c[4] == null, routing.receivedMultiReceiptIds.isEmpty());
+          }
           if ((Integer) c[3] == 422) {
             JSONObject error = response.getBody().getJSONObject("error");
             assertEquals(name, DocumentRateMessages.CODE_MISSING_ON_COMPLETE,
@@ -2501,6 +2517,9 @@ public class CreatePurchaseInvoiceHandlerTest {
     assertEquals(1, data.length());
     assertEquals("inv-l", data.getJSONObject(0).getString("id"));
     assertEquals("PINV-L", data.getJSONObject(0).getString("documentNo"));
+    org.junit.Assert.assertFalse(
+        "the purchase rows are unchanged: no rectificative flag (ETP-6002 is sales only)",
+        data.getJSONObject(0).has("isRectificative"));
   }
 
   @Test
@@ -2762,6 +2781,19 @@ public class CreatePurchaseInvoiceHandlerTest {
     @Override
     protected void ensureDocumentNo(Invoice invoice) {
       // no-op: the real implementation resolves an AD sequence
+    }
+
+    /** The invoice whose own rate was stored (ETP-6365), or {@code null}. */
+    Invoice rateOf;
+
+    @Override
+    InvoiceFromOrderSupport getSupport() {
+      return new InvoiceFromOrderSupport() {
+        @Override
+        public void propagateOrderRateToInvoice(Order order, Invoice invoice) {
+          rateOf = invoice;
+        }
+      };
     }
   }
 
@@ -3500,6 +3532,97 @@ public class CreatePurchaseInvoiceHandlerTest {
       assertEquals(1, captor.getValue().length());
       assertEquals("rl-pending", captor.getValue().getJSONObject(0).getString("id"));
       assertEquals("2", captor.getValue().getJSONObject(0).getString("orderedQuantity"));
+    }
+  }
+
+  // ─── findAPInvoiceDocType never picks a corrective type (ETP-6179) ─────────
+
+  /** A ranked AP candidate list the client lookup answers, in the given order. */
+  @SuppressWarnings("unchecked")
+  private static void stubApCandidates(OBDal dal, List<DocumentType> candidates) {
+    when(dal.get(Client.class, "client-1")).thenReturn(mock(Client.class));
+    OBCriteria<DocumentType> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(DocumentType.class)).thenReturn(criteria);
+    when(criteria.add(any())).thenReturn(criteria);
+    when(criteria.addOrderBy(anyString(), anyBoolean())).thenReturn(criteria);
+    when(criteria.list()).thenReturn(candidates);
+  }
+
+  /**
+   * An ordinary purchase invoice was generated with a return or rectificative document type
+   * whenever one ranked first (the client's default "Factura rectificativa de proveedor", say),
+   * and was then booked as a correction of nothing. The first ordinary candidate wins.
+   */
+  @Test
+  public void findAPInvoiceDocTypeNeverPicksAReturnOrRectificativeType() {
+    RectificativeSupport.setColumnPresentForTests(true);
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      DocumentType rectificative = mock(DocumentType.class);
+      when(rectificative.isEtsgIsRectificative()).thenReturn(true);
+      DocumentType returnType = mock(DocumentType.class);
+      when(returnType.isReturn()).thenReturn(true);
+      DocumentType ordinary = mock(DocumentType.class);
+      stubApCandidates(dal, Arrays.asList(rectificative, returnType, ordinary));
+
+      assertSame(ordinary, new CreatePurchaseInvoiceHandler().findAPInvoiceDocType("client-1"));
+    } finally {
+      RectificativeSupport.setColumnPresentForTests(null);
+    }
+  }
+
+  /** When every AP candidate is corrective there is none to use, not a corrective fallback. */
+  @Test
+  public void findAPInvoiceDocTypeAnswersNoneWhenEveryCandidateIsCorrective() {
+    RectificativeSupport.setColumnPresentForTests(true);
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      DocumentType rectificative = mock(DocumentType.class);
+      when(rectificative.isEtsgIsRectificative()).thenReturn(true);
+      DocumentType returnType = mock(DocumentType.class);
+      when(returnType.isReturn()).thenReturn(true);
+      stubApCandidates(dal, Arrays.asList(rectificative, returnType));
+
+      assertNull(new CreatePurchaseInvoiceHandler().findAPInvoiceDocType("client-1"));
+    } finally {
+      RectificativeSupport.setColumnPresentForTests(null);
+    }
+  }
+
+  /**
+   * ETP-6179 review W2 repro: several receipts are invoiced through a receipt-built header that
+   * carries NO order (only the single-receipt route builds the header from the order), so the
+   * sifDefaults preview must not read the common order either.
+   */
+  @Test
+  public void sifPreviewTargetCarriesTheOrderOnlyForASingleReceipt() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<MultiDocumentInvoiceSupport> multiMock =
+             Mockito.mockStatic(MultiDocumentInvoiceSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = mock(Order.class);
+      ShipmentInOut first = mock(ShipmentInOut.class);
+      when(first.getSalesOrder()).thenReturn(order);
+      when(first.getOrganization()).thenReturn(mock(Organization.class));
+      when(dal.get(ShipmentInOut.class, "rc-1")).thenReturn(first);
+      multiMock.when(() -> MultiDocumentInvoiceSupport.loadAndValidateSameBusinessPartner(
+          any(), any(), any(), any())).thenReturn(List.of(first, first));
+      DocumentType docType = mock(DocumentType.class);
+      CreatePurchaseInvoiceHandler handler = Mockito.spy(new CreatePurchaseInvoiceHandler());
+      Mockito.doReturn(order).when(handler).resolveCommonOrder(any());
+      Mockito.doReturn(docType).when(handler).resolveAPInvoiceDocType(order);
+
+      InvoiceSifPreset.Target several = PurchaseInvoiceSifTarget.resolve(handler, "goods-receipt",
+          "rc-1", new JSONObject().put("receiptIds", new JSONArray().put("rc-1").put("rc-2")));
+      InvoiceSifPreset.Target single = PurchaseInvoiceSifTarget.resolve(handler, "goods-receipt",
+          "rc-1", new JSONObject());
+
+      assertNull("several receipts: the header carries no order", several.order());
+      assertSame(docType, several.docType());
+      assertSame("one receipt: the header carries the order", order, single.order());
     }
   }
 }

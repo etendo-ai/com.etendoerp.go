@@ -94,7 +94,12 @@ public class ToolRegistry {
 
     // Always add etendo_discover if user can read
     if (permissions.canRead) {
-      // etendo-ai#53: first, because it is the call an agent should make first.
+      // ETP-6236: evaluated once per listing; it decides etendo_routine and how_to's description.
+      boolean routines = McpRoutinesFlag.isEnabled();
+      // ETP-6421: the overview of this MCP. First, and named to be found by clients that show the
+      // model only tool names; see McpHowToTool.
+      tools.add(McpHowToTool.definition(routines));
+      // etendo-ai#53: the call an agent should make first about the session.
       tools.add(McpWhoamiToolDefinition.definition());
       tools.add(buildDiscoverTool());
       tools.add(buildDocsTool());
@@ -103,6 +108,11 @@ public class ToolRegistry {
       tools.add(buildWidgetTool());
       tools.add(buildVectorSearchTool());
       tools.add(buildFeedbackTool());
+      // ETP-6236: offered to every session that can read, behind its flag; each step asks its own
+      // scope.
+      if (routines) {
+        tools.add(McpRoutineTool.definition());
+      }
     }
 
     // Query all active specs
@@ -343,7 +353,9 @@ public class ToolRegistry {
     // Static tools (e.g. docs) are not tied to any spec
     if ("docs".equals(toolName) || McpConstants.TOOL_NEO_VECTOR_SEARCH.equals(toolName)
         || McpConstants.TOOL_NEO_FEEDBACK.equals(toolName)
-        || McpConstants.TOOL_NEO_WHOAMI.equals(toolName)) {
+        || McpConstants.TOOL_NEO_WHOAMI.equals(toolName)
+        || McpConstants.TOOL_NEO_HOW_TO.equals(toolName)
+        || McpConstants.TOOL_NEO_ROUTINE.equals(toolName)) {
       return null;
     }
     // IMP-53: etendo_discover's optional 'spec' narrows the catalog, it does not address a spec.
@@ -415,7 +427,7 @@ public class ToolRegistry {
 
   // ── Discovery tool ─────────────────────────────────────────────────────
 
-  private McpToolDefinition buildDiscoverTool() {
+  McpToolDefinition buildDiscoverTool() {
     Map<String, Object> props = new LinkedHashMap<>();
     // IMP-53: optional. The full catalog runs to tens of KB; an agent that already knows the spec
     // it needs pays only for that one.
@@ -433,9 +445,16 @@ public class ToolRegistry {
             + "Returns spec names, types, entities, and available HTTP methods. "
             + "Call it when you do not know which spec holds what the task needs, or which "
             + "entities a spec has; when you already know the spec, go straight to it. "
-            + "Pass spec to get only that spec's entities, parent links and actions. "
-            + "The answer is always complete, never paged: count is the number of specs returned. "
-            + "If your client shows it cut, call it again with spec for the one you need.",
+            + "Pass spec to get only that spec's entities, parent links and actions; the full "
+            + "catalog is large, and if your client shows it cut, call it again with spec for the "
+            + "one you need. "
+            + "Each window spec carries windowName, the window's name in the user's language, "
+            + "and windowUrl, its link in the app when the app has a public URL (it may not "
+            + "match a menu entry). The menu path is not provided: to tell the user where "
+            + "something is managed, use windowName and windowUrl, and do not infer window names "
+            + "or menu paths from Openbravo/Etendo Classic, because the Etendo Go menu is "
+            + "different. "
+            + "The answer is always complete, never paged: count is the number of specs returned.",
         schema);
   }
 
@@ -454,8 +473,9 @@ public class ToolRegistry {
         "docs",
         "Search the Etendo documentation (via Context7) "
             + "for a given topic and return the relevant documentation text inline. "
-            + "Use this to look up how-tos, concepts, and reference material before "
-            + "answering questions about Etendo.",
+            + "Use it for concepts and for this API's reference (topic 'mcp'). It is not the "
+            + "source for telling the user where a screen is: parts of it describe Etendo "
+            + "Classic, whose menus differ; use etendo_discover's windowName and windowUrl.",
         buildObjectSchema(props, List.of("topic")));
   }
 
@@ -747,6 +767,9 @@ public class ToolRegistry {
       case McpConstants.TOOL_NEO_DEFAULTS: definition = registry.buildDefaultsTool(List.of(), null); break;
       case McpConstants.TOOL_NEO_SCHEMA: definition = registry.buildSchemaTool(List.of()); break;
       case McpConstants.TOOL_NEO_DISCOVER: definition = registry.buildDiscoverTool(); break;
+      // ETP-5810: a mistyped root argument ('asyn:false') was dropped and the batch ran async,
+      // row by row, instead of as the one atomic transaction the agent asked for.
+      case McpConstants.TOOL_NEO_BATCH: definition = registry.buildBatchTool(); break;
       // ETP-5669: a top-level docAction was silently ignored and the call fell through to the
       // generic executor; the action's own parameters belong under 'parameters'.
       case McpConstants.TOOL_NEO_ACTION: definition = registry.buildActionTool(List.of()); break;
@@ -767,6 +790,9 @@ public class ToolRegistry {
         definition = McpOcrToolDefinitions.extract(List.of()); break;
       // etendo-ai#53: only includePermissions; anything else is refused.
       case McpConstants.TOOL_NEO_WHOAMI: definition = McpWhoamiToolDefinition.definition(); break;
+      // ETP-6421: no arguments; anything passed is refused.
+      case McpConstants.TOOL_NEO_HOW_TO: definition = McpHowToTool.definition(false); break;
+      case McpConstants.TOOL_NEO_ROUTINE: definition = McpRoutineTool.definition(); break;
       default: return Optional.empty();
     }
     Object props = definition.getInputSchema().get(McpConstants.KEY_PROPERTIES);
@@ -905,16 +931,18 @@ public class ToolRegistry {
             + "`data` ({\"data\": {…}}), like etendo_get. "
             + "Creating a child/line record? Pass parentId with the parent's id — without it the "
             + "server cannot derive the values it inherits from the parent. "
-            + "Recommended: call etendo_defaults first to get the initial/base set of field values "
-            + "for this record type, then build the fields object by overriding only the values "
-            + "the user actually wants to change on top of that base — instead of asking the "
-            + "user for every field or guessing values that already have a sensible default "
-            + "(document number, dates, prices, etc.). Send back only what the user chose or what "
-            + "you need on the record: a value you send is deliberate, and it is protected from "
-            + "the callouts that would otherwise derive it from this record's real context — a "
-            + "generic default echoed back can pin the wrong one (etendo_defaults resolves before "
-            + "there is a business partner). Any field where that happened comes back in "
-            + "\"supersededDefaults\" with the value the callout had resolved. "
+            + "A field that points to another record takes that record's name as well as its id "
+            + "(e.g. businessPartner: \"Acme Corp\", taxCategory: \"IVA 21%\"): the server looks "
+            + "it up, answers with the candidates when several match and says so when none does, "
+            + "so there is no need to look ids up first. Send only what the user asked for and the "
+            + "fields the entity requires: the server fills every other value that has a default "
+            + "(document number, dates, prices, etc.), so etendo_defaults is optional — call it "
+            + "only to show the user the values a record would start with. A value you send is "
+            + "deliberate, and it is protected from the callouts that would otherwise derive it "
+            + "from this record's real context — a generic default echoed back can pin the wrong "
+            + "one (etendo_defaults resolves before there is a business partner). Any field where "
+            + "that happened comes back in \"supersededDefaults\" with the value the callout had "
+            + "resolved. "
             + "Dates must be ISO-8601: 'YYYY-MM-DD' for date fields and "
             + "'YYYY-MM-DDTHH:MM:SS' for datetime fields. No other format is supported. "
             + unknownFieldsNote

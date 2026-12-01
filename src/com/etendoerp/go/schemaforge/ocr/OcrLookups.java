@@ -18,7 +18,10 @@
 package com.etendoerp.go.schemaforge.ocr;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -64,6 +67,171 @@ public interface OcrLookups {
      */
     public String name() {
       return name;
+    }
+  }
+
+  /** What the review panel shows of a vendor next to its name (ETP-6050). */
+  final class VendorDetails {
+    private final String name;
+    private final String taxId;
+    private final String city;
+
+    /**
+     * Describes a vendor for display.
+     *
+     * @param name  the partner name
+     * @param taxId the tax id as stored, may be empty
+     * @param city  the city of its first address, empty when it has none
+     */
+    public VendorDetails(String name, String taxId, String city) {
+      this.name = name;
+      this.taxId = taxId;
+      this.city = city;
+    }
+
+    /**
+     * Returns the name.
+     *
+     * @return the partner name
+     */
+    public String name() {
+      return name;
+    }
+
+    /**
+     * Returns the tax id.
+     *
+     * @return the tax id as stored, may be empty
+     */
+    public String taxId() {
+      return taxId;
+    }
+
+    /**
+     * Returns the city.
+     *
+     * @return the city of its first address, empty when it has none
+     */
+    public String city() {
+      return city;
+    }
+  }
+
+  /** What the review panel shows of a product next to its name (ETP-6050). */
+  final class ProductDetails {
+    private final String name;
+    private final String searchKey;
+    private final String category;
+    private final String uom;
+
+    /**
+     * Describes a product for display.
+     *
+     * @param name      the product name
+     * @param searchKey the product search key (its code)
+     * @param category  the product category name, empty when none
+     * @param uom       the unit of measure name, empty when none
+     */
+    public ProductDetails(String name, String searchKey, String category, String uom) {
+      this.name = name;
+      this.searchKey = searchKey;
+      this.category = category;
+      this.uom = uom;
+    }
+
+    /**
+     * Returns the name.
+     *
+     * @return the product name
+     */
+    public String name() {
+      return name;
+    }
+
+    /**
+     * Returns the search key.
+     *
+     * @return the product code
+     */
+    public String searchKey() {
+      return searchKey;
+    }
+
+    /**
+     * Returns the category.
+     *
+     * @return the category name, empty when none
+     */
+    public String category() {
+      return category;
+    }
+
+    /**
+     * Returns the unit of measure.
+     *
+     * @return the unit name, empty when none
+     */
+    public String uom() {
+      return uom;
+    }
+  }
+
+  /** The currency a document is expressed in, with the decimals its amounts are rounded to. */
+  final class DocCurrency {
+    private final String id;
+    private final String isoCode;
+    private final String symbol;
+    private final int scale;
+
+    /**
+     * Describes a currency.
+     *
+     * @param id      the currency id
+     * @param isoCode the ISO code
+     * @param symbol  the symbol, may be {@code null}
+     * @param scale   the standard precision ({@code C_Currency.StdPrecision})
+     */
+    public DocCurrency(String id, String isoCode, String symbol, int scale) {
+      this.id = id;
+      this.isoCode = isoCode;
+      this.symbol = symbol;
+      this.scale = scale;
+    }
+
+    /**
+     * Returns the currency id.
+     *
+     * @return the currency id
+     */
+    public String id() {
+      return id;
+    }
+
+    /**
+     * Returns the ISO code.
+     *
+     * @return the ISO code
+     */
+    public String isoCode() {
+      return isoCode;
+    }
+
+    /**
+     * Returns the symbol, may be {@code null}.
+     *
+     * @return the symbol, may be {@code null}
+     */
+    public String symbol() {
+      return symbol;
+    }
+
+    /**
+     * Returns the decimals of the amounts in this currency.
+     *
+     * @return the decimals of the amounts in this currency
+     */
+    public int scale() {
+      return scale;
     }
   }
 
@@ -348,6 +516,289 @@ public interface OcrLookups {
    */
   default String vendorTaxId(String vendorId) {
     return "";
+  }
+
+  /**
+   * A product the session can use, by id (ETP-6050).
+   *
+   * <p>Default: nothing is found, so an implementation that does not support it never resolves.</p>
+   *
+   * @param id the product id
+   * @return the product, empty when it does not exist, is inactive or is not the tenant's
+   */
+  default Optional<Party> productById(String id) {
+    return Optional.empty();
+  }
+
+  /**
+   * A product category the session can use, by id (ETP-6050), to create a new product with it. The
+   * name is the one of the session language.
+   *
+   * <p>Default: nothing is found, so an implementation that does not support it never resolves.</p>
+   *
+   * @param id the category id
+   * @return the category, empty when it does not exist, is inactive or is not the tenant's
+   */
+  default Optional<Party> productCategoryById(String id) {
+    return Optional.empty();
+  }
+
+  /**
+   * A tax a line of the document can be given, by id (ETP-6050): the very rule of the document
+   * line's tax selector (active, valid from the document date, for the document's side or both,
+   * the tenant's or the system's).
+   *
+   * <p>Default: nothing is found, so an implementation that does not support it never resolves.</p>
+   *
+   * @param id          the tax id
+   * @param invoiceDate the document date as {@code yyyy-MM-dd}, or {@code null} for today
+   * @return the tax with its rate, empty when it does not exist or does not pass the rule
+   */
+  default Optional<Tax> taxById(String id, String invoiceDate) {
+    return Optional.empty();
+  }
+
+  /**
+   * The default currency of a new document (ETP-6050): the organization's, else the client's, as the
+   * purchase invoice header defaults it. The vendor and its price list infer nothing (a price list's
+   * own currency is a Classic leftover in GO; the user changes the currency directly), so
+   * {@code vendorId} is ignored by the purchase implementation.
+   *
+   * <p>Default: unknown, so the amounts are rounded to two decimals.</p>
+   *
+   * @param vendorId the linked vendor, may be {@code null}
+   * @return the currency, empty when it cannot be established
+   */
+  default Optional<DocCurrency> documentCurrency(String vendorId) {
+    return Optional.empty();
+  }
+
+  /**
+   * As {@link #documentCurrency(String)}, with the organization of the document: the organization
+   * is THAT one (the one the invoice created from the row will have), not the current one of the
+   * session.
+   *
+   * <p>Default: the one-argument answer.</p>
+   *
+   * @param vendorId       the linked vendor, may be {@code null}
+   * @param organizationId the organization of the inbox row, {@code null} for the session's
+   * @return the currency, empty when it cannot be established
+   */
+  default Optional<DocCurrency> documentCurrency(String vendorId, String organizationId) {
+    return documentCurrency(vendorId);
+  }
+
+  /** The purchase price list that prices a document: id and whether it includes tax. */
+  record PurchasePriceList(String id, boolean includesTax) {
+  }
+
+  /**
+   * The purchase price list a document of this vendor is priced with (ETP-6051): the vendor's
+   * purchase list, else the default purchase list (also for a new vendor or none), tenant-visible,
+   * deterministic when several defaults exist.
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param vendorId the linked vendor, may be {@code null}
+   * @return the list, empty when none can be found or the lookup failed
+   */
+  default Optional<PurchasePriceList> documentPriceList(String vendorId) {
+    return Optional.empty();
+  }
+
+  /**
+   * The standard price of a product in a price list as the product selector displays it (ETP-6051):
+   * latest active version valid now, active product row.
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param priceListId the price list
+   * @param productId   the product
+   * @return the standard price ({@code 0} possible), empty when the product has no row there or the
+   *         lookup failed
+   */
+  default Optional<BigDecimal> productStandardPrice(String priceListId, String productId) {
+    return Optional.empty();
+  }
+
+  /**
+   * The currency of an organization (the client's when it has none) (ETP-6051).
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param organizationId the organization of the document
+   * @return the currency id, empty when unknown
+   */
+  default Optional<String> organizationCurrencyId(String organizationId) {
+    return Optional.empty();
+  }
+
+  /**
+   * The decimals a UNIT PRICE of this currency is rounded to ({@code C_Currency.PricePrecision}),
+   * the order-line rule of ETP-6177 (ETP-6051). Not the amount scale of {@link DocCurrency}.
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param currencyId the currency
+   * @return the scale, empty when the currency is unknown or has none
+   */
+  default Optional<Integer> priceScale(String currencyId) {
+    return Optional.empty();
+  }
+
+  /**
+   * The org-to-document multiply rate valid on a date (ETP-6051), the one the invoice header and
+   * the {@code exchangeRate} blocker use. Positive, or empty when none is valid.
+   *
+   * <p>Default: none.</p>
+   *
+   * @param organizationId the organization of the document
+   * @param clientId       the client of the document
+   * @param toCurrencyId   the document currency
+   * @param date           the invoice date
+   * @return the rate, empty when none is valid or the lookup failed
+   */
+  default Optional<BigDecimal> conversionRate(String organizationId, String clientId,
+      String toCurrencyId, LocalDate date) {
+    return Optional.empty();
+  }
+
+  /**
+   * A currency by id, with its scale (ETP-6050).
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param currencyId the currency id
+   * @return the currency, empty when it does not exist or cannot be read
+   */
+  default Optional<DocCurrency> currencyById(String currencyId) {
+    return Optional.empty();
+  }
+
+  /**
+   * The active currency of the tenant with this ISO 4217 code (ETP-6051).
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param isoCode the ISO code, uppercase
+   * @return the currency, empty when none is active or the lookup failed
+   */
+  default Optional<DocCurrency> currencyByCode(String isoCode) {
+    return Optional.empty();
+  }
+
+  /**
+   * The active currencies whose symbol is exactly {@code symbol}, restricted to those a document of
+   * the organization could be switched to: the organization currency plus every currency with a
+   * conversion range to or from it on any date (ETP-6051). A symbol such as {@code $} usually
+   * returns several; the caller accepts only a single match.
+   *
+   * <p>Default: none.</p>
+   *
+   * @param symbol         the symbol as printed
+   * @param organizationId the organization of the document, {@code null} for the session's
+   * @return the matching currencies, empty when none or the lookup failed
+   */
+  default List<DocCurrency> currenciesBySymbol(String symbol, String organizationId) {
+    return List.of();
+  }
+
+  /**
+   * The rounding mode of the tax of each id (ETP-6050): {@code D} (Document based amount by rate)
+   * or {@code L} (Line based amount by rate), as {@code C_Tax.DocTaxAmount}.
+   *
+   * <p>Default: nothing known, which reads as {@code D}.</p>
+   *
+   * @param taxIds the tax ids
+   * @return the mode by tax id, empty when none or the lookup failed
+   */
+  default Map<String, String> taxDocAmountModes(Collection<String> taxIds) {
+    return Map.of();
+  }
+
+  /**
+   * The names, in the session language, of the taxes with these ids (ETP-6050), for display. No
+   * validity rule: a tax chosen yesterday keeps its name.
+   *
+   * <p>Default: nothing known. Ids that do not resolve for the session are absent from the map.</p>
+   *
+   * @param taxIds the tax ids
+   * @return the name by tax id, empty when none or the lookup failed
+   */
+  default Map<String, String> taxNames(Collection<String> taxIds) {
+    return Map.of();
+  }
+
+  /**
+   * The unit of measure a line printed, resolved to one of the tenant's (ETP-6051): by symbol, EDI
+   * code or name, ignoring case and diacritics, with a small alias table. Used only to pre-fill the
+   * unit of a product that does not exist yet.
+   *
+   * @param printed the unit as printed on the line, may be {@code null}
+   * @return the unit, empty when nothing matches or more than one unit does (never a guess)
+   */
+  default Optional<Party> uomByPrintedUnit(String printed) {
+    return Optional.empty();
+  }
+
+  /**
+   * The tenant's default unit of measure ({@code IsDefault}, the tenant's own first, then System's),
+   * the one the product window preselects (ETP-6051).
+   *
+   * @return the unit, empty when none is flagged
+   */
+  default Optional<Party> defaultUom() {
+    return Optional.empty();
+  }
+
+  /**
+   * The tenant's default product category (ETP-6051): the one the product's category column
+   * defaults to, the client's {@code IsDefault} non-summary category of the organization's own tree.
+   *
+   * @param organizationId the organization of the document (its own tree decides), {@code null} for
+   *                       the session's current one
+   * @return the category, empty when the tenant has none
+   */
+  default Optional<Party> defaultProductCategory(String organizationId) {
+    return Optional.empty();
+  }
+
+  /**
+   * A unit of measure the session can use, by id (ETP-6050), to create a new product with it. The
+   * name is the one of the session language.
+   *
+   * <p>Default: nothing is found, so an implementation that does not support it never resolves.</p>
+   *
+   * @param id the unit id
+   * @return the unit, empty when it does not exist, is inactive or is not the tenant's
+   */
+  default Optional<Party> uomById(String id) {
+    return Optional.empty();
+  }
+
+  /**
+   * Name, tax id and city of several vendors, in one query (ETP-6050), for the review panel.
+   *
+   * <p>Default: nothing known. Ids that do not resolve for the session are absent from the map.</p>
+   *
+   * @param vendorIds the partner ids
+   * @return the details by partner id, empty when none or the lookup failed
+   */
+  default Map<String, VendorDetails> vendorDetails(Collection<String> vendorIds) {
+    return Map.of();
+  }
+
+  /**
+   * Name, search key, category and unit of several products, in one query (ETP-6050), for the
+   * review panel.
+   *
+   * <p>Default: nothing known. Ids that do not resolve for the session are absent from the map.</p>
+   *
+   * @param productIds the product ids
+   * @return the details by product id, empty when none or the lookup failed
+   */
+  default Map<String, ProductDetails> productDetails(Collection<String> productIds) {
+    return Map.of();
   }
 
   /**

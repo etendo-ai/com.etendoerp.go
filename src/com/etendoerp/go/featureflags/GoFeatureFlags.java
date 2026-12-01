@@ -137,13 +137,14 @@ public final class GoFeatureFlags {
    * backend targets the account email. This flag targets the account email — the key the backend
    * targets on — and has no frontend end at all.
    *
-   * <p><b>It gates the link, not the portal.</b> The {@code /portal/:token} route, the three
-   * {@code /sws/portal/*} endpoints, the {@code etgo_portal_access} table and the revoke action all
-   * ship unconditionally — the same pattern {@code docs/feature-flags.md} already documents as
-   * correct for {@code /upgrade}, where the route is registered unconditionally and only the menu
-   * entry is gated, "because hiding the route would imply the flag was protecting something, which
-   * it is not". What protects the endpoints is the token. Revocation in particular must keep working
-   * whatever this flag says: it is the only kill switch for a link already out.
+   * <p><b>It gates the link, not the portal.</b> The {@code /portal/:token} route, the
+   * {@code /sws/portal/*} endpoints and the {@code etgo_portal_link} table ship unconditionally —
+   * the same pattern {@code docs/feature-flags.md} already documents as correct for
+   * {@code /upgrade}, where the route is registered unconditionally and only the menu entry is
+   * gated, "because hiding the route would imply the flag was protecting something, which it is
+   * not". What protects the endpoints is the token. Since ETP-6209 it gates the link of every
+   * sales document email (quotation, order, shipment, invoice), each link lives 48 hours, and the
+   * renewal of an expired link is not gated: it only replaces a link this flag already let out.
    */
   public static final String FLAG_BP_PORTAL_LINK = "bp-portal-link";
 
@@ -196,33 +197,10 @@ public final class GoFeatureFlags {
       "environment-access-enforcement-off";
 
   /**
-   * ETP-5640 — kill switch for the stateless MCP era (spec 2026-07-28). <b>Inverted on
-   * purpose:</b> {@code true} turns the modern era <em>off</em> and {@code /sws/mcp} answers
-   * exactly as before it existed — {@code server/discover} gets {@code -32601}, per-request
-   * {@code _meta} is ignored and every request is served under the {@code initialize}-based era.
-   * Unset or {@code false} is the normal state: the server is dual-era.
-   *
-   * <p>The inversion follows from this class's failure behaviour: every flag resolves to
-   * {@code false} when it is missing, when the hosted control plane is unreachable or when
-   * evaluation fails. A flag that <em>enabled</em> the modern era would switch it off on any
-   * control-plane hiccup; this one leaves the default in place and only a deliberate {@code true}
-   * rolls back — live without a restart on a hosted arm (Datadog or ConfigCat); on the local arm
-   * the value comes from {@code etendo.go.flags.mcp-modern-era-disabled} and needs a restart.
-   *
-   * <p><b>Environment level only — never target it per account.</b> MCP clients cache the era per
-   * origin, and one origin serves every tenant, so a per-account answer would hand one cached
-   * decision to callers the flag treats differently. It is evaluated with an empty context.
-   *
-   * <p><b>Backend-only.</b> Nothing in the browser reads it; never add it to the web client's
-   * {@code flag-keys.js}. Its only caller is {@code McpRequestEra}. Retire it (keeping the modern
-   * path) once the modern era is stable in production.
-   */
-  public static final String FLAG_MCP_MODERN_ERA_DISABLED = "mcp-modern-era-disabled";
-
-  /**
-   * ETP-5676 — kill switch for the per-batch redundant-callout skip. <b>Inverted on purpose</b>,
-   * for the same reason as {@link #FLAG_MCP_MODERN_ERA_DISABLED}: unset or {@code false} is the
-   * normal state, in which a batch sent with {@code _skipRedundantCallouts: true} may skip a
+   * ETP-5676 — kill switch for the per-batch redundant-callout skip. <b>Inverted on purpose:</b>
+   * every flag resolves to {@code false} when it is missing or evaluation fails, so unset or
+   * {@code false} must be the normal state, in which a batch sent with
+   * {@code _skipRedundantCallouts: true} may skip a
    * create-cascade callout whose outputs an earlier operation of the same batch proved discarded.
    * {@code true} turns the skip off for every batch, whatever the request asks, so each callout
    * runs as on a batch without the option. Live within one ConfigCat poll where
@@ -303,7 +281,7 @@ public final class GoFeatureFlags {
    * request before it shipped (TTL 2026-11-15 — by then the feature must be live, or this flag is
    * reclassified as a permanent toggle).
    *
-   * <p><b>Positive polarity, not inverted</b> — unlike {@link #FLAG_MCP_MODERN_ERA_DISABLED} or
+   * <p><b>Positive polarity, not inverted</b> — unlike
    * {@link #FLAG_BATCH_CALLOUT_SKIP_DISABLED}. {@code true} = feature visible/active; the default
    * ({@code false}, every failure of this class) is "hidden", which is the required pre-launch
    * state.
@@ -515,6 +493,128 @@ public final class GoFeatureFlags {
    * the answers carry. TTL 2026-12-31 (placeholder).
    */
   public static final String FLAG_BANK_BOUNCE_SUGGESTIONS = "bank-bounce-suggestions";
+
+  /**
+   * ETP-6148 (epic ETP-3504, "SEPA remittances") — gates the <b>behaviour</b> of SEPA remittances,
+   * never their schema. Positive polarity: {@code true} = remittances are enabled. Strictly off by
+   * default: an unconfigured flag, an unreachable control plane and any evaluation error all read
+   * as {@code false}.
+   *
+   * <p><b>What it gates.</b> The remittance provisioning of a new Bank financial account — on,
+   * a Bank account created through NEO (REST, batch, MCP), the bank-connection flow or the
+   * onboarding sample data gets the two SEPA remittance payment methods, provisioning the client
+   * on first use; off, it is created as before; existing accounts are never revisited — the default
+   * SEPA mandate of a customer — off, its keys are dropped from the write body; and the
+   * {@code remittance} spec (header and lines) — off, 403 {@code feature_disabled}. <b>Not
+   * gated:</b> the messages, and the DAL observer that keeps remittance methods on Bank accounts —
+   * an observer cannot read a per-account flag, and remittance data only exists where the flag was
+   * on. The
+   * remittance status is not this module's: it is {@code REM_REMITTANCE.REMITTANCE_STATUS}, owned
+   * and maintained by {@code org.openbravo.module.remittance} (added by ETP-6148).
+   *
+   * <p><b>One reader.</b> Only {@code SepaRemittancesFlag} reads this key, evaluated per request
+   * and never cached. <b>Targeted per account</b>: the context carries the {@code ETGO_ACCOUNT}
+   * email of the request user (targeting key, {@code Email} and lowercase {@code email}) and
+   * {@code clientId}; a Datadog rule must be written on the lowercase {@code email} attribute alone.
+   * Locally {@code etendo.go.flags.sepa-remittances} / {@code ETGO_FLAG_SEPA_REMITTANCES}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.sepaRemittances} off {@code SFWindowAccessMap} and never evaluates the flag.
+   * TTL 2027-03-31 (provisional, to confirm with product).
+   */
+  public static final String FLAG_SEPA_REMITTANCES = "sepa-remittances";
+
+  /**
+   * ETP-6284 — purchase invoice <b>imports with DUA</b> for SII. Positive polarity: {@code true} =
+   * enabled. Strictly off by default: an unconfigured flag, an unreachable control plane and any
+   * evaluation error all read as {@code false}.
+   *
+   * <p><b>What it gates.</b> The writes (POST/PUT/PATCH/DELETE) on the purchase-invoice {@code tax}
+   * entity and the {@code siiDeferredVat} header action — off, 403 {@code feature_disabled} on
+   * every channel (REST single, batch, MCP). <b>Not gated:</b> the reads of the tax entity, the
+   * header DUA fields (Classic columns), {@code hasManualTaxLines} and {@code aeatsiiFacturaIds}.
+   *
+   * <p><b>One reader.</b> Only {@code SiiImportDuaFlag} reads this key, evaluated per request and
+   * never cached. <b>Targeted per account</b>: the context carries the {@code ETGO_ACCOUNT} email
+   * of the request user (targeting key, {@code Email} and lowercase {@code email}) and
+   * {@code clientId}; a Datadog rule must be written on the lowercase {@code email} attribute alone.
+   * Locally {@code etendo.go.flags.sii-import-dua} / {@code ETGO_FLAG_SII_IMPORT_DUA}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.siiImportDua} off {@code SFWindowAccessMap} and never evaluates the flag.
+   * TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_SII_IMPORT_DUA = "sii-import-dua";
+
+  /**
+   * ETP-6151 — the <b>PSD2 statement import settings</b> of bank-connected financial accounts.
+   * Positive polarity: {@code true} = the new behaviour; the default and every failure read
+   * {@code false}, which is the behaviour before ETP-6151.
+   *
+   * <p><b>What it gates.</b> {@code link} / {@code createAndLink} requiring, validating and storing
+   * {@code importFromDate} and {@code statementGrouping} (and clearing a stale import-to date);
+   * {@code import-settings} requiring an import-from date and a valid grouping and answering a
+   * malformed date with 400; the {@code PUT}/{@code PATCH} of a financial account validating the
+   * PSD2 import keys; {@code accounts} answering {@code maxFetchInterval}; and deleting a statement
+   * of a bank-connected account (processed ones are reactivated and deleted instead of answering
+   * the 409 {@code Statements from a bank-connected account cannot be deleted.}). With the flag
+   * off every one of them answers as before ETP-6151.
+   *
+   * <p><b>One reader.</b> Only {@code Psd2ImportSettingsFlag} reads this key, evaluated per request
+   * and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the request
+   * user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed lookup
+   * reads off. Locally {@code etendo.go.flags.psd2-statement-import-settings} /
+   * {@code ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS}.
+   *
+   * <p><b>Also evaluated by the SPA</b> (same key, same account email as targeting key), which
+   * shows the import-settings fields and the delete affordance only when it reads on. TTL
+   * 2026-12-31 (placeholder).
+   */
+  public static final String FLAG_PSD2_STATEMENT_IMPORT_SETTINGS =
+      "psd2-statement-import-settings";
+
+  /**
+   * ETP-6236 — whether the MCP offers {@code etendo_routine}: several tool calls in one call, and
+   * personal, versioned routines saved to run them again. <b>Positive polarity, off by default</b>:
+   * unset, unreachable or not a boolean reads {@code false}, and the tool is neither listed in
+   * {@code tools/list} nor routed (a call by name answers {@code tool_disabled}). Saved routines
+   * and executions stay in their tables while it is off.
+   *
+   * <p><b>Per account</b> on a hosted arm (Datadog or ConfigCat), evaluated for the
+   * {@code ETGO_ACCOUNT} email of the request user; locally {@code etendo.go.flags.mcp-routines} /
+   * {@code ETGO_FLAG_MCP_ROUTINES} is a plain per-environment boolean. Its only evaluator is
+   * {@code McpRoutinesFlag}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. TTL 2026-12-01.
+   */
+  public static final String FLAG_MCP_ROUTINES = "mcp-routines";
+
+  /**
+   * ETP-6365 — the redesigned <b>Currency Conversion</b> window: manual conversion rates written
+   * through the {@code conversion-rates} actions. Positive polarity: {@code true} = the new
+   * behaviour; the default and every failure read {@code false}, which is the window as it was
+   * before ETP-6365 (read-only).
+   *
+   * <p><b>What it gates.</b> On the {@code conversion-rates/conversionRate} customization
+   * ({@code ConversionRateHandler}): the write actions {@code createManualCurrency},
+   * {@code createManualRate} and {@code updateManualRate} (each writes the rate and its inverse),
+   * their dry run {@code previewManualRate}, the {@code DELETE} of a rate and any generic create or
+   * update — off, 403 {@code feature_disabled} ({@code ETGO_CurrencyConversionV2Disabled}) on
+   * every channel (REST single, batch, MCP), and the customization stops declaring those actions
+   * to the MCP. <b>Not gated:</b> the reads, {@code serverClock}, {@code currentRates},
+   * {@code manualCurrencyOptions} and the {@code etgoRateStatus} column.
+   *
+   * <p><b>One reader.</b> Only {@code CurrencyConversionV2Flag} reads this key, evaluated per
+   * request and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the
+   * request user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed
+   * lookup reads off. Locally {@code etendo.go.flags.currency-conversion-v2} /
+   * {@code ETGO_FLAG_CURRENCY_CONVERSION_V2}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.currencyConversionV2} off {@code SFWindowAccessMap} and never evaluates
+   * the flag. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_CURRENCY_CONVERSION_V2 = "currency-conversion-v2";
 
   /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset

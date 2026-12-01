@@ -75,8 +75,9 @@ import org.openbravo.service.json.JsonUtils;
  * </ul>
  * <p>Everything else (save, flush, the dirty-session loop, the session clear, the refresh of
  * computed columns, {@code doPreAction}/{@code doPostAction}, the error shapes) is byte-for-byte
- * core behaviour. The naming follows the module's existing convention for
- * "deliberately leaves the commit to the caller" — see
+ * core behaviour, except that a saved row the save removed is refused by key instead of failing
+ * with a {@code NullPointerException} (ETP-6247, see {@code refreshBobsFromDb}). The naming
+ * follows the module's existing convention for "deliberately leaves the commit to the caller" — see
  * {@code FiscalDeclCrudHandler#replaceIncidentsNoCommit} (ETP-4456).</p>
  *
  * <h2>Single writes too, and why (ETP-5782)</h2>
@@ -123,6 +124,12 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
 
   /** Duplicated from core's private constant — see the class javadoc on silent drift. */
   private static final String ADD_FLAG = "_doingAdd";
+
+  /**
+   * The refusal for a saved row that the save itself removed (ETP-6247); a catalog-only key of
+   * {@code messages/neo_hints_<lang>.properties}, see {@link NeoMessageText}.
+   */
+  static final String MSG_RECORD_REMOVED_ON_SAVE = "ETGO_RecordRemovedOnSave";
 
   private static NeoBatchJsonDataService instance;
 
@@ -251,9 +258,10 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
    * built by {@link NeoErrorResponses#writeFailure}, which attaches the classification (ETP-5782) —
    * a foreign-key violation here means the record is still in use, a 409, not a 500.
    *
-   * <p>Like core, it commits twice (the response is built and committed before the delete runs in a
-   * transaction of its own). Customizations can dispatch a delete inside a batch; this inherited
-   * commit behavior must be checked when upgrading core.
+   * <p>Outside a batch it commits twice, like core (the response is built and committed before the
+   * delete runs in a transaction of its own). When a batch owns the transaction (ETP-6143: batch
+   * {@code DELETE} operations) both commits become flushes, and the first also clears the session,
+   * so the delete joins the batch's transaction and its rollback.
    *
    * {@inheritDoc}
    */
@@ -283,7 +291,16 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       jsonResponse.put(JsonConstants.RESPONSE_STATUS, JsonConstants.RPCREQUEST_STATUS_SUCCESS);
       jsonResponse.put(JsonConstants.RESPONSE_DATA, new JSONArray(jsonObjects));
       jsonResult.put(JsonConstants.RESPONSE_RESPONSE, jsonResponse);
-      OBDal.getInstance().commitAndClose();
+      final boolean callerOwnsTransaction = BatchService.callerOwnsTransaction();
+      if (callerOwnsTransaction) {
+        // ETP-6143: a batch delete must not commit underneath the batch. Core commits here only to
+        // start the delete from a fresh session (Openbravo issue 21229); flushing and clearing the
+        // session gives the delete that same clean state without ending the caller's transaction.
+        OBDal.getInstance().flush();
+        OBDal.getInstance().getSession().clear();
+      } else {
+        OBDal.getInstance().commitAndClose();
+      }
 
       doPreAction(parameters, jsonObjects.toString(), DataSourceAction.REMOVE);
 
@@ -297,7 +314,13 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       final String result = doPostAction(parameters, jsonResult.toString(),
           DataSourceAction.REMOVE, null);
 
-      OBDal.getInstance().commitAndClose();
+      if (callerOwnsTransaction) {
+        // Flush inside the try so a foreign-key violation (the record is still in use) is
+        // classified here as this operation's 409 instead of surfacing at the batch commit.
+        OBDal.getInstance().flush();
+      } else {
+        OBDal.getInstance().commitAndClose();
+      }
 
       return result;
     } catch (Throwable t) { // NOSONAR — core catches Throwable here and the shape must match
@@ -407,17 +430,30 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
   }
 
   /**
-   * Core's post-clear refresh loop, verbatim. Extracted from {@link #persistWithoutCommitting}
-   * purely to reduce its cognitive complexity (Sonar).
+   * Core's post-clear refresh loop, verbatim except for the missing-row check below. Extracted
+   * from {@link #persistWithoutCommitting} purely to reduce its cognitive complexity (Sonar).
+   *
+   * <p><b>Deviation from core (ETP-6247).</b> Core dereferences the re-fetched object
+   * unconditionally, so a row that something in the save removed — an event observer that
+   * orphan-deletes it through its parent's collection, a trigger — failed with a
+   * {@code NullPointerException} ({@code "refreshedBob" is null}), answered as an unexplained
+   * server error. Here it is a keyed refusal ({@value #MSG_RECORD_REMOVED_ON_SAVE}); the rollback
+   * is unchanged — the catch of {@link #update(Map, String)} answers it through core's
+   * {@code JsonUtils.convertExceptionToJson}, which rolls the transaction back, and a batch rolls
+   * back the whole set, as for any other failed operation.
    *
    * @param bobs the objects to re-fetch from the database
    * @return the refreshed objects, in the same order as {@code bobs}
+   * @throws MessageKeyedException when an object saved by this write is no longer in the database
    */
   private List<BaseOBObject> refreshBobsFromDb(List<BaseOBObject> bobs) {
     final List<BaseOBObject> refreshedBobs = new ArrayList<>();
     for (BaseOBObject bob : bobs) {
       // forcing fetch from DB
       BaseOBObject refreshedBob = OBDal.getInstance().get(bob.getEntityName(), bob.getId());
+      if (refreshedBob == null) {
+        throw MessageKeyedException.withArgs(MSG_RECORD_REMOVED_ON_SAVE);
+      }
 
       // if object has computed columns refresh from the database too
       if (refreshedBob.getEntity().hasComputedColumns()) {

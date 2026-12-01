@@ -18,6 +18,7 @@ package com.etendoerp.go.onboarding;
 
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -67,6 +68,11 @@ public class OnboardingDatasetNormalizer {
   private final ReferenceIdResolver referenceIdResolver;
   private final OnboardingDatasetProfile profile;
   /**
+   * ETP-6495 — days every date/timestamp value is moved by; {@code 0} (the base pass) moves nothing.
+   * See {@link OnboardingSampleDataDefinition#dateShiftDays}.
+   */
+  private final long dateShiftDays;
+  /**
    * Creates a normalizer that reads the packaged GOClient sourcedata from the runtime classpath.
    */
   public OnboardingDatasetNormalizer() {
@@ -110,10 +116,18 @@ public class OnboardingDatasetNormalizer {
    */
   OnboardingDatasetNormalizer(Path sampleDataDirectory, EntityResolver entityResolver,
       ReferenceIdResolver referenceIdResolver, OnboardingDatasetProfile profile) {
+    this(sampleDataDirectory, entityResolver, referenceIdResolver, profile, 0L);
+  }
+
+  /**
+   * Test seam for the sample-data pass with its date shift (ETP-6495).
+   */
+  OnboardingDatasetNormalizer(Path sampleDataDirectory, EntityResolver entityResolver,
+      ReferenceIdResolver referenceIdResolver, OnboardingDatasetProfile profile, long dateShiftDays) {
     this(OnboardingSourceFiles.directorySourceFileProvider(
         Objects.requireNonNull(sampleDataDirectory, SAMPLE_DATA_DIRECTORY_REQUIRED),
         Objects.requireNonNull(profile, PROFILE_REQUIRED)::includesTable),
-        entityResolver, referenceIdResolver, profile);
+        entityResolver, referenceIdResolver, profile, dateShiftDays);
   }
 
   private OnboardingDatasetNormalizer(SourceFileProvider sourceFileProvider,
@@ -123,33 +137,49 @@ public class OnboardingDatasetNormalizer {
 
   private OnboardingDatasetNormalizer(SourceFileProvider sourceFileProvider,
       EntityResolver entityResolver, ReferenceIdResolver referenceIdResolver) {
-    this(sourceFileProvider, entityResolver, referenceIdResolver, OnboardingDatasetProfile.ONBOARDING);
+    this(sourceFileProvider, entityResolver, referenceIdResolver, OnboardingDatasetProfile.ONBOARDING,
+        0L);
   }
 
   private OnboardingDatasetNormalizer(SourceFileProvider sourceFileProvider,
       EntityResolver entityResolver, ReferenceIdResolver referenceIdResolver,
-      OnboardingDatasetProfile profile) {
+      OnboardingDatasetProfile profile, long dateShiftDays) {
     this.sourceFileProvider = Objects.requireNonNull(sourceFileProvider,
         "sourceFileProvider is required");
     this.entityResolver = Objects.requireNonNull(entityResolver, "entityResolver is required");
     this.referenceIdResolver = Objects.requireNonNull(referenceIdResolver,
         "referenceIdResolver is required");
     this.profile = Objects.requireNonNull(profile, PROFILE_REQUIRED);
+    this.dateShiftDays = dateShiftDays;
   }
 
   /**
    * ETP-5426 — creates the normalizer for the optional sample-data pass, reading the same packaged
-   * GOClient sourcedata as the base pass. See {@link OnboardingSampleDataDefinition}.
+   * GOClient sourcedata as the base pass, with its dates moved to end today (ETP-6495). See
+   * {@link OnboardingSampleDataDefinition}.
    *
    * @return a normalizer that builds only the sample-data rows
    */
   public static OnboardingDatasetNormalizer forSampleData() {
+    return forSampleData(LocalDate.now());
+  }
+
+  /**
+   * ETP-6495 — same as {@link #forSampleData()}, with the dates moved so that the dataset's latest
+   * business date lands on {@code importDate}.
+   *
+   * @param importDate the day the sample data is imported
+   * @return a normalizer that builds only the sample-data rows
+   */
+  static OnboardingDatasetNormalizer forSampleData(LocalDate importDate) {
     OnboardingDatasetProfile sampleData = OnboardingDatasetProfile.SAMPLE_DATA;
     return new OnboardingDatasetNormalizer(
         OnboardingSourceFiles.classpathSourceFileProvider(OnboardingSourceFiles.defaultClassLoader(),
             sampleData::includesTable),
         OnboardingDefaultResolvers.modelProviderEntityResolver(),
-        OnboardingDefaultResolvers.dalReferenceIdResolver(), sampleData);
+        OnboardingDefaultResolvers.dalReferenceIdResolver(), sampleData,
+        OnboardingSampleDataDefinition.dateShiftDays(
+            Objects.requireNonNull(importDate, "importDate is required")));
   }
 
   /**
@@ -341,7 +371,8 @@ public class OnboardingDatasetNormalizer {
     if (!matcher.matches()) {
       return rawValue;
     }
-    return matcher.group(1) + "T" + matcher.group(2) + "Z";
+    String datePart = OnboardingSampleDataDefinition.shiftDate(matcher.group(1), dateShiftDays);
+    return datePart + "T" + matcher.group(2) + "Z";
   }
 
   private void appendOrganizationReferenceIfNeeded(Document output, Element entityElement, Entity entity,
@@ -599,10 +630,19 @@ public class OnboardingDatasetNormalizer {
    * {@code DocumentNo_*} name. Dropping those would remove a counter the tenant has no other source
    * for. A future {@code DocumentNo_*} row added to the dataset for a table the client setup does
    * not cover must be added here, or it will be silently filtered out.
+   *
+   * <p><b>Column sequences (ETP-5850).</b> A row bound to a column ({@code AD_COLUMN_ID} set) is a
+   * transactional sequence, like {@code C_BPartner.EM_Etgo_Identifier}'s. Onboarding creates those
+   * for the tenant's business organization itself ({@code OnboardingSequenceGeneratorService},
+   * core's {@code SequencesGenerator}, named {@code <Table>-<Column>}), so a copy from this dataset
+   * would be a second one for the same column. They are dropped here; {@code import.sample.data}
+   * still loads them into GOClient, which never runs that generator and could not create a contact
+   * without one.
    */
   private static final class TableCounterSequenceFilter {
     private static final String SEQUENCE_TABLE = "AD_SEQUENCE";
     private static final String NAME_COLUMN = "NAME";
+    private static final String COLUMN_ID_COLUMN = "AD_COLUMN_ID";
     /** The name shape {@code InitialClientSetup} gives a per-table counter. */
     private static final String TABLE_COUNTER_PREFIX = "DocumentNo_";
 
@@ -617,6 +657,10 @@ public class OnboardingDatasetNormalizer {
     private boolean isExcludedRow(String tableName, Map<String, String> rawColumns) {
       if (tableName == null || !SEQUENCE_TABLE.equalsIgnoreCase(tableName)) {
         return false;
+      }
+      String columnId = rawColumns.get(COLUMN_ID_COLUMN);
+      if (columnId != null && !columnId.isBlank()) {
+        return true;
       }
       String name = rawColumns.get(NAME_COLUMN);
       return name != null

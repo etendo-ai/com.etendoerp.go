@@ -41,6 +41,8 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Language;
 
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
+
 /**
  * Unit tests for {@link DocumentRateMessages}: where an exchange-rate text comes from — a translated
  * {@code AD_MESSAGE_TRL} row, then the versioned {@code neo_hints_<lang>} catalog, then the
@@ -141,6 +143,27 @@ public class DocumentRateMessagesTest {
   }
 
   /** {@code dd/MM/yyyy} (the format takes no language); an absent date is empty. */
+  /**
+   * ETP-6158: the text follows the language captured at the start of the request, not the
+   * {@code OBContext} language a Classic call may have changed since.
+   */
+  @Test
+  public void textUsesTheLanguageCapturedAtRequestStart() throws Exception {
+    String text = withMessageRows(null, null, "es_ES", trl -> {
+      String previous = NeoLanguage.captureRequestCode();
+      try {
+        Language english = mock(Language.class);
+        when(english.getLanguage()).thenReturn("en_US");
+        when(OBContext.getOBContext().getLanguage()).thenReturn(english);
+        return NeoMessageText.text("ETGO_FiscalSubmitNoCertificate");
+      } finally {
+        NeoLanguage.restoreRequestCode(previous);
+      }
+    });
+
+    assertTrue(text, text.startsWith("Esta organización no tiene un certificado configurado."));
+  }
+
   @Test
   public void formatDateIsDayMonthYearInEveryLanguage() {
     LocalDate date = LocalDate.of(2026, 3, 31);
@@ -170,6 +193,43 @@ public class DocumentRateMessagesTest {
     assertEquals("2026-03-31",
         error.getJSONObject(NeoProcessService.MESSAGE_PARAMS).getString("date"));
     assertEquals(422, error.getInt("status"));
+  }
+
+  /**
+   * ETP-6365 (QA pass 3): with {@code currency-conversion-v2} on, the save refusal points to the
+   * window where the rate is added (Sistema → Configuración → Conversión de divisas); off, the user
+   * cannot add rates, so it points only to the document's rate. The identity is the same key either
+   * way and {@code messageParams.manualRates} tells the two apart.
+   */
+  @Test
+  public void missingOnSaveNamesTheRatesWindowOnlyWhenTheUserCanAddRates() throws Exception {
+    Object[][] cases = {
+        { true, "Indique la Tasa de cambio en el documento o agregue la tasa de conversión en"
+            + " Sistema → Configuración → Conversión de divisas." },
+        { false, "(Fecha contable). Indique la Tasa de cambio en el documento." },
+    };
+    for (Object[] c : cases) {
+      boolean flag = (Boolean) c[0];
+      JSONObject error = withMessageRows(null, null, "es_ES", trl -> {
+        try (MockedStatic<CurrencyConversionV2Flag> v2 =
+            Mockito.mockStatic(CurrencyConversionV2Flag.class)) {
+          v2.when(CurrencyConversionV2Flag::isEnabled).thenReturn(flag);
+          return DocumentRateMessages.missingOnSave("EUR", "USD", LocalDate.of(2026, 3, 31),
+              DocumentRateMessages.LABEL_ACCOUNTING_DATE, "accountingDate")
+              .getBody().getJSONObject("error");
+        } catch (Exception e) {
+          throw new IllegalStateException(e);
+        }
+      });
+
+      String message = error.getString("message");
+      assertTrue(message, message.endsWith((String) c[1]));
+      assertFalse(message, message.contains("Finanzas"));
+      assertEquals(DocumentRateMessages.MSG_MISSING_ON_SAVE,
+          error.getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+      assertEquals(flag, error.getJSONObject(NeoProcessService.MESSAGE_PARAMS)
+          .getBoolean(DocumentRateMessages.PARAM_MANUAL_RATES));
+    }
   }
 
   /**

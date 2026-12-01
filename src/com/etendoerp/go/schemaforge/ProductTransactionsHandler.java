@@ -25,8 +25,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import javax.inject.Named;
-
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -67,18 +65,27 @@ import org.openbravo.dal.service.OBDal;
  * <ul>
  *   <li>{@code etgoStockAfter} &mdash; the stock of the product, across every warehouse, once that
  *       movement is applied. It is a running sum of {@code MovementQty} over the whole history of
- *       the product, in the order movement date, processing time, id, so it does not depend on the
+ *       the product, in the order process date (TrxProcessDate, date and time), id, so it does not depend on the
  *       filters, the sort or the page of the list. M_Transaction has no such column, and a field
  *       injected here cannot be filtered or sorted, which is why the tab does not offer to.</li>
- *   <li>{@code etgoProcessTime} &mdash; the time of day of the movement: {@code M_Transaction.TrxProcessDate}
+ *   <li>{@code etgoProcessTime} &mdash; the date and time of the movement, the one date the Movements tab and the
+ *       side panel use (the tab reads both its day and its time from here): {@code M_Transaction.TrxProcessDate}
  *       as the wall clock the database stores, with no time-zone conversion, as an ISO local date-time
  *       ({@code yyyy-MM-ddTHH:mm:ss}, fractions dropped). It is read by the same statement as the stock
  *       and is display only: it changes neither the order nor any other field. A row with no process date
  *       carries none.</li>
  * </ul>
  *
+ * <p>The tab can also sort by the visible Type label: {@link #orderedPage} ranks the whole filtered set
+ * by the bucket order the client sends ({@link ProductMovementTypeOrder}), since the label is translated
+ * by the client and no column holds its order.
+ *
  * <p>All of that is behind {@link ProductMovementsPolicy} (the {@code product-movements-tab} flag,
  * evaluated per account): off, the handler adds the document fields only, exactly as before ETP-5889.
+ *
+ * <p>The tab's "Total del periodo" row is the whole filtered set, not the loaded page: with
+ * {@code etgoTotals=true} the list response also carries {@code response.totals}
+ * ({@link ProductMovementTotals}), computed last by one aggregate query over the list's own filters.
  *
  * <p>The stock only counts what the user can read: the native query filters by the readable
  * organizations of the session, which a native query would otherwise bypass.
@@ -86,8 +93,13 @@ import org.openbravo.dal.service.OBDal;
  * <p>The stock is resolved apart from the document: if it fails, the rows keep their document
  * fields and simply carry no {@code etgoStockAfter} (the tab shows a dash, never a zero), nor
  * {@code etgoProcessTime}.
+ *
+ * <p><b>Binding (ETP-5908).</b> This class holds the behaviour and carries no binding of its own.
+ * {@link WarehouseProductTransactionsHandler} binds it to {@code warehouse/productTransactions} and
+ * {@link ProductMovementsTabHandler} to {@code product/transactions}; they are two classes only
+ * because {@link NeoExtension} is not repeatable. No {@code @Named}: a second bean carrying the
+ * old name would be ambiguous.
  */
-@Named("productTransactionsHandler")
 public class ProductTransactionsHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(ProductTransactionsHandler.class);
@@ -123,8 +135,9 @@ public class ProductTransactionsHandler implements NeoHandler {
   // tx id -> stock of the product after that movement (all warehouses) and stock of the movement's own
   // warehouse after it; the caller picks one by whether the list is filtered by warehouse. The window runs over the history of the
   // products in the page up to the newest movement date of the page (a movement after every row of the
-  // page cannot change their running sum), then only the page rows are kept. The order key ends
-  // in the transaction id, so two movements never tie and the sum is deterministic.
+  // page cannot change their running sum), then only the page rows are kept. The order key is the process
+  // timestamp (M_Transaction.TrxProcessDate, NOT NULL, the date the Movements tab shows and sorts by) then the
+  // transaction id, so two movements never tie and the sum is deterministic.
   private static final String PROCESS_TIME_PATTERN = "yyyy-MM-dd'T'HH:mm:ss";
 
   // The same statement also returns the transaction's process timestamp (column 3): no extra round trip.
@@ -134,13 +147,13 @@ public class ProductTransactionsHandler implements NeoHandler {
       + "FROM ( "
       + "  SELECT t.m_transaction_id, t.trxprocessdate, "
       + "    SUM(t.movementqty) OVER (PARTITION BY t.m_product_id "
-      + "      ORDER BY t.movementdate, t.trxprocessdate, t.m_transaction_id) AS stock_after, "
+      + "      ORDER BY t.trxprocessdate, t.m_transaction_id) AS stock_after, "
       + "    SUM(t.movementqty) OVER (PARTITION BY t.m_product_id, t.em_etgo_warehouse_id "
-      + "      ORDER BY t.movementdate, t.trxprocessdate, t.m_transaction_id) AS stock_after_warehouse "
+      + "      ORDER BY t.trxprocessdate, t.m_transaction_id) AS stock_after_warehouse "
       + "  FROM m_transaction t "
       + "  WHERE t.m_product_id IN (SELECT p.m_product_id FROM m_transaction p WHERE p.m_transaction_id IN (:ids)) "
       + "    AND t.ad_org_id IN (:orgs) "
-      + "    AND t.movementdate <= (SELECT MAX(q.movementdate) FROM m_transaction q WHERE q.m_transaction_id IN (:ids)) "
+      + "    AND t.trxprocessdate <= (SELECT MAX(q.trxprocessdate) FROM m_transaction q WHERE q.m_transaction_id IN (:ids)) "
       + ") s "
       + "WHERE s.m_transaction_id IN (:ids)";
 
@@ -151,31 +164,70 @@ public class ProductTransactionsHandler implements NeoHandler {
 
   @Override
   public NeoResponse afterHandle(NeoContext context) {
+    // ProductMovementsPolicy.isEnabled() is evaluated once here and once in orderedPage: a flag flipped
+    // between the two calls could yield a request that is ordered but not enriched (accepted, cosmetic).
+    NeoResponse previousResult = context.getPreviousResult();
+    if (previousResult == null) {
+      return null;
+    }
+    boolean enriched;
     try {
-      NeoResponse previousResult = context.getPreviousResult();
-      JSONArray dataArr = NeoHandlerUtils.extractGetDataArray(context);
-      if (dataArr == null || previousResult == null) {
-        return null;
-      }
-      List<String> txIds = NeoHandlerUtils.collectIds(dataArr);
-      if (txIds.isEmpty()) {
-        return null;
-      }
-      Map<String, String[]> targets = resolveDocumentTargets(txIds);
-      // The extra work of the Product "Movements" tab (ETP-5889) runs only for the Product window and
-      // only for an account the flag is on for: the Warehouse window shares this handler and has no use
-      // for it, and an account that is off must not pay for it on the requests the side panel makes.
-      boolean movementsTab = isMovementsTab(context);
-      Map<String, MovementPoint> points = movementsTab
-          ? resolveStockAfter(txIds, isFilteredByWarehouse(context)) : new HashMap<>();
-      for (int i = 0; i < dataArr.length(); i++) {
-        enrichRow(dataArr.getJSONObject(i), targets, points);
-      }
-      return NeoResponse.ok(previousResult.getBody());
+      enriched = enrichPage(context);
     } catch (Exception e) {
       log.error("Error enriching product transactions with document targets", e);
-      return context.getPreviousResult();
+      return previousResult;
     }
+    // Last: a failed aggregate aborts the PG transaction, so nothing may query after it. It also runs
+    // for an empty page (whole-set total 0 / count 0), which enrichPage leaves untouched.
+    boolean totals = isMovementsTab(context) && ProductMovementTotals.injectInto(context, previousResult.getBody());
+    return enriched || totals ? NeoResponse.ok(previousResult.getBody()) : null;
+  }
+
+  /** Adds the document fields (and, on the Movements tab, stock and time) to the rows; false when none. */
+  private boolean enrichPage(NeoContext context) throws Exception {
+    JSONArray dataArr = NeoHandlerUtils.extractGetDataArray(context);
+    if (dataArr == null) {
+      return false;
+    }
+    List<String> txIds = NeoHandlerUtils.collectIds(dataArr);
+    if (txIds.isEmpty()) {
+      return false;
+    }
+    Map<String, String[]> targets = resolveDocumentTargets(txIds);
+    // The extra work of the Product "Movements" tab (ETP-5889) runs only for the Product window and
+    // only for an account the flag is on for: the Warehouse window shares this handler and has no use
+    // for it, and an account that is off must not pay for it on the requests the side panel makes.
+    boolean movementsTab = isMovementsTab(context);
+    Map<String, MovementPoint> points = movementsTab
+        ? resolveStockAfter(txIds, isFilteredByWarehouse(context)) : new HashMap<>();
+    for (int i = 0; i < dataArr.length(); i++) {
+      enrichRow(dataArr.getJSONObject(i), targets, points);
+    }
+    return true;
+  }
+
+  /**
+   * The Movements list sorted by the visible Type label (the client sends the order of the labels
+   * it shows, {@link ProductMovementTypeOrder#PARAM_TYPE_ORDER}). Only for the Product window and an
+   * account the flag is on for; absent, unreadable or for any other sort, the default order stands.
+   */
+  @Override
+  public NeoOrderedPage orderedPage(NeoContext context, NeoListAggregateQuery filteredSet, int startRow,
+      int pageSize) {
+    // ProductMovementsPolicy.isEnabled() is evaluated once here and once in afterHandle: a flag flipped
+    // between the two calls could yield a request that is ordered but not enriched (accepted, cosmetic).
+    if (!isMovementsTab(context) || context.getQueryParams() == null) {
+      return null;
+    }
+    Map<String, String> params = context.getQueryParams();
+    String orderBy = ProductMovementTypeOrder.buildOrderBy(params.get("_sortBy"),
+        params.get(ProductMovementTypeOrder.PARAM_TYPE_ORDER));
+    if (orderBy == null) {
+      return null;
+    }
+    // Not in admin mode: the filtered set must keep the readable client/organization restrictions
+    // the default list applies, or the page would name rows the default fetch then refuses.
+    return new NeoOrderedPage(filteredSet.orderedIds(orderBy, startRow, pageSize), filteredSet.count());
   }
 
   /** What the Movements tab needs of one transaction besides its document: stock after it and its time. */

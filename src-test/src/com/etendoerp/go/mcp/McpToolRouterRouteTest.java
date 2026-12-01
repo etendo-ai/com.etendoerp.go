@@ -30,6 +30,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -588,6 +589,150 @@ class McpToolRouterRouteTest {
       }
     }
 
+    /** ETP-5810: a misspelled or unsupported operation key is refused by name, not dropped. */
+    @Test
+    @DisplayName("an unknown key in an operation is refused as unknown_argument naming it")
+    void batchRefusesUnknownOperationKey() throws Exception {
+      try (MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+          mockStatic(com.etendoerp.go.schemaforge.BatchService.class)) {
+        com.etendoerp.go.schemaforge.BatchService mockBatch =
+            mock(com.etendoerp.go.schemaforge.BatchService.class);
+        batchMock.when(com.etendoerp.go.schemaforge.BatchService::forBatchOnly)
+            .thenReturn(mockBatch);
+        JSONObject args = buildBatchArgs();
+        args.getJSONArray("operations").getJSONObject(0).put("parentRf", "op0");
+
+        JSONObject result = router.handleBatch(args);
+
+        JSONObject body = new JSONObject(
+            result.getJSONArray("content").getJSONObject(0).getString("text"));
+        assertFalse(body.getBoolean("committed"));
+        assertEquals(0, body.getJSONObject("failedAt").getInt("index"));
+        assertEquals("op1", body.getJSONObject("failedAt").getString("id"));
+        JSONObject error = body.getJSONObject("error");
+        assertEquals("unknown_argument", error.getString("error"));
+        assertEquals("operations[0].parentRf", error.getString("field"));
+        assertTrue(error.getString("detail").contains("operations[0].parentRf"));
+        assertEquals(new JSONArray(List.of("id", "spec", "entity", "parentRef", "body")).toString(),
+            error.getJSONArray("available").toString());
+        org.mockito.Mockito.verify(mockBatch, org.mockito.Mockito.never())
+            .executeBatch(any(), any(), org.mockito.ArgumentMatchers.anyBoolean(),
+                org.mockito.ArgumentMatchers.anyBoolean());
+      }
+    }
+
+    /** ETP-5810: an operation using only declared keys still reaches BatchService. */
+    @Test
+    @DisplayName("an operation with only declared keys is not refused by the key guard")
+    void batchAcceptsDeclaredOperationKeys() throws Exception {
+      SFSpec spec = mockSpec();
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_NAME))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"))
+          .thenReturn(true);
+      try (MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+          mockStatic(com.etendoerp.go.schemaforge.BatchService.class)) {
+        com.etendoerp.go.schemaforge.BatchService mockBatch =
+            mock(com.etendoerp.go.schemaforge.BatchService.class);
+        batchMock.when(com.etendoerp.go.schemaforge.BatchService::forBatchOnly)
+            .thenReturn(mockBatch);
+        JSONObject batchResult = new JSONObject();
+        batchResult.put("committed", true);
+        when(mockBatch.executeBatch(any(), any(), org.mockito.ArgumentMatchers.anyBoolean(),
+            org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(batchResult);
+        JSONObject args = buildBatchArgs();
+        args.getJSONArray("operations").getJSONObject(0).put("parentRef", "op0");
+
+        JSONObject result = router.handleBatch(args);
+
+        assertFalse(result.has("isError"));
+        org.mockito.Mockito.verify(mockBatch, org.mockito.Mockito.times(1)).executeBatch(any(),
+            any(), org.mockito.ArgumentMatchers.anyBoolean(),
+            org.mockito.ArgumentMatchers.anyBoolean());
+      }
+    }
+
+    /**
+     * ETP-5810: MCP batch is create-only. The DELETE operation the REST /sws/neo/batch caller may
+     * send ({@code method}/{@code recordId}) is refused over MCP — on the atomic path and on the
+     * default async one — and nothing runs: a delete goes through etendo_delete.
+     */
+    @Test
+    @DisplayName("a DELETE operation (method/recordId) is refused and neither the batch nor a job runs")
+    void batchRefusesDeleteOperation() throws Exception {
+      try (MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+          mockStatic(com.etendoerp.go.schemaforge.BatchService.class);
+          MockedStatic<McpBatchJobTools> jobMock = mockStatic(McpBatchJobTools.class)) {
+        com.etendoerp.go.schemaforge.BatchService mockBatch =
+            mock(com.etendoerp.go.schemaforge.BatchService.class);
+        batchMock.when(com.etendoerp.go.schemaforge.BatchService::forBatchOnly)
+            .thenReturn(mockBatch);
+        for (boolean sync : new boolean[] { true, false }) {
+          JSONObject args = buildBatchArgs();
+          if (!sync) {
+            args.remove("async");
+          }
+          JSONObject op = args.getJSONArray("operations").getJSONObject(0);
+          op.remove("body");
+          op.put("method", "DELETE");
+          op.put("recordId", "ABCDEF0123456789ABCDEF0123456789");
+
+          JSONObject result = router.handleBatch(args);
+
+          JSONObject body = new JSONObject(
+              result.getJSONArray("content").getJSONObject(0).getString("text"));
+          assertFalse(body.getBoolean("committed"), body.toString());
+          assertEquals(0, body.getJSONObject("failedAt").getInt("index"));
+          JSONObject error = body.getJSONObject("error");
+          assertEquals("unknown_argument", error.getString("error"));
+          String field = error.getString("field");
+          assertTrue(field.equals("operations[0].method") || field.equals("operations[0].recordId"),
+              field);
+        }
+        org.mockito.Mockito.verify(mockBatch, org.mockito.Mockito.never())
+            .executeBatch(any(), any(), org.mockito.ArgumentMatchers.anyBoolean(),
+                org.mockito.ArgumentMatchers.anyBoolean());
+        jobMock.verify(() -> McpBatchJobTools.submitBatchJob(any(), any(), any()),
+            org.mockito.Mockito.never());
+      }
+    }
+
+    /**
+     * ETP-5810: the IMP-40 root-argument guard covers etendo_batch. A mistyped {@code asyn:false}
+     * used to be dropped, and the batch ran async and row by row instead of atomically.
+     */
+    @Test
+    @DisplayName("an undeclared root argument of etendo_batch is refused before anything runs")
+    void batchRejectsUnknownRootArgument() throws Exception {
+      try (MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+          mockStatic(com.etendoerp.go.schemaforge.BatchService.class);
+          MockedStatic<McpBatchJobTools> jobMock = mockStatic(McpBatchJobTools.class)) {
+        com.etendoerp.go.schemaforge.BatchService mockBatch =
+            mock(com.etendoerp.go.schemaforge.BatchService.class);
+        batchMock.when(com.etendoerp.go.schemaforge.BatchService::forBatchOnly)
+            .thenReturn(mockBatch);
+        JSONObject args = buildBatchArgs();
+        args.remove("async");
+        args.put("asyn", false);
+
+        JSONObject result = router.route("etendo_batch", args, WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        JSONObject envelope = new JSONObject(
+            result.getJSONArray("content").getJSONObject(0).getString("text"));
+        assertEquals("unknown_argument", envelope.getString("error"));
+        assertEquals("asyn", envelope.getString("field"));
+        String available = envelope.getJSONArray("available").toString();
+        assertTrue(available.contains("\"async\"") && available.contains("\"operations\""),
+            available);
+        org.mockito.Mockito.verify(mockBatch, org.mockito.Mockito.never())
+            .executeBatch(any(), any(), org.mockito.ArgumentMatchers.anyBoolean(),
+                org.mockito.ArgumentMatchers.anyBoolean());
+        jobMock.verify(() -> McpBatchJobTools.submitBatchJob(any(), any(), any()),
+            org.mockito.Mockito.never());
+      }
+    }
+
     /** ETP-5676: the etendo_batch argument reaches BatchService with the REST option's meaning. */
     @Test
     @DisplayName("an etendo_batch forwards _onlyReturnIds and _skipRedundantCallouts")
@@ -1005,6 +1150,68 @@ class McpToolRouterRouteTest {
 
     private JSONObject bodyOf(JSONObject result) throws Exception {
       return new JSONObject(result.getJSONArray("content").getJSONObject(0).getString("text"));
+    }
+
+    private JSONObject discoverRow(SFSpec spec, String windowName, String windowUrl)
+        throws Exception {
+      stubCatalog(spec);
+      JSONObject args = new JSONObject();
+      args.put("spec", spec.getName());
+      try (MockedStatic<McpToolTitles> titles = mockStatic(McpToolTitles.class);
+          MockedStatic<McpRecordUrls> urls = mockStatic(McpRecordUrls.class)) {
+        titles.when(() -> McpToolTitles.windowNameForSpec(eq(spec), any())).thenReturn(windowName);
+        urls.when(() -> McpRecordUrls.buildWindowUrl(spec.getName())).thenReturn(windowUrl);
+        JSONObject result = router.route("etendo_discover", args, READ_SCOPES);
+        assertFalse(result.has("isError"), result.toString());
+        return bodyOf(result).getJSONArray("specs").getJSONObject(0);
+      }
+    }
+
+    private SFSpec stubTypedSpec(String type) throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("typed-id");
+      when(spec.getName()).thenReturn("price-list");
+      when(spec.getSpecType()).thenReturn(type);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(eq(spec), eq(type)))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.listIncludedEntities("typed-id"))
+          .thenReturn(Collections.emptyList());
+      JSONObject row = new JSONObject();
+      row.put("name", "price-list");
+      supportMock.when(() -> McpToolRouterSupport.buildDiscoverSpec(
+          eq(spec), eq(type), any(), any(), any())).thenReturn(row);
+      return spec;
+    }
+
+    @Test
+    @DisplayName("etendo_discover adds windowName and windowUrl to a W spec (ETP-6421)")
+    void discoverAddsWindowNameAndUrlToWindowSpec() throws Exception {
+      JSONObject row = discoverRow(stubTypedSpec("W"), "Tarifa", "http://app/price-list");
+
+      assertEquals("Tarifa", row.getString("windowName"));
+      assertEquals("http://app/price-list", row.getString("windowUrl"));
+    }
+
+    @Test
+    @DisplayName("etendo_discover leaves P and R specs without window keys (ETP-6421)")
+    void discoverLeavesProcessAndReportSpecsUntouched() throws Exception {
+      for (String type : new String[] {"P", "R"}) {
+        JSONObject row = discoverRow(stubTypedSpec(type), "Tarifa", "http://app/price-list");
+
+        assertFalse(row.has("windowName"), type);
+        assertFalse(row.has("windowUrl"), type);
+      }
+    }
+
+    @Test
+    @DisplayName("etendo_discover omits windowUrl without app base URL and windowName without "
+        + "window, keeping the spec listed (ETP-6421)")
+    void discoverOmitsUnresolvedWindowKeys() throws Exception {
+      JSONObject row = discoverRow(stubTypedSpec("W"), null, null);
+
+      assertEquals("price-list", row.getString("name"));
+      assertFalse(row.has("windowName"));
+      assertFalse(row.has("windowUrl"));
     }
 
     @Test
@@ -1573,6 +1780,34 @@ class McpToolRouterRouteTest {
     }
 
     @Test
+    @DisplayName("etendo_delete answers the delete guard's refusal (404, or the 409 a customization"
+        + " words) before the hook or the delete (ETP-5880, ETP-6365)")
+    void deleteOfForeignRecordIsRefusedBeforeAnyWork() throws Exception {
+      for (int status : new int[] { 404, 409 }) {
+        guardMock.when(() -> NeoActionRecordGuard.deleteRefusalFor(any(SFEntity.class),
+            any(NeoContext.class))).thenReturn(NeoResponse.error(status, "refused"));
+        JSONObject args = buildCrudArgs();
+        args.put("id", RECORD_ID);
+
+        JSONObject result = router.route("etendo_delete", args, WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        assertEquals(status,
+            new JSONObject(contentText(result)).getJSONObject("error").getInt("status"));
+      }
+      // Same guard as REST (NeoWritePreflight): asked with the DELETE context of the record.
+      ArgumentCaptor<NeoContext> asked = ArgumentCaptor.forClass(NeoContext.class);
+      guardMock.verify(() -> NeoActionRecordGuard.deleteRefusalFor(eq(entity), asked.capture()),
+          times(2));
+      for (NeoContext ctx : asked.getAllValues()) {
+        assertEquals("DELETE", ctx.getHttpMethod());
+        assertEquals(RECORD_ID, ctx.getRecordId());
+      }
+      dispatcherMock.verifyNoInteractions();
+      batchMock.verify(com.etendoerp.go.schemaforge.BatchService::currentJsonService, never());
+    }
+
+    @Test
     @DisplayName("a mixed body on a System row is refused before any field mapping or hook")
     void mixedBodyIsRefusedBeforeAnyWork() throws Exception {
       guardMock.when(() -> NeoActionRecordGuard.updateRefusalFor(any(SFEntity.class),
@@ -1795,6 +2030,94 @@ class McpToolRouterRouteTest {
       assertTrue(result.getBoolean("isError"));
       String text = result.getJSONArray("content").getJSONObject(0).getString("text");
       assertTrue(text.contains("column"));
+    }
+
+    /**
+     * ETP-6365: runs etendo_selectors on {@code currency} with {@code query}; the entity's
+     * customization serves the field when {@code customized}, else the generic selector answers.
+     * Returns the selector requests dispatched to the customization chain.
+     */
+    private List<com.etendoerp.go.schemaforge.NeoExtensionRequest> runSelectors(String query,
+        boolean customized, java.util.Map<String, String> contextParams,
+        org.openbravo.model.ad.datamodel.Column column, SFEntity entity) throws Exception {
+      SFSpec spec = mockSpec();
+      setupSpecLookup(spec);
+      setupEntityLookup(entity, mockTab());
+      NeoHandler customization = mock(NeoHandler.class);
+      NeoResponse served = NeoResponse.ok(new JSONObject().put("items",
+          new JSONArray().put(new JSONObject().put("id", "chf").put("label", "CHF"))));
+      List<com.etendoerp.go.schemaforge.NeoExtensionRequest> dispatched = new ArrayList<>();
+      JSONObject args = buildCrudArgs().put("column", "currency");
+      if (query != null) {
+        args.put("query", query);
+      }
+      try (MockedStatic<org.openbravo.base.model.ModelProvider> model =
+              mockStatic(org.openbravo.base.model.ModelProvider.class);
+          MockedStatic<McpSchemaFieldBuilder> fields = mockStatic(McpSchemaFieldBuilder.class);
+          MockedStatic<McpSelectorContextHelper> contextHelper = mockStatic(
+              McpSelectorContextHelper.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+          MockedStatic<com.etendoerp.go.schemaforge.NeoExtensionDispatcher> dispatcher =
+              mockStatic(com.etendoerp.go.schemaforge.NeoExtensionDispatcher.class)) {
+        model.when(org.openbravo.base.model.ModelProvider::getInstance)
+            .thenReturn(mock(org.openbravo.base.model.ModelProvider.class));
+        fields.when(() -> McpSchemaFieldBuilder.findColumn(any(), eq("currency"), any()))
+            .thenReturn(column);
+        contextHelper.when(() -> McpSelectorContextHelper.buildSelectorContextParams(any(), any()))
+            .thenReturn(contextParams);
+        dispatcher.when(() -> com.etendoerp.go.schemaforge.NeoExtensionDispatcher.dispatch(any()))
+            .thenAnswer(inv -> {
+              com.etendoerp.go.schemaforge.NeoExtensionRequest request = inv.getArgument(0);
+              dispatched.add(request);
+              boolean pre = request.phase()
+                  != com.etendoerp.go.schemaforge.NeoExtensionRequest.Phase.POST;
+              return new com.etendoerp.go.schemaforge.NeoExtensionResult(
+                  customized ? customization : null, customized && pre ? served : null, null);
+            });
+        selectorMock.when(() -> NeoSelectorService.querySelectorByColumn(any(SFEntity.class),
+            any(), anyString(), any(), anyInt(), anyInt(), any())).thenReturn(served);
+
+        JSONObject result = router.route("etendo_selectors", args, READ_SCOPES);
+
+        assertFalse(result.has("isError") && result.getBoolean("isError"), result.toString());
+      }
+      return dispatched;
+    }
+
+    @Test
+    @DisplayName("etendo_selectors hands the query to the entity's own selector as q (ETP-6365)")
+    void selectorsPassTheQueryToTheCustomizationAsQ() throws Exception {
+      // query, expected q in the customization's context (null = absent)
+      String[][] cases = { { "chf", "chf" }, { null, null }, { "  ", null } };
+      for (String[] c : cases) {
+        java.util.Map<String, String> contextParams = new java.util.HashMap<>();
+        contextParams.put("IsSOTrx", "Y");
+        List<com.etendoerp.go.schemaforge.NeoExtensionRequest> dispatched = runSelectors(c[0],
+            true, contextParams, mock(org.openbravo.model.ad.datamodel.Column.class),
+            mockEntity());
+
+        java.util.Map<String, String> sent = dispatched.get(0).context().getQueryParams();
+        assertEquals(c[1], sent.get("q"), "query=" + c[0]);
+        assertEquals("Y", sent.get("IsSOTrx"), "the selector context travels with it");
+        assertFalse(contextParams.containsKey("q"), "the caller's context is not modified");
+        selectorMock.verify(() -> NeoSelectorService.querySelectorByColumn(any(SFEntity.class),
+            any(), anyString(), any(), anyInt(), anyInt(), any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("etendo_selectors keeps the generic selector call unchanged: query as search, no q")
+    void selectorsKeepTheGenericCallUnchanged() throws Exception {
+      java.util.Map<String, String> contextParams = new java.util.HashMap<>();
+      contextParams.put("IsSOTrx", "Y");
+      org.openbravo.model.ad.datamodel.Column column =
+          mock(org.openbravo.model.ad.datamodel.Column.class);
+      SFEntity entity = mockEntity();
+
+      runSelectors("chf", false, contextParams, column, entity);
+
+      selectorMock.verify(() -> NeoSelectorService.querySelectorByColumn(entity, column,
+          "currency", "chf", 50, 0, contextParams));
+      assertFalse(contextParams.containsKey("q"));
     }
   }
 
@@ -2683,6 +3006,42 @@ class McpToolRouterRouteTest {
     }
   }
 
+  // ── etendo_routine (ETP-6236) ─────────────────────────────────────────
+
+  @Nested
+  @DisplayName("route — etendo_routine behind its flag")
+  class RoutineFlagTests {
+
+    @Test
+    @DisplayName("with the flag off a call is refused as tool_disabled and nothing runs")
+    void routineRefusedWhileFlagOff() throws Exception {
+      try (MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class)) {
+        flag.when(McpRoutinesFlag::isEnabled).thenReturn(false);
+        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE,
+            new JSONObject().put("mode", "help"), READ_SCOPES);
+
+        assertTrue(result.getBoolean("isError"));
+        JSONObject body = new JSONObject(
+            result.getJSONArray("content").getJSONObject(0).getString("text"));
+        assertEquals(McpConstants.ERROR_TOOL_DISABLED, body.getString("error"));
+      }
+    }
+
+    @Test
+    @DisplayName("with the flag on the same call is answered by the tool")
+    void routineRoutedWhileFlagOn() throws Exception {
+      try (MockedStatic<McpRoutinesFlag> flag = mockStatic(McpRoutinesFlag.class)) {
+        flag.when(McpRoutinesFlag::isEnabled).thenReturn(true);
+        JSONObject result = router.route(McpConstants.TOOL_NEO_ROUTINE,
+            new JSONObject().put("mode", "help"), READ_SCOPES);
+
+        assertFalse(result.optBoolean("isError", false), result.toString());
+        assertTrue(result.getJSONArray("content").getJSONObject(0).getString("text")
+            .contains("examples"));
+      }
+    }
+  }
+
   // ── docs ────────────────────────────────────────────────────────────────
 
   @Nested
@@ -2720,6 +3079,105 @@ class McpToolRouterRouteTest {
       assertTrue(result.getBoolean("isError"));
       String text = result.getJSONArray("content").getJSONObject(0).getString("text");
       assertTrue(text.contains("topic"));
+    }
+
+    private JSONObject docsFailure(Throwable failure) throws Exception {
+      return docsFailure(failure, null);
+    }
+
+    private JSONObject docsFailure(Throwable failure, String token) throws Exception {
+      Context7DocsClient mockClient = mock(Context7DocsClient.class);
+      when(mockClient.fetchDocs(anyString(), org.mockito.ArgumentMatchers.anyInt(),
+          anyString(), org.mockito.ArgumentMatchers.any())).thenThrow((RuntimeException) failure);
+      McpToolRouter docsRouter = new McpToolRouter() {
+        @Override
+        String resolveContext7Token() {
+          return token;
+        }
+      };
+      JSONObject args = new JSONObject();
+      args.put("topic", "finance");
+      return docsRouter.handleDocs(args, mockClient);
+    }
+
+    private String errorText(JSONObject result) throws Exception {
+      assertTrue(result.getBoolean("isError"));
+      return result.getJSONArray("content").getJSONObject(0).getString("text");
+    }
+
+    @Test
+    @DisplayName("docs 401 points the agent to the ETGO_Context7Token preference")
+    void docsUnauthorizedMentionsToken() throws Exception {
+      String text = errorText(docsFailure(new Context7DocsException("status 401", 401, null)));
+      assertTrue(text.contains("ETGO_Context7Token"), text);
+    }
+
+    @Test
+    @DisplayName("docs 429 mentions the rate limit and the token")
+    void docsRateLimitMentionsToken() throws Exception {
+      String text = errorText(docsFailure(new Context7DocsException("status 429", 429, null)));
+      assertTrue(text.contains("rate limit"), text);
+      assertTrue(text.contains("ETGO_Context7Token"), text);
+    }
+
+    @Test
+    @DisplayName("docs 503 and network failures tell the agent to retry later")
+    void docsUnavailableMentionsRetry() throws Exception {
+      assertTrue(errorText(docsFailure(new Context7DocsException("status 503", 503, null)))
+          .contains("retry later"));
+      assertTrue(errorText(docsFailure(new Context7DocsException("timeout", -1, null)))
+          .contains("retry later"));
+    }
+
+    @Test
+    @DisplayName("docs failure log level: 401/403/404 ERROR, others WARN")
+    void docsFailureLogLevelByStatus() {
+      for (int status : new int[] { 401, 403, 404 }) {
+        assertEquals(org.apache.logging.log4j.Level.ERROR, Context7DocsException.logLevel(status));
+      }
+      for (int status : new int[] { 429, 500, 503, -1 }) {
+        assertEquals(org.apache.logging.log4j.Level.WARN, Context7DocsException.logLevel(status));
+      }
+    }
+
+    @Test
+    @DisplayName("docs failure text never contains the configured Context7 API key")
+    void docsFailureNeverLeaksApiKey() throws Exception {
+      String apiKey = "ctx7-secret-api-key";
+      Throwable[] failures = {
+          new Context7DocsException("status 401", 401, null),
+          new Context7DocsException("status 403", 403, null),
+          new Context7DocsException("status 404", 404, null),
+          new Context7DocsException("status 429", 429, null),
+          new Context7DocsException("status 503", 503, null),
+          new Context7DocsException("timeout", -1, null),
+          new IllegalStateException("boom") };
+      for (Throwable failure : failures) {
+        String text = errorText(docsFailure(failure, apiKey));
+        assertFalse(text.contains(apiKey), text);
+      }
+    }
+
+    @Test
+    @DisplayName("docsFailureMessage covers 403 and 404 and keeps the cause chain for -1")
+    void docsFailureMessageCases() {
+      assertTrue((new Context7DocsException("x", 403, null)).agentMessage()
+          .contains("ETGO_Context7Token"));
+      assertTrue((new Context7DocsException("x", 404, null)).agentMessage()
+          .contains("library or URL not found (status 404)"));
+      java.net.ConnectException cause = new java.net.ConnectException("c");
+      cause.initCause(new java.net.UnknownHostException("context7.com"));
+      String text = new Context7DocsException(
+          "Context7 request failed: " + Context7DocsException.describeCauseChain(cause),
+          -1, null).agentMessage();
+      assertTrue(text.contains("UnknownHostException: context7.com"), text);
+    }
+
+    @Test
+    @DisplayName("docs unexpected exception keeps the generic error message")
+    void docsUnexpectedExceptionKeepsGenericPath() throws Exception {
+      String text = errorText(docsFailure(new IllegalStateException("boom")));
+      assertTrue(text.startsWith("Error fetching docs:"), text);
     }
 
     @Test
@@ -3032,6 +3490,65 @@ class McpToolRouterRouteTest {
       assertEquals("warning", body.getString("processResult"));
     }
 
+    /**
+     * The goods shipment customization over MCP: the real {@code GoodsShipmentHeaderHandler} is
+     * the resolved customization of an {@code etendo_action} documentAction call. Its pre-hook
+     * snapshots before the button fires, and its post-hook runs once, after the button, with the
+     * action's result already set as {@code previousResult}.
+     */
+    @Test
+    @DisplayName("etendo_action runs the goods shipment telemetry pre and post hooks around the button")
+    void actionRunsTheGoodsShipmentTelemetryHooks() throws Exception {
+      SFSpec spec = mockSpec();
+      SFEntity entity = mockEntity();
+      when(entity.getJavaQualifier()).thenReturn(HANDLER_QUALIFIER);
+      Tab tab = mockTab();
+      setupSpecLookup(spec);
+      setupEntityLookup(entity, tab);
+      JSONObject responseBody = new JSONObject();
+      responseBody.put("status", "success");
+      responseBody.put("message", "Process completed successfully");
+      List<String> calls = new ArrayList<>();
+      List<Integer> previousStatuses = new ArrayList<>();
+      buttonActionMock.when(() -> NeoButtonActionHelper.executeButtonActionCore(any(), any(), any(),
+          any())).thenAnswer(inv -> {
+            calls.add("button");
+            return NeoResponse.ok(responseBody);
+          });
+      // the real handler refreshes the draft match rows through the session before completing
+      when(mockOBDal.getSession()).thenReturn(
+          mock(org.hibernate.Session.class, org.mockito.Mockito.RETURNS_DEEP_STUBS));
+      try (MockedStatic<NeoHandlerLookup> lookupMock = mockStatic(NeoHandlerLookup.class);
+           MockedStatic<com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry> telemetry =
+               mockStatic(com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry.class)) {
+        lookupMock.when(() -> NeoHandlerLookup.byQualifier(anyString()))
+            .thenReturn(new com.etendoerp.go.schemaforge.GoodsShipmentHeaderHandler());
+        telemetry.when(() -> com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry
+            .beforeAction(any(NeoContext.class))).thenAnswer(inv -> {
+              calls.add("before:" + ((NeoContext) inv.getArgument(0)).getRecordId());
+              return null;
+            });
+        telemetry.when(() -> com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry
+            .afterAction(any(NeoContext.class))).thenAnswer(inv -> {
+              NeoContext ctx = inv.getArgument(0);
+              calls.add("after:" + ctx.getRecordId());
+              previousStatuses.add(ctx.getPreviousResult().getHttpStatus());
+              return null;
+            });
+        JSONObject args = new JSONObject();
+        args.put("spec", "goods-shipment");
+        args.put("entity", "goodsShipment");
+        args.put("id", RECORD_ID);
+        args.put("action", "documentAction");
+
+        JSONObject result = router.route("etendo_action", args, ACTION_SCOPES);
+
+        assertFalse(result.has("isError"), contentText(result));
+        assertEquals(List.of("before:" + RECORD_ID, "button", "after:" + RECORD_ID), calls);
+        assertEquals(List.of(200), previousStatuses);
+      }
+    }
+
     @Test
     @DisplayName("etendo_action runs the entity NeoHandler hooks around the button action")
     void actionRunsEntityHandlerHooks() throws Exception {
@@ -3206,6 +3723,7 @@ class McpToolRouterRouteTest {
   class ActionBatchTests {
 
     private static final String ACTION_NAME = "documentAction";
+    private MockedStatic<org.openbravo.base.model.ModelProvider> modelMock;
 
     @BeforeEach
     void setupBatchSupport() {
@@ -3213,6 +3731,9 @@ class McpToolRouterRouteTest {
           .thenCallRealMethod();
       supportMock.when(() -> McpToolRouterSupport.resolveStatusFromErrorBody(any()))
           .thenCallRealMethod();
+      // Error normalization has its own tests; retain the guard's body at this mocked boundary.
+      supportMock.when(() -> McpToolRouterSupport.toMcpHandlerError(any(), anyInt()))
+          .thenAnswer(invocation -> invocation.getArgument(0));
       // the batch calls this one; with the support class mocked it must run for real
       supportMock.when(() -> McpToolRouterSupport.validateArgs(any(), any(String[].class)))
           .thenCallRealMethod();
@@ -3225,6 +3746,39 @@ class McpToolRouterRouteTest {
       SFEntity entity = mockEntity();
       setupSpecLookup(spec);
       setupEntityLookup(entity, mockTab());
+
+      // Keep the real ownership/missing-document guards: these batches address existing orders
+      // readable by this tenant. Model metadata is a unit fixture, never a live DAL bootstrap.
+      org.openbravo.base.model.Entity dal = mock(org.openbravo.base.model.Entity.class);
+      when(dal.getName()).thenReturn("Order");
+      org.openbravo.base.model.ModelProvider provider =
+          mock(org.openbravo.base.model.ModelProvider.class);
+      when(provider.getEntityByTableId(TABLE_ID)).thenReturn(dal);
+      modelMock = mockStatic(org.openbravo.base.model.ModelProvider.class);
+      modelMock.when(org.openbravo.base.model.ModelProvider::getInstance).thenReturn(provider);
+      OBContext context = mock(OBContext.class);
+      when(context.getReadableClients()).thenReturn(new String[] {"batch-client"});
+      when(context.getReadableOrganizations()).thenReturn(new String[] {"batch-org"});
+      obContextMock.when(OBContext::getOBContext).thenReturn(context);
+      when(mockOBDal.get(eq("Order"), anyString())).thenAnswer(inv -> {
+        org.openbravo.model.common.order.Order row =
+            mock(org.openbravo.model.common.order.Order.class);
+        org.openbravo.model.ad.system.Client client =
+            mock(org.openbravo.model.ad.system.Client.class);
+        when(client.getId()).thenReturn("foreign".equals(inv.getArgument(1))
+            ? "other-client" : "batch-client");
+        when(row.getClient()).thenReturn(client);
+        org.openbravo.model.common.enterprise.Organization org =
+            mock(org.openbravo.model.common.enterprise.Organization.class);
+        when(org.getId()).thenReturn("batch-org");
+        when(row.getOrganization()).thenReturn(org);
+        return row;
+      });
+    }
+
+    @AfterEach
+    void closeBatchMetadata() {
+      modelMock.close();
     }
 
     private JSONObject batchArgs(String... ids) throws Exception {
@@ -3239,6 +3793,56 @@ class McpToolRouterRouteTest {
 
     private NeoResponse processOk(String message) throws Exception {
       return NeoResponse.ok(new JSONObject().put("status", "success").put("message", message));
+    }
+
+    /**
+     * {@code etendo_action_batch} goes through the same single-document path per id: the goods
+     * shipment customization's pre and post hooks run once per document, the post-hook after that
+     * document's button and with its result set.
+     */
+    @Test
+    @DisplayName("etendo_action_batch runs the goods shipment telemetry hooks once per completed id")
+    void batchRunsTheGoodsShipmentTelemetryHooksOncePerDocument() throws Exception {
+      SFEntity entity = mockEntity();
+      when(entity.getJavaQualifier()).thenReturn("goods-shipment-test-handler");
+      setupEntityLookup(entity, mockTab());
+      List<String> calls = new ArrayList<>();
+      buttonActionMock.when(() -> NeoButtonActionHelper.executeButtonActionCore(
+          any(SFEntity.class), anyString(), anyString(), any()))
+          .thenAnswer(inv -> {
+            calls.add("button:" + inv.getArgument(1));
+            return processOk("completed");
+          });
+      // the real handler refreshes the draft match rows through the session before completing
+      when(mockOBDal.getSession()).thenReturn(
+          mock(org.hibernate.Session.class, org.mockito.Mockito.RETURNS_DEEP_STUBS));
+      try (MockedStatic<NeoHandlerLookup> lookupMock = mockStatic(NeoHandlerLookup.class);
+           MockedStatic<com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry> telemetry =
+               mockStatic(com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry.class)) {
+        lookupMock.when(() -> NeoHandlerLookup.byQualifier(anyString()))
+            .thenReturn(new com.etendoerp.go.schemaforge.GoodsShipmentHeaderHandler());
+        telemetry.when(() -> com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry
+            .beforeAction(any(NeoContext.class))).thenAnswer(inv -> {
+              calls.add("before:" + ((NeoContext) inv.getArgument(0)).getRecordId());
+              return null;
+            });
+        telemetry.when(() -> com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry
+            .afterAction(any(NeoContext.class))).thenAnswer(inv -> {
+              NeoContext ctx = inv.getArgument(0);
+              assertEquals(200, ctx.getPreviousResult().getHttpStatus());
+              calls.add("after:" + ctx.getRecordId());
+              return null;
+            });
+
+        JSONObject result = router.route("etendo_action_batch", batchArgs("o1", "o2", "o3"),
+            WRITE_SCOPES);
+
+        assertFalse(result.has("isError"), contentText(result));
+        assertEquals(List.of(
+            "before:o1", "button:o1", "after:o1",
+            "before:o2", "button:o2", "after:o2",
+            "before:o3", "button:o3", "after:o3"), calls);
+      }
     }
 
     @Test
@@ -3302,6 +3906,24 @@ class McpToolRouterRouteTest {
 
       assertFalse(answer.getJSONArray("results").getJSONObject(0).getBoolean("ok"));
       assertTrue(answer.getJSONArray("results").getJSONObject(1).getBoolean("ok"));
+    }
+
+    @Test
+    @DisplayName("another tenant's document is refused before its process runs")
+    void foreignDocumentRunsNothing() throws Exception {
+      JSONObject answer = new JSONObject(contentText(
+          router.route("etendo_action_batch", batchArgs("foreign"), WRITE_SCOPES)));
+
+      assertEquals(0, answer.getJSONObject("summary").getInt("succeeded"));
+      assertEquals(1, answer.getJSONObject("summary").getInt("failed"));
+      assertFalse(answer.getJSONArray("results").getJSONObject(0).getBoolean("ok"));
+      JSONObject refusal = answer.getJSONArray("results").getJSONObject(0)
+          .getJSONObject("error").getJSONObject("error");
+      assertEquals(404, refusal.getInt("status"));
+      assertEquals("Record not found", refusal.getString("message"));
+      buttonActionMock.verify(() -> NeoButtonActionHelper.executeButtonActionCore(
+          any(), anyString(), anyString(), any()), never());
+      verify(mockOBDal, never()).commitAndClose();
     }
 
     @Test

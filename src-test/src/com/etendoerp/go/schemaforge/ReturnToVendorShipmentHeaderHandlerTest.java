@@ -84,7 +84,7 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *
  * <p>Covers:
  * <ul>
- *   <li>{@code handle()} — non-ACTION exit, clone delegation, unknown action, importReceiptLines
+ *   <li>{@code handle()} — importReceiptLines
  *       guard conditions, availableReceipts (SQL and error paths),
  *       availableReceiptLines (SQL and error paths), createReturnInvoice guard conditions,
  *       and the documentAction (fillMissingStorageBins) pass-through.</li>
@@ -94,10 +94,14 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *       to agents ({@code actionContracts()}).</li>
  * </ul>
  *
+ * <p>What it shares with the customer return (posting/unpost/sifDefaults wiring, the generic
+ * action routing) is covered by {@code AbstractReturnDocumentHeaderHandlerTest}.
+ *
  * @covers com.etendoerp.go.schemaforge.ReturnToVendorShipmentHeaderHandler
  * @covers com.etendoerp.go.schemaforge.NeoQuotaCreateCheck
  * @covers com.etendoerp.go.schemaforge.ReturnShipmentUtils
  * @covers com.etendoerp.go.schemaforge.ReturnInvoiceSupport
+ * @covers com.etendoerp.go.schemaforge.InvoiceSifPreset
  */
 public class ReturnToVendorShipmentHeaderHandlerTest {
 
@@ -113,46 +117,6 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
     handler.cloneRecordHandler = mock(NeoCloneRecordHandler.class);
     handler.createDraftInvoiceHandler = mock(CreateDraftInvoiceHandler.class);
     when(handler.cloneRecordHandler.handle(any())).thenReturn(null);
-  }
-
-  // ── handle() — non-ACTION early exit ──────────────────────────────────────
-
-  /**
-   * Non-ACTION endpoint: handle returns null immediately.
-   */
-  @Test
-  public void testHandleReturnsNullForNonActionEndpoint() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("GET").endpointType(NeoEndpointType.CRUD).build();
-    assertNull(handler.handle(ctx));
-  }
-
-  // ── handle() — clone handler delegation ───────────────────────────────────
-
-  /**
-   * ACTION "clone": delegates to cloneRecordHandler and returns its response.
-   */
-  @Test
-  public void testHandleDelegatesToCloneHandlerAndReturnsItsResponse() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("clone").build();
-    NeoResponse cloneResp = new NeoResponse(200, new JSONObject());
-    when(handler.cloneRecordHandler.handle(ctx)).thenReturn(cloneResp);
-    assertSame(cloneResp, handler.handle(ctx));
-  }
-
-  // ── handle() — action routing ─────────────────────────────────────────────
-
-  /**
-   * ACTION with an unrecognised field name: handle returns null.
-   */
-  @Test
-  public void testHandleReturnsNullForUnknownAction() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("unknownAction").build();
-    assertNull(handler.handle(ctx));
   }
 
   // ── handle() — importReceiptLines guard conditions ─────────────────────────
@@ -385,19 +349,6 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
   // ── handle() — createReturnInvoice guard conditions ───────────────────────
 
   /**
-   * ACTION "createReturnInvoice" with null recordId: returns 400.
-   */
-  @Test
-  public void testHandleCreateReturnInvoiceMissingRecordIdReturnsBadRequest() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("createReturnInvoice").recordId(null).build();
-    NeoResponse result = handler.handle(ctx);
-    assertNotNull(result);
-    assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
-  }
-
-  /**
    * ACTION "createReturnInvoice", OBDal.get returns null: returns 404.
    */
   @Test
@@ -491,8 +442,8 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
       when(org.getId()).thenReturn("org-1");
       when(returnDoc.getOrganization()).thenReturn(org);
       DocumentType docType = mock(DocumentType.class);
-      utils.when(() -> ReturnShipmentUtils.findReturnDocTypeForOrg(any(), eq("org-1"),
-          eq("API"), anyBoolean(), anyBoolean(), anyBoolean())).thenReturn(docType);
+      // ETP-6179: the handler resolves it through the lookup the sifDefaults preview shares.
+      utils.when(() -> ReturnShipmentUtils.findReturnInvoiceDocType(returnDoc)).thenReturn(docType);
       support.when(() -> ReturnInvoiceSupport.createReturnInvoice(any(), anyString(), any(),
           any(), anyBoolean(), any(), any())).thenThrow(QuotaRefusalTestSupport.refusal());
 
@@ -561,32 +512,7 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
     }
   }
 
-  // ── handle() — documentAction pass-through ────────────────────────────────
-
-  /**
-   * ACTION "documentAction": fillMissingStorageBins is called and handle returns null,
-   * leaving the NEO native completion handler to process the request.
-   */
-  @Test
-  public void testHandleDocumentActionReturnsNull() {
-    // fillMissingStorageBins exits early when recordId is null
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("documentAction").recordId(null).build();
-    assertNull(handler.handle(ctx));
-  }
-
   // ── afterHandle() — guard conditions ──────────────────────────────────────
-
-  /**
-   * Non-GET endpoint: afterHandle returns null immediately.
-   */
-  @Test
-  public void testAfterHandleReturnsNullForNonGetMethod() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION).build();
-    assertNull(handler.afterHandle(ctx));
-  }
 
   /**
    * GET without a previous result: afterHandle returns null.
@@ -1129,13 +1055,17 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
     java.util.Map<String, NeoActionContract> contracts = handler.actionContracts();
 
     assertEquals(java.util.List.of("availableReceipts", "availableReceiptLines",
-        "importReceiptLines", "rectifiableInvoices", "createReturnInvoice", "post", "unpost",
-        "documentAction"),
+        "importReceiptLines", "rectifiableInvoices", "createReturnInvoice", "sifDefaults", "post",
+        "unpost", "documentAction"),
         java.util.List.copyOf(contracts.keySet()));
     assertFalse(contracts.get("availableReceipts").isMutating());
     assertFalse(contracts.get("availableReceiptLines").isMutating());
     assertTrue(contracts.get("importReceiptLines").isMutating());
     assertTrue(contracts.get("documentAction").getDescription().contains("DRAFT"));
+    // ETP-6179: the rectificativa's SIF fields, previewed and accepted like the customer return
+    assertFalse(contracts.get("sifDefaults").isMutating());
+    assertTrue(contracts.get("createReturnInvoice").getParams().stream()
+        .anyMatch(p -> "sifFields".equals(p.getName())));
   }
 
   /** Every declared action is one handle() dispatches (a 400 with no record and no body), except
@@ -1489,36 +1419,7 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
     }
   }
 
-  @Test
-  public void handleRectifiableInvoices_missingRecordIdReturnsBadRequest() {
-    NeoResponse result = handler.handle(NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("rectifiableInvoices").build());
-    assertNotNull(result);
-    assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
-  }
-
-
   // ── ETP-5712: discoverability, response shape, duplicates, zero-amount guard ──────
-
-  /**
-   * ETP-5712: confirming a return does NOT create the factura rectificativa, and an agent that
-   * reads only {@code documentAction} must learn that and the call that does. The goods
-   * receipt/shipment keep their own text ({@link InOutCompletionContract#CONTRACT}).
-   */
-  @Test
-  public void testDocumentActionDescriptionSaysConfirmingDoesNotCreateTheRectificativa() {
-    String text = handler.actionContracts().get("documentAction").getDescription();
-
-    assertTrue(text, text.contains("DRAFT"));
-    assertTrue(text, text.contains("createReturnInvoice"));
-    assertTrue(text, text.contains("factura rectificativa"));
-    assertTrue(text, text.contains("does NOT create"));
-    assertFalse("the return text must not be the goods receipt/shipment one",
-        text.contains("createGoodsReceipt"));
-    assertFalse("the shared goods receipt/shipment contract stays untouched",
-        InOutCompletionContract.CONTRACT.getDescription().contains("createReturnInvoice"));
-  }
 
   /** ETP-5712: the createReturnInvoice description warns about duplicates and lists the response. */
   @Test
@@ -1594,6 +1495,43 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
         order.verify(completion.processInvoiceUtil)
             .process(eq("ret-inv-1"), eq("CO"), anyString(), anyString(), anyString(), any(), any());
         order.verify(dal).refresh(completed);
+      }
+    }
+  }
+
+  /**
+   * ETP-6179 CP-12: the vendor return's contract does not declare {@code validateOnly}, so the key,
+   * if sent anyway, is not read (ReturnInvoiceKind.acceptsValidateOnly false): the real call runs
+   * and creates and completes the rectificativa, it is not answered as a dry run.
+   */
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void handleCreateReturnInvoice_validateOnlyIsNotReadOnTheVendorReturn() throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-1");
+      when(dal.get(eq(Invoice.class), eq("inv-src-1"))).thenReturn(mock(Invoice.class));
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        mockCompletedInvoice(dal, "ret-inv-1", "REC-2000001", "CO");
+
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("ret-1")
+            .requestBody(new JSONObject().put("validateOnly", true)).build());
+
+        assertEquals(200, result.getHttpStatus());
+        JSONObject data = result.getBody().getJSONObject("response").getJSONObject("data");
+        assertFalse(data.has("validateOnly"));
+        assertEquals("ret-inv-1", data.getString("id"));
+        verify(completion.processInvoiceUtil, Mockito.times(1))
+            .process(eq("ret-inv-1"), eq("CO"), anyString(), anyString(), anyString(), any(), any());
       }
     }
   }
@@ -1996,24 +1934,131 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
     }
   }
 
-  // ── ETP-5714: the unpost gate is wired in front of the posting service ─────
+  // ── sifDefaults: the SIF fields of its factura rectificativa (ETP-6179) ──
 
-  /** The behavior of the gate is covered in {@code GoodsPostingContractsTest}; this is the wiring. */
+  /**
+   * sifDefaults on a return to a vendor previews its purchase factura rectificativa: SII only —
+   * never VERI*FACTU or TicketBAI, even with both configured.
+   */
   @Test
-  public void handle_unpostGateRunsBeforeThePostingService() throws Exception {
-    com.etendoerp.go.schemaforge.handlers.DocumentPostingService service =
-        mock(com.etendoerp.go.schemaforge.handlers.DocumentPostingService.class);
-    NeoContext ctx = NeoContext.builder().httpMethod("POST")
-        .endpointType(NeoEndpointType.ACTION).fieldName("unpost").recordId("r-1").build();
-    NeoResponse refusal = NeoResponse.error(422, "not posted");
-    ReturnToVendorShipmentHeaderHandler h = new ReturnToVendorShipmentHeaderHandler();
-    h.setPostingService(service);
+  public void handle_sifDefaultsPreviewsThePurchaseRectificativaWithSiiOnly() throws Exception {
+    try (InvoiceSifPreviewTestSupport.PreviewMocks mocks =
+        new InvoiceSifPreviewTestSupport.PreviewMocks(true)) {
+      ShipmentInOut returnDoc = mock(ShipmentInOut.class);
+      Organization sourceOrg = InvoiceSifPreviewTestSupport.org();
+      when(returnDoc.getOrganization()).thenReturn(sourceOrg);
+      when(returnDoc.isSalesTransaction()).thenReturn(false);
+      when(mocks.dal.get(ShipmentInOut.class, "ret-1")).thenReturn(returnDoc);
+      stubDocTypeLookup(mocks.dal, InvoiceSifPreviewTestSupport.ORG_ID);
 
-    try (MockedStatic<GoodsPostingContracts> gate = Mockito.mockStatic(GoodsPostingContracts.class)) {
-      gate.when(() -> GoodsPostingContracts.checkUnpost(ctx)).thenReturn(refusal);
+      NeoResponse response =
 
-      assertSame(refusal, h.handle(ctx));
-      Mockito.verify(service, Mockito.never()).handleAction(any());
+          handler.handle(InvoiceSifPreviewTestSupport.sifDefaults(
+              "return-to-vendor-shipment", "ret-1"));
+
+      JSONObject data = InvoiceSifPreviewTestSupport.assertPreview(response);
+      assertEquals(List.of("SII"), InvoiceSifPreviewTestSupport.systems(data));
+      assertFalse(data.getBoolean("sales"));
+      assertTrue(data.getBoolean("rectificative"));
+      InvoiceSifPreviewTestSupport.assertNoVerifactuOrTicketBaiField(data);
+      assertEquals("F1", data.getJSONObject("fields")
+          .getString(Invoice.PROPERTY_AEATSIICLAVETIPOFC));
+      Mockito.verify(mocks.dal, Mockito.never()).save(any());
+    }
+  }
+
+  // ── createReturnInvoice: the sifFields are applied after the first save (ETP-6179) ──
+
+  /** The body every createReturnInvoice test below sends: one SIF field. */
+  private static JSONObject sifBody() throws Exception {
+    return new JSONObject().put(InvoiceSifPreset.PARAM_SIF_FIELDS,
+        new JSONObject().put(Invoice.PROPERTY_AEATSIIMOTIVORECTIF, "R1"));
+  }
+
+  /**
+   * The caller's sifFields reach InvoiceSifPreset.applyBeforeCompletion with the invoice once it
+   * is saved and flushed — so its header row exists — and before it is completed.
+   */
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void handleCreateReturnInvoice_appliesTheSifFieldsAfterTheFirstSave() throws Exception {
+    JSONObject body = sifBody();
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      Invoice invoice = mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-sif");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess());
+           MockedStatic<InvoiceSifPreset> sifMock = Mockito.mockStatic(InvoiceSifPreset.class,
+               invocation -> {
+                 if (!"applyBeforeCompletion".equals(invocation.getMethod().getName())) {
+                   return invocation.callRealMethod();
+                 }
+                 // the header row is saved and flushed, and not yet completed
+                 Mockito.verify(dal).save(invoice);
+                 Mockito.verify(dal, Mockito.atLeastOnce()).flush();
+                 Mockito.verifyNoInteractions(completion.processInvoiceUtil);
+                 return null;
+               })) {
+        mockCompletedInvoice(dal, "ret-inv-sif", "REC-SIF", "CO");
+
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("ret-1").requestBody(body).build());
+
+        assertEquals(200, result.getHttpStatus());
+        sifMock.verify(() -> InvoiceSifPreset.applyBeforeCompletion(invoice, body,
+            InvoiceSifPreset.RETURN_RECTIFICATION_DEFAULT));
+        Mockito.verify(completion.processInvoiceUtil, Mockito.times(1))
+            .process(eq("ret-inv-sif"), eq("CO"), anyString(), anyString(), anyString(), any(),
+                any());
+      }
+    }
+  }
+
+  /**
+   * A refused SIF value answers its 422 and rolls back the invoice already saved: nothing is
+   * completed and nothing is left behind.
+   */
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void handleCreateReturnInvoice_aRefusedSifFieldRollsTheInvoiceBack() throws Exception {
+    JSONObject body = sifBody();
+    NeoResponse refusal = NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE,
+        new JSONObject().put("success", false)
+            .put("messageKeys", new JSONArray().put(InvoiceSifPreset.MSG_FIELD_INVALID)));
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      Invoice invoice = mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-refused");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess());
+           MockedStatic<InvoiceSifPreset> sifMock = Mockito.mockStatic(InvoiceSifPreset.class,
+               invocation -> {
+                 if (!"applyBeforeCompletion".equals(invocation.getMethod().getName())) {
+                   return invocation.callRealMethod();
+                 }
+                 throw new InvoiceSifPreset.Refused(refusal);
+               })) {
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("ret-1").requestBody(body).build());
+
+        assertSame(refusal, result);
+        Mockito.verify(dal).save(invoice);
+        Mockito.verify(dal).rollbackAndClose();
+        Mockito.verifyNoInteractions(completion.processInvoiceUtil);
+      }
     }
   }
 }

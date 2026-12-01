@@ -20,7 +20,6 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -38,9 +37,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Modifier;
-
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -49,7 +45,6 @@ import org.openbravo.dal.service.OBQuery;
 
 import com.etendoerp.go.schemaforge.util.NeoTrl;
 
-import com.etendoerp.go.schemaforge.selector.meta.SelectorMeta;
 
 /**
  * Unit tests for {@link NeoSelectorExecutionHelper}.
@@ -61,15 +56,6 @@ import com.etendoerp.go.schemaforge.selector.meta.SelectorMeta;
  * @covers com.etendoerp.go.schemaforge.NeoSelectorExecutionHelper
  */
 class NeoSelectorExecutionHelperTest {
-
-  @Test
-  @DisplayName("Utility class hides its constructor")
-  void utilityClassHidesConstructor() throws ReflectiveOperationException {
-    Constructor<NeoSelectorExecutionHelper> constructor = NeoSelectorExecutionHelper.class.getDeclaredConstructor();
-    assertEquals(Modifier.PRIVATE, constructor.getModifiers() & Modifier.PRIVATE);
-    constructor.setAccessible(true);
-    constructor.newInstance();
-  }
 
 
   // ------------------------------------------------------------------ //
@@ -150,7 +136,7 @@ class NeoSelectorExecutionHelperTest {
     void appendsLikeClauseToEmpty() {
       StringBuilder hql = new StringBuilder();
       NeoSelectorExecutionHelper.appendSimpleSearchFilter(hql, "name", "test");
-      assertEquals("lower(e.name) LIKE :search", hql.toString());
+      assertEquals("(upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search)", hql.toString());
     }
 
     @Test
@@ -158,7 +144,7 @@ class NeoSelectorExecutionHelperTest {
     void appendsLikeClauseWithAnd() {
       StringBuilder hql = new StringBuilder("e.active = true");
       NeoSelectorExecutionHelper.appendSimpleSearchFilter(hql, "commercialName", "acme");
-      assertEquals("e.active = true AND lower(e.commercialName) LIKE :search", hql.toString());
+      assertEquals("e.active = true AND (upper(e.commercialName) LIKE :searchLoose AND lower(e.commercialName) LIKE :search)", hql.toString());
     }
   }
 
@@ -185,9 +171,9 @@ class NeoSelectorExecutionHelperTest {
     void noIdsKeepsPlainPredicate() {
       StringBuilder hql = new StringBuilder("e.active = true");
       Map<String, Object> params = new HashMap<>();
-      NeoSelectorExecutionHelper.appendSearchWithMatchIds(hql, "lower(e.name) LIKE :search",
+      NeoSelectorExecutionHelper.appendSearchWithMatchIds(hql, "(upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search)",
           Set.of(), params);
-      assertEquals("e.active = true AND lower(e.name) LIKE :search", hql.toString());
+      assertEquals("e.active = true AND (upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search)", hql.toString());
       assertTrue(params.isEmpty());
     }
 
@@ -196,9 +182,9 @@ class NeoSelectorExecutionHelperTest {
     void idsWidenTheSearch() {
       StringBuilder hql = new StringBuilder("e.active = true");
       Map<String, Object> params = new HashMap<>();
-      NeoSelectorExecutionHelper.appendSearchWithMatchIds(hql, "lower(e.name) LIKE :search",
+      NeoSelectorExecutionHelper.appendSearchWithMatchIds(hql, "(upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search)",
           Set.of("t1"), params);
-      assertEquals("e.active = true AND (lower(e.name) LIKE :search OR e.id IN (:searchMatchIds))",
+      assertEquals("e.active = true AND ((upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search) OR e.id IN (:searchMatchIds))",
           hql.toString());
       assertEquals(Set.of("t1"), params.get("searchMatchIds"));
     }
@@ -236,8 +222,8 @@ class NeoSelectorExecutionHelperTest {
       StringBuilder hql = new StringBuilder();
       NeoSelectorExecutionHelper.appendTranslatedSearchFilter(hql, "name", "pie", uomTrl);
       assertEquals(
-          "(lower(e.name) LIKE :search OR exists (from UOMTrl t2 where t2.uOM = e "
-              + "and t2.language.language = :searchLang and lower(t2.name) LIKE :search))",
+          "((upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search) OR exists (from UOMTrl t2 where t2.uOM = e "
+              + "and t2.language.language = :searchLang and (upper(t2.name) LIKE :searchLoose AND lower(t2.name) LIKE :search)))",
           hql.toString());
     }
 
@@ -247,7 +233,7 @@ class NeoSelectorExecutionHelperTest {
       StringBuilder hql = new StringBuilder("e.active = true");
       NeoSelectorExecutionHelper.appendTranslatedSearchFilter(hql, "name", "pie", uomTrl);
       assertTrue(hql.toString().startsWith(
-          "e.active = true AND (lower(e.name) LIKE :search OR exists (from UOMTrl t2"));
+          "e.active = true AND ((upper(e.name) LIKE :searchLoose AND lower(e.name) LIKE :search) OR exists (from UOMTrl t2"));
     }
   }
 

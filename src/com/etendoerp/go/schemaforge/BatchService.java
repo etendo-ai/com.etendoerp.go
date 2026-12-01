@@ -112,6 +112,13 @@ import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
  *       underneath the batch, which no caller-side rollback can undo.</li>
  * </ul>
  *
+ * <p>Deletes (ETP-6143): an operation with {@code "method":"DELETE"} and a {@code "recordId"}
+ * removes that record instead of creating one, through the same access checks, write preflight and
+ * customization hooks as {@code DELETE /sws/neo/{spec}/{entity}/{id}}. It takes no {@code body}
+ * and no {@code parentRef}. A bulk delete is sent as {@code async:true}, one operation per record:
+ * each record is then its own row (its own transaction), so a record still in use fails alone and
+ * the job reports progress row by row.</p>
+ *
  * <p>Find-or-create logic is intentionally NOT in the server. Callers (the UI
  * descriptor or an LLM agent) decide whether to look up an entity first and
  * either embed an existing id or include a create op. This keeps the endpoint
@@ -121,7 +128,7 @@ import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
  */
 public class BatchService {
 
-  private static final String KEY_ERROR = "error";
+  static final String KEY_ERROR = "error";
   private static final Logger log = LogManager.getLogger(BatchService.class);
 
   /**
@@ -218,7 +225,17 @@ public class BatchService {
   private static final String FIELD_SPEC = "spec";
   private static final String FIELD_BODY = "body";
   private static final String FIELD_PARENT_REF = "parentRef";
+  /** Operation method: absent or {@code POST} creates, {@value #METHOD_DELETE} removes (ETP-6143). */
+  static final String FIELD_METHOD = "method";
+  /** The record a {@code DELETE} operation removes. */
+  static final String FIELD_RECORD_ID = "recordId";
+  static final String METHOD_DELETE = NeoMethodPolicy.METHOD_DELETE;
+  private static final String KEY_OPERATIONS = "operations";
+  private static final String MSG_BATCH_FAILED = "Batch failed: ";
   private static final String OPS_PREFIX = "operations[";
+  static final String OPERATION_PREFIX = "Operation '";
+  /** Ends the generic message of a refused operation; InvoiceInboxConfirmWork matches on it. */
+  static final String REJECTED_SUFFIX = "' rejected by server";
 
   private final NeoServlet servlet;
   private final NeoCrudHandler crudHandler;
@@ -273,7 +290,7 @@ public class BatchService {
       return;
     }
 
-    JSONArray operations = body.optJSONArray("operations");
+    JSONArray operations = body.optJSONArray(KEY_OPERATIONS);
     if (operations == null || operations.length() == 0) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Missing or empty 'operations' array");
@@ -295,7 +312,7 @@ public class BatchService {
     } catch (JSONException e) {
       log.error("[BATCH] JSON error while executing batch", e);
       servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          "Batch failed: " + e.getMessage());
+          MSG_BATCH_FAILED + e.getMessage());
       return;
     }
 
@@ -496,7 +513,7 @@ public class BatchService {
       NeoBatchScope.runAfterCommitActions();
       JSONObject ok = new JSONObject();
       ok.put(FIELD_COMMITTED, true);
-      ok.put("operations", opResults);
+      ok.put(KEY_OPERATIONS, opResults);
       return ok;
     } catch (Exception e) {
       if (!commitAttempted) {
@@ -508,9 +525,9 @@ public class BatchService {
       // translation reads AD_Message on a usable session. A 5xx message is sanitized: it used to
       // forward e.getMessage() verbatim.
       NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] batch",
-          "Batch failed: ");
-      return failureBody(-1, null, classified.getHttpStatus(), errorMessageOf(classified),
-          refusalDetail(classified), tracker.durable());
+          MSG_BATCH_FAILED);
+      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
+          BatchRefusals.detailOf(classified), tracker.durable());
     } finally {
       // Nested so the transaction claim is released whatever closing the scope does: a claim left
       // on the pooled thread would stop the next, unrelated request from ever committing.
@@ -519,6 +536,50 @@ public class BatchService {
       } finally {
         endCallerOwnedTransaction();
       }
+    }
+  }
+
+  /**
+   * Runs the operations through the very same pipeline as {@link #executeBatch(JSONArray)} but
+   * leaves the transaction to the caller (ETP-6051): nothing is committed, and the result is
+   * {@code {committed:false, operations:[{id, ok, recordId}, ...]}} on success. The caller flushes,
+   * writes whatever else belongs to the unit and commits once (the invoice inbox confirm commits
+   * through the invoice completion).
+   *
+   * <p>On a failure the session is rolled back here (a failed operation leaves it unusable) and the
+   * failure envelope of {@link #executeBatch(JSONArray)} is returned, so the caller never continues
+   * with half a unit. The claim of the transaction is always released, whatever happens: the
+   * request thread is pooled. The batch scope (memo, after-commit actions) belongs to the caller,
+   * who opens it before and closes it after the commit.</p>
+   *
+   * @param operations the ordered list of operation objects (must be non-null)
+   * @return the success or failure envelope
+   * @throws JSONException only on truly unexpected JSON serialization failures
+   */
+  JSONObject executeInCallerTransaction(JSONArray operations) throws JSONException {
+    Map<String, String> resolvedIds = new HashMap<>();
+    JSONArray opResults = new JSONArray();
+    TransactionTracker tracker = new TransactionTracker();
+    beginCallerOwnedTransaction();
+    try {
+      for (int i = 0; i < operations.length(); i++) {
+        JSONObject failure = processOperation(i, operations.optJSONObject(i), resolvedIds,
+            opResults, tracker, null);
+        if (failure != null) {
+          rollbackQuietly();
+          NeoErrorResponses.retranslateBatchFailure(failure);
+          return failure;
+        }
+      }
+      return new JSONObject().put(FIELD_COMMITTED, false).put(KEY_OPERATIONS, opResults);
+    } catch (Exception e) {
+      rollbackQuietly();
+      NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] unit",
+          MSG_BATCH_FAILED);
+      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
+          BatchRefusals.detailOf(classified), tracker.durable());
+    } finally {
+      endCallerOwnedTransaction();
     }
   }
 
@@ -552,6 +613,9 @@ public class BatchService {
       return failureBody(i, opId, HttpServletResponse.SC_NOT_FOUND,
           "Spec not found: " + specName, null, tracker.durable());
     }
+    if (isDeleteOperation(op)) {
+      return processDeleteOperation(i, op, spec, resolvedIds, opResults, tracker);
+    }
 
     JSONObject opBody = op.optJSONObject(FIELD_BODY);
     if (opBody == null) {
@@ -573,13 +637,15 @@ public class BatchService {
     // ETP-5415: the caller's own body transforms, run here rather than over the whole array up
     // front — this is the first point where $ref placeholders are resolved and the parent exists.
     // See executeBatch(JSONArray, OperationPreprocessor).
-    JSONObject preprocessFailure = runPreprocessor(preprocessor,
-        new OperationContext(i, opId, specName, entityName, opBody, parentId), tracker);
+    OperationContext opContext = new OperationContext(i, opId, specName, entityName, opBody,
+        parentId);
+    JSONObject preprocessFailure = runPreprocessor(preprocessor, opContext, tracker);
     if (preprocessFailure != null) {
       return preprocessFailure;
     }
 
-    NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId);
+    NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId,
+        opContext.hookAttributes());
     String recordId = isSuccess(rowResp) ? extractRecordId(rowResp.getBody()) : null;
     if (StringUtils.isNotBlank(recordId)) {
       resolvedIds.put(opId, recordId);
@@ -597,11 +663,11 @@ public class BatchService {
     if (!isSuccess(rowResp)) {
       log.warn("[BATCH] op '{}' (index {}) failed with status {}", opId, i, rowResp.getHttpStatus());
       return failureBody(i, opId, rowResp.getHttpStatus(),
-          "Operation '" + opId + "' rejected by server", rowResp.getBody(), tracker.durable());
+          OPERATION_PREFIX + opId + REJECTED_SUFFIX, rowResp.getBody(), tracker.durable());
     }
     if (StringUtils.isBlank(recordId)) {
       return failureBody(i, opId, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          "Operation '" + opId + "' created but id missing in response", null, tracker.durable());
+          OPERATION_PREFIX + opId + "' created but id missing in response", null, tracker.durable());
     }
     return null;
   }
@@ -625,25 +691,8 @@ public class BatchService {
           "[BATCH] preprocessor on op '" + op.opId() + "' (index " + op.index() + ")",
           "Failed to preprocess operation '" + op.opId() + "': ");
       return failureBody(op.index(), op.opId(), classified.getHttpStatus(),
-          errorMessageOf(classified), refusalDetail(classified), tracker.durable());
+          BatchRefusals.messageOf(classified), BatchRefusals.detailOf(classified), tracker.durable());
     }
-  }
-
-  /**
-   * The body of a classified refusal, as the failure's {@code detail} so its {@code code} and
-   * {@code messageKeys} reach the caller; {@code null} for a 5xx, whose failure carried no detail.
-   */
-  private static JSONObject refusalDetail(NeoResponse classified) {
-    return classified.getHttpStatus() < HttpServletResponse.SC_INTERNAL_SERVER_ERROR
-        ? classified.getBody()
-        : null;
-  }
-
-  /** The {@code error.message} of a NEO error response, or {@code null}. */
-  private static String errorMessageOf(NeoResponse response) {
-    JSONObject body = response.getBody();
-    JSONObject error = body != null ? body.optJSONObject(KEY_ERROR) : null;
-    return error != null ? error.optString("message", null) : null;
   }
 
   /**
@@ -659,9 +708,29 @@ public class BatchService {
    *                   necessarily present in {@code body}: on a {@code parentRef} op it is
    *                   resolved from the earlier operation's result and injected only later, so a
    *                   preprocessor that needs the parent must read it from here.
+   * @param hookAttributes attributes the preprocessor leaves for the operation's pre-hook: each
+   *                   entry is copied into the {@link NeoContext} the customization receives
+   *                   ({@link NeoContext#setAttribute}). Mutable; empty unless a preprocessor
+   *                   fills it. ETP-6177: the MCP preprocessor puts there the keys the agent sent
+   *                   ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) before its injections ran.
    */
   public record OperationContext(int index, String opId, String specName, String entityName,
-      JSONObject body, String parentId) {
+      JSONObject body, String parentId, Map<String, Object> hookAttributes) {
+
+    /**
+     * An operation with no hook attributes yet.
+     *
+     * @param index      the operation's position in the batch
+     * @param opId       the operation's own id within the batch
+     * @param specName   the spec the operation targets
+     * @param entityName the entity within that spec
+     * @param body       the operation body, with every {@code $ref} already resolved
+     * @param parentId   the resolved parent record id, or {@code null} for a top-level entity
+     */
+    public OperationContext(int index, String opId, String specName, String entityName,
+        JSONObject body, String parentId) {
+      this(index, opId, specName, entityName, body, parentId, new HashMap<>());
+    }
   }
 
   /**
@@ -883,13 +952,117 @@ public class BatchService {
     return resolvedIds.get(opId);
   }
 
+  /** @return whether the operation removes a record rather than creating one (ETP-6143) */
+  static boolean isDeleteOperation(JSONObject op) {
+    return op != null && METHOD_DELETE.equalsIgnoreCase(op.optString(FIELD_METHOD, ""));
+  }
+
+  /**
+   * Process one {@code DELETE} operation. Same contract as {@link #processOperation}: {@code null}
+   * on success, otherwise the failure body the caller returns after rolling back.
+   */
+  private JSONObject processDeleteOperation(int i, JSONObject op, SFSpec spec,
+      Map<String, String> resolvedIds, JSONArray opResults, TransactionTracker tracker)
+      throws JSONException {
+    String opId = op.optString(FIELD_ID, null);
+    String entityName = op.optString(FIELD_ENTITY, null);
+    String recordId = op.optString(FIELD_RECORD_ID, null);
+    if (StringUtils.isBlank(recordId)) {
+      return failureBody(i, opId, HttpServletResponse.SC_BAD_REQUEST,
+          OPS_PREFIX + i + "] DELETE requires 'recordId'", null, tracker.durable());
+    }
+    if (op.has(FIELD_BODY) || op.has(FIELD_PARENT_REF)) {
+      return failureBody(i, opId, HttpServletResponse.SC_BAD_REQUEST,
+          OPS_PREFIX + i + "] DELETE takes no 'body' or 'parentRef'", null, tracker.durable());
+    }
+
+    NeoResponse rowResp = deleteRecord(spec, entityName, recordId);
+    tracker.noteOpFinished(opResults);
+    if (!isSuccess(rowResp)) {
+      log.warn("[BATCH] delete op '{}' (index {}) failed with status {}", opId, i,
+          rowResp.getHttpStatus());
+      return failureBody(i, opId, rowResp.getHttpStatus(),
+          deleteRefusalMessage(opId, rowResp), rowResp.getBody(), tracker.durable());
+    }
+    resolvedIds.put(opId, recordId);
+    JSONObject perOp = new JSONObject();
+    perOp.put(FIELD_ID, opId);
+    perOp.put("ok", true);
+    perOp.put(FIELD_METHOD, METHOD_DELETE);
+    perOp.put(FIELD_RECORD_ID, recordId);
+    opResults.put(perOp);
+    return null;
+  }
+
+  /**
+   * The message of a refused delete: the server's own reason when it gave one ("the record is in
+   * use…"), so a bulk delete can tell the user why each row stayed.
+   */
+  private static String deleteRefusalMessage(String opId, NeoResponse rowResp) {
+    String reason = BatchRefusals.messageOf(rowResp);
+    return StringUtils.isNotBlank(reason) ? reason
+        : OPERATION_PREFIX + opId + REJECTED_SUFFIX;
+  }
+
+  /**
+   * Run the NEO DELETE pipeline for one record without going through HTTP: the same access checks,
+   * method policy, write preflight and customization hooks as
+   * {@code DELETE /sws/neo/{spec}/{entity}/{id}} ({@code NeoCrudHandler#handleWindowEntityCrud}).
+   * The delete joins the batch's transaction (see {@link NeoBatchJsonDataService#remove}).
+   */
+  private NeoResponse deleteRecord(SFSpec spec, String entityName, String recordId) {
+    if (!NeoAccessHelper.hasWindowAccessForSpec(spec, NeoMethodPolicy.METHOD_DELETE)) {
+      return NeoResponse.error(HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to spec for current role");
+    }
+    if (!NeoAccountingAccessPolicy.isEntityNameAllowed(spec, entityName)) {
+      return NeoResponse.error(HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to accounting entity for current role");
+    }
+    SFEntity sfEntity = NeoBatchScope.memoize(BatchService.class.getName() + "|entity|"
+        + spec.getId() + "|" + entityName.toLowerCase(java.util.Locale.ROOT),
+        () -> findEntity(spec.getId(), entityName));
+    if (sfEntity == null) {
+      return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND,
+          "Entity not found in spec '" + spec.getId() + "': " + entityName);
+    }
+    if (!NeoMethodPolicy.isMethodEnabled(sfEntity, NeoMethodPolicy.METHOD_DELETE)) {
+      return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+          NeoMethodPolicy.buildNotEnabledMessage(NeoMethodPolicy.METHOD_DELETE, entityName));
+    }
+    Tab adTab = sfEntity.getADTab();
+    if (adTab == null) {
+      return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "No AD_Tab linked to entity: " + entityName);
+    }
+
+    NeoContext ctx = NeoContext.builder()
+        .specName(spec.getName())
+        .entityName(entityName)
+        .httpMethod(NeoMethodPolicy.METHOD_DELETE)
+        .recordId(recordId)
+        .queryParams(Collections.emptyMap())
+        .adTab(adTab)
+        .sfEntity(sfEntity)
+        .obContext(OBContext.getOBContext())
+        .endpointType(NeoEndpointType.CRUD)
+        .build();
+
+    NeoResponse refusal = NeoWritePreflight.refusalFor(ctx);
+    if (refusal != null) {
+      return refusal;
+    }
+    return dispatchWithHooks(sfEntity, ctx);
+  }
+
   /**
    * Run the standard NEO POST pipeline (defaults injection, callout cascade,
    * field filtering, DefaultJsonDataService.add) for a single record without
    * going through HTTP. The OBDal session is shared across all calls within a
    * single batch request, so all writes participate in one transaction.
    */
-  private NeoResponse createRecord(SFSpec spec, String entityName, JSONObject body, String parentId) {
+  private NeoResponse createRecord(SFSpec spec, String entityName, JSONObject body, String parentId,
+      Map<String, Object> hookAttributes) {
     // ETP-5772: /batch runs under admin mode, so DAL's own write check is off; without this the
     // REST batch reached any spec, unlike MCP etendo_batch (authorizeSpecAccess per op).
     if (!NeoAccessHelper.hasWindowAccessForSpec(spec, NeoMethodPolicy.METHOD_POST)) {
@@ -962,6 +1135,10 @@ public class BatchService {
         .endpointType(NeoEndpointType.CRUD)
         .idsOnlyResponse(isOnlyReturnIds())
         .build();
+    // ETP-6177: what the caller's preprocessor left for the pre-hook (none on REST /batch).
+    if (hookAttributes != null) {
+      hookAttributes.forEach(ctx::setAttribute);
+    }
 
     // Entities with a configured Java_Qualifier own logic the generic CRUD path knows
     // nothing about (e.g. locationAddress creates a nested C_Location from fields the
@@ -986,6 +1163,16 @@ public class BatchService {
     if (refusal != null) {
       return refusal;
     }
+    return dispatchWithHooks(sfEntity, ctx);
+  }
+
+  /**
+   * Hands one batch write (create or delete) to the customization pipeline on the
+   * {@code REST_BATCH} channel. The one place this class reads the legacy {@code Java_Qualifier}
+   * binding: {@code NeoServletSupport#handleWithHooks} still takes it as the fallback to the
+   * {@code @NeoExtension} index (ETP-5588).
+   */
+  private NeoResponse dispatchWithHooks(SFEntity sfEntity, NeoContext ctx) {
     return NeoServletSupport.handleWithHooks(sfEntity.getJavaQualifier(), ctx, crudHandler,
         NeoExtensionChannel.REST_BATCH);
   }

@@ -62,6 +62,12 @@ public final class InboxDocument {
   public static final String K_INDEX = "index";
   public static final String K_DESCRIPTION = "description";
   public static final String K_QUANTITY = "quantity";
+  /**
+   * Line key (ETP-6051): {@code true} on a line the user added with {@code addLine}, never on a
+   * line the OCR read. Written only by the server; a line without it (every legacy document, every
+   * OCR line) is an OCR line. It selects the lines whose product is priced from the price list.
+   */
+  public static final String K_MANUAL = "manual";
   public static final String K_UNIT_PRICE = "unitPrice";
   public static final String K_TAX_RATE = "taxRate";
   public static final String K_TAX_LABEL = "taxLabel";
@@ -69,9 +75,78 @@ public final class InboxDocument {
   public static final String K_TAX = "tax";
   public static final String K_SIMILARITY = "similarity";
   public static final String K_RATE = "rate";
+  /** Line key (ETP-6050): the discount of the line, percent 0-100; absent means 0. */
+  public static final String K_DISCOUNT = "discount";
+  /** Tax key (ETP-6050): {@code D} (tax on the sum per rate) or {@code L} (tax per line), as {@code C_Tax.DocTaxAmount}. */
+  public static final String K_DOC_TAX_AMOUNT = "docTaxAmount";
+  /** Header key (ETP-6050): the id of the document currency. */
+  public static final String K_CURRENCY_ID = "currencyId";
+  /**
+   * Header key (ETP-6051): where the currency came from, one of {@link #CURRENCY_PRINTED},
+   * {@link #CURRENCY_MANUAL} or {@link #CURRENCY_DEFAULT}.
+   */
+  public static final String K_CURRENCY_SOURCE = "currencySource";
+  /**
+   * Header key (ETP-6051): the currency exactly as printed on the document (symbol or code),
+   * display only.
+   */
+  public static final String K_CURRENCY_RAW = "currencyRaw";
+  /**
+   * Header key (ETP-6051): the ISO code the document printed that is not an active currency of
+   * the tenant.
+   */
+  public static final String K_CURRENCY_UNAVAILABLE = "currencyUnavailable";
+  /** Currency source: the currency the document printed. */
+  public static final String CURRENCY_PRINTED = "printed";
+  /** Currency source: chosen by the user in the review panel. */
+  public static final String CURRENCY_MANUAL = "manual";
+  /** Currency source: the organization / client default. */
+  public static final String CURRENCY_DEFAULT = "default";
+  /** Notice code (ETP-6051): the printed currency symbol matches none or several currencies. */
+  public static final String N_CURRENCY_SYMBOL_AMBIGUOUS = "currency_symbol_ambiguous";
+  /** Product key (ETP-6050): the data of the product to create, {@code state = new}. */
+  public static final String K_NEW = "new";
+  public static final String K_CATEGORY_ID = "categoryId";
+  public static final String K_CATEGORY = "category";
+  public static final String K_UOM_ID = "uomId";
+  public static final String K_UOM = "uom";
+  /**
+   * Line key (ETP-6051): the unit of measure the line printed, exactly as the OCR read it (raw,
+   * display only); absent when the line printed none. {@code EXTRACTED_DATA} keeps it as
+   * {@code unit}; this copy lets a later {@code newProduct} pre-fill the unit without the extraction.
+   */
+  public static final String K_UNIT_PRINTED = "unitPrinted";
+  /** {@code new} key (ETP-6051): where {@code categoryId} came from, one of the {@code SRC_*} values. */
+  public static final String K_CATEGORY_SOURCE = "categorySource";
+  /** {@code new} key (ETP-6051): where {@code uomId} came from, one of the {@code SRC_*} values. */
+  public static final String K_UOM_SOURCE = "uomSource";
+  /** Source of a pre-filled value of a new product: the unit printed on the line. */
+  public static final String SRC_OCR = "ocr";
+  /** Source of a pre-filled value of a new product: the tenant's default (unit or category). */
+  public static final String SRC_DEFAULT = "default";
+  /** Source of a value of a new product: chosen by the user. */
+  public static final String SRC_MANUAL = "manual";
 
   public static final String K_VALID = "valid";
   public static final String K_MISSING = "missing";
+
+  /** {@code matchedBy} value of a vendor or product the user chose (ETP-6050). */
+  public static final String MATCHED_MANUAL = "manual";
+
+  /**
+   * {@code matchedBy} value of a product the OCR picked as the best of several doubtful candidates
+   * (ETP-6051): it is linked, so the line is complete, but the user did not choose it. Choosing
+   * another candidate replaces it (and marks the document adjusted); choosing the same one changes
+   * nothing.
+   */
+  public static final String MATCHED_SUGGESTED = "suggested";
+
+  /** Notice code: the document carries a number already in another inbox document. */
+  public static final String N_DUPLICATE_IN_INBOX = "duplicate_in_inbox";
+  /** Notice code: the duplicate lookup could not be made. */
+  public static final String N_DUPLICATE_CHECK_UNKNOWN = "duplicate_check_unknown";
+  /** Notice code: the linked vendor has no address. */
+  public static final String N_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
 
   /** Matching state: matched with certainty to an existing record. */
   public static final String S_LINKED = "linked";

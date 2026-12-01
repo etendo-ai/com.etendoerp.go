@@ -19,6 +19,8 @@ package com.etendoerp.go.schemaforge;
 
 import java.util.Set;
 
+import com.etendoerp.go.schemaforge.data.IncomingDocument;
+
 /**
  * ETP-6049 — keeps the whole invoice inbox spec behind the {@code invoice-inbox} feature flag, not
  * only its upload, and serves the {@code discard} action. Without the gate
@@ -41,13 +43,28 @@ import java.util.Set;
  * <p>The spec is read-only: its CRUD writes stay refused by the method policy. The action
  * {@code POST /sws/neo/invoice-inbox/header/{id}/action/discard} is not gated by those method
  * flags (sub-endpoints are not), so it is served here, by {@link InvoiceInboxDiscard}. It is
- * hidden from MCP ({@link #agentExcludedActions()}): REST and the SPA have it, agents do not, until
- * the confirm action (ETP-6051) arrives and both are declared together
- * (neo-headless.md §4.12.9).</p>
+ * hidden from MCP ({@link #agentExcludedActions()}), and so is {@code GET .../action/review}
+ * (ETP-6050, {@link InvoiceInboxReview}), the review panel's read, and the panel's two writes,
+ * {@code POST .../action/apply} ({@link InvoiceInboxApply}) and {@code POST
+ * .../action/mark-reviewed} ({@link InvoiceInboxMarkReviewed}), and so is the confirm action
+ * ({@code POST .../action/confirm}, ETP-6051, {@link InvoiceInboxConfirm}): REST and the SPA have
+ * them, agents do not, and all of them are declared together (neo-headless.md §4.12.9).</p>
  */
 
 @NeoExtension(spec = "invoice-inbox", entity = "header")
 public class InvoiceInboxHeaderHandler implements NeoHandler {
+
+  /**
+   * ETP-6051: the inbox row is not a {@code C_Invoice}, so the currency options are scoped by the
+   * row itself: its organization and client (never the session's) and its stored invoice date
+   * (the summary column the edits keep in sync with the document), unless the caller asks for
+   * another {@code date}. Stateless, so a plain instance serves every request.
+   */
+  private static final DocumentCurrencyRate.RateType RATE_TYPE = new DocumentCurrencyRate.RateType(
+      IncomingDocument.ENTITY_NAME, null, IncomingDocument.PROPERTY_INVOICEDATE,
+      DocumentRateMessages.LABEL_ACCOUNTING_DATE);
+
+  private final CurrencyOptionsHandler currencyOptions = new CurrencyOptionsHandler();
 
   @Override
   public NeoResponse handle(NeoContext context) {
@@ -55,13 +72,44 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
     if (!InvoiceInboxFlag.isEnabled()) {
       return InvoiceInboxUploadEndpoint.featureDisabled();
     }
-    if (context.getEndpointType() != NeoEndpointType.ACTION
-        || !InvoiceInboxDiscard.ACTION.equals(context.getFieldName())) {
+    if (context.getEndpointType() != NeoEndpointType.ACTION) {
+      return null;
+    }
+    return dispatchAction(context);
+  }
+
+  /** Routes an inbox action to its implementation; {@code null} for an action not served here. */
+  private NeoResponse dispatchAction(NeoContext context) {
+    String action = context.getFieldName();
+    boolean post = "POST".equals(context.getHttpMethod());
+    if (CurrencyOptionsHandler.CONTRACT.getName().equals(action)) {
+      context.setAttribute(DocumentCurrencyRate.ATTR_RATE_TYPE, RATE_TYPE);
+      return currencyOptions.handle(context);
+    }
+    if (InvoiceInboxReview.ACTION.equals(action)) {
+      // The review only reads: it is a GET (the record id is kept for GET actions).
+      return "GET".equals(context.getHttpMethod())
+          ? InvoiceInboxReview.review(context.getRecordId())
+          : NeoResponse.error(405, "The review action only supports GET");
+    }
+    if (InvoiceInboxApply.ACTION.equals(action)) {
+      return post ? InvoiceInboxApply.apply(context.getRecordId(), context.getRequestBody())
+          : NeoResponse.error(405, "The apply action only supports POST");
+    }
+    if (InvoiceInboxMarkReviewed.ACTION.equals(action)) {
+      return post ? InvoiceInboxMarkReviewed.markReviewed(context.getRecordId(),
+          context.getRequestBody())
+          : NeoResponse.error(405, "The mark-reviewed action only supports POST");
+    }
+    if (InvoiceInboxConfirm.ACTION.equals(action)) {
+      return post ? InvoiceInboxConfirm.confirm(context.getRecordId(), context.getRequestBody())
+          : NeoResponse.error(405, "The confirm action only supports POST");
+    }
+    if (!InvoiceInboxDiscard.ACTION.equals(action)) {
       return null;
     }
     // A GET on an action means "list": there is nothing to list for discard.
-    return "POST".equals(context.getHttpMethod())
-        ? InvoiceInboxDiscard.discard(context.getRecordId())
+    return post ? InvoiceInboxDiscard.discard(context.getRecordId())
         : NeoResponse.error(405, "The discard action only supports POST");
   }
 
@@ -70,9 +118,16 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
     return true;
   }
 
-  /** Discard is irreversible and ships for people only; see the class comment. */
+  /**
+   * Discard is irreversible; review, apply and mark-reviewed are the review panel's own read and
+   * edits; confirm (ETP-6051) creates and completes an invoice with its vendor and products from a
+   * document nobody but its reviewer vouched for; and so does {@code currencyOptions} (ETP-6051,
+   * the currency selector's read): all six ship for people only (neo-headless.md §4.12.9).
+   */
   @Override
   public Set<String> agentExcludedActions() {
-    return Set.of(InvoiceInboxDiscard.ACTION);
+    return Set.of(InvoiceInboxDiscard.ACTION, InvoiceInboxReview.ACTION, InvoiceInboxApply.ACTION,
+        InvoiceInboxMarkReviewed.ACTION, InvoiceInboxConfirm.ACTION,
+        CurrencyOptionsHandler.CONTRACT.getName());
   }
 }

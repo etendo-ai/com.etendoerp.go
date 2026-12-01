@@ -93,6 +93,8 @@ class ToolRegistryGenerateToolsTest {
 
   private MockedStatic<OBDal> obDalMock;
   private MockedStatic<NeoAccessUtils> accessMock;
+  /** ETP-6236: etendo_routine is behind its flag; off unless a test turns it on. */
+  private MockedStatic<McpRoutinesFlag> routinesFlagMock;
 
   private ToolRegistry registry;
 
@@ -115,6 +117,8 @@ class ToolRegistryGenerateToolsTest {
     // access denial override this with a spec-specific stub.
     accessMock.when(() -> NeoAccessUtils.hasReportSpecAccess(any(), anyString()))
         .thenReturn(true);
+    routinesFlagMock = mockStatic(McpRoutinesFlag.class);
+    routinesFlagMock.when(McpRoutinesFlag::isEnabled).thenReturn(false);
     registry = new ToolRegistry();
   }
 
@@ -125,6 +129,9 @@ class ToolRegistryGenerateToolsTest {
     }
     if (accessMock != null) {
       accessMock.close();
+    }
+    if (routinesFlagMock != null) {
+      routinesFlagMock.close();
     }
   }
 
@@ -235,12 +242,27 @@ class ToolRegistryGenerateToolsTest {
       // etendo_vector_search + etendo_feedback when no specs exist. These are built-in read tools
       // (ETP-4284 / ETP-5123 / ETP-5306 / etendo-ai#53).
       assertTrue(names.contains(McpConstants.TOOL_NEO_WHOAMI), names.toString());
+      // ETP-6421: the guide to which Etendo this is comes first, for every reader.
+      assertEquals(McpConstants.TOOL_NEO_HOW_TO, names.get(0), names.toString());
       assertTrue(names.contains("etendo_discover"));
       assertTrue(names.contains("docs"));
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertEquals(6, tools.size(), names.toString());
+      assertEquals(7, tools.size(), names.toString());
+    }
+
+    @Test
+    @DisplayName("etendo_routine is listed after the read built-ins only while its flag is on")
+    void routineToolFollowsItsFlag() {
+      mockSpecCriteria(Collections.emptyList());
+      assertFalse(toolNames(registry.generateTools(scopesOf("neo:read")))
+          .contains(McpConstants.TOOL_NEO_ROUTINE));
+
+      routinesFlagMock.when(McpRoutinesFlag::isEnabled).thenReturn(true);
+      List<String> names = toolNames(registry.generateTools(scopesOf("neo:read")));
+      assertEquals(names.indexOf(McpConstants.TOOL_NEO_FEEDBACK) + 1,
+          names.indexOf(McpConstants.TOOL_NEO_ROUTINE), names.toString());
     }
 
     @Test
@@ -419,7 +441,7 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertEquals(6, tools.size(), names.toString());
+      assertEquals(7, tools.size(), names.toString());
     }
 
     @Test
@@ -456,7 +478,7 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertEquals(6, tools.size(), names.toString());
+      assertEquals(7, tools.size(), names.toString());
     }
 
     @Test
@@ -590,7 +612,7 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD));
       assertTrue(names.contains(McpConstants.TOOL_NEO_UPLOAD_IMAGE));
       assertTrue(names.contains(McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD));
-      assertEquals(9, tools.size(), names.toString());
+      assertEquals(10, tools.size(), names.toString());
     }
   }
 
@@ -1027,10 +1049,10 @@ class ToolRegistryGenerateToolsTest {
             String.valueOf(second.get(i).getInputSchema()), first.get(i).getName());
       }
       List<String> names = toolNames(first);
-      assertEquals(List.of(McpConstants.TOOL_NEO_WHOAMI, "etendo_discover", "docs",
-          McpConstants.TOOL_NEO_WIDGET, McpConstants.TOOL_NEO_VECTOR_SEARCH,
-          McpConstants.TOOL_NEO_FEEDBACK),
-          names.subList(0, 6), "built-ins first, in a fixed order: " + names);
+      assertEquals(List.of(McpConstants.TOOL_NEO_HOW_TO, McpConstants.TOOL_NEO_WHOAMI,
+          "etendo_discover", "docs", McpConstants.TOOL_NEO_WIDGET,
+          McpConstants.TOOL_NEO_VECTOR_SEARCH, McpConstants.TOOL_NEO_FEEDBACK),
+          names.subList(0, 7), "built-ins first, in a fixed order: " + names);
       assertTrue(names.indexOf("complete_order") < names.indexOf("etendo_list"),
           "process tools before the CRUD tools: " + names);
       Map<String, Object> listSchema = first.get(names.indexOf("etendo_list")).getInputSchema();

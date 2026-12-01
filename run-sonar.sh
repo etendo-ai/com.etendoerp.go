@@ -12,7 +12,7 @@ FAIL_ON_GATE="false"
 COMPARE_COVERAGE="false"
 JACOCO_XML=""
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-CLASSIC_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+CLASSIC_ROOT="${GO_CORE_DIR:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
 
 # projectKey is declared in sonar-project.properties (single source of truth);
 # read it here instead of duplicating the value across the script.
@@ -367,7 +367,9 @@ project = os.environ["PROJECT_KEY"]
 # In PR mode every read must be scoped to the PR, or it reads the main branch
 # instead (the bug this replaces). Empty in --all-issues mode → reads default branch.
 pr_key = os.environ.get("SONAR_PR_KEY", "")
-PR_Q = f"&pullRequest={pr_key}" if pr_key else ""
+# Encoded: a hotfix branch key (local-hotfix/#163-ETP-X) carries a '#', which unencoded ends the
+# URL there — Sonar then answered 404 for every PR query and the gate step failed.
+PR_Q = f"&pullRequest={urllib.parse.quote(pr_key, safe='')}" if pr_key else ""
 
 import base64 as b64
 credentials = b64.b64encode(f"{token}:".encode()).decode()
@@ -1000,7 +1002,8 @@ if hotspot_metrics:
     hs_url = f"{host}/security_hotspots?id={pkey}"
     # Scope the UI link the same way the analysis was scoped: PR > branch > newcode.
     if pr_key:
-        hs_url += f"&pullRequest={pr_key}"
+        from urllib.parse import quote
+        hs_url += f"&pullRequest={quote(pr_key, safe='')}"
     elif branch and branch != "this branch":
         hs_url += f"&branch={branch}&inNewCodePeriod=true"
     else:
@@ -1075,7 +1078,8 @@ fi
 # Blocks a push when this branch's OVERALL coverage is more than COVERAGE_TOLERANCE
 # (pp, default 1) below the base branch's, or below the absolute COVERAGE_MINIMUM
 # (default 70). Mirrors the Jenkins sonarUtils.compareCoverage gate. Current and
-# base coverage are queried live from Sonar.
+# base coverage are queried live from Sonar by scripts/compare-sonar-coverage.py, the
+# same gate the CI's "Go tests + Sonar + coverage" jobs run (in --context ci, where it fails closed).
 CMP_RC=0
 if [[ "$COMPARE_COVERAGE" == "true" ]]; then
   CMP_BRANCH="${BASE_REF#origin/}"
@@ -1087,98 +1091,11 @@ if [[ "$COMPARE_COVERAGE" == "true" ]]; then
   else
     echo "==> Comparing overall coverage: $GATE_BRANCH vs $CMP_BRANCH ..."
     set +e
-    CMP_BRANCH="$CMP_BRANCH" GATE_BRANCH="$GATE_BRANCH" \
-    SONAR_HOST_URL="$SONAR_HOST_URL" SONAR_TOKEN="$SONAR_TOKEN" PROJECT_KEY="$PROJECT_KEY" \
-    SONAR_PR_KEY="${SONAR_PR_KEY:-}" \
+    cmp_args=(--base-branch "$CMP_BRANCH" --label "$GATE_BRANCH" --project-key "$PROJECT_KEY" --context push)
+    if [[ -n "${SONAR_PR_KEY:-}" ]]; then cmp_args+=(--pull-request "$SONAR_PR_KEY"); fi
+    SONAR_HOST_URL="$SONAR_HOST_URL" SONAR_TOKEN="$SONAR_TOKEN" \
     COVERAGE_TOLERANCE="${COVERAGE_TOLERANCE:-1}" COVERAGE_MINIMUM="${COVERAGE_MINIMUM:-70}" \
-    python3 - <<'PYEOF'
-import base64 as b64, json, os, sys, urllib.error, urllib.parse, urllib.request
-
-base = os.environ["SONAR_HOST_URL"].rstrip("/")
-token = os.environ["SONAR_TOKEN"]
-project = os.environ["PROJECT_KEY"]
-cmp_branch = os.environ["CMP_BRANCH"]
-gate_branch = os.environ["GATE_BRANCH"]
-pr_key = os.environ.get("SONAR_PR_KEY", "")
-credentials = b64.b64encode(f"{token}:".encode()).decode()
-
-def api_get(path):
-    req = urllib.request.Request(f"{base}{path}")
-    req.add_header("Authorization", f"Basic {credentials}")
-    try:
-        with urllib.request.urlopen(req) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        print(f"    WARNING: {e.code} on {path}", file=sys.stderr)
-        return None
-    except Exception as e:  # network/DNS — never hard-block on tooling failure
-        print(f"    WARNING: {e} on {path}", file=sys.stderr)
-        return None
-
-def read_metric(doc, metric):
-    """New-code metrics (new_coverage) carry their value under measures[].period.value;
-    plain metrics (coverage) under measures[].value. Handle both."""
-    if not doc:
-        return None
-    for m in doc.get("component", {}).get("measures", []):
-        if m.get("metric") != metric:
-            continue
-        v = m.get("value")
-        if v in (None, ""):
-            v = (m.get("period") or {}).get("value")
-        if v in (None, ""):
-            return None
-        try:
-            return float(v)
-        except ValueError:
-            return None
-    return None
-
-tolerance = float(os.environ.get("COVERAGE_TOLERANCE") or "1")
-min_coverage = float(os.environ.get("COVERAGE_MINIMUM") or "70")
-
-pr_q = f"&pullRequest={urllib.parse.quote(pr_key)}" if pr_key else ""
-# Current branch OVERALL coverage.
-current = read_metric(
-    api_get(f"/api/measures/component?component={project}&metricKeys=coverage{pr_q}"),
-    "coverage")
-# Base branch OVERALL coverage, queried live like sonarUtils.getCoverageWithRetry.
-enc = urllib.parse.quote(cmp_branch)
-base_cov = read_metric(
-    api_get(f"/api/measures/component?component={project}&branch={enc}&metricKeys=coverage"),
-    "coverage")
-
-if current is None:
-    print("    SKIPPED ⚠️  Could not read this branch's coverage from Sonar — not blocking.")
-    sys.exit(0)
-
-# Absolute floor: below the minimum the push is blocked outright, no base comparison.
-if current < min_coverage:
-    print(f"    {gate_branch} coverage: {current:.2f}%")
-    print(f"\n❌ COVERAGE BELOW MINIMUM — {current:.2f}% < {min_coverage:.2f}% required.")
-    print( "   Add tests until overall coverage reaches the minimum, then re-push.")
-    sys.exit(1)
-
-if base_cov is None:
-    print(f"    SKIPPED ⚠️  No coverage on Sonar for '{cmp_branch}' yet — not blocking.")
-    sys.exit(0)
-
-min_required = base_cov - tolerance
-print(f"    {gate_branch} coverage: {current:.2f}%")
-print(f"    {cmp_branch} coverage: {base_cov:.2f}% (min required with {tolerance:.2f}pp tolerance: {min_required:.2f}%)")
-
-# current >= base_cov - tolerance: overall coverage is not more than the tolerance
-# below the base branch's.
-if current < min_required:
-    short = min_required - current
-    print(f"\n❌ COVERAGE DECREASED — this push would fail Jenkins' 'Compare Coverage Results'.")
-    print(f"   {current:.2f}% < {min_required:.2f}% (base {base_cov:.2f}% − {tolerance:.2f}pp) on '{cmp_branch}' (short {short:.2f}pp).")
-    print( "   Add tests until overall coverage is >= the base (minus tolerance), then re-push.")
-    sys.exit(1)
-
-print("    Coverage is OK ✅ (not below base − tolerance, and above the minimum).")
-sys.exit(0)
-PYEOF
+      python3 "$SCRIPT_DIR/scripts/compare-sonar-coverage.py" "${cmp_args[@]}"
     CMP_RC=$?
     set -e
   fi

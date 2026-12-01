@@ -67,7 +67,8 @@ final class McpToolAnnotations {
       // reading the same document again gives the same review; see OPEN_WORLD for what it reaches.
       McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT,
       McpConstants.TOOL_NEO_JOB_STATUS,
-      McpConstants.TOOL_NEO_WHOAMI);
+      McpConstants.TOOL_NEO_WHOAMI,
+      McpConstants.TOOL_NEO_HOW_TO);
 
   /** Tools that add something new and never change or remove what exists. */
   static final Set<String> ADDITIVE = Set.of(
@@ -89,6 +90,8 @@ final class McpToolAnnotations {
       McpConstants.TOOL_NEO_JOB_CANCEL,
       McpConstants.TOOL_NEO_ACTION,
       McpConstants.TOOL_NEO_ACTION_BATCH,
+      // ETP-6236: its steps may update and complete documents.
+      McpConstants.TOOL_NEO_ROUTINE,
       // ETP-5715: not additive — main:true replaces (deletes) the document's previous main file.
       McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD,
       // ETP-5715: delivers a real email and records it; sending twice is two emails (or a refusal).

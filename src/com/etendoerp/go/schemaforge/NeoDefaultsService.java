@@ -166,7 +166,7 @@ public class NeoDefaultsService {
             // in a hidden/readonly field, so preselecting "the first row of the referenced
             // table" is always wrong for them (e.g. self-referential FKs like
             // Replacedorder_ID would silently mark every new document as a replacement).
-            applyDefaultWithComboFallback(ctx, sfField, resolvedValue, adColumn, defaults, propertyName, dalEntity);
+            applyDefaultWithComboFallback(fieldRequest, sfField, resolvedValue, defaults, propertyName, dalEntity);
             if (!defaults.has(propertyName)) {
               appendSqlDefaultNote(notes, propertyName, fieldRequest.getSqlOutcome());
             }
@@ -241,7 +241,7 @@ public class NeoDefaultsService {
                 .withDefaultResolver((column, parentValues) -> {
                   Object resolved = resolveFieldDefault(new FieldDefaultRequest(column, parentId,
                       vars, conn, windowId, ctx).withParentValues(parentValues));
-                  return resolveOrFirstComboOption(ctx, column, resolved);
+                  return resolveOrFirstComboOption(ctx, column, resolved, parentId);
                 })
                 .withIdentifierInjector(NeoDefaultsService::tryInjectIdentifier)
                 .withSfFieldColumns(sfFieldColumns));
@@ -321,7 +321,8 @@ public class NeoDefaultsService {
     return response;
   }
 
-  private static @Nullable Object resolveOrFirstComboOption(NeoContext ctx, Column column, Object resolved) {
+  private static @Nullable Object resolveOrFirstComboOption(NeoContext ctx, Column column, Object resolved,
+      String parentId) {
     if (resolved != null) {
       return resolved;
     }
@@ -330,11 +331,12 @@ public class NeoDefaultsService {
     // isUserSessionFallbackExcludedColumn column unconditionally, so this call is already covered
     // regardless of whether NeoHiddenMandatoryDefaultsResolver's mandatory-only gating changes in
     // the future. The primitive-level guard is the authority; see its javadoc there.
-    return resolveFirstComboOption(column, ctx);
+    return resolveFirstComboOption(column, ctx, parentId);
   }
 
-  private static void applyDefaultWithComboFallback(NeoContext ctx, SFField sfField, Object resolvedValue,
-      Column adColumn, JSONObject defaults, String propertyName, Entity dalEntity) throws JSONException {
+  private static void applyDefaultWithComboFallback(FieldDefaultRequest request, SFField sfField,
+      Object resolvedValue, JSONObject defaults, String propertyName, Entity dalEntity) throws JSONException {
+    Column adColumn = request.adColumn;
     // ETP-5277: the combo-preselection fallback below runs under the admin-mode block that
     // wraps the whole of resolveDefaults (see its top-level OBContext.setAdminMode()), so its
     // OBCriteria query is NOT scoped by the caller's own client/org — it picks literally the
@@ -346,8 +348,35 @@ public class NeoDefaultsService {
     // unconditionally at the primitive level, so an excluded column always comes back
     // null/absent here too — matching the "no default configured" contract this guard promises
     // — instead of silently swapping one wrong value for a different, cross-tenant one.
-    if (resolvedValue == null && !Boolean.TRUE.equals(sfField.isReadOnly())) {
-      resolvedValue = resolveFirstComboOption(adColumn, ctx);
+    // ETP-5745 CP-17: also gated on the column being mandatory, mirroring the identical fallback
+    // the tryInjectFirstFromLookup method of NeoMandatoryDefaultsService already applies on the
+    // CREATE path since ETP-4274. That earlier fix established that a non-mandatory column should
+    // stop once the genuine default-resolution passes have run, because applying this fallback to
+    // an optional column would over-inject a value nobody asked for. This defaults bootstrap path
+    // never had that same gate, so an optional List-reference column with no declared AD default
+    // and no reference row flagged as the default fell through to whichever row happens to sort
+    // first. One real-world example is a rectification reason or code field whose business rule
+    // is that no value may ever be silently guessed. List references order by their sequence
+    // number, and a reference whose rows were never given one falls back to an arbitrary row
+    // ordering. A nullable column is, by definition, one where having no value yet is a valid and
+    // meaningful state; only a column that cannot be null needs some value to avoid breaking the
+    // save, and that is the one case this fallback exists for.
+    //
+    // Regression fix (merge-block cut): the mandatory gate above was written to stop a List-reference
+    // (AD_Reference_ID = 17 — a fixed, pre-defined set of judgment-call codes) from being
+    // silently guessed, but the condition as written applied to EVERY combo, including
+    // TABLE/TABLEDIR-reference FKs (e.g. FIN_Paymentmethod_ID, ISMANDATORY='N') that DO have a
+    // sane "first option" default and were resolved here unconditionally before ETP-5745. Gating
+    // those too broke sales-order/sales-quotation defaults: the third-party callout only fills
+    // paymentMethod when the business partner has one configured, so for partners without one the
+    // field came back null, the document saved with no payment method, and completion failed with
+    // APRM_PAYMENTMETHOD_MISSING. The gate is purely structural (isListReference reads the
+    // column's own AD_Reference_ID, never a table/column/entity name): a List-reference column
+    // keeps the mandatory-only restriction, a TABLE/TABLEDIR-reference column goes back to always
+    // receiving the first-option fallback, same as pre-ETP-5745.
+    if (resolvedValue == null && !Boolean.TRUE.equals(sfField.isReadOnly())
+        && (!isListReference(adColumn) || Boolean.TRUE.equals(adColumn.isMandatory()))) {
+      resolvedValue = resolveFirstComboOption(adColumn, request.ctx, request.parentId);
     }
     if (resolvedValue != null) {
       // Coerce "Y"/"N" string defaults to JSON boolean for Yes/No (boolean) properties.
@@ -777,6 +806,11 @@ public class NeoDefaultsService {
         && !request.sfFieldDefault.trim().isEmpty())
         ? request.sfFieldDefault.trim()
         : adColumn.getDefaultValue();
+    String parentOrganization = OrgPreference.parentOrganizationDefault(adColumn, defaultExpr,
+        request.parentId, request.ctx);
+    if (parentOrganization != null) {
+      return parentOrganization;
+    }
     if (defaultExpr == null || defaultExpr.trim().isEmpty()
         || isBlankQuotedLiteral(defaultExpr.trim())) {
       // ETP-5277: AD_User's Default_Ad_Role_ID/Default_Ad_Client_ID/Default_Ad_Org_ID/
@@ -1421,7 +1455,7 @@ public class NeoDefaultsService {
         || NeoSelectorService.REF_LIST.equals(baseRefId);
   }
 
-  private static Map<String, String> buildFICComboContextParams(NeoContext ctx) {
+  private static Map<String, String> buildFICComboContextParams(NeoContext ctx, String parentId) {
     Map<String, String> params = new java.util.HashMap<>();
     if (ctx != null && ctx.getAdTab() != null && ctx.getAdTab().getWindow() != null
         && ctx.getAdTab().getWindow().isSalesTransaction() != null) {
@@ -1430,10 +1464,11 @@ public class NeoDefaultsService {
       params.put("IsSOTrx", soTrx);
       params.put("isSOTrx", soTrx);
     }
+    OrgPreference.putFallbackOrganization(params, ctx, parentId);
     return params;
   }
 
-  static Object resolveFirstComboOption(Column col, NeoContext ctx) {
+  static Object resolveFirstComboOption(Column col, NeoContext ctx, String parentId) {
     // ETP-5277 (architectural consolidation): the exclusion now lives HERE, at the shared
     // primitive every combo first-option caller eventually reaches — resolveOrFirstComboOption,
     // applyDefaultWithComboFallback, and NeoMandatoryDefaultsService#tryInjectFirstFromLookup (the
@@ -1453,7 +1488,7 @@ public class NeoDefaultsService {
       if (NeoSelectorService.hasObuiselSelector(col)) {
         return null;
       }
-      Map<String, String> contextParams = buildFICComboContextParams(ctx);
+      Map<String, String> contextParams = buildFICComboContextParams(ctx, parentId);
       NeoResponse selectorResp = NeoSelectorService.querySelectorByColumn(
           col, col.getDBColumnName(), null, 1, 0, contextParams);
       if (selectorResp == null || selectorResp.getHttpStatus() != 200) {

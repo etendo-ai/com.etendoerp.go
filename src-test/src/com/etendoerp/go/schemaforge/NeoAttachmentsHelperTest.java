@@ -62,7 +62,6 @@ import org.mockito.Mockito;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
-import org.openbravo.base.model.Property;
 import org.openbravo.base.session.OBPropertiesProvider;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.base.weld.WeldUtils;
@@ -95,42 +94,10 @@ import org.openbravo.model.common.enterprise.Organization;
  */
 public class NeoAttachmentsHelperTest {
 
-  /**
-   * Initializes {@link AttachImplementationManager} before any test can mock it, with the
-   * one call its static initializer makes off the DB answered by a stub.
-   *
-   * <p>That class computes a static field from
-   * {@code ModelProvider.getInstance().getEntity(Attachment.class)}, so its {@code <clinit>}
-   * reads the model — and the model is loaded from the database, through a
-   * {@code ConnectionProviderImpl} built out of {@code OBPropertiesProvider}. Mockito's
-   * inline mock maker forces that {@code <clinit>} the first time anything in the JVM calls
-   * {@code mock(AttachImplementationManager.class)}, so the first such test decides whether
-   * the class initializes at all: once a static initializer has thrown, the JVM marks the
-   * class erroneous and every later mock of it dies with {@code NoClassDefFoundError}
-   * without the test ever running.</p>
-   *
-   * <p>That is what ETP-5526 hit. {@link #computeFileSizeReturnsExistingFileLength} stubs
-   * {@code OBPropertiesProvider} with a {@link Properties} holding only {@code attach.path},
-   * and now also builds the manager mock inside that scope; whenever JUnit happened to run it
-   * first, {@code ConnectionProviderImpl} read a null {@code bbdd.rdbms} from the stub and the
-   * {@code <clinit>} died, taking 17 untouched tests with it. Which test runs first is not
-   * something a test may depend on, and neither is a reachable database, so the initialization
-   * is pinned here instead: under a stubbed {@code ModelProvider} it needs neither.</p>
-   */
+  /** Makes the shared storage metadata boundary available before helper tests run. */
   @BeforeClass
-  public static void initializeAttachImplementationManager() throws Exception {
-    Property dataType = mock(Property.class);
-    when(dataType.getFieldLength()).thenReturn(60);
-    Entity attachmentEntity = mock(Entity.class);
-    when(attachmentEntity.getProperty(Attachment.PROPERTY_DATATYPE)).thenReturn(dataType);
-    ModelProvider modelProvider = mock(ModelProvider.class);
-    when(modelProvider.getEntity(Attachment.class)).thenReturn(attachmentEntity);
-
-    try (MockedStatic<ModelProvider> modelMock = Mockito.mockStatic(ModelProvider.class)) {
-      modelMock.when(ModelProvider::getInstance).thenReturn(modelProvider);
-      Class.forName(AttachImplementationManager.class.getName(), true,
-          AttachImplementationManager.class.getClassLoader());
-    }
+  public static void initializeAttachImplementationManager() {
+    NeoAttachmentTestFixtures.initializeStorageManager();
   }
 
   @After
@@ -188,6 +155,100 @@ public class NeoAttachmentsHelperTest {
       obDalMock.when(OBDal::getInstance).thenReturn(w.dal);
       return NeoAttachmentsHelper.updateDataType(id, type);
     }
+  }
+
+  // ── markAsMain(attachment, keepPrevious) ─────────────────────────────────────
+
+  /**
+   * keepPrevious = true (ETP-6247, a regenerated SEPA file): the new file becomes the record's main
+   * attachment and the earlier main one only loses the flag, it is never deleted. Every write is
+   * the native C_File UPDATE (no DAL entity is dirtied).
+   */
+  @Test
+  public void markAsMainKeepingPreviousUnflagsTheEarlierMainWithoutDeletingIt() throws Exception {
+    MarkMainRun run = markAsMain(Arrays.asList("OLD-MAIN", "NEW"), true);
+
+    assertEquals(Arrays.asList("OLD-MAIN=N", "NEW=Y"), run.flagged);
+    verify(run.manager, never()).delete(any());
+  }
+
+  /** keepPrevious = false (an upload marked main, «Marcar como principal»): the earlier is deleted. */
+  @Test
+  public void markAsMainReplacingPreviousDeletesTheEarlierMainAndFlagsTheNewOne() throws Exception {
+    MarkMainRun run = markAsMain(Collections.singletonList("OLD-MAIN"), false);
+
+    verify(run.manager).delete(run.attachments.get("OLD-MAIN"));
+    assertEquals("the deleted one is not unflagged, the new one is flagged",
+        Collections.singletonList("NEW=Y"), run.flagged);
+  }
+
+  /** Marking the attachment that already is the main one touches nothing else, in both modes. */
+  @Test
+  public void markAsMainOnTheCurrentMainNeitherDeletesNorUnflagsIt() throws Exception {
+    for (boolean keepPrevious : new boolean[] { true, false }) {
+      MarkMainRun run = markAsMain(Collections.singletonList("NEW"), keepPrevious);
+
+      assertEquals("keepPrevious=" + keepPrevious, Collections.singletonList("NEW=Y"), run.flagged);
+      verify(run.manager, never()).delete(any());
+    }
+  }
+
+  /** What one {@code markAsMain} call did: the C_File flags written, in order, and the manager. */
+  private static final class MarkMainRun {
+    final java.util.List<String> flagged = new java.util.ArrayList<>();
+    final java.util.Map<String, Attachment> attachments = new java.util.HashMap<>();
+    AttachImplementationManager manager;
+  }
+
+  /**
+   * Runs {@code markAsMain} on attachment {@code NEW} of record REM-1 while {@code currentMain}
+   * are the record's main-flagged attachments.
+   */
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  private static MarkMainRun markAsMain(java.util.List<String> currentMain, boolean keepPrevious)
+      throws Exception {
+    MarkMainRun run = new MarkMainRun();
+    OBDal dal = mock(OBDal.class);
+    Session session = mock(Session.class);
+    when(dal.getSession()).thenReturn(session);
+    when(session.createNativeQuery(anyString())).thenAnswer(inv -> {
+      NativeQuery query = mock(NativeQuery.class);
+      java.util.Map<String, Object> params = new java.util.HashMap<>();
+      when(query.setParameter(anyString(), any())).thenAnswer(set -> {
+        params.put(set.getArgument(0), set.getArgument(1));
+        return query;
+      });
+      when(query.list()).thenReturn(currentMain);
+      when(query.executeUpdate()).thenAnswer(update -> {
+        run.flagged.add(params.get("id") + "=" + params.get("flag"));
+        return 1;
+      });
+      return query;
+    });
+    for (String id : currentMain) {
+      Attachment existing = mock(Attachment.class);
+      when(existing.getId()).thenReturn(id);
+      run.attachments.put(id, existing);
+      when(dal.get(Attachment.class, id)).thenReturn(existing);
+    }
+    org.openbravo.model.ad.datamodel.Table table =
+        mock(org.openbravo.model.ad.datamodel.Table.class);
+    when(table.getId()).thenReturn("TABLE-REM");
+    Attachment attachment = mock(Attachment.class);
+    when(attachment.getId()).thenReturn("NEW");
+    when(attachment.getTable()).thenReturn(table);
+    when(attachment.getRecord()).thenReturn("REM-1");
+    run.manager = mock(AttachImplementationManager.class);
+
+    try (MockedStatic<OBDal> dalStatic = Mockito.mockStatic(OBDal.class);
+        MockedStatic<WeldUtils> weld = Mockito.mockStatic(WeldUtils.class)) {
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+      weld.when(() -> WeldUtils.getInstanceFromStaticBeanManager(
+          AttachImplementationManager.class)).thenReturn(run.manager);
+
+      NeoAttachmentsHelper.markAsMain(attachment, keepPrevious);
+    }
+    return run;
   }
 
   @Test
@@ -366,26 +427,11 @@ public class NeoAttachmentsHelperTest {
   }
 
   /**
-   * Verifies default binary content type fallback when metadata is blank.
-   */
-  @Test
-  public void resolveContentTypeReturnsDefaultForBlankValues() throws Exception {
-    String fromNull = (String) invokePrivateStaticOnDownloader("resolveContentType", new Class<?>[]{ String.class }, (Object) null);
-    String fromBlank = (String) invokePrivateStaticOnDownloader("resolveContentType", new Class<?>[]{ String.class }, "   ");
-    String fromValue = (String) invokePrivateStaticOnDownloader("resolveContentType", new Class<?>[]{ String.class }, "text/plain");
-
-    assertEquals("application/octet-stream", fromNull);
-    assertEquals("application/octet-stream", fromBlank);
-    assertEquals("text/plain", fromValue);
-  }
-
-  /**
    * Verifies that content disposition includes both ASCII and RFC 5987 entries.
    */
   @Test
-  public void buildContentDispositionIncludesAsciiAndUtf8Filename() throws Exception {
-    String disposition = (String) invokePrivateStaticOnDownloader("buildContentDisposition", new Class<?>[]{ String.class },
-        "invoice 2026.pdf");
+  public void contentDispositionIncludesAsciiAndUtf8Filename() {
+    String disposition = NeoDownloadHeaders.contentDisposition("invoice 2026.pdf");
 
     assertTrue(disposition.contains("filename=\"invoice 2026.pdf\""));
     assertTrue(disposition.contains("filename*=UTF-8''invoice%202026.pdf"));
@@ -395,9 +441,8 @@ public class NeoAttachmentsHelperTest {
    * Verifies that dangerous quotes in file names are normalized.
    */
   @Test
-  public void buildContentDispositionReplacesQuotesInFilename() throws Exception {
-    String disposition = (String) invokePrivateStaticOnDownloader("buildContentDisposition", new Class<?>[]{ String.class },
-        "in\"voice\".pdf");
+  public void contentDispositionReplacesQuotesInFilename() {
+    String disposition = NeoDownloadHeaders.contentDisposition("in\"voice\".pdf");
 
     assertTrue(disposition.contains("filename=\"in_voice_.pdf\""));
   }
@@ -821,7 +866,7 @@ public class NeoAttachmentsHelperTest {
     Attachment regularAttachment = stubAttachment("ATT-OTHER", "note.pdf");
     when(criteria.list()).thenReturn(Arrays.asList(mainAttachment, regularAttachment));
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -834,6 +879,9 @@ public class NeoAttachmentsHelperTest {
       verify(aim, times(1)).download(eq("ATT-OTHER"), any());
       verify(aim, times(1)).download(eq("ATT-MAIN"), any());
       verify(response).setStatus(HttpServletResponse.SC_OK);
+      verify(response).setContentType("application/zip");
+      verify(response).setHeader("X-Content-Type-Options", "nosniff");
+      verify(response).setHeader("Cache-Control", "no-store");
 
       assertEquals(
           new java.util.HashSet<>(Arrays.asList("supplier-invoice.pdf", "note.pdf")),
@@ -863,7 +911,7 @@ public class NeoAttachmentsHelperTest {
     Attachment other = stubAttachment("ATT-A", "purchase-order.pdf");
     when(criteria.list()).thenReturn(Arrays.asList(other, wanted));
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -900,7 +948,7 @@ public class NeoAttachmentsHelperTest {
     Attachment own = stubAttachment("ATT-A", "purchase-order.pdf");
     when(criteria.list()).thenReturn(Collections.singletonList(own));
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -978,7 +1026,7 @@ public class NeoAttachmentsHelperTest {
     when(attachment.getTable()).thenReturn(table);
     when(dal.get(Attachment.class, "ATT1")).thenReturn(attachment);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1005,7 +1053,7 @@ public class NeoAttachmentsHelperTest {
     when(attachment.getTable()).thenReturn(null);
     when(dal.get(Attachment.class, "ATT1")).thenReturn(attachment);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1070,7 +1118,7 @@ public class NeoAttachmentsHelperTest {
         .thenReturn(FiscalDeclCrudHandler.DEFAULT_STATUS);
     when(dal.get(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL, "DECL1")).thenReturn(decl);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1100,7 +1148,7 @@ public class NeoAttachmentsHelperTest {
     when(attachment.getRecord()).thenReturn(" ");
     when(dal.get(Attachment.class, "ATT1")).thenReturn(attachment);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1131,7 +1179,7 @@ public class NeoAttachmentsHelperTest {
     when(dal.get(Attachment.class, "ATT1")).thenReturn(attachment);
     when(dal.get(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL, "DECL1")).thenReturn(null);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1166,7 +1214,7 @@ public class NeoAttachmentsHelperTest {
     when(decl.get(FiscalDeclCrudHandler.PROPERTY_DECLARATION_STATUS)).thenReturn(null);
     when(dal.get(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL, "DECL1")).thenReturn(decl);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1294,7 +1342,7 @@ public class NeoAttachmentsHelperTest {
     when(oldAttachment.getId()).thenReturn("ATT-OLD");
     when(dal.get(Attachment.class, "ATT-OLD")).thenReturn(oldAttachment);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1331,7 +1379,7 @@ public class NeoAttachmentsHelperTest {
     when(attachment.getId()).thenReturn("ATT1");
     when(dal.get(Attachment.class, "ATT1")).thenReturn(attachment);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
@@ -1755,7 +1803,7 @@ public class NeoAttachmentsHelperTest {
     OBDal dal = mock(OBDal.class);
     ModelProvider modelProvider = mock(ModelProvider.class);
     Entity entity = mock(Entity.class);
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     stubTableLookup(dal, "TABLE1");
     stubNoUploadedAttachment(dal);
     when(modelProvider.getEntityByTableId("TABLE1")).thenReturn(entity);
@@ -1792,7 +1840,7 @@ public class NeoAttachmentsHelperTest {
     HttpServletRequest request = stubUploadRequest(part);
     OBDal dal = mock(OBDal.class);
     ModelProvider modelProvider = mock(ModelProvider.class);
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     stubTableLookup(dal, "TABLE1");
     stubNoUploadedAttachment(dal);
     when(modelProvider.getEntityByTableId("TABLE1")).thenReturn(null);
@@ -1941,7 +1989,55 @@ public class NeoAttachmentsHelperTest {
     verify(response).setStatus(422);
     verify(response).setContentType("application/json");
     verify(response).setCharacterEncoding(StandardCharsets.UTF_8.name());
+    verify(response).setHeader("Cache-Control", "no-store");
+    verify(response).setHeader("X-Content-Type-Options", "nosniff");
     assertTrue(sink.toString().contains("unprocessable"));
+  }
+
+  /**
+   * ETP-4571 — a legacy record stored as HTML or SVG is served inert: type from the extension
+   * allow-list (never the stored one), attachment, nosniff, no-store, sandbox CSP.
+   */
+  @Test
+  public void handleDownloadServesLegacyActiveTypesInert() throws Exception {
+    String[][] cases = { { "page.html", "text/html", "application/octet-stream" },
+        { "logo.svg", "image/svg+xml", "application/octet-stream" },
+        { "informe.v2.final.pdf", "text/html", "application/pdf" },
+        { "factura_año.pdf", "application/pdf", "application/pdf" } };
+    for (String[] c : cases) {
+      HttpServletResponse response = mock(HttpServletResponse.class);
+      stubOutputStream(response);
+      Attachment attachment = stubAttachment("ATT1", c[0]);
+      when(attachment.getDataType()).thenReturn(c[1]);
+      AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
+
+      try (MockedStatic<TenantOwnership> ownership = Mockito.mockStatic(TenantOwnership.class);
+          MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
+        ownership.when(() -> TenantOwnership.loadOwned(Attachment.class, "ATT1"))
+            .thenReturn(attachment);
+        weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(
+            AttachImplementationManager.class)).thenReturn(aim);
+
+        NeoAttachmentsDownloader.handleDownload("ATT1", response);
+      }
+
+      verify(response).setContentType(c[2]);
+      verify(response).setHeader("X-Content-Type-Options", "nosniff");
+      verify(response).setHeader("Cache-Control", "no-store");
+      verify(response).setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      verify(response).setHeader("Content-Disposition",
+          NeoDownloadHeaders.contentDisposition(c[0]));
+    }
+  }
+
+  /** ETP-4571 — a Unicode name keeps its RFC 5987 form; a multi-dot name stays intact. */
+  @Test
+  public void contentDispositionKeepsUnicodeAndMultiDotNames() {
+    String unicode = NeoDownloadHeaders.contentDisposition("factura_año.pdf");
+    assertTrue(unicode.startsWith("attachment;"));
+    assertTrue(unicode.contains("filename*=UTF-8''factura_a%C3%B1o.pdf"));
+    assertTrue(NeoDownloadHeaders.contentDisposition("informe.v2.final.pdf")
+        .contains("filename=\"informe.v2.final.pdf\""));
   }
 
   /**
@@ -1950,7 +2046,7 @@ public class NeoAttachmentsHelperTest {
    */
   private static void stubAttachManager(MockedStatic<WeldUtils> weldMock,
       AttachImplementation handler) {
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     when(aim.getHandler(anyString())).thenReturn(handler);
     weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(AttachImplementationManager.class))
         .thenReturn(aim);

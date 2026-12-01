@@ -80,7 +80,7 @@ import org.xml.sax.SAXException;
  *
  * <p><b>Scope note.</b> The guard covers the FULL dataset, not just the curated onboarding subset.
  * That is deliberate: the dataset has two consumers with opposite needs — {@code install.source}
- * seeds GOClient from all 121 files, while onboarding reads a 40-table subset — and it was the
+ * seeds GOClient from all 120 files, while onboarding reads a 40-table subset — and it was the
  * install consumer, the one no test looked at, that broke. Rows that must not reach a new tenant
  * are dropped at import time by {@code OnboardingDatasetNormalizer}'s row filters, never by
  * deleting them from the source.</p>
@@ -93,10 +93,12 @@ public class OnboardingDatasetReferentialIntegrityTest {
   private static final String ID_SUFFIX = "_ID";
 
   /**
-   * The dataset ships 121 files today. Asserted so a future re-export that drops whole files
-   * (rather than rows) cannot quietly shrink what this guard covers.
+   * The dataset ships 120 files today. Asserted so a future re-export that drops whole files
+   * (rather than rows) cannot quietly shrink what this guard covers. It was 121 until ETP-6428
+   * deleted {@code C_BP_TAXCATEGORY.xml}: BP tax categories are System rows of the
+   * Spanish_Fiscal_Taxes_Go dataset now, shared by every tenant like the taxes that use them.
    */
-  private static final int MINIMUM_EXPECTED_FILES = 121;
+  private static final int MINIMUM_EXPECTED_FILES = 120;
 
   /**
    * Every reference to a table the dataset defines resolves to a row that table actually ships.
@@ -243,7 +245,7 @@ public class OnboardingDatasetReferentialIntegrityTest {
     report.append("the GOClient dataset has ")
         .append(total)
         .append(" dangling reference(s): a row references an id that the referenced table's own")
-        .append(" file no longer defines. install.source loads all 121 files with foreign keys")
+        .append(" file no longer defines. install.source loads all 120 files with foreign keys")
         .append(" disabled and then re-enables them, so this fails ./gradlew install in")
         .append(" enableAllFK. Do NOT fix it by deleting the referencing rows: rows a new tenant")
         .append(" must not receive belong in an OnboardingDatasetNormalizer row filter, which")

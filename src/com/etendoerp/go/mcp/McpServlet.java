@@ -99,6 +99,8 @@ public class McpServlet extends HttpServlet {
   static final String META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
   /** The handshake method: the one request that carries no {@code MCP-Protocol-Version}. */
   private static final String INITIALIZE = "initialize";
+  /** Tool {@code _meta} flag that makes Claude Code load the tool up front (ETP-6421). */
+  static final String ALWAYS_LOAD = "anthropic/alwaysLoad";
   /**
    * The 503 answer when the tenant of a credential cannot be judged: its role lookup or the
    * environment access check failed (ETP-5047). Retryable, so it says so.
@@ -503,6 +505,8 @@ public class McpServlet extends HttpServlet {
    */
   private void recordToolCall(AuthIdentity identity, McpCallObservation call, String toolName,
       JSONObject params, JSONObject result, String forcedErrorCode) {
+    // ETP-6230: before the usage-log switch below — the KPI must not depend on it.
+    observeAccountingKpi(identity, toolName, params, result);
     try {
       if (StringUtils.isBlank(toolName) || !McpUsageLogger.isEnabled()) {
         return;
@@ -547,7 +551,7 @@ public class McpServlet extends HttpServlet {
           .rowType(isFeedback ? McpUsageRow.ROW_TYPE_FEEDBACK : McpUsageRow.ROW_TYPE_TOOL_CALL)
           .payload(payload)
           .build();
-      McpUsageLogger.enqueue(row);
+      McpUsageLogger.enqueue(row, McpUsageTelemetry.currentIdentity());
       if (payload != null) {
         // ETP-5639: Datadog sees an accepted report, and where to read it — counts only.
         McpFeedbackTool.logReceived(row);
@@ -555,6 +559,19 @@ public class McpServlet extends HttpServlet {
     } catch (Throwable t) { // NOSONAR — telemetry never escalates to the caller.
       log.debug("Could not record MCP usage for tool '{}'.", toolName, t);
     }
+  }
+
+  /** Feeds the accounting KPI telemetry (ETP-6230) with one finished tool call; never throws. */
+  private static void observeAccountingKpi(AuthIdentity identity, String toolName,
+      JSONObject params, JSONObject result) {
+    McpUsageTelemetry.Tenant tenant = McpUsageTelemetry.currentTenant();
+    String clientId = null;
+    if (tenant != null) {
+      clientId = tenant.getClientId();
+    } else if (identity != null) {
+      clientId = identity.clientId;
+    }
+    McpAccountingKpiObserver.observe(clientId, toolName, params, result);
   }
 
   /**
@@ -877,6 +894,8 @@ public class McpServlet extends HttpServlet {
     result.put("protocolVersion", negotiated);
     result.put("capabilities", McpModernResults.capabilities());
     result.put("serverInfo", McpModernResults.serverInfo());
+    // ETP-6421: clients that read it (Claude Code, ChatGPT, Cursor) learn up front which Etendo this is.
+    result.put(McpModernResults.KEY_INSTRUCTIONS, McpHowToTool.INSTRUCTIONS);
     return result;
   }
 
@@ -929,6 +948,10 @@ public class McpServlet extends HttpServlet {
     toolJson.put("description", tool.getDescription());
     toolJson.put("inputSchema", mapToJsonObject(tool.getInputSchema()));
     toolJson.put("annotations", McpToolAnnotations.of(tool.getName()));
+    if (McpConstants.TOOL_NEO_HOW_TO.equals(tool.getName())) {
+      // ETP-6421: Claude Code loads it with the session instead of deferring it behind tool search.
+      toolJson.put(McpModernResults.META, new JSONObject().put(ALWAYS_LOAD, true));
+    }
     return toolJson;
   }
 
