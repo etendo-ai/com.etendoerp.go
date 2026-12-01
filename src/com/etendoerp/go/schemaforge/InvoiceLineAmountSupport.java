@@ -450,7 +450,8 @@ final class InvoiceLineAmountSupport {
    * re-fire runs before this pre-hook, and the product callout's chained {@code SL_Invoice_Amt}
    * publishes a net and tax base of 0 (the selector carries no price), which stored a product
    * change at net 0 (ETP-6477). As on order lines ({@code dropZeroGrossOnUpdate}, ETP-6107), a 0
-   * amount on an update is server-derived and is derived again.
+   * amount on an update is server-derived and is derived again. The tax base is not an amount the
+   * caller chooses: it always follows the net stored (ETP-6481), as REST does.
    *
    * <p>A patch with none of the inputs, a line that cannot be read or a request that is not a CRUD
    * update is left untouched. Total: never throws.
@@ -492,9 +493,7 @@ final class InvoiceLineAmountSupport {
           body.put(out, value.setScale(scale.getAsInt(), RoundingMode.HALF_UP));
         }
       }
-      if (!sent.has(FIELD_TAXABLE_AMOUNT)) {
-        writeTaxableAmount(body, netToStore(body, derived), scale);
-      }
+      writeTaxableAmount(body, netToStore(body, derived), scale);
     } catch (Exception | LinkageError e) {
       log.warn("[INVOICE-LINE-AMOUNTS] Could not recalculate the line {} on {} {}: {}",
           ctx.getRecordId(), ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
@@ -786,6 +785,31 @@ final class InvoiceLineAmountSupport {
     BigDecimal value = LineAmountSupport.decimal(net);
     if (value != null) {
       body.put(FIELD_TAXABLE_AMOUNT, value.setScale(scale.getAsInt(), RoundingMode.HALF_UP));
+    }
+  }
+
+  /**
+   * Sets {@code taxableAmount} to the {@code lineNetAmount} of the body about to be saved, from
+   * {@link NeoHandler#completeFilteredWrite} (ETP-6481). The value {@link #deriveAmountsOnWrite}
+   * wrote does not survive the REST field filter: an update drops every read-only field, and a
+   * create on {@code sales-invoice} drops {@code taxableAmount}, which that spec does not include.
+   * The line then kept its previous tax base, or the one the callouts left (0 with an explicit tax).
+   * The tax base follows the net that is saved, never a {@code taxableAmount} the caller sent: on
+   * update that net is server-derived, on create it may be the caller's, as the class rule allows.
+   * A body without a net (a patch that changes no amount) is left alone. Never throws.
+   *
+   * @param body the body about to be saved; mutated in place
+   */
+  static void taxableAmountFollowsNet(JSONObject body) {
+    BigDecimal net = body == null ? null : LineAmountSupport.decimal(body.opt(FIELD_LINE_NET_AMOUNT));
+    if (net == null) {
+      return;
+    }
+    try {
+      body.put(FIELD_TAXABLE_AMOUNT, net);
+    } catch (JSONException e) {
+      log.warn("[INVOICE-LINE-AMOUNTS] Could not align the tax base with the net: {}",
+          e.getMessage());
     }
   }
 
