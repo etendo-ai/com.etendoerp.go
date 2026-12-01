@@ -24,6 +24,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.util.Optional;
+
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -34,7 +36,10 @@ import org.openbravo.model.ad.system.Language;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 
 /**
  * Unit tests for {@link McpToolTitles}.
@@ -181,5 +186,34 @@ class McpToolTitlesTest {
       obContext.when(OBContext::getOBContext).thenReturn(context);
       assertEquals("Tarifa", McpToolTitles.windowNameForSpec(spec));
     }
+  }
+  @Test
+  @DisplayName("windowNameForSpec prefers the header customization's name (ETP-6365), else the AD one")
+  void windowNameForSpecPrefersTheCustomizationName() {
+    Window window = mock(Window.class);
+    when(window.getId()).thenReturn("116");
+    when(window.get(Window.PROPERTY_NAME, null, "116")).thenReturn("Rangos de conversión");
+    SFSpec spec = mock(SFSpec.class);
+    when(spec.getADWindow()).thenReturn(window);
+    SFEntity header = mock(SFEntity.class);
+    NeoHandler renamed = mock(NeoHandler.class);
+    when(renamed.windowDisplayName()).thenReturn(Optional.of(" Conversión de divisas "));
+    NeoHandler plain = mock(NeoHandler.class);
+    when(plain.windowDisplayName()).thenReturn(Optional.empty());
+    try (MockedStatic<NeoHandlerLookup> lookup = mockStatic(NeoHandlerLookup.class)) {
+      lookup.when(() -> NeoHandlerLookup.forEntityQuietly(header)).thenReturn(renamed);
+      assertEquals("Conversión de divisas", McpToolTitles.windowNameForSpec(spec, header));
+
+      lookup.when(() -> NeoHandlerLookup.forEntityQuietly(header)).thenReturn(plain);
+      assertEquals("Rangos de conversión", McpToolTitles.windowNameForSpec(spec, header));
+
+      lookup.when(() -> NeoHandlerLookup.forEntityQuietly(header)).thenReturn(null);
+      assertEquals("Rangos de conversión", McpToolTitles.windowNameForSpec(spec, header));
+
+      lookup.when(() -> NeoHandlerLookup.forEntityQuietly(header))
+          .thenThrow(new IllegalStateException("boom"));
+      assertEquals("Rangos de conversión", McpToolTitles.windowNameForSpec(spec, header));
+    }
+    assertEquals("Rangos de conversión", McpToolTitles.windowNameForSpec(spec, null));
   }
 }

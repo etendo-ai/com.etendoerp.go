@@ -105,7 +105,7 @@ class ConversionRateRefusal extends RuntimeException {
   static final String D_CONFLICT_TO = "conflictTo";
   /** Whether the colliding range is open (no end date). */
   static final String D_CONFLICT_OPEN = "conflictOpen";
-  /** The start a new range must be later than. */
+  /** The earliest start a new range can take (minute precision). */
   static final String D_SUGGESTED_FROM = "suggestedFrom";
   /** The server's zone id, the zone of the three instants above. */
   static final String D_TIME_ZONE = "timeZone";
@@ -143,7 +143,7 @@ class ConversionRateRefusal extends RuntimeException {
   /**
    * The overlap refusal, with the conflicting range and the start to choose instead: "Ya existe
    * una tasa de conversión para EUR → CHF en las fechas indicadas (01/11/2026 09:00 – 18/11/2026
-   * 14:29). Elija una fecha de inicio posterior al 18/11/2026 14:30. Las horas están en la zona
+   * 14:29). Elija una fecha de inicio a partir del 18/11/2026 14:31. Las horas están en la zona
    * horaria del servidor (UTC)." The text names the zone, so an MCP agent reads it right; the same
    * instants travel structured in {@link #getDetails()} ({@code conflictFrom}, {@code conflictTo},
    * {@code conflictOpen}, {@code suggestedFrom}, {@code timeZone}), so the window shows them in the
@@ -152,7 +152,7 @@ class ConversionRateRefusal extends RuntimeException {
    * @param fromIso    the origin ISO code
    * @param toIso      the destination ISO code
    * @param conflict   the range the new one collides with; {@code null} renders "—"
-   * @param suggestion the start to choose a later one than; {@code null} renders "—"
+   * @param suggestion the earliest valid start; {@code null} renders "—"
    * @param zone       the server's zone, the zone of every instant above
    * @return the 409, bound to {@code validFromDate}
    */

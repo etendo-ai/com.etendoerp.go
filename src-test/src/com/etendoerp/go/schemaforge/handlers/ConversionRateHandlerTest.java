@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -68,6 +69,9 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * its text names that zone. And the agent hint of the currency refusals: their text names the
  * window's buttons, the hint names the action to call.
  *
+ * <p>Also the suggested start of the overlap (QA pass 3): the first minute a create accepts, not
+ * the bound it must be later than; and the window name the MCP advertises, flag on only.
+ *
  * <p>Also the Currency Conversion KPI hook of {@link ConversionRateWriteActions#run}: only a
  * successful {@code createManualCurrency} is counted, once, with its tenant and ISO code; a new
  * rate, a rate change (proposed or confirmed), a preview and a refused create are not.
@@ -75,6 +79,7 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateHandler
  * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateRefusal
  * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateWriteActions
+ * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateRules
  */
 public class ConversionRateHandlerTest {
 
@@ -227,6 +232,59 @@ public class ConversionRateHandlerTest {
     assertTrue(details.getBoolean("conflictOpen"));
     assertEquals("America/Argentina/Cordoba", details.getString("timeZone"));
     assertNull(ConversionRateRefusal.badRequest(ConversionRateRefusal.INVALID_RATE).detailsJson());
+  }
+
+  // ── suggestedFrom: the earliest VALID start, not the bound (QA pass 3) ─────
+
+  @Test
+  public void theSuggestedStartIsTheFirstMinuteACreateAccepts() {
+    LocalDateTime refused = LocalDateTime.of(2026, 11, 26, 12, 0);
+    ConversionRateRules.Range open = new ConversionRateRules.Range("f", "i", refused, null, false);
+    ConversionRateRules.Range openWithSeconds = new ConversionRateRules.Range("f", "i",
+        LocalDateTime.of(2026, 11, 26, 12, 0, 30), null, false);
+    ConversionRateRules.Range closed = new ConversionRateRules.Range("f", "i",
+        LocalDateTime.of(2026, 11, 26, 12, 0), LocalDateTime.of(2026, 11, 27, 8, 29), false);
+    ConversionRateRules.Range closedAtDayEnd = new ConversionRateRules.Range("f", "i",
+        LocalDateTime.of(2026, 11, 26, 0, 0), LocalDateTime.of(2026, 11, 26, 23, 59, 59), false);
+    Object[][] cases = {
+        { open, LocalDateTime.of(2026, 11, 26, 12, 1) },
+        { openWithSeconds, LocalDateTime.of(2026, 11, 26, 12, 2) },
+        { closed, LocalDateTime.of(2026, 11, 27, 8, 30) },
+        { closedAtDayEnd, LocalDateTime.of(2026, 11, 27, 0, 0) },
+    };
+    for (Object[] c : cases) {
+      List<ConversionRateRules.Range> ranges =
+          List.of((ConversionRateRules.Range) c[0]);
+      LocalDateTime suggested = ConversionRateRules.suggestedStart(ranges, refused);
+
+      assertEquals(c[1], suggested);
+      assertNull("the suggestion is accepted", ConversionRateRules.planCreate(ranges, suggested)
+          .conflict());
+      assertTrue("one minute earlier is still refused", ConversionRateRules
+          .planCreate(ranges, suggested.minusMinutes(1)).conflict() != null);
+    }
+    assertNull(ConversionRateRules.suggestedStart(List.of(), refused));
+  }
+
+  @Test
+  public void theOverlapTextOffersTheSuggestionAsTheFirstValidStart() throws Exception {
+    String message = ConversionRateRefusal.overlapOf("EUR", "CHF", null,
+        LocalDateTime.of(2026, 11, 26, 12, 1), ZoneId.of("UTC")).toResponse().getBody()
+        .getJSONObject("error").getString("message");
+
+    assertTrue(message, message.contains("on or after 26/11/2026 12:01")
+        || message.contains("a partir del 26/11/2026 12:01"));
+  }
+
+  // ── MCP windowName: the flag's name, as the SPA shows it (QA pass 3) ──────
+
+  @Test
+  public void theWindowIsNamedCurrencyConversionOnlyWithTheFlagOn() {
+    String name = handler.windowDisplayName().orElse(null);
+    assertTrue(name, "Currency Conversion".equals(name) || "Conversión de divisas".equals(name));
+
+    doReturn(false).when(handler).featureEnabled();
+    assertFalse(handler.windowDisplayName().isPresent());
   }
 
   // ── agent hint: the action to call, not the window's button ────────────────

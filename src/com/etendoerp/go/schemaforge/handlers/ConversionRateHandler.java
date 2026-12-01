@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
@@ -33,6 +34,7 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoExtension;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
@@ -72,6 +74,9 @@ public class ConversionRateHandler extends AbstractNeoHandler {
   private static final Logger log = LogManager.getLogger(ConversionRateHandler.class);
 
   private static final String METHOD_DELETE = "DELETE";
+
+  /** The window's name while the flag is on ({@code neo_hints_*.properties}). */
+  static final String WINDOW_NAME = "ETGO_ConvRateWindowName";
 
   /**
    * Serves the actions and the delete of the entity, and refuses a generic create or update;
@@ -177,6 +182,18 @@ public class ConversionRateHandler extends AbstractNeoHandler {
   @Override
   public Map<String, NeoActionContract> actionContracts() {
     return ConversionRateFlagGate.declaredContracts(featureEnabled());
+  }
+
+  /**
+   * The window's name for the MCP ({@code windowName}): "Conversión de divisas" / "Currency
+   * Conversion" while {@code currency-conversion-v2} is on, as the SPA names it; off, empty, so the
+   * AD window name ("Rangos de conversión") stays, as the old window keeps it.
+   *
+   * @return the name in the request language, or empty with the flag off
+   */
+  @Override
+  public Optional<String> windowDisplayName() {
+    return featureEnabled() ? Optional.of(NeoMessageText.text(WINDOW_NAME)) : Optional.empty();
   }
 
   /**
