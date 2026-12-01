@@ -28,6 +28,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -94,7 +95,9 @@ final class SupportJiraEscalation {
   static final String FINDINGS_HEADING_NOTE = "Reportado por el asistente a partir de los datos del usuario, sin verificar:";
   static final String TRANSCRIPT_TITLE = "Conversación con el asistente";
 
-  private static final String JIRA_ISSUE_PATH = "/rest/api/3/issue/";
+  /** Jira issue REST path; the same setting {@link SupportIntegrationClient} reads, so both stay in step. */
+  private static final String JIRA_ISSUE_PATH = ConfigPropertyReader.readConfigValue(
+      "support.jira.issuePath", "ETGO_SUPPORT_JIRA_ISSUE_PATH", "/rest/api/3/issue/");
   private static final String HEADER_CONTENT_TYPE = "Content-Type";
   private static final String HEADER_AUTHORIZATION = "Authorization";
   private static final String HEADER_EXPERIMENTAL = "X-ExperimentalApi";
@@ -128,12 +131,25 @@ final class SupportJiraEscalation {
   /** One Jira HTTP call. */
   @FunctionalInterface
   interface Transport {
+    /**
+     * Sends one request to Jira.
+     *
+     * @param method       the HTTP method
+     * @param url          the full URL
+     * @param body         the JSON body; null for none
+     * @param experimental whether to send the experimental-API header
+     * @param timeout      how long to wait for the answer
+     * @return the status and body of the answer
+     */
     Reply exec(String method, String url, String body, boolean experimental, Duration timeout);
   }
 
   private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
       .connectTimeout(Duration.ofSeconds(5))
       .build();
+
+  /** Time source for the budget (nanoseconds); package-private and swappable so tests can move time without sleeping. */
+  static LongSupplier nanoClock = System::nanoTime;
 
   /** Package-private and swappable so tests never touch the network. */
   static Transport transport = SupportJiraEscalation::realCall;
@@ -144,6 +160,16 @@ final class SupportJiraEscalation {
    */
   @FunctionalInterface
   interface FileTransport {
+    /**
+     * Uploads one file to a ticket.
+     *
+     * @param url      the ticket's attachments URL
+     * @param filename the file name
+     * @param mimeType the file's media type
+     * @param data     the file's bytes
+     * @param timeout  how long to wait for the answer
+     * @return the status and body of the answer
+     */
     Reply upload(String url, String filename, String mimeType, byte[] data, Duration timeout);
   }
 
@@ -231,6 +257,14 @@ final class SupportJiraEscalation {
   /** One setting lookup: property, environment variable, default. */
   @FunctionalInterface
   interface ConfigReader {
+    /**
+     * Reads one setting.
+     *
+     * @param property     the property name
+     * @param env          the environment variable name
+     * @param defaultValue what to return when neither is set
+     * @return the setting's value
+     */
     String read(String property, String env, String defaultValue);
   }
 
@@ -321,23 +355,13 @@ final class SupportJiraEscalation {
     }
     Settings settings = Settings.fromRuntime();
     String base = stripTrailingSlash(config.getUrl());
-    long deadline = System.nanoTime() + BUDGET_MS * 1_000_000L;
+    long deadline = nanoClock.getAsLong() + BUDGET_MS * 1_000_000L;
 
     String key = req.existingKey;
     if (key == null || key.isEmpty()) {
-      key = createTicket(base, settings, req, deadline);
+      key = createAndRecordTicket(base, settings, req, deadline);
       if (key == null) {
         return null;
-      }
-      if (req.onTicketCreated != null) {
-        try {
-          req.onTicketCreated.accept(key);
-        } catch (RuntimeException e) {
-          log.warn("Escalation: could not record ticket {} right after creating it: {}", key, e.toString());
-        }
-      }
-      if (req.previousKey != null && !req.previousKey.isEmpty()) {
-        linkTickets(base, key, req.previousKey, deadline);
       }
     }
     String reporter = getReporterAccountId(base, key, deadline);
@@ -352,6 +376,25 @@ final class SupportJiraEscalation {
     // Last, with what is left of the budget: the ticket is already escalated whatever happens here.
     uploadAttachments(base, key, req.attachments, deadline);
     return new Result(key, reporter);
+  }
+
+  /** Creates the ticket, tells the caller its key right away and links it to the previous one, if any; null when it cannot be created. */
+  private static String createAndRecordTicket(String base, Settings settings, Request req, long deadline) {
+    String key = createTicket(base, settings, req, deadline);
+    if (key == null) {
+      return null;
+    }
+    if (req.onTicketCreated != null) {
+      try {
+        req.onTicketCreated.accept(key);
+      } catch (RuntimeException e) {
+        log.warn("Escalation: could not record ticket {} right after creating it: {}", key, e.toString());
+      }
+    }
+    if (req.previousKey != null && !req.previousKey.isEmpty()) {
+      linkTickets(base, key, req.previousKey, deadline);
+    }
+    return key;
   }
 
   /** Longest wait for one file; a file also never waits longer than what is left of the budget. */
@@ -374,7 +417,7 @@ final class SupportJiraEscalation {
     int uploaded = 0;
     for (int i = 0; i < files.size(); i++) {
       SupportJiraAttachments.FileToUpload file = files.get(i);
-      long leftMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+      long leftMs = (deadlineNanos - nanoClock.getAsLong()) / 1_000_000L;
       if (leftMs < MIN_TIMEOUT_MS) {
         log.warn("Jira attachments of {}: out of time, {} of {} files NOT uploaded", key, files.size() - i,
             files.size());
@@ -408,7 +451,7 @@ final class SupportJiraEscalation {
         return 0;
       }
       return uploadAttachments(stripTrailingSlash(config.getUrl()), key, files,
-          System.nanoTime() + MESSAGE_UPLOAD_BUDGET_MS * 1_000_000L);
+          nanoClock.getAsLong() + MESSAGE_UPLOAD_BUDGET_MS * 1_000_000L);
     } catch (RuntimeException e) {
       log.warn("Attachments for {} NOT uploaded: {}", key, e.getMessage());
       return 0;
@@ -418,7 +461,7 @@ final class SupportJiraEscalation {
   // --- Jira calls (ports of jira_client.py) ---
 
   private static Duration timeout(long capMs, long deadlineNanos) {
-    long left = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+    long left = (deadlineNanos - nanoClock.getAsLong()) / 1_000_000L;
     return Duration.ofMillis(Math.max(MIN_TIMEOUT_MS, Math.min(capMs, left)));
   }
 
@@ -550,7 +593,7 @@ final class SupportJiraEscalation {
   // --- Guard ---
 
   /** An Etendo validation message carries a code between at-signs ({@code @NoOrderDocType@}). */
-  private static final Pattern VALIDATION_CODE = Pattern.compile("@[A-Za-z][A-Za-z0-9_]*@");
+  private static final Pattern VALIDATION_CODE = Pattern.compile("@[A-Za-z]\\w*@");
 
   /**
    * Port of ValerIA's {@code system_failure_allowed}: a direct "system failure" escalation is only
@@ -580,7 +623,8 @@ final class SupportJiraEscalation {
   /** {@code _sanitize_summary}: one line, no markdown images or HTML, at most 255 characters. */
   static String sanitizeSummary(String text) {
     String s = text == null ? "" : text;
-    s = s.replaceAll("!\\[.*?\\]\\(.*?\\)", "").replaceAll("<[^>]+>", "").replaceAll("\\s+", " ").trim();
+    s = s.replaceAll("!\\[[^\\]\\r\\n]*+\\]\\([^)\\r\\n]*+\\)", "")
+        .replaceAll("<[^>]+>", "").replaceAll("\\s+", " ").trim();
     if (s.length() > MAX_SUMMARY) {
       s = s.substring(0, MAX_SUMMARY);
     }
@@ -622,46 +666,58 @@ final class SupportJiraEscalation {
     if (c.has("screen")) {
       lines.add("**Pantalla:** " + c.optString("screen"));
     }
-    JSONObject rec = c.optJSONObject("record");
-    if (rec != null) {
-      StringBuilder d = new StringBuilder();
-      for (String f : new String[] { "type", "identifier" }) {
-        if (rec.has(f)) {
-          d.append(d.length() > 0 ? " " : "").append(rec.optString(f));
-        }
-      }
-      if (rec.has("status")) {
-        d.append(" (estado: ").append(rec.optString("status")).append(')');
-      }
-      lines.add("**Registro abierto:** " + d);
-    }
+    appendRecord(lines, c.optJSONObject("record"));
     JSONArray actions = c.optJSONArray("actions");
     if (actions != null && actions.length() > 0) {
       lines.add("**Últimas acciones:** " + join(actions, " → "));
     }
-    JSONObject acc = c.optJSONObject("account");
-    if (acc != null && acc.length() > 0) {
-      List<String> parts = new ArrayList<>();
-      java.util.Iterator<?> it = acc.keys();
-      while (it.hasNext()) {
-        String k = String.valueOf(it.next());
-        parts.add(k + ": " + acc.optString(k));
-      }
-      lines.add("**Cuenta:** " + String.join(", ", parts));
-    }
+    appendAccount(lines, c.optJSONObject("account"));
     appendErrors(lines, c.optJSONArray("errors"), datadogBaseUrl);
-    JSONArray findings = c.optJSONArray("findings");
-    if (findings != null && findings.length() > 0) {
-      lines.add("");
-      lines.add("**" + FINDINGS_HEADING_NOTE + "**");
-      for (int i = 0; i < findings.length(); i++) {
-        lines.add("- " + findings.optString(i));
-      }
-    }
+    appendFindings(lines, c.optJSONArray("findings"));
     if (lines.size() <= 2) {
       lines.add("(La aplicación no envió contexto en esta conversación.)");
     }
     return String.join("\n", lines);
+  }
+
+  private static void appendRecord(List<String> lines, JSONObject rec) {
+    if (rec == null) {
+      return;
+    }
+    StringBuilder d = new StringBuilder();
+    for (String f : new String[] { "type", "identifier" }) {
+      if (rec.has(f)) {
+        d.append(d.length() > 0 ? " " : "").append(rec.optString(f));
+      }
+    }
+    if (rec.has("status")) {
+      d.append(" (estado: ").append(rec.optString("status")).append(')');
+    }
+    lines.add("**Registro abierto:** " + d);
+  }
+
+  private static void appendAccount(List<String> lines, JSONObject acc) {
+    if (acc == null || acc.length() == 0) {
+      return;
+    }
+    List<String> parts = new ArrayList<>();
+    java.util.Iterator<?> it = acc.keys();
+    while (it.hasNext()) {
+      String k = String.valueOf(it.next());
+      parts.add(k + ": " + acc.optString(k));
+    }
+    lines.add("**Cuenta:** " + String.join(", ", parts));
+  }
+
+  private static void appendFindings(List<String> lines, JSONArray findings) {
+    if (findings == null || findings.length() == 0) {
+      return;
+    }
+    lines.add("");
+    lines.add("**" + FINDINGS_HEADING_NOTE + "**");
+    for (int i = 0; i < findings.length(); i++) {
+      lines.add("- " + findings.optString(i));
+    }
   }
 
   private static void appendErrors(List<String> lines, JSONArray errors, String datadogBaseUrl) {
@@ -672,33 +728,36 @@ final class SupportJiraEscalation {
     lines.add("**Errores recientes** (del más antiguo al más reciente):");
     for (int i = 0; i < errors.length(); i++) {
       JSONObject e = errors.optJSONObject(i);
-      if (e == null) {
-        continue;
+      if (e != null) {
+        lines.add(errorLine(e, datadogBaseUrl));
       }
-      List<String> head = new ArrayList<>();
-      if (e.optInt("http_status", 0) > 0) {
-        head.add("HTTP " + e.optInt("http_status"));
-      }
-      String where = (e.optString("method", "") + " " + e.optString("path", "")).trim();
-      if (!where.isEmpty()) {
-        head.add(where);
-      }
-      if (e.has("at")) {
-        head.add(e.optString("at"));
-      }
-      String message = e.optString("message", "");
-      StringBuilder line = new StringBuilder("- ").append(String.join(" · ", head)).append(": «")
-          .append(message.isEmpty() ? "(sin mensaje)" : message).append('»');
-      String requestId = e.optString("request_id", "");
-      if (!requestId.isEmpty()) {
-        line.append(" — request_id `").append(requestId).append('`');
-        if (datadogBaseUrl != null && !datadogBaseUrl.isBlank()) {
-          line.append(" — log del servidor: ")
-              .append(datadogLogsUrl(requestId, e.optString("at", null), datadogBaseUrl));
-        }
-      }
-      lines.add(line.toString());
     }
+  }
+
+  private static String errorLine(JSONObject e, String datadogBaseUrl) {
+    List<String> head = new ArrayList<>();
+    if (e.optInt("http_status", 0) > 0) {
+      head.add("HTTP " + e.optInt("http_status"));
+    }
+    String where = (e.optString("method", "") + " " + e.optString("path", "")).trim();
+    if (!where.isEmpty()) {
+      head.add(where);
+    }
+    if (e.has("at")) {
+      head.add(e.optString("at"));
+    }
+    String message = e.optString("message", "");
+    StringBuilder line = new StringBuilder("- ").append(String.join(" · ", head)).append(": «")
+        .append(message.isEmpty() ? "(sin mensaje)" : message).append('»');
+    String requestId = e.optString("request_id", "");
+    if (!requestId.isEmpty()) {
+      line.append(" — request_id `").append(requestId).append('`');
+      if (datadogBaseUrl != null && !datadogBaseUrl.isBlank()) {
+        line.append(" — log del servidor: ")
+            .append(datadogLogsUrl(requestId, e.optString("at", null), datadogBaseUrl));
+      }
+    }
+    return line.toString();
   }
 
   private static String join(JSONArray arr, String sep) {

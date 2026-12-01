@@ -19,8 +19,10 @@ package com.etendoerp.go.support;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -73,6 +75,14 @@ final class SupportAttachmentStore {
 
   /** The storing step; a field so the servlet's tests can swap it. */
   interface Storer {
+    /**
+     * Stores the files as attachments of the conversation's panel record.
+     *
+     * @param chatId the support case id (the Copilot chat id)
+     * @param orgId  the conversation's organization
+     * @param files  the validated files
+     * @return how many files were stored
+     */
     int store(String chatId, String orgId, List<SupportJiraAttachments.FileToUpload> files);
   }
 
@@ -122,7 +132,7 @@ final class SupportAttachmentStore {
       String name = uniqueName(file.name, i, taken);
       Path dir = null;
       try {
-        dir = Files.createTempDirectory("support-attachment");
+        dir = privateTempDirectory();
         File temp = new File(dir.toFile(), name);
         Files.write(temp.toPath(), file.bytes);
         manager.upload(new HashMap<>(), PANEL_TAB_ID, recordId, orgId, temp);
@@ -143,6 +153,19 @@ final class SupportAttachmentStore {
       }
     }
     return stored;
+  }
+
+  /**
+   * A new temporary directory only its owner can read, write or enter, so another local user cannot
+   * read the customer's file while it waits to be uploaded. Where the file system has no POSIX
+   * permissions the platform default applies.
+   */
+  private static Path privateTempDirectory() throws IOException {
+    if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return Files.createTempDirectory("support-attachment",
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+    }
+    return Files.createTempDirectory("support-attachment");
   }
 
   /**

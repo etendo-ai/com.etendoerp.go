@@ -84,8 +84,8 @@ class SupportAttachmentStoreTest {
     }).when(manager).upload(any(Map.class), anyString(), anyString(), anyString(), any(File.class));
     SupportAttachmentStore.managerSource = () -> manager;
     SupportAttachmentStore.recordResolver = chat -> CHAT_ID.equals(chat) ? PANEL_RECORD : chat;
-    SupportAttachmentStore.takenNames = record -> existingNames;
-    SupportAttachmentStore.orphanRemover = (record, name) -> orphans.add(new String[] { record, name });
+    SupportAttachmentStore.takenNames = recordId -> existingNames;
+    SupportAttachmentStore.orphanRemover = (recordId, name) -> orphans.add(new String[] { recordId, name });
   }
 
   @AfterEach

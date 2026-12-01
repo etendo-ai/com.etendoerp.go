@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -54,7 +55,7 @@ final class SupportKnownErrors {
   private static final int FLAGS = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
 
   /** The table the diagnostics read; swappable so a test never depends on the shipped (empty) one. */
-  static volatile List<Entry> entries = loadResource();
+  static final AtomicReference<List<Entry>> entries = new AtomicReference<>(loadResource());
 
   private SupportKnownErrors() {
   }
@@ -159,7 +160,7 @@ final class SupportKnownErrors {
 
   /** The entries that match the context's errors, most recent error first, without repeats. */
   static List<Entry> find(JSONObject context) {
-    return find(context, entries);
+    return find(context, entries.get());
   }
 
   static List<Entry> find(JSONObject context, List<Entry> table) {
@@ -172,19 +173,22 @@ final class SupportKnownErrors {
     for (int i = errors.length() - 1; i >= 0; i--) {
       JSONObject err = errors.optJSONObject(i);
       String message = err == null ? "" : err.optString("message", "");
-      String path = err == null ? "" : err.optString("path", "");
       if (message.isEmpty()) {
         continue;
       }
+      String path = err.optString("path", "");
       for (Entry entry : table) {
-        if (!seen.contains(entry.id) && entry.match.matcher(message).find()
-            && (entry.path == null || entry.path.matcher(path).find())) {
+        if (!seen.contains(entry.id) && matches(entry, message, path)) {
           seen.add(entry.id);
           found.add(entry);
         }
       }
     }
     return found;
+  }
+
+  private static boolean matches(Entry entry, String message, String path) {
+    return entry.match.matcher(message).find() && (entry.path == null || entry.path.matcher(path).find());
   }
 
   /**

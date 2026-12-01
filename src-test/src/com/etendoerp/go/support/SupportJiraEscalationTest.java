@@ -176,7 +176,8 @@ class SupportJiraEscalationTest {
     /** When set, every upload also records a marker in this Jira fake, to check the order. */
     FakeJira order;
     /** Pretends every upload takes this long (nanoTime is not faked: it only burns the budget). */
-    long sleepMs;
+    /** Runs on every upload; a test uses it to move its fake clock. */
+    Runnable onUpload;
 
     private SupportJiraEscalation.FileTransport previous;
 
@@ -199,12 +200,8 @@ class SupportJiraEscalationTest {
       if (order != null) {
         order.calls.add(new FakeJira.Call("UPLOAD", url, filename, false, timeout));
       }
-      if (sleepMs > 0) {
-        try {
-          Thread.sleep(sleepMs);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
+      if (onUpload != null) {
+        onUpload.run();
       }
       int status = statusByName.getOrDefault(filename, 200);
       return new SupportJiraEscalation.Reply(status, status == 200 ? "[{}]" : "{\"errorMessages\":[\"nope\"]}");
@@ -687,12 +684,21 @@ class SupportJiraEscalationTest {
 
     // The budget runs out DURING the uploads: the first goes, the rest are skipped.
     files.uploads.clear();
-    files.sleepMs = 1_300;
-    int sent = SupportJiraEscalation.uploadAttachments(FakeJira.BASE, "EGS-1",
-        Arrays.asList(file("1.txt", "text/plain", "1"), file("2.txt", "text/plain", "2"), file("3.txt", "text/plain", "3")),
-        System.nanoTime() + 1_800_000_000L);
-    assertEquals(1, sent);
-    assertEquals(1, files.uploads.size());
+    // A fake clock: each upload "takes" 1.3 s, so the test is deterministic and does not sleep.
+    long[] now = { System.nanoTime() };
+    SupportJiraEscalation.nanoClock = () -> now[0];
+    files.onUpload = () -> now[0] += 1_300_000_000L;
+    try {
+      int sent = SupportJiraEscalation.uploadAttachments(FakeJira.BASE, "EGS-1",
+          Arrays.asList(file("1.txt", "text/plain", "1"), file("2.txt", "text/plain", "2"),
+              file("3.txt", "text/plain", "3")),
+          now[0] + 1_800_000_000L);
+      assertEquals(1, sent);
+      assertEquals(1, files.uploads.size());
+    } finally {
+      SupportJiraEscalation.nanoClock = System::nanoTime;
+      files.onUpload = null;
+    }
   }
 
   @Test

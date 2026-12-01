@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.logging.log4j.LogManager;
@@ -60,11 +61,12 @@ final class SupportGithubInsights {
   static final int MAX_QUESTION = 1000;
   /** The roadmap changes a few times a week. */
   static final long ROADMAP_TTL_MS = 10 * 60 * 1000L;
+  private static final String FIELD_ITEMS = "items";
   static final String API_BASE = "https://api.github.com";
 
   /**
    * Roadmap "Status" (lower case) to what the Copilot may tell the user. Product decision (12-01): a
-   * delivered item is "available"; ANY other status (todo, in progress, beta, planned, unknown...) reads
+   * delivered item is "available"; ANY other status (not started, in progress, beta, planned, unknown...) reads
    * the same, "being evaluated": no status distinctions, no dates, no promises. Dropped / archived items
    * are not sent at all (see {@link #HIDDEN_STATUSES}).
    */
@@ -95,12 +97,16 @@ final class SupportGithubInsights {
       "cuotas");
   private static final Pattern ROADMAP_DENY = Pattern.compile(String.join("|", ROADMAP_DENY_PATTERNS));
 
-  private static final Pattern BRACKET_PREFIX = Pattern.compile("^\\s*(\\[[^\\]]*\\]\\s*:?\\s*)+");
+  /** One leading {@code [tag]} (with its separator); {@link #cleanIssueTitle} strips as many as there are. */
+  private static final Pattern BRACKET_PREFIX = Pattern.compile("^\\s*\\[[^\\]]*\\]\\s*:?\\s*");
   /** CamelCase identifiers (DocumentPostingService, ad_column...) are technical, not for the customer. */
   private static final Pattern TECH_TOKEN = Pattern.compile(
-      "\\b[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*\\b|\\b[A-Za-z]+_[A-Za-z0-9_]+\\b");
+      "\\b[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*\\b|\\b[A-Za-z]+_\\w+\\b");
+  /** The last dangling connector, with the punctuation after it; {@link #DANGLING_MORE} strips the ones before. */
   private static final Pattern DANGLING = Pattern.compile(
-      "(\\s+(?:en|de|del|la|el|los|las|a|al|con|para|por|y|o))+\\s*[:.,;-]*$", Pattern.CASE_INSENSITIVE);
+      "\\s+(?:en|de|del|la|el|los|las|a|al|con|para|por|y|o)\\s*[:.,;-]*$", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DANGLING_MORE = Pattern.compile(
+      "\\s+(?:en|de|del|la|el|los|las|a|al|con|para|por|y|o)$", Pattern.CASE_INSENSITIVE);
   private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
   /** Masks of the issue text. The last one removes internal ticket keys (ETP-6046, EGS-587...). */
@@ -152,10 +158,24 @@ final class SupportGithubInsights {
 
   /** Incident titles ("[Datadog] Falla X en DocumentPostingService") in plain user language. */
   static String cleanIssueTitle(String title) {
-    String t = BRACKET_PREFIX.matcher(title).replaceFirst("");
+    String t = title;
+    Matcher tag = BRACKET_PREFIX.matcher(t);
+    while (tag.find()) {
+      t = t.substring(tag.end());
+      tag = BRACKET_PREFIX.matcher(t);
+    }
     t = TECH_TOKEN.matcher(t).replaceAll("");
     t = WHITESPACE.matcher(t).replaceAll(" ").trim();
-    return DANGLING.matcher(t).replaceFirst("").trim();
+    Matcher tail = DANGLING.matcher(t);
+    if (tail.find()) {
+      t = t.substring(0, tail.start());
+      tail = DANGLING_MORE.matcher(t);
+      while (tail.find()) {
+        t = t.substring(0, tail.start());
+        tail = DANGLING_MORE.matcher(t);
+      }
+    }
+    return t.trim();
   }
 
   /** Masked, one line, at most {@code limit} characters. */
@@ -175,7 +195,7 @@ final class SupportGithubInsights {
       return out;
     }
     String bounded = text.length() > MAX_QUESTION ? text.substring(0, MAX_QUESTION) : text;
-    java.util.regex.Matcher m = WORD.matcher(bounded);
+    Matcher m = WORD.matcher(bounded);
     while (m.find() && out.size() < MAX_KEYWORDS) {
       String lw = m.group().toLowerCase(Locale.ROOT);
       String p = plain(lw);
@@ -233,7 +253,7 @@ final class SupportGithubInsights {
         log.warn("[GITHUB] issues search -> HTTP {}", reply.status);
         return out;
       }
-      return trimIssues(new JSONObject(reply.body).optJSONArray("items"));
+      return trimIssues(new JSONObject(reply.body).optJSONArray(FIELD_ITEMS));
     } catch (JSONException | RuntimeException e) {
       log.warn("[GITHUB] issues search failed: {}", e.toString());
       return new JSONArray();
@@ -244,16 +264,12 @@ final class SupportGithubInsights {
     JSONArray out = new JSONArray();
     for (int i = 0; items != null && i < items.length() && out.length() < MAX_ISSUES; i++) {
       JSONObject it = items.optJSONObject(i);
-      if (it == null) {
-        continue;
+      String title = it == null ? "" : mask(cleanIssueTitle(str(it, "title")), MAX_TITLE);
+      if (!title.isEmpty()) {
+        // Titles only: an issue body can hold another customer's data (screens, ids, names), and it must
+        // never be sent to the model.
+        out.put(new JSONObject().put("titulo", title));
       }
-      String title = mask(cleanIssueTitle(str(it, "title")), MAX_TITLE);
-      if (title.isEmpty()) {
-        continue;
-      }
-      // Titles only: an issue body can hold another customer's data (screens, ids, names), and it must
-      // never be sent to the model.
-      out.put(new JSONObject().put("titulo", title));
     }
     return out;
   }
@@ -308,8 +324,8 @@ final class SupportGithubInsights {
         log.warn("[GITHUB] roadmap: no project {} in the answer", key);
         return new JSONArray();
       }
-      JSONArray roadmap = trimRoadmap(child(project, "items") == null ? null
-          : child(project, "items").optJSONArray("nodes"));
+      JSONArray roadmap = trimRoadmap(child(project, FIELD_ITEMS) == null ? null
+          : child(project, FIELD_ITEMS).optJSONArray("nodes"));
       if (roadmap.length() > 0) {
         synchronized (CACHE_LOCK) {
           cachedFor = key;
@@ -331,21 +347,27 @@ final class SupportGithubInsights {
   static JSONArray trimRoadmap(JSONArray nodes) throws JSONException {
     JSONArray out = new JSONArray();
     for (int i = 0; nodes != null && i < nodes.length(); i++) {
-      JSONObject node = nodes.optJSONObject(i);
-      if (node == null) {
-        continue;
+      JSONObject entry = roadmapEntry(nodes.optJSONObject(i));
+      if (entry != null) {
+        out.put(entry);
       }
-      JSONObject content = node.optJSONObject("content");
-      JSONObject status = node.optJSONObject("fieldValueByName");
-      String title = content == null ? "" : str(content, "title").trim();
-      String statusName = status == null ? null : str(status, "name").trim().toLowerCase(Locale.ROOT);
-      if (title.isEmpty() || internalRoadmap(title) || (statusName != null && HIDDEN_STATUSES.contains(statusName))) {
-        continue;
-      }
-      out.put(new JSONObject().put("titulo", mask(title, MAX_TITLE)).put("estado",
-          statusPhrase(statusName)));
     }
     return out;
+  }
+
+  /** One roadmap item as {@code {titulo, estado}}, or null when it is empty, internal or hidden. */
+  private static JSONObject roadmapEntry(JSONObject node) throws JSONException {
+    if (node == null) {
+      return null;
+    }
+    JSONObject content = node.optJSONObject("content");
+    JSONObject status = node.optJSONObject("fieldValueByName");
+    String title = content == null ? "" : str(content, "title").trim();
+    String statusName = status == null ? null : str(status, "name").trim().toLowerCase(Locale.ROOT);
+    if (title.isEmpty() || internalRoadmap(title) || (statusName != null && HIDDEN_STATUSES.contains(statusName))) {
+      return null;
+    }
+    return new JSONObject().put("titulo", mask(title, MAX_TITLE)).put("estado", statusPhrase(statusName));
   }
 
   private static JSONArray copy(JSONArray a) {

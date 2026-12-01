@@ -69,34 +69,102 @@ final class SupportDiagnosticsConfig {
   final String datadogLogsQuery;
   final String datadogLogsEnvironments;
 
-  SupportDiagnosticsConfig(String githubToken, String githubRepo, String roadmapOwner, int roadmapNumber,
-      String datadogApiKey, String datadogAppKey, String datadogApiUrl, String datadogLogsQuery,
-      String datadogLogsEnvironments) {
-    this.githubToken = githubToken;
-    this.githubRepo = githubRepo;
-    this.roadmapOwner = roadmapOwner;
-    this.roadmapNumber = roadmapNumber;
-    this.datadogApiKey = datadogApiKey;
-    this.datadogAppKey = datadogAppKey;
-    this.datadogApiUrl = datadogApiUrl;
-    this.datadogLogsQuery = datadogLogsQuery;
-    this.datadogLogsEnvironments = datadogLogsEnvironments;
+  private SupportDiagnosticsConfig(Builder b) {
+    this.githubToken = b.githubToken;
+    this.githubRepo = b.githubRepo;
+    this.roadmapOwner = b.roadmapOwner;
+    this.roadmapNumber = b.roadmapNumber;
+    this.datadogApiKey = b.datadogApiKey;
+    this.datadogAppKey = b.datadogAppKey;
+    this.datadogApiUrl = b.datadogApiUrl;
+    this.datadogLogsQuery = b.datadogLogsQuery;
+    this.datadogLogsEnvironments = b.datadogLogsEnvironments;
+  }
+
+  static Builder builder() {
+    return new Builder();
+  }
+
+  /** Step by step construction of a {@link SupportDiagnosticsConfig}; every value starts null (0 for the number). */
+  static final class Builder {
+    private String githubToken;
+    private String githubRepo;
+    private String roadmapOwner;
+    private int roadmapNumber;
+    private String datadogApiKey;
+    private String datadogAppKey;
+    private String datadogApiUrl;
+    private String datadogLogsQuery;
+    private String datadogLogsEnvironments;
+
+    Builder githubToken(String value) {
+      this.githubToken = value;
+      return this;
+    }
+
+    Builder githubRepo(String value) {
+      this.githubRepo = value;
+      return this;
+    }
+
+    Builder roadmapOwner(String value) {
+      this.roadmapOwner = value;
+      return this;
+    }
+
+    Builder roadmapNumber(int value) {
+      this.roadmapNumber = value;
+      return this;
+    }
+
+    Builder datadogApiKey(String value) {
+      this.datadogApiKey = value;
+      return this;
+    }
+
+    Builder datadogAppKey(String value) {
+      this.datadogAppKey = value;
+      return this;
+    }
+
+    Builder datadogApiUrl(String value) {
+      this.datadogApiUrl = value;
+      return this;
+    }
+
+    Builder datadogLogsQuery(String value) {
+      this.datadogLogsQuery = value;
+      return this;
+    }
+
+    Builder datadogLogsEnvironments(String value) {
+      this.datadogLogsEnvironments = value;
+      return this;
+    }
+
+    SupportDiagnosticsConfig build() {
+      return new SupportDiagnosticsConfig(this);
+    }
   }
 
   /** Re-reads every value on each call, so a config change needs no restart (and tests see their own values). */
   static SupportDiagnosticsConfig fromRuntime() {
-    return new SupportDiagnosticsConfig(
-        ConfigPropertyReader.readConfigValue(PROP_GITHUB_TOKEN, ENV_GITHUB_TOKEN, null),
-        ConfigPropertyReader.readConfigValue(PROP_GITHUB_REPO, ENV_GITHUB_REPO, DEFAULT_GITHUB_REPO),
-        ConfigPropertyReader.readConfigValue(PROP_ROADMAP_OWNER, ENV_ROADMAP_OWNER, DEFAULT_ROADMAP_OWNER),
-        parseNumber(ConfigPropertyReader.readConfigValue(PROP_ROADMAP_NUMBER, ENV_ROADMAP_NUMBER, null)),
-        ConfigPropertyReader.readConfigValue(PROP_DATADOG_API_KEY, ENV_DATADOG_API_KEY, null),
-        ConfigPropertyReader.readConfigValue(PROP_DATADOG_APP_KEY, ENV_DATADOG_APP_KEY, null),
-        ConfigPropertyReader.readConfigValue(PROP_DATADOG_API_URL, ENV_DATADOG_API_URL, DEFAULT_DATADOG_API_URL),
-        ConfigPropertyReader.readConfigValue(PROP_DATADOG_LOGS_QUERY, ENV_DATADOG_LOGS_QUERY,
-            DEFAULT_DATADOG_LOGS_QUERY),
-        ConfigPropertyReader.readConfigValue(PROP_DATADOG_LOGS_ENVIRONMENTS, ENV_DATADOG_LOGS_ENVIRONMENTS,
-            DEFAULT_DATADOG_LOGS_ENVIRONMENTS));
+    return builder()
+        .githubToken(ConfigPropertyReader.readConfigValue(PROP_GITHUB_TOKEN, ENV_GITHUB_TOKEN, null))
+        .githubRepo(ConfigPropertyReader.readConfigValue(PROP_GITHUB_REPO, ENV_GITHUB_REPO, DEFAULT_GITHUB_REPO))
+        .roadmapOwner(ConfigPropertyReader.readConfigValue(PROP_ROADMAP_OWNER, ENV_ROADMAP_OWNER,
+            DEFAULT_ROADMAP_OWNER))
+        .roadmapNumber(parseNumber(ConfigPropertyReader.readConfigValue(PROP_ROADMAP_NUMBER, ENV_ROADMAP_NUMBER,
+            null)))
+        .datadogApiKey(ConfigPropertyReader.readConfigValue(PROP_DATADOG_API_KEY, ENV_DATADOG_API_KEY, null))
+        .datadogAppKey(ConfigPropertyReader.readConfigValue(PROP_DATADOG_APP_KEY, ENV_DATADOG_APP_KEY, null))
+        .datadogApiUrl(ConfigPropertyReader.readConfigValue(PROP_DATADOG_API_URL, ENV_DATADOG_API_URL,
+            DEFAULT_DATADOG_API_URL))
+        .datadogLogsQuery(ConfigPropertyReader.readConfigValue(PROP_DATADOG_LOGS_QUERY, ENV_DATADOG_LOGS_QUERY,
+            DEFAULT_DATADOG_LOGS_QUERY))
+        .datadogLogsEnvironments(ConfigPropertyReader.readConfigValue(PROP_DATADOG_LOGS_ENVIRONMENTS,
+            ENV_DATADOG_LOGS_ENVIRONMENTS, DEFAULT_DATADOG_LOGS_ENVIRONMENTS))
+        .build();
   }
 
   /** The roadmap project number; anything that is not a positive integer reads as the default. */

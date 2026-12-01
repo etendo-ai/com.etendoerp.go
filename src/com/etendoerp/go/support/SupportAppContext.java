@@ -72,9 +72,16 @@ final class SupportAppContext {
   static final int MAX_JSON_CHARS = 6000;
 
   private static final Pattern CONTROL_CHARS = Pattern.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f]");
+  private static final String FIELD_SCREEN = "screen";
+  private static final String FIELD_MESSAGE = "message";
+  private static final String FIELD_PATH = "path";
+  private static final String FIELD_ACTIONS = "actions";
+  private static final String FIELD_ERRORS = "errors";
+  private static final String FIELD_FINDINGS = "findings";
+  private static final String FIELD_ACCOUNT = "account";
   private static final String[] RECORD_FIELDS = { "type", "identifier", "status" };
-  private static final String[] ERROR_STR_FIELDS = { "message", "method", "path", "at", "request_id",
-      "screen" };
+  private static final String[] ERROR_STR_FIELDS = { FIELD_MESSAGE, "method", FIELD_PATH, "at", "request_id",
+      FIELD_SCREEN };
 
   private SupportAppContext() {
   }
@@ -137,7 +144,7 @@ final class SupportAppContext {
       JSONObject ctx = sanitize(frontContext);
       JSONObject acc = accountJson(account);
       if (acc.length() > 0) {
-        ctx.put("account", acc);
+        ctx.put(FIELD_ACCOUNT, acc);
       }
       if (ctx.length() == 0) {
         return "";
@@ -204,54 +211,73 @@ final class SupportAppContext {
     if (in == null) {
       return out;
     }
-    String screen = cleanStr(in.opt("screen"), MAX_STR);
+    String screen = cleanStr(in.opt(FIELD_SCREEN), MAX_STR);
     if (screen != null) {
-      out.put("screen", screen);
+      out.put(FIELD_SCREEN, screen);
     }
-    JSONObject record = cleanObj(in.optJSONObject("record"), RECORD_FIELDS, false);
-    if (record != null) {
-      out.put("record", record);
+    JSONObject recordObj = cleanObj(in.optJSONObject("record"), RECORD_FIELDS, false);
+    if (recordObj != null) {
+      out.put("record", recordObj);
     }
-    JSONArray actions = in.optJSONArray("actions");
-    if (actions != null) {
-      List<String> kept = new ArrayList<>();
-      for (int i = 0; i < actions.length(); i++) {
-        String a = cleanStr(actions.opt(i), MAX_STR);
-        if (a != null) {
-          kept.add(a);
-        }
-      }
-      if (!kept.isEmpty()) {
-        out.put("actions", new JSONArray(kept.subList(Math.max(0, kept.size() - MAX_ACTIONS), kept.size())));
-      }
-    }
-    JSONArray errors = in.optJSONArray("errors");
-    if (errors != null) {
-      List<JSONObject> kept = new ArrayList<>();
-      for (int i = 0; i < errors.length(); i++) {
-        JSONObject e = cleanObj(errors.optJSONObject(i), ERROR_STR_FIELDS, true);
-        if (e != null) {
-          kept.add(e);
-        }
-      }
-      if (!kept.isEmpty()) {
-        out.put("errors", new JSONArray(kept.subList(Math.max(0, kept.size() - MAX_ERRORS), kept.size())));
-      }
-    }
-    JSONArray findings = in.optJSONArray("findings");
-    if (findings != null) {
-      List<String> kept = new ArrayList<>();
-      for (int i = 0; i < findings.length() && kept.size() < MAX_FINDINGS; i++) {
-        String f = cleanStr(findings.opt(i), MAX_FINDING);
-        if (f != null) {
-          kept.add(f);
-        }
-      }
-      if (!kept.isEmpty()) {
-        out.put("findings", new JSONArray(kept));
-      }
-    }
+    putTail(out, cleanActions(in.optJSONArray(FIELD_ACTIONS)), FIELD_ACTIONS, MAX_ACTIONS);
+    putTail(out, cleanErrors(in.optJSONArray(FIELD_ERRORS)), FIELD_ERRORS, MAX_ERRORS);
+    putAll(out, cleanFindings(in.optJSONArray(FIELD_FINDINGS)), FIELD_FINDINGS);
     return out;
+  }
+
+  private static List<String> cleanActions(JSONArray actions) {
+    List<String> kept = new ArrayList<>();
+    if (actions == null) {
+      return kept;
+    }
+    for (int i = 0; i < actions.length(); i++) {
+      String a = cleanStr(actions.opt(i), MAX_STR);
+      if (a != null) {
+        kept.add(a);
+      }
+    }
+    return kept;
+  }
+
+  private static List<JSONObject> cleanErrors(JSONArray errors) throws JSONException {
+    List<JSONObject> kept = new ArrayList<>();
+    if (errors == null) {
+      return kept;
+    }
+    for (int i = 0; i < errors.length(); i++) {
+      JSONObject e = cleanObj(errors.optJSONObject(i), ERROR_STR_FIELDS, true);
+      if (e != null) {
+        kept.add(e);
+      }
+    }
+    return kept;
+  }
+
+  private static List<String> cleanFindings(JSONArray findings) {
+    List<String> kept = new ArrayList<>();
+    if (findings == null) {
+      return kept;
+    }
+    for (int i = 0; i < findings.length() && kept.size() < MAX_FINDINGS; i++) {
+      String f = cleanStr(findings.opt(i), MAX_FINDING);
+      if (f != null) {
+        kept.add(f);
+      }
+    }
+    return kept;
+  }
+
+  /** Puts the last {@code max} items of {@code kept} under {@code key}, if there is any. */
+  private static void putTail(JSONObject out, List<?> kept, String key, int max) throws JSONException {
+    if (!kept.isEmpty()) {
+      out.put(key, new JSONArray(kept.subList(Math.max(0, kept.size() - max), kept.size())));
+    }
+  }
+
+  private static void putAll(JSONObject out, List<?> kept, String key) throws JSONException {
+    if (!kept.isEmpty()) {
+      out.put(key, new JSONArray(kept));
+    }
   }
 
   /** Leads every finding in ValerIA's block: they arrive from the browser, nobody here checked them. */
@@ -262,7 +288,7 @@ final class SupportAppContext {
    * checked facts. The whole string stays within {@link #MAX_FINDING}, the limit the agent re-applies.
    */
   private static void labelFindings(JSONObject ctx) throws JSONException {
-    JSONArray findings = ctx.optJSONArray("findings");
+    JSONArray findings = ctx.optJSONArray(FIELD_FINDINGS);
     if (findings == null) {
       return;
     }
@@ -272,7 +298,7 @@ final class SupportAppContext {
       String f = findings.optString(i);
       labelled.put(FINDING_LABEL + (f.length() <= room ? f : f.substring(0, room - 1) + "…"));
     }
-    ctx.put("findings", labelled);
+    ctx.put(FIELD_FINDINGS, labelled);
   }
 
   /**
@@ -284,7 +310,7 @@ final class SupportAppContext {
     JSONObject ctx = sanitize(frontContext);
     JSONObject acc = accountJson(account);
     if (acc.length() > 0) {
-      ctx.put("account", acc);
+      ctx.put(FIELD_ACCOUNT, acc);
     }
     return ctx;
   }
@@ -316,8 +342,8 @@ final class SupportAppContext {
     JSONObject out = new JSONObject();
     for (String f : strFields) {
       // Captured server error text and URL paths can carry other people's data: masked first.
-      boolean mask = withStatus && ("message".equals(f) || "path".equals(f));
-      String v = cleanStr(in.opt(f), "message".equals(f) ? MAX_ERROR_MSG : MAX_STR, mask);
+      boolean mask = withStatus && (FIELD_MESSAGE.equals(f) || FIELD_PATH.equals(f));
+      String v = cleanStr(in.opt(f), FIELD_MESSAGE.equals(f) ? MAX_ERROR_MSG : MAX_STR, mask);
       if (v != null) {
         out.put(f, v);
       }
@@ -363,9 +389,12 @@ final class SupportAppContext {
       Pattern.UNICODE_CHARACTER_CLASS);
   private static final Pattern JWT = Pattern.compile("\\beyJ[\\w-]+\\.[\\w-]+\\.[\\w-]*");
   private static final Pattern BEARER = Pattern.compile("(?i)\\b(bearer|basic)\\s+[\\w.~+/=-]+");
-  private static final Pattern SECRET_ASSIGNMENT = Pattern.compile(
-      "(?i)\\b(access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|secret|password|passwd|"
-          + "pwd|authorization|jsessionid|session[_-]?id)\\b(\"?\\s*[:=]\\s*\"?)[^\\s\"',;&]+");
+  /** What follows the name of a secret: {@code "?\s*[:=]\s*"?value}. */
+  private static final String ASSIGNMENT_TAIL = "\\b(\"?\\s*[:=]\\s*\"?)[^\\s\"',;&]+";
+  private static final Pattern TOKEN_ASSIGNMENT = Pattern.compile(
+      "(?i)\\b((?:(?:access|refresh|id)[_-]?)?token|api[_-]?key|secret)" + ASSIGNMENT_TAIL);
+  private static final Pattern CREDENTIAL_ASSIGNMENT = Pattern.compile(
+      "(?i)\\b(passw(?:or)?d|pwd|authorization|jsessionid|session[_-]?id)" + ASSIGNMENT_TAIL);
   /** A long unbroken run of token characters (API keys, hashes, base64 blobs). 32-hex record ids are shorter. */
   private static final Pattern LONG_TOKEN = Pattern.compile("(?<![\\w+/=-])[A-Za-z0-9+/_-]{40,}={0,2}(?![\\w+/=-])");
 
@@ -381,14 +410,15 @@ final class SupportAppContext {
     t = EMAIL.matcher(t).replaceAll("<email>");
     t = JWT.matcher(t).replaceAll("<token>");
     t = BEARER.matcher(t).replaceAll("$1 <token>");
-    t = SECRET_ASSIGNMENT.matcher(t).replaceAll("$1$2<token>");
+    t = TOKEN_ASSIGNMENT.matcher(t).replaceAll("$1$2<token>");
+    t = CREDENTIAL_ASSIGNMENT.matcher(t).replaceAll("$1$2<token>");
     return LONG_TOKEN.matcher(t).replaceAll("<token>");
   }
 
   /** Drops oldest actions, then findings, then oldest errors, until the JSON fits {@link #MAX_JSON_CHARS}. */
   private static String fitToSize(JSONObject ctx) throws JSONException {
     String json = ctx.toString();
-    for (String key : new String[] { "actions", "findings", "errors" }) {
+    for (String key : new String[] { FIELD_ACTIONS, FIELD_FINDINGS, FIELD_ERRORS }) {
       while (json.length() > MAX_JSON_CHARS && ctx.optJSONArray(key) != null) {
         JSONArray arr = ctx.getJSONArray(key);
         if (arr.length() <= 1) {

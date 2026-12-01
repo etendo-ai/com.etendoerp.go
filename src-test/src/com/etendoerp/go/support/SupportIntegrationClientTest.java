@@ -739,7 +739,8 @@ class SupportIntegrationClientTest {
       HttpClient client = mock(HttpClient.class);
       doReturn(response(404, "Session not found"), response(200, ok))
           .when(client).send(any(HttpRequest.class), any());
-      String reply = SupportIntegrationClient.sendToAdk(client, "http://adk.test", "u", "s", "hi", null,
+      String reply = SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, "http://adk.test"), "u", "s", "hi", null,
           null, recreated::incrementAndGet);
       assertEquals(1, recreated.get());
       assertNotNull(reply);
@@ -753,7 +754,8 @@ class SupportIntegrationClientTest {
       AtomicInteger recreated = new AtomicInteger();
       HttpClient client = mock(HttpClient.class);
       doReturn(response(500, "boom")).when(client).send(any(HttpRequest.class), any());
-      assertNull(SupportIntegrationClient.sendToAdk(client, "http://adk.test", "u", "s", "hi", null,
+      assertNull(SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, "http://adk.test"), "u", "s", "hi", null,
           null, recreated::incrementAndGet));
       assertEquals(0, recreated.get());
     }
@@ -764,7 +766,8 @@ class SupportIntegrationClientTest {
       AtomicInteger recreated = new AtomicInteger();
       HttpClient client = mock(HttpClient.class);
       doReturn(response(404, "nf")).when(client).send(any(HttpRequest.class), any());
-      assertNull(SupportIntegrationClient.sendToAdk(client, "http://adk.test", "u", "s", "hi", null,
+      assertNull(SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, "http://adk.test"), "u", "s", "hi", null,
           null, recreated::incrementAndGet));
       assertEquals(1, recreated.get());
       verify(client, org.mockito.Mockito.times(2)).send(any(HttpRequest.class), any());

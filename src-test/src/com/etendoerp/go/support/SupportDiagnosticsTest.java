@@ -96,11 +96,15 @@ class SupportDiagnosticsTest {
     }
   }
 
-  static final SupportDiagnosticsConfig ALL_ON = new SupportDiagnosticsConfig("ghp_secret", "etendo-ai/etendo-ai",
-      "etendo-ai", 1, "dd-api", "dd-app", "https://api.datadog.test", "@aws.awslogs.logGroup:\"/ecs/etendo-production\"",
-      "app.etendo.ai, app.etendo.software");
-  static final SupportDiagnosticsConfig ALL_OFF = new SupportDiagnosticsConfig(null, "etendo-ai/etendo-ai",
-      "etendo-ai", 1, null, null, "https://api.datadog.test", "q", "app.etendo.ai");
+  static final SupportDiagnosticsConfig ALL_ON = SupportDiagnosticsConfig.builder()
+      .githubToken("ghp_secret").githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1)
+      .datadogApiKey("dd-api").datadogAppKey("dd-app").datadogApiUrl("https://api.datadog.test")
+      .datadogLogsQuery("@aws.awslogs.logGroup:\"/ecs/etendo-production\"")
+      .datadogLogsEnvironments("app.etendo.ai, app.etendo.software").build();
+  static final SupportDiagnosticsConfig ALL_OFF = SupportDiagnosticsConfig.builder()
+      .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1)
+      .datadogApiUrl("https://api.datadog.test").datadogLogsQuery("q").datadogLogsEnvironments("app.etendo.ai")
+      .build();
 
   FakeHttp fake;
   private SupportDiagnostics.Http previousHttp;
@@ -115,7 +119,7 @@ class SupportDiagnosticsTest {
     previousHttp = SupportDiagnostics.http;
     previousConfig = SupportDiagnostics.configSource;
     previousBudget = SupportDiagnostics.totalBudget;
-    previousTable = SupportKnownErrors.entries;
+    previousTable = SupportKnownErrors.entries.get();
     SupportDiagnostics.http = fake;
     SupportDiagnostics.configSource = () -> ALL_ON;
     SupportGithubInsights.resetCache();
@@ -130,7 +134,7 @@ class SupportDiagnosticsTest {
     SupportDiagnostics.http = previousHttp;
     SupportDiagnostics.configSource = previousConfig;
     SupportDiagnostics.totalBudget = previousBudget;
-    SupportKnownErrors.entries = previousTable;
+    SupportKnownErrors.entries.set(previousTable);
     SupportGithubInsights.resetCache();
     SupportBackendLogs.clearCache();
     SupportBackendLogs.nowSource = previousNow;
@@ -445,7 +449,7 @@ class SupportDiagnosticsTest {
     @Test
     @DisplayName("What leaves is the explanation and what to do: never the id or the ticket; tracked ones say the team is on it")
     void rendering() throws Exception {
-      SupportKnownErrors.entries = SupportKnownErrors.load(TABLE);
+      SupportKnownErrors.entries.set(SupportKnownErrors.load(TABLE));
 
       JSONArray out = SupportKnownErrors.render(SupportKnownErrors.find(
           context("No standard cost defined", "/x", "timeout", "/sws/neo/invoice")));
@@ -522,8 +526,9 @@ class SupportDiagnosticsTest {
       assertFalse(SupportBackendLogs.enabled("localhost", ALL_ON));
       assertFalse(SupportBackendLogs.enabled(null, ALL_ON));
       assertFalse(SupportBackendLogs.enabled("app.etendo.ai", ALL_OFF));
-      assertFalse(SupportBackendLogs.enabled("app.etendo.ai", new SupportDiagnosticsConfig(null, "r/r", "o", 1,
-          "dd-api", null, "u", "q", "app.etendo.ai")), "one key is not enough");
+      assertFalse(SupportBackendLogs.enabled("app.etendo.ai", SupportDiagnosticsConfig.builder()
+          .githubRepo("r/r").roadmapOwner("o").roadmapNumber(1).datadogApiKey("dd-api").datadogApiUrl("u")
+          .datadogLogsQuery("q").datadogLogsEnvironments("app.etendo.ai").build()), "one key is not enough");
     }
 
     @Test
@@ -583,15 +588,15 @@ class SupportDiagnosticsTest {
     void window() {
       Instant now = Instant.parse("2026-11-30T12:00:00Z");
 
-      Instant[] w = SupportBackendLogs.window("2026-11-30T10:00:00.000Z", now);
+      Instant[] w = SupportBackendLogs.timeRange("2026-11-30T10:00:00.000Z", now);
       assertEquals(Instant.parse("2026-11-30T09:45:00Z"), w[0]);
       assertEquals(Instant.parse("2026-11-30T10:15:00Z"), w[1]);
 
-      Instant[] noZone = SupportBackendLogs.window("2026-11-30T10:00:00", now);
+      Instant[] noZone = SupportBackendLogs.timeRange("2026-11-30T10:00:00", now);
       assertEquals(Instant.parse("2026-11-30T09:45:00Z"), noZone[0], "no zone reads as UTC");
 
       for (String bad : new String[] { null, "", "yesterday" }) {
-        Instant[] fallback = SupportBackendLogs.window(bad, now);
+        Instant[] fallback = SupportBackendLogs.timeRange(bad, now);
         assertEquals(Instant.parse("2026-11-30T11:30:00Z"), fallback[0]);
         assertEquals(Instant.parse("2026-11-30T12:00:00Z"), fallback[1]);
       }
@@ -761,7 +766,7 @@ class SupportDiagnosticsTest {
     @Test
     @DisplayName("The four parts come back in the contract shape")
     void contract() throws Exception {
-      SupportKnownErrors.entries = SupportKnownErrors.load(KnownErrors.TABLE);
+      SupportKnownErrors.entries.set(SupportKnownErrors.load(KnownErrors.TABLE));
       respondEverything();
 
       JSONObject out = SupportDiagnostics.run("¿Por qué falla el coste del producto?", context(), "app.etendo.ai");
@@ -887,9 +892,9 @@ class SupportDiagnosticsTest {
     void boundedPool() throws Exception {
       // Its own pool, with the production bounds: saturating the shared one would make this test depend
       // on the tasks every other test left running there.
-      java.util.concurrent.ExecutorService shared = SupportDiagnostics.pool;
+      java.util.concurrent.ExecutorService shared = SupportDiagnostics.pool.get();
       java.util.concurrent.ExecutorService own = SupportDiagnostics.newPool();
-      SupportDiagnostics.pool = own;
+      SupportDiagnostics.pool.set(own);
       java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
       List<java.util.concurrent.Future<String>> held = new ArrayList<>();
       try {
@@ -908,7 +913,7 @@ class SupportDiagnosticsTest {
         }
       } finally {
         release.countDown();
-        SupportDiagnostics.pool = shared;
+        SupportDiagnostics.pool.set(shared);
         own.shutdownNow();
       }
     }

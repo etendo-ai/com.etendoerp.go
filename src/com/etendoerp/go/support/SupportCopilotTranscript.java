@@ -148,15 +148,10 @@ final class SupportCopilotTranscript {
   static List<String> format(List<String[]> turns) {
     List<String> lines = new ArrayList<>();
     for (String[] t : turns) {
-      String role = t[0] == null ? "" : t[0].trim().toUpperCase(Locale.ROOT);
-      String text = t[1] == null ? "" : t[1].trim();
-      if (text.isEmpty() || !("USER".equals(role) || "ASSISTANT".equals(role))) {
-        continue;
+      String line = formatTurn(t);
+      if (line != null) {
+        lines.add(line);
       }
-      if (text.length() > MAX_TURN_CHARS) {
-        text = text.substring(0, MAX_TURN_CHARS - 1) + "…";
-      }
-      lines.add(("USER".equals(role) ? CUSTOMER : ASSISTANT) + ": " + text);
     }
     int total = 0;
     int from = lines.size();
@@ -171,6 +166,19 @@ final class SupportCopilotTranscript {
     kept.add(TRIM_NOTICE);
     kept.addAll(lines.subList(from, lines.size()));
     return kept;
+  }
+
+  /** One labelled and capped turn, or null when it is not a USER/ASSISTANT turn with text. */
+  private static String formatTurn(String[] t) {
+    String role = t[0] == null ? "" : t[0].trim().toUpperCase(Locale.ROOT);
+    String text = t[1] == null ? "" : t[1].trim();
+    if (text.isEmpty() || !("USER".equals(role) || "ASSISTANT".equals(role))) {
+      return null;
+    }
+    if (text.length() > MAX_TURN_CHARS) {
+      text = text.substring(0, MAX_TURN_CHARS - 1) + "…";
+    }
+    return ("USER".equals(role) ? CUSTOMER : ASSISTANT) + ": " + text;
   }
 
   /** 32 hex characters to the canonical 8-4-4-4-12 UUID, lower case; null when it is not 32 hex. */

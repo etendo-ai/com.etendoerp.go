@@ -176,19 +176,26 @@ final class SupportBackendLogs {
     JSONArray errors = context == null ? null : context.optJSONArray("errors");
     Set<String> seen = new HashSet<>();
     for (int i = errors == null ? -1 : errors.length() - 1; i >= 0 && out.size() < MAX_REQUEST_IDS; i--) {
-      JSONObject err = errors.optJSONObject(i);
-      String rid = err == null ? "" : err.optString("request_id", "").trim();
-      if (rid.isEmpty() || !REQUEST_ID.matcher(rid).matches() || !seen.add(rid)) {
-        continue;
+      RequestRef ref = requestRef(errors.optJSONObject(i), seen, now);
+      if (ref != null) {
+        out.add(ref);
       }
-      String at = err.optString("at", null);
-      if (!recentEnough(at, now)) {
-        log.info("[DD] request id skipped: error time outside the last {} hours", MAX_AGE.toHours());
-        continue;
-      }
-      out.add(new RequestRef(rid, at));
     }
     return out;
+  }
+
+  /** The reference of one error, or null when its id is missing, invalid, repeated or too old. */
+  private static RequestRef requestRef(JSONObject err, Set<String> seen, Instant now) {
+    String rid = err == null ? "" : err.optString("request_id", "").trim();
+    if (rid.isEmpty() || !REQUEST_ID.matcher(rid).matches() || !seen.add(rid)) {
+      return null;
+    }
+    String at = err.optString("at", null);
+    if (!recentEnough(at, now)) {
+      log.info("[DD] request id skipped: error time outside the last {} hours", MAX_AGE.toHours());
+      return null;
+    }
+    return new RequestRef(rid, at);
   }
 
   /** False only when {@code at} is a valid time older than {@link #MAX_AGE} or ahead of the clock. */
@@ -203,7 +210,7 @@ final class SupportBackendLogs {
   }
 
   /** {@code [from, to]} around the error; with no usable time, the last half hour. */
-  static Instant[] window(String at, Instant now) {
+  static Instant[] timeRange(String at, Instant now) {
     Instant when;
     try {
       when = at == null ? null : parseInstant(at.trim());
@@ -242,28 +249,36 @@ final class SupportBackendLogs {
     List<Line> lines = new ArrayList<>();
     Set<String> seen = new HashSet<>();
     for (int i = 0; events != null && i < events.length(); i++) {
-      JSONObject attrs = sub(events.optJSONObject(i), "attributes");
-      JSONObject inner = sub(attrs, "attributes");
-      String level = firstNonEmpty(text(inner, "level"), text(attrs, "status")).toUpperCase(Locale.ROOT);
-      if (!level.equals("ERROR") && !level.equals("WARN") && !level.equals("WARNING") && !level.equals("FATAL")) {
-        continue;
+      Line line = toLine(events.optJSONObject(i), seen);
+      if (line != null) {
+        lines.add(line);
       }
-      JSONObject etendo = sub(inner, "etendo");
-      String msg = firstNonEmpty(text(etendo, "msg"), text(attrs, "message"));
-      String name = text(sub(inner, "logger"), "name");
-      String component = name.substring(name.lastIndexOf('.') + 1);
-      String msgKey = firstNonEmpty(text(etendo, "msg_key"), msg.length() > 60 ? msg.substring(0, 60) : msg);
-      if (!seen.add(level + "|" + component + "|" + msgKey)) {
-        continue;
-      }
-      String known = text(etendo, "error_known");
-      String normalized = level.equals("FATAL") ? "ERROR" : level.replace("WARNING", "WARN");
-      lines.add(new Line(normalized, component.length() > 80 ? component.substring(0, 80) : component,
-          mask(msg), known.isEmpty() || known.equals("nuevo") ? null : mask(known), known.equals("nuevo"),
-          OWNER.get(text(etendo, "error_owner"))));
     }
     lines.sort(Comparator.comparingInt(l -> l.level.equals("ERROR") ? 0 : 1));  // stable: keeps time order
     return lines.size() > MAX_LINES ? new ArrayList<>(lines.subList(0, MAX_LINES)) : lines;
+  }
+
+  /** One event as a line, or null when it is not a WARN/ERROR or repeats one already {@code seen}. */
+  private static Line toLine(JSONObject event, Set<String> seen) {
+    JSONObject attrs = sub(event, FIELD_ATTRIBUTES);
+    JSONObject inner = sub(attrs, FIELD_ATTRIBUTES);
+    String level = firstNonEmpty(text(inner, "level"), text(attrs, "status")).toUpperCase(Locale.ROOT);
+    if (!level.equals("ERROR") && !level.equals("WARN") && !level.equals("WARNING") && !level.equals("FATAL")) {
+      return null;
+    }
+    JSONObject etendo = sub(inner, "etendo");
+    String msg = firstNonEmpty(text(etendo, "msg"), text(attrs, "message"));
+    String name = text(sub(inner, "logger"), "name");
+    String component = name.substring(name.lastIndexOf('.') + 1);
+    String msgKey = firstNonEmpty(text(etendo, "msg_key"), msg.length() > 60 ? msg.substring(0, 60) : msg);
+    if (!seen.add(level + "|" + component + "|" + msgKey)) {
+      return null;
+    }
+    String known = text(etendo, "error_known");
+    String normalized = level.equals("FATAL") ? "ERROR" : level.replace("WARNING", "WARN");
+    return new Line(normalized, component.length() > 80 ? component.substring(0, 80) : component,
+        mask(msg), known.isEmpty() || known.equals("nuevo") ? null : mask(known), known.equals("nuevo"),
+        OWNER.get(text(etendo, "error_owner")));
   }
 
   private static JSONObject sub(JSONObject o, String key) {
@@ -290,6 +305,7 @@ final class SupportBackendLogs {
     }
   }
 
+  private static final String FIELD_ATTRIBUTES = "attributes";
   private static final Map<String, Cached> CACHE = new LinkedHashMap<>();
   /** The current time; swappable for tests (the 6 hour limit on the error time depends on it). */
   static java.util.function.Supplier<Instant> nowSource = Instant::now;
@@ -342,7 +358,7 @@ final class SupportBackendLogs {
 
   private static RequestLog searchDatadog(RequestRef ref, SupportDiagnosticsConfig config) {
     try {
-      Instant[] w = window(ref.at, nowSource.get());
+      Instant[] w = timeRange(ref.at, nowSource.get());
       // On the attribute the pipeline extracts, never full text: the id is one exact random value,
       // and a full text search would also match a word or fragment that is not an id. The log group in
       // the query pins it to the core of production.
@@ -398,6 +414,21 @@ final class SupportBackendLogs {
     return render(results);
   }
 
+  private static void appendLine(StringBuilder b, Line ln) {
+    List<String> extra = new ArrayList<>();
+    if (ln.known != null) {
+      extra.add("error ya conocido por el equipo (" + ln.known + ")");
+    } else if (ln.fresh) {
+      extra.add("error no clasificado todavía");
+    }
+    if (ln.owner != null) {
+      extra.add("origen probable: " + ln.owner);
+    }
+    b.append("\n  - ").append(ln.level).append(" en ").append(ln.component.isEmpty() ? "?" : ln.component)
+        .append(": «").append(ln.message).append('»')
+        .append(extra.isEmpty() ? "" : " [" + String.join("; ", extra) + "]");
+  }
+
   /** The text for the Copilot; empty when there is nothing worth saying. No request id in it. */
   static String render(List<RequestLog> results) {
     List<String> blocks = new ArrayList<>();
@@ -412,18 +443,7 @@ final class SupportBackendLogs {
         b.append(" el servidor no registró errores ni avisos.");
       }
       for (Line ln : res.lines) {
-        List<String> extra = new ArrayList<>();
-        if (ln.known != null) {
-          extra.add("error ya conocido por el equipo (" + ln.known + ")");
-        } else if (ln.fresh) {
-          extra.add("error no clasificado todavía");
-        }
-        if (ln.owner != null) {
-          extra.add("origen probable: " + ln.owner);
-        }
-        b.append("\n  - ").append(ln.level).append(" en ").append(ln.component.isEmpty() ? "?" : ln.component)
-            .append(": «").append(ln.message).append('»')
-            .append(extra.isEmpty() ? "" : " [" + String.join("; ", extra) + "]");
+        appendLine(b, ln);
       }
       blocks.add(b.toString());
     }

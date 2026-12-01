@@ -3122,11 +3122,11 @@ class SupportConversationsServletTest {
       fake = new SupportDiagnosticsTest.FakeHttp();
       previousHttp = SupportDiagnostics.http;
       previousConfig = SupportDiagnostics.configSource;
-      previousTable = SupportKnownErrors.entries;
+      previousTable = SupportKnownErrors.entries.get();
       SupportDiagnostics.http = fake;
       SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
-      SupportKnownErrors.entries = SupportKnownErrors.load("{\"errors\":[{\"id\":\"cost\","
-          + "\"match\":\"no standard cost\",\"explicacion\":\"Falta el coste.\",\"que_hacer\":\"Defínelo.\"}]}");
+      SupportKnownErrors.entries.set(SupportKnownErrors.load("{\"errors\":[{\"id\":\"cost\","
+          + "\"match\":\"no standard cost\",\"explicacion\":\"Falta el coste.\",\"que_hacer\":\"Defínelo.\"}]}"));
       SupportGithubInsights.resetCache();
       SupportBackendLogs.clearCache();
       SupportDiagnostics.resetRateLimit();
@@ -3147,7 +3147,7 @@ class SupportConversationsServletTest {
     void removeFakes() {
       SupportDiagnostics.http = previousHttp;
       SupportDiagnostics.configSource = previousConfig;
-      SupportKnownErrors.entries = previousTable;
+      SupportKnownErrors.entries.set(previousTable);
       SupportGithubInsights.resetCache();
       SupportBackendLogs.clearCache();
       SupportDiagnostics.resetRateLimit();
@@ -3267,7 +3267,7 @@ class SupportConversationsServletTest {
     @DisplayName("Fail-soft: every part failing is still a 200 with empty parts")
     void failSoft() throws Exception {
       fake.responder = c -> new SupportDiagnostics.Reply(500, "");
-      SupportKnownErrors.entries = java.util.List.of();
+      SupportKnownErrors.entries.set(java.util.List.of());
       Run run = new Run();
 
       run.post(BODY);

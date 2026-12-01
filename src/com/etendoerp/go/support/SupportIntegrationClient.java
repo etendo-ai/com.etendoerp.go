@@ -134,8 +134,8 @@ final class SupportIntegrationClient {
    */
   static void createAdkSession(String userId, String sessionId, String locale, String userEmail,
       String clientId, String environment, JSONObject flags) {
-    createAdkSession(new AdkEndpoint(HTTP_CLIENT, ADK_BASE_URL), userId, sessionId, locale,
-        userEmail, clientId, environment, flags);
+    createAdkSession(new AdkEndpoint(HTTP_CLIENT, ADK_BASE_URL), userId, sessionId,
+        new SessionSeed(locale, userEmail, clientId, environment, flags));
   }
 
   /**
@@ -151,13 +151,28 @@ final class SupportIntegrationClient {
    * answers for, instead of the shared client and the configured {@code support.adk.url}. */
   static void createAdkSession(AdkEndpoint adk, String userId, String sessionId,
       String locale, String userEmail, String clientId, String environment) {
-    createAdkSession(adk, userId, sessionId, locale, userEmail, clientId, environment, null);
+    createAdkSession(adk, userId, sessionId, new SessionSeed(locale, userEmail, clientId, environment, null));
   }
 
-  /** Same as the 7-arg variant, also seeding ValerIA's per-account feature flags ({@code flags}). */
-  static void createAdkSession(AdkEndpoint adk, String userId, String sessionId,
-      String locale, String userEmail, String clientId, String environment, JSONObject flags) {
+  /**
+   * What an ADK session starts with.
+   *
+   * @param locale      the user's locale
+   * @param userEmail   the end user's email (the ticket's reporter); may be null or empty
+   * @param clientId    the tenant id; may be null or empty
+   * @param environment the environment name; may be null or empty
+   * @param flags       ValerIA's per-account feature flags; may be null or empty
+   */
+  record SessionSeed(String locale, String userEmail, String clientId, String environment, JSONObject flags) {
+  }
+
+  /** Same as the 7-arg variant, also seeding ValerIA's per-account feature flags ({@code seed.flags()}). */
+  static void createAdkSession(AdkEndpoint adk, String userId, String sessionId, SessionSeed seed) {
     HttpClient client = adk.client();
+    String locale = seed.locale();
+    String userEmail = seed.userEmail();
+    String clientId = seed.clientId();
+    String environment = seed.environment();
     String url = adk.baseUrl() + "/apps/" + ADK_APP_NAME + "/users/" + userId + "/sessions/" + sessionId;
     try {
       // The body IS the initial state dict directly — NOT wrapped in a "state" key.
@@ -167,7 +182,7 @@ final class SupportIntegrationClient {
       // also how the Jira ticket's Reporter ends up being the real end user instead
       // of the default reporter fallback (jira_client.py's raiseOnBehalfOf reads
       // state["user_email"]).
-      JSONObject state = buildSessionState(locale, userEmail, clientId, environment, flags);
+      JSONObject state = buildSessionState(locale, userEmail, clientId, environment, seed.flags());
       String body = state.toString();
       HttpRequest req = HttpRequest.newBuilder()
           .uri(URI.create(url))
@@ -221,20 +236,22 @@ final class SupportIntegrationClient {
    */
   static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments,
       JSONObject stateDelta, Runnable recreateSession) {
-    return sendToAdk(HTTP_CLIENT, ADK_BASE_URL, userId, sessionId, text, attachments, stateDelta,
-        recreateSession);
+    return sendToAdk(new AdkEndpoint(HTTP_CLIENT, ADK_BASE_URL), userId, sessionId, text, attachments,
+        stateDelta, recreateSession);
   }
 
   /** Package-private: tests pass a stub {@code client} and the {@code adkBaseUrl} it answers for,
    * instead of the shared client and the configured {@code support.adk.url}. */
   static String sendToAdk(HttpClient client, String adkBaseUrl, String userId, String sessionId,
       String text, JSONArray attachments, JSONObject stateDelta) {
-    return sendToAdk(client, adkBaseUrl, userId, sessionId, text, attachments, stateDelta, null);
+    return sendToAdk(new AdkEndpoint(client, adkBaseUrl), userId, sessionId, text, attachments, stateDelta, null);
   }
 
   /** Same as the 7-arg variant, with the {@code recreateSession} retry on a 404 (see above). */
-  static String sendToAdk(HttpClient client, String adkBaseUrl, String userId, String sessionId,
+  static String sendToAdk(AdkEndpoint adk, String userId, String sessionId,
       String text, JSONArray attachments, JSONObject stateDelta, Runnable recreateSession) {
+    HttpClient client = adk.client();
+    String adkBaseUrl = adk.baseUrl();
     try {
       JSONArray parts = new JSONArray();
       parts.put(new JSONObject().put("text", text));

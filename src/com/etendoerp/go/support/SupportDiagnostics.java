@@ -35,6 +35,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -92,6 +93,17 @@ final class SupportDiagnostics {
   /** One outbound HTTP call (GitHub, Datadog). */
   @FunctionalInterface
   interface Http {
+    /**
+     * Makes the call and returns its answer; never throws (a failed call is a {@link Reply} with
+     * status -1).
+     *
+     * @param method the HTTP method
+     * @param url the full URL
+     * @param headers the request headers
+     * @param body the request body, or null for none
+     * @param timeout the limit for the whole call
+     * @return the status and the body
+     */
     Reply exec(String method, String url, Map<String, String> headers, String body, Duration timeout);
   }
 
@@ -114,7 +126,7 @@ final class SupportDiagnostics {
    * task that finds no thread and no room in the queue is refused ({@link #submit}) and its part
    * reads empty, as on a timeout. Daemon threads, so they never hold the JVM.
    */
-  static volatile ExecutorService pool = newPool();
+  static final AtomicReference<ExecutorService> pool = new AtomicReference<>(newPool());
 
   /**
    * A new pool with the production bounds. Package-private: a test that saturates the pool swaps in
@@ -136,7 +148,7 @@ final class SupportDiagnostics {
   /** Calls of {@code /diagnostics} one user may make per {@link #RATE_WINDOW}. */
   static final int RATE_LIMIT = 10;
   static final Duration RATE_WINDOW = Duration.ofMinutes(1);
-  private static final Map<String, Deque<Long>> CALLS = new ConcurrentHashMap<>();
+  private static final Map<String, Calls> CALLS = new ConcurrentHashMap<>();
   /** Clock of the limiter in milliseconds; swappable for tests. */
   static LongSupplier clockMs = System::currentTimeMillis;
 
@@ -149,21 +161,27 @@ final class SupportDiagnostics {
     long now = clockMs.getAsLong();
     long from = now - RATE_WINDOW.toMillis();
     if (CALLS.size() > 10_000) {
-      CALLS.values().removeIf(q -> {
-        synchronized (q) {
-          return q.isEmpty() || q.peekLast() <= from;
-        }
-      });
+      CALLS.values().removeIf(c -> c.idleSince(from));
     }
-    Deque<Long> q = CALLS.computeIfAbsent(userId == null ? "" : userId, k -> new ArrayDeque<>());
-    synchronized (q) {
-      while (!q.isEmpty() && q.peekFirst() <= from) {
-        q.pollFirst();
+    return CALLS.computeIfAbsent(userId == null ? "" : userId, k -> new Calls()).tryAdd(now, from);
+  }
+
+  /** The instants of one user's recent calls; every access is under the lock of the instance. */
+  private static final class Calls {
+    private final Deque<Long> times = new ArrayDeque<>();
+
+    synchronized boolean idleSince(long from) {
+      return times.isEmpty() || times.peekLast() <= from;
+    }
+
+    synchronized boolean tryAdd(long now, long from) {
+      while (!times.isEmpty() && times.peekFirst() <= from) {
+        times.pollFirst();
       }
-      if (q.size() >= RATE_LIMIT) {
+      if (times.size() >= RATE_LIMIT) {
         return false;
       }
-      q.addLast(now);
+      times.addLast(now);
       return true;
     }
   }
@@ -202,7 +220,7 @@ final class SupportDiagnostics {
    */
   static <T> Future<T> submit(Callable<T> task) {
     try {
-      return pool.submit(task);
+      return pool.get().submit(task);
     } catch (RejectedExecutionException e) {
       log.warn("Diagnostics pool is full: a part is skipped");
       CompletableFuture<T> refused = new CompletableFuture<>();

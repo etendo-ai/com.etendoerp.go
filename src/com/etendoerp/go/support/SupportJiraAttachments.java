@@ -144,32 +144,39 @@ final class SupportJiraAttachments {
             attachments.length());
         break;
       }
-      JSONObject att = attachments.optJSONObject(i);
-      if (att == null) {
-        continue;
+      FileToUpload file = toFile(attachments.optJSONObject(i), i);
+      if (file != null) {
+        files.add(file);
       }
-      String name = cleanName(att.optString(FIELD_NAME, ""), i);
-      String mime = allowedMimeType(att.optString(FIELD_MIME, ""), name);
-      if (mime == null) {
-        log.info("Attachment '{}' not uploaded to the ticket: type not allowed ({})", name,
-            att.optString(FIELD_MIME, ""));
-        continue;
-      }
-      String data = att.optString(FIELD_DATA, "");
-      // The base64 text is checked before it is decoded, so a huge payload never becomes a huge array.
-      if (data.isEmpty() || data.length() > encodedLimit()) {
-        log.info("Attachment '{}' not uploaded to the ticket: {}", name,
-            data.isEmpty() ? "no data" : "bigger than " + MAX_BYTES + " bytes");
-        continue;
-      }
-      byte[] bytes = decode(data);
-      if (bytes == null || bytes.length == 0 || bytes.length > MAX_BYTES) {
-        log.info("Attachment '{}' not uploaded to the ticket: unreadable or bigger than {} bytes", name, MAX_BYTES);
-        continue;
-      }
-      files.add(new FileToUpload(name, mime, bytes));
     }
     return files;
+  }
+
+  /** One attachment entry as a file to upload, or null (logged) when it is not valid. */
+  private static FileToUpload toFile(JSONObject att, int position) {
+    if (att == null) {
+      return null;
+    }
+    String name = cleanName(att.optString(FIELD_NAME, ""), position);
+    String mime = allowedMimeType(att.optString(FIELD_MIME, ""), name);
+    if (mime == null) {
+      log.info("Attachment '{}' not uploaded to the ticket: type not allowed ({})", name,
+          att.optString(FIELD_MIME, ""));
+      return null;
+    }
+    String data = att.optString(FIELD_DATA, "");
+    // The base64 text is checked before it is decoded, so a huge payload never becomes a huge array.
+    if (data.isEmpty() || data.length() > encodedLimit()) {
+      log.info("Attachment '{}' not uploaded to the ticket: {}", name,
+          data.isEmpty() ? "no data" : "bigger than " + MAX_BYTES + " bytes");
+      return null;
+    }
+    byte[] bytes = decode(data);
+    if (bytes.length == 0 || bytes.length > MAX_BYTES) {
+      log.info("Attachment '{}' not uploaded to the ticket: unreadable or bigger than {} bytes", name, MAX_BYTES);
+      return null;
+    }
+    return new FileToUpload(name, mime, bytes);
   }
 
   /** Longest base64 text that can still decode to {@link #MAX_BYTES} (plus line breaks some clients add). */
@@ -177,12 +184,13 @@ final class SupportJiraAttachments {
     return (MAX_BYTES / 3 + 1) * 4 + 1024;
   }
 
+  /** The decoded bytes; empty when {@code data} is not valid base64. */
   private static byte[] decode(String data) {
     try {
       // Line breaks some clients add are fine; any other character outside the alphabet is not base64.
       return Base64.getDecoder().decode(data.replaceAll("\\s", ""));
     } catch (IllegalArgumentException e) {
-      return null;
+      return new byte[0];
     }
   }
 }
