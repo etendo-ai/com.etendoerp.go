@@ -9308,6 +9308,15 @@ telematic-filing refusal `NO_CERTIFICATE`, formerly a hardcoded English sentence
 `NeoMessageText.text("ETGO_FiscalSubmitNoCertificate")` (catalog only, no `AD_MESSAGE`; same wording
 as the SPA's `fm.aeat.error.noCertificate`).
 
+**`Content-Language` (ETP-6456).** Right after that capture, `NeoServlet` sets the response header
+`Content-Language` to `NeoLanguage.requestCode()` in Etendo format (`es_ES`), on every authenticated
+REST answer, success or error, whatever the spec or entity; nothing is set when no language could be
+resolved. It is the effective language: the `Accept-Language` code when it named an active
+`AD_Language`, otherwise the user's default (an unknown or inactive code is ignored silently). The
+public API gateway relays it to its clients as BCP 47 (`es-ES`, see `schema_forge/docs/public-api.md`
+§4.13). The SPA does not read it, so it is not in `Access-Control-Expose-Headers`. MCP answers do
+not carry it.
+
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
 existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
 error tool result is that error object (`McpResponseSanitizer#renderError`, used by

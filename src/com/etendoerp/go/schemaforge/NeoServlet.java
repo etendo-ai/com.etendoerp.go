@@ -190,6 +190,12 @@ public class NeoServlet extends HttpBaseServlet {
     }
     // ETP-6158: the language the Classic message remap answers in, fixed before any Classic call.
     String previousLanguage = NeoLanguage.captureRequestCode();
+    // ETP-6456: tell the caller which language the answer (success or error) uses; the public
+    // API gateway relays it to its clients as BCP 47.
+    String requestLanguage = NeoLanguage.requestCode();
+    if (requestLanguage != null) {
+      response.setHeader("Content-Language", requestLanguage);
+    }
     try {
       dispatchAuthenticated(request, response, method);
     } finally {
