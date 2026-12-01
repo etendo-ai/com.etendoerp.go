@@ -39,6 +39,7 @@ import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.schemaforge.InvoiceInboxFlag;
 import com.etendoerp.go.schemaforge.ProductMovementsPolicy;
+import com.etendoerp.go.support.SupportFeatureFlags;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
@@ -200,9 +201,14 @@ public class SFWindowAccessMap extends BaseWebhookService {
     // before that switch, and threaded through to buildAccessMap.
     String currentAccountEmail = GoAccountResolver.currentAccountEmail();
 
+    // Epic ETP-3504 — the support flags also target by tenant, like the support servlet's: the client of
+    // this request, captured before admin mode like the user and the account above. Null when unknown.
+    String currentClientId = currentContext != null && currentContext.getCurrentClient() != null
+        ? currentContext.getCurrentClient().getId() : null;
+
     OBContext.setAdminMode();
     try {
-      JSONObject result = buildAccessMap(currentRole, currentUserId, currentAccountEmail);
+      JSONObject result = buildAccessMap(currentRole, currentUserId, currentAccountEmail, currentClientId);
       responseVars.put("result", result.toString());
     } catch (Exception e) {
       log.error("Error in SFWindowAccessMap", e);
@@ -239,8 +245,9 @@ public class SFWindowAccessMap extends BaseWebhookService {
    *     used only for the {@code structuredAddressForSepa} capability's targeting key; {@code
    *     null} when no account resolves, which {@link FeatureFlagContext#forAccount(String)}
    *     turns into an untargeted evaluation, never into "allow"
+   * @param clientId the tenant of this request, for the support flags' per-client targeting; may be {@code null}
    */
-  private JSONObject buildAccessMap(Role role, String userId, String accountEmail)
+  private JSONObject buildAccessMap(Role role, String userId, String accountEmail, String clientId)
       throws JSONException {
     JSONObject windowAccess = new JSONObject();
     JSONObject capabilities = new JSONObject();
@@ -275,6 +282,15 @@ public class SFWindowAccessMap extends BaseWebhookService {
 
     // ETP-6049 — same account, same reasoning; InvoiceInboxFlag never throws (false on any error).
     capabilities.put(INVOICE_INBOX, InvoiceInboxFlag.isEnabledFor(accountEmail));
+
+    // Epic ETP-3504 (11-26) — unified help and support: per account, the browser never evaluates it.
+    capabilities.put(SupportFeatureFlags.CAPABILITY_UNIFIED_SUPPORT_COPILOT,
+        SupportFeatureFlags.unifiedSupportCopilot(accountEmail, clientId));
+
+    // Epic ETP-3504 (11-30, F4) — native support: the browser only needs it to let the user attach files to
+    // the chat (the AI BFF and the core read the flag themselves). Same account, same reasoning.
+    capabilities.put(SupportFeatureFlags.CAPABILITY_COPILOT_NATIVE_SUPPORT,
+        SupportFeatureFlags.copilotNativeSupport(accountEmail, clientId));
 
     JSONObject result = new JSONObject();
     result.put(WINDOW_ACCESS, windowAccess);

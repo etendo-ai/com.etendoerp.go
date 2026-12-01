@@ -80,6 +80,11 @@ final class JiraConfig {
         ConfigPropertyReader.readConfigValue(PROP_BOT_NAME, ENV_BOT_NAME, DEFAULT_BOT_NAME));
   }
 
+  /** An explicit configuration (tests, and callers that must not read the runtime settings). */
+  static JiraConfig of(String url, String username, String apiToken) {
+    return new JiraConfig(url, username, apiToken, null, DEFAULT_BOT_NAME);
+  }
+
   /** True once URL, username, and token are all present. Callers must check this before making
    * an outbound call — a partial configuration (e.g. URL set but no token) is treated the same
    * as none at all, rather than attempting a call that can only fail. */

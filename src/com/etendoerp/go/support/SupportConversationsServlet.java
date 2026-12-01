@@ -20,10 +20,15 @@ package com.etendoerp.go.support;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Date;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -47,6 +52,7 @@ import com.etendoerp.go.auth.EnvironmentAuthOutcome;
 import com.etendoerp.go.auth.EnvironmentRequestAuthenticator;
 import com.etendoerp.go.auth.SurfacePolicy;
 import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.common.ConfigPropertyReader;
 import com.etendoerp.go.common.EtendoGoCorsServlet;
 import com.etendoerp.go.common.ProtocolErrorAdapters;
@@ -64,6 +70,10 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *   GET  /sws/support/conversations/:id/messages             — Load message history
  *   POST /sws/support/conversations/:id/messages             — Send a message
  *   POST /sws/support/conversations/:id/rating               — Submit satisfaction rating
+ *   POST /sws/support/conversations/:chatId/escalate         — Copilot native support: create and
+ *                                                              escalate the Jira ticket (flag-gated)
+ *   POST /sws/support/diagnostics                            — Copilot native support: roadmap, open
+ *                                                              issues, known errors and server log (flag-gated)
  *
  * Conversations and messages are persisted via OBDal against the AD-registered entities
  * {@link SupportConversation}/{@link SupportMessage} (module com.etendoerp.go, DataAccessLevel
@@ -170,7 +180,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
    * {@code _JIRA_TICKET_SYNC_MARKER_RE} in the ADK's {@code agent/callbacks.py}. */
   static final String JIRA_TICKET_SYNC_MARKER_FORMAT = " VALERIA_SYNC_JIRA_TICKET_KEY(%s) ";
 
-  private static final String WEBHOOK_SECRET = ConfigPropertyReader.readConfigValue(
+  /** Package-private and not final so tests can set it; the real one is read once from the settings. */
+  static String webhookSecret = ConfigPropertyReader.readConfigValue(
       "support.webhook.secret", "ETGO_SUPPORT_WEBHOOK_SECRET", "");
 
   /** {@code AD_User_ID} used as {@code createdBy}/{@code updatedBy} for system-triggered
@@ -193,6 +204,10 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/conversations".equals(pathInfo) || "/conversations/".equals(pathInfo)) {
       handleListConversations(response, ctx);
+      return;
+    }
+    if ("/capabilities".equals(pathInfo)) {
+      handleCapabilities(response, ctx);
       return;
     }
 
@@ -224,6 +239,11 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       return;
     }
 
+    if ("/diagnostics".equals(pathInfo)) {
+      handleDiagnostics(request, response, ctx);
+      return;
+    }
+
     if (dispatchConversationAction(pathInfo, request, response, ctx)) return;
 
     writeError(response, HttpServletResponse.SC_NOT_FOUND, "Unknown endpoint: " + pathInfo);
@@ -251,7 +271,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
     return false;
   }
 
-  /** Routes /conversations/:id/{messages,rating,close,reopen}. Returns true if handled. */
+  /** Routes /conversations/:id/{messages,rating,close,reopen,rename,delete}. Returns true if handled. */
   private boolean dispatchConversationAction(String pathInfo, HttpServletRequest request,
       HttpServletResponse response, AuthContext ctx) throws IOException {
     String[] parts = pathInfo.split("/");
@@ -274,10 +294,40 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       handleReopenConversation(response, ctx, convId);
       return true;
     }
+    if (("rename".equals(action) || "delete".equals(action)) && !unifiedSupportOn(ctx)) {
+      // Part of the unified help and support (Epic ETP-3504): off, it is as if the route did not exist.
+      writeError(response, HttpServletResponse.SC_NOT_FOUND, "Unknown endpoint: " + pathInfo);
+      return true;
+    }
+    if ("rename".equals(action)) {
+      handleRenameConversation(request, response, ctx, convId);
+      return true;
+    }
+    if ("delete".equals(action)) {
+      handleDeleteConversation(response, ctx, convId);
+      return true;
+    }
+    if ("escalate".equals(action)) {
+      handleEscalate(request, response, ctx, convId);
+      return true;
+    }
     return false;
   }
 
   // --- Endpoint handlers ---
+
+  /** The unified help and support flag for this request's account and tenant. Never throws (false). */
+  private static boolean unifiedSupportOn(AuthContext ctx) {
+    OBContext previous = enterTenantAdminMode(ctx);
+    try {
+      return SupportFeatureFlags.unifiedSupportCopilot(GoAccountResolver.currentAccountEmail(), ctx.clientId);
+    } catch (RuntimeException e) {
+      log.warn("Support: could not evaluate the unified support flag: {}", e.toString());
+      return false;
+    } finally {
+      restoreTenantContext(previous);
+    }
+  }
 
   private void handleListConversations(HttpServletResponse response, AuthContext ctx)
       throws IOException {
@@ -305,7 +355,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
   private void handleCreateConversation(HttpServletRequest request, HttpServletResponse response,
       AuthContext ctx) throws IOException {
     String userId = ctx.userId;
-    JSONObject body = parseBody(request, response);
+    JSONObject body = parseBody(request, response, MAX_BODY_CHARS_WITH_FILES);
     if (body == null) return;
 
     String firstMessage = body.optString(FIELD_MESSAGE, "").trim();
@@ -328,7 +378,21 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
       SupportConversation conv = OBProvider.getInstance().get(SupportConversation.class);
       conv.setNewOBObject(true);
-      conv.setId(newId());
+      // The Copilot's chat id is honoured only with the unified help and support switched on.
+      String accountEmail = GoAccountResolver.currentAccountEmail();
+      boolean unified = SupportFeatureFlags.unifiedSupportCopilot(accountEmail, ctx.clientId);
+      String requestedId = unified
+          ? requestedConversationId(body.optString(FIELD_CONVERSATION_ID, null)) : null;
+      // Only the id of the user's OWN Copilot chat (ETCOP_CONVERSATION.EXTERNAL_ID): a made-up id, or
+      // somebody else's, is not honoured (the case gets a fresh one), so nobody can squat a chat id.
+      if (requestedId != null && !SupportCopilotTranscript.chatBelongsToUser(requestedId, userId)) {
+        log.info("Support case: requested id {} is not a Copilot chat of user {}; using a fresh id",
+            requestedId, userId);
+        requestedId = null;
+      }
+      conv.setId(requestedId != null
+          && OBDal.getInstance().get(SupportConversation.class, requestedId) == null
+          ? requestedId : newId());
       conv.setClient(client);
       conv.setOrganization(org);
       conv.setUser(user);
@@ -351,12 +415,14 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       String userEmail = SupportIntegrationClient.getUserEmail(userId);
       String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
       SupportIntegrationClient.createAdkSession(userId, conv.getId(), locale, userEmail, ctx.clientId,
-          environment);
+          environment, SupportFeatureFlags.valeriaFlags(accountEmail, ctx.clientId));
       // App context for ValerIA (see SupportAppContext): screen/record/actions/errors from the
       // front plus server-side account facts, prepended to the text as a delimited block.
-      String contextBlock = SupportAppContext.buildBlock(
-          body.optJSONObject(SupportAppContext.FIELD_CONTEXT),
-          SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId, environment, locale));
+      // Only with the unified help and support flag (Epic ETP-3504); off: the text as before.
+      String contextBlock = unified
+          ? SupportAppContext.buildBlock(body.optJSONObject(SupportAppContext.FIELD_CONTEXT),
+              SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId, environment, locale))
+          : "";
       String aiReplyText = SupportIntegrationClient.sendToAdk(userId, conv.getId(),
           contextBlock + SupportAppContext.scrubUserText(firstMessage), attachments);
       if (aiReplyText == null) aiReplyText = AI_STUB_REPLY;
@@ -436,7 +502,7 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
   private void handleSendMessage(HttpServletRequest request, HttpServletResponse response,
       AuthContext ctx, String convId) throws IOException {
-    JSONObject body = parseBody(request, response);
+    JSONObject body = parseBody(request, response, MAX_BODY_CHARS_WITH_FILES);
     if (body == null) return;
 
     String text = body.optString("text", "").trim();
@@ -488,6 +554,18 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
         // they post there directly — this is just their own message, forwarded.
         backgroundTaskRunner.accept("jira-comment",
             () -> SupportIntegrationClient.postJiraComment(finalKey, finalText, false));
+        // Native Copilot support (F4): the files go to the ticket too, not only a note that they exist.
+        if (hasAttachments
+            && SupportFeatureFlags.copilotNativeSupport(GoAccountResolver.currentAccountEmail(), ctx.clientId)) {
+          List<SupportJiraAttachments.FileToUpload> files = SupportJiraAttachments.select(attachments);
+          if (!files.isEmpty()) {
+            // First and in this request (the DAL session is the request's): Etendo keeps the files
+            // whatever Jira does afterwards.
+            storeFilesInEtendo(conv, ctx, files);
+            backgroundTaskRunner.accept("jira-attachments",
+                () -> SupportJiraEscalation.uploadToTicket(finalKey, files));
+          }
+        }
         JSONObject result = new JSONObject();
         result.put(FIELD_MESSAGES,     buildMessageArray(convId));
         result.put(FIELD_CONVERSATION, toConvSummaryJson(conv));
@@ -502,11 +580,15 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       // App context block (see SupportAppContext) goes AFTER every VALERIA_* marker and right
       // before the user's text: the ADK strips the markers first (each anchored at the start),
       // then the context block. The user's own text is scrubbed of the block delimiters.
-      String contextBlock = SupportAppContext.buildBlock(
-          body.optJSONObject(SupportAppContext.FIELD_CONTEXT),
-          SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId,
-              SupportIntegrationClient.resolveEnvironment(request.getServerName()),
-              body.optString("locale", null)));
+      // Only with the unified help and support flag (Epic ETP-3504); off: the text as before.
+      final boolean unified = SupportFeatureFlags.unifiedSupportCopilot(
+          GoAccountResolver.currentAccountEmail(), ctx.clientId);
+      String contextBlock = unified
+          ? SupportAppContext.buildBlock(body.optJSONObject(SupportAppContext.FIELD_CONTEXT),
+              SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId,
+                  SupportIntegrationClient.resolveEnvironment(request.getServerName()),
+                  body.optString("locale", null)))
+          : "";
       String textForAdk = HUMAN_TAKEOVER_SYNC_MARKER + contextBlock
           + SupportAppContext.scrubUserText(text);
       // Conversation was reopened and no new ticket has been created yet (the ADK's own session
@@ -527,7 +609,18 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
         textForAdk = String.format(JIRA_TICKET_SYNC_MARKER_FORMAT, conv.getJiraTicketKey())
             + textForAdk;
       }
-      String aiReplyText = SupportIntegrationClient.sendToAdk(userId, convId, textForAdk, attachments, null);
+      // An old conversation may have lost its ADK session (404 on /run): recreate it, as the
+      // create-conversation handler does, and the client retries the send once.
+      final String sessionLocale = body.optString("locale", "es");
+      final String sessionAccountEmail = GoAccountResolver.currentAccountEmail();
+      final String sessionClientId = ctx.clientId;
+      final String sessionEnvironment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
+      Runnable recreateSession = () -> SupportIntegrationClient.createAdkSession(userId, convId,
+          sessionLocale, SupportIntegrationClient.getUserEmail(userId), sessionClientId,
+          sessionEnvironment, SupportFeatureFlags.valeriaFlags(sessionAccountEmail, sessionClientId));
+      // Only with the unified help and support (Epic ETP-3504); off: no recreate, as before.
+      String aiReplyText = SupportIntegrationClient.sendToAdk(userId, convId, textForAdk, attachments,
+          null, unified ? recreateSession : null);
       if (aiReplyText == null) aiReplyText = AI_STUB_REPLY;
 
       Date aiNow = new Date();
@@ -642,6 +735,64 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
     }
   }
 
+  /** Renames a case (same 60-char limit as the subject minted on create). */
+  private void handleRenameConversation(HttpServletRequest request, HttpServletResponse response,
+      AuthContext ctx, String convId) throws IOException {
+    JSONObject body = parseBody(request, response);
+    if (body == null) return;
+    String subject = body.optString(FIELD_SUBJECT, "").trim();
+    if (subject.isEmpty()) {
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, "Subject must not be empty");
+      return;
+    }
+    if (subject.length() > 60) subject = subject.substring(0, 60);
+    OBContext previous = enterTenantAdminMode(ctx);
+    try {
+      SupportConversation conv = OBDal.getInstance().get(SupportConversation.class, convId);
+      if (!belongsToUser(conv, ctx.userId)) {
+        writeError(response, HttpServletResponse.SC_NOT_FOUND, MSG_CONVERSATION_NOT_FOUND);
+        return;
+      }
+      conv.setSubject(subject);
+      OBDal.getInstance().save(conv);
+      JSONObject result = new JSONObject();
+      result.put(FIELD_CONVERSATION, toConvSummaryJson(conv));
+      writeJson(response, HttpServletResponse.SC_OK, result);
+    } catch (Exception e) {
+      log.error("Error renaming conversation {}", convId, e);
+      writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
+    } finally {
+      restoreTenantContext(previous);
+    }
+  }
+
+  /** Soft delete (inactive rows drop out of the list). Refused while a person is handling it. */
+  private void handleDeleteConversation(HttpServletResponse response, AuthContext ctx, String convId)
+      throws IOException {
+    OBContext previous = enterTenantAdminMode(ctx);
+    try {
+      SupportConversation conv = OBDal.getInstance().get(SupportConversation.class, convId);
+      if (!belongsToUser(conv, ctx.userId)) {
+        writeError(response, HttpServletResponse.SC_NOT_FOUND, MSG_CONVERSATION_NOT_FOUND);
+        return;
+      }
+      if (Boolean.TRUE.equals(conv.isHumanTakeover()) && STATUS_OPEN.equals(conv.getStatus())) {
+        writeError(response, HttpServletResponse.SC_CONFLICT, "Conversation is being handled by a person");
+        return;
+      }
+      conv.setActive(false);
+      OBDal.getInstance().save(conv);
+      JSONObject result = new JSONObject();
+      result.put("success", true);
+      writeJson(response, HttpServletResponse.SC_OK, result);
+    } catch (Exception e) {
+      log.error("Error deleting conversation {}", convId, e);
+      writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
+    } finally {
+      restoreTenantContext(previous);
+    }
+  }
+
   private void handleReopenConversation(HttpServletResponse response, AuthContext ctx, String convId)
       throws IOException {
     OBContext previous = enterTenantAdminMode(ctx);
@@ -652,20 +803,9 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
         return;
       }
       Date now = new Date();
-      conv.setStatus(STATUS_OPEN);
-      conv.setLastActivity(now);
-      // Same chat thread and ADK session on purpose — the agent keeps the full conversation
-      // history for free (it's the same session state, never reset). But the OLD Jira ticket
-      // was already resolved/closed, so we must not keep commenting on it: unlink it here
-      // (preserved as previousJiraTicketKey for traceability/context) and let the ADK create a
-      // fresh ticket on the next real turn, same as it does for a brand-new conversation (see
-      // jira_before_agent in the ADK, which only creates a ticket when state has none).
-      String oldJiraKey = conv.getJiraTicketKey();
-      if (oldJiraKey != null && !oldJiraKey.isEmpty()) {
-        conv.setPreviousJiraTicketKey(oldJiraKey);
-        conv.setJiraTicketKey(null);
-      }
-      conv.setHumanTakeover(false);
+      // The rating reset is part of the unified help and support (Epic ETP-3504); off: as before.
+      applyReopenState(conv, now, SupportFeatureFlags.unifiedSupportCopilot(
+          GoAccountResolver.currentAccountEmail(), ctx.clientId));
       OBDal.getInstance().save(conv);
       // System message to mark reopen in the thread
       saveMessage(conv, SENDER_AI, AI_AGENT_NAME,
@@ -679,6 +819,397 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
       writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
     } finally {
       restoreTenantContext(previous);
+    }
+  }
+
+  // --- Copilot native support: escalate to a person ---
+
+  /** Longest reason accepted for an escalation; a longer one is cut. */
+  static final int MAX_ESCALATION_REASON = 500;
+  private static final String FIELD_REASON = "reason";
+  private static final String FIELD_KIND = "kind";
+  private static final String FIELD_TICKET = "ticket";
+  private static final String FIELD_ALREADY_ESCALATED = "alreadyEscalated";
+  private static final String ERROR_NOT_A_SYSTEM_FAILURE = "not_a_system_failure";
+  private static final String ERROR_TICKET_UNAVAILABLE = "ticket_unavailable";
+
+  /**
+   * {@code POST /sws/support/conversations/:chatId/escalate} — the Copilot hands the user to a person
+   * (Epic ETP-3504, fusion Copilot + ValerIA, phase F2). The core creates the Jira ticket itself and
+   * escalates it, so the Copilot needs one call. Only with {@link SupportFeatureFlags#copilotNativeSupport}
+   * on (else 404, as if the endpoint did not exist). Body: {@code {reason, kind?: "person" |
+   * "system_failure", context?, findings?, attachments?}}.
+   * <ul>
+   * <li>{@code chatId}: the Copilot chat's id as the support case id (see {@link #requestedConversationId});
+   * the case is loaded or created for the user, without calling the ADK.</li>
+   * <li>Already escalated (ticket, human takeover, open): {@code 200 {ticket, alreadyEscalated:true}}.</li>
+   * <li>{@code system_failure} needs a real error in the context ({@link SupportJiraEscalation#systemFailureAllowed}),
+   * else {@code 400 {error:"not_a_system_failure"}}.</li>
+   * <li>The ticket cannot be created (Jira off or failing): {@code 503 {error:"ticket_unavailable"}} and
+   * NOTHING changes in the case — in particular no human takeover without a ticket.</li>
+   * <li>Otherwise the ticket is created (linked to the previous one of a reopened case), the Copilot
+   * conversation and an internal note posted, moved to "Work in progress" and assigned; the case keeps
+   * the ticket, the reporter and the takeover: {@code 200 {ticket, alreadyEscalated:false}}. A failure
+   * of any step after the creation is only logged.</li>
+   * <li>{@code attachments} (optional, {@code [{name, mimeType, data(base64)}]}, the chat's files): uploaded to
+   * the ticket last, within the same budget ({@link SupportJiraAttachments}: 10 files of 10 MB, images,
+   * PDF, Word, Excel, CSV, text; the rest is skipped and logged, never an error). They are also kept in
+   * Etendo as attachments of the case in the internal support panel ({@link SupportAttachmentStore}),
+   * whether or not the Jira upload works.</li>
+   * </ul>
+   * A case that has a ticket but is not under takeover (handed back to the bot) reuses its ticket instead
+   * of opening a second one; a closed case is reopened first.
+   */
+  private void handleEscalate(HttpServletRequest request, HttpServletResponse response, AuthContext ctx,
+      String rawChatId) throws IOException {
+    OBContext previous = enterTenantAdminMode(ctx);
+    try {
+      String accountEmail = GoAccountResolver.currentAccountEmail();
+      if (!SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId)) {
+        writeError(response, HttpServletResponse.SC_NOT_FOUND, "Unknown endpoint: /conversations/escalate");
+        return;
+      }
+      String chatId = requestedConversationId(rawChatId);
+      if (chatId == null) {
+        writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+            "chatId must be the Copilot chat id (32 hex characters)");
+        return;
+      }
+      JSONObject body = parseBody(request, response, MAX_BODY_CHARS_WITH_FILES);
+      if (body == null) return;
+      String reason = SupportAppContext.cleanStr(body.opt(FIELD_REASON), MAX_ESCALATION_REASON);
+      if (reason == null) {
+        writeError(response, HttpServletResponse.SC_BAD_REQUEST, "Missing required field: reason");
+        return;
+      }
+      String kind = body.optString(FIELD_KIND, SupportJiraEscalation.KIND_PERSON).trim();
+      if (!SupportJiraEscalation.KIND_PERSON.equals(kind)
+          && !SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind)) {
+        writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+            "Field kind must be \"person\" or \"system_failure\"");
+        return;
+      }
+
+      // One escalation per chat at a time: two parallel requests for the same chat would both see "no
+      // ticket" and open two tickets (or collide on the case's primary key). The second one waits, then
+      // finds the first one's committed ticket and answers alreadyEscalated.
+      ReentrantLock lock = escalationLock(chatId);
+      boolean locked;
+      try {
+        locked = lock.tryLock(escalationLockWaitMs, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        locked = false;
+      }
+      if (!locked) {
+        writeJson(response, HttpServletResponse.SC_CONFLICT,
+            new JSONObject().put(FIELD_ERROR, ERROR_ESCALATION_IN_PROGRESS));
+        return;
+      }
+      try {
+        escalateLocked(request, response, ctx, chatId, body, reason, kind);
+      } finally {
+        lock.unlock();
+      }
+    } catch (Exception e) {
+      log.error("Error escalating conversation {}", rawChatId, e);
+      writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
+    } finally {
+      restoreTenantContext(previous);
+    }
+  }
+
+  private static final String ERROR_ESCALATION_IN_PROGRESS = "escalation_in_progress";
+  private static final int ESCALATION_LOCK_STRIPES = 256;
+  private static final ReentrantLock[] ESCALATION_LOCKS = newLocks();
+  /** How long a second escalation of the same chat waits for the first; a field so tests can shorten it. */
+  static long escalationLockWaitMs = 30_000;
+
+  private static ReentrantLock[] newLocks() {
+    ReentrantLock[] locks = new ReentrantLock[ESCALATION_LOCK_STRIPES];
+    for (int i = 0; i < locks.length; i++) {
+      locks[i] = new ReentrantLock();
+    }
+    return locks;
+  }
+
+  /** The lock of a chat: striped, so it needs no clean-up (two chats may share one, which only serializes them). */
+  static ReentrantLock escalationLock(String chatId) {
+    return ESCALATION_LOCKS[(chatId.hashCode() & Integer.MAX_VALUE) % ESCALATION_LOCK_STRIPES];
+  }
+
+  /** The escalation proper, with the chat's lock held. */
+  private void escalateLocked(HttpServletRequest request, HttpServletResponse response, AuthContext ctx,
+      String chatId, JSONObject body, String reason, String kind) throws Exception {
+    SupportConversation conv = OBDal.getInstance().get(SupportConversation.class, chatId);
+    if (conv != null && !belongsToUser(conv, ctx.userId)) {
+      writeError(response, HttpServletResponse.SC_NOT_FOUND, MSG_CONVERSATION_NOT_FOUND);
+      return;
+    }
+    // The files the user attached in the chat (F4): validated here, uploaded to the ticket by the escalation.
+    List<SupportJiraAttachments.FileToUpload> files = SupportJiraAttachments.select(
+        body.optJSONArray(FIELD_ATTACHMENTS));
+    if (isEscalatedToPerson(conv)) {
+      // Nothing to escalate, but files that arrive now still belong in Etendo (first: it does not
+      // depend on Jira) and on the ticket (both fail-soft).
+      if (storeFilesInEtendo(conv, ctx, files) > 0) {
+        SessionHandler.getInstance().commitAndStart();
+      }
+      SupportJiraEscalation.uploadToTicket(conv.getJiraTicketKey(), files);
+      writeJson(response, HttpServletResponse.SC_OK, escalationResult(conv.getJiraTicketKey(), true));
+      return;
+    }
+
+    String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
+    JSONObject frontContext = body.optJSONObject(SupportAppContext.FIELD_CONTEXT);
+    JSONObject merged = frontContext == null ? new JSONObject() : new JSONObject(frontContext.toString());
+    JSONArray findings = body.optJSONArray("findings");
+    if (findings != null) {
+      merged.put("findings", findings);
+    }
+    JSONObject appContext = SupportAppContext.sanitizeWithAccount(merged,
+        SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId, environment,
+            body.optString("locale", null)));
+    if (SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind)
+        && !SupportJiraEscalation.systemFailureAllowed(appContext)) {
+      writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
+          new JSONObject().put(FIELD_ERROR, ERROR_NOT_A_SYSTEM_FAILURE));
+      return;
+    }
+    String userEmail = SupportIntegrationClient.getUserEmail(ctx.userId);
+    if (userEmail == null || userEmail.isEmpty()) {
+      // ValerIA refuses these too: a ticket without the customer as reporter reaches nobody.
+      log.warn("Escalation of {} refused: user {} has no email (set one in the user record)", chatId, ctx.userId);
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, "The user has no email to open a ticket with");
+      return;
+    }
+
+    SupportJiraEscalation.Request req = buildEscalationRequest(conv, chatId, ctx, reason, kind, userEmail,
+        appContext);
+    req.attachments = files;
+    // Right after the ticket exists, before comments, transition, assignment and files: the case holds
+    // the key and it is COMMITTED. Jira's webhooks about our own comments arrive within moments and look
+    // the case up by key; until then they would find nothing and be dropped.
+    final SupportConversation[] caseHolder = { conv };
+    final boolean[] linkedEarly = { false };
+    req.onTicketCreated = key -> {
+      caseHolder[0] = linkCaseToTicket(caseHolder[0], ctx, chatId, reason, key, null, new Date());
+      linkedEarly[0] = true;
+      SessionHandler.getInstance().commitAndStart();
+    };
+    SupportJiraEscalation.Result result = SupportJiraEscalation.escalate(req);
+    if (result == null) {
+      writeJson(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          new JSONObject().put(FIELD_ERROR, ERROR_TICKET_UNAVAILABLE));
+      return;
+    }
+
+    if (linkedEarly[0]) {
+      // Already linked and committed; only what the escalation learned afterwards is left.
+      if (result.reporterAccountId != null) {
+        caseHolder[0].setJiraReporterAccountId(result.reporterAccountId);
+        OBDal.getInstance().save(caseHolder[0]);
+      }
+    } else {
+      // An existing ticket was reused: this is the only link.
+      caseHolder[0] = linkCaseToTicket(caseHolder[0], ctx, chatId, reason, result.ticketKey,
+          result.reporterAccountId, new Date());
+    }
+    // Committed before the lock is released: a second escalation of this chat must see it escalated.
+    SessionHandler.getInstance().commitAndStart();
+    // After the ticket work, so the Jira time budget is untouched; whatever Jira did with the files,
+    // Etendo keeps them (the case is committed above, so a storage problem cannot undo the escalation).
+    if (storeFilesInEtendo(caseHolder[0], ctx, files) > 0) {
+      SessionHandler.getInstance().commitAndStart();
+    }
+    log.info("Support case {} escalated to a person: ticket {} ({})", chatId, result.ticketKey, kind);
+    writeJson(response, HttpServletResponse.SC_OK, escalationResult(result.ticketKey, false));
+  }
+
+  /**
+   * Keeps the files the user attached in Etendo, as standard attachments of the case's record in the
+   * internal support panel ({@link SupportAttachmentStore}). Only called with the native support flag
+   * on. Never throws; the caller commits.
+   *
+   * @return how many files were stored
+   */
+  private static int storeFilesInEtendo(SupportConversation conv, AuthContext ctx,
+      List<SupportJiraAttachments.FileToUpload> files) {
+    if (files.isEmpty() || conv == null) {
+      return 0;
+    }
+    try {
+      String orgId = conv.getOrganization() != null && conv.getOrganization().getId() != null
+          ? conv.getOrganization().getId() : ctx.orgId;
+      return SupportAttachmentStore.store(conv.getId(), orgId, files);
+    } catch (RuntimeException e) {
+      log.warn("Attachments of case {} NOT stored in Etendo: {}", conv.getId(), e.toString());
+      return 0;
+    }
+  }
+
+  /**
+   * Links the case to its ticket and puts it under human takeover (creating the case when the chat has
+   * none, reopening it when closed), and saves it. Safe to run twice.
+   *
+   * @return the case (the new one when it had to be created)
+   */
+  private static SupportConversation linkCaseToTicket(SupportConversation existing, AuthContext ctx,
+      String chatId, String reason, String ticketKey, String reporterAccountId, Date now) {
+    SupportConversation conv = existing;
+    if (conv == null) {
+      conv = newEscalationConversation(ctx, chatId, reason, now);
+    } else if (STATUS_CLOSED.equals(conv.getStatus())) {
+      applyReopenState(conv, now, true);
+    }
+    conv.setJiraTicketKey(ticketKey);
+    if (reporterAccountId != null) {
+      conv.setJiraReporterAccountId(reporterAccountId);
+    }
+    conv.setHumanTakeover(true);
+    conv.setLastMessage(reason.length() > 120 ? reason.substring(0, 120) + "…" : reason);
+    conv.setLastActivity(now);
+    OBDal.getInstance().save(conv);
+    return conv;
+  }
+
+  // --- Copilot native support: diagnostics ---
+
+  private static final String FIELD_QUESTION = "question";
+  /** Longest question looked at; a longer one is cut. */
+  static final int MAX_DIAGNOSTICS_QUESTION = 1000;
+
+  /**
+   * {@code POST /sws/support/diagnostics} — what the Copilot gets beyond the manual when it answers
+   * support itself (Epic ETP-3504, fusion Copilot + ValerIA, phase F3): the product roadmap and the open
+   * issues (known failures), the known-errors catalogue and the server log of the failed requests. Only
+   * with {@link SupportFeatureFlags#copilotNativeSupport} on (else 404, as if the endpoint did not exist).
+   * Body: {@code {question, context?}} ({@code question}: the user's last message; {@code context}: the
+   * app context, validated like the escalation's). Answer: {@code 200 {roadmap:[{titulo, estado}],
+   * issues:[{titulo}], knownErrors:[{explicacion, queHacer?}], serverLog?: "text"}}, everything
+   * already filtered and masked. Fail-soft: a part that fails or is slow comes back empty (the three run
+   * in parallel inside {@link SupportDiagnostics#TOTAL_BUDGET}), so a healthy call is always a 200.
+   * See {@link SupportDiagnostics}.
+   */
+  private void handleDiagnostics(HttpServletRequest request, HttpServletResponse response, AuthContext ctx)
+      throws IOException {
+    boolean enabled;
+    OBContext previous = enterTenantAdminMode(ctx);
+    try {
+      enabled = SupportFeatureFlags.copilotNativeSupport(GoAccountResolver.currentAccountEmail(), ctx.clientId);
+    } catch (Exception e) {
+      log.error("Error evaluating the native support flag for diagnostics", e);
+      writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
+      return;
+    } finally {
+      restoreTenantContext(previous);
+    }
+    if (!enabled) {
+      writeError(response, HttpServletResponse.SC_NOT_FOUND, "Unknown endpoint: /diagnostics");
+      return;
+    }
+    // Each call spends GitHub and Datadog quota: a few per minute per user, in memory.
+    if (!SupportDiagnostics.allowCall(ctx.userId)) {
+      response.setHeader("Retry-After", String.valueOf(SupportDiagnostics.RATE_WINDOW.toSeconds()));
+      writeError(response, 429, "Too many requests");
+      return;
+    }
+    try {
+      JSONObject body = parseBody(request, response);
+      if (body == null) return;
+      String question = SupportAppContext.cleanStr(body.opt(FIELD_QUESTION), MAX_DIAGNOSTICS_QUESTION);
+      JSONObject context = SupportAppContext.sanitize(body.optJSONObject(SupportAppContext.FIELD_CONTEXT));
+      String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
+      // Outside the tenant context on purpose: this waits on GitHub and Datadog, not on the database.
+      writeJson(response, HttpServletResponse.SC_OK,
+          SupportDiagnostics.run(question == null ? "" : question, context, environment));
+    } catch (Exception e) {
+      log.error("Error building the support diagnostics", e);
+      writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
+    }
+  }
+
+  private static boolean isEscalatedToPerson(SupportConversation conv) {
+    return conv != null && conv.getJiraTicketKey() != null && !conv.getJiraTicketKey().isEmpty()
+        && Boolean.TRUE.equals(conv.isHumanTakeover()) && STATUS_OPEN.equals(conv.getStatus());
+  }
+
+  private static JSONObject escalationResult(String ticket, boolean already) throws JSONException {
+    return new JSONObject().put(FIELD_TICKET, ticket).put(FIELD_ALREADY_ESCALATED, already);
+  }
+
+  /** What to ask Jira for: reuse the case's open ticket, or create one (linked to the previous, if any). */
+  private static SupportJiraEscalation.Request buildEscalationRequest(SupportConversation conv, String chatId,
+      AuthContext ctx, String reason, String kind, String userEmail, JSONObject appContext)
+      throws JSONException {
+    SupportJiraEscalation.Request req = new SupportJiraEscalation.Request();
+    req.reporterEmail = userEmail;
+    req.reason = reason;
+    req.kind = kind;
+    JSONArray findings = appContext.optJSONArray("findings");
+    for (int i = 0; findings != null && i < findings.length(); i++) {
+      req.findings.add(findings.optString(i));
+    }
+    String key = conv == null ? null : conv.getJiraTicketKey();
+    boolean hasKey = key != null && !key.isEmpty();
+    boolean closed = conv != null && STATUS_CLOSED.equals(conv.getStatus());
+    if (hasKey && !closed) {
+      req.existingKey = key;
+    } else if (hasKey) {
+      req.previousKey = key;
+    } else if (conv != null && conv.getPreviousJiraTicketKey() != null
+        && !conv.getPreviousJiraTicketKey().isEmpty()) {
+      req.previousKey = conv.getPreviousJiraTicketKey();
+    }
+    if (req.existingKey == null) {
+      // The conversation goes only with a NEW ticket: an existing one already has its own thread.
+      req.transcript = new ArrayList<>(SupportCopilotTranscript.read(chatId, ctx.userId));
+    }
+    req.internalNote = SupportJiraEscalation.buildInternalNote(reason, appContext,
+        SupportJiraEscalation.Settings.fromRuntime().datadogUrl);
+    return req;
+  }
+
+  /** The support case of a Copilot chat, created like {@link #handleCreateConversation} does, without the ADK. */
+  private static SupportConversation newEscalationConversation(AuthContext ctx, String chatId, String reason,
+      Date now) {
+    SupportConversation conv = OBProvider.getInstance().get(SupportConversation.class);
+    conv.setNewOBObject(true);
+    conv.setId(chatId);
+    conv.setClient(OBDal.getInstance().get(Client.class, ctx.clientId));
+    conv.setOrganization(OBDal.getInstance().get(Organization.class, ctx.orgId));
+    conv.setUser(OBDal.getInstance().get(User.class, ctx.userId));
+    conv.setSubject(reason.length() > 60 ? reason.substring(0, 60) + "…" : reason);
+    conv.setStatus(STATUS_OPEN);
+    conv.setLastActivity(now);
+    return conv;
+  }
+
+  /**
+   * Reopen state of a case. Same chat thread and ADK session on purpose — the agent keeps the full
+   * conversation history for free (it's the same session state, never reset). But the OLD Jira
+   * ticket was already resolved/closed, so we must not keep commenting on it: unlink it here
+   * (preserved as previousJiraTicketKey for traceability/context) and let the ADK create a fresh
+   * ticket on the next real turn, same as it does for a brand-new conversation (see
+   * jira_before_agent in the ADK, which only creates a ticket when state has none). The Copilot's
+   * native escalation ({@link #handleEscalate}) does the same, and links the new ticket to the old.
+   */
+  private static void applyReopenState(SupportConversation conv, Date now, boolean resetRating) {
+    conv.setStatus(STATUS_OPEN);
+    conv.setLastActivity(now);
+    String oldJiraKey = conv.getJiraTicketKey();
+    if (oldJiraKey != null && !oldJiraKey.isEmpty()) {
+      conv.setPreviousJiraTicketKey(oldJiraKey);
+      conv.setJiraTicketKey(null);
+    }
+    conv.setHumanTakeover(false);
+    if (resetRating) {
+      // Reset the CSAT rating: the previous rating was already posted to the old Jira ticket
+      // (internal comment + csat-N label, see handleSubmitRating), so nothing is lost, and the
+      // next ticket must get its own satisfaction survey. Only with the unified help and support.
+      conv.setRated(false);
+      conv.setRatingScore(null);
+      conv.setRatingComment(null);
     }
   }
 
@@ -741,7 +1272,20 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
   // --- Internal webhook endpoints (ticket linking / human takeover) ---
 
   private static boolean isInvalidWebhookSecret(HttpServletRequest request) {
-    return !WEBHOOK_SECRET.isEmpty() && !WEBHOOK_SECRET.equals(request.getHeader(HEADER_INTERNAL_SECRET));
+    return !secretMatches(webhookSecret, request.getHeader(HEADER_INTERNAL_SECRET));
+  }
+
+  /**
+   * Whether the presented secret is the configured one. Fails closed: with no secret configured nothing
+   * matches (an empty setting used to let every caller in), and the comparison does not stop at the first
+   * different byte ({@link MessageDigest#isEqual}). Package-private: also used by {@link SupportJiraWebhookHandler}.
+   */
+  static boolean secretMatches(String configured, String presented) {
+    if (configured == null || configured.isEmpty() || presented == null) {
+      return false;
+    }
+    return MessageDigest.isEqual(configured.getBytes(StandardCharsets.UTF_8),
+        presented.getBytes(StandardCharsets.UTF_8));
   }
 
   private void handleSetTicket(HttpServletRequest request, HttpServletResponse response)
@@ -991,21 +1535,85 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
   }
 
   /** Package-private: also used by {@link SupportJiraWebhookHandler} to mint message/comment ids. */
+  /**
+   * {@code GET /sws/support/capabilities} — what this account has switched on, evaluated here (Epic
+   * ETP-3504, 11-26). Read by the AI BFF with the user's own credential, so the BFF never trusts
+   * the browser's verdict on a feature flag.
+   */
+  private void handleCapabilities(HttpServletResponse response, AuthContext ctx) throws IOException {
+    OBContext previous = enterTenantAdminMode(ctx);
+    try {
+      String accountEmail = GoAccountResolver.currentAccountEmail();
+      JSONObject result = new JSONObject();
+      result.put(SupportFeatureFlags.CAPABILITY_UNIFIED_SUPPORT_COPILOT,
+          SupportFeatureFlags.unifiedSupportCopilot(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_COPILOT_NATIVE_SUPPORT,
+          SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId));
+      writeJson(response, HttpServletResponse.SC_OK, result);
+    } catch (Exception e) {
+      log.error("Error resolving support capabilities", e);
+      writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, MSG_INTERNAL_ERROR);
+    } finally {
+      restoreTenantContext(previous);
+    }
+  }
+
   static String newId() {
     return java.util.UUID.randomUUID().toString().replace("-", "");
   }
 
+  /**
+   * Unified Copilot + ValerIA (11-26): the Copilot opens the support case of one of its chats with
+   * that chat's own id (its UUID without dashes), so the chat and its case are the same conversation
+   * for the user — no link to store anywhere. Only an id with exactly the shape {@link #newId()}
+   * produces is accepted; anything else (or an id already in use) gets a fresh one.
+   */
+  static String requestedConversationId(String raw) {
+    if (raw == null) return null;
+    // Stored ids are upper case (Openbravo convention): the lookups that follow compare exactly.
+    String id = raw.trim().toUpperCase(java.util.Locale.ROOT);
+    return id.matches("[0-9A-F]{32}") ? id : null;
+  }
+
   // --- HTTP utilities ---
 
-  /** Parse request body without writing an error response on failure (returns null on parse error). */
+  /** Largest body of a route that carries no files (rating, rename, diagnostics, webhooks...), in characters. */
+  static final int MAX_BODY_CHARS = 1_000_000;
+  /**
+   * Largest body of a route that carries files in base64 (create case, send message, escalate): ten
+   * files of 10 MB are about 134 MB of base64, so this is a cap on the request, and
+   * {@link SupportJiraAttachments} still limits the files themselves.
+   */
+  static final int MAX_BODY_CHARS_WITH_FILES = 30_000_000;
+
+  /** The body is bigger than the route allows. */
+  private static final class BodyTooLargeException extends IOException {
+    private static final long serialVersionUID = 1L;
+  }
+
+  /** The request body as text; throws {@link BodyTooLargeException} past {@code maxChars} (nothing more is read). */
+  private static String readBody(HttpServletRequest request, int maxChars) throws IOException {
+    if (request.getContentLengthLong() > maxChars) {
+      throw new BodyTooLargeException();
+    }
+    StringBuilder sb = new StringBuilder();
+    try (BufferedReader reader = request.getReader()) {
+      char[] buf = new char[8192];
+      int n;
+      while ((n = reader.read(buf)) != -1) {
+        if (sb.length() + n > maxChars) {
+          throw new BodyTooLargeException();
+        }
+        sb.append(buf, 0, n);
+      }
+    }
+    return sb.toString();
+  }
+
+  /** Parse request body without writing an error response on failure (returns null on parse error or a body past {@link #MAX_BODY_CHARS}). */
   static JSONObject parseBodySilent(HttpServletRequest request) {
     try {
-      StringBuilder sb = new StringBuilder();
-      try (BufferedReader reader = request.getReader()) {
-        String line;
-        while ((line = reader.readLine()) != null) sb.append(line);
-      }
-      String s = sb.toString().trim();
+      String s = readBody(request, MAX_BODY_CHARS).trim();
       if (s.isEmpty()) return new JSONObject();
       return BoundedJsonParser.parseObject(s);
     } catch (Exception e) {
@@ -1015,13 +1623,21 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
   private JSONObject parseBody(HttpServletRequest request, HttpServletResponse response)
       throws IOException {
-    StringBuilder sb = new StringBuilder();
-    try (BufferedReader reader = request.getReader()) {
-      String line;
-      while ((line = reader.readLine()) != null) sb.append(line);
+    return parseBody(request, response, MAX_BODY_CHARS);
+  }
+
+  /** Same with the limit of the route: {@code 413} when the body is bigger, {@code 400} when it is not JSON. */
+  private JSONObject parseBody(HttpServletRequest request, HttpServletResponse response, int maxChars)
+      throws IOException {
+    String text;
+    try {
+      text = readBody(request, maxChars);
+    } catch (BodyTooLargeException e) {
+      writeError(response, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "Request body too large");
+      return null;
     }
     try {
-      return BoundedJsonParser.parseObject(sb.toString());
+      return BoundedJsonParser.parseObject(text);
     } catch (JSONException e) {
       writeError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body");
       return null;

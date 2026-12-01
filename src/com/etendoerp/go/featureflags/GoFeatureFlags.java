@@ -438,6 +438,58 @@ public final class GoFeatureFlags {
   public static final String FLAG_PRODUCT_MOVEMENTS_TAB = "product-movements-tab";
 
   /**
+   * Epic ETP-3504 (11-26) — <b>unified help and support</b>: the Copilot (AI BFF) is the one help and
+   * support window. It answers support questions through ValerIA (the BFF's {@code consult_support}
+   * tool, one support case per Copilot chat, handed to the person once one takes it), "Ayuda y
+   * soporte" opens it, the floating support and page-help bubbles go away, and a closed case shows
+   * its satisfaction survey inside the chat. It also turns on the app context sent with each support
+   * message (screen, last actions, failed calls with their request id) and, through the ADK session
+   * state, ValerIA's own diagnostics (server log, GitHub, known errors).
+   *
+   * <p><b>Backend-only.</b> Evaluated per account here and published as
+   * {@code capabilities.unifiedSupportCopilot} by {@code SFWindowAccessMap} (the browser reads it,
+   * never evaluates the flag) and by {@code GET /sws/support/capabilities} (read by the AI BFF with
+   * the user's own credential, so the BFF never trusts the browser either). Off (the default and
+   * every failure), everything behaves as before. Locally {@code etendo.go.flags.unified-support-copilot}
+   * / {@code ETGO_FLAG_UNIFIED_SUPPORT_COPILOT}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_UNIFIED_SUPPORT_COPILOT = "unified-support-copilot";
+  /**
+   * Epic ETP-3504 (11-30) — <b>native support in the Copilot</b>: the Copilot (AI BFF) answers
+   * support itself, without ValerIA — the manual, the escalation to a person (the case lives in the
+   * core) and the diagnostics. Only meaningful when {@link #FLAG_UNIFIED_SUPPORT_COPILOT} is on: it
+   * is the second step of the same unified help, so with the unified flag off this one reads off
+   * too. Off (the default and every failure), the Copilot keeps consulting ValerIA as before.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code capabilities.copilotNativeSupport} by {@code GET /sws/support/capabilities} (read by the
+   * AI BFF with the user's own credential, so the BFF never trusts the browser). Locally
+   * {@code etendo.go.flags.copilot-native-support} / {@code ETGO_FLAG_COPILOT_NATIVE_SUPPORT}.
+   * TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_COPILOT_NATIVE_SUPPORT = "copilot-native-support";
+  /**
+   * Epic ETP-3504 (11-26) — ValerIA opens the EGS ticket <b>only when a person is needed</b>
+   * (the user asks for one, accepts the offer, or a system failure escalates directly); what she
+   * answers on her own stays a conversation without ticket. Off: a ticket on the first answered
+   * turn of every conversation, as before.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account when the support conversation is created and
+   * handed to ValerIA in the ADK session state ({@code flags}); ValerIA has no flag client of her
+   * own. Locally {@code etendo.go.flags.support-ticket-on-escalation-only}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY = "support-ticket-on-escalation-only";
+  /**
+   * Epic ETP-3504 (11-26) — on a <b>system failure</b> (an error the user cannot fix, not one of
+   * Etendo's own {@code @Code@} validations nor a known error) ValerIA escalates directly without
+   * asking and answers discreetly (no technical detail, cause or severity). Off: she offers to
+   * escalate, as before.
+   *
+   * <p><b>Backend-only.</b> Same channel as {@link #FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY}.
+   * Locally {@code etendo.go.flags.support-direct-escalation}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_DIRECT_ESCALATION = "support-direct-escalation";
+  /**
    * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
    * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
    * reverses it (same amount, opposite sign). Positive polarity: {@code true} = suggestions on;

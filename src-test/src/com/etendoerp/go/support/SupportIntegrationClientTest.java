@@ -24,12 +24,15 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
+import java.net.http.HttpResponse;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -619,6 +622,65 @@ class SupportIntegrationClientTest {
           SupportIntegrationClient.sendToAdk("user1", "session1", "hello", attachments, stateDelta));
     }
 
+    @SuppressWarnings("unchecked")
+    private HttpResponse<String> response(int status, String body) {
+      HttpResponse<String> r = mock(HttpResponse.class);
+      when(r.statusCode()).thenReturn(status);
+      when(r.body()).thenReturn(body);
+      return r;
+    }
+
+    @Test
+    @DisplayName("sendToAdk: 404 then 200 recreates the session once and returns the reply")
+    void sendToAdkRecreatesSessionOn404() throws Exception {
+      String ok = "[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hola\"}]}}]";
+      AtomicInteger recreated = new AtomicInteger();
+      HttpResponse<String> r404 = response(404, "Session not found");
+      HttpResponse<String> r200 = response(200, ok);
+      try (MockedStatic<SupportIntegrationClient> mk =
+               mockStatic(SupportIntegrationClient.class, CALLS_REAL_METHODS)) {
+        mk.when(() -> SupportIntegrationClient.sendRun(org.mockito.ArgumentMatchers.any()))
+            .thenReturn(r404, r200);
+        String reply = SupportIntegrationClient.sendToAdk("u", "s", "hi", null, null,
+            recreated::incrementAndGet);
+        assertEquals(1, recreated.get());
+        assertNotNull(reply);
+        assertTrue(reply.contains("hola"));
+        mk.verify(() -> SupportIntegrationClient.sendRun(org.mockito.ArgumentMatchers.any()),
+            org.mockito.Mockito.times(2));
+      }
+    }
+
+    @Test
+    @DisplayName("sendToAdk: 500 does not recreate the session and returns null")
+    void sendToAdkNoRecreateOn500() throws Exception {
+      AtomicInteger recreated = new AtomicInteger();
+      HttpResponse<String> r500 = response(500, "boom");
+      try (MockedStatic<SupportIntegrationClient> mk =
+               mockStatic(SupportIntegrationClient.class, CALLS_REAL_METHODS)) {
+        mk.when(() -> SupportIntegrationClient.sendRun(org.mockito.ArgumentMatchers.any()))
+            .thenReturn(r500);
+        assertNull(SupportIntegrationClient.sendToAdk("u", "s", "hi", null, null,
+            recreated::incrementAndGet));
+        assertEquals(0, recreated.get());
+      }
+    }
+
+    @Test
+    @DisplayName("sendToAdk: a second 404 after recreating gives up (retry only once) and returns null")
+    void sendToAdkRetriesOnlyOnce() throws Exception {
+      AtomicInteger recreated = new AtomicInteger();
+      HttpResponse<String> r404 = response(404, "nf");
+      try (MockedStatic<SupportIntegrationClient> mk =
+               mockStatic(SupportIntegrationClient.class, CALLS_REAL_METHODS)) {
+        mk.when(() -> SupportIntegrationClient.sendRun(org.mockito.ArgumentMatchers.any()))
+            .thenReturn(r404);
+        assertNull(SupportIntegrationClient.sendToAdk("u", "s", "hi", null, null,
+            recreated::incrementAndGet));
+        assertEquals(1, recreated.get());
+      }
+    }
+
     @Test
     @DisplayName("postJiraComment is a no-op when jiraKey is null or empty")
     void postJiraCommentNoopOnMissingKey() {
@@ -668,5 +730,18 @@ class SupportIntegrationClientTest {
     void postJiraCsatLabelNoopWhenNoToken() {
       assertDoesNotThrow(() -> SupportIntegrationClient.postJiraCsatLabel("SUP-1", 5));
     }
+  }
+
+  @Test
+  @DisplayName("Epic ETP-3504 (11-26): ValerIA's per-account flags travel in the session state")
+  void sessionStateCarriesValeriaFlags() throws Exception {
+    JSONObject flags = new JSONObject().put("support-direct-escalation", true)
+        .put("support-ticket-on-escalation-only", false);
+    JSONObject state = SupportIntegrationClient.buildSessionState("es", "a@b.c", "C1", "production", flags);
+    assertEquals("es", state.getString("locale"));
+    assertEquals(true, state.getJSONObject("flags").getBoolean("support-direct-escalation"));
+    assertEquals(false, state.getJSONObject("flags").getBoolean("support-ticket-on-escalation-only"));
+    // No flags (or none evaluated) → no key: ValerIA reads that as "everything off".
+    assertEquals(false, SupportIntegrationClient.buildSessionState("es", null, null, null, null).has("flags"));
   }
 }

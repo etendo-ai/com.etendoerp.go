@@ -73,9 +73,25 @@ class SupportJiraWebhookHandlerTest {
     return response;
   }
 
+  /** The webhook secret the tests configure; the requests carry it (an empty setting rejects every caller). */
+  private static final String TEST_SECRET = "test-webhook-secret";
+  private String previousSecret;
+
+  @org.junit.jupiter.api.BeforeEach
+  void configureWebhookSecret() {
+    previousSecret = SupportConversationsServlet.webhookSecret;
+    SupportConversationsServlet.webhookSecret = TEST_SECRET;
+  }
+
+  @org.junit.jupiter.api.AfterEach
+  void restoreWebhookSecret() {
+    SupportConversationsServlet.webhookSecret = previousSecret;
+  }
+
   private static HttpServletRequest mockRequestWithBody(String body) throws Exception {
     HttpServletRequest request = mock(HttpServletRequest.class);
     when(request.getReader()).thenReturn(new BufferedReader(new StringReader(body == null ? "" : body)));
+    when(request.getHeader("X-Webhook-Secret")).thenReturn(TEST_SECRET);
     return request;
   }
 

@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.support;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -124,6 +125,16 @@ final class SupportIntegrationClient {
 
   static void createAdkSession(String userId, String sessionId, String locale, String userEmail,
       String clientId, String environment) {
+    createAdkSession(userId, sessionId, locale, userEmail, clientId, environment, null);
+  }
+
+  /**
+   * Same, also seeding ValerIA's per-account feature flags ({@code flags}, see
+   * {@link SupportFeatureFlags#valeriaFlags}): she has no flag client, so the core evaluates them
+   * and hands her the result once, with the rest of the initial state.
+   */
+  static void createAdkSession(String userId, String sessionId, String locale, String userEmail,
+      String clientId, String environment, JSONObject flags) {
     String url = ADK_BASE_URL + "/apps/" + ADK_APP_NAME + "/users/" + userId + "/sessions/" + sessionId;
     try {
       // The body IS the initial state dict directly — NOT wrapped in a "state" key.
@@ -133,16 +144,7 @@ final class SupportIntegrationClient {
       // also how the Jira ticket's Reporter ends up being the real end user instead
       // of the default reporter fallback (jira_client.py's raiseOnBehalfOf reads
       // state["user_email"]).
-      JSONObject state = new JSONObject().put("locale", locale);
-      if (userEmail != null && !userEmail.isEmpty()) {
-        state.put("user_email", userEmail);
-      }
-      if (clientId != null && !clientId.isEmpty()) {
-        state.put("client_id", clientId);
-      }
-      if (environment != null && !environment.isEmpty()) {
-        state.put("environment", environment);
-      }
+      JSONObject state = buildSessionState(locale, userEmail, clientId, environment, flags);
       String body = state.toString();
       HttpRequest req = HttpRequest.newBuilder()
           .uri(URI.create(url))
@@ -161,12 +163,41 @@ final class SupportIntegrationClient {
     }
   }
 
+  /** The ADK session's initial state (the request body), flags included when given. */
+  static JSONObject buildSessionState(String locale, String userEmail, String clientId,
+      String environment, JSONObject flags) throws org.codehaus.jettison.json.JSONException {
+      JSONObject state = new JSONObject().put("locale", locale);
+      if (userEmail != null && !userEmail.isEmpty()) {
+        state.put("user_email", userEmail);
+      }
+      if (clientId != null && !clientId.isEmpty()) {
+        state.put("client_id", clientId);
+      }
+      if (environment != null && !environment.isEmpty()) {
+        state.put("environment", environment);
+      }
+      if (flags != null && flags.length() > 0) {
+        state.put("flags", flags);
+      }
+    return state;
+  }
+
   static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments) {
     return sendToAdk(userId, sessionId, text, attachments, null);
   }
 
   static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments,
       JSONObject stateDelta) {
+    return sendToAdk(userId, sessionId, text, attachments, stateDelta, null);
+  }
+
+  /**
+   * Same as the 5-arg variant, but when the ADK answers 404 to /run (session not found: an old
+   * conversation whose ADK session is gone) it runs {@code recreateSession} and retries the same
+   * request ONCE. Any other non-200 status keeps returning null.
+   */
+  static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments,
+      JSONObject stateDelta, Runnable recreateSession) {
     try {
       JSONArray parts = new JSONArray();
       parts.put(new JSONObject().put("text", text));
@@ -187,7 +218,12 @@ final class SupportIntegrationClient {
           .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
           .timeout(Duration.ofSeconds(120))
           .build();
-      HttpResponse<String> resp = HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
+      HttpResponse<String> resp = sendRun(req);
+      if (resp.statusCode() == 404 && recreateSession != null) {
+        log.info("ADK session {} not found (404); recreating it and retrying /run once", sessionId);
+        recreateSession.run();
+        resp = sendRun(req);
+      }
       if (resp.statusCode() != 200) {
         log.warn("ADK /run returned {}: {}", resp.statusCode(), resp.body());
         return null;
@@ -205,6 +241,11 @@ final class SupportIntegrationClient {
       log.warn("ADK /run failed: {}", e.getMessage());
       return null;
     }
+  }
+
+  /** Seam for tests: the single place where /run goes over the wire. */
+  static HttpResponse<String> sendRun(HttpRequest req) throws IOException, InterruptedException {
+    return HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
   }
 
   static void appendAttachmentParts(JSONArray parts, JSONArray attachments) throws JSONException {
