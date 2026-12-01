@@ -93,7 +93,7 @@ final class RemittanceHeaderSelectors {
    * when it left Bank is not offered. A pure read: nothing is written here. WITH OR WITHOUT a
    * valid IBAN: the remittance header lets the user give the account one. The link conditions are
    * {@link RemittanceSepaProvisioning#activeRemittanceLinkExists} and
-   * {@link RemittanceSepaProvisioning#anyRemittanceLinkExists}, the ones the write checks run, so
+   * {@link RemittanceLazyProvisioning#anyRemittanceLinkExists}, the ones the write checks run, so
    * the selector and the write cannot disagree. Every item carries {@code ibanValid}
    * ({@link RemittanceHeaderHandler#hasValidIban}) and the stored {@code iban} (or {@code null}),
    * so the SPA can mark the accounts that still need one. A client has a handful of bank
@@ -108,7 +108,7 @@ final class RemittanceHeaderSelectors {
         + " and a.currency.id = :eur"
         + " and a.organization.id in (:orgs)"
         + " and (" + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
-        + " or not " + RemittanceSepaProvisioning.anyRemittanceLinkExists("a") + ")"
+        + " or not " + RemittanceLazyProvisioning.anyRemittanceLinkExists("a") + ")"
         + (page.search != null ? " and lower(a.name) like :search" : "")
         + " order by a.name, a.id";
     org.hibernate.query.Query<FIN_FinancialAccount> rows = OBDal.getInstance().getSession()

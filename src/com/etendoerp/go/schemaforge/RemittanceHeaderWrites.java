@@ -59,27 +59,44 @@ final class RemittanceHeaderWrites {
     if (!create && !update && !delete) {
       return null;
     }
-    if (create) {
-      // No stored record to check: the account is set up first, before anything is loaded.
-      NeoResponse provisioning = provisionNamedAccount(handler, context.getRequestBody());
-      if (provisioning != null) {
-        return provisioning;
-      }
+    // On a create there is no stored record to check: the account is set up first, before
+    // anything is loaded.
+    NeoResponse refusal = create ? provisionNamedAccount(handler, context.getRequestBody()) : null;
+    if (refusal != null) {
+      return refusal;
     }
     Remittance stored = create ? null : handler.loadRemittance(context.getRecordId());
     if (!create && stored == null) {
       return null; // the generic CRUD answers the missing record
     }
-    if (stored != null && Boolean.TRUE.equals(stored.isProcessed())) {
-      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_PROCESSED);
+    refusal = processedRefusal(stored);
+    if (refusal != null) {
+      return refusal;
     }
     JSONObject body = context.getRequestBody();
     if (delete || body == null) {
       return null;
     }
+    return validateBody(handler, body, stored, create, update);
+  }
+
+  /** The processed-remittance 422 when {@code stored} is processed, else {@code null}. */
+  private static NeoResponse processedRefusal(Remittance stored) {
+    if (stored != null && Boolean.TRUE.equals(stored.isProcessed())) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_PROCESSED);
+    }
+    return null;
+  }
+
+  /**
+   * The checks of a create or update body, once the processed check passed: the account setup of an
+   * update (after the processed check, so a refused update never provisions anything; a failure
+   * returns at once, the stored remittance loaded before is not used after the rollback), the
+   * suggested name of a create, then {@link #validateFields}.
+   */
+  private static NeoResponse validateBody(RemittanceHeaderHandler handler, JSONObject body,
+      Remittance stored, boolean create, boolean update) throws JSONException {
     if (update) {
-      // After the processed check, so a refused update never provisions anything. A failure
-      // returns at once: the stored remittance loaded above is not used after the rollback.
       NeoResponse provisioning = provisionNamedAccount(handler, body);
       if (provisioning != null) {
         return provisioning;

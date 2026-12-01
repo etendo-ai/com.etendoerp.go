@@ -82,6 +82,7 @@ import org.openbravo.module.remittance.RemittanceTypeParameter;
  * execution type {@code A}; the link tests pin exactly those setters.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaProvisioning
+ * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaFileSetup
  */
 class RemittanceSepaProvisioningTest {
@@ -892,13 +893,143 @@ class RemittanceSepaProvisioningTest {
     when(usd.isActive()).thenReturn(true);
     when(usd.getType()).thenReturn(RemittanceSepaProvisioning.TYPE_BANK);
 
-    assertEquals(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
-        RemittanceSepaProvisioning.provisionIfNeverLinked(usd));
+    assertEquals(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(usd));
 
     verify(session, never()).createQuery(anyString(), any(Class.class));
     assertTrue(queries.isEmpty(), "no lookup at all");
     assertTrue(created.isEmpty(), "nothing created");
     verify(dal, never()).save(any());
+  }
+
+  /** An active Bank account in euros, the one lazy provisioning applies to. */
+  private FIN_FinancialAccount activeEurBankAccount(String id) {
+    FIN_FinancialAccount account = inCurrency(account(id), "102");
+    when(account.isActive()).thenReturn(true);
+    when(account.getType()).thenReturn(RemittanceSepaProvisioning.TYPE_BANK);
+    return account;
+  }
+
+  @SuppressWarnings("unchecked")
+  private Query<Long> countsOf(Long first, Long... more) {
+    Query<Long> query = mock(Query.class, RETURNS_SELF);
+    when(query.uniqueResult()).thenReturn(first, more);
+    when(session.createQuery(anyString(), eq(Long.class))).thenReturn(query);
+    return query;
+  }
+
+  /** The never-linked rule: active, Bank, and not one remittance link of any kind. */
+  @Test
+  void isNeverLinkedBankAccountNeedsAnActiveBankAccountWithoutAnyRemittanceLink() {
+    Query<Long> query = countsOf(0L, 3L, null);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(bank), "no link at all");
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(bank), "has links");
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(bank), "null count");
+    verify(query, Mockito.times(3)).setParameter("account", "ACC");
+    verify(query, Mockito.times(3)).setParameter(RemittanceSepaProvisioning.PARAM_MARKER,
+        RemittanceSepaProvisioning.PARAM_SCHEME);
+
+    FIN_FinancialAccount inactive = activeEurBankAccount("ACC-OFF");
+    when(inactive.isActive()).thenReturn(false);
+    FIN_FinancialAccount cash = activeEurBankAccount("ACC-CASH");
+    when(cash.getType()).thenReturn("C");
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(inactive));
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(cash));
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(account(null)));
+    assertFalse(RemittanceLazyProvisioning.isNeverLinkedBankAccount(null));
+    verify(session, Mockito.times(3)).createQuery(anyString(), eq(Long.class));
+  }
+
+  /**
+   * A never-linked euro account of a client with no remittance types gets the client setup, then
+   * its links; answers PROVISIONED, or UNLINKABLE when it still has no link afterwards.
+   */
+  @Test
+  void provisionIfNeverLinkedSetsUpAnUnprovisionedClientThenLinksTheAccount() {
+    countsOf(0L, 0L);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(any(), anyString()))
+          .thenReturn(null);
+      provisioning.when(() -> RemittanceSepaProvisioning.ensureClient(any()))
+          .thenAnswer(inv -> null);
+      provisioning.when(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()))
+          .thenAnswer(inv -> null);
+      provisioning.when(() -> RemittanceSepaProvisioning.hasRemittanceMethodLink(bank))
+          .thenReturn(true, false);
+
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.UNLINKABLE,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(client),
+          Mockito.times(2));
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(bank),
+          Mockito.times(2));
+    }
+  }
+
+  /** A client that already has both types only gets the account's links: no second setup. */
+  @Test
+  void provisionIfNeverLinkedSkipsTheClientSetupWhenTheClientIsProvisioned() {
+    countsOf(0L);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+    RemittanceType type = mock(RemittanceType.class);
+    when(type.getPaymentMethod()).thenReturn(mock(FIN_PaymentMethod.class));
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(any(), anyString()))
+          .thenReturn(type);
+      provisioning.when(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()))
+          .thenAnswer(inv -> null);
+      provisioning.when(() -> RemittanceSepaProvisioning.hasRemittanceMethodLink(bank))
+          .thenReturn(true);
+
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(bank));
+    }
+  }
+
+  /** An account that already has links costs one count query and writes nothing. */
+  @Test
+  void provisionIfNeverLinkedLeavesAnAlreadyLinkedAccountUntouched() {
+    countsOf(2L);
+    FIN_FinancialAccount bank = activeEurBankAccount("ACC");
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      assertEquals(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+          RemittanceLazyProvisioning.provisionIfNeverLinked(bank));
+
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
+      provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()), never());
+    }
+    verify(dal, never()).save(any());
+  }
+
+  /** Provisioned only when BOTH types exist and each has a payment method. */
+  @Test
+  void isClientProvisionedNeedsBothTypesEachWithAPaymentMethod() {
+    RemittanceType complete = mock(RemittanceType.class);
+    when(complete.getPaymentMethod()).thenReturn(mock(FIN_PaymentMethod.class));
+    RemittanceType noMethod = mock(RemittanceType.class);
+    try (MockedStatic<RemittanceSepaProvisioning> provisioning =
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(client, "CORE"))
+          .thenReturn(complete);
+      provisioning.when(() -> RemittanceSepaProvisioning.findType(client, "SCT"))
+          .thenReturn(complete, noMethod, null);
+
+      assertTrue(RemittanceLazyProvisioning.isClientProvisioned(client));
+      assertFalse(RemittanceLazyProvisioning.isClientProvisioned(client), "type without method");
+      assertFalse(RemittanceLazyProvisioning.isClientProvisioned(client), "missing type");
+    }
   }
 
   @Test

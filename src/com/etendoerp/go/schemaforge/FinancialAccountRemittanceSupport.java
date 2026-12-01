@@ -37,7 +37,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
  * EUR only) neither is a Bank account in any other currency
  * ({@link RemittanceSepaProvisioning#isEurAccount}). Accounts created before, or with the flag
  * off, are not revisited here: they get the methods lazily, on the first remittance header write
- * that names them (CP-16 of ETP-6148, {@link RemittanceSepaProvisioning#provisionIfNeverLinked},
+ * that names them (CP-16 of ETP-6148, {@link RemittanceLazyProvisioning#provisionIfNeverLinked},
  * which applies the same EUR rule); the remittance selectors offer them before that.
  *
  * <p>Entity behaviour of the account creation flows, so it lives with them and nowhere shared.

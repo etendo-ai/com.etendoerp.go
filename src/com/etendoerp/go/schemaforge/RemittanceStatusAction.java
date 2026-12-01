@@ -80,6 +80,8 @@ final class RemittanceStatusAction {
   private static final int SC_UNPROCESSABLE = NeoActionContract.SC_UNPROCESSABLE;
   private static final String POST = "POST";
   private static final String KEY_STATUS = "status";
+  /** Id description shared by the three action contracts: the record id is the remittance. */
+  private static final String ID_DESCRIPTION = "the id of the remittance";
 
   private RemittanceStatusAction() {
   }
@@ -90,7 +92,7 @@ final class RemittanceStatusAction {
         "Marks a confirmed remittance as sent to the bank (status PR to SB). Informational only: "
             + "nothing is settled, no payment or accounting row changes. Refused unless the "
             + "remittance is confirmed and still PR. Takes no parameters. Returns status.")
-        .withIdDescription("the id of the remittance"));
+        .withIdDescription(ID_DESCRIPTION));
     contracts.put(ACTION_MARK_COLLECTED, NeoActionContract.write(ACTION_MARK_COLLECTED,
         "Marks a confirmed remittance as collected (a payment remittance: paid): settles every "
             + "payment of it on the remittance due date, with the remittance module's own "
@@ -98,13 +100,13 @@ final class RemittanceStatusAction {
             + "Allowed from PR or SB; the status becomes CT (PT for a payment remittance) and the "
             + "remittance can no longer be reactivated, but its lines can be returned. Takes no "
             + "parameters. Returns status and settledOn (the due date, yyyy-MM-dd).")
-        .withIdDescription("the id of the remittance"));
+        .withIdDescription(ID_DESCRIPTION));
     contracts.put(ACTION_MARK_PENDING_SEND, NeoActionContract.write(ACTION_MARK_PENDING_SEND,
         "Moves a remittance sent to the bank back to pending send (status SB to PR), the undo of "
             + "markSent. Informational only: nothing is settled, no payment or accounting row "
             + "changes. Refused unless the remittance is confirmed and SB. Takes no parameters. "
             + "Returns status.")
-        .withIdDescription("the id of the remittance"));
+        .withIdDescription(ID_DESCRIPTION));
   }
 
   /** @return whether {@code action} is one of this class's actions */

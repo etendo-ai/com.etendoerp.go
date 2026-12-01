@@ -91,6 +91,8 @@ import com.etendoerp.go.mcp.McpToolRouterTestAccess;
  * mocked; {@code RemittanceDueItemsQueryIntegrationTest} is about the due items query.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.RemittanceAccountRules
+ * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderWrites
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaFileData
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaProvisioning
@@ -171,9 +173,9 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     assertEquals("offered", neverLinked.getId(), items.getJSONObject(2).getString("id"));
     assertFalse("the selector writes nothing",
         RemittanceSepaProvisioning.hasRemittanceMethodLink(neverLinked));
-    assertTrue(RemittanceSepaProvisioning.isNeverLinkedBankAccount(neverLinked));
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(neverLinked));
     assertFalse("deactivated links: never offered nor re-provisioned",
-        RemittanceSepaProvisioning.isNeverLinkedBankAccount(inactive));
+        RemittanceLazyProvisioning.isNeverLinkedBankAccount(inactive));
   }
 
   /**
@@ -184,15 +186,15 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
   @Test
   public void aWriteNamingANeverLinkedBankAccountProvisionsIt() throws Exception {
     FIN_FinancialAccount account = bankAccount("sin enlaces, escrita");
-    assertTrue(RemittanceSepaProvisioning.isNeverLinkedBankAccount(account));
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(account));
 
-    assertEquals(RemittanceSepaProvisioning.LazyProvisioning.PROVISIONED,
-        RemittanceSepaProvisioning.provisionIfNeverLinked(account));
+    assertEquals(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(account));
 
     assertTrue(RemittanceSepaProvisioning.hasRemittanceMethodLink(account));
     assertEquals("a second call does nothing",
-        RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
-        RemittanceSepaProvisioning.provisionIfNeverLinked(account));
+        RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(account));
   }
 
   /**
@@ -211,10 +213,10 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     JSONArray items = page.getJSONArray("items");
     assertEquals(items.toString(), 1, items.length());
     assertEquals(euro.getId(), items.getJSONObject(0).getString("id"));
-    assertEquals(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED,
-        RemittanceSepaProvisioning.provisionIfNeverLinked(neverLinkedDollar));
+    assertEquals(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(neverLinkedDollar));
     assertTrue("no link was written",
-        RemittanceSepaProvisioning.isNeverLinkedBankAccount(neverLinkedDollar));
+        RemittanceLazyProvisioning.isNeverLinkedBankAccount(neverLinkedDollar));
     assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR,
         handler().eligibilityRefusal(neverLinkedDollar));
     assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR,

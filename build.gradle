@@ -92,7 +92,7 @@ dependencies {
     // ETP-6247 — the floor is 5.2.1: up to 5.2.0 REMSelectInvoicesAndOrders.getScheduleDetailList
     // did not skip the schedule details already linked to a payment, so the part of an invoice
     // already in a confirmed remittance could be remitted again (CP-16; fixed in REM 5.2.1,
-    // ETP-5827). GO also guards it on its own (RemittanceDueItems.refuseTakenDetails), so an older
+    // ETP-5827). GO also guards it on its own (RemittanceTakenDetailsGuard.refuse), so an older
     // REM never double-remits, but 5.2.1 is the version GO is tested against.
     // com.etendoerp.automated.remittance must not pin an older REM either (it must require 5.2.1 or
     // later, never an exact 5.2.0), or the resolution conflicts with this floor.

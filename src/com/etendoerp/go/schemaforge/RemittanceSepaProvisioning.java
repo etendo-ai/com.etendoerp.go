@@ -146,7 +146,7 @@ public final class RemittanceSepaProvisioning {
   private static final String PARAM_TYPE_IN = "IN";
   private static final String INPUT_CHECK = "CHECK";
   private static final long SEQUENCE_START = 1000000L;
-  private static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
+  static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
   private static final int MAX_NAME_ATTEMPTS = 20;
 
   private RemittanceSepaProvisioning() {
@@ -689,49 +689,6 @@ public final class RemittanceSepaProvisioning {
   }
 
   /**
-   * The HQL condition true when the account aliased {@code accountAlias} has ANY link, active or
-   * not, to a method a marked remittance type points at: the account was provisioned once. The
-   * caller binds {@value #PARAM_MARKER} to {@link #PARAM_SCHEME}. An account without one is a
-   * <i>never-linked</i> Bank account (CP-16 of ETP-6148): the remittance selectors offer it and the
-   * header write provisions it ({@link #provisionIfNeverLinked}). An account whose links were
-   * deactivated when it left Bank has links, so it stays out (the decision documented on
-   * {@link #deactivateAccountLinks}).
-   *
-   * @param accountAlias the HQL alias of the {@code FIN_Financial_Account} in the outer query
-   * @return the {@code exists (…)} condition
-   */
-  static String anyRemittanceLinkExists(String accountAlias) {
-    return "exists (select 1 from " + FinAccPaymentMethod.ENTITY_NAME + " as al, "
-        + RemittanceTypeParameter.ENTITY_NAME + " as ap"
-        + " where al.account.id = " + accountAlias + ".id"
-        + " and ap.remittanceType.paymentMethod.id = al.paymentMethod.id"
-        + " and ap.name = :" + PARAM_MARKER + ")";
-  }
-
-  /**
-   * Whether {@code account} is a never-linked Bank account: active, type Bank and without any
-   * remittance-method link ({@link #anyRemittanceLinkExists}). Created before the
-   * {@code sepa-remittances} flag was on, or with it off, since
-   * {@link FinancialAccountRemittanceSupport} only provisions on create. A pure read.
-   *
-   * @param account the financial account, may be {@code null}
-   * @return whether it never had the remittance methods
-   */
-  public static boolean isNeverLinkedBankAccount(FIN_FinancialAccount account) {
-    if (account == null || StringUtils.isBlank(account.getId())
-        || !Boolean.TRUE.equals(account.isActive()) || !TYPE_BANK.equals(account.getType())) {
-      return false;
-    }
-    Long count = OBDal.getInstance().getSession().createQuery(
-        "select count(a.id) from " + FIN_FinancialAccount.ENTITY_NAME + " as a"
-            + " where a.id = :" + Q_ACCOUNT + " and " + anyRemittanceLinkExists("a"), Long.class)
-        .setParameter(Q_ACCOUNT, account.getId())
-        .setParameter(PARAM_MARKER, PARAM_SCHEME)
-        .uniqueResult();
-    return count == null || count == 0;
-  }
-
-  /**
    * ETP-6247 — whether {@code account} is in euros ({@code C_Currency_ID}
    * {@value RemittanceFileReadiness#EUR_ID}), the only currency a SEPA remittance account may have
    * (product decision of 2026-11-30). The one predicate every remittance rule reads: the account
@@ -758,70 +715,6 @@ public final class RemittanceSepaProvisioning {
    */
   public static boolean isEurCurrency(String currencyId) {
     return EUR_CURRENCY_ID.equals(currencyId);
-  }
-
-  /** What {@link #provisionIfNeverLinked} did. */
-  public enum LazyProvisioning {
-    /**
-     * Not a never-linked Bank account in euros (already linked, not Bank, inactive, or not in
-     * euros): nothing to do.
-     */
-    NOT_NEEDED,
-    /** Linked now. */
-    PROVISIONED,
-    /** Still without an active remittance-method link after the attempt. */
-    UNLINKABLE
-  }
-
-  /**
-   * CP-16 of ETP-6148 — provisions a never-linked Bank account ({@link #isNeverLinkedBankAccount})
-   * the first time a remittance header write names it. The client setup ({@link #ensureClient},
-   * per-client lock and a dozen lookups) runs ONLY when the client has no remittance types yet
-   * ({@link #isClientProvisioned}); otherwise only the account's links are created
-   * ({@link #ensureAccountLinks}), so a write never pays the full client setup twice. Idempotent:
-   * an account with links answers {@link LazyProvisioning#NOT_NEEDED} after one count query.
-   * ETP-6247: only an account in euros ({@link #isEurAccount}) is provisioned; any other answers
-   * {@link LazyProvisioning#NOT_NEEDED} with nothing written, and the caller refuses it through
-   * {@link RemittanceHeaderHandler#eligibilityRefusal} / {@link RemittanceHeaderHandler#accountRefusal}
-   * ({@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_EUR}). The caller (the header write) checks
-   * the flag and handles a failure.
-   *
-   * @param account the financial account, may be {@code null}
-   * @return what was done
-   */
-  public static LazyProvisioning provisionIfNeverLinked(FIN_FinancialAccount account) {
-    if (!isEurAccount(account) || !isNeverLinkedBankAccount(account)) {
-      return LazyProvisioning.NOT_NEEDED;
-    }
-    if (!isClientProvisioned(account.getClient())) {
-      ensureClient(account.getClient());
-    }
-    ensureAccountLinks(account);
-    if (!hasRemittanceMethodLink(account)) {
-      log.warn("Lazy remittance provisioning left account {} without remittance methods",
-          account.getId());
-      return LazyProvisioning.UNLINKABLE;
-    }
-    log.info("Provisioned remittance methods lazily on account {}", account.getId());
-    return LazyProvisioning.PROVISIONED;
-  }
-
-  /**
-   * Whether the client already has both remittance types ({@link #findType} for
-   * {@value #SCHEME_CORE} and {@value #SCHEME_SCT}), each with a payment method: what
-   * {@link #ensureAccountLinks} needs.
-   *
-   * @param client the tenant
-   * @return whether {@link #ensureClient} has run for it
-   */
-  static boolean isClientProvisioned(Client client) {
-    for (String scheme : SCHEMES) {
-      RemittanceType type = findType(client, scheme);
-      if (type == null || type.getPaymentMethod() == null) {
-        return false;
-      }
-    }
-    return true;
   }
 
   /**

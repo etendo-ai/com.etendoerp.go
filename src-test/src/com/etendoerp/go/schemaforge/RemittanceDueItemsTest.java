@@ -85,6 +85,7 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceDueItems
  * @covers com.etendoerp.go.schemaforge.RemittanceDueSelection
+ * @covers com.etendoerp.go.schemaforge.RemittanceTakenDetailsGuard
  */
 class RemittanceDueItemsTest {
 
@@ -908,7 +909,7 @@ class RemittanceDueItemsTest {
         .put("items", new JSONArray().put(item("IPS-1", "40"))));
 
     assertEquals(422, response.getHttpStatus());
-    assertEquals(RemittanceDueItems.MSG_DETAIL_TAKEN, messageKey(response));
+    assertEquals(RemittanceTakenDetailsGuard.MSG_DETAIL_TAKEN, messageKey(response));
     assertTrue(response.getBody().getJSONObject("error").getString("message").contains("FV-100"));
     verify(dal).rollbackAndClose();
     Recorded guard = queries.stream()
@@ -932,7 +933,7 @@ class RemittanceDueItemsTest {
         new JSONObject().put("ids", new JSONArray().put("IPS-1")));
 
     assertEquals(422, response.getHttpStatus());
-    assertEquals(RemittanceDueItems.MSG_DETAIL_TAKEN, messageKey(response));
+    assertEquals(RemittanceTakenDetailsGuard.MSG_DETAIL_TAKEN, messageKey(response));
     verify(dal).rollbackAndClose();
   }
 

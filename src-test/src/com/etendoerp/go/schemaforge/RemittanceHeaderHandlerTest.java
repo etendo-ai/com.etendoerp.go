@@ -79,6 +79,8 @@ import org.openbravo.module.remittance.RemittanceType;
  * every query and its parameters.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.RemittanceAccountRules
+ * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderWrites
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderSelectors
  * @covers com.etendoerp.go.schemaforge.RemittanceNameCallout
@@ -414,7 +416,7 @@ class RemittanceHeaderHandlerTest {
     handler.handle(selector("financialAccount"));
     String accounts = queries.get(0).hql;
     assertTrue(accounts.contains("(" + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
-        + " or not " + RemittanceSepaProvisioning.anyRemittanceLinkExists("a") + ")"), accounts);
+        + " or not " + RemittanceLazyProvisioning.anyRemittanceLinkExists("a") + ")"), accounts);
 
     queries.clear();
     FIN_FinancialAccount account = stubAccount(true);
@@ -490,7 +492,7 @@ class RemittanceHeaderHandlerTest {
     FIN_FinancialAccount account = stubAccount(true);
     when(account.getId()).thenReturn(ACC_ID);
     when(account.getType()).thenReturn("B");
-    doReturn(RemittanceSepaProvisioning.LazyProvisioning.PROVISIONED).when(handler)
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED).when(handler)
         .provisionAccountForRemittances(account);
     doReturn(null).when(handler).eligibilityRefusal(account);
 
@@ -507,7 +509,7 @@ class RemittanceHeaderHandlerTest {
   void prepareRemittanceAccountOnALinkedAccountIsNotNeeded() throws Exception {
     FIN_FinancialAccount account = stubAccount(true);
     when(account.getId()).thenReturn(ACC_ID);
-    doReturn(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
         .provisionAccountForRemittances(account);
     doReturn(null).when(handler).eligibilityRefusal(account);
 
@@ -522,7 +524,7 @@ class RemittanceHeaderHandlerTest {
   void prepareRemittanceAccountThatCannotLinkIsA422AndRollsBack() throws Exception {
     FIN_FinancialAccount account = stubAccount(true);
     when(account.getId()).thenReturn(ACC_ID);
-    doReturn(RemittanceSepaProvisioning.LazyProvisioning.UNLINKABLE).when(handler)
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.UNLINKABLE).when(handler)
         .provisionAccountForRemittances(account);
     JSONObject body = new JSONObject().put("accountId", ACC_ID);
 
@@ -545,7 +547,7 @@ class RemittanceHeaderHandlerTest {
   void prepareRemittanceAccountRefusesAnAccountThatIsNotBank() throws Exception {
     FIN_FinancialAccount account = stubAccount(true);
     when(account.getId()).thenReturn(ACC_ID);
-    doReturn(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
         .provisionAccountForRemittances(account);
     doReturn(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_BANK).when(handler)
         .eligibilityRefusal(account);
@@ -606,7 +608,9 @@ class RemittanceHeaderHandlerTest {
     org.mockito.Mockito.clearInvocations(handler);
     handler.handle(create(validBody()));
     verify(handler, never()).loadRemittance(any());
-    verify(handler).provisionIfNeverLinked(ACC_ID);
+    org.mockito.InOrder create = org.mockito.Mockito.inOrder(handler);
+    create.verify(handler).provisionIfNeverLinked(ACC_ID);
+    create.verify(handler).loadAccount(ACC_ID);
   }
 
   /**
@@ -911,7 +915,9 @@ class RemittanceHeaderHandlerTest {
     when(type.getId()).thenReturn(TYPE_ID);
 
     try (MockedStatic<RemittanceSepaProvisioning> provisioning =
-        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
+        mockStatic(RemittanceSepaProvisioning.class, Mockito.CALLS_REAL_METHODS);
+        MockedStatic<RemittanceLazyProvisioning> lazy =
+            mockStatic(RemittanceLazyProvisioning.class, Mockito.CALLS_REAL_METHODS)) {
       NeoResponse create = handler.handle(create(validBody()));
       NeoResponse update = handler.handle(context("PATCH", NeoEndpointType.CRUD,
           new JSONObject().put("financialAccount", ACC_ID), REM_ID));
@@ -922,7 +928,7 @@ class RemittanceHeaderHandlerTest {
       }
       provisioning.verify(() -> RemittanceSepaProvisioning.ensureClient(any()), never());
       provisioning.verify(() -> RemittanceSepaProvisioning.ensureAccountLinks(any()), never());
-      provisioning.verify(() -> RemittanceSepaProvisioning.isNeverLinkedBankAccount(any()),
+      lazy.verify(() -> RemittanceLazyProvisioning.isNeverLinkedBankAccount(any()),
           never());
     }
     verify(handler, never()).isTypeAvailable(any(), any());
@@ -937,7 +943,7 @@ class RemittanceHeaderHandlerTest {
     FIN_FinancialAccount usd = bankAccount(ACC_ID, "Chase", ES_IBAN);
     doReturn(usd).when(handler).loadAccount(ACC_ID);
     doReturn(false).when(handler).isEurAccount(usd);
-    doReturn(RemittanceSepaProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
+    doReturn(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED).when(handler)
         .provisionAccountForRemittances(usd);
 
     NeoResponse response = handler.handle(action("POST", "prepareRemittanceAccount",

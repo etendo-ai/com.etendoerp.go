@@ -3131,7 +3131,7 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     onboarding runs as System, so a DAL observer could not read it).
 - **Never-linked Bank accounts (CP-16 of ETP-6148).** A Bank account created before the flag was
   on, or with it off, has no remittance-method link at all, active or not
-  (`RemittanceSepaProvisioning.isNeverLinkedBankAccount`, condition `anyRemittanceLinkExists`).
+  (`RemittanceLazyProvisioning.isNeverLinkedBankAccount`, condition `anyRemittanceLinkExists`).
   - **Selectors, pure reads.** The `financialAccount` selector lists it next to the linked
     accounts (`activeRemittanceLinkExists OR NOT anyRemittanceLinkExists`), and `eligibilityRefusal`
     (also behind `sepaFileData`) accepts it. The `remittanceType` selector offers it the client's
@@ -3195,7 +3195,8 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   the setup Classic's `checkPMSetup` requires; links are never removed, only deactivated when the
   account leaves Bank (above).
 - **Header** (`RemittanceHeaderHandler`, `@NeoExtension(spec = "remittance", entity =
-  "remittance")`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
+  "remittance")`; its account rules and their seams live in the base class `RemittanceAccountRules`,
+  the lazy provisioning in `RemittanceLazyProvisioning`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
   Bank account (else `422 ETGO_RemittanceAccountNotBank`) in euros (else
   `422 ETGO_RemittanceAccountNotEur`, ETP-6247) with a valid IBAN for its country — the
   account form's own pair check, `FinancialAccountCountrySupport.validateIbanCountryPair` (else
@@ -3463,11 +3464,13 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     the stored one, cut to 35) when there is one, the date with the contact's `Created` date;
   - a value the caller sends always wins, and a stored non-empty value is never overwritten — a
     later change of the tax ID keeps the identifier, which must stay a stable mandate reference;
-  - **limitation — a clear is not remembered.** A body that sends a mandate key empty or `null`
-    clears it for that save, but no column records that the clear was intended, so the next save
-    that does not send the key fills it again from the tax ID / creation date. A mandate cannot be
-    left empty for good on a customer while the flag is on. Accepted (ETP-6148); a marker column
-    was ruled out;
+  - **an identifier sent empty or `null` is refilled in that same save** (CP-7, ETP-6148,
+    «Rellenar al guardar»): a customer with a tax ID never keeps an empty mandate reference, so the
+    identifier takes the tax ID (cut to 35). Without a tax ID the clear is kept;
+  - **limitation — a date clear is not remembered.** A body that sends the signature date empty or
+    `null` clears it for that save, but no column records that the clear was intended, so the next
+    save that does not send the key fills it again from the creation date. Accepted (ETP-6148); a
+    marker column was ruled out;
   - a non-customer gets nothing: a **create** of a non-customer drops both keys (they can only come
     from the form's DEFAULTS, fetched before the user picks the type); an update of one keeps what
     it carries;
@@ -3570,7 +3573,7 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   - **Taken-detail guard (CP-16, ETP-6247), both actions.** After REM wrote the lines, every line
     of the remittance must point to a FREE schedule detail: no payment linked
     (`paymentDetails is null`) and not held by another unprocessed remittance
-    (`RemittanceDueItems.refuseTakenDetails`). Otherwise the whole operation is rolled back, 422
+    (`RemittanceTakenDetailsGuard.refuse`). Otherwise the whole operation is rolled back, 422
     `ETGO_RemittanceDueDetailAlreadyTaken` ({0} = the invoice numbers). Up to REM 5.2.0
     `REMSelectInvoicesAndOrders.addPaymentsToDetail` took every detail of the due when the amount
     asked equalled its pending amount, including the part already in a confirmed remittance (fixed

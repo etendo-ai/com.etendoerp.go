@@ -29,7 +29,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
-import com.etendoerp.go.schemaforge.RemittanceSepaProvisioning.LazyProvisioning;
+import com.etendoerp.go.schemaforge.RemittanceLazyProvisioning.LazyProvisioning;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 import com.etendoerp.go.schemaforge.util.NeoActionContract.Param;
 
@@ -41,7 +41,7 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract.Param;
  * before saving a remittance with one, so the type selector then offers the types: for a client
  * that was never set up, the type selector has nothing to offer until this runs.
  *
- * <p>It runs {@link RemittanceSepaProvisioning#provisionIfNeverLinked}: the client setup only
+ * <p>It runs {@link RemittanceLazyProvisioning#provisionIfNeverLinked}: the client setup only
  * when the client has no remittance types yet, then the account's two links. Idempotent: an
  * account already linked answers {@code NOT_NEEDED} after one count query. The header write keeps
  * the same provisioning as a fallback ({@link RemittanceHeaderWrites}).
