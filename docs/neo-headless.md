@@ -6036,7 +6036,12 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
 - `windowName` is the name of the spec's `AD_Window` in the **language of the token's user**
   (`OBContext` language), the same name the user sees in the app; the base name when no translation
   exists. It never falls back to the process name (`McpToolTitles.windowNameForSpec`). The key is
-  omitted when the spec has no window or the lookup fails.
+  omitted when the spec has no window or the lookup fails. **Exception (ETP-6365):** when the
+  customization of the spec's header (level 0) entity declares another name
+  (`NeoHandler#windowDisplayName`, empty by default) that name wins, here and in the
+  `windowName` of the `etendo://specs` resources. `conversion-rates` uses it: "Conversión de
+  divisas" / "Currency Conversion" while `currency-conversion-v2` is on (as the SPA names it), the
+  AD name ("Rangos de conversión") while it is off.
 - `windowUrl` is `{app base URL}/{spec name}` (`McpRecordUrls.buildWindowUrl`): the spec name is
   the app's window segment. It is omitted when no app base URL is configured. A `routeOnly` or
   hidden spec still gets the link the record links use.
@@ -8020,7 +8025,12 @@ same list (`HeaderCurrencySelector`), so `etendo_selectors` and a currency named
 `{"error":{"status":422,"code":"exchange_rate_missing"|"exchange_rate_empty"|"exchange_rate_missing_on_complete","message":<translated text>,"messageKeys":[…],"messageParams":{…}}}`.
 Save: `messageKeys: ["ETGO_ExchangeRateMissingOnSave", <ETGO_RateRefDate*>]`, `messageParams:
 {orgCurrency, documentCurrency, date: "yyyy-MM-dd", dateField: "orderDate"|"accountingDate",
-referenceDate: <ETGO_RateRefDate*>}`. Empty rate with an existing range: `messageKeys:
+referenceDate: <ETGO_RateRefDate*>, manualRates: true|false}`. `manualRates` (ETP-6365) is the
+`currency-conversion-v2` flag of the request user: on, the text ends "…o agregue la tasa de conversión
+en Sistema → Configuración → Conversión de divisas."; off, the user cannot add rates, so the text is
+`ETGO_ExchangeRateMissingOnSaveNoManual` ("…Indique la Tasa de cambio en el documento.", no window
+named) while the identity stays `ETGO_ExchangeRateMissingOnSave`. The non-batch save warning
+(`DocumentCurrencyRate`) uses the same text. Empty rate with an existing range: `messageKeys:
 ["ETGO_ExchangeRateEmptyOnSave"]`, `messageParams: {orgCurrency, documentCurrency}` (the SPA has no
 composer for it and shows the backend's translated prose). Completion: `messageKeys: ["ETGO_ExchangeRateMissingOnComplete"]`,
 `messageParams: {orgCurrency, documentCurrency}`. The date in the prose is `dd/MM/yyyy` in every language (the story's acceptance text). The text never names a property or a key.
@@ -8262,6 +8272,15 @@ REST and the SPA are unchanged.
 
 The shared refusal of `read_only_field` (§4.12.11) stays in English, like every shared refusal;
 the fiscal refusals of `FiscalSifGuard` and `configureFiscalSystem` are in the request language.
+
+**Declared divergence: `closeYear` / `undoCloseYear` inside `etendo_batch` (ETP-6065).** The year
+close closes the open periods of the year and **commits** that change before running Classic's
+`CreateRegFactAcct` (Classic works on its own connection and updates the same period-control rows,
+so holding their locks would deadlock). `CreateRegFactAcct`/`DropRegFactAcct` commit on their own
+connection as well. Inside a batch, a later failing operation therefore does NOT roll back the
+period close or the accounting entries these two actions created or dropped. The batch is not
+refused; a failing Classic close restores the periods it closed, but nothing restores them after
+a later batch failure.
 
 #### 4.12.10 An excluded field does not exist, on every verb (ETP-5335, IMP-39)
 
@@ -9727,7 +9746,7 @@ Then set `JAVA_QUALIFIER = 'myCustomHandler'` on the corresponding ETGO_SF_Entit
 
 **Advanced pattern — legacy `ad_actionButton` servlets with no `CallProcess` path:** most custom
 handlers either call `CallProcess` (stored-procedure AD Processes) or run their own HQL query.
-`YearCloseHandler` (`calendar` spec, `JAVA_QUALIFIER = 'year-close'`) is the first case in this
+`YearCloseHandler` (`fiscal-calendar` spec, `@NeoExtension(spec = "fiscal-calendar", entity = "year")`) is the first case in this
 module of a third shape: AD Processes 800036/800038 ("Close Year"/"Undo Close Year") are legacy
 classname-based `ad_actionButton` servlets with `AD_Process.procedurename = NULL` — `CallProcess`
 has no code path for these at all. The handler invokes the servlet's private `processButton(...)`
@@ -10938,7 +10957,7 @@ for `InvalidRate`, `validFromDate` for `InvalidValidFrom`/`FutureStart`/`Overlap
 | `ETGO_ConvRateCurrencyNoRates` | 409 | `createManualRate` (or preview `mode: newRate`) for a currency without rates — "CHF todavía no tiene tasas. Use Nueva divisa para darla de alta con su primera tasa." Also `error.hint` / `errorHint` (`ETGO_ConvRateCurrencyNoRatesHint`): "CHF todavía no tiene tasas: dala de alta con su primera tasa mediante la acción createManualCurrency (mismos parámetros). …" |
 | `ETGO_ConvRateUseActions` | 405 | a generic create or update reached the customization (only if the flags were opened again) |
 | `ETGO_ConvRateFutureStart` | 400 | start later than the server's current minute — "La fecha y hora de inicio no puede ser posterior al momento actual." |
-| `ETGO_ConvRateOverlap` | 409 | the new range falls inside a closed range, or does not start after the start of the range in force — "Ya existe una tasa de conversión para EUR → CHF en las fechas indicadas (01/11/2026 09:00 – 18/11/2026 14:29). Elija una fecha de inicio posterior al 18/11/2026 14:30. Las horas están en la zona horaria del servidor (UTC)." `{2}`–`{3}` is the colliding range (`dd/MM/yyyy HH:mm` in every language; an open end reads "sin fecha de fin" / "no end date", key `ETGO_ConvRateNoEndDate`); `{4}` is the start of the pair's open range, or, with none, the latest end of the colliding ranges; `{5}` is the server's zone id, the zone of `{2}`–`{4}` (QA CP-13: the text alone read as the viewer's time). The same instants travel structured in `error.details` (and `errorDetails` of `previewManualRate`): `{conflictFrom, conflictTo (null when open), conflictOpen, suggestedFrom, timeZone}`, server wall clock `yyyy-MM-dd'T'HH:mm:ss` — the SPA words the message itself from them, in the browser's zone. Also the translation of core's 20504 (the ranges are read again after the rollback to fill the dates) |
+| `ETGO_ConvRateOverlap` | 409 | the new range falls inside a closed range, or does not start after the start of the range in force — "Ya existe una tasa de conversión para EUR → CHF en las fechas indicadas (01/11/2026 09:00 – 18/11/2026 14:29). Elija una fecha de inicio a partir del 18/11/2026 14:31. Las horas están en la zona horaria del servidor (UTC)." `{2}`–`{3}` is the colliding range (`dd/MM/yyyy HH:mm` in every language; an open end reads "sin fecha de fin" / "no end date", key `ETGO_ConvRateNoEndDate`); `{4}` is the **earliest valid start** (QA pass 3; it used to be the bound itself, which the create refuses again): one minute after the start of the pair's open range, or, with none, the first minute after the latest end of the colliding ranges (`ConversionRateRules.suggestedStart`) — the text says "a partir del" / "on or after"; `{5}` is the server's zone id, the zone of `{2}`–`{4}` (QA CP-13: the text alone read as the viewer's time). The same instants travel structured in `error.details` (and `errorDetails` of `previewManualRate`): `{conflictFrom, conflictTo (null when open), conflictOpen, suggestedFrom, timeZone}`, server wall clock `yyyy-MM-dd'T'HH:mm:ss` — the SPA words the message itself from them, in the browser's zone. Also the translation of core's 20504 (the ranges are read again after the rollback to fill the dates) |
 | `ETGO_ConvRateSyncedLocked` | 409 | update/delete of a downloaded row — the tenant's own or a System (`0`) one, where the downloader writes (also the translation of `SMFCR_CannotDeleteSyncedRate`) |
 | `ETGO_ConvRateNoOrgCurrency` | 422 | the organization has no currency |
 
@@ -11727,6 +11746,10 @@ report-contract.json` SQL the two Node report engines (`schema_forge`'s Vite dev
 table already uses — adding a spec/entity row did not change that report's access boundary, only
 added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual implementation
 (Node/SQL-placeholder for the SPA, Java/bind-parameter for MCP) of the same query.
+ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
+(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, except R/C dated
+on or after `dateTo`), and `generate_balance_sheet` counts R/C entries only when dated before each end
+date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
 journal entry via `JournalEntriesGrouping` — a shape this handler defines for the MCP response
@@ -11912,9 +11935,9 @@ line-capped — `lines` array), so those numbers stay numerically correct even w
 `bpartner`/`product`/`project`/`costcenter` (mirroring the contract's `groupByValue`/
 `groupByField` parameter pairs) and nests accounts inside each dimension group exactly like
 `report-grouping.js`'s `buildNestedGroups` does for the SPA. See `GeneralLedgerReportHandler`'s
-own class javadoc for the full parameter list, the `factaccttype NOT IN ('R', 'C')` scope (the
-contract's own main-query filter — its `openingQuery` deliberately carries NO `factaccttype`
-filter at all, exactly reproduced here), and the org-filter semantics (exact-match, same as
+own class javadoc for the full parameter list, the entry-type scope (since ETP-6065 every
+`factaccttype` is listed, R, C and O included, as in Classic; the `openingQuery` carries no
+`factaccttype` filter either), and the org-filter semantics (exact-match, same as
 `report-trial-balance`/`report-journal-entries`).
 
 This resolution logic lives in `com.etendoerp.go.schemaforge.util.ReportAccessCatalog` — a shared

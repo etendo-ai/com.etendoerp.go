@@ -136,6 +136,28 @@ public final class NeoTelemetryEvents {
       "backend_remittance_file_generated";
 
   /**
+   * ETP-6365 — a manual currency was created («Nueva divisa», {@code createManualCurrency}) on any
+   * channel, once the action succeeded. Emitted by {@code CurrencyConversionKpiTelemetry}, flag
+   * {@code currency-conversion-v2} on only (the action is gated); properties {@code account_id},
+   * {@code currency} (ISO code), {@code channel}, {@code flag_enabled}, {@code role_groups}. The
+   * denominator of the Currency Conversion KPI. Never a record identifier or a rate.
+   */
+  public static final String BACKEND_MANUAL_CURRENCY_CREATED =
+      "backend_manual_currency_created";
+
+  /**
+   * ETP-6365 — a sales or purchase invoice in a currency other than its organization's was
+   * completed through the NEO {@code documentAction} ({@code CO}), flag
+   * {@code currency-conversion-v2} on. Emitted once per completion by
+   * {@code CurrencyConversionKpiTelemetry}; properties {@code account_id}, {@code currency} (ISO
+   * code, joined to {@link #BACKEND_MANUAL_CURRENCY_CREATED}), {@code invoice_type}
+   * ({@code sales|purchase}), {@code currency_origin} ({@code manual|auto}), {@code channel},
+   * {@code flag_enabled}, {@code role_groups}. Never an amount, document number or record id.
+   */
+  public static final String BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED =
+      "backend_foreign_currency_invoice_completed";
+
+  /**
    * ETP-6209 — the first portal link of a document was emailed (renewals, decision links and
    * re-sends excluded). Emitted by {@code PortalKpiTelemetry}; properties {@code account_id},
    * {@code type} (the portal document kind). Never a record identifier.

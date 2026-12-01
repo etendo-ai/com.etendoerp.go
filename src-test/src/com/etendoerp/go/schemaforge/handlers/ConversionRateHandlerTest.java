@@ -19,7 +19,9 @@ package com.etendoerp.go.schemaforge.handlers;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -28,8 +30,10 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -41,7 +45,9 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.currency.ConversionRate;
+import org.openbravo.model.common.currency.Currency;
 
+import com.etendoerp.go.schemaforge.CurrencyConversionKpiTelemetry;
 import com.etendoerp.go.schemaforge.CurrencyConversionV2Flag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
@@ -63,8 +69,17 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * its text names that zone. And the agent hint of the currency refusals: their text names the
  * window's buttons, the hint names the action to call.
  *
+ * <p>Also the suggested start of the overlap (QA pass 3): the first minute a create accepts, not
+ * the bound it must be later than; and the window name the MCP advertises, flag on only.
+ *
+ * <p>Also the Currency Conversion KPI hook of {@link ConversionRateWriteActions#run}: only a
+ * successful {@code createManualCurrency} is counted, once, with its tenant and ISO code; a new
+ * rate, a rate change (proposed or confirmed), a preview and a refused create are not.
+ *
  * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateHandler
  * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateRefusal
+ * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateWriteActions
+ * @covers com.etendoerp.go.schemaforge.handlers.ConversionRateRules
  */
 public class ConversionRateHandlerTest {
 
@@ -219,6 +234,59 @@ public class ConversionRateHandlerTest {
     assertNull(ConversionRateRefusal.badRequest(ConversionRateRefusal.INVALID_RATE).detailsJson());
   }
 
+  // ── suggestedFrom: the earliest VALID start, not the bound (QA pass 3) ─────
+
+  @Test
+  public void theSuggestedStartIsTheFirstMinuteACreateAccepts() {
+    LocalDateTime refused = LocalDateTime.of(2026, 11, 26, 12, 0);
+    ConversionRateRules.Range open = new ConversionRateRules.Range("f", "i", refused, null, false);
+    ConversionRateRules.Range openWithSeconds = new ConversionRateRules.Range("f", "i",
+        LocalDateTime.of(2026, 11, 26, 12, 0, 30), null, false);
+    ConversionRateRules.Range closed = new ConversionRateRules.Range("f", "i",
+        LocalDateTime.of(2026, 11, 26, 12, 0), LocalDateTime.of(2026, 11, 27, 8, 29), false);
+    ConversionRateRules.Range closedAtDayEnd = new ConversionRateRules.Range("f", "i",
+        LocalDateTime.of(2026, 11, 26, 0, 0), LocalDateTime.of(2026, 11, 26, 23, 59, 59), false);
+    Object[][] cases = {
+        { open, LocalDateTime.of(2026, 11, 26, 12, 1) },
+        { openWithSeconds, LocalDateTime.of(2026, 11, 26, 12, 2) },
+        { closed, LocalDateTime.of(2026, 11, 27, 8, 30) },
+        { closedAtDayEnd, LocalDateTime.of(2026, 11, 27, 0, 0) },
+    };
+    for (Object[] c : cases) {
+      List<ConversionRateRules.Range> ranges =
+          List.of((ConversionRateRules.Range) c[0]);
+      LocalDateTime suggested = ConversionRateRules.suggestedStart(ranges, refused);
+
+      assertEquals(c[1], suggested);
+      assertNull("the suggestion is accepted", ConversionRateRules.planCreate(ranges, suggested)
+          .conflict());
+      assertTrue("one minute earlier is still refused", ConversionRateRules
+          .planCreate(ranges, suggested.minusMinutes(1)).conflict() != null);
+    }
+    assertNull(ConversionRateRules.suggestedStart(List.of(), refused));
+  }
+
+  @Test
+  public void theOverlapTextOffersTheSuggestionAsTheFirstValidStart() throws Exception {
+    String message = ConversionRateRefusal.overlapOf("EUR", "CHF", null,
+        LocalDateTime.of(2026, 11, 26, 12, 1), ZoneId.of("UTC")).toResponse().getBody()
+        .getJSONObject("error").getString("message");
+
+    assertTrue(message, message.contains("on or after 26/11/2026 12:01")
+        || message.contains("a partir del 26/11/2026 12:01"));
+  }
+
+  // ── MCP windowName: the flag's name, as the SPA shows it (QA pass 3) ──────
+
+  @Test
+  public void theWindowIsNamedCurrencyConversionOnlyWithTheFlagOn() {
+    String name = handler.windowDisplayName().orElse(null);
+    assertTrue(name, "Currency Conversion".equals(name) || "Conversión de divisas".equals(name));
+
+    doReturn(false).when(handler).featureEnabled();
+    assertFalse(handler.windowDisplayName().isPresent());
+  }
+
   // ── agent hint: the action to call, not the window's button ────────────────
 
   @Test
@@ -247,5 +315,99 @@ public class ConversionRateHandlerTest {
 
     assertNull(refusal.hint());
     assertFalse(refusal.toResponse().getBody().getJSONObject("error").has("hint"));
+  }
+
+  // ── Currency Conversion KPI: only a successful "Nueva divisa" counts (ETP-6365) ──
+
+  /** A written rate: its tenant ({@code null} = none on the row) and its target ISO code. */
+  private static ConversionRate writtenRate(String clientId, String toIso) {
+    ConversionRate forward = mock(ConversionRate.class);
+    if (clientId != null) {
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn(clientId);
+      when(forward.getClient()).thenReturn(client);
+    }
+    if (toIso != null) {
+      Currency to = mock(Currency.class);
+      when(to.getISOCode()).thenReturn(toIso);
+      when(forward.getToCurrency()).thenReturn(to);
+    }
+    return forward;
+  }
+
+  /** A writer whose create and rate change all write {@code forward}. */
+  private static ConversionRateWrites writesProducing(ConversionRate forward) {
+    ConversionRateWrites writes = mock(ConversionRateWrites.class); // parse and plan answer null
+    when(writes.applyCreate(any())).thenReturn(forward);
+    when(writes.writableRate(any())).thenReturn(forward);
+    when(writes.applyRateChange(any())).thenReturn(forward);
+    return writes;
+  }
+
+  @Test
+  public void aNewManualCurrencyIsCountedOnceWithItsTenantAndIsoCode() throws Exception {
+    // the row's tenant, else the request's; no target currency reaches the KPI as null
+    Object[][] cases = {
+        { "CLIENT-ROW", "CHF", "CLIENT-ROW", "CHF" },
+        { null, null, "CLIENT-REQUEST", null },
+    };
+    when(store.currentClientId()).thenReturn("CLIENT-REQUEST");
+    for (Object[] c : cases) {
+      ConversionRateWrites writes = writesProducing(writtenRate((String) c[0], (String) c[1]));
+      try (MockedStatic<ConversionRateResponses> responses =
+          Mockito.mockStatic(ConversionRateResponses.class);
+          MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+              Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+        responses.when(() -> ConversionRateResponses.recordJson(any(), any()))
+            .thenReturn(new JSONObject());
+
+        NeoResponse created = ConversionRateWriteActions.run(
+            ConversionRateWriteActions.CREATE_CURRENCY, "_", new JSONObject(), store, writes);
+
+        assertEquals(200, created.getHttpStatus());
+        kpi.verify(() -> CurrencyConversionKpiTelemetry.manualCurrencyCreated((String) c[2],
+            (String) c[3]), Mockito.times(1));
+      }
+    }
+  }
+
+  @Test
+  public void aNewRateARateChangeAPreviewAndARefusalAreNeverCounted() throws Exception {
+    Currency eur = mock(Currency.class);
+    when(eur.getISOCode()).thenReturn("EUR");
+    Currency chf = mock(Currency.class);
+    when(chf.getISOCode()).thenReturn("CHF");
+    ConversionRateWrites.RateChange change = new ConversionRateWrites.RateChange(
+        new ConversionRateRules.Range("f", "i", LocalDateTime.of(2026, 11, 1, 0, 0), null, false),
+        eur, chf, BigDecimal.ONE, BigDecimal.ONE, BigDecimal.TEN, new BigDecimal("0.1"));
+    ConversionRateWrites writes = writesProducing(writtenRate("CLIENT-ROW", "CHF"));
+    when(writes.planRateChange(any(), any())).thenReturn(change);
+    ConversionRateWrites refusing = mock(ConversionRateWrites.class);
+    when(refusing.parseCreate(any(), any())).thenThrow(ConversionRateRefusal.conflict(
+        ConversionRateRefusal.CURRENCY_HAS_RATES, "CHF"));
+
+    try (MockedStatic<ConversionRateResponses> responses =
+        Mockito.mockStatic(ConversionRateResponses.class);
+        MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+            Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      responses.when(() -> ConversionRateResponses.recordJson(any(), any()))
+          .thenReturn(new JSONObject());
+
+      assertEquals(200, ConversionRateWriteActions.run(ConversionRateWriteActions.CREATE_RATE,
+          "_", new JSONObject(), store, writes).getHttpStatus());
+      assertEquals(200, ConversionRateWriteActions.run(ConversionRateWriteActions.UPDATE_RATE,
+          ID, new JSONObject().put(ConversionRateWriteActions.P_CONFIRM, true), store, writes)
+          .getHttpStatus());
+      JSONObject proposed = ConversionRateWriteActions.run(ConversionRateWriteActions.UPDATE_RATE,
+          ID, new JSONObject(), store, writes).getBody().getJSONObject("response")
+          .getJSONObject("data");
+      assertFalse(proposed.getBoolean("saved"));
+      JSONObject preview = ConversionRateActions.preview(new JSONObject(), store);
+      assertEquals(ConversionRateRefusal.NO_ORG_CURRENCY, preview.getString("errorKey"));
+      assertThrows(ConversionRateRefusal.class, () -> ConversionRateWriteActions.run(
+          ConversionRateWriteActions.CREATE_CURRENCY, "_", new JSONObject(), store, refusing));
+
+      kpi.verifyNoInteractions();
+    }
   }
 }
