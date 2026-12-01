@@ -476,6 +476,15 @@ KPIs. Every event carries only allowlisted keys; the portal visit and email even
 | `backend_portal_email_sent` | `account_id`, `piece` (`document_send`, `link_renewal`, `decision_accept`, `decision_reject`), `doc_type` (`document_send` only) | every portal email that actually left, on delivery after its commit: `PortalLinkService#confirm` for a document send carrying a portal link (`SEND`) and a renewal (`RENEWAL`); `PortalDecisionService#markSent` for a decision confirmation. Throttled, duplicate or failed sends never fire. Every send counts (unlike `backend_portal_document_sent`, first per document, unchanged) |
 | `backend_quotation_decided` | `account_id`, `decision` (`accepted`, `rejected`), `source` (`portal`, `app`) | `portal`: a portal decision applied by its confirmation (`appliedNow`), **once per quotation and only for a quotation emailed with a portal link** — the quotation has a confirmed `SEND` link and this is its first `CONFIRMED` portal decision (checked read-only after the commit; a shared-link or other-document entry, or a second decision after a re-open, never fires), so the numerator stays inside the `backend_portal_document_sent` denominator. `app`: a rejection (`RejectQuotationHandler#reject`, so also MCP and `DocAction = RJ`), or a conversion into an order (`Convertquotation`) or an invoice (`createDraftInvoice` on a quotation) — **not** when the quotation was `ETGO_AC`, i.e. already accepted from the portal and counted then |
 
+**Every event above also carries `internal`** (boolean, since 2026-11-30): `true` when the
+tenant's owner is on an internal e-mail domain (`NeoInternalTenant`, the same rule as the
+*Currency Conversion* and *Accounting Calendar* KPIs; domains in
+`etendo.go.kpi.internal.email.domains`). It is read on the `portal-kpi-telemetry` sender thread
+through its own pool connection and cached per tenant, so it never touches the request's
+transaction. The portal KPIs in etendo-kpis count only productive tenants (`tenant_type`) that are
+not internal (Isa's criterion on ETP-6365); events sent before this property existed have no
+`internal` and still count.
+
 `type` is the portal document kind in lower case: `invoice`, `quotation`, `order`, `shipment`. A
 credit note is an `invoice`: the portal kinds do not tell them apart, and the PO's invoice metric
 counts every document of the invoice kind. App downloads are out of scope.
