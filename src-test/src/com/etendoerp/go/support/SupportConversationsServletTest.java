@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -38,6 +39,7 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
 
 import javax.servlet.ServletOutputStream;
@@ -56,6 +58,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.openbravo.base.provider.OBProvider;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.SessionHandler;
+import org.openbravo.dal.service.OBCriteria;
+import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
@@ -215,6 +222,52 @@ class SupportConversationsServletTest {
   private void stubNewRows(SupportConversation conv, SupportMessage msg) {
     if (conv != null) when(store.newConversation()).thenReturn(conv);
     if (msg != null) when(store.newMessage()).thenReturn(msg);
+  }
+
+  // The tests that go through the real DalSupportConversationStore (the servlet's default) mock the
+  // DAL statics with these helpers; the ones with a stub store use stubNewRows and the store field.
+  /** Wires {@code OBDal.getInstance()} to a mock so {@code OBContext.setAdminMode}-wrapped
+   * handlers can run; individual tests stub {@code get}/{@code createCriteria} as needed.
+   * Callers must keep an open {@code MockedStatic<OBContext>} for the duration of the call
+   * under test so the real admin-mode calls become safe no-ops. */
+  private static OBDal mockObDal(MockedStatic<OBDal> dalMock) throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    dalMock.when(OBDal::getInstance).thenReturn(obDal);
+    return obDal;
+  }
+
+  /** Wires an already-open {@code MockedStatic<SessionHandler>} so the mid-request
+   * {@code SessionHandler.getInstance().commitAndStart()} call in {@code handleCreateConversation}
+   * becomes a safe no-op. */
+  private static MockedStatic<SessionHandler> mockSessionHandler() {
+    SessionHandler sessionHandler = mock(SessionHandler.class);
+    MockedStatic<SessionHandler> shMock = mockStatic(SessionHandler.class);
+    shMock.when(SessionHandler::getInstance).thenReturn(sessionHandler);
+    return shMock;
+  }
+
+  /** Wires an already-open {@code MockedStatic<OBProvider>} so {@code OBProvider.getInstance().get(...)}
+   * hands back the given mock entities — production code calls this to mint new rows before saving
+   * them. Callers must open {@code mockStatic(OBProvider.class)} themselves (in the same
+   * try-with-resources as the other statics) so it's reliably closed — a helper that opens and
+   * returns it is easy to leak across tests since the caller has no compile-time nudge to close it. */
+  private static void stubProvider(MockedStatic<OBProvider> providerMock, SupportConversation conv, SupportMessage msg) {
+    OBProvider provider = mock(OBProvider.class);
+    providerMock.when(OBProvider::getInstance).thenReturn(provider);
+    if (conv != null) when(provider.get(SupportConversation.class)).thenReturn(conv);
+    if (msg != null) when(provider.get(SupportMessage.class)).thenReturn(msg);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T extends org.openbravo.base.structure.BaseOBObject> void mockCriteria(
+      OBDal obDal, Class<T> clazz, List<T> results) {
+    OBCriteria<T> crit = mock(OBCriteria.class);
+    when(obDal.createCriteria(clazz)).thenReturn(crit);
+    when(crit.add(any())).thenReturn(crit);
+    when(crit.addOrderBy(anyString(), anyBoolean())).thenReturn(crit);
+    when(crit.setMaxResults(anyInt())).thenReturn(crit);
+    when(crit.list()).thenReturn(results);
+    when(crit.uniqueResult()).thenReturn(results.isEmpty() ? null : results.get(0));
   }
 
   private static User mockUser(String id) {
@@ -1096,7 +1149,7 @@ class SupportConversationsServletTest {
         when(obDal.get(SupportConversation.class, "conv-req")).thenReturn(conv);
         stubProvider(providerMock, conv, mock(SupportMessage.class));
         mockCriteria(obDal, SupportMessage.class, Collections.emptyList());
-        sicMock.when(() -> SupportIntegrationClient.getUserEmail(anyString())).thenReturn("u@example.com");
+        sicMock.when(() -> SupportIntegrationClient.getUserEmail(any(), anyString())).thenReturn("u@example.com");
         sicMock.when(() -> SupportIntegrationClient.sendToAdk(anyString(), anyString(), anyString(), any()))
             .thenReturn("ok");
 
@@ -2105,7 +2158,7 @@ class SupportConversationsServletTest {
           when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
           when(obDal.get(SupportConversation.class, CHAT_ID)).thenReturn(existing);
           stubProvider(providerMock, created, null);
-          sicMock.when(() -> SupportIntegrationClient.getUserEmail(anyString())).thenReturn(email);
+          sicMock.when(() -> SupportIntegrationClient.getUserEmail(any(), anyString())).thenReturn(email);
           trMock.when(() -> SupportCopilotTranscript.read(anyString(), anyString())).thenReturn(transcript);
           new SupportConversationsServlet().doPost(request, response);
         }

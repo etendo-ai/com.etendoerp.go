@@ -31,7 +31,11 @@ import org.mockito.MockedStatic;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 
-/** Epic ETP-3504 (11-26): the unified help and support flags, evaluated only in the core. */
+/**
+ * Epic ETP-3504 (11-26): the unified help and support flags, evaluated only in the core.
+ *
+ * @covers com.etendoerp.go.support.SupportFeatureFlags
+ */
 class SupportFeatureFlagsTest {
 
   @Test

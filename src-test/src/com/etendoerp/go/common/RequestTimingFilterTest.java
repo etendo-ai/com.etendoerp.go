@@ -59,6 +59,8 @@ import org.mockito.quality.Strictness;
  * (2) the slow-request branch fires — emitting the method and URL — only when the elapsed
  * time exceeds the threshold. The threshold-injectable constructor lets the slow path be
  * exercised deterministically without waiting the production 10s cadence.
+ *
+ * @covers com.etendoerp.go.common.RequestTimingFilter
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
