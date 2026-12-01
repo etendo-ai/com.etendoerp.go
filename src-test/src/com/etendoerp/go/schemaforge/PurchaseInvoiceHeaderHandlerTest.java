@@ -1586,6 +1586,25 @@ public class PurchaseInvoiceHeaderHandlerTest {
   }
 
   /**
+   * ETP-6360: the payment-term SELECTOR the invoice inbox asks for (terms without installments) is
+   * answered by the header's own selector before anything is captured or written.
+   */
+  @Test
+  public void testHandleServesThePaymentTermSelectorBeforeTheWriteGuards() {
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.SELECTOR)
+        .fieldName("paymentTerms").build();
+    NeoResponse served = NeoResponse.ok(new org.codehaus.jettison.json.JSONObject());
+
+    try (MockedStatic<PurchaseInvoicePaymentTermSelector> selector =
+        Mockito.mockStatic(PurchaseInvoicePaymentTermSelector.class)) {
+      selector.when(() -> PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(ctx))
+          .thenReturn(served);
+
+      assertSame(served, handler.handle(ctx));
+    }
+  }
+
+  /**
    * The paymentMethod SELECTOR request must be served by
    * {@code com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport}, short-circuiting
    * before {@code postingService}/{@code totalDiscountService} or any ACTION delegate is reached,

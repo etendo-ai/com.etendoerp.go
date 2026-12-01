@@ -451,6 +451,7 @@ com.etendoerp.go.schemaforge.NeoServletTabFilterTest
 com.etendoerp.go.schemaforge.NeoSessionAccountIdentityTest
 com.etendoerp.go.schemaforge.NeoSessionBrandingUpdatedTest
 com.etendoerp.go.schemaforge.NeoSimSearchEndpointTest
+com.etendoerp.go.schemaforge.NeoSingleFieldDefaultTest
 com.etendoerp.go.schemaforge.NeoStagedAttachmentTest
 com.etendoerp.go.schemaforge.NeoStagedDocumentsTest
 com.etendoerp.go.schemaforge.NeoSubEndpointDispatcherTest

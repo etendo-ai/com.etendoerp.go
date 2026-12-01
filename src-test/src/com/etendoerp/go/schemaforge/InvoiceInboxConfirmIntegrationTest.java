@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -47,6 +48,8 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
+import org.openbravo.base.secureApp.VariablesSecureApp;
+import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Client;
@@ -54,6 +57,7 @@ import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.pricing.pricelist.PriceList;
+import org.openbravo.test.base.mock.HttpServletRequestMock;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
 import com.etendoerp.go.schemaforge.ocr.InvoiceInboxTotals;
@@ -78,11 +82,16 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  * rollback: the specs must leave no trace.</p>
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirm
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxApply
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmWork
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmVerify
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmSeeds
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmLines
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmLookups
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxPaymentTerms
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxPaymentTermProposal
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxHeaderTermDefault
+ * @covers com.etendoerp.go.schemaforge.NeoSingleFieldDefault
  */
 public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
 
@@ -116,6 +125,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     NeoExtensionIndex.invalidate();
     OBContext.clearAdminModeStack();
     OBContext.setOBContext(USER_ID, ROLE_ID, CLIENT_ID, ORG_ID);
+    setRequestVariables();
     before = snapshot();
     access = Mockito.mockStatic(NeoAccessHelper.class, inv -> {
       if ("hasWindowAccess".equals(inv.getMethod().getName()) && inv.getArguments().length == 2) {
@@ -130,6 +140,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
 
   @After
   public void cleanUp() {
+    RequestContext.get().setRequest(null);
     NeoExtensionIndex.invalidate();
     telemetry.close();
     attachment.close();
@@ -241,6 +252,205 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     }
   }
 
+  @Test
+  public void aNewSupplierWithNoPaymentChoiceCannotBeConfirmed() throws Exception {
+    JSONArray lines = new JSONArray()
+        .put(newLine("Missing term " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "NO-TERM");
+    JSONObject header = review.getJSONObject("header");
+    header.remove("proposedPaymentTerms");
+    header.remove("dueDate");
+    String id = row("PENDING_REVIEW", review, false);
+    long invoicesBefore = count("c_invoice");
+    long vendorsBefore = count("c_bpartner");
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+
+    assertEquals(response.getBody().toString(), 422, response.getHttpStatus());
+    assertNull(text("SELECT c_invoice_id FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id));
+    assertEquals(invoicesBefore, count("c_invoice"));
+    assertEquals(vendorsBefore, count("c_bpartner"));
+  }
+
+  @Test
+  public void returningToThePrintedDueDateKeepsBothEditsAndTheAdjustedMarker() throws Exception {
+    JSONArray lines = new JSONArray()
+        .put(newLine("Edited deadline " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "ADJUST-DUE");
+    JSONObject header = review.getJSONObject("header");
+    header.put("printedDueDate", header.getString("dueDate"));
+    header.put("originalPayment", new JSONObject().put("dueDate", header.getString("dueDate")));
+    review.put("paymentHistory", new JSONArray().put(new JSONObject().put("legacy", true)));
+    String id = row("PENDING_REVIEW", review, false);
+
+    assertEquals(200, changeDueDate(id, "2026-11-19").getHttpStatus());
+    NeoResponse reverted = changeDueDate(id, "2026-11-03");
+    assertEquals(reverted.getBody().toString(), 200, reverted.getHttpStatus());
+
+    JSONObject stored = new JSONObject(text("SELECT current_data FROM etgo_incoming_document"
+        + " WHERE etgo_incoming_document_id = :id", id));
+    assertEquals("2026-11-03", stored.getJSONObject("header").getString("dueDate"));
+    assertEquals("2026-11-03", stored.getJSONObject("header").getString("printedDueDate"));
+    assertEquals("Y", text("SELECT adjusted FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id));
+    // No append-only log: the original AI proposal stays as stored and the legacy log is dropped.
+    assertFalse(stored.has("paymentHistory"));
+    assertEquals("2026-11-03", stored.getJSONObject("header").getJSONObject("originalPayment")
+        .getString("dueDate"));
+  }
+
+  private static NeoResponse changeDueDate(String id, String dueDate) throws Exception {
+    IncomingDocument row = OBDal.getInstance().get(IncomingDocument.class, id);
+    JSONObject operation = new JSONObject().put("op", "setHeader").put("dueDate", dueDate);
+    JSONObject request = new JSONObject().put("updated", NeoDateFormat.toAuditToken(row.getUpdated()))
+        .put("operations", new JSONArray().put(operation));
+    return InvoiceInboxApply.apply(id, request);
+  }
+
+  @Test
+  public void confirmationAppliesTheProposedTermToTheInvoiceAndNewSupplier() throws Exception {
+    JSONArray lines = new JSONArray()
+        .put(newLine("Payment " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "PAY-1");
+    int days = unusedPaymentDays();
+    JSONObject header = review.getJSONObject("header");
+    putPaymentProposal(header, days);
+    header.put("mixedPaymentSchedule", true).put("printedDueDate", "2026-11-04");
+    String id = row("PENDING_REVIEW", review, false);
+    long termsBefore = count("c_paymentterm");
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+
+    assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+    String invoiceId = response.getBody().getJSONObject("invoice").getString(ID);
+    assertEquals(termsBefore + 1, count("c_paymentterm"));
+    assertEquals(String.valueOf(days), text("SELECT pt.netdays FROM c_invoice i JOIN c_paymentterm pt"
+        + " ON pt.c_paymentterm_id = i.c_paymentterm_id WHERE i.c_invoice_id = :id", invoiceId));
+    // created through the payment-term customization: its naming, search key and organization
+    assertEquals(days + " Días", text("SELECT pt.name FROM c_invoice i JOIN c_paymentterm pt"
+        + " ON pt.c_paymentterm_id = i.c_paymentterm_id WHERE i.c_invoice_id = :id", invoiceId));
+    assertEquals(days + "D", text("SELECT pt.value FROM c_invoice i JOIN c_paymentterm pt"
+        + " ON pt.c_paymentterm_id = i.c_paymentterm_id WHERE i.c_invoice_id = :id", invoiceId));
+    assertEquals(ORG_ID, text("SELECT pt.ad_org_id FROM c_invoice i JOIN c_paymentterm pt"
+        + " ON pt.c_paymentterm_id = i.c_paymentterm_id WHERE i.c_invoice_id = :id", invoiceId));
+    assertEquals(text("SELECT c_paymentterm_id FROM c_invoice WHERE c_invoice_id = :id", invoiceId),
+        text("SELECT bp.po_paymentterm_id FROM c_invoice i JOIN c_bpartner bp"
+            + " ON bp.c_bpartner_id = i.c_bpartner_id WHERE i.c_invoice_id = :id", invoiceId));
+    String description = text("SELECT description FROM c_invoice WHERE c_invoice_id = :id",
+        invoiceId);
+    assertNotNull(description);
+    // the note prints the dates in the instance's display format, not ISO (D26)
+    assertTrue(description, description.contains(NeoDateFormat.formatUiDate(
+        LocalDate.parse(header.getString("printedDueDate")))));
+    assertTrue(description, description.contains(NeoDateFormat.formatUiDate(
+        LocalDate.parse(header.getString("dueDate")))));
+    assertEquals(header.getString("dueDate"), nativeDueOfInvoice(invoiceId));
+  }
+
+  /**
+   * The due date the native calculation gives the invoice from the term it holds. Completion is
+   * mocked in this class (the real one commits), so the payment schedule is not generated here: the
+   * schedule is built from this very calculation (C_INVOICE_POST).
+   */
+  private static String nativeDueOfInvoice(String invoiceId) {
+    return text("SELECT to_char(c_paymentduedate(i.c_bpartner_id, i.issotrx, pt.fixmonthday,"
+        + " pt.fixmonthday2, pt.fixmonthday3, pt.netdays, pt.fixmonthoffset, pt.netday,"
+        + " pt.isnextbusinessday, i.dateinvoiced), 'YYYY-MM-DD') FROM c_invoice i"
+        + " JOIN c_paymentterm pt ON pt.c_paymentterm_id = i.c_paymentterm_id"
+        + " WHERE i.c_invoice_id = :id", invoiceId);
+  }
+
+  @Test
+  public void aPrintedSaturdayDueDateConfirmsWithTheExistingTermAtTheNativeMonday()
+      throws Exception {
+    String twentyDays = plain("SELECT c_paymentterm_id FROM c_paymentterm WHERE ad_client_id = '"
+        + CLIENT_ID + "' AND netdays = 20 AND isduefixed = 'N' AND isactive = 'Y' LIMIT 1");
+    JSONArray lines = new JSONArray()
+        .put(newLine("Saturday " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "PAY-SAT");
+    JSONObject header = review.getJSONObject("header");
+    // 2026-11-02 + 20 days is Saturday 2026-11-22; native moves it to Monday
+    header.put("paymentTerms", new JSONObject().put("id", twentyDays).put("name", "20 Días")
+        .put("days", 20)).put("proposedPaymentTerms", JSONObject.NULL)
+        .put("printedDueDate", "2026-11-22").put("dueDate", "2026-11-23");
+    String id = row("PENDING_REVIEW", review, false);
+    long termsBefore = count("c_paymentterm");
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+
+    assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+    String invoiceId = response.getBody().getJSONObject("invoice").getString(ID);
+    assertEquals("no duplicate term", termsBefore, count("c_paymentterm"));
+    assertEquals(twentyDays, text("SELECT c_paymentterm_id FROM c_invoice WHERE c_invoice_id = :id",
+        invoiceId));
+    assertEquals("2026-11-23", nativeDueOfInvoice(invoiceId));
+  }
+
+  @Test
+  public void aProposalReactivatesTheInactiveSimpleTermInsteadOfCreatingAnother() throws Exception {
+    int days = unusedPaymentDays();
+    String inactive = insertTerm(days + " Días", days, false, false);
+    JSONArray lines = new JSONArray()
+        .put(newLine("Reactivate " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "PAY-REACT");
+    putPaymentProposal(review.getJSONObject("header"), days);
+    String id = row("PENDING_REVIEW", review, false);
+    long termsBefore = count("c_paymentterm");
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+
+    assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+    String invoiceId = response.getBody().getJSONObject("invoice").getString(ID);
+    assertEquals(termsBefore, count("c_paymentterm"));
+    assertEquals(inactive, text("SELECT c_paymentterm_id FROM c_invoice WHERE c_invoice_id = :id",
+        invoiceId));
+    assertEquals("Y", plain("SELECT isactive FROM c_paymentterm WHERE c_paymentterm_id = '"
+        + inactive + "'"));
+  }
+
+  @Test
+  public void aRefusedTermCreationRollsBackTheWholeConfirmation() throws Exception {
+    int days = unusedPaymentDays();
+    long termsBefore = count("c_paymentterm");
+    // not simple (a fixed day), so it does not match the days, yet it takes the name the create derives
+    insertTerm(days + " Días", days + 1, true, true);
+    JSONArray lines = new JSONArray()
+        .put(newLine("Refused term " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "PAY-DUP");
+    putPaymentProposal(review.getJSONObject("header"), days);
+    String id = row("PENDING_REVIEW", review, false);
+    long invoicesBefore = count("c_invoice");
+    long vendorsBefore = count("c_bpartner");
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+
+    assertEquals(response.getBody().toString(), 422, response.getHttpStatus());
+    assertTrue(response.getBody().toString(), response.getBody().toString().contains("paymentTerm"));
+    assertEquals(invoicesBefore, count("c_invoice"));
+    assertEquals(vendorsBefore, count("c_bpartner"));
+    assertEquals(termsBefore, count("c_paymentterm"));
+  }
+
+  @Test
+  public void aStaleDueDateThatTheTermNoLongerProducesIsRefusedWithTheMismatchCode()
+      throws Exception {
+    JSONArray lines = new JSONArray()
+        .put(newLine("Stale " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject review = document(newVendor(), lines, "PAY-STALE");
+    JSONObject header = review.getJSONObject("header");
+    header.put("dueDate", "2026-11-04");
+    String id = row("PENDING_REVIEW", review, false);
+    long invoicesBefore = count("c_invoice");
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+
+    assertEquals(response.getBody().toString(), 422, response.getHttpStatus());
+    assertTrue(response.getBody().toString(), response.getBody().toString()
+        .contains("payment_term_mismatch"));
+    assertEquals(invoicesBefore, count("c_invoice"));
+  }
+
   // ---------------------------------------------------------------- the unit rolls back as a whole
 
   @Test
@@ -253,8 +463,11 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     JSONArray lines = new JSONArray()
         .put(newLine("RB-1 " + marker, "1", "10.00", null, IVA_21, "21", "D"))
         .put(newLine("RB-2 " + marker, "1", "20.00", null, IVA_21, "21", "D"));
-    String id = row("PENDING_REVIEW", document(newVendor(), lines, "RB-1"), false);
+    JSONObject review = document(newVendor(), lines, "RB-1");
+    putPaymentProposal(review.getJSONObject("header"), unusedPaymentDays());
+    String id = row("PENDING_REVIEW", review, false);
     OBDal.getInstance().commitAndClose();
+    long termsBefore = count("c_paymentterm");
     long invoicesBefore = count("c_invoice");
     long productsBefore = count("m_product");
     long vendorsBefore = count("c_bpartner");
@@ -273,6 +486,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
           + "%'"));
       assertEquals(0L, scalar("SELECT count(*) FROM m_product WHERE name LIKE '%" + marker
           + "'"));
+      assertEquals(termsBefore, count("c_paymentterm"));
       assertEquals(invoicesBefore, count("c_invoice"));
       assertEquals(productsBefore, count("m_product"));
       assertEquals(vendorsBefore, count("c_bpartner"));
@@ -637,6 +851,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
   private <T> T inOwnSession(Callable<T> task) throws Exception {
     OBContext.clearAdminModeStack();
     OBContext.setOBContext(USER_ID, ROLE_ID, CLIENT_ID, ORG_ID);
+    setRequestVariables();
     try (MockedStatic<NeoAccessHelper> grant = Mockito.mockStatic(NeoAccessHelper.class, inv -> {
       if ("hasWindowAccess".equals(inv.getMethod().getName()) && inv.getArguments().length == 2) {
         return true;
@@ -645,9 +860,16 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     })) {
       return task.call();
     } finally {
+      RequestContext.get().setRequest(null);
       OBDal.getInstance().rollbackAndClose();
       OBContext.setOBContext((OBContext) null);
     }
+  }
+
+  private static void setRequestVariables() {
+    // Selector checks restore the variables only when the caller also has a request.
+    HttpServletRequestMock.setRequestMockInRequestContext(
+        new VariablesSecureApp(USER_ID, CLIENT_ID, ORG_ID, ROLE_ID, "en_US"));
   }
 
   /** The row, committed: the one spec fixture that outlives the test transaction. */
@@ -669,6 +891,417 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().rollbackAndClose();
     return NeoDateFormat.toAuditToken(
         OBDal.getInstance().get(IncomingDocument.class, id).getUpdated());
+  }
+
+  // ------------------------------------- payment-term resolution against the real SQL (ETP-6360)
+  //
+  // InvoiceInboxApplyTest answers the term queries from an in-memory table, so it cannot tell a
+  // wrong predicate, a wrong organization scope or a wrong ordering. These specs run the same
+  // production statements on the real database (fixtures are inserted in the test transaction and
+  // rolled back with it).
+
+  private static final LocalDate INVOICE_DATE = LocalDate.of(2026, 11, 2);
+
+  /** A review header as the inbox stores it, for a vendor (or none). */
+  private static JSONObject termsHeader(String vendorId, LocalDate invoiceDate) throws Exception {
+    JSONObject header = new JSONObject().put("invoiceDate", invoiceDate.toString());
+    return vendorId == null ? header
+        : header.put("vendor", new JSONObject().put(ID, vendorId));
+  }
+
+  /** An inbox row of the test client and organization, the scope every term lookup resolves from. */
+  private IncomingDocument inboxRow() throws Exception {
+    JSONArray lines = new JSONArray()
+        .put(newLine("Terms " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    String id = row("PENDING_REVIEW", document(newVendor(), lines, "TERMS-" + (++counter)), false);
+    return OBDal.getInstance().get(IncomingDocument.class, id);
+  }
+
+  private static void update(String sql, Object... nameValue) {
+    NativeQuery<?> query = OBDal.getInstance().getSession().createNativeQuery(sql);
+    for (int i = 0; i < nameValue.length; i += 2) {
+      query.setParameter((String) nameValue[i], nameValue[i + 1]);
+    }
+    query.executeUpdate();
+  }
+
+  /** A term inserted in the test transaction, in any client and organization. */
+  private static String insertTermIn(String client, String org, String name, int days,
+      boolean active, boolean fixedDay, int monthOffset) {
+    String id = plain("SELECT get_uuid()");
+    update("INSERT INTO c_paymentterm (c_paymentterm_id, ad_client_id, ad_org_id, isactive,"
+        + " createdby, updatedby, name, isduefixed, fixmonthday, netdays, fixmonthoffset, value,"
+        + " isvalid, isnextbusinessday) VALUES (:id, :client, :org, :active, :user, :user, :name,"
+        + " :fixed, " + (fixedDay ? "5" : "NULL") + ", :days, :offset, :name, 'Y', 'Y')",
+        ID, id, "client", client, "org", org, "active", active ? "Y" : "N", "user", USER_ID,
+        "name", name, "fixed", fixedDay ? "Y" : "N", "days", days, "offset", monthOffset);
+    return id;
+  }
+
+  /** A term with one installment line: not usable by the inbox, whatever its days. */
+  private static String insertInstallmentTerm(String name, int days) {
+    String id = insertTermIn(CLIENT_ID, ORG_ID, name, days, true, false, 0);
+    update("INSERT INTO c_paymenttermline (c_paymenttermline_id, ad_client_id, ad_org_id,"
+        + " createdby, updatedby, c_paymentterm_id, line, percentage, netdays) VALUES (get_uuid(),"
+        + " :client, :org, :user, :user, :id, 10, 100, 0)",
+        "client", CLIENT_ID, "org", ORG_ID, "user", USER_ID, ID, id);
+    return id;
+  }
+
+  /** An organization of the same client that is not in the tree of the test organization. */
+  private String siblingOrganization() {
+    String id = plain("SELECT get_uuid()");
+    update("INSERT INTO ad_org (ad_org_id, ad_client_id, isactive, createdby, updatedby, value,"
+        + " name, ad_orgtype_id, issummary) SELECT :id, ad_client_id, 'Y', :user, :user, :value,"
+        + " :name, ad_orgtype_id, 'N' FROM ad_org WHERE ad_org_id = :org",
+        ID, id, "user", USER_ID, "value", marker, "name", marker + " sibling", "org", ORG_ID);
+    return id;
+  }
+
+  /** Makes {@code termId} the only default term of the client ({@code null}: leaves it with none). */
+  private static void onlyDefaultTerm(String termId) {
+    update("UPDATE c_paymentterm SET isdefault = 'N' WHERE ad_client_id = :client"
+        + " AND isdefault = 'Y'", "client", CLIENT_ID);
+    if (termId != null) {
+      update("UPDATE c_paymentterm SET isdefault = 'Y' WHERE c_paymentterm_id = :id", ID, termId);
+    }
+  }
+
+  private JSONObject vendorWithTerm(String termId) throws Exception {
+    JSONObject vendor = persistedVendor(null);
+    if (termId == null) {
+      update("UPDATE c_bpartner SET po_paymentterm_id = NULL WHERE c_bpartner_id = :id", ID,
+          vendor.getString(ID));
+    } else {
+      update("UPDATE c_bpartner SET po_paymentterm_id = :term WHERE c_bpartner_id = :id",
+          "term", termId, ID, vendor.getString(ID));
+    }
+    return vendor;
+  }
+
+  private static JSONObject proposalDocument(int days, LocalDate invoiceDate) throws Exception {
+    JSONObject header = termsHeader(null, invoiceDate).put("paymentTerms", JSONObject.NULL)
+        .put("proposedPaymentTerms", new JSONObject().put("name", days + " D\u00edas")
+            .put("days", days).put("scopeKey", CLIENT_ID + ":" + ORG_ID))
+        .put("dueDate", invoiceDate.plusDays(days).toString());
+    return new JSONObject().put("header", header);
+  }
+
+  /** The due date native Etendo gives {@code termId} for the date, with no vendor. */
+  private static String nativeDueOfTerm(String termId, LocalDate date) {
+    return String.valueOf(OBDal.getInstance().getSession().createNativeQuery(
+        "SELECT to_char(c_paymentduedate(NULL, 'N', pt.fixmonthday, pt.fixmonthday2,"
+            + " pt.fixmonthday3, pt.netdays, pt.fixmonthoffset, pt.netday, pt.isnextbusinessday,"
+            + " CAST(:date AS timestamp)), 'YYYY-MM-DD') FROM c_paymentterm pt"
+            + " WHERE pt.c_paymentterm_id = :id")
+        .setParameter("date", date.toString()).setParameter(ID, termId).uniqueResult());
+  }
+
+  // ---- D3: the identity of a term is its days
+
+  @Test
+  public void aFixedDayAMonthOffsetOrAnInstallmentTermNeverMatchesADueDate() throws Exception {
+    int days = unusedPaymentDays();
+    insertTermIn(CLIENT_ID, ORG_ID, marker + " fixed", days, true, true, 0);
+    insertTermIn(CLIENT_ID, ORG_ID, marker + " offset", days, true, false, 1);
+    insertInstallmentTerm(marker + " split", days);
+    IncomingDocument row = inboxRow();
+    JSONObject header = termsHeader(null, INVOICE_DATE);
+
+    InvoiceInboxPaymentTerms.Choice proposal = InvoiceInboxPaymentTerms.choiceForDue(header, row,
+        INVOICE_DATE, INVOICE_DATE.plusDays(days), true);
+
+    assertNull("none of the three is a simple term, so a new one is proposed", proposal.id());
+    assertEquals(Long.valueOf(days), proposal.days());
+    assertEquals(days + " D\u00edas", proposal.name());
+    assertNull(InvoiceInboxPaymentTerms.lookup(header, row, INVOICE_DATE,
+        InvoiceInboxPaymentTerms.SIMPLE_BY_DAYS, (long) days));
+    String simple = insertTermIn(CLIENT_ID, ORG_ID, marker + " simple", days, true, false, 0);
+    assertEquals("the simple term of those days is the one reused", simple,
+        InvoiceInboxPaymentTerms.choiceForDue(header, row, INVOICE_DATE,
+            INVOICE_DATE.plusDays(days), true).id());
+  }
+
+  // ---- D8: a vendor term with installments falls back to the default
+
+  @Test
+  public void aVendorTermWithInstallmentsFallsBackToTheClientsDefaultAndSaysSo() throws Exception {
+    int days = unusedPaymentDays();
+    String split = insertInstallmentTerm(marker + " split", days);
+    String fallback = insertTermIn(CLIENT_ID, ORG_ID, marker + " default", days + 1, true, false, 0);
+    onlyDefaultTerm(fallback);
+    JSONObject vendor = vendorWithTerm(split);
+    JSONObject document = new JSONObject().put("header", termsHeader(vendor.getString(ID),
+        INVOICE_DATE));
+
+    InvoiceInboxPaymentTerms.initialize(document, inboxRow());
+
+    JSONObject header = document.getJSONObject("header");
+    assertEquals(fallback, header.getJSONObject("paymentTerms").getString(ID));
+    assertEquals("supplierTermInstallments", header.getString("paymentNotice"));
+    assertEquals(nativeDueOfTerm(fallback, INVOICE_DATE), header.getString("dueDate"));
+  }
+
+  @Test
+  public void aUsableVendorTermComesBeforeTheClientsDefaultWithoutANotice() throws Exception {
+    int days = unusedPaymentDays();
+    String own = insertTermIn(CLIENT_ID, ORG_ID, marker + " own", days, true, false, 0);
+    onlyDefaultTerm(insertTermIn(CLIENT_ID, ORG_ID, marker + " default", days + 1, true, false, 0));
+    JSONObject vendor = vendorWithTerm(own);
+    JSONObject document = new JSONObject().put("header", termsHeader(vendor.getString(ID),
+        INVOICE_DATE));
+
+    InvoiceInboxPaymentTerms.initialize(document, inboxRow());
+
+    JSONObject header = document.getJSONObject("header");
+    assertEquals(own, header.getJSONObject("paymentTerms").getString(ID));
+    assertTrue(header.isNull("paymentNotice"));
+  }
+
+  // ---- D13 / D20: a term of the client outside the organization tree
+
+  @Test
+  public void aSimpleTermInASiblingOrganizationRefusesAnEditNamingTheTermAndItsOrganization()
+      throws Exception {
+    String sibling = siblingOrganization();
+    int active = unusedPaymentDays();
+    insertTermIn(CLIENT_ID, sibling, marker + " sib", active, true, false, 0);
+    int inactive = unusedPaymentDays();
+    insertTermIn(CLIENT_ID, sibling, marker + " sib off", inactive, false, false, 0);
+    JSONArray lines = new JSONArray()
+        .put(newLine("Sibling " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    String id = row("PENDING_REVIEW", document(newVendor(), lines, "SIB-1"), false);
+    String before = text("SELECT current_data FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id);
+
+    NeoResponse refused = changeDueDate(id, INVOICE_DATE.plusDays(active).toString());
+
+    assertEquals(refused.getBody().toString(), 422, refused.getHttpStatus());
+    JSONObject error = refused.getBody().getJSONObject("error");
+    assertEquals("payment_term_out_of_org", error.getString("code"));
+    assertEquals("dueDate", error.getString("field"));
+    assertEquals(marker + " sib", error.getString("termName"));
+    assertEquals(marker + " sibling", error.getString("orgName"));
+    assertEquals("an inactive term of the sibling counts too: it cannot be created again",
+        "payment_term_out_of_org", changeDueDate(id, INVOICE_DATE.plusDays(inactive).toString())
+            .getBody().getJSONObject("error").getString("code"));
+    assertEquals(before, text("SELECT current_data FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id));
+  }
+
+  @Test
+  public void aStoredProposalWhoseTermNowExistsInASiblingOrganizationIsDroppedWithTheRefusal()
+      throws Exception {
+    int days = unusedPaymentDays();
+    insertTermIn(CLIENT_ID, siblingOrganization(), marker + " sib", days, true, false, 0);
+    JSONObject document = proposalDocument(days, INVOICE_DATE);
+
+    InvoiceInboxPaymentTerms.refreshProposal(document, inboxRow());
+
+    JSONObject header = document.getJSONObject("header");
+    assertTrue("the review stops saying the term will be created",
+        header.isNull("proposedPaymentTerms"));
+    assertTrue(header.isNull("paymentTerms"));
+    JSONObject error = header.getJSONObject("paymentError");
+    assertEquals("payment_term_out_of_org", error.getString("code"));
+    assertEquals(marker + " sib", error.getString("termName"));
+    assertEquals(marker + " sibling", error.getString("orgName"));
+    assertEquals("the due date is left as it was", INVOICE_DATE.plusDays(days).toString(),
+        header.getString("dueDate"));
+  }
+
+  @Test
+  public void aTermInTheDocumentsTreeWinsOverASiblingsWhenAProposalIsRead() throws Exception {
+    int days = unusedPaymentDays();
+    insertTermIn(CLIENT_ID, siblingOrganization(), marker + " sib", days, true, false, 0);
+    String own = insertTermIn(CLIENT_ID, ORG_ID, marker + " own", days, true, false, 0);
+    JSONObject document = proposalDocument(days, INVOICE_DATE);
+
+    InvoiceInboxPaymentTerms.refreshProposal(document, inboxRow());
+
+    JSONObject header = document.getJSONObject("header");
+    assertEquals(own, header.getJSONObject("paymentTerms").getString(ID));
+    assertFalse(header.has("paymentError"));
+  }
+
+  // ---- D15: a term created by another document is picked up on read
+
+  @Test
+  public void aProposalSwitchesToTheTermAnotherDocumentCreatedMeanwhile() throws Exception {
+    int days = unusedPaymentDays();
+    IncomingDocument row = inboxRow();
+    JSONObject open = proposalDocument(days, INVOICE_DATE);
+    InvoiceInboxPaymentTerms.refreshProposal(open, row);
+    assertEquals("nobody created it yet: still a proposal", days,
+        open.getJSONObject("header").getJSONObject("proposedPaymentTerms").getInt("days"));
+
+    String created = insertTermIn(CLIENT_ID, ORG_ID, marker + " created", days, true, false, 0);
+    JSONObject document = proposalDocument(days, INVOICE_DATE);
+    InvoiceInboxPaymentTerms.refreshProposal(document, row);
+
+    JSONObject header = document.getJSONObject("header");
+    assertEquals(created, header.getJSONObject("paymentTerms").getString(ID));
+    assertTrue(header.isNull("proposedPaymentTerms"));
+    assertEquals(nativeDueOfTerm(created, INVOICE_DATE), header.getString("dueDate"));
+  }
+
+  @Test
+  public void aProposalStaysWhenOnlyAnInactiveTermOfThoseDaysExists() throws Exception {
+    int days = unusedPaymentDays();
+    insertTermIn(CLIENT_ID, ORG_ID, marker + " off", days, false, false, 0);
+    JSONObject document = proposalDocument(days, INVOICE_DATE);
+
+    InvoiceInboxPaymentTerms.refreshProposal(document, inboxRow());
+
+    JSONObject header = document.getJSONObject("header");
+    assertTrue(header.isNull("paymentTerms"));
+    assertEquals(days, header.getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertFalse(header.has("paymentError"));
+  }
+
+  // ---- D16: a supplier without a term shows what the purchase invoice header would show
+
+  @Test
+  public void aSupplierWithoutATermGetsTheClientsDefaultTermBeforeTheHeadersFirstComboOption()
+      throws Exception {
+    // named so that it sorts after every other term: the first combo option cannot be it
+    String latest = insertTermIn(CLIENT_ID, ORG_ID, "zzzz " + marker + " default",
+        unusedPaymentDays(), true, false, 0);
+    onlyDefaultTerm(latest);
+    JSONObject vendor = vendorWithTerm(null);
+    JSONObject document = new JSONObject().put("header", termsHeader(vendor.getString(ID),
+        INVOICE_DATE));
+
+    InvoiceInboxPaymentTerms.initialize(document, inboxRow());
+
+    assertEquals(latest, document.getJSONObject("header").getJSONObject("paymentTerms")
+        .getString(ID));
+  }
+
+  @Test
+  public void withoutADefaultTermTheHeaderDefaultsGiveATermOfTheClientInTheOrganizationTree()
+      throws Exception {
+    onlyDefaultTerm(null);
+
+    String id = InvoiceInboxHeaderTermDefault.termId(inboxRow());
+
+    assertNotNull("the header shows a first option for a client with terms", id);
+    assertEquals(1L, scalar("SELECT count(*) FROM c_paymentterm pt WHERE pt.c_paymentterm_id = '"
+        + id + "' AND pt.ad_client_id = '" + CLIENT_ID + "' AND ad_isorgincluded('" + ORG_ID
+        + "', pt.ad_org_id, pt.ad_client_id) <> -1"));
+  }
+
+  @Test
+  public void aHeaderDefaultOfAnotherClientOrOutsideTheTreeLeavesTheFieldEmptyAndAUsableOneIsTaken()
+      throws Exception {
+    onlyDefaultTerm(null);
+    JSONObject vendor = vendorWithTerm(null);
+    int days = unusedPaymentDays();
+    String ofAnotherClient = insertTermIn("0", "0", marker + " system", days, true, false, 0);
+    String ofASibling = insertTermIn(CLIENT_ID, siblingOrganization(), marker + " sib", days + 1,
+        true, false, 0);
+    String usable = insertTermIn(CLIENT_ID, ORG_ID, marker + " usable", days + 2, true, false, 0);
+    IncomingDocument row = inboxRow();
+
+    for (String headerDefault : new String[] { ofAnotherClient, ofASibling, usable }) {
+      JSONObject document = new JSONObject().put("header", termsHeader(vendor.getString(ID),
+          INVOICE_DATE));
+      try (MockedStatic<InvoiceInboxHeaderTermDefault> defaults =
+          Mockito.mockStatic(InvoiceInboxHeaderTermDefault.class)) {
+        defaults.when(() -> InvoiceInboxHeaderTermDefault.termId(any())).thenReturn(headerDefault);
+
+        InvoiceInboxPaymentTerms.initialize(document, row);
+      }
+
+      JSONObject header = document.getJSONObject("header");
+      if (headerDefault.equals(usable)) {
+        assertEquals(usable, header.getJSONObject("paymentTerms").getString(ID));
+      } else {
+        assertTrue(headerDefault, header.isNull("paymentTerms"));
+        assertTrue(headerDefault, header.isNull("proposedPaymentTerms"));
+        assertTrue(headerDefault, header.isNull("dueDate"));
+      }
+    }
+  }
+
+  // ---- D7: a vendor with fixed purchase pay days
+
+  @Test
+  public void aVendorWithFixedPayDaysRefusesADueDateItsTermCannotProduceAndAcceptsOneItCan()
+      throws Exception {
+    JSONObject vendor = persistedVendor(null);
+    update("UPDATE c_bpartner SET po_fixmonthday = 15 WHERE c_bpartner_id = :id", ID,
+        vendor.getString(ID));
+    JSONArray lines = new JSONArray()
+        .put(newLine("Fixed days " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    String id = row("PENDING_REVIEW", document(vendor, lines, "FIX-1"), false);
+    String before = text("SELECT current_data FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id);
+
+    // 2026-11-02 + 8 days is the 10th: the vendor pays on the 15th, which is a Sunday, so Monday 16
+    NeoResponse refused = changeDueDate(id, "2026-11-10");
+
+    assertEquals(refused.getBody().toString(), 422, refused.getHttpStatus());
+    assertEquals("due_date_unreachable",
+        refused.getBody().getJSONObject("error").getString("code"));
+    assertEquals("dueDate", refused.getBody().getJSONObject("error").getString("field"));
+    assertTrue(refused.getBody().toString(), refused.getBody().toString().contains("2026-11-10")
+        && refused.getBody().toString().contains("2026-11-16"));
+    assertEquals(before, text("SELECT current_data FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id));
+
+    // 2026-11-02 + 43 days is 2026-12-15, a Tuesday: exactly the vendor's pay day
+    NeoResponse accepted = changeDueDate(id, "2026-12-15");
+
+    assertEquals(accepted.getBody().toString(), 200, accepted.getHttpStatus());
+    JSONObject stored = new JSONObject(text("SELECT current_data FROM etgo_incoming_document"
+        + " WHERE etgo_incoming_document_id = :id", id));
+    assertEquals("2026-12-15", stored.getJSONObject("header").getString("dueDate"));
+  }
+
+  // ---- D17: a due date typed on a weekend
+
+  @Test
+  public void aTypedSaturdayOrSundayDueDateShowsTheNativeMondayAndFlagsTheShift() throws Exception {
+    int days = unusedPaymentDays();
+    LocalDate saturday = LocalDate.of(2026, 11, 7);
+    LocalDate sunday = LocalDate.of(2026, 11, 8);
+    LocalDate monday = LocalDate.of(2026, 11, 9);
+    for (LocalDate typed : new LocalDate[] { saturday, sunday }) {
+      JSONArray lines = new JSONArray()
+          .put(newLine("Weekend " + marker + typed, "1", "10.00", null, IVA_21, "21", "D"));
+      JSONObject document = document(newVendor(), lines, "WK-" + typed);
+      document.getJSONObject("header").put("invoiceDate", typed.minusDays(days).toString());
+      String id = row("PENDING_REVIEW", document, false);
+
+      NeoResponse response = changeDueDate(id, typed.toString());
+
+      assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+      JSONObject header = new JSONObject(text("SELECT current_data FROM etgo_incoming_document"
+          + " WHERE etgo_incoming_document_id = :id", id)).getJSONObject("header");
+      assertEquals(typed.toString(), header.getString("requestedDueDate"));
+      assertEquals(monday.toString(), header.getString("dueDate"));
+      assertTrue(typed.toString(), header.getBoolean("dueDateShifted"));
+      assertEquals(days, header.getJSONObject("proposedPaymentTerms").getInt("days"));
+    }
+  }
+
+  @Test
+  public void aTypedBusinessDayDueDateIsNotFlaggedAsShifted() throws Exception {
+    int days = unusedPaymentDays();
+    LocalDate friday = LocalDate.of(2026, 11, 6);
+    JSONArray lines = new JSONArray()
+        .put(newLine("Friday " + marker, "1", "10.00", null, IVA_21, "21", "D"));
+    JSONObject document = document(newVendor(), lines, "WK-FRI");
+    document.getJSONObject("header").put("invoiceDate", friday.minusDays(days).toString());
+    String id = row("PENDING_REVIEW", document, false);
+
+    assertEquals(200, changeDueDate(id, friday.toString()).getHttpStatus());
+
+    JSONObject header = new JSONObject(text("SELECT current_data FROM etgo_incoming_document"
+        + " WHERE etgo_incoming_document_id = :id", id)).getJSONObject("header");
+    assertEquals(friday.toString(), header.getString("dueDate"));
+    assertFalse(header.getBoolean("dueDateShifted"));
   }
 
   // ---------------------------------------------------------------- helpers
@@ -807,14 +1440,46 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
   private JSONObject document(JSONObject vendor, JSONArray lines, String number)
       throws Exception {
     BigDecimal total = InvoiceInboxTotals.totals(lines, 2).total();
-    return new JSONObject().put("version", 1).put("lines", lines).put("notices", new JSONArray())
-        .put("header", new JSONObject().put("vendor", vendor)
+    JSONObject document = new JSONObject().put("version", 1).put("lines", lines)
+        .put("notices", new JSONArray()).put("header", new JSONObject().put("vendor", vendor)
             .put("receiver", new JSONObject().put("check", "match"))
             .put("duplicate", new JSONObject().put("state", "none")
                 .put("inbox", new JSONArray()).put("invoices", new JSONArray()))
             .put("currencyId", EUR).put("documentNo", number).put("invoiceDate", "2026-11-02")
             .put("totalAmount", total).put("totalSource", "printed"))
         .put("validation", new JSONObject().put("valid", true).put("missing", new JSONArray()));
+    putPaymentProposal(document.getJSONObject("header"), 1);
+    return document;
+  }
+
+  private static void putPaymentProposal(JSONObject header, int days) throws Exception {
+    header.put("paymentTerms", JSONObject.NULL)
+        .put("proposedPaymentTerms", new JSONObject().put("name", days + " Días").put("days", days))
+        .put("dueDate", nativeDue(header.getString("invoiceDate"), days));
+  }
+
+  /** The due date native Etendo gives a new simple days term (next business day on). */
+  private static String nativeDue(String invoiceDate, int days) {
+    return plain("SELECT to_char(c_paymentduedate(NULL, 'N', NULL, NULL, NULL, " + days
+        + ", 0, '%', 'Y', CAST('" + invoiceDate + "' AS timestamp)), 'YYYY-MM-DD')");
+  }
+
+  /** A term inserted in the test transaction (rolled back with it). */
+  private static String insertTerm(String name, int days, boolean active, boolean fixedDay) {
+    String id = plain("SELECT get_uuid()");
+    OBDal.getInstance().getSession().createNativeQuery(
+        "INSERT INTO c_paymentterm (c_paymentterm_id, ad_client_id, ad_org_id, isactive, createdby,"
+            + " updatedby, name, isduefixed, fixmonthday, netdays, fixmonthoffset, value, isvalid,"
+            + " isnextbusinessday) VALUES ('" + id + "', '" + CLIENT_ID + "', '" + ORG_ID + "', '"
+            + (active ? "Y" : "N") + "', '" + USER_ID + "', '" + USER_ID + "', '" + name + "', '"
+            + (fixedDay ? "Y" : "N") + "', " + (fixedDay ? "5" : "NULL") + ", " + days + ", 0, '"
+            + name + "', 'Y', 'Y')").executeUpdate();
+    return id;
+  }
+
+  private static int unusedPaymentDays() {
+    return (int) scalar("SELECT min(day) FROM generate_series(151, 365) AS candidates(day) "
+        + "WHERE NOT EXISTS (SELECT 1 FROM c_paymentterm WHERE netdays = day)");
   }
 
   /** A System tax of purchases, in the given document-amount mode, inserted in the test transaction. */
@@ -897,6 +1562,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
         "SELECT (SELECT count(*) FROM c_invoice) || '/' || (SELECT count(*) FROM c_bpartner)"
             + " || '/' || (SELECT count(*) FROM c_bpartner_location)"
             + " || '/' || (SELECT count(*) FROM m_product) || '/' || (SELECT count(*) FROM c_file)"
+            + " || '/' || (SELECT count(*) FROM c_paymentterm)"
             + " || '/' || (SELECT string_agg(name || '=' || currentnext, ',' ORDER BY name)"
             + " FROM ad_sequence WHERE name IN ('DocumentNo_M_Product', 'BusinessPartner-EM_Etgo_Identifier', 'AP Invoice')"
             + " AND ad_client_id = '" + CLIENT_ID + "')"

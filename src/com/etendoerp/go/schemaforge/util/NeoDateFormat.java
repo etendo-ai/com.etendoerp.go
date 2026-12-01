@@ -265,6 +265,27 @@ public final class NeoDateFormat {
   }
 
   /**
+   * A calendar date in the instance's UI pattern ({@link #getUiDatePattern()}), for a text a
+   * person reads on the server side (e.g. a note written into a document description).
+   *
+   * @param date the date, may be {@code null}
+   * @return the formatted date; the ISO form when the configured pattern is unusable; empty for
+   *     {@code null}
+   */
+  public static String formatUiDate(LocalDate date) {
+    if (date == null) {
+      return "";
+    }
+    String pattern = getUiDatePattern();
+    try {
+      return DateTimeFormatter.ofPattern(pattern).format(date);
+    } catch (IllegalArgumentException | java.time.DateTimeException e) {
+      log.warn("Unusable dateFormat.java pattern '{}': {}", pattern, e.getMessage());
+      return date.toString();
+    }
+  }
+
+  /**
    * Whether {@code value} is already in the canonical form for its property kind.
    *
    * <p>Cheap enough to call before {@link #toCanonical} so callers can skip logging and
