@@ -6036,7 +6036,12 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
 - `windowName` is the name of the spec's `AD_Window` in the **language of the token's user**
   (`OBContext` language), the same name the user sees in the app; the base name when no translation
   exists. It never falls back to the process name (`McpToolTitles.windowNameForSpec`). The key is
-  omitted when the spec has no window or the lookup fails.
+  omitted when the spec has no window or the lookup fails. **Exception (ETP-6365):** when the
+  customization of the spec's header (level 0) entity declares another name
+  (`NeoHandler#windowDisplayName`, empty by default) that name wins, here and in the
+  `windowName` of the `etendo://specs` resources. `conversion-rates` uses it: "Conversión de
+  divisas" / "Currency Conversion" while `currency-conversion-v2` is on (as the SPA names it), the
+  AD name ("Rangos de conversión") while it is off.
 - `windowUrl` is `{app base URL}/{spec name}` (`McpRecordUrls.buildWindowUrl`): the spec name is
   the app's window segment. It is omitted when no app base URL is configured. A `routeOnly` or
   hidden spec still gets the link the record links use.
@@ -8020,7 +8025,12 @@ same list (`HeaderCurrencySelector`), so `etendo_selectors` and a currency named
 `{"error":{"status":422,"code":"exchange_rate_missing"|"exchange_rate_empty"|"exchange_rate_missing_on_complete","message":<translated text>,"messageKeys":[…],"messageParams":{…}}}`.
 Save: `messageKeys: ["ETGO_ExchangeRateMissingOnSave", <ETGO_RateRefDate*>]`, `messageParams:
 {orgCurrency, documentCurrency, date: "yyyy-MM-dd", dateField: "orderDate"|"accountingDate",
-referenceDate: <ETGO_RateRefDate*>}`. Empty rate with an existing range: `messageKeys:
+referenceDate: <ETGO_RateRefDate*>, manualRates: true|false}`. `manualRates` (ETP-6365) is the
+`currency-conversion-v2` flag of the request user: on, the text ends "…o agregue la tasa de conversión
+en Sistema → Configuración → Conversión de divisas."; off, the user cannot add rates, so the text is
+`ETGO_ExchangeRateMissingOnSaveNoManual` ("…Indique la Tasa de cambio en el documento.", no window
+named) while the identity stays `ETGO_ExchangeRateMissingOnSave`. The non-batch save warning
+(`DocumentCurrencyRate`) uses the same text. Empty rate with an existing range: `messageKeys:
 ["ETGO_ExchangeRateEmptyOnSave"]`, `messageParams: {orgCurrency, documentCurrency}` (the SPA has no
 composer for it and shows the backend's translated prose). Completion: `messageKeys: ["ETGO_ExchangeRateMissingOnComplete"]`,
 `messageParams: {orgCurrency, documentCurrency}`. The date in the prose is `dd/MM/yyyy` in every language (the story's acceptance text). The text never names a property or a key.
@@ -10947,7 +10957,7 @@ for `InvalidRate`, `validFromDate` for `InvalidValidFrom`/`FutureStart`/`Overlap
 | `ETGO_ConvRateCurrencyNoRates` | 409 | `createManualRate` (or preview `mode: newRate`) for a currency without rates — "CHF todavía no tiene tasas. Use Nueva divisa para darla de alta con su primera tasa." Also `error.hint` / `errorHint` (`ETGO_ConvRateCurrencyNoRatesHint`): "CHF todavía no tiene tasas: dala de alta con su primera tasa mediante la acción createManualCurrency (mismos parámetros). …" |
 | `ETGO_ConvRateUseActions` | 405 | a generic create or update reached the customization (only if the flags were opened again) |
 | `ETGO_ConvRateFutureStart` | 400 | start later than the server's current minute — "La fecha y hora de inicio no puede ser posterior al momento actual." |
-| `ETGO_ConvRateOverlap` | 409 | the new range falls inside a closed range, or does not start after the start of the range in force — "Ya existe una tasa de conversión para EUR → CHF en las fechas indicadas (01/11/2026 09:00 – 18/11/2026 14:29). Elija una fecha de inicio posterior al 18/11/2026 14:30. Las horas están en la zona horaria del servidor (UTC)." `{2}`–`{3}` is the colliding range (`dd/MM/yyyy HH:mm` in every language; an open end reads "sin fecha de fin" / "no end date", key `ETGO_ConvRateNoEndDate`); `{4}` is the start of the pair's open range, or, with none, the latest end of the colliding ranges; `{5}` is the server's zone id, the zone of `{2}`–`{4}` (QA CP-13: the text alone read as the viewer's time). The same instants travel structured in `error.details` (and `errorDetails` of `previewManualRate`): `{conflictFrom, conflictTo (null when open), conflictOpen, suggestedFrom, timeZone}`, server wall clock `yyyy-MM-dd'T'HH:mm:ss` — the SPA words the message itself from them, in the browser's zone. Also the translation of core's 20504 (the ranges are read again after the rollback to fill the dates) |
+| `ETGO_ConvRateOverlap` | 409 | the new range falls inside a closed range, or does not start after the start of the range in force — "Ya existe una tasa de conversión para EUR → CHF en las fechas indicadas (01/11/2026 09:00 – 18/11/2026 14:29). Elija una fecha de inicio a partir del 18/11/2026 14:31. Las horas están en la zona horaria del servidor (UTC)." `{2}`–`{3}` is the colliding range (`dd/MM/yyyy HH:mm` in every language; an open end reads "sin fecha de fin" / "no end date", key `ETGO_ConvRateNoEndDate`); `{4}` is the **earliest valid start** (QA pass 3; it used to be the bound itself, which the create refuses again): one minute after the start of the pair's open range, or, with none, the first minute after the latest end of the colliding ranges (`ConversionRateRules.suggestedStart`) — the text says "a partir del" / "on or after"; `{5}` is the server's zone id, the zone of `{2}`–`{4}` (QA CP-13: the text alone read as the viewer's time). The same instants travel structured in `error.details` (and `errorDetails` of `previewManualRate`): `{conflictFrom, conflictTo (null when open), conflictOpen, suggestedFrom, timeZone}`, server wall clock `yyyy-MM-dd'T'HH:mm:ss` — the SPA words the message itself from them, in the browser's zone. Also the translation of core's 20504 (the ranges are read again after the rollback to fill the dates) |
 | `ETGO_ConvRateSyncedLocked` | 409 | update/delete of a downloaded row — the tenant's own or a System (`0`) one, where the downloader writes (also the translation of `SMFCR_CannotDeleteSyncedRate`) |
 | `ETGO_ConvRateNoOrgCurrency` | 422 | the organization has no currency |
 
