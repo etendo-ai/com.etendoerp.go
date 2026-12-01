@@ -509,8 +509,6 @@ names that the import step processes. Key entries and their rationale:
 
 | Table | Reason |
 |-------|--------|
-| `C_BP_TAXCATEGORY` | Referenced by `C_TAX`; must be imported before tax records |
-| `C_TAX` / `C_TAXCATEGORY` | VAT rates required for invoicing |
 | `C_DOCTYPE` | Document types (invoice, order, etc.) — base names are always **English** |
 | `C_DOCTYPE_TRL` | Document-type translations. Added in ETP-5079: without it a tenant got 49 doc types and **zero** translations, so every document type rendered with its English base name whatever the user's language |
 | `C_PAYMENTTERM` | Payment terms required for invoicing |
@@ -521,6 +519,19 @@ A table that is NOT on this list never reaches a tenant, however much its XML
 file contains — `C_BPARTNER`, for instance, is absent, so onboarding creates no
 sample business partners at all. Editing an XML for a non-listed table changes
 nothing for a new tenant.
+
+**Tax tables are System data, not tenant data.** `C_TAX`, `C_TAXCATEGORY` and
+`C_BP_TAXCATEGORY` (the supplier/customer tax categories that select the
+withholding variants) are NOT on the list: they ship at `ad_client_id = '0'` in
+the `Spanish_Fiscal_Taxes_Go` dataset of `com.etendoerp.go.localization.es.data`
+and every tenant shares them. `C_BP_TAXCATEGORY` was imported per client until
+ETP-4177 moved the taxes to System; a System tax cannot reference a per-client
+category, so the link was lost and `C_GETTAX` proposed a `-24%R` withholding
+variant to every vendor without a category. ETP-6428 moved the 23 categories to
+System (which needs `C_BP_TaxCategory` at access level System/Client, set by the
+`com.etendoerp.go.template` config script), stopped the per-client import, and
+ships the corrective twin `R59-bp-taxcategory-*` in `etendo_schema_forge` for
+tenants created before it.
 
 **Dataset content corrected by ETP-5079.** The bundled data now ships: price
 lists named "Tarifa de venta/compra principal", both shipping `ISDEFAULT='Y'`

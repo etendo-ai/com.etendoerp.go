@@ -1159,7 +1159,7 @@ class McpToolRouterRouteTest {
       args.put("spec", spec.getName());
       try (MockedStatic<McpToolTitles> titles = mockStatic(McpToolTitles.class);
           MockedStatic<McpRecordUrls> urls = mockStatic(McpRecordUrls.class)) {
-        titles.when(() -> McpToolTitles.windowNameForSpec(spec)).thenReturn(windowName);
+        titles.when(() -> McpToolTitles.windowNameForSpec(eq(spec), any())).thenReturn(windowName);
         urls.when(() -> McpRecordUrls.buildWindowUrl(spec.getName())).thenReturn(windowUrl);
         JSONObject result = router.route("etendo_discover", args, READ_SCOPES);
         assertFalse(result.has("isError"), result.toString());
