@@ -1071,7 +1071,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     JSONArray lines = new JSONArray()
         .put(newLine("Sibling " + marker, "1", "10.00", null, IVA_21, "21", "D"));
     String id = row("PENDING_REVIEW", document(newVendor(), lines, "SIB-1"), false);
-    String before = text("SELECT current_data FROM etgo_incoming_document WHERE"
+    String dataBefore = text("SELECT current_data FROM etgo_incoming_document WHERE"
         + " etgo_incoming_document_id = :id", id);
 
     NeoResponse refused = changeDueDate(id, INVOICE_DATE.plusDays(active).toString());
@@ -1085,7 +1085,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     assertEquals("an inactive term of the sibling counts too: it cannot be created again",
         "payment_term_out_of_org", changeDueDate(id, INVOICE_DATE.plusDays(inactive).toString())
             .getBody().getJSONObject("error").getString("code"));
-    assertEquals(before, text("SELECT current_data FROM etgo_incoming_document WHERE"
+    assertEquals(dataBefore, text("SELECT current_data FROM etgo_incoming_document WHERE"
         + " etgo_incoming_document_id = :id", id));
   }
 
@@ -1235,7 +1235,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     JSONArray lines = new JSONArray()
         .put(newLine("Fixed days " + marker, "1", "10.00", null, IVA_21, "21", "D"));
     String id = row("PENDING_REVIEW", document(vendor, lines, "FIX-1"), false);
-    String before = text("SELECT current_data FROM etgo_incoming_document WHERE"
+    String dataBefore = text("SELECT current_data FROM etgo_incoming_document WHERE"
         + " etgo_incoming_document_id = :id", id);
 
     // 2026-11-02 + 8 days is the 10th: the vendor pays on the 15th, which is a Sunday, so Monday 16
@@ -1247,7 +1247,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     assertEquals("dueDate", refused.getBody().getJSONObject("error").getString("field"));
     assertTrue(refused.getBody().toString(), refused.getBody().toString().contains("2026-11-10")
         && refused.getBody().toString().contains("2026-11-16"));
-    assertEquals(before, text("SELECT current_data FROM etgo_incoming_document WHERE"
+    assertEquals(dataBefore, text("SELECT current_data FROM etgo_incoming_document WHERE"
         + " etgo_incoming_document_id = :id", id));
 
     // 2026-11-02 + 43 days is 2026-12-15, a Tuesday: exactly the vendor's pay day

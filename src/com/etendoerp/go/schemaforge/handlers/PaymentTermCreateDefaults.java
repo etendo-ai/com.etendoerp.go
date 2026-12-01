@@ -121,12 +121,20 @@ public final class PaymentTermCreateDefaults {
    * The {@code nextBusinessDay} a days-only create derives: on, except for the zero-day
    * {@code Inmediato} term. Public so a caller that must predict the due date of the term a create
    * would produce (the invoice inbox) reads the same default the create applies.
+   *
+   * @param days the term's payment days
+   * @return whether the create turns {@code nextBusinessDay} on
    */
   public static boolean defaultNextBusinessDay(long days) {
     return days != 0;
   }
 
-  /** {@code "N Días"}, {@code "1 Día"}, or {@code "Inmediato"} for zero — the seed's naming. */
+  /**
+   * {@code "N Días"}, {@code "1 Día"}, or {@code "Inmediato"} for zero — the seed's naming.
+   *
+   * @param days the term's payment days
+   * @return the derived term name
+   */
   public static String deriveName(long days) {
     if (days == 0) {
       return IMMEDIATE_NAME;

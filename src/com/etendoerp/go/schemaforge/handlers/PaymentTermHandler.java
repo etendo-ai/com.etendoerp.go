@@ -420,6 +420,12 @@ public class PaymentTermHandler extends AbstractNeoHandler {
         || fixedDueDate != Boolean.TRUE.equals(stored.isFixedDueDate());
   }
 
+  /**
+   * True when the days value lies within the accepted payment-term range.
+   *
+   * @param days the payment days to check
+   * @return whether {@code days} is within the minimum and maximum bounds
+   */
   public static boolean isInRange(long days) {
     return days >= MIN_DAYS && days <= MAX_DAYS;
   }

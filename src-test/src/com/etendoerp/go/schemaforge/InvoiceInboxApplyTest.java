@@ -3249,17 +3249,17 @@ class InvoiceInboxApplyTest {
 
     apply("{op:'setHeader',paymentTermId:'PT1'}");
 
-    int lookups = 0;
+    int lookupCount = 0;
     for (int i = 0; i < executed.size(); i++) {
       if (executed.get(i).contains("from c_paymentterm pt")) {
-        lookups++;
+        lookupCount++;
         assertTrue(executed.get(i).contains("pt.ad_client_id = ?"));
         assertTrue(executed.get(i).contains("ad_isorgincluded(?, pt.ad_org_id, pt.ad_client_id) <> -1"));
         assertEquals("CLIENT-1", bindings.get(i).get(3));
         assertEquals(READABLE_ORG, bindings.get(i).get(4));
       }
     }
-    assertTrue(lookups > 0);
+    assertTrue(lookupCount > 0);
   }
 
   /** A connection whose statements are the mocked database's, recording their SQL and bindings. */
