@@ -38,6 +38,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.invoice.InvoiceTax;
@@ -102,6 +103,13 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   static final String MSG_LOCKED = "ETGO_PurchaseInvoiceTaxLocked";
   static final String MSG_AUTOMATIC = "ETGO_PurchaseInvoiceTaxAutomatic";
   static final String MSG_DUA_REQUIRED = "ETGO_PurchaseInvoiceTaxDuaRequired";
+  /** Hints-catalog keys (neo_hints_{es,en}.properties, no AD_MESSAGE). */
+  static final String MSG_TAX_REQUIRED = "purchaseInvoiceTaxRequired";
+  static final String MSG_TAX_REQUIRED_HINT = "purchaseInvoiceTaxRequiredHint";
+  static final String MSG_NO_INVOICE = "purchaseInvoiceTaxNoInvoice";
+  static final String MSG_UNKNOWN_INVOICE = "purchaseInvoiceTaxUnknownInvoice";
+  static final String FIELD_LINE_NO = InvoiceTax.PROPERTY_LINENO;
+  private static final long LINE_STEP = 10L;
 
   static final String ERROR_VALIDATION = "validation_error";
 
@@ -215,10 +223,12 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     InvoiceTax existing = create ? null : readTax(context.getRecordId());
     Invoice invoice = targetInvoice(create, body, existing);
     if (invoice == null) {
-      // A create answers its own missing / unknown parent: the default create of a tax line
-      // without its invoice fails deep in the callouts with a 500. An unknown and an invisible
-      // invoice read the same (null), so the 404 reveals nothing. Updates and deletes of an
-      // unknown or invisible row are left to the default CRUD path (404).
+      // A create answers a missing parent itself: the default create of a tax line without its
+      // invoice fails deep in the callouts with a 500. An unknown or foreign invoice never gets
+      // here on REST, /batch or MCP: the write preflight (NeoReferenceOwnership) refuses it first
+      // with 400 unknown_reference, query parentId included. The same 400 is kept below as a
+      // defensive answer for a caller that skips the preflight. Updates and deletes of an unknown
+      // or invisible row are left to the default CRUD path (404).
       return create ? missingParent(parentInvoiceId(body)) : null;
     }
     OBContext.setAdminMode(true);
@@ -262,13 +272,15 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     return request == null ? null : StringUtils.trimToNull(request.getParameter(FIELD_PARENT_ID));
   }
 
-  /** 400 when a create names no invoice at all, 404 when it names one the caller cannot read. */
+  /**
+   * 400 for a create without a readable invoice: none named at all, or (defensive only — the write
+   * preflight answers it first with {@code unknown_reference}) one the caller cannot read. Never a
+   * 404, so both paths answer the same status. Text in the request language (hints catalog).
+   */
   private static NeoResponse missingParent(String parentId) {
-    return parentId == null
-        ? NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "A tax line needs its invoice: "
-            + "send parentId (the purchase invoice id) in the body or the query string.")
-        : NeoResponse.error(HttpServletResponse.SC_NOT_FOUND,
-            "Purchase invoice not found: " + parentId);
+    return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, parentId == null
+        ? NeoMessageText.text(MSG_NO_INVOICE)
+        : NeoMessageText.text(MSG_UNKNOWN_INVOICE, new Object[] { parentId }));
   }
 
   private static boolean isUpdate(String method) {
@@ -354,7 +366,45 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
         defaults.remove(key);
       }
     }
+    proposeNextLineNo(defaults, defaultsParentId(context));
     return previous;
+  }
+
+  /**
+   * The generic {@code lineNo} default ignores the invoice's existing tax lines (it proposed 10 on
+   * an invoice with lines 10 and 20). Replaced by max(line) + 10 over the invoice's
+   * {@code C_InvoiceTax} rows, automatic ones included — the SPA's own {@code nextTaxLineNo} and
+   * Classic's {@code MAX(LINE)+10}. Read with the caller's access; left as it is without a parent
+   * or when the read fails. Keeps the type the default came with (text or number).
+   */
+  static void proposeNextLineNo(JSONObject defaults, String invoiceId) {
+    if (invoiceId == null) {
+      return;
+    }
+    try {
+      Long max = maxTaxLineNo(invoiceId);
+      long next = (max == null ? 0L : max) + LINE_STEP;
+      Object current = defaults.opt(FIELD_LINE_NO);
+      defaults.put(FIELD_LINE_NO, current instanceof String ? String.valueOf(next) : next);
+    } catch (JSONException | RuntimeException e) {
+      // the generic default stands
+    }
+  }
+
+  /** The highest {@code Line} of the invoice's tax lines, or {@code null} when it has none. */
+  static Long maxTaxLineNo(String invoiceId) {
+    OBQuery<InvoiceTax> lines = OBDal.getInstance().createQuery(InvoiceTax.class,
+        "as t where t.invoice.id = :invoiceId and t.lineNo is not null order by t.lineNo desc");
+    lines.setNamedParameter("invoiceId", invoiceId);
+    lines.setMaxResult(1);
+    InvoiceTax last = lines.uniqueResult();
+    return last == null ? null : last.getLineNo();
+  }
+
+  /** The invoice a DEFAULTS request is for: {@code parentId} of its query (REST and MCP alike). */
+  private static String defaultsParentId(NeoContext context) {
+    Map<String, String> query = context.getQueryParams();
+    return query == null ? null : StringUtils.trimToNull(query.get(FIELD_PARENT_ID));
   }
 
   private static List<String> keysOf(JSONObject json) {
@@ -401,8 +451,7 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     JSONObject error = new JSONObject()
         .put(NeoCrudHandler.KEY_STATUS, HTTP_UNPROCESSABLE)
         .put(NeoCrudHandler.KEY_ERROR, ERROR_VALIDATION)
-        .put(NeoCrudHandler.KEY_DETAIL, "Field '" + FIELD_TAX + "' is required on a tax line: "
-            + "send an import tax ('import' in its name). The server does not default it.")
+        .put(NeoCrudHandler.KEY_DETAIL, NeoMessageText.text(MSG_TAX_REQUIRED))
         .put(NeoCrudHandler.KEY_FIELD, FIELD_TAX)
         .put("missingFields", new JSONArray().put(new JSONObject().put("name", FIELD_TAX)
             .put("type", "foreignKey").put("hasSelector", true)));
@@ -413,9 +462,9 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     if (listed) {
       error.put(NeoInvalidReferenceResponse.KEY_OPTIONS, options);
     }
-    error.put(NeoCrudHandler.KEY_HINT, "Send tax with one of the import taxes the selector of '"
-        + FIELD_TAX + "' returns (etendo_selectors on this entity)"
-        + (listed ? "; 'options' lists the first ones." : "."));
+    String hint = NeoMessageText.text(MSG_TAX_REQUIRED_HINT);
+    error.put(NeoCrudHandler.KEY_HINT, listed
+        ? NeoReferenceSelectorValidation.withOptionsSentence(hint, FIELD_TAX) : hint);
     return NeoResponse.error(HTTP_UNPROCESSABLE, error);
   }
 

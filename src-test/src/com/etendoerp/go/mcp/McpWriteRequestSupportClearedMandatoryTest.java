@@ -339,7 +339,8 @@ class McpWriteRequestSupportClearedMandatoryTest {
     JSONArray options = new JSONArray()
         .put(new JSONObject().put("id", "tax-imp").put("label", "Importaciones 21%"));
     try (MockedStatic<com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation> validation =
-        mockStatic(com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation.class)) {
+        mockStatic(com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
       validation.when(() -> com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation
           .customizedOptions(any(), org.mockito.ArgumentMatchers.eq("tax"), any()))
           .thenReturn(options);
@@ -381,5 +382,42 @@ class McpWriteRequestSupportClearedMandatoryTest {
         .contains("attachCustomizedOptions(errorObj"));
     assertTrue(McpSourceScanner.methodBody(source, "handleUpdate")
         .contains("attachCustomizedOptions(clearedError"));
+  }
+  /**
+   * QA: the appended sentence ran into the generic hint ("…for foreignKey fields 'options' lists…")
+   * and stayed English under an es_ES request. It is joined with a sentence break and follows the
+   * request language.
+   */
+  @Test
+  @DisplayName("the options sentence is joined with a break and follows the request language")
+  void theOptionsSentenceIsJoinedAndLocalized() throws Exception {
+    JSONArray options = new JSONArray().put(new JSONObject().put("id", "tax-imp").put("label", "x"));
+    try (MockedStatic<com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation> validation =
+        mockStatic(com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS);
+        MockedStatic<com.etendoerp.go.schemaforge.util.NeoLanguage> language =
+            mockStatic(com.etendoerp.go.schemaforge.util.NeoLanguage.class)) {
+      validation.when(() -> com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation
+          .customizedOptions(any(), any(), any())).thenReturn(options);
+      language.when(com.etendoerp.go.schemaforge.util.NeoLanguage::requestCode).thenReturn("en_US");
+      JSONObject create = missingTax("Provide these fields in the request, or use etendo_selectors "
+          + "to find valid values for foreignKey fields");
+      McpWriteRequestSupport.attachCustomizedOptions(create, sfEntity, new JSONObject(), null);
+
+      language.when(com.etendoerp.go.schemaforge.util.NeoLanguage::requestCode).thenReturn("es_ES");
+      JSONObject update = missingTax("Envía un valor.");
+      McpWriteRequestSupport.attachCustomizedOptions(update, sfEntity, new JSONObject(), null);
+
+      assertEquals("Provide these fields in the request, or use etendo_selectors to find valid "
+          + "values for foreignKey fields. 'options' lists the first values the selector of 'tax' "
+          + "offers.", create.getString("hint"));
+      assertEquals("Envía un valor. 'options' enumera los primeros valores que ofrece el selector "
+          + "de 'tax'.", update.getString("hint"));
+    }
+  }
+
+  private static JSONObject missingTax(String hint) throws Exception {
+    return new JSONObject().put("hint", hint)
+        .put("missingFields", new JSONArray().put(new JSONObject().put("name", "tax")));
   }
 }

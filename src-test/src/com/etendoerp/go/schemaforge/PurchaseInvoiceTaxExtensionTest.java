@@ -609,7 +609,7 @@ public class PurchaseInvoiceTaxExtensionTest {
     JSONArray options = new JSONArray()
         .put(new JSONObject().put("id", IMPORT_TAX_ID).put("label", "Importaciones 21%"));
     try (MockedStatic<NeoReferenceSelectorValidation> validation = mockStatic(
-        NeoReferenceSelectorValidation.class)) {
+        NeoReferenceSelectorValidation.class, Mockito.CALLS_REAL_METHODS)) {
       validation.when(() -> NeoReferenceSelectorValidation.customizedOptions(any(),
           eq(PurchaseInvoiceTaxExtension.FIELD_TAX), any())).thenReturn(options);
 
@@ -622,6 +622,10 @@ public class PurchaseInvoiceTaxExtensionTest {
       assertEquals(IMPORT_TAX_ID, error.getJSONArray(NeoInvalidReferenceResponse.KEY_OPTIONS)
           .getJSONObject(0).getString("id"));
       assertTrue(error.getString("hint").contains("'options'"));
+      assertEquals("Send tax with one of the import taxes the selector of 'tax' returns "
+          + "(etendo_selectors on this entity). 'options' lists the first values the selector of "
+          + "'tax' offers.", error.getString("hint"));
+      assertTrue(error.getString("detail").startsWith("Field 'tax' is required on a tax line"));
     }
   }
 
@@ -695,14 +699,25 @@ public class PurchaseInvoiceTaxExtensionTest {
     assertEquals(INVOICE_ID, body.getString(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID));
   }
 
+  /**
+   * A create without a readable invoice is 400 on both branches. An unknown or foreign parent is
+   * refused before this pre-hook by the write preflight (400 {@code unknown_reference},
+   * {@code NeoReferenceOwnershipTest#testRefusesAnUnknownParent}); the extension's own answer for
+   * it is the defensive fallback and uses the same status — never the 404 it used to claim.
+   */
   @Test
-  public void aCreateWithoutAParentIs400AndWithAnUnknownOneIs404() throws Exception {
+  public void aCreateWithoutAReadableParentIs400() throws Exception {
     JSONObject noParent = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAX,
         IMPORT_TAX_ID);
     JSONObject unknown = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID, "nope");
 
-    assertEquals(400, extension.handle(crud("POST", null, noParent)).getHttpStatus());
-    assertEquals(404, extension.handle(crud("POST", null, unknown)).getHttpStatus());
+    NeoResponse none = extension.handle(crud("POST", null, noParent));
+    NeoResponse missing = extension.handle(crud("POST", null, unknown));
+
+    assertEquals(400, none.getHttpStatus());
+    assertTrue(none.getBody().toString().contains("needs its invoice"));
+    assertEquals(400, missing.getHttpStatus());
+    assertTrue(missing.getBody().toString().contains("Unknown purchase invoice: nope."));
   }
 
   /** REST {@code /tax/defaults} proposed a non-import tax; both channels now drop it. */
@@ -723,5 +738,46 @@ public class PurchaseInvoiceTaxExtensionTest {
     assertFalse(answered.has("tax$_identifier"));
     assertTrue(answered.has(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT));
     assertNull(extension.afterHandle(crud("POST", null, newRow())));
+  }
+  /**
+   * QA: on an invoice with tax lines 10 and 20 the defaults proposed line 10. They now propose
+   * max(line) + 10, keeping the type the generic default came with.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void theDefaultsProposeTheNextTaxLineNumber() throws Exception {
+    org.openbravo.dal.service.OBQuery<InvoiceTax> query =
+        mock(org.openbravo.dal.service.OBQuery.class);
+    InvoiceTax last = mock(InvoiceTax.class);
+    when(last.getLineNo()).thenReturn(20L);
+    when(query.uniqueResult()).thenReturn(last);
+    when(OBDal.getInstance().createQuery(eq(InvoiceTax.class), anyString())).thenReturn(query);
+    JSONObject defaults = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_LINE_NO, "10");
+    NeoContext context = NeoContext.builder()
+        .specName("purchase-invoice").entityName("tax")
+        .httpMethod("GET").endpointType(NeoEndpointType.DEFAULTS)
+        .queryParams(Map.of(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID, INVOICE_ID))
+        .previousResult(NeoResponse.ok(new JSONObject().put("defaults", defaults))).build();
+
+    extension.afterHandle(context);
+
+    assertEquals("30", defaults.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+    Mockito.verify(query).setNamedParameter("invoiceId", INVOICE_ID);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void theFirstTaxLineIsTenAndANumericDefaultStaysNumeric() throws Exception {
+    org.openbravo.dal.service.OBQuery<InvoiceTax> query =
+        mock(org.openbravo.dal.service.OBQuery.class);
+    when(OBDal.getInstance().createQuery(eq(InvoiceTax.class), anyString())).thenReturn(query);
+    JSONObject numeric = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_LINE_NO, 10);
+    JSONObject noParent = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_LINE_NO, "10");
+
+    PurchaseInvoiceTaxExtension.proposeNextLineNo(numeric, INVOICE_ID);
+    PurchaseInvoiceTaxExtension.proposeNextLineNo(noParent, null);
+
+    assertEquals(10L, numeric.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+    assertEquals("10", noParent.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
   }
 }

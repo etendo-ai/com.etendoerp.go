@@ -437,6 +437,29 @@ public final class NeoReferenceSelectorValidation {
   }
 
   /**
+   * {@code hint} followed by the sentence that says {@code options} lists the field's first values
+   * on offer, in the request language (hints catalog {@code selectorOptionsListed}), joined with a
+   * sentence break when the hint has none (ETP-6284). A blank hint answers the sentence alone.
+   *
+   * @param hint      the refusal's hint, in whatever state the refusal built it
+   * @param fieldName the field whose options are listed
+   * @return the joined hint
+   */
+  public static String withOptionsSentence(String hint, String fieldName) {
+    String sentence = NeoMessageText.text(KEY_OPTIONS_LISTED, new Object[] { fieldName });
+    // (Object[]: a lone String argument would bind to the text(key, language, args) overload.)
+    String base = StringUtils.trimToEmpty(hint);
+    if (base.isEmpty()) {
+      return sentence;
+    }
+    char last = base.charAt(base.length() - 1);
+    return base + (last == '.' || last == '!' || last == '?' || last == ':' ? " " : ". ") + sentence;
+  }
+
+  /** The hints-catalog key of the sentence {@link #withOptionsSentence} appends. */
+  static final String KEY_OPTIONS_LISTED = "selectorOptionsListed";
+
+  /**
    * The first {@value #REFUSAL_OPTIONS_LIMIT} values the entity's own SELECTOR customization offers
    * for the field in this record's context ({@code {id, label}}), or {@code null} when the entity
    * does not serve the field or its list cannot be read (ETP-6284). A field picked from a list the

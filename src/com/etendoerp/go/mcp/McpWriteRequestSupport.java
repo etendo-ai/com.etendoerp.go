@@ -613,6 +613,8 @@ final class McpWriteRequestSupport {
    * create pre-check and the cleared-field check of an update — run before the entity's pre-hook,
    * so a value sent as {@code null} or {@code ""} never reached the customization's own refusal,
    * which carries the same two keys; now the answer does not depend on how the value was left out.
+   * The appended hint sentence is in the request language and joined with a sentence break
+   * ({@link NeoReferenceSelectorValidation#withOptionsSentence}).
    *
    * <p>Structural: it names no entity or field, applies only to a customized selector
    * ({@link NeoReferenceSelectorValidation#customizedOptions}), and leaves the error untouched in
@@ -640,8 +642,8 @@ final class McpWriteRequestSupport {
       }
       error.put("field", name);
       error.put("options", options);
-      error.put(McpConstants.KEY_HINT, error.optString(McpConstants.KEY_HINT, "")
-          + " 'options' lists the first values the selector of '" + name + "' offers.");
+      error.put(McpConstants.KEY_HINT, NeoReferenceSelectorValidation.withOptionsSentence(
+          error.optString(McpConstants.KEY_HINT, ""), name));
     } catch (JSONException | RuntimeException e) {
       // a missing diagnostic must never change the refusal itself
     }
