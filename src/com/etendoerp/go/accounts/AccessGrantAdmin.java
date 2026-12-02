@@ -184,28 +184,38 @@ public class AccessGrantAdmin {
       List<EnvironmentView> environments = new ArrayList<>();
       Instant now = Instant.now();
       for (Object row : query.getResultList()) {
-        Object[] columns = (Object[]) row;
-        String clientId = String.valueOf(columns[0]);
-        TenantEnvironmentLifecycleService.EnvironmentSnapshot snapshot =
-            lifecycle.resolve(clientId);
-        EnvironmentAccessPolicy.Decision decision = lifecycle.evaluateAccess(clientId, true, now);
-        environments.add(new EnvironmentView(clientId, String.valueOf(columns[1]), "productive",
-            Boolean.TRUE.equals(columns[2]) ? "subscription" : "legacy",
-            snapshot == null ? null : snapshot.getSubscriptionStatus().name(),
-            decision == null ? null : decision.name(),
-            view(activeGrant(account.getId(), clientId)), null));
+        environments.add(productiveView(account, (Object[]) row, now));
       }
       for (String clientId : demos.demoClientIds(account)) {
-        Client client = OBDal.getInstance().get(Client.class, clientId);
-        TenantEnvironmentLifecycleService.EnvironmentSnapshot snapshot =
-            lifecycle.resolve(clientId);
-        EnvironmentAccessPolicy.Decision decision = lifecycle.evaluateAccess(clientId, true, now);
-        environments.add(new EnvironmentView(clientId, client == null ? clientId : client.getName(),
-            "demo", null, snapshot == null ? null : snapshot.getSubscriptionStatus().name(),
-            decision == null ? null : decision.name(), null, demos.expiryOf(clientId)));
+        environments.add(demoView(clientId, now));
       }
       return environments;
     });
+  }
+
+  private EnvironmentView productiveView(Account account, Object[] columns, Instant now) {
+    String clientId = String.valueOf(columns[0]);
+    String origin = Boolean.TRUE.equals(columns[2]) ? "subscription" : "legacy";
+    return new EnvironmentView(clientId, String.valueOf(columns[1]), "productive", origin,
+        subscriptionStatusOf(clientId), accessStateOf(clientId, now),
+        view(activeGrant(account.getId(), clientId)), null);
+  }
+
+  private EnvironmentView demoView(String clientId, Instant now) {
+    Client client = OBDal.getInstance().get(Client.class, clientId);
+    String name = client == null ? clientId : client.getName();
+    return new EnvironmentView(clientId, name, "demo", null, subscriptionStatusOf(clientId),
+        accessStateOf(clientId, now), null, demos.expiryOf(clientId));
+  }
+
+  private String subscriptionStatusOf(String clientId) {
+    TenantEnvironmentLifecycleService.EnvironmentSnapshot snapshot = lifecycle.resolve(clientId);
+    return snapshot == null ? null : snapshot.getSubscriptionStatus().name();
+  }
+
+  private String accessStateOf(String clientId, Instant now) {
+    EnvironmentAccessPolicy.Decision decision = lifecycle.evaluateAccess(clientId, true, now);
+    return decision == null ? null : decision.name();
   }
 
   /**

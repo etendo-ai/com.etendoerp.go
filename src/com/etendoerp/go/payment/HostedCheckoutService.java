@@ -44,6 +44,7 @@ public class HostedCheckoutService {
   private static final String REQUEST_ID_FIELD = "requestId";
   private static final String SUBSCRIPTION_FIELD = "subscription";
   private static final String STATUS_FIELD = "status";
+  private static final String CHECKOUT_URL_FIELD = "checkoutUrl";
   private static final String CHECKOUT_KEY_PREFIX = "checkout:";
 
   CheckoutRequestStore checkoutRequestStore = new CheckoutRequestStore();
@@ -397,7 +398,7 @@ public class HostedCheckoutService {
         clientName);
     JSONObject result = new JSONObject();
     result.put(REQUEST_ID_FIELD, requestId);
-    result.put("checkoutUrl", origin + "/upgrade?checkout=success&requestId=" + requestId);
+    result.put(CHECKOUT_URL_FIELD, origin + "/upgrade?checkout=success&requestId=" + requestId);
     result.put("mode", "pass");
     return result;
   }
@@ -651,7 +652,7 @@ public class HostedCheckoutService {
     checkoutRequestStore.recordSessionCreated(requestId, expectedSessionId, providerSessionId);
     JSONObject result = new JSONObject();
     result.put(REQUEST_ID_FIELD, requestId);
-    result.put("checkoutUrl", providerUrl);
+    result.put(CHECKOUT_URL_FIELD, providerUrl);
     result.put("mode", mode);
     addPublicTerms(result, terms);
     // ETP-5049: no provider price id in a browser-facing answer. The browser names a plan, never a
@@ -685,7 +686,7 @@ public class HostedCheckoutService {
     }
     JSONObject result = new JSONObject();
     result.put(REQUEST_ID_FIELD, requestId);
-    result.put("checkoutUrl", checkoutUrl);
+    result.put(CHECKOUT_URL_FIELD, checkoutUrl);
     result.put("mode", mode);
     return result;
   }
