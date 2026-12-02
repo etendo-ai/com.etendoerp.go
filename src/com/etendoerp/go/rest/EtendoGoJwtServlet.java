@@ -5318,7 +5318,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       } else {
         subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
             checkoutRequest.getStripeCustomer(), checkoutRequest.getStripeSubscription(),
-            checkoutRequest.getStripePrice(), SubscriptionService.STATUS_ACTIVE);
+            checkoutRequest.getStripePrice());
       }
       return true;
     } catch (RuntimeException e) {

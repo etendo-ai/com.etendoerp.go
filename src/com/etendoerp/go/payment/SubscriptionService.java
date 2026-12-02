@@ -394,7 +394,7 @@ public class SubscriptionService {
   public Subscription openSubscription(String environmentClientId, Plan plan, Account account,
       String stripeCustomerId, String stripeSubscriptionId) {
     return openSubscription(environmentClientId, plan, account, stripeCustomerId,
-        stripeSubscriptionId, null, STATUS_ACTIVE);
+        stripeSubscriptionId, null);
   }
 
   /**
@@ -416,7 +416,22 @@ public class SubscriptionService {
    * caller its own context back. The row is still flushed and committed by the caller's
    * transaction, exactly as before.
    *
-   * <p>ETP-6515 — the row opens with the given status. A paid purchase opens it
+   * @param environmentClientId {@code AD_CLIENT_ID} of the tenant the subscription is for
+   * @param plan the purchased plan
+   * @param account the Etendo Go account that paid, may be null
+   * @param stripeCustomerId {@code cus_...}, may be null
+   * @param stripeSubscriptionId {@code sub_...}, may be null
+   * @param chargedPriceId the Stripe price id stored on the checkout request, may be null
+   * @return the open subscription for the tenant, created or pre-existing
+   */
+  public Subscription openSubscription(String environmentClientId, Plan plan, Account account,
+      String stripeCustomerId, String stripeSubscriptionId, String chargedPriceId) {
+    return openSubscription(environmentClientId, plan, account, stripeCustomerId,
+        stripeSubscriptionId, chargedPriceId, STATUS_ACTIVE);
+  }
+
+  /**
+   * ETP-6515 — opens a subscription with a given initial status. A paid purchase opens it
    * {@link #STATUS_ACTIVE}; a purchase paid with an access pass opens it {@link #STATUS_CANCELED}:
    * no provider subscription exists to ever close an active row, so the environment's extended
    * access is what lets it in, until its date.
@@ -445,7 +460,8 @@ public class SubscriptionService {
       String stripeCustomerId, String stripeSubscriptionId, String chargedPriceId,
       String status) {
     Optional<Subscription> existing = findOpen(environmentClientId);
-    if (existing.isPresent() && !isCanceled(existing.get())) {
+    if (existing.isPresent() && !STATUS_CANCELED.equalsIgnoreCase(
+        StringUtils.trimToEmpty(existing.get().getSubscriptionStatus()))) {
       log.info("Tenant {} already has an open subscription; leaving its price snapshot intact",
           environmentClientId);
       return existing.get();
@@ -1028,11 +1044,6 @@ public class SubscriptionService {
           subscription.getId());
     }
     OBDal.getInstance().getSession().refresh(subscription);
-  }
-
-  private static boolean isCanceled(Subscription subscription) {
-    return STATUS_CANCELED.equalsIgnoreCase(
-        StringUtils.trimToEmpty(subscription.getSubscriptionStatus()));
   }
 
   /**

@@ -318,14 +318,14 @@ public class SignupApiServlet extends HttpBaseServlet {
           .put("origin", nullable(environment.origin()))
           .put("subscriptionStatus", nullable(environment.subscriptionStatus()))
           .put("accessState", nullable(environment.accessState()))
-          .put("accessGrant", grantJson(environment.accessGrant()))
+          .put("accessGrant", SignupAdminRequests.grantJson(environment.accessGrant()))
           .put("demoExpiresAt", environment.demoExpiresAt() == null ? JSONObject.NULL
               : environment.demoExpiresAt().toString()));
     }
     writeJson(response, HttpServletResponse.SC_OK, new JSONObject()
         .put(FIELD_ACCOUNT_ID, accountId)
         .put("environments", list)
-        .put("accessPass", grantJson(accessGrants.pendingPass(accountId))));
+        .put("accessPass", SignupAdminRequests.grantJson(accessGrants.pendingPass(accountId))));
   }
 
   private static void writeGrantResult(HttpServletResponse response, String accountId,
@@ -340,7 +340,7 @@ public class SignupApiServlet extends HttpBaseServlet {
     writeJson(response, HttpServletResponse.SC_OK, new JSONObject()
         .put(FIELD_ACCOUNT_ID, accountId)
         .put("clientId", nullable(clientId))
-        .put("accessGrant", grantJson(result.grant()))
+        .put("accessGrant", SignupAdminRequests.grantJson(result.grant()))
         .put("changed", result.changed()));
   }
 
@@ -364,15 +364,6 @@ public class SignupApiServlet extends HttpBaseServlet {
         return conflict(CODE_NOT_OWNED_PRODUCTIVE, null,
             "The environment is not an active productive environment owned by the account");
     }
-  }
-
-  private static Object grantJson(AccessGrantAdmin.GrantView grant) throws JSONException {
-    if (grant == null) {
-      return JSONObject.NULL;
-    }
-    return new JSONObject()
-        .put("grantedUntil", grant.grantedUntil() == null ? JSONObject.NULL
-            : grant.grantedUntil().toString());
   }
 
   private static Object nullable(Object value) {

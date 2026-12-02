@@ -23,8 +23,10 @@ import java.util.regex.Pattern;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.accounts.AccessGrantAdmin;
 import com.etendoerp.go.accounts.AccountGroupService;
 import com.etendoerp.go.rest.OnboardingFieldLimits;
 
@@ -161,5 +163,21 @@ final class SignupAdminRequests {
   private static SignupException invalidDate() {
     return SignupRequest.badRequest(CODE_INVALID_DATE, FIELD_DEMO_EXPIRES_AT,
         "demoExpiresAt must be a calendar date, YYYY-MM-DD");
+  }
+
+  /**
+   * ETP-6515 — a grant or a pass as the signup API answers it.
+   *
+   * @param grant the grant, may be null
+   * @return {@code {grantedUntil}}, or {@code JSONObject.NULL} when there is none
+   * @throws JSONException never in practice
+   */
+  static Object grantJson(AccessGrantAdmin.GrantView grant) throws JSONException {
+    if (grant == null) {
+      return JSONObject.NULL;
+    }
+    return new JSONObject()
+        .put("grantedUntil", grant.grantedUntil() == null ? JSONObject.NULL
+            : grant.grantedUntil().toString());
   }
 }
