@@ -15273,6 +15273,28 @@ gate already limits to the same list, and the same locks are `readOnlyLogic` the
 to the SII elsewhere since it was read) can surface one of these answers in the SPA. The fence fails open when the record cannot be read: the update
 then meets the core triggers it always did.
 
+**Processed sales orders (ETP-6413).** `sales-order` exposes `project` / `costcenter` on the header
+and the lines (they were `discarded` before), locked in the SPA once the order is processed
+(`@Posted@='Y' | @Processed@='Y'`; no "correct while completed" exception, reactivate instead). The
+core triggers do not cover that lock — `C_ORDER_CHK_RESTRINCTIONS_TRG` guards `C_Project_ID` only
+while posted and never `C_Costcenter_ID`, `C_ORDLINE_CHK_RESTRICTIONS_TRG` guards neither — so
+`ProcessedOrderDimensionFence`, the sales-order customization's support class, is called first in
+`SalesOrderHeaderHandler.handle()` and `SalesOrderLineHandler.handle()`. On a CRUD `PUT`/`PATCH` of a
+processed order (or a line of one), a `project` / `costcenter` value that differs from the stored one
+is refused with **422** `processed_order_dimensions_locked` ("This order is processed, so <fields>
+can no longer be changed."), `fields`, a reactivate-first `hint`, `messageKeys`
+`ETGO_ProcessedOrderDimensionsLocked` (SPA: `backendErrors.js`). It reuses this fence's comparison
+(`changedFields`) and 422 shape; every other field is left to the triggers, as before. REST single
+and MCP `etendo_update` behave identically. Only `sales-order` is fenced: `sales-quotation` still
+discards both dimensions, and `purchase-order` publishes them `editable` (hidden from its form,
+`readOnlyLogic` `@Posted@='Y'` only) without this lock — a known, separate gap.
+
+Invoicing the order (`createDraftInvoice`, and the purchase side through `CreatePurchaseInvoiceHandler`)
+builds the header with `NeoCommercialDocumentFactory.createInvoiceFromOrderHeader`, which since
+ETP-6413 copies the order's `project` and `costcenter` onto the invoice header. The lines already got
+them natively: core `UpdateInvoiceLineInformation.setAcctDimensionsToLine` copies the order line's,
+falling back to the order header's.
+
 #### 4.12.30 Dual era: MCP 2026-07-28 next to `initialize` (ETP-5640)
 
 The server is **dual-era**: it serves the stateless revision `2026-07-28` (no `initialize`, no

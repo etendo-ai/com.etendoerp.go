@@ -34,7 +34,16 @@ package com.etendoerp.go.schemaforge;
  * bean carrying it would make the name ambiguous.
  * {@link SalesQuotationLineHandler} binds the same customization to the
  * other entity; they are two classes only because {@link NeoExtension} is not repeatable.
+ *
+ * <p>ETP-6413: on a processed order, a line's project / cost center are locked
+ * ({@link ProcessedOrderDimensionFence}), checked before the shared line rules run.
  */
 @NeoExtension(spec = "sales-order", entity = "lines")
 public class SalesOrderLineHandler extends OrderLineCustomization {
+
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse dimensionsLocked = ProcessedOrderDimensionFence.checkLine(context);
+    return dimensionsLocked != null ? dimensionsLocked : super.handle(context);
+  }
 }
