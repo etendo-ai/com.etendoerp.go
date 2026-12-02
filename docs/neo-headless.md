@@ -10007,7 +10007,12 @@ row. Three things generalize to any handler in this position:
   standard cost with `get(0)` over an unordered criteria, so overlapping date ranges make the
   applied cost depend on the query plan. The handler closes the adjacent ranges — what
   `StandardAlgorithm#insertCost` itself does — best-effort, so tidying failures never turn a valid
-  save into an error.
+  save into an error. Since ETP-6504 it does the same after a `PATCH`/`PUT` of a manual row, which
+  `handle` first re-validates against the stored dates (a PATCH carries only what changes).
+  Ranges are only shortened, never extended.
+
+The handler is bound by `@NeoExtension(spec = "product", entity = "costing")` (ETP-6504); its
+`Java_Qualifier` was removed.
 
 The class javadoc in `ProductCostingHandler.java` carries the per-column rationale (which core
 class reads each flag, and what breaks if it is wrong); the user-facing behaviour is written up in
