@@ -230,6 +230,11 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     if (ownSelector != null) {
       return ownSelector;
     }
+    // ETP-6360: payment terms without installments, only when the caller (the invoice inbox) asks
+    NeoResponse singleDueTerms = PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(context);
+    if (singleDueTerms != null) {
+      return singleDueTerms;
+    }
     // ETP-5692: completed-invoice write fence + unpost status gate, before anything is captured.
     NeoResponse invoiceGuard =
         InvoicePostingGate.checkHeaderRequest(context, completedEditableHeaderFields());

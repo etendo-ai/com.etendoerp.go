@@ -30,6 +30,7 @@ com.etendoerp.go.schemaforge.InvoiceInboxEditGateTest
 com.etendoerp.go.schemaforge.InvoiceInboxFailureDetailTest
 com.etendoerp.go.schemaforge.InvoiceInboxFlagTest
 com.etendoerp.go.schemaforge.InvoiceInboxHeaderHandlerTest
+com.etendoerp.go.schemaforge.InvoiceInboxHeaderTermDefaultTest
 com.etendoerp.go.schemaforge.InvoiceInboxIntakeTest
 com.etendoerp.go.schemaforge.InvoiceInboxLinePricingTest
 com.etendoerp.go.schemaforge.InvoiceInboxLiveChecksTest
@@ -47,6 +48,7 @@ com.etendoerp.go.schemaforge.PaymentDetailsHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTest
+com.etendoerp.go.schemaforge.PurchaseInvoicePaymentTermSelectorTest
 com.etendoerp.go.schemaforge.PurchaseOrderHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentLineHandlerTest

@@ -225,8 +225,8 @@ public final class NeoExtensionIndex {
   private static void claim(Map<Key, Bean<?>> built, Key key, Bean<?> bean, Class<?> beanClass) {
     Bean<?> previous = built.putIfAbsent(key, bean);
     if (previous != null) {
-      log.error(
-          "(warn) @NeoExtension conflict on spec={} entity={}: {} and {} both claim it; "
+      log.warn(
+          "@NeoExtension conflict on spec={} entity={}: {} and {} both claim it; "
               + "keeping {}",
           key.spec(), key.entity(), previous.getBeanClass().getName(), beanClass.getName(),
           previous.getBeanClass().getName());
@@ -252,8 +252,8 @@ public final class NeoExtensionIndex {
     if (qualifier.equals(ownName)) {
       return;
     }
-    log.error(
-        "(warn) @NeoExtension conflict on spec={} entity={}: {} claims it by annotation while the "
+    log.warn(
+        "@NeoExtension conflict on spec={} entity={}: {} claims it by annotation while the "
             + "row still carries Java_Qualifier={} (the class's own @Named is {}); the annotation "
             + "wins",
         specName, entity, bean.getBeanClass().getName(), qualifier,

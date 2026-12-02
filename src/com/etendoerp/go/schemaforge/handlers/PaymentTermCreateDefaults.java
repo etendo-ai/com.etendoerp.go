@@ -40,7 +40,7 @@ import com.etendoerp.go.schemaforge.NeoContext;
  * pre-hook and from {@code resolveServerCreateFields}. Not a bean: no CDI scope, no
  * {@code @Named}, no {@code @NeoExtension}.</p>
  */
-final class PaymentTermCreateDefaults {
+public final class PaymentTermCreateDefaults {
 
   static final String IMMEDIATE_NAME = "Inmediato";
   static final String IMMEDIATE_SEARCH_KEY = "I";
@@ -113,12 +113,29 @@ final class PaymentTermCreateDefaults {
       body.put(F_OFFSET_MONTH, 0L);
     }
     if (!body.has(F_NEXT_BUSINESS_DAY) || body.isNull(F_NEXT_BUSINESS_DAY)) {
-      body.put(F_NEXT_BUSINESS_DAY, days != 0);
+      body.put(F_NEXT_BUSINESS_DAY, defaultNextBusinessDay(days));
     }
   }
 
-  /** {@code "N Días"}, {@code "1 Día"}, or {@code "Inmediato"} for zero — the seed's naming. */
-  static String deriveName(long days) {
+  /**
+   * The {@code nextBusinessDay} a days-only create derives: on, except for the zero-day
+   * {@code Inmediato} term. Public so a caller that must predict the due date of the term a create
+   * would produce (the invoice inbox) reads the same default the create applies.
+   *
+   * @param days the term's payment days
+   * @return whether the create turns {@code nextBusinessDay} on
+   */
+  public static boolean defaultNextBusinessDay(long days) {
+    return days != 0;
+  }
+
+  /**
+   * {@code "N Días"}, {@code "1 Día"}, or {@code "Inmediato"} for zero — the seed's naming.
+   *
+   * @param days the term's payment days
+   * @return the derived term name
+   */
+  public static String deriveName(long days) {
     if (days == 0) {
       return IMMEDIATE_NAME;
     }

@@ -105,9 +105,12 @@ class InvoiceInboxLiveChecksTest {
     dalStatic.close();
   }
 
+  private static final String PAYMENT_CHOICE = ",paymentTerms:{id:'PT1',name:'Net 1',days:1},"
+      + "dueDate:'2026-11-03'";
+
   private static JSONObject document(String vendorJson, String headerExtra) throws Exception {
     return new JSONObject("{header:{vendor:" + vendorJson + ",invoiceDate:'2026-11-02'"
-        + headerExtra + "},lines:[]}");
+        + PAYMENT_CHOICE + headerExtra + "},lines:[]}");
   }
 
   private static final String LINKED_OK = "{state:'linked',id:'V1',addressState:'PRESENT'}";
@@ -216,9 +219,9 @@ class InvoiceInboxLiveChecksTest {
     rateIs(null);
 
     assertTrue(InvoiceInboxLiveChecks.extraMissing(new JSONObject(
-        "{header:{vendor:" + LINKED_OK + ",invoiceDate:null},lines:[]}"), row).isEmpty());
+        "{header:{vendor:" + LINKED_OK + ",invoiceDate:null" + PAYMENT_CHOICE + "},lines:[]}"), row).isEmpty());
     assertTrue(InvoiceInboxLiveChecks.extraMissing(new JSONObject(
-        "{header:{vendor:" + LINKED_OK + ",invoiceDate:'not a date'},lines:[]}"), row).isEmpty());
+        "{header:{vendor:" + LINKED_OK + ",invoiceDate:'not a date'" + PAYMENT_CHOICE + "},lines:[]}"), row).isEmpty());
   }
 
   @Test
