@@ -116,6 +116,41 @@ public class EnvironmentAccessPolicyTest {
   }
 
   @Test
+  public void anExtendedAccessAllowsAnExpiredProductiveUntilItEnds() {
+    Instant grantedUntil = START.plus(Duration.ofDays(30));
+    Environment productive = Environment.productive(null, grantedUntil);
+
+    assertEquals(Decision.ALLOWED, policy.evaluate(productive, true, SubscriptionStatus.EXPIRED,
+        grantedUntil.minusNanos(1), DEFAULTS));
+    assertEquals(Decision.ALLOWED, policy.evaluate(productive, true, SubscriptionStatus.NONE,
+        START, DEFAULTS));
+    assertEquals(Decision.SUBSCRIPTION_REQUIRED, policy.evaluate(productive, true,
+        SubscriptionStatus.EXPIRED, grantedUntil, DEFAULTS));
+  }
+
+  @Test
+  public void anExtendedAccessOutlivesThePaymentGraceOfAPastDueProductive() {
+    Environment productive = Environment.productive(START, START.plus(Duration.ofDays(60)));
+
+    assertEquals(Decision.ALLOWED, policy.evaluate(productive, true, SubscriptionStatus.PAST_DUE,
+        START.plus(Duration.ofDays(40)), DEFAULTS));
+  }
+
+  @Test
+  public void anExtendedAccessNeverStandsInForMembership() {
+    Environment productive = Environment.productive(null, START.plus(Duration.ofDays(30)));
+
+    assertEquals(Decision.MEMBERSHIP_REQUIRED, policy.evaluate(productive, false,
+        SubscriptionStatus.EXPIRED, START, DEFAULTS));
+  }
+
+  @Test
+  public void accessEndOfIncludesTheGrantedDay() {
+    assertEquals(Instant.parse("2027-01-01T00:00:00Z"),
+        EnvironmentAccessGrants.accessEndOf(java.time.LocalDate.parse("2026-12-31")));
+  }
+
+  @Test
   public void pastDueProductiveEnvironmentIsAllowedOnlyDuringGrace() {
     Environment productive = Environment.productive(START);
 

@@ -40,6 +40,8 @@ final class SignupAdminRequests {
   static final String FIELD_NAME = "name";
   static final String FIELD_DESCRIPTION = "description";
 
+  static final String FIELD_GRANTED_UNTIL = "grantedUntil";
+
   static final String CODE_INVALID_DATE = "INVALID_DATE";
   static final String CODE_INVALID_GROUP_KEY = "INVALID_GROUP_KEY";
 
@@ -55,6 +57,34 @@ final class SignupAdminRequests {
 
   /** A group to create. */
   record NewGroup(String key, String name, String description) {
+  }
+
+  /**
+   * ETP-6515 — the body of {@code PUT /accounts/{id}/access-grants/{clientId}} and
+   * {@code PUT /accounts/{id}/access-pass}: {@code { "grantedUntil": "YYYY-MM-DD" }}, optional.
+   *
+   * @param body the request body, empty when none was sent
+   * @return the last day of access, or null for the default duration
+   * @throws SignupException {@code INVALID_DATE}
+   */
+  static LocalDate parseGrantedUntil(JSONObject body) throws SignupException {
+    Object value = body.opt(FIELD_GRANTED_UNTIL);
+    if (value == null || JSONObject.NULL.equals(value)) {
+      return null;
+    }
+    return parseDate(String.valueOf(value).trim(), FIELD_GRANTED_UNTIL);
+  }
+
+  private static LocalDate parseDate(String text, String field) throws SignupException {
+    if (ISO_DATE.matcher(text).matches()) {
+      try {
+        return LocalDate.parse(text);
+      } catch (DateTimeParseException e) {
+        // answered below, like a malformed date
+      }
+    }
+    throw SignupRequest.badRequest(CODE_INVALID_DATE, field,
+        field + " must be a calendar date, YYYY-MM-DD");
   }
 
   /**

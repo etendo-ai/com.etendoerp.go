@@ -1348,6 +1348,17 @@ public class CheckoutRequestStore extends CheckoutRequestStoreQuerySupport {
   }
 
   /**
+   * ETP-6515 — the request a pass purchase just recorded, read as system: the caller holds the
+   * buyer's context, which cannot read the System-owned row.
+   *
+   * @param requestId server-generated correlation id
+   * @return the matching request, or null
+   */
+  public CheckoutRequest findPassTarget(String requestId) {
+    return runAsSystem(() -> findByRequestId(requestId));
+  }
+
+  /**
    * Looks a request up by correlation id alone, for the write paths that have already established
    * who the caller is. Read paths must use {@link #find(String, String)} instead, which carries the
    * account predicate. Package-private so {@link BillingEventStore} can link an event to the

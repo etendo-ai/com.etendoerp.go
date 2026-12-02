@@ -430,12 +430,38 @@ public class SubscriptionService {
       throw new IllegalArgumentException(
           "A subscription needs both a tenant and a plan to be opened");
     }
+    return openSubscription(environmentClientId, plan, account, stripeCustomerId,
+        stripeSubscriptionId, chargedPriceId, STATUS_ACTIVE);
+  }
+
+  /**
+   * ETP-6515 — opens a subscription with a given initial status. A purchase paid with an access
+   * pass opens it {@link #STATUS_CANCELED}: no provider subscription exists to ever close an active
+   * row, so the environment's extended access is what lets it in, until its date.
+   *
+   * @param environmentClientId {@code AD_CLIENT_ID} of the tenant the subscription is for
+   * @param plan the purchased plan
+   * @param account the Etendo Go account that bought it, may be null
+   * @param stripeCustomerId {@code cus_...}, may be null
+   * @param stripeSubscriptionId {@code sub_...}, may be null
+   * @param chargedPriceId the Stripe price id stored on the checkout request, may be null
+   * @param status {@link #STATUS_ACTIVE} or {@link #STATUS_CANCELED}
+   * @return the open subscription for the tenant, created or pre-existing
+   */
+  public Subscription openSubscription(String environmentClientId, Plan plan, Account account,
+      String stripeCustomerId, String stripeSubscriptionId, String chargedPriceId,
+      String status) {
+    if (StringUtils.isBlank(environmentClientId) || plan == null) {
+      throw new IllegalArgumentException(
+          "A subscription needs both a tenant and a plan to be opened");
+    }
     return SystemContext.call("opening a subscription", () -> openAsSystem(environmentClientId,
-        plan, account, stripeCustomerId, stripeSubscriptionId, chargedPriceId));
+        plan, account, stripeCustomerId, stripeSubscriptionId, chargedPriceId, status));
   }
 
   private Subscription openAsSystem(String environmentClientId, Plan plan, Account account,
-      String stripeCustomerId, String stripeSubscriptionId, String chargedPriceId) {
+      String stripeCustomerId, String stripeSubscriptionId, String chargedPriceId,
+      String status) {
     Optional<Subscription> existing = findOpen(environmentClientId);
     if (existing.isPresent() && !isCanceled(existing.get())) {
       log.info("Tenant {} already has an open subscription; leaving its price snapshot intact",
@@ -461,7 +487,7 @@ public class SubscriptionService {
         OBDal.getInstance().get(Client.class, StringUtils.trimToEmpty(environmentClientId)));
     subscription.setPlan(plan);
     subscription.setEtendoGoAccount(account);
-    subscription.setSubscriptionStatus(STATUS_ACTIVE);
+    subscription.setSubscriptionStatus(status);
     subscription.setStartDate(new Date());
     subscription.setEndDate(null);
     subscription.setStripeCustomer(StringUtils.trimToNull(stripeCustomerId));
