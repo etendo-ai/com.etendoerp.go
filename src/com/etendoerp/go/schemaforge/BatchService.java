@@ -499,6 +499,8 @@ public class BatchService {
           // ETP-5782: a refusal classified mid-batch could not be translated on the batch's
           // aborted session; now that it is rolled back, AD message keys resolve.
           NeoErrorResponses.retranslateBatchFailure(failure);
+          // ETP-6557: the rolled-back operations wrote nothing; the refused one is the error.
+          recordBatchWrites(operations, opResults, failure);
           return failure;
         }
       }
@@ -511,6 +513,8 @@ public class BatchService {
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope
       // closed in the finally drops whatever was queued.
       NeoBatchScope.runAfterCommitActions();
+      // ETP-6557: one business write event per operation, now that they are durable.
+      recordBatchWrites(operations, opResults, null);
       JSONObject ok = new JSONObject();
       ok.put(FIELD_COMMITTED, true);
       ok.put(KEY_OPERATIONS, opResults);
@@ -526,8 +530,11 @@ public class BatchService {
       // forward e.getMessage() verbatim.
       NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] batch",
           MSG_BATCH_FAILED);
-      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
-          BatchRefusals.detailOf(classified), tracker.durable());
+      JSONObject failed = failureBody(-1, null, classified.getHttpStatus(),
+          BatchRefusals.messageOf(classified), BatchRefusals.detailOf(classified),
+          tracker.durable());
+      recordBatchWrites(operations, opResults, failed);
+      return failed;
     } finally {
       // Nested so the transaction claim is released whatever closing the scope does: a claim left
       // on the pooled thread would stop the next, unrelated request from ever committing.
@@ -1199,6 +1206,66 @@ public class BatchService {
     return scope != null && scope.isOnlyReturnIds();
   }
 
+  /**
+   * ETP-6557 — the business write events of one batch, on the batch's channel ({@code rest_batch}
+   * or {@code mcp_batch}, read while its scope is open). A committed batch records every operation
+   * as {@code ok}; a refused one records only the refused operation as {@code error}, because the
+   * rollback undid the ones before it; a batch that failed as a whole (the commit itself, index -1)
+   * records each operation that had run as {@code error}. Never throws.
+   *
+   * @param operations the operations of the batch
+   * @param opResults  the per-operation results, one per operation that succeeded, in order
+   * @param failure    the failure body, or null for a committed batch
+   */
+  static void recordBatchWrites(JSONArray operations, JSONArray opResults, JSONObject failure) {
+    try {
+      if (failure == null) {
+        for (int i = 0; i < opResults.length(); i++) {
+          JSONObject result = opResults.optJSONObject(i);
+          recordBatchWrite(operations.optJSONObject(i), true, null,
+              result != null ? result.optString(FIELD_RECORD_ID, null) : null);
+        }
+        return;
+      }
+      JSONObject failedAt = failure.optJSONObject("failedAt");
+      int index = failedAt != null ? failedAt.optInt("index", -1) : -1;
+      String errorCode = batchErrorCode(failure.optJSONObject(KEY_ERROR));
+      if (index >= 0) {
+        recordBatchWrite(operations.optJSONObject(index), false, errorCode, null);
+        return;
+      }
+      for (int i = 0; i < opResults.length(); i++) {
+        recordBatchWrite(operations.optJSONObject(i), false, errorCode, null);
+      }
+    } catch (RuntimeException e) {
+      log.debug("[BATCH] could not record the batch write usage events", e);
+    }
+  }
+
+  private static void recordBatchWrite(JSONObject op, boolean ok, String errorCode,
+      String recordId) {
+    if (op == null) {
+      return;
+    }
+    boolean delete = isDeleteOperation(op);
+    String id = recordId != null || !delete ? recordId : op.optString(FIELD_RECORD_ID, null);
+    NeoWriteUsage.record(new NeoWriteUsage.Write(op.optString(FIELD_SPEC, null),
+        op.optString(FIELD_ENTITY, null),
+        delete ? NeoWriteUsage.ACTION_DELETE : NeoWriteUsage.ACTION_CREATE, ok, errorCode, id,
+        null));
+  }
+
+  /** The canonical code of a batch failure: the operation's own error code, else its status. */
+  private static String batchErrorCode(JSONObject error) {
+    if (error == null) {
+      return NeoWriteUsage.ERROR_EXCEPTION;
+    }
+    JSONObject detail = error.optJSONObject("detail");
+    JSONObject nested = detail != null ? detail.optJSONObject(KEY_ERROR) : null;
+    String code = nested != null ? StringUtils.trimToNull(nested.optString("code", null)) : null;
+    return code != null ? code : "http_" + error.optInt("status", 500);
+  }
+
   private static boolean isSuccess(NeoResponse response) {
     if (response == null) {
       return false;
@@ -1207,7 +1274,7 @@ public class BatchService {
     return status >= 200 && status < 300;
   }
 
-  private static String extractRecordId(JSONObject responseBody) {
+  static String extractRecordId(JSONObject responseBody) {
     if (responseBody == null) {
       return null;
     }

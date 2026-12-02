@@ -69,6 +69,7 @@ a `fields` array is a projection list, whose entries are field names too. The er
 | `Triage_Issue` | VARCHAR(200) | feedback only: URL of the public GitHub pre-ticket the bot opened |
 | `Triage_Task` | VARCHAR(60) | feedback only: key of the private Jira task the bot opened (`ETP-…`); `NULL` when it opened none |
 | `Triaged` | TIMESTAMP | feedback only: when the bot processed the row, assignee or not; `NULL` = pending |
+| `Conversation_Key` | VARCHAR(60) | Etendo copilot only (ETP-6557): the agent chat conversation (`ETCOP_CONVERSATION.EXTERNAL_ID`) the call belongs to, from the `X-Etendo-Conversation` request header; `NULL` for every other client |
 
 The five `Triage*` columns are written only by the external triage bot, through the
 `McpFeedbackTriage` webhook — see [Triage bot (ETP-5952)](#triage-bot-etp-5952).
@@ -76,8 +77,8 @@ The five `Triage*` columns are written only by the external triage bot, through 
 `Tool_Name` holds the `neo_*` tool names on rows written before the ETP-5602 deploy and the
 `etendo_*` names after it; a query over both periods must match both prefixes.
 
-Indexes: `etgo_mcp_usage_cli_created (ad_client_id, created)` and `etgo_mcp_usage_session
-(session_key)`.
+Indexes: `etgo_mcp_usage_cli_created (ad_client_id, created)`, `etgo_mcp_usage_session
+(session_key)` and `etgo_mcp_usage_conversation (conversation_key)`.
 
 **`AD_Client_ID` / `AD_Org_ID` are the tenant the call ran under, not the token's (ETP-5594).** An
 MCP token commonly carries the wildcard client and org `0`. The client is resolved from the role by
@@ -124,6 +125,32 @@ to change until something does.
 Harness traffic is **not** separated (D30) — no `source` column. `client_name` already identifies
 the caller. There is **no retention policy** (D33): no purge, no aggregation. Revisit after a month
 of real traffic.
+
+### The Etendo copilot (ETP-6557)
+
+The in-app chat (`schema_forge/tools/ai-bff`) is an MCP client like any other, and names itself
+`clientInfo = {name: "etendo-copilot", version: <ai-bff version>}`, so `client_name =
+'etendo-copilot'` tells copilot traffic apart from external agents. On every MCP request of a chat
+turn it also sends `X-Etendo-Conversation: <conversation id>` (the id it receives as
+`x-opencode-session`, equal to `ETCOP_CONVERSATION.EXTERNAL_ID`); page-help requests with no
+conversation omit it.
+
+`McpServlet.doPost` reads the header through `McpUsageTelemetry.conversationKeyFrom`: trimmed, and
+kept only when it matches `[A-Za-z0-9_-]{1,60}` — the value is caller-supplied, so anything else is
+dropped (stored as `NULL`), never refused. It is bound for the request in a `ThreadLocal` (cleared in
+the same `finally` as the session key) and written to `Conversation_Key`, so one copilot turn joins
+its MCP calls:
+
+```sql
+SELECT conversation_key, count(*) AS calls, count(*) FILTER (WHERE outcome = 'error') AS errors
+FROM etgo_mcp_usage
+WHERE client_name = 'etendo-copilot' AND created > now() - interval '7 days'
+GROUP BY conversation_key;
+```
+
+The same client name and conversation key are bound for the call's writes
+(`NeoWriteChannel.enterCaller`) and land in the `neo.write.completed` usage event — see
+`neo-headless.md`, "Usage events".
 
 ## The session key
 
@@ -473,7 +500,8 @@ config, no second sink.** Emission runs on the writer thread *after* the row is 
 ordering is literal: the authoritative record exists before the projection is attempted.
 
 What travels is shape only, same rule as the table: tool, verb, target entity, field **names**,
-outcome, error code, row type, client name, latency, byte counts. **`Payload` never travels** — a
+outcome, error code, row type, client name, conversation key (ETP-6557: an opaque id, never message
+text), latency, byte counts. **`Payload` never travels** — a
 feedback row's report is free text and contains the literal arguments of failing calls, which is
 precisely the content the rule exists to keep off a third party.
 

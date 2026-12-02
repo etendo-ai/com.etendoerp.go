@@ -218,8 +218,13 @@ public class McpServlet extends HttpServlet {
 
     McpUsageTelemetry.setCurrentSessionKey(
         StringUtils.trimToNull(request.getHeader(McpUsageTelemetry.HEADER_SESSION_ID)));
+    // ETP-6557: the agent chat conversation the Etendo copilot says this call belongs to.
+    McpUsageTelemetry.setCurrentConversationKey(McpUsageTelemetry.conversationKeyFrom(
+        request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)));
     // ETP-5791: label the writes this call makes as MCP (telemetry only). Restored in the finally.
     String previousChannel = NeoWriteChannel.enter(NeoWriteChannel.MCP);
+    // ETP-6557: no caller until admit() knows the client; restored in the finally.
+    NeoWriteChannel.Caller previousCaller = NeoWriteChannel.enterCaller(null);
     NeoPrintAfterComplete.Deferral printRenders = null;
     try {
       // ETP-6013: server-side PDF renders queued by this call wait until its work is done.
@@ -237,6 +242,11 @@ public class McpServlet extends HttpServlet {
       if (!admit(request, response, identity, id, method, callParams, era)) {
         return; // 400 already written
       }
+
+      // ETP-6557: the client is known now (handshake or the request's _meta): label the writes.
+      NeoWriteChannel.enterCaller(new NeoWriteChannel.Caller(
+          McpUsageTelemetry.clientFor(McpUsageTelemetry.currentSessionKey()).getName(),
+          McpUsageTelemetry.currentConversationKey()));
 
       // Dispatch the method
       JSONObject result = dispatchMethod(identity, method, callParams, response, era.isModern());
@@ -284,9 +294,11 @@ public class McpServlet extends HttpServlet {
       // Servlet threads are pooled: a leaked session key would attribute one client's calls to
       // another client's session — and a leaked tenant would attribute it to another company.
       McpUsageTelemetry.clearCurrentSessionKey();
+      McpUsageTelemetry.clearCurrentConversationKey();
       McpUsageTelemetry.clearCurrentClient();
       McpUsageTelemetry.clearCurrentTenant();
       NeoWriteChannel.restore(previousChannel);
+      NeoWriteChannel.restoreCaller(previousCaller);
       closeQuietly(printRenders);
     }
   }
@@ -548,6 +560,7 @@ public class McpServlet extends HttpServlet {
           .respBytes(call.respBytes())
           .clientName(client.getName())
           .clientVersion(client.getVersion())
+          .conversationKey(McpUsageTelemetry.currentConversationKey())
           .rowType(isFeedback ? McpUsageRow.ROW_TYPE_FEEDBACK : McpUsageRow.ROW_TYPE_TOOL_CALL)
           .payload(payload)
           .build();

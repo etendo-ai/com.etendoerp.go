@@ -37,6 +37,7 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
@@ -44,6 +45,9 @@ import org.openbravo.dal.core.OBContext;
 import com.etendoerp.go.schemaforge.BatchJobService.JobException;
 import com.etendoerp.go.schemaforge.BatchJobService.Owner;
 import com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry;
+import com.etendoerp.go.usageevents.UsageEvent;
+import com.etendoerp.go.usageevents.UsageEventRecorder;
+import com.etendoerp.go.usageevents.UsageEventTypes;
 
 /**
  * @covers com.etendoerp.go.schemaforge.BatchJobService
@@ -697,6 +701,95 @@ public class BatchJobServiceTest {
     assertEquals(a.toString(), b.toString());
   }
 
+  // ── usage event: batch.job.finished (ETP-6557) ──────────────────────────────
+
+  /** Runs {@code action} with the recorder mocked and returns every finished-job event. */
+  private static List<UsageEvent> recordedEvents(ThrowingRunnable action) throws Exception {
+    try (MockedStatic<UsageEventRecorder> recorder = Mockito.mockStatic(UsageEventRecorder.class)) {
+      action.run();
+      ArgumentCaptor<UsageEvent> captor = ArgumentCaptor.forClass(UsageEvent.class);
+      recorder.verify(() -> UsageEventRecorder.submit(captor.capture()), Mockito.atLeast(0));
+      List<UsageEvent> finished = new ArrayList<>();
+      for (UsageEvent event : captor.getAllValues()) {
+        if (UsageEventTypes.BATCH_JOB_FINISHED.equals(event.eventType())) {
+          finished.add(event);
+        }
+      }
+      return finished;
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  @Test
+  public void aJobThatFinishesRecordsOneEventWithItsChannelStateAndRowCounters() throws Exception {
+    BatchJobService.RowRunner runner = rowOps -> "p1".equals(rowOps.getJSONObject(0).getString("id"))
+        ? rejected("p1") : committing(new ArrayList<>()).run(rowOps);
+    List<UsageEvent> events = recordedEvents(() -> {
+      service.submit(ALICE, rows(3), "mcp", runner);
+      executor.runAll();
+    });
+
+    assertEquals(1, events.size());
+    UsageEvent event = events.get(0);
+    assertEquals("mcp", event.source());
+    assertEquals("partial", event.outcome());
+    assertEquals("C1", event.clientId());
+    assertEquals("U1", event.userId());
+    JSONObject props = new JSONObject(event.properties());
+    assertEquals(3, props.getInt("totalRows"));
+    assertEquals(3, props.getInt("processedRows"));
+    assertEquals(2, props.getInt("committedRows"));
+    assertEquals(1, props.getInt("failedRows"));
+  }
+
+  @Test
+  public void aQueuedJobCancelledBeforeItStartsRecordsACancelledEventWithNothingProcessed()
+      throws Exception {
+    List<UsageEvent> events = recordedEvents(() -> {
+      String id = submit(ALICE, rows(2), committing(new ArrayList<>()));
+      service.cancel(ALICE, id);
+      executor.runAll(); // the worker finds it cancelled and records nothing more
+    });
+
+    assertEquals(1, events.size());
+    assertEquals("cancelled", events.get(0).outcome());
+    assertEquals("rest", events.get(0).source());
+    JSONObject props = new JSONObject(events.get(0).properties());
+    assertEquals(2, props.getInt("totalRows"));
+    assertEquals(0, props.getInt("processedRows"));
+  }
+
+  @Test
+  public void aSweptJobRecordsAnInterruptedEventAndItsWorkerRecordsNoSecondOne() throws Exception {
+    BatchJobService.RowRunner runner = rowOps -> {
+      JSONObject out = committing(new ArrayList<>()).run(rowOps);
+      if ("p1".equals(rowOps.getJSONObject(0).getString("id"))) {
+        store.now += BatchJobService.STALE_SECONDS + 1;
+        service.status(ALICE, store.jobs.keySet().iterator().next()); // sweeps on read
+      }
+      return out;
+    };
+    List<UsageEvent> events = recordedEvents(() -> {
+      submit(ALICE, rows(4), runner);
+      executor.runAll();
+    });
+
+    assertEquals(1, events.size());
+    assertEquals("interrupted", events.get(0).outcome());
+    JSONObject props = new JSONObject(events.get(0).properties());
+    assertEquals(1, props.getInt("processedRows"));
+    assertEquals(1, props.getInt("committedRows"));
+  }
+
+  @Test
+  public void theFinishedEventIsServerOnly() {
+    assertTrue(UsageEventTypes.isServerOnly(UsageEventTypes.BATCH_JOB_FINISHED));
+  }
+
   // ── fakes ────────────────────────────────────────────────────────────────
 
   /** In-memory store; {@code now} is the shared clock in seconds. */
@@ -821,12 +914,12 @@ public class BatchJobServiceTest {
     }
 
     @Override
-    public synchronized int sweepStale(int staleSeconds) {
-      int swept = 0;
+    public synchronized List<JobRecord> sweepStale(int staleSeconds) {
+      List<JobRecord> swept = new ArrayList<>();
       for (JobRecord job : jobs.values()) {
         if (job.state.isActive() && now - heartbeat.get(job.id) > staleSeconds) {
           job.state = BatchJobState.INTERRUPTED;
-          swept++;
+          swept.add(job);
         }
       }
       return swept;

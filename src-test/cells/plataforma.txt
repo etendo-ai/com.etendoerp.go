@@ -127,6 +127,7 @@ com.etendoerp.go.mcp.McpUsageTenantQaTest
 com.etendoerp.go.mcp.McpVectorTextFallbackTest
 com.etendoerp.go.mcp.McpVerbsSectionTest
 com.etendoerp.go.mcp.McpWhoamiToolTest
+com.etendoerp.go.mcp.McpWriteUsageTest
 com.etendoerp.go.mcp.McpWindowDeclaredActionsTest
 com.etendoerp.go.mcp.McpWriteGateTest
 com.etendoerp.go.mcp.McpWriteRequestSupportClearedMandatoryTest
@@ -463,6 +464,7 @@ com.etendoerp.go.schemaforge.NeoUsageEventEndpointTest
 com.etendoerp.go.schemaforge.NeoVectorSearchEndpointTest
 com.etendoerp.go.schemaforge.NeoWriteChannelTest
 com.etendoerp.go.schemaforge.NeoWritePreflightTest
+com.etendoerp.go.schemaforge.NeoWriteUsageTest
 com.etendoerp.go.schemaforge.PopulateSpecProcessTest
 com.etendoerp.go.schemaforge.PrintableDataTest
 com.etendoerp.go.schemaforge.ReactivationSupportTest

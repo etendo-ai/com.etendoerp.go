@@ -99,10 +99,24 @@ class NeoSubEndpointDispatcher {
     // ETP-5840: like the defaults sub-endpoint (ETP-5680), the hooks see the query string, so a
     // GET action such as currencyOptions can take an input (`date`) without reading the servlet
     // request. Structural: every action gets it; one that reads nothing is unaffected.
-    return handleHookedSubEndpoint(new HookedSubEndpointRequest(spec, pathInfo.entityName,
+    HookedSubEndpointRequest hooked = new HookedSubEndpointRequest(spec, pathInfo.entityName,
         NeoEndpointType.ACTION, pathInfo.actionName, method, actionParams,
         () -> servlet.buttonHandler.handleButtonAction(pathInfo, method, request, actionEntity))
-        .withQueryParams(servlet.extractQueryParams(request)), response);
+        .withQueryParams(servlet.extractQueryParams(request));
+    if (!"POST".equals(method)) {
+      return handleHookedSubEndpoint(hooked, response);
+    }
+    // ETP-6557: running an action is a business write; listing them (GET) is not.
+    long startedAt = System.nanoTime();
+    NeoResponse result = null;
+    try {
+      result = servlet.hookDispatcher.dispatchWithHooks(hooked);
+    } finally {
+      NeoWriteUsage.recordResponse(pathInfo.specName, pathInfo.entityName,
+          NeoWriteUsage.ACTION_ACTION, result, pathInfo.recordId, startedAt);
+    }
+    servlet.writeResponse(response, result);
+    return true;
   }
 
   private boolean handleEvaluateDisplaySubEndpoint(SFSpec spec, NeoPathInfo pathInfo, String method,

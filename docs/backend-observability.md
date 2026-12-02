@@ -135,7 +135,9 @@ must still name the `ETGO_Account` lookup table's test-account flag in Mixpanel.
 
 `backend_write_operation_completed` is emitted by NEO CRUD for write methods
 only: `POST`, `PUT`, `PATCH`, and `DELETE`. `GET` requests are not emitted to
-avoid high-volume read telemetry.
+avoid high-volume read telemetry. Since ETP-6557 it carries `channel` (`rest`, `mcp`, `rest_batch`,
+`mcp_batch`, from `NeoWriteChannel`). The authoritative per-write record, every channel included,
+is the `neo.write.completed` usage event (`neo-headless.md` 4.15).
 
 ## Payload Safety
 
@@ -151,6 +153,8 @@ Allowed low-cardinality keys:
 - `change_origin`
 - `change_trigger`
 - `channel`
+- `conversationKey` (ETP-6557: the copilot conversation of a `backend_mcp_tool_call_completed`,
+  an opaque id validated as `[A-Za-z0-9_-]{1,60}`)
 - `confidence` (ETP-5581)
 - `currency` — an ISO code, three upper-case letters or digits; any other value is dropped (ETP-6365)
 - `currency_origin` — only `manual` or `auto` (ETP-6365)
