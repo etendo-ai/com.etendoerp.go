@@ -72,8 +72,9 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       {@code prepareRemittanceAccount} / {@code sepaFileData}, and by {@code process} /
  *       {@code confirm}. An account whose links were
  *       deactivated when it left Bank is not re-provisioned.</li>
- *   <li><b>Defaults</b> never prefill an account that is not a remittance account, an account
- *       without a valid IBAN included ({@link #afterHandle}).</li>
+ *   <li><b>Defaults</b> (ETP-6516) prefill no account, no type and no name: the user picks the
+ *       account and the type, and the name is only suggested as a placeholder
+ *       ({@code name$_placeholder}); a name left empty is filled on create ({@link #afterHandle}).</li>
  *   <li><b>Writes.</b> The account must be a remittance account (above, 422) and the type must be a
  *       provisioned remittance type whose payment method is actively linked to that account
  *       ({@code ETGO_RemittanceTypeNotAvailable}); a processed remittance cannot be
@@ -97,10 +98,10 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       cascade from touching the account for the same reason. The one answer given is the
  *       <b>name suggestion</b> ({@link RemittanceNameSuggestion}): a change of {@code dueDate} or
  *       {@code remittanceType} on a NEW remittance answers
- *       {@code updates.name = {value, suggested: true}} — «Cobros noviembre 2026» — unless the
- *       form's name is a name the user typed. {@code suggested} tells the SPA to apply it only to a
- *       name field the user never edited; an existing remittance (the form carries an {@code id})
- *       never gets one. Every other callout is answered empty.</li>
+ *       {@code updates["name$_placeholder"] = {value}} — «Cobros noviembre 2026» — a PLACEHOLDER
+ *       the SPA shows in the empty name field and never saves (ETP-6516; the name value is never
+ *       touched, so a typed name is never overwritten); an existing remittance (the form carries
+ *       an {@code id}) never gets one. Every other callout is answered empty.</li>
  *   <li><b>«Datos para el fichero SEPA»</b>: declared read action {@code sepaFileData}
  *       ({@link RemittanceSepaFileData}, {@link RemittanceSepaFileDataAction}) — the account's IBAN and the
  *       computed creditor identifier, for a saved or a new remittance. The IBAN the user types
@@ -170,7 +171,13 @@ public class RemittanceHeaderHandler extends RemittanceAccountRules implements N
 
   /** A Bank account with a valid IBAN but without the remittance payment methods. */
   static final String MSG_ACCOUNT_NOT_ALLOWED = "ETGO_RemittanceAccountNotAllowed";
-  static final String MSG_ACCOUNT_NOT_BANK = "ETGO_RemittanceAccountNotBank";
+  /**
+   * ETP-6516: a create without the account / without the type (422). Catalog-only
+   * ({@code neo_hints}), no {@code AD_MESSAGE} row.
+   */
+  static final String MSG_ACCOUNT_REQUIRED = "ETGO_RemittanceAccountRequired";
+  static final String MSG_TYPE_REQUIRED = "ETGO_RemittanceTypeRequired";
+  static final String MSG_ACCOUNT_NOT_BANK ="ETGO_RemittanceAccountNotBank";
   static final String MSG_ACCOUNT_IBAN_REQUIRED = "ETGO_RemittanceAccountIbanRequired";
   /**
    * ETP-6247: the account is not in euros, the only currency of a SEPA remittance account.
@@ -224,10 +231,11 @@ public class RemittanceHeaderHandler extends RemittanceAccountRules implements N
   }
 
   /**
-   * DEFAULTS: never prefill an account that is not a remittance account. The account column has no
-   * AD default, so the generic resolver falls back to the first account it finds, which the
-   * account selector would not even offer; the default is dropped then, and the type with it,
-   * since the type depends on the account.
+   * DEFAULTS (ETP-6516): a new remittance starts with no account, no type and no name. The
+   * account and type columns have no AD default, so the generic resolver falls back to the first
+   * combo option it finds (Classic parity); this window drops both, and the type depends on the
+   * account anyway. A default name that is blank or has the shape of a suggestion is dropped too;
+   * its suggestion travels as {@code name$_placeholder} instead ({@link RemittanceNameCallout}).
    *
    * <p>CRUD (ETP-6247): nothing. A remittance created through GO keeps
    * {@code EM_Etar_Automaticprocess = N}: it is processed without the automatic settlement and
@@ -242,27 +250,50 @@ public class RemittanceHeaderHandler extends RemittanceAccountRules implements N
     JSONObject defaults = previous != null && previous.getBody() != null
         ? previous.getBody().optJSONObject("defaults")
         : null;
-    if (defaults == null || !defaults.has(FIELD_ACCOUNT)) {
+    if (defaults == null) {
       return null;
     }
     OBContext.setAdminMode(true);
     try {
-      String accountId = idOf(defaults.opt(FIELD_ACCOUNT));
-      FIN_FinancialAccount account = accountId != null ? loadAccount(accountId) : null;
-      if (accountId != null && account != null && eligibilityRefusal(account) == null) {
-        return null;
-      }
+      boolean changed = false;
+      // ETP-6516: a new remittance starts with NO account and NO type, whichever account the
+      // generic first-option fallback found, so the user chooses them (the type follows the
+      // account). The generic fallback itself is unchanged; this window overrides its answer.
       for (String key : List.of(FIELD_ACCOUNT, FIELD_TYPE)) {
-        defaults.remove(key);
-        defaults.remove(key + "$_identifier");
+        changed |= defaults.remove(key) != null;
+        changed |= defaults.remove(key + "$_identifier") != null;
       }
-      return NeoResponse.ok(previous.getBody());
-    } catch (RuntimeException e) {
-      log.warn("remittance defaults: could not check the default account: {}", e.getMessage());
+      changed |= dropSuggestedNameDefault(defaults);
+      String placeholder = RemittanceNameCallout.placeholderForDefaults(this,
+          RemittanceNameCallout.stringOf(defaults.opt(FIELD_DUE_DATE)));
+      if (placeholder != null) {
+        defaults.put(RemittanceNameCallout.NAME_PLACEHOLDER_KEY, placeholder);
+        changed = true;
+      }
+      return changed ? NeoResponse.ok(previous.getBody()) : null;
+    } catch (RuntimeException | JSONException e) {
+      log.warn("remittance defaults: could not adjust the defaults: {}", e.getMessage());
       return null;
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * ETP-6516: the name starts EMPTY (its suggestion is the placeholder). A default name that is
+   * blank or has the shape of a suggestion is dropped; any other default is left alone.
+   */
+  private static boolean dropSuggestedNameDefault(JSONObject defaults) {
+    Object name = defaults.opt(FIELD_NAME);
+    if (name == null) {
+      return false;
+    }
+    String text = RemittanceNameCallout.stringOf(name);
+    if (StringUtils.isNotBlank(text) && !RemittanceNameSuggestion.isSuggestion(text)) {
+      return false;
+    }
+    defaults.remove(FIELD_NAME);
+    return true;
   }
 
   /**

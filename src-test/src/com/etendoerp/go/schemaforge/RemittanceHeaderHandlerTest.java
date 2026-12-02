@@ -217,6 +217,80 @@ class RemittanceHeaderHandlerTest {
     verify(handler).isTypeAvailable(account, type);
   }
 
+  // ETP-6516: a create must choose its account and its type; nothing is defaulted.
+
+  @Test
+  void aCreateWithoutTheAccountIsRefused422BeforeAnythingIsLoaded() throws Exception {
+    NeoResponse response = handler.handle(create(bodyWithout("financialAccount")));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceAccountRequired", messageKey(response));
+    verify(handler, never()).loadAccount(any());
+    verify(handler, never()).loadType(any());
+  }
+
+  @Test
+  void aCreateWithoutTheTypeIsRefused422() throws Exception {
+    NeoResponse response = handler.handle(create(bodyWithout("remittanceType")));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceTypeRequired", messageKey(response));
+    verify(handler, never()).loadAccount(any());
+  }
+
+  @Test
+  void aCreateWithABlankOrNullAccountOrTypeIsRefused422() throws Exception {
+    assertEquals("ETGO_RemittanceAccountRequired", messageKey(handler.handle(
+        create(validBody().put("financialAccount", "  ")))));
+    assertEquals("ETGO_RemittanceAccountRequired", messageKey(handler.handle(
+        create(validBody().put("financialAccount", JSONObject.NULL)))));
+    assertEquals("ETGO_RemittanceTypeRequired", messageKey(handler.handle(
+        create(validBody().put("remittanceType", "")))));
+  }
+
+  /**
+   * MCP create / batch: the body already holds a first-option placeholder injected before the
+   * pre-hook, but the caller never sent it: the hook context carries what the caller sent.
+   */
+  @Test
+  void aCreateWhoseAccountOrTypeWasInjectedNotSentIsRefused422() throws Exception {
+    NeoContext ctx = create(validBody());
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "remittanceType"));
+    assertEquals("ETGO_RemittanceAccountRequired", messageKey(handler.handle(ctx)));
+
+    NeoContext typeless = create(validBody());
+    when(typeless.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "financialAccount"));
+    assertEquals("ETGO_RemittanceTypeRequired", messageKey(handler.handle(typeless)));
+  }
+
+  @Test
+  void aCreateWithBothSentIsNotRefusedForThem() throws Exception {
+    FIN_FinancialAccount account = stubAccount(true);
+    RemittanceType type = stubType();
+    doReturn(true).when(handler).isTypeAvailable(account, type);
+    NeoContext ctx = create(validBody());
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "financialAccount", "remittanceType"));
+
+    assertNull(handler.handle(ctx));
+  }
+
+  @Test
+  void anUpdateThatOmitsAccountAndTypeIsNotRefused() throws Exception {
+    stubStored(false);
+
+    assertNull(handler.handle(context("PATCH", NeoEndpointType.CRUD,
+        new JSONObject().put("name", "Nuevo nombre"), REM_ID)));
+  }
+
+  private static JSONObject bodyWithout(String field) throws Exception {
+    JSONObject body = validBody();
+    body.remove(field);
+    return body;
+  }
+
   @Test
   void referencesAreReadAsPlainIdsOrAsIdObjects() throws Exception {
     FIN_FinancialAccount account = stubAccount(true);
@@ -711,6 +785,8 @@ class RemittanceHeaderHandlerTest {
     // ETP-6247: the direction lets the SPA show the scheme option before the first save.
     assertEquals("collection", items.getJSONObject(0).getString("direction"));
     assertEquals("payment", items.getJSONObject(1).getString("direction"));
+    // ETP-6516: the SPA auto-selects a type only when exactly one is offered.
+    assertEquals("single", response.getBody().getString("autoSelect"));
     assertEquals(2, queries.size());
     for (Recorded query : queries) {
       assertTrue(query.hql.contains("p.name = :marker"), query.hql);
@@ -996,51 +1072,66 @@ class RemittanceHeaderHandlerTest {
   // ---------------------------------------------------------------- DEFAULTS
 
   /**
-   * The generic defaults may prefill any account; one that is not a remittance account — a Cash
-   * one, or a Bank one without the remittance methods — is dropped, and the type with it, while
-   * the other defaults stay.
+   * ETP-6516: a new remittance starts with no account and no type, even when the generic
+   * first-option fallback found a perfectly valid remittance account; the other defaults stay, and
+   * the account is not even loaded.
    */
   @Test
-  void theDefaultsDropAnAccountThatIsNotARemittanceAccountAndItsType() throws Exception {
-    FIN_FinancialAccount cash = bankAccount(ACC_ID, "Caja", ES_IBAN);
-    when(cash.getType()).thenReturn("C");
-    FIN_FinancialAccount unlinked = bankAccount(ACC_ID, "BBVA", ES_IBAN);
-    doReturn(false).when(handler).hasRemittanceMethods(unlinked);
+  void theDefaultsNeverPrefillTheAccountNorTheType() throws Exception {
+    FIN_FinancialAccount account = bankAccount(ACC_ID, "BBVA", ES_IBAN);
+    doReturn(true).when(handler).hasRemittanceMethods(account);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
 
-    for (FIN_FinancialAccount account : List.of(cash, unlinked)) {
-      doReturn(account).when(handler).loadAccount(ACC_ID);
+    NeoResponse response = handler.afterHandle(defaultsContext());
 
-      NeoResponse response = handler.afterHandle(defaultsContext());
-
-      JSONObject defaults = response.getBody().getJSONObject("defaults");
-      assertFalse(defaults.has("financialAccount"), defaults.toString());
-      assertFalse(defaults.has("financialAccount$_identifier"), defaults.toString());
-      assertFalse(defaults.has("remittanceType"), defaults.toString());
-      assertFalse(defaults.has("remittanceType$_identifier"), defaults.toString());
-      assertEquals("Remesa noviembre", defaults.getString("name"), "other defaults stay");
-    }
-    verify(handler, never()).hasRemittanceMethods(cash);
+    JSONObject defaults = response.getBody().getJSONObject("defaults");
+    assertFalse(defaults.has("financialAccount"), defaults.toString());
+    assertFalse(defaults.has("financialAccount$_identifier"), defaults.toString());
+    assertFalse(defaults.has("remittanceType"), defaults.toString());
+    assertFalse(defaults.has("remittanceType$_identifier"), defaults.toString());
+    assertEquals("2026-11-15", defaults.getString("dueDate"), "other defaults stay");
+    verify(handler, never()).loadAccount(any());
   }
 
-  /**
-   * A Bank account with the remittance methods but no valid IBAN may be chosen in the selector,
-   * but it is never prefilled: the defaults drop it, and the type with it.
-   */
+  /** ETP-6516: the name starts empty; its suggestion (generic: no type yet) is the placeholder. */
   @Test
-  void theDefaultsKeepALinkedAccountWithoutAValidIban() throws Exception {
-    // ETP-6247: the remittance can carry its own IBAN, so the account need not have one.
-    FIN_FinancialAccount noIban = bankAccount(ACC_ID, "BBVA", null);
-    FIN_FinancialAccount brokenIban = bankAccount(ACC_ID, "BBVA", ES_IBAN_BAD_CHECKSUM);
+  void theDefaultsCarryTheNameAsAPlaceholderNotAsAValue() throws Exception {
+    NeoResponse response = handler.afterHandle(defaultsContext("Remesa noviembre 2026"));
 
-    for (FIN_FinancialAccount account : List.of(noIban, brokenIban)) {
-      doReturn(true).when(handler).hasRemittanceMethods(account);
-      doReturn(account).when(handler).loadAccount(ACC_ID);
-
-      assertNull(handler.afterHandle(defaultsContext()));
-    }
+    JSONObject defaults = response.getBody().getJSONObject("defaults");
+    assertFalse(defaults.has("name"), defaults.toString());
+    assertEquals("Remesa noviembre 2026", defaults.getString("name$_placeholder"));
   }
 
-  /** A remittance account is kept as the default: the generic result stands. */
+  /** ETP-6516: a default name that is not a suggestion is not ours to drop. */
+  @Test
+  void aDefaultNameThatIsNotASuggestionStays() throws Exception {
+    NeoResponse response = handler.afterHandle(defaultsContext("Mi remesa"));
+
+    assertEquals("Mi remesa", response.getBody().getJSONObject("defaults").getString("name"));
+  }
+
+  /** ETP-6516: no expected date in the defaults, no placeholder to compute. */
+  @Test
+  void theDefaultsWithoutADueDateCarryNoPlaceholder() throws Exception {
+    NeoContext ctx = context("GET", NeoEndpointType.DEFAULTS, null, null);
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(new JSONObject()
+        .put("defaults", new JSONObject().put("description", "x"))));
+
+    assertNull(handler.afterHandle(ctx));
+  }
+
+  /** ETP-6516: the placeholder follows the request language, like every suggestion. */
+  @Test
+  void thePlaceholderInTheDefaultsFollowsTheRequestLanguage() throws Exception {
+    doReturn("en_US").when(handler).currentLanguage();
+
+    NeoResponse response = handler.afterHandle(defaultsContext("x"));
+
+    assertEquals("Remittance November 2026", response.getBody().getJSONObject("defaults")
+        .getString("name$_placeholder"));
+  }
+
   // ---------------------------------------------------------------- manual settlement (ETP-6247)
 
   /**
@@ -1061,19 +1152,16 @@ class RemittanceHeaderHandlerTest {
   }
 
 
-  @Test
-  void theDefaultsKeepARemittanceAccount() throws Exception {
-    FIN_FinancialAccount account = bankAccount(ACC_ID, "BBVA", ES_IBAN);
-    doReturn(true).when(handler).hasRemittanceMethods(account);
-    doReturn(account).when(handler).loadAccount(ACC_ID);
-
-    assertNull(handler.afterHandle(defaultsContext()));
+  private static NeoContext defaultsContext() throws Exception {
+    return defaultsContext("Remesa noviembre");
   }
 
-  private static NeoContext defaultsContext() throws Exception {
+  /** The generic defaults of a new remittance: first-option account and type, a date, a name. */
+  private static NeoContext defaultsContext(String name) throws Exception {
     JSONObject defaults = new JSONObject().put("financialAccount", ACC_ID)
         .put("financialAccount$_identifier", "BBVA").put("remittanceType", TYPE_ID)
-        .put("remittanceType$_identifier", "SEPA CORE").put("name", "Remesa noviembre");
+        .put("remittanceType$_identifier", "SEPA CORE").put("dueDate", "2026-11-15")
+        .put("name", name);
     NeoContext ctx = context("GET", NeoEndpointType.DEFAULTS, null, null);
     when(ctx.getPreviousResult())
         .thenReturn(NeoResponse.ok(new JSONObject().put("defaults", defaults)));
@@ -1101,10 +1189,12 @@ class RemittanceHeaderHandlerTest {
     NeoResponse response = handler.handle(callout());
 
     assertEquals(200, response.getHttpStatus());
-    JSONObject name = response.getBody().getJSONObject("updates").getJSONObject("name");
-    assertEquals("Remesa noviembre 2026", name.getString("value"));
-    assertTrue(name.getBoolean("suggested"));
-    assertEquals(1, response.getBody().getJSONObject("updates").length());
+    JSONObject updates = response.getBody().getJSONObject("updates");
+    // ETP-6516: a placeholder under the companion key, never the value of `name`.
+    assertEquals("Remesa noviembre 2026",
+        updates.getJSONObject("name$_placeholder").getString("value"));
+    assertFalse(updates.has("name"), updates.toString());
+    assertEquals(1, updates.length());
     assertEquals(0, response.getBody().getJSONObject("combos").length());
     assertEquals(0, response.getBody().getJSONArray("messages").length());
     verify(handler, never()).loadType(any());
@@ -1144,11 +1234,19 @@ class RemittanceHeaderHandlerTest {
     assertEquals("Remesa noviembre 2026", suggestedName(handler.handle(callout())));
   }
 
+  /**
+   * ETP-6516: the callout never writes the name value, so a typed name is untouched; only the
+   * placeholder (shown if the user clears the field) is refreshed.
+   */
   @Test
   void aNameTheUserTypedIsNeverReplaced() throws Exception {
     givenCallout("dueDate", "2026-11-15", new JSONObject().put("name", "Mi remesa"));
 
-    assertEmptyCallout(handler.handle(callout()));
+    JSONObject updates = handler.handle(callout()).getBody().getJSONObject("updates");
+
+    assertFalse(updates.has("name"), updates.toString());
+    assertEquals("Remesa noviembre 2026",
+        updates.getJSONObject("name$_placeholder").getString("value"));
   }
 
   @Test
@@ -1170,17 +1268,23 @@ class RemittanceHeaderHandlerTest {
 
   @Test
   void aCalloutOnAnyOtherFieldIsAnsweredEmpty() throws Exception {
-    givenCallout("financialAccount", ACC_ID, new JSONObject().put("dueDate", "2026-11-15"));
+    givenCallout("description", "x", new JSONObject().put("dueDate", "2026-11-15"));
 
     assertEmptyCallout(handler.handle(callout()));
     verify(handler, never()).loadType(any());
   }
 
+  /**
+   * ETP-6516: changing the account clears the type (the user chooses it again), so the name
+   * placeholder goes back to the generic wording, whatever type the stale form state still holds.
+   */
   @Test
-  void aSuggestionEqualToTheCurrentNameIsNotResent() throws Exception {
-    givenCallout("dueDate", "2026-11-15", new JSONObject().put("name", "Remesa noviembre 2026"));
+  void anAccountChangeResetsThePlaceholderToTheGenericName() throws Exception {
+    givenCallout("financialAccount", ACC_ID, new JSONObject().put("dueDate", "2026-11-15")
+        .put("remittanceType", TYPE_ID));
 
-    assertEmptyCallout(handler.handle(callout()));
+    assertEquals("Remesa noviembre 2026", suggestedName(handler.handle(callout())));
+    verify(handler, never()).loadType(any());
   }
 
   @Test
@@ -3001,9 +3105,9 @@ class RemittanceHeaderHandlerTest {
   }
 
   private static String suggestedName(NeoResponse response) throws Exception {
-    JSONObject name = response.getBody().getJSONObject("updates").getJSONObject("name");
-    assertTrue(name.getBoolean("suggested"));
-    return name.getString("value");
+    JSONObject updates = response.getBody().getJSONObject("updates");
+    assertFalse(updates.has("name"), "the name value is never written: " + updates);
+    return updates.getJSONObject("name$_placeholder").getString("value");
   }
 
   private static void assertEmptyCallout(NeoResponse response) throws Exception {
