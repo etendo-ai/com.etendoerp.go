@@ -3581,7 +3581,7 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     `{created, updated, removed, message}`, counted in dues. Removal is explicit on purpose: the
     dialog is paginated and searchable, so "whatever is not in the list" would drop every due off
     the loaded page.
-  - `refreshLine` (POST; body `{lineId}`; ETP-6516; `RemittanceLineRefresh`) — «Actualizar línea».
+  - `refreshLine` (POST; body `{lineId}`; ETP-6516; `RemittanceLineRefresh`) — refreshes a line (the ↺ arrow of «A remesar» in the SPA).
     A payment registered on the invoice AFTER its line was added splits the due's schedule detail
     (the paid 5.00 keeps the line, the rest, 9.52, is a new free detail). The line then points to a
     paid detail: the file check says `ETGO_RemittanceFileLineDueSettled` (below), the inline «A remesar»
@@ -3615,8 +3615,8 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     amount (`InvoiceRemittance.payableAmount ≠ 0`), the line problem is `ETGO_RemittanceFileLineDueSettled`
     (`{1}` = invoice, `{2}` = the free amount; a `scope: line` problem with `lineId`, `lineIds`,
     `invoiceId`, `documentNo` as the other amount problems) instead of `…AmountInvalid`; with nothing
-    free left the old message stays (the line can only be removed). The SPA offers «Actualizar línea»
-    (`refreshLine`) next to it.
+    free left the old message stays (the line can only be removed). The message points to the ↺ arrow of «A remesar»
+    on the line: the SPA has no button next to it, the arrow calls `refreshLine`.
     That free amount does NOT subtract the details held by another draft remittance (they have no
     payment yet); the taken-detail guard only catches a line on the very same detail another
     draft holds, not two drafts sharing a due's free amount through different details.
