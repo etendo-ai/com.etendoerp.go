@@ -177,7 +177,7 @@ final class SignupAdminRequests {
       return JSONObject.NULL;
     }
     return new JSONObject()
-        .put("grantedUntil", grant.grantedUntil() == null ? JSONObject.NULL
+        .put(FIELD_GRANTED_UNTIL, grant.grantedUntil() == null ? JSONObject.NULL
             : grant.grantedUntil().toString());
   }
 }
