@@ -981,6 +981,10 @@ public class McpToolRouter {
       errorObj.put("missingFields", missingFields);
       errorObj.put("hint", "Provide these fields in the request, or use etendo_selectors to find valid values for foreignKey fields");
       errorObj.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+      // ETP-6284: one missing field whose selector the entity serves itself is named, with the
+      // values on offer, as the entity's own refusal names it (structural, no entity named).
+      McpWriteRequestSupport.attachCustomizedOptions(errorObj, sfEntity, filteredBody,
+          parentIdValue);
       return wrapAsErrorContent(errorObj);
     }
 
@@ -1208,6 +1212,8 @@ public class McpToolRouter {
     JSONObject clearedError = McpWriteRequestSupport.rejectClearedMandatoryFields(filteredBody,
         adTab, dalEntity, SYSTEM_COLUMNS, SELECTOR_REFS, sfEntity, NeoLanguage.currentCode());
     if (clearedError != null) {
+      // ETP-6284: same naming of the field and its offered values as the create pre-check.
+      McpWriteRequestSupport.attachCustomizedOptions(clearedError, sfEntity, filteredBody, null);
       return wrapAsErrorContent(clearedError);
     }
 

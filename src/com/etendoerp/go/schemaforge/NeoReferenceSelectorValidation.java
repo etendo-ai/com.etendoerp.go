@@ -443,8 +443,10 @@ public final class NeoReferenceSelectorValidation {
    * entity narrows (the import taxes of a purchase invoice's tax lines) is where a caller is most
    * likely to have picked from the wider generic list; naming what is on offer ends the retry.
    * Structural: any customized selector, no entity named. Never throws — a refusal stays a refusal.
+   * Public for the MCP required-field refusals ({@code McpWriteRequestSupport#attachCustomizedOptions}).
    */
-  static JSONArray customizedOptions(SFEntity sfEntity, String key, Map<String, String> context) {
+  public static JSONArray customizedOptions(SFEntity sfEntity, String key,
+      Map<String, String> context) {
     try {
       NeoResponse served = NeoCustomizedSelectorCheck.query(sfEntity, key, null,
           REFUSAL_OPTIONS_LIMIT, context);

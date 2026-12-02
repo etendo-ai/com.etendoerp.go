@@ -50,6 +50,7 @@ import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoPropertyPaths;
 import com.etendoerp.go.schemaforge.NeoReferenceActiveness;
 import com.etendoerp.go.schemaforge.NeoReferenceOwnership;
+import com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation;
 import com.etendoerp.go.schemaforge.NeoServerOwnedFields;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -603,6 +604,67 @@ final class McpWriteRequestSupport {
       }
     }
     return cleared.length() == 0 ? null : buildClearedMandatoryError(cleared, langCode);
+  }
+
+  /**
+   * Names, on a required-field refusal for ONE field whose selector the entity's customization
+   * serves itself, that field ({@code field}) and the first values its selector offers
+   * ({@code options}), and says so in the hint (ETP-6284). Both MCP required-field refusals — the
+   * create pre-check and the cleared-field check of an update — run before the entity's pre-hook,
+   * so a value sent as {@code null} or {@code ""} never reached the customization's own refusal,
+   * which carries the same two keys; now the answer does not depend on how the value was left out.
+   *
+   * <p>Structural: it names no entity or field, applies only to a customized selector
+   * ({@link NeoReferenceSelectorValidation#customizedOptions}), and leaves the error untouched in
+   * every other case or on any failure.</p>
+   *
+   * @param error    the refusal, with its {@code missingFields}; mutated in place
+   * @param sfEntity the entity written
+   * @param body     the write body (DAL property names), read as the selector context
+   * @param parentId the parent id of a child create, or {@code null}
+   */
+  static void attachCustomizedOptions(JSONObject error, SFEntity sfEntity, JSONObject body,
+      String parentId) {
+    try {
+      JSONArray missing = error == null ? null
+          : error.optJSONArray(McpConstants.KEY_MISSING_FIELDS);
+      JSONObject only = missing != null && missing.length() == 1 ? missing.optJSONObject(0) : null;
+      String name = only == null ? null : StringUtils.trimToNull(only.optString("name", null));
+      if (name == null) {
+        return;
+      }
+      JSONArray options = NeoReferenceSelectorValidation.customizedOptions(sfEntity, name,
+          selectorContext(body, parentId));
+      if (options == null || options.length() == 0) {
+        return;
+      }
+      error.put("field", name);
+      error.put("options", options);
+      error.put(McpConstants.KEY_HINT, error.optString(McpConstants.KEY_HINT, "")
+          + " 'options' lists the first values the selector of '" + name + "' offers.");
+    } catch (JSONException | RuntimeException e) {
+      // a missing diagnostic must never change the refusal itself
+    }
+  }
+
+  /** The body's scalar values (a reference by its id) plus the parent id, as selector context. */
+  private static Map<String, String> selectorContext(JSONObject body, String parentId) {
+    Map<String, String> context = new HashMap<>();
+    if (body != null) {
+      Iterator<?> keys = body.keys();
+      while (keys.hasNext()) {
+        String key = String.valueOf(keys.next());
+        Object value = body.opt(key);
+        Object raw = value instanceof JSONObject ? ((JSONObject) value).opt("id") : value;
+        if (raw instanceof String || raw instanceof Number || raw instanceof Boolean) {
+          context.put(key, String.valueOf(raw));
+        }
+      }
+    }
+    if (StringUtils.isNotBlank(parentId)) {
+      context.put(McpConstants.PARAM_PARENT_ID, parentId);
+    }
+    return context;
   }
 
   /** {@code AD_MESSAGE} values of the cleared-required-field refusal (ETP-5726, OBS-1). */

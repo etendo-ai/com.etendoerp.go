@@ -329,4 +329,57 @@ class McpWriteRequestSupportClearedMandatoryTest {
               java.util.ResourceBundle.Control.FORMAT_PROPERTIES)).getString(key);
     }
   }
+  // ── ETP-6284: a customized selector's field is named with its options ────────────────────
+
+  @Test
+  @DisplayName("one missing field served by the entity's own selector gets field and options")
+  void aSingleMissingCustomizedFieldIsNamedWithItsOptions() throws Exception {
+    JSONObject error = new JSONObject().put("hint", "Provide these fields.")
+        .put("missingFields", new JSONArray().put(new JSONObject().put("name", "tax")));
+    JSONArray options = new JSONArray()
+        .put(new JSONObject().put("id", "tax-imp").put("label", "Importaciones 21%"));
+    try (MockedStatic<com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation> validation =
+        mockStatic(com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation.class)) {
+      validation.when(() -> com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation
+          .customizedOptions(any(), org.mockito.ArgumentMatchers.eq("tax"), any()))
+          .thenReturn(options);
+
+      McpWriteRequestSupport.attachCustomizedOptions(error, sfEntity,
+          new JSONObject().put("tax", JSONObject.NULL).put("invoice", "INV-1"), "INV-1");
+
+      assertEquals("tax", error.getString("field"));
+      assertEquals("tax-imp", error.getJSONArray("options").getJSONObject(0).getString("id"));
+      assertTrue(error.getString("hint").contains("'options'"));
+      validation.verify(() -> com.etendoerp.go.schemaforge.NeoReferenceSelectorValidation
+          .customizedOptions(any(), org.mockito.ArgumentMatchers.eq("tax"),
+              org.mockito.ArgumentMatchers.eq(Map.of("invoice", "INV-1", "parentId", "INV-1"))));
+    }
+  }
+
+  @Test
+  @DisplayName("a generic selector or several missing fields leave the refusal as it was")
+  void aGenericOrMultiFieldRefusalIsUnchanged() throws Exception {
+    JSONObject single = new JSONObject()
+        .put("missingFields", new JSONArray().put(new JSONObject().put("name", "product")));
+    JSONObject several = new JSONObject().put("missingFields", new JSONArray()
+        .put(new JSONObject().put("name", "a")).put(new JSONObject().put("name", "b")));
+
+    McpWriteRequestSupport.attachCustomizedOptions(single, sfEntity, new JSONObject(), null);
+    McpWriteRequestSupport.attachCustomizedOptions(several, sfEntity, new JSONObject(), null);
+    McpWriteRequestSupport.attachCustomizedOptions(null, sfEntity, null, null);
+
+    assertNull(single.opt("options"));
+    assertNull(single.opt("field"));
+    assertNull(several.opt("field"));
+  }
+
+  @Test
+  @DisplayName("both MCP required-field refusals attach the options")
+  void bothRequiredFieldRefusalsAttachTheOptions() {
+    String source = McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java");
+    assertTrue(McpSourceScanner.methodBody(source, "handleCreate")
+        .contains("attachCustomizedOptions(errorObj"));
+    assertTrue(McpSourceScanner.methodBody(source, "handleUpdate")
+        .contains("attachCustomizedOptions(clearedError"));
+  }
 }

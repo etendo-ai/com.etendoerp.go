@@ -22,17 +22,20 @@ import java.math.RoundingMode;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.invoice.Invoice;
@@ -204,13 +207,19 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
       return SiiImportDuaFlag.featureDisabled();
     }
     JSONObject body = dataNode(context.getRequestBody());
+    if (create) {
+      adoptQueryParentId(context, body);
+    }
     // Read with the caller's own access (before admin mode), so a row or invoice the role cannot
     // see is left to the default CRUD path (404) instead of answering 409 and revealing it.
     InvoiceTax existing = create ? null : readTax(context.getRecordId());
     Invoice invoice = targetInvoice(create, body, existing);
     if (invoice == null) {
-      // Unknown or invisible parent or row: the default CRUD path answers it (404 / validation).
-      return null;
+      // A create answers its own missing / unknown parent: the default create of a tax line
+      // without its invoice fails deep in the callouts with a 500. An unknown and an invisible
+      // invoice read the same (null), so the 404 reveals nothing. Updates and deletes of an
+      // unknown or invisible row are left to the default CRUD path (404).
+      return create ? missingParent(parentInvoiceId(body)) : null;
     }
     OBContext.setAdminMode(true);
     try {
@@ -221,6 +230,45 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * A REST create may name its invoice in the query string ({@code ?parentId=}), which the default
+   * create does not read: copied into the body, so the guards below and the default create see
+   * the same parent. A parent the body already names wins.
+   */
+  static void adoptQueryParentId(NeoContext context, JSONObject body) {
+    if (body == null || parentInvoiceId(body) != null) {
+      return;
+    }
+    String queryParent = queryParentId(context);
+    if (queryParent != null) {
+      try {
+        body.put(FIELD_PARENT_ID, queryParent);
+      } catch (JSONException e) {
+        // a key and a string: cannot fail; the missing-parent answer covers it anyway
+      }
+    }
+  }
+
+  private static String queryParentId(NeoContext context) {
+    Map<String, String> query = context.getQueryParams();
+    String value = query == null ? null : StringUtils.trimToNull(query.get(FIELD_PARENT_ID));
+    if (value != null) {
+      return value;
+    }
+    HttpServletRequest request = RequestContext.get() != null ? RequestContext.get().getRequest()
+        : null;
+    return request == null ? null : StringUtils.trimToNull(request.getParameter(FIELD_PARENT_ID));
+  }
+
+  /** 400 when a create names no invoice at all, 404 when it names one the caller cannot read. */
+  private static NeoResponse missingParent(String parentId) {
+    return parentId == null
+        ? NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "A tax line needs its invoice: "
+            + "send parentId (the purchase invoice id) in the body or the query string.")
+        : NeoResponse.error(HttpServletResponse.SC_NOT_FOUND,
+            "Purchase invoice not found: " + parentId);
   }
 
   private static boolean isUpdate(String method) {
@@ -281,6 +329,41 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
       return;
     }
     body.put(FIELD_TAX_AMOUNT, taxAmountOf(base, tax.getRate(), pricePrecisionOf(invoice)));
+  }
+
+  /**
+   * DEFAULTS (REST {@code /tax/defaults} and MCP {@code etendo_defaults}, which both run this
+   * post-hook): {@code tax} is dropped, with its identifier keys. Its generic default is a
+   * non-import tax the write refuses, and the tax is the caller's choice
+   * ({@link #callerRequiredCreateFields}). MCP already dropped it through
+   * {@link #createUnsetFields}; this makes REST answer the same.
+   */
+  @Override
+  public NeoResponse afterHandle(NeoContext context) {
+    if (context == null || !NeoEndpointType.DEFAULTS.equals(context.getEndpointType())) {
+      return null;
+    }
+    NeoResponse previous = context.getPreviousResult();
+    JSONObject defaults = previous == null || previous.getHttpStatus() >= 400
+        || previous.getBody() == null ? null : previous.getBody().optJSONObject("defaults");
+    if (defaults == null) {
+      return null;
+    }
+    for (String key : new java.util.ArrayList<>(keysOf(defaults))) {
+      if (FIELD_TAX.equals(key) || key.startsWith(FIELD_TAX + "$")) {
+        defaults.remove(key);
+      }
+    }
+    return previous;
+  }
+
+  private static List<String> keysOf(JSONObject json) {
+    List<String> keys = new java.util.ArrayList<>();
+    java.util.Iterator<?> it = json.keys();
+    while (it.hasNext()) {
+      keys.add(String.valueOf(it.next()));
+    }
+    return keys;
   }
 
   /**

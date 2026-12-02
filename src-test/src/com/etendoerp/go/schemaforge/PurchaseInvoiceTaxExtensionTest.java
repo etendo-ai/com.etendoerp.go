@@ -663,4 +663,65 @@ public class PurchaseInvoiceTaxExtensionTest {
     assertEquals(Collections.singleton(PurchaseInvoiceTaxExtension.FIELD_TAX),
         extension.createUnsetFields());
   }
+  // ── ETP-6284 (follow-up): parent in the query string, missing parent, REST defaults ─────
+
+  /**
+   * {@code POST /sws/neo/purchase-invoice/tax?parentId=…} with {@code {"taxableAmount":100}}
+   * answered 500 (the invoice resolved to null and the default create died in a callout): the
+   * query parent is adopted, so the guards run — here the lock of a completed invoice.
+   */
+  @Test
+  public void aRestCreateTakesItsParentFromTheQueryStringAndIsGuarded() throws Exception {
+    when(invoice.getDocumentStatus()).thenReturn("CO");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+    NeoContext create = NeoContext.builder()
+        .specName("purchase-invoice").entityName("tax")
+        .httpMethod("POST").endpointType(NeoEndpointType.CRUD).requestBody(body)
+        .queryParams(Map.of(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID, INVOICE_ID)).build();
+
+    assertRefused(extension.handle(create), 409, PurchaseInvoiceTaxExtension.MSG_LOCKED);
+    assertEquals(INVOICE_ID, body.getString(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID));
+  }
+
+  @Test
+  public void aParentInTheBodyWinsOverTheQueryString() throws Exception {
+    JSONObject body = newRow();
+    NeoContext create = NeoContext.builder()
+        .specName("purchase-invoice").entityName("tax")
+        .httpMethod("POST").endpointType(NeoEndpointType.CRUD).requestBody(body)
+        .queryParams(Map.of(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID, "other")).build();
+
+    assertNull(extension.handle(create));
+    assertEquals(INVOICE_ID, body.getString(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID));
+  }
+
+  @Test
+  public void aCreateWithoutAParentIs400AndWithAnUnknownOneIs404() throws Exception {
+    JSONObject noParent = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAX,
+        IMPORT_TAX_ID);
+    JSONObject unknown = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID, "nope");
+
+    assertEquals(400, extension.handle(crud("POST", null, noParent)).getHttpStatus());
+    assertEquals(404, extension.handle(crud("POST", null, unknown)).getHttpStatus());
+  }
+
+  /** REST {@code /tax/defaults} proposed a non-import tax; both channels now drop it. */
+  @Test
+  public void theDefaultsDropTheTax() throws Exception {
+    JSONObject defaults = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAX, LEASE_TAX_ID)
+        .put("tax$_identifier", "Adquisición Bienes Inversión 10%")
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 0);
+    NeoContext context = NeoContext.builder()
+        .specName("purchase-invoice").entityName("tax")
+        .httpMethod("GET").endpointType(NeoEndpointType.DEFAULTS)
+        .previousResult(NeoResponse.ok(new JSONObject().put("defaults", defaults))).build();
+
+    NeoResponse response = extension.afterHandle(context);
+
+    JSONObject answered = response.getBody().getJSONObject("defaults");
+    assertFalse(answered.has(PurchaseInvoiceTaxExtension.FIELD_TAX));
+    assertFalse(answered.has("tax$_identifier"));
+    assertTrue(answered.has(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT));
+    assertNull(extension.afterHandle(crud("POST", null, newRow())));
+  }
 }
