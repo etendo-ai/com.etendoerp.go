@@ -1124,8 +1124,9 @@ class InvoiceLineAmountSupportTest {
         Arguments.of("100 % discount → 0", "{\"etgoDiscount\":100}", "0"),
         Arguments.of("the caller's own net is followed", "{\"invoicedQuantity\":20,\"lineNetAmount\":480}",
             "480"),
-        Arguments.of("an explicit taxableAmount is the caller's",
-            "{\"invoicedQuantity\":20,\"taxableAmount\":123}", "123"),
+        // ETP-6481: the tax base is never the caller's to choose; REST drops it, MCP now replaces it
+        Arguments.of("a taxableAmount the patch sends is replaced by the derived net",
+            "{\"invoicedQuantity\":20,\"taxableAmount\":123}", "490"),
         Arguments.of("nothing the amounts depend on changes → untouched",
             "{\"project\":\"P1\"}", null));
   }
@@ -1151,5 +1152,48 @@ class InvoiceLineAmountSupportTest {
             InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
       }
     }
+  }
+
+  // ── ETP-6481: taxableAmountFollowsNet, the completeFilteredWrite step of the line handlers ──
+
+  static Stream<Arguments> taxableAmountFollowsNetCases() {
+    return Stream.of(
+        // label, body, expected taxableAmount (null: absent)
+        Arguments.of("net present, no tax base → net", "{\"lineNetAmount\":245}", "245"),
+        Arguments.of("an existing tax base is overwritten by the net",
+            "{\"lineNetAmount\":245,\"taxableAmount\":0}", "245"),
+        Arguments.of("a stale tax base is overwritten by the net",
+            "{\"lineNetAmount\":490,\"taxableAmount\":250}", "490"),
+        Arguments.of("net 0 → 0", "{\"lineNetAmount\":0,\"taxableAmount\":99}", "0"),
+        Arguments.of("negative net (return) keeps its sign", "{\"lineNetAmount\":-37.5}", "-37.5"),
+        Arguments.of("net as a string is parsed", "{\"lineNetAmount\":\"12.34\"}", "12.34"),
+        Arguments.of("no net → body unchanged, tax base absent", "{\"project\":\"P1\"}", null));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("taxableAmountFollowsNetCases")
+  void taxableAmountFollowsNetCopiesTheNetOntoTheTaxBase(String label, String body,
+      String expected) throws Exception {
+    JSONObject json = new JSONObject(body);
+
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(json);
+
+    assertAmount(label, expected, json, InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
+  }
+
+  @Test
+  void taxableAmountFollowsNetLeavesTheTaxBaseOfANetlessBodyUntouched() throws Exception {
+    JSONObject json = new JSONObject("{\"taxableAmount\":123}");
+
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(json);
+
+    assertAmount("no net: the value is not ours to touch", "123", json,
+        InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
+  }
+
+  @Test
+  void taxableAmountFollowsNetToleratesANullBody() {
+    org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+        () -> InvoiceLineAmountSupport.taxableAmountFollowsNet(null));
   }
 }

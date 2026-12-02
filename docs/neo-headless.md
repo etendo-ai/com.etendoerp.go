@@ -14423,13 +14423,22 @@ Measured on the local F&B tenant (US organization), REST and MCP, sales and purc
 compared with a line created directly with the same final data: `lineNetAmount` and `grossAmount`
 match for quantity, price, discount, tax, product, and product + price.
 
-Known gap (not fixed here, ETP-6481): on REST, a quantity, price or discount update still leaves
-`TaxBaseAmt` (`taxableAmount`) at its previous value; MCP stores the new net. It is read-only, so
-`filterWriteRequest` drops the value the pre-hook writes, and the callout re-fire does not replace
-it. `C_INVOICELINE_TRG2` passes it to `C_INVOICELINETAX_INSERT` only as the alternate tax base, so
-the invoice's taxes and totals, which come from `LineNetAmt`, are right. The REST create path has its own
-cases: a line created with a 10 % discount stored 1.50 for a net of 1.49, and one created with an
-explicit tax stored 0.
+**The tax base on REST (ETP-6481).** `TaxBaseAmt` (`taxableAmount`) is the line's final net (core's
+`UpdateTax.updateTaxableAmount`). The value the pre-hook derives did not survive the REST field
+filter: `filterWriteRequest` drops every read-only field on an update, and `filterCreateRequest`
+drops on create every field the spec does not include — `taxableAmount` is `discarded` on
+`sales-invoice/lines` and `readOnly` on `purchase-invoice/lines`. A quantity or price patch kept the
+previous tax base on both windows, and a sales line created with an explicit tax kept the 0 the
+callouts left. MCP stored the new net, since its write verbs do not filter the body this way. Now
+both customizations implement `NeoHandler#completeFilteredWrite`, which `NeoCrudHandler` calls in
+`executePostCreate` (REST and `/batch`) and `executeUpdate` right after `injectCommercialAmounts`:
+`InvoiceLineAmountSupport.taxableAmountFollowsNet` copies the body's final `lineNetAmount` into
+`taxableAmount`. The tax base therefore always follows the net that is saved — on update a net the
+server re-derived, on create the one the rule above keeps (a `lineNetAmount` the caller sent is
+followed) — and never a `taxableAmount` the caller sent. A patch that changes no amount carries no
+net and is left alone. The impact was low:
+`C_INVOICELINE_TRG2` passes `TaxBaseAmt` to `C_INVOICELINETAX_INSERT` only as the alternate tax
+base, and the invoice's taxes and totals come from `LineNetAmt`.
 
 ##### Where a caller's value is replaced
 
@@ -15441,8 +15450,9 @@ invoice 10000123, Cerveza 10 x 25 at 100 %: net 0, taxableAmount 250). `InvoiceL
 sets it to the line's final `lineNetAmount` (the core semantics, `UpdateTax.updateTaxableAmount`),
 rounded to the currency precision, in the invoice-line customizations' pre-hook only. On **create** it
 always overwrites the body's value (a derived 0 is written too; a return line keeps its sign). On
-**update** it is written whenever the net is re-derived, unless the patch itself sends `taxableAmount`
-(the caller's value wins, as for the other amounts). It always equals the net that is stored: a `lineNetAmount` the caller sent (create or update) is followed, not the derived one. Nothing downstream reads the line value (taxes,
+**update** it is written whenever the net is re-derived; a `taxableAmount` the patch sends is not the
+caller's to choose and is replaced too (ETP-6481 — before, MCP kept it while REST's field filter
+dropped it). It always equals the net that is stored: a `lineNetAmount` the caller sent (create or update) is followed, not the derived one. Nothing downstream reads the line value (taxes,
 303/349 and posting use `C_InvoiceTax`); it feeds the line grid/form. No channel divergence. Legacy rows
 are not rewritten.
 On update the amounts of the **final** line are recomputed whenever the patch carries `invoicedQuantity`,
