@@ -305,6 +305,15 @@ class InvoiceInboxReviewTest {
   }
 
   @Test
+  void theAnswerCarriesTheOrganizationOfTheDocumentForTheTermSelector() throws Exception {
+    Organization org = mock(Organization.class);
+    when(org.getId()).thenReturn("ORG-DOC");
+    when(row.getOrganization()).thenReturn(org);
+
+    assertEquals("ORG-DOC", ok().getString("organizationId"));
+  }
+
+  @Test
   void theOrganizationCurrencyWinsOverTheClientOne() throws Exception {
     Organization org = mock(Organization.class);
     Currency eur = currency("EUR-ID", "EUR", "E");
@@ -348,7 +357,7 @@ class InvoiceInboxReviewTest {
     assertEquals("unknown", header.getJSONObject("duplicate").getString("state"));
     assertEquals("absent", header.getJSONObject("receiver").getString("check"));
     assertFalse(document.getJSONObject("validation").getBoolean("valid"));
-    assertEquals(new JSONArray(List.of("vendor", "invoiceDate", "lines")).toString(),
+    assertEquals(new JSONArray(List.of("vendor", "invoiceDate", "lines", "paymentTerms")).toString(),
         document.getJSONObject("validation").getJSONArray("missing").toString());
   }
 
@@ -750,6 +759,7 @@ class InvoiceInboxReviewTest {
   void aCreditDocumentWithNegativeLinesAndTotalIsAValidDocumentInTheAnswer() throws Exception {
     when(row.getCurrentData()).thenReturn("{\"version\":1,\"header\":{\"vendor\":{\"state\":"
         + "\"linked\",\"id\":\"V1\"},\"invoiceDate\":\"2026-11-02\",\"totalAmount\":-121,"
+        + "\"paymentTerms\":{\"id\":\"PT1\"},\"dueDate\":\"2026-11-03\","
         + "\"receiver\":{\"check\":\"absent\"}},\"lines\":[{\"index\":0,\"quantity\":-2,"
         + "\"unitPrice\":50,\"product\":{\"state\":\"linked\",\"id\":\"P1\"},"
         + "\"tax\":{\"state\":\"resolved\",\"id\":\"T21\"}}]}");
@@ -1001,7 +1011,7 @@ class InvoiceInboxReviewTest {
         new OcrLookups.DocCurrency("EUR-ID", "EUR", "E", 2)));
     when(row.getCurrentData()).thenReturn("{\"version\":1,\"header\":{\"vendor\":" + vendorJson
         + ",\"currencyId\":\"" + currencyId + "\",\"invoiceDate\":\"" + invoiceDate
-        + "\"},\"lines\":[]}");
+        + "\",\"paymentTerms\":{\"id\":\"PT1\"},\"dueDate\":\"2026-11-03\"},\"lines\":[]}");
     org.openbravo.dal.service.OBDal dal = mock(org.openbravo.dal.service.OBDal.class);
     Currency eur = currency("EUR-ID", "EUR", "E");
     when(dal.get(Currency.class, "EUR-ID")).thenReturn(eur);
@@ -1076,5 +1086,30 @@ class InvoiceInboxReviewTest {
 
     assertTrue(block.isNull("priceListId"));
     assertTrue(block.isNull("orgCurrencyId"));
+  }
+  @Test
+  void theAnswerReadsAStoredPaymentProposalAgainAndTheStoredDocumentIsNotRewritten()
+      throws Exception {
+    String stored = "{\"version\":1,\"header\":{\"vendor\":{\"state\":\"linked\",\"id\":\"V1\"},"
+        + "\"invoiceDate\":\"2026-11-02\",\"paymentTerms\":null,\"dueDate\":\"2026-11-07\","
+        + "\"proposedPaymentTerms\":{\"name\":\"5 Días\",\"days\":5}},\"lines\":[]}";
+    when(row.getCurrentData()).thenReturn(stored);
+    try (MockedStatic<InvoiceInboxPaymentTerms> terms = mockStatic(InvoiceInboxPaymentTerms.class,
+        org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      terms.when(() -> InvoiceInboxPaymentTerms.refreshProposal(any(), any()))
+          .thenAnswer(inv -> {
+            JSONObject header = ((JSONObject) inv.getArgument(0)).getJSONObject("header");
+            header.put("paymentTerms", new JSONObject().put("id", "PT5").put("name", "5 Días"))
+                .put("proposedPaymentTerms", JSONObject.NULL).put("dueDate", "2026-11-09");
+            return null;
+          });
+
+      JSONObject header = ok().getJSONObject("document").getJSONObject("header");
+
+      assertEquals("PT5", header.getJSONObject("paymentTerms").getString("id"));
+      assertTrue(header.isNull("proposedPaymentTerms"));
+      assertEquals("2026-11-09", header.getString("dueDate"));
+    }
+    verify(row, never()).setCurrentData(any());
   }
 }

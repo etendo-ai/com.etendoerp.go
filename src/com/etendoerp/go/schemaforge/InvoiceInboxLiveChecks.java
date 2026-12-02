@@ -39,6 +39,7 @@ import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
@@ -87,6 +88,11 @@ final class InvoiceInboxLiveChecks {
    * @return the verdict
    */
   static InvoiceInboxValidator.Result verdict(JSONObject document, IncomingDocument row) {
+    try {
+      InvoiceInboxPaymentTerms.initialize(document, row);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not read invoice inbox payment terms", e);
+    }
     return InvoiceInboxValidator.validate(document, extraMissing(document, row));
   }
 
@@ -102,6 +108,9 @@ final class InvoiceInboxLiveChecks {
     JSONObject header = document == null ? null : document.optJSONObject(K_HEADER);
     if (header == null) {
       return missing;
+    }
+    if (InvoiceInboxPaymentTerms.isMissing(header)) {
+      missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
     }
     try {
       if (!vendorAddressUsable(header.optJSONObject(K_VENDOR))) {

@@ -158,4 +158,17 @@ class InvoiceInboxFailureDetailTest {
     assertTrue(parsed.get().params().isEmpty());
     assertTrue(parsed.get().text().contains("no longer available"));
   }
+
+  @Test
+  @DisplayName("payment_term_mismatch is an identifier whose English text comes from the message catalog")
+  void paymentTermMismatchHasItsEnglishDefault() {
+    InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(
+        InvoiceInboxFailureDetail.PAYMENT_TERM_MISMATCH);
+
+    assertEquals("The payment term does not generate the selected due date.", built.text());
+    assertEquals("payment_term_mismatch",
+        InvoiceInboxFailureDetail.parse(built.stored()).orElseThrow().code());
+    assertEquals("new payment term", InvoiceInboxFailureDetail.stepText(
+        java.util.Map.of("step", InvoiceInboxFailureDetail.STEP_PAYMENT_TERM)));
+  }
 }

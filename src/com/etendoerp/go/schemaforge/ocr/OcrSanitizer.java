@@ -127,6 +127,9 @@ public final class OcrSanitizer {
    */
   private static Object scalar(Object value, JSONObject schema) {
     Set<String> types = typesOf(schema);
+    if (types.contains("boolean")) {
+      return value instanceof Boolean ? value : JSONObject.NULL;
+    }
     boolean numeric = types.contains("number") || types.contains("integer");
     boolean textual = types.isEmpty() || types.contains("string");
     if (numeric && !textual) {

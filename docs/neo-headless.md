@@ -2910,6 +2910,106 @@ Error details are keys of the `error` object: `field` and `index` (`invalid_valu
 holds the HTTP code). The server texts are the English defaults of `InvoiceInboxMessages` (no
 `AD_MESSAGE` row, like discard and review); the SPA translates by `error.code`.
 
+**Payment terms and due date (ETP-6360).** The purchase invoice OCR schema sends
+`payment_terms_raw`, `payment_deadlines` (objects with `source`, `date`, and `days`), and
+`mixed_payment_schedule` (`payment_deadlines` is bounded at 32 entries). Each entry is one installment (its printed date, else the date its days give from the invoice date; a date and days on the same entry are one installment); two distinct installments, however expressed, or one that cannot be dated next to another, make the schedule mixed and the earliest resolved date is proposed. These structured fields are optional in stored extractions. Older
+extractions are reused without OCR. On review, `document.header` adds `paymentTerms` (an existing
+term with `id`, `name`, and `days`), `proposedPaymentTerms` (a deferred term with `name`,
+`days`, `scopeKey` and, when an inactive term will be reactivated at confirmation instead of created,
+`reactivate: true` with that term's name), `dueDate`, `printedDueDate`, `printedPaymentTerms` (the printed
+condition text), `printedDueUnreachable` (true when the printed date was NOT used because the supplier's
+fixed pay days cannot produce it: the supplier chain applied, see below), `mixedPaymentSchedule`, `originalPayment`
+(the AI proposal: `paymentTerms`, `proposedPaymentTerms`, `dueDate`, stored once at initialization,
+absent on documents initialized before it: for a document that predates the feature it is captured at the first edit, not at extraction), `paymentNotice` (`supplierTermInstallments` when the
+supplier's own term was skipped, else null), `requestedDueDate` (the date the user typed; null after any
+other payment edit, a term pick, a number of days or an invoice date change) and `dueDateShifted`
+(true when the shown `dueDate` differs from the requested date, typed or else printed, only because the
+term moves a non-business day to the next one: the weekday test is the native `c_get_isoweek_day` that
+`c_paymentduedate` applies, and it is evaluated on a typed due date and at initialization from a printed
+one, then cleared by every other recalculation). Either term object can be null. Calendar dates use
+`yyyy-MM-dd`. There is no append-only history in the document: the history is derived as AI value
+(`originalPayment`) versus final value; a legacy `paymentHistory` found in a stored document is
+dropped on the next write.
+
+- **A term is identified by its days.** A due date (printed or edited) reuses an existing *simple*
+  term of the client (days rule, `IsDueFixed = N`, no month offset, no installment line) with those
+  days, in the organization tree of the document, whatever its next-business-day setting and
+  including an inactive one; when only an inactive one exists the header carries a proposal, and
+  confirmation reactivates it instead of creating another. Fixed-day terms never win a due-date
+  match. The `dueDate` stored is always the one native Etendo generates (`c_paymentduedate` with the
+  vendor's fixed purchase pay days), so a printed Saturday that a next-business-day term moves to
+  Monday is stored as Monday and the SPA shows the printed one as a hint. A term that does not exist
+  is proposed with the regular naming (`PaymentTermCreateDefaults.deriveName`, `N Días`). An invoice
+  date change re-resolves a proposal the same way (an existing or inactive term keeps its own
+  next-business-day setting). When a simple term of those days exists in the client but outside the
+  document's organization tree, an explicit due-date or days edit is refused 422
+  `payment_term_out_of_org` (`error.field = dueDate`, `termName`, `orgName`) instead of proposing a
+  creation the payment-term rules would reject; reuse stays scoped to the tree and initialization
+  is never refused. The review answer carries `organizationId` (the document's), which the SPA
+  sends as `organization` to the payment-term selector.
+- **Unreachable printed date (D22).** At initialization, when the supplier has fixed purchase pay days and
+  the term for the printed date would not produce it (the same test as `due_date_unreachable`), no
+  new-term proposal is made: the supplier chain (purchase term, `isdefault` term, header default) applies
+  and `printedDueUnreachable` is set so the SPA can say «El documento indica X, pero el proveedor tiene días
+  de pago fijos: el vencimiento queda el Y». It is not set when the chain gives no usable term (the fields
+  stay empty). An explicit payment edit or a supplier change clears it. A typed date is still refused.
+- **Immediate payment (D23).** The OCR schema and prompt map «al contado», «contado», «pago inmediato» and
+  similar wording to `payment_deadlines[].days = 0`; 0 days is valid and resolves to the «Inmediato» term.
+- **Date format of the note (D26).** The dates in the description note of a mixed schedule are written in
+  the instance's `dateFormat.java` pattern (`NeoDateFormat.formatUiDate`), not ISO.
+- Initial review prefers the printed deadline, using the earliest for a mixed schedule. It otherwise
+  resolves the printed term, then uses an existing supplier's purchase term, else the organization-
+  applicable default, else the term the purchase invoice header's `/defaults` shows (resolved by the
+  same chain, `NeoSingleFieldDefault` over the header's `paymentTerms` field for the document's
+  organization; today the first option of the combo) when the document supplies no payment evidence.
+  That last term is only taken when it is usable here (client and organization tree, active, no
+  installments); otherwise the field stays empty. A stored proposal is re-resolved when the review is
+  READ (`InvoiceInboxPaymentTerms.refreshProposal`, in the answer only): when
+  another confirmation created the term meanwhile the answer carries it (id, native due date, no
+  `adjusted`, `originalPayment` untouched) and the stored document is not rewritten. When the simple term
+  of those days now exists in the client but outside the document's organization tree (D13) the answer
+  drops the proposal and carries `header.paymentError = {code: payment_term_out_of_org, termName,
+  orgName}`, the refusal an edit would get. Confirmation does not call `refreshProposal`: a stored real
+  term is still compared with the date the user last saw (`payment_term_mismatch`), while a stored
+  proposal whose term now exists is accepted with that term's own native date when the stored date is the
+  one the proposal had (what the review showed); any other stored date is refused. A new (unlinked) supplier never
+  gets the default: both fields stay empty and confirmation is blocked until they are filled, also
+  after switching to a new supplier. A supplier change re-applies the supplier's term (or the
+  default) only when the document carried no printed payment data (no printed due date, no printed
+  terms, no mixed schedule); with printed data the term and the due date are kept and only the
+  native date is recomputed for the new supplier.
+- A term with installment lines is not supported: the SPA's selector asks for
+  `excludeInstallments=Y` on the purchase invoice header's `paymentTerms` SELECTOR
+  (`PurchaseInvoicePaymentTermSelector`, served by the header's own customization; without the
+  parameter the generic selector answers, so the purchase invoice window is unchanged), a submitted
+  one is refused `payment_term_installments`, and a supplier term with installments is replaced by the
+  default with `paymentNotice` set.
+- `apply` accepts `paymentTermId`, `dueDate`, or `newPaymentTermDays` through `setHeader`,
+  one payment edit per operation. Dates before the invoice, inactive or unusable terms are refused
+  `invalid_value`. When the supplier has purchase fixed pay days and the date asked for cannot be
+  produced (the native date differs), the edit is refused `due_date_unreachable` (`error.field =
+  dueDate`) at once, not at confirmation; a date that only moves to the next business day is
+  accepted. Only these explicit payment operations set `adjusted`; recalculating because the
+  invoice date or the supplier changed saves the new values without marking. Review and
+  confirmation report `paymentTerms` in their missing-field verdict when the choice is incomplete.
+- Confirmation rechecks the expected date using Etendo's payment date calculation
+  (`payment_term_mismatch` when the term no longer produces it). A proposed term is resolved under a
+  per-client advisory lock: the simple term of those days is reused (an inactive one is
+  reactivated) or created in the same transaction through the `payment-term` spec
+  (`PaymentTermHandler`: its naming, search key, next business day and duplicate/range checks; a
+  refusal fails the confirmation at the `paymentTerm` step and rolls everything back). The invoice
+  receives the selected term, and a newly created supplier receives it as its purchase term. The
+  native completion creates the actual payment schedule. A mixed OCR schedule adds an explanation to
+  the purchase invoice description. The note and the refusal texts are `AD_MESSAGE` rows
+  (`ETGO_InvoiceInboxPaymentNote*`, `ETGO_InvoiceInboxConfirmPaymentTermMismatch`,
+  `ETGO_InvoiceInboxDueDateUnreachable`, `ETGO_InvoiceInboxPaymentTermInstallments`,
+  `ETGO_InvoiceInboxPaymentTermOutOfOrg`) with the English text. Their Spanish text resolves
+  through `messages/neo_hints_es.properties` before the `AD_MESSAGE` row (`com.etendoerp.go` is not
+  a translation module, so no `AD_MESSAGE_TRL` is exported), which is what makes the description
+  note Spanish for a Spanish request. Catalog entries use `@name@` tokens, not `{0}`, and no single
+  quote (they go through `MessageFormat`); `InvoiceInboxMessages.text` fills the tokens. The SPA
+  still translates the refusals by `error.code` / failure code.
+
 **Confirm (ETP-6051): `confirm`.** `POST /sws/neo/invoice-inbox/header/{id}/action/confirm`, optional body
 `{"updated": "<token>"}` (no other key), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
 split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`, `...Attachment`,

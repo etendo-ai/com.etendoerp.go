@@ -792,4 +792,35 @@ class NeoDateFormatTest {
     // documented default must apply — this is the pattern the whole conversion depends on.
     assertEquals("dd-MM-yyyy", NeoDateFormat.getUiDatePattern());
   }
+
+  private static void configuredPattern(String pattern) throws ReflectiveOperationException {
+    Field cache = NeoDateFormat.class.getDeclaredField("cachedUiDatePattern");
+    cache.setAccessible(true);
+    cache.set(null, pattern);
+  }
+
+  @Test
+  @DisplayName("formatUiDate renders a calendar date in the configured UI pattern")
+  void formatUiDateUsesTheConfiguredPattern() throws ReflectiveOperationException {
+    LocalDate date = LocalDate.of(2026, 12, 3);
+
+    configuredPattern("dd/MM/yyyy");
+    assertEquals("03/12/2026", NeoDateFormat.formatUiDate(date));
+    configuredPattern("MM-dd-yyyy");
+    assertEquals("12-03-2026", NeoDateFormat.formatUiDate(date));
+  }
+
+  @Test
+  @DisplayName("formatUiDate uses the dd-MM-yyyy default when dateFormat.java is unreadable")
+  void formatUiDateFallsBackToTheDefaultPattern() {
+    assertEquals("03-12-2026", NeoDateFormat.formatUiDate(LocalDate.of(2026, 12, 3)));
+  }
+
+  @Test
+  @DisplayName("formatUiDate answers the ISO form for an unusable pattern and empty for no date")
+  void formatUiDateDegradesToIsoAndEmpty() throws ReflectiveOperationException {
+    configuredPattern("dd-MM-yyyy {bad");
+    assertEquals("2026-12-03", NeoDateFormat.formatUiDate(LocalDate.of(2026, 12, 3)));
+    assertEquals("", NeoDateFormat.formatUiDate(null));
+  }
 }
