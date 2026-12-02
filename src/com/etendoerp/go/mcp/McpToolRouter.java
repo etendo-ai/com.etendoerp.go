@@ -1214,6 +1214,10 @@ public class McpToolRouter {
     // Run the entity's NeoHandler pre-hook (parity with the REST CRUD path).
     // ETP-5415: routed through NeoExtensionDispatcher so this write is traced. Resolution and the
     // pre-hook contract are unchanged — any non-null response still short-circuits.
+    // ETP-6284: the caller's values as the pre-hook receives them (keys it sent only, not the
+    // callout re-fire's), to report what it rewrites as adjustedFields, as etendo_create does.
+    JSONObject updatePreHookValues = McpSupersededReconciler.snapshotCallerValues(filteredBody,
+        callerSentValues);
     NeoContext hookCtx = McpHookExecutor.buildHookContext(specName, entityName, HTTP_METHOD_PUT, recordId, filteredBody, adTab, sfEntity);
     hookCtx.setAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES, callerSentValues);
     NeoExtensionRequest extensionRequest = NeoExtensionRequest.builder()
@@ -1285,6 +1289,7 @@ public class McpToolRouter {
     // etendo_create answer with.
     McpRecordUrls.addRecordUrl(flat, specName, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
+    McpSupersededReconciler.reportUpdateAdjustments(flat, updatePreHookValues, filteredBody);
     McpWriteRequestSupport.reportServerOwnedFields(flat, serverOwnedFields);
     return wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }

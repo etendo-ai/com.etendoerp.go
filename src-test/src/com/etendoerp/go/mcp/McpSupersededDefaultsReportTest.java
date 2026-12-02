@@ -411,4 +411,53 @@ class McpSupersededDefaultsReportTest {
         "handleUpdate has no defaults invitation behind it, so this report would be a warning"
             + " about a sequence the caller never ran");
   }
+  /**
+   * ETP-6284: an update pre-hook that rewrites a value the caller sent (the purchase invoice tax
+   * line's taxAmount, brought back to base x rate: 5 sent, 210.00 saved) is reported as
+   * {@code adjustedFields}, as on create. An unchanged value and a key the pre-hook removed are not.
+   */
+  @Test
+  @DisplayName("an update pre-hook rewrite is reported as adjustedFields")
+  void updateRewriteIsReported() throws Exception {
+    JSONObject body = new JSONObject();
+    JSONObject pre = new JSONObject().put("taxAmount", 5).put("aeatsiiDua", "26ES1")
+        .put("owned", "x");
+    JSONObject fin = new JSONObject().put("taxAmount", new java.math.BigDecimal("210.00"))
+        .put("aeatsiiDua", "26ES1").put("updated", "2026-12-02T10:00:00");
+
+    McpSupersededReconciler.reportUpdateAdjustments(body, pre, fin);
+
+    JSONObject adjusted = body.getJSONObject("adjustedFields");
+    assertEquals(1, adjusted.length());
+    assertEquals(5, adjusted.getJSONObject("taxAmount").getInt("sent"));
+    assertEquals(0, new java.math.BigDecimal("210.00").compareTo(
+        new java.math.BigDecimal(adjusted.getJSONObject("taxAmount").getString("persisted"))));
+    assertTrue(body.has("adjustedFieldsHint"));
+  }
+
+  @Test
+  @DisplayName("an update the pre-hook left alone reports nothing")
+  void untouchedUpdateReportsNothing() throws Exception {
+    JSONObject body = new JSONObject();
+    JSONObject pre = new JSONObject().put("taxableAmount", 500);
+
+    McpSupersededReconciler.reportUpdateAdjustments(body, pre,
+        new JSONObject().put("taxableAmount", 500));
+    McpSupersededReconciler.reportUpdateAdjustments(body, null, pre);
+
+    assertFalse(body.has("adjustedFields"));
+  }
+
+  @Test
+  @DisplayName("handleUpdate snapshots before the pre-hook dispatch and reports after the write")
+  void updateSnapshotsBeforeDispatchAndReportsAfter() {
+    String update = McpSourceScanner.methodBody(
+        McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleUpdate");
+    int snapshot = update.indexOf("snapshotCallerValues");
+    int dispatch = update.indexOf("NeoExtensionDispatcher.dispatch(extensionRequest)");
+    int write = update.indexOf("jsonService.update(");
+    int report = update.indexOf("reportUpdateAdjustments");
+    assertTrue(snapshot > 0 && snapshot < dispatch && dispatch < write && write < report,
+        "snapshot < pre-hook dispatch < write < report");
+  }
 }

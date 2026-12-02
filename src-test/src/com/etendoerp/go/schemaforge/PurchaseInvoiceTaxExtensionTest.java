@@ -23,6 +23,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -30,8 +33,12 @@ import static org.mockito.Mockito.when;
 import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -39,7 +46,11 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Column;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
@@ -48,14 +59,18 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.sii.data.AEATSIIConfig;
 import org.openbravo.module.sii.utils.SIIUtils;
 
+import com.etendoerp.go.schemaforge.data.SFEntity;
+
 /**
  * Unit tests for {@link PurchaseInvoiceTaxExtension}, the {@code purchase-invoice/tax}
  * customization: automatic tax rows ({@code Recalculate = 'Y'}) cannot be edited or deleted,
  * manual rows can, a create is always a manual row, and on a Múltiple DUA import (F5/LC) every
  * tax row must carry DUA and Fecha DUA. QA CP-21a: only import taxes are offered, and the tax
- * amount is base x rate (the compensatory "=0%" rows excepted).
+ * amount is base x rate (the compensatory "=0%" rows excepted). ETP-6284 MCP QA: the tax selector
+ * offers the import taxes only, and the base is governed with the amount.
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceTaxExtension
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceImportTaxSelector
  */
 public class PurchaseInvoiceTaxExtensionTest {
 
@@ -457,5 +472,121 @@ public class PurchaseInvoiceTaxExtensionTest {
     assertTrue(extension.governedCreateFields(crud("POST", null, body))
         .contains(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT));
     assertTrue(extension.governedCreateFields(crud("POST", null, newRow())).isEmpty());
+  }
+
+  /**
+   * ETP-6284 (QA MCP, bug 2): base 1000 with amount 999 made {@code SL_InvoiceTax_Amt}
+   * back-compute a base of 4757.14, reported as a superseded {@code taxableAmount} the agent was
+   * told to send. The base stands as sent and the amount derives from it, so the base is governed
+   * too.
+   */
+  @Test
+  public void theBaseIsGovernedWithTheAmountSoTheBackComputedBaseIsNotSuperseded()
+      throws Exception {
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAX, IMPORT_TAX_ID)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 1000)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT, 999);
+
+    assertTrue(extension.governedCreateFields(crud("POST", null, body))
+        .contains(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT));
+  }
+
+  /**
+   * ETP-6284 (QA MCP, bug 3): {@code taxAmount} is derived from the base, so
+   * {@code etendo_schema(view:"create")} must not list it as required.
+   */
+  @Test
+  public void theTaxAmountIsServerResolvedOnCreate() {
+    assertEquals(Collections.singleton(PurchaseInvoiceTaxExtension.FIELD_TAX_AMOUNT),
+        extension.serverResolvedCreateFields());
+  }
+
+  // ── ETP-6284 (QA MCP, bug 1): the tax selector offers what the write accepts ────────────
+
+  /**
+   * The generic selector answers every purchase tax; the extension serves the same list narrowed
+   * to the import taxes ({@code isImportTaxName}, the write check's predicate), the compensatory
+   * "=0%" ones included, counted and paged after the filter.
+   */
+  @Test
+  public void theTaxSelectorOffersImportTaxesOnly() throws Exception {
+    Column taxColumn = mockTaxColumn();
+    JSONArray generic = new JSONArray().put(item(LEASE_TAX_ID, "Arrendamientos 21% -19%R"))
+        .put(item(IMPORT_TAX_ID, "Importaciones 21%"))
+        .put(item(COMPENSATORY_TAX_ID, "Importaciones 21%=0%"));
+    mockTaxCriteria(LEASE_TAX_ID, IMPORT_TAX_ID, COMPENSATORY_TAX_ID);
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), eq(taxColumn),
+          anyString(), any(), anyInt(), eq(0), any())).thenReturn(NeoResponse.ok(new JSONObject()
+              .put("items", generic).put("columns", new JSONArray()).put("totalCount", 3)
+              .put("hasMore", false)));
+
+      NeoResponse response = extension.handle(selector(PurchaseInvoiceTaxExtension.FIELD_TAX,
+          Map.of("limit", "1", "C_Invoice_ID", INVOICE_ID)));
+
+      JSONObject body = response.getBody();
+      assertEquals(200, response.getHttpStatus());
+      assertEquals(2, body.getInt("totalCount"));
+      assertTrue(body.getBoolean("hasMore"));
+      assertEquals(1, body.getJSONArray("items").length());
+      assertEquals(IMPORT_TAX_ID, body.getJSONArray("items").getJSONObject(0).getString("id"));
+      selector.verify(() -> NeoSelectorService.querySelectorByColumn(any(), eq(taxColumn),
+          anyString(), any(), eq(PurchaseInvoiceImportTaxSelector.PAGE_SIZE), eq(0),
+          eq(Map.of("C_Invoice_ID", INVOICE_ID))));
+    }
+  }
+
+  /** A generic selector error is answered as it came; another field's selector is not served. */
+  @Test
+  public void theTaxSelectorPassesGenericErrorsAndOtherFieldsThrough() throws Exception {
+    Column taxColumn = mockTaxColumn();
+    try (MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
+      selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), eq(taxColumn),
+          anyString(), any(), anyInt(), anyInt(), any()))
+          .thenReturn(NeoResponse.error(500, "boom"));
+
+      assertEquals(500, extension.handle(selector("C_Tax_ID", Map.of())).getHttpStatus());
+      assertNull(extension.handle(selector(PurchaseInvoiceTaxExtension.FIELD_INVOICE, Map.of())));
+    }
+  }
+
+  private Column mockTaxColumn() {
+    Column other = mock(Column.class);
+    when(other.getDBColumnName()).thenReturn("C_Invoice_ID");
+    Column taxColumn = mock(Column.class);
+    when(taxColumn.getDBColumnName()).thenReturn("C_Tax_ID");
+    Table table = mock(Table.class);
+    when(table.getADColumnList()).thenReturn(List.of(other, taxColumn));
+    adTab = mock(Tab.class);
+    when(adTab.getTable()).thenReturn(table);
+    return taxColumn;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void mockTaxCriteria(String... ids) {
+    OBDal dal = OBDal.getInstance();
+    List<TaxRate> taxes = new java.util.ArrayList<>();
+    for (String id : ids) {
+      TaxRate tax = dal.get(TaxRate.class, id);
+      when(tax.getId()).thenReturn(id);
+      taxes.add(tax);
+    }
+    OBCriteria<TaxRate> criteria = mock(OBCriteria.class);
+    when(criteria.add(any())).thenReturn(criteria);
+    when(criteria.list()).thenReturn(taxes);
+    when(dal.createCriteria(TaxRate.class)).thenReturn(criteria);
+  }
+
+  private static JSONObject item(String id, String label) throws Exception {
+    return new JSONObject().put("id", id).put("label", label);
+  }
+
+  private Tab adTab;
+
+  private NeoContext selector(String field, Map<String, String> params) {
+    return NeoContext.builder()
+        .specName("purchase-invoice").entityName("tax")
+        .httpMethod("GET").endpointType(NeoEndpointType.SELECTOR).fieldName(field)
+        .adTab(adTab).sfEntity(mock(SFEntity.class)).queryParams(new HashMap<>(params)).build();
   }
 }

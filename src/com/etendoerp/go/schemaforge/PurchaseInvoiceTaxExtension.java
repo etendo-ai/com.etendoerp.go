@@ -61,14 +61,18 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  *       "import" in its name, Classic's heuristic, the compensatory "=0%" ones included — the
  *       same filter the SPA's picker applies ({@code selectImportTaxOptions}). Answered through
  *       {@link #offersReference}, so the reference write validation refuses any other tax on
- *       every channel.</li>
+ *       every channel; the field's SELECTOR is served from the same predicate
+ *       ({@link PurchaseInvoiceImportTaxSelector}), so {@code etendo_selectors} offers exactly
+ *       what the write accepts and a refusal lists the import taxes on offer.</li>
  *   <li><b>Cuota = base x tipo</b> (QA CP-21a): the SPA shows {@code taxAmount} read-only, filled
  *       by Classic's {@code SL_InvoiceTax_Amt} callout. A create or update that sets the tax or
  *       the base gets that same amount (base x rate / 100, the invoice currency's price
  *       precision, HALF_UP) whatever {@code taxAmount} it sent; a different value sent by the
- *       caller is reported as {@code adjustedFields} on {@code etendo_create}, not as a
- *       superseded default ({@link #governedCreateFields}). A compensatory "=0%" row is left as
- *       sent: its amount is not base x rate (rate 0).</li>
+ *       caller is reported as {@code adjustedFields} on {@code etendo_create} and
+ *       {@code etendo_update}, and neither the amount nor the base is reported as a superseded
+ *       default ({@link #governedCreateFields}). {@code taxAmount} is optional on create
+ *       ({@link #serverResolvedCreateFields}). A compensatory "=0%" row is left as sent: its
+ *       amount is not base x rate (rate 0).</li>
  * </ul>
  *
  * <p>Nothing here names another entity; it is the customization of
@@ -99,8 +103,9 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   /**
    * The tax picker of an import-tax row offers import taxes only (QA CP-21a): a tax whose name
    * does not read as an import tax is not offered, whatever the generic purchase-tax selector
-   * would say. An import tax is left to that generic selector (purchase or both, valid at the
-   * invoice date), exactly as the SPA filters the purchase-line selector's options.
+   * would say. An import tax is left to the field's selector, which this customization serves
+   * itself ({@link PurchaseInvoiceImportTaxSelector}: the generic one narrowed by the same
+   * {@link #isImportTaxName}), so the write check and {@code etendo_selectors} agree.
    */
   @Override
   public Optional<Boolean> offersReference(String propertyName, String candidateId,
@@ -119,23 +124,43 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   }
 
   /**
-   * {@code taxAmount} is decided here on a create that names a non-compensatory tax and a base
-   * ({@link #applyComputedTaxAmount}): the callout's proposal is the same base x rate, so it is
-   * never a superseded default. A caller value that differed is reported as an adjusted field.
+   * {@code taxAmount} and {@code taxableAmount} are decided here on a create that names the tax,
+   * the base and an amount ({@link #applyComputedTaxAmount}): the base stands as sent and the
+   * amount derives from it, never the reverse. So neither create-callout proposal is a superseded
+   * default — not the amount (the callout's base x rate is the rule itself), and not the base,
+   * which {@code SL_InvoiceTax_Amt} back-computes from the sent amount (base 1000 with amount 999
+   * proposed a base of 4757.14). A caller amount that differed is reported as an adjusted field.
    */
   @Override
   public Set<String> governedCreateFields(NeoContext context) {
     try {
       JSONObject body = context == null ? null : dataNode(context.getRequestBody());
       return body != null && body.has(FIELD_TAX_AMOUNT) && body.has(FIELD_TAX)
-          && body.has(FIELD_TAXABLE_AMOUNT) ? Set.of(FIELD_TAX_AMOUNT) : Collections.emptySet();
+          && body.has(FIELD_TAXABLE_AMOUNT) ? Set.of(FIELD_TAX_AMOUNT, FIELD_TAXABLE_AMOUNT)
+              : Collections.emptySet();
     } catch (RuntimeException e) {
       return Collections.emptySet();
     }
   }
 
+  /**
+   * {@code taxAmount} is mandatory in AD but derived from the base: the create callout cascade
+   * ({@code SL_InvoiceTax_Amt}) fills it as base x rate and {@link #applyComputedTaxAmount} fixes
+   * it to that same value, so {@code etendo_schema(view:"create")} lists it as optional
+   * ({@code serverDefaulted}). A compensatory "=0%" row is the exception the agentPrompt states:
+   * its amount is not base x rate, the caller sends it.
+   */
+  @Override
+  public Set<String> serverResolvedCreateFields() {
+    return Set.of(FIELD_TAX_AMOUNT);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
+    NeoResponse taxSelector = PurchaseInvoiceImportTaxSelector.handleIfTaxSelector(context);
+    if (taxSelector != null) {
+      return taxSelector;
+    }
     if (context == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())) {
       return null;
     }

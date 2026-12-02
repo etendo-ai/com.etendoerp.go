@@ -34,6 +34,7 @@ import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
@@ -115,6 +116,8 @@ public final class NeoReferenceSelectorValidation {
   private static final DateTimeFormatter CLASSIC_DATE = DateTimeFormatter.ofPattern("dd-MM-yyyy");
   private static final String YES = "Y";
   private static final String FIELD_PREFIX = "Field '";
+  /** How many of the values on offer a refusal names, when the entity serves the selector. */
+  static final int REFUSAL_OPTIONS_LIMIT = 10;
   private static final String NO = "N";
   private static final String ID = "id";
   private static final Pattern CONTEXT_VARIABLE = Pattern.compile("@(\\w+)@");
@@ -427,8 +430,43 @@ public final class NeoReferenceSelectorValidation {
     }
     log.warn("Refused a NEO write: '{}' is {} by its selector for this record", key,
         offered.isPresent() ? "not offered" : "not verifiable");
-    return new RefusedReference(key, property.getTargetEntity().getName(), id,
-        offered.isPresent());
+    RefusedReference refused = new RefusedReference(key, property.getTargetEntity().getName(),
+        id, offered.isPresent());
+    return offered.isPresent() ? refused.withOptions(customizedOptions(sfEntity, key, context))
+        : refused;
+  }
+
+  /**
+   * The first {@value #REFUSAL_OPTIONS_LIMIT} values the entity's own SELECTOR customization offers
+   * for the field in this record's context ({@code {id, label}}), or {@code null} when the entity
+   * does not serve the field or its list cannot be read (ETP-6284). A field picked from a list the
+   * entity narrows (the import taxes of a purchase invoice's tax lines) is where a caller is most
+   * likely to have picked from the wider generic list; naming what is on offer ends the retry.
+   * Structural: any customized selector, no entity named. Never throws — a refusal stays a refusal.
+   */
+  static JSONArray customizedOptions(SFEntity sfEntity, String key, Map<String, String> context) {
+    try {
+      NeoResponse served = NeoCustomizedSelectorCheck.query(sfEntity, key, null,
+          REFUSAL_OPTIONS_LIMIT, context);
+      JSONArray items = served == null || served.getHttpStatus() >= 400
+          || served.getBody() == null ? null : served.getBody().optJSONArray("items");
+      if (items == null) {
+        return null;
+      }
+      JSONArray options = new JSONArray();
+      for (int i = 0; i < items.length() && options.length() < REFUSAL_OPTIONS_LIMIT; i++) {
+        JSONObject item = items.optJSONObject(i);
+        String itemId = item == null ? null : item.optString(ID, null);
+        if (itemId != null) {
+          options.put(new JSONObject().put(ID, itemId)
+              .put("label", item.optString("label", itemId)));
+        }
+      }
+      return options;
+    } catch (JSONException | RuntimeException e) {
+      log.debug("Could not list the options of '{}' for a refusal: {}", key, e.getMessage());
+      return null;
+    }
   }
 
   /**
@@ -788,9 +826,24 @@ public final class NeoReferenceSelectorValidation {
     private final String value;
     private final boolean verified;
     private final String ownDetail;
+    private JSONArray options;
 
     RefusedReference(String fieldName, String targetEntityName, String value, boolean verified) {
       this(fieldName, targetEntityName, value, verified, null);
+    }
+
+    /** Attaches the values on offer ({@link #options()}); {@code null} leaves none. */
+    RefusedReference withOptions(JSONArray offeredOptions) {
+      this.options = offeredOptions;
+      return this;
+    }
+
+    /**
+     * @return the first values the entity's own selector offers for the field ({@code {id,
+     *     label}}), or {@code null} when the field's selector is not customized or could not be read
+     */
+    public JSONArray options() {
+      return options;
     }
 
     /** A refusal that is not a selector answer, with the detail that says what was wrong. */

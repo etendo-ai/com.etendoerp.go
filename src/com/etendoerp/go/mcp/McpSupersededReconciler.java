@@ -33,7 +33,8 @@ import com.etendoerp.go.schemaforge.util.NeoValueEquivalence;
 /**
  * The create-response diagnostics about what a caller's own values met on the way to persistence:
  * {@code supersededDefaults} (a callout derived a different value, IMP-45) and
- * {@code adjustedFields} (the entity's pre-hook changed a value the caller sent, ETP-5680).
+ * {@code adjustedFields} (the entity's pre-hook changed a value the caller sent, ETP-5680; on
+ * {@code etendo_update} too since ETP-6284, {@link #reportUpdateAdjustments}).
  *
  * <p>Generic: it names no entity or field. An entity opts out of the callout diagnostic through
  * {@link NeoHandler#governedCreateFields}.</p>
@@ -149,6 +150,39 @@ final class McpSupersededReconciler {
     JSONObject adjusted = changedValues(preHookValues, finalBody,
         deferredValues(handler, hookCtx));
     pruneSuperseded(superseded, adjusted, handler, hookCtx);
+    if (adjusted.length() > 0) {
+      putAdjustedReport(body, adjusted);
+    }
+  }
+
+  /**
+   * Reports what the entity's UPDATE pre-hook changed in what the caller sent, as
+   * {@code adjustedFields} (ETP-6284) — the update counterpart of
+   * {@link #reconcileSupersededDefaults}, which an update needs without its callout half: no
+   * defaults invitation and no create cascade stand behind an update, so there is nothing to
+   * reconcile, only the pre-hook's rewrites to name.
+   *
+   * <p>Only keys still in {@code finalBody} are compared: a key the pre-hook removed on an update
+   * is one it took over (it writes the value itself, or the field is not written at all), and
+   * {@link NeoHandler#deferredCreateValues} is a create-only declaration, so reporting
+   * {@code persisted: null} for it would be a guess. Generic: it names no entity or field.</p>
+   *
+   * @param body          the flattened response body, receives {@code adjustedFields}
+   * @param preHookValues {@link #snapshotCallerValues} taken before the pre-hook dispatch
+   * @param finalBody     the update body after the pre-hook, what is handed to persistence
+   */
+  static void reportUpdateAdjustments(JSONObject body, JSONObject preHookValues,
+      JSONObject finalBody) {
+    if (body == null || preHookValues == null || finalBody == null) {
+      return;
+    }
+    JSONObject adjusted = new JSONObject();
+    for (String field : keysOf(preHookValues)) {
+      if (finalBody.has(field)
+          && !NeoValueEquivalence.same(preHookValues.opt(field), finalBody.opt(field))) {
+        putAdjusted(adjusted, field, preHookValues.opt(field), finalBody.opt(field));
+      }
+    }
     if (adjusted.length() > 0) {
       putAdjustedReport(body, adjusted);
     }
