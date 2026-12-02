@@ -228,6 +228,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private final StripePriceService stripePriceService;
 
   private static final String HASH_ALGORITHM = "SHA-256";
+  /** Joins an environment's quoted name to its client id in an exception message. */
+  private static final String CLIENT_LABEL = "' (client ";
   private static final int SALT_BYTES = 16;
   // Heartbeat cadence for the onboarding NDJSON stream. Must stay well below the
   // CloudFront/proxy origin-response (inter-byte) timeout — default 30s — so a slow
@@ -5129,7 +5131,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-5046-TRANSITIONAL-FALLBACK — the preference path: the subscription model is off in
       // this environment, or the row could not be opened. Either way this preference is the sole
       // record that the tenant paid, and TenantPlanPreferenceFallback is what will read it back.
-      throw new OBException("Paid environment '" + clientName + "' (client " + clientId
+      throw new OBException("Paid environment '" + clientName + CLIENT_LABEL + clientId
           + ") for account " + maskEmail(accountEmail)
           + (paymentRecord == PaymentRecord.PREFERENCE_BY_MODEL
               // No subscription was attempted: the pre-ETP-5046 failure, in develop's words.
@@ -5142,13 +5144,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
             EnvironmentAccessPolicy.SubscriptionStatus.EXPIRED)
         : tenantEnvironmentLifecycleService.markProductive(clientId);
     if (!marked) {
-      throw new OBException("Paid environment '" + clientName + "' (client " + clientId
+      throw new OBException("Paid environment '" + clientName + CLIENT_LABEL + clientId
           + ") could not be marked in the lifecycle projection");
     }
     if (passPurchase && !accessPasses.bindToEnvironment(paymentToken, clientId)) {
       // The purchase was made with a pass, so without it the new environment would be blocked
       // from its first login: fail the onboarding rather than hand over a locked environment.
-      throw new OBException("Environment '" + clientName + "' (client " + clientId
+      throw new OBException("Environment '" + clientName + CLIENT_LABEL + clientId
           + ") bought with a pass could not get its extended access");
     }
     // A tenant must not commit with a productive plan and an active demo override.
@@ -5316,7 +5318,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       } else {
         subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
             checkoutRequest.getStripeCustomer(), checkoutRequest.getStripeSubscription(),
-            checkoutRequest.getStripePrice());
+            checkoutRequest.getStripePrice(), SubscriptionService.STATUS_ACTIVE);
       }
       return true;
     } catch (RuntimeException e) {

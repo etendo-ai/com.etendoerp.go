@@ -275,7 +275,7 @@ class HostedCheckoutSessionPlanTest {
   private CheckoutRequest givenThePassRequestIsRecorded() {
     CheckoutRequest recorded = mock(CheckoutRequest.class);
     when(recorded.getId()).thenReturn("REQUEST-PK");
-    when(checkoutRequestStore.findPassTarget(anyString())).thenReturn(recorded);
+    when(checkoutRequestStore.find(anyString(), anyString(), anyString())).thenReturn(recorded);
     return recorded;
   }
 

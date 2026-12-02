@@ -388,7 +388,7 @@ public class HostedCheckoutService {
             sessionOptions.transferProducts, sessionOptions.transferContacts, null,
             sessionOptions.reactivatedClientId),
         plan);
-    CheckoutRequest request = checkoutRequestStore.findPassTarget(requestId);
+    CheckoutRequest request = checkoutRequestStore.find(requestId, accountId, accountEmail);
     if (request == null || !accessPasses.reserve(passId, request.getId())) {
       throw new IllegalStateException("The access pass was used by another purchase");
     }

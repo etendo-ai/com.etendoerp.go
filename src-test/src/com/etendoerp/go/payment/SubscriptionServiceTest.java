@@ -444,7 +444,7 @@ class SubscriptionServiceTest {
       Plan legacy = legacyPlan();
 
       service.openSubscription(CLIENT_ID, legacy, null, CUSTOMER_ID, STRIPE_SUBSCRIPTION_ID,
-          "price_LEGACY_configured");
+          "price_LEGACY_configured", SubscriptionService.STATUS_ACTIVE);
 
       verify(created).setPlan(legacy);
       verify(created).setSubscriptionStatus(SubscriptionService.STATUS_ACTIVE);
@@ -459,7 +459,8 @@ class SubscriptionServiceTest {
 
     @Test
     void aChargedPriceThatIsThePlansOwnSnapshotsTheAmountToo() {
-      service.openSubscription(CLIENT_ID, pricedPlan(), null, null, null, "  " + PRICE_ID + " ");
+      service.openSubscription(CLIENT_ID, pricedPlan(), null, null, null, "  " + PRICE_ID + " ",
+          SubscriptionService.STATUS_ACTIVE);
 
       verify(created).setProviderPriceID(PRICE_ID);
       verify(created).setSnapshotAmount(new BigDecimal("49.0000"));
@@ -470,7 +471,8 @@ class SubscriptionServiceTest {
     void aChargedPriceThatDiffersFromThePlansKeepsTheChargedIdAndNoAmount() {
       // The plan was re-priced between checkout and provisioning: record what was charged, never
       // the plan's current amount next to a price id it does not describe.
-      service.openSubscription(CLIENT_ID, pricedPlan(), null, null, null, "price_OLD");
+      service.openSubscription(CLIENT_ID, pricedPlan(), null, null, null, "price_OLD",
+          SubscriptionService.STATUS_ACTIVE);
 
       verify(created).setProviderPriceID("price_OLD");
       verify(created, never()).setSnapshotAmount(any());
@@ -479,7 +481,8 @@ class SubscriptionServiceTest {
 
     @Test
     void noChargedPriceFallsBackToThePlansPrice() {
-      service.openSubscription(CLIENT_ID, pricedPlan(), null, null, null, "   ");
+      service.openSubscription(CLIENT_ID, pricedPlan(), null, null, null, "   ",
+          SubscriptionService.STATUS_ACTIVE);
 
       verify(created).setProviderPriceID(PRICE_ID);
       verify(created).setSnapshotAmount(new BigDecimal("49.0000"));

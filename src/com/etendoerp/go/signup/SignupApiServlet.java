@@ -214,6 +214,12 @@ public class SignupApiServlet extends HttpBaseServlet {
       routeGroupAccounts(method, groupAccounts.group(1), groupAccounts.group(2), response);
       return;
     }
+    routeAccount(method, path, request, response);
+  }
+
+  /** The calls under {@code /accounts/{id}}. */
+  private void routeAccount(String method, String path, HttpServletRequest request,
+      HttpServletResponse response) throws IOException, SignupException, JSONException {
     Matcher account = ACCOUNT_PATH.matcher(path);
     if (!account.matches()) {
       throw new SignupException(HttpServletResponse.SC_NOT_FOUND, CODE_NOT_FOUND, null,
