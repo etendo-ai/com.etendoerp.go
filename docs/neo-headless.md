@@ -3581,6 +3581,23 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     `{created, updated, removed, message}`, counted in dues. Removal is explicit on purpose: the
     dialog is paginated and searchable, so "whatever is not in the list" would drop every due off
     the loaded page.
+  - `refreshLine` (POST; body `{lineId}`; ETP-6516; `RemittanceLineRefresh`) — «Actualizar línea».
+    A payment registered on the invoice AFTER its line was added splits the due's schedule detail
+    (the paid 5.00 keeps the line, the rest, 9.52, is a new free detail). The line then points to a
+    paid detail: the file check says `ETGO_RemittanceFileLineDueSettled` (below), the inline «A remesar»
+    edit is refused (`ETGO_RemittanceLineDueSettled` while part of the due is free; amount invalid with max
+    0 when nothing is) and Classic would refuse to process («Out of range payment amount»). `syncDueItems`
+    cannot repair it: an included due sent with its current amount is left alone. `refreshLine`, in one
+    transaction: takes the amount the due has in this remittance (all its lines), caps it at the due's
+    free part (the candidate rules, `RemittanceDueItems.outstandingOf`: a part held by another unprocessed
+    remittance is not counted), removes those lines and adds the due back through the same
+    `REMSelectInvoicesAndOrders` run, which spreads the amount over the free details → `{refreshed, amount,
+    message}`. The new lines get new ids and go to the end of the line order. 422: `ETGO_RemittanceLineRefreshNotFound`
+    (the line is not in this remittance), `ETGO_RemittanceLineRefreshNoDue` (a line with no invoice due),
+    `ETGO_RemittanceLineRefreshNothingFree` (`{0}` = invoice; nothing is left to remit, the line can only
+    be removed), `ETGO_RemittanceProcessedNotEditable` (processed remittance), `ETGO_RemittanceDueItemsSelectionFailed`
+    and the taken-detail guard (both roll back). Same channels (REST, `etendo_action`, batch) and flag gate as
+    the other due-items actions; entity behavior stays inside the remittance customization.
   - **Taken-detail guard (CP-16, ETP-6247), both actions.** After REM wrote the lines, every line
     of the remittance must point to a FREE schedule detail: no payment linked
     (`paymentDetails is null`) and not held by another unprocessed remittance
@@ -3594,6 +3611,12 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     without a payment; 0 for a line whose own detail already has one), never against
     `FIN_PAYMENT_SCHEDULE.outstandingAmount`, which still counts what a confirmed but uncollected
     remittance holds (`ETGO_RemittanceFileLineAmountInvalid` with that free amount as the max).
+    **Due settled (ETP-6516):** when the line's own detail has a payment but the due still has a free
+    amount (`InvoiceRemittance.payableAmount ≠ 0`), the line problem is `ETGO_RemittanceFileLineDueSettled`
+    (`{1}` = invoice, `{2}` = the free amount; a `scope: line` problem with `lineId`, `lineIds`,
+    `invoiceId`, `documentNo` as the other amount problems) instead of `…AmountInvalid`; with nothing
+    free left the old message stays (the line can only be removed). The SPA offers «Actualizar línea»
+    (`refreshLine`) next to it.
     That free amount does NOT subtract the details held by another draft remittance (they have no
     payment yet); the taken-detail guard only catches a line on the very same detail another
     draft holds, not two drafts sharing a due's free amount through different details.

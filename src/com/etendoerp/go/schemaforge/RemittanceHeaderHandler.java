@@ -109,7 +109,9 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       here.</li>
  *   <li><b>«Seleccionar desde factura»</b>: declared actions {@code availableDueItems} and
  *       {@code selectDueItems}, {@code syncDueItems} ({@link RemittanceDueItems}); 422 on a
- *       processed remittance.</li>
+ *       processed remittance. <b>«Actualizar línea»</b> (ETP-6516): {@code refreshLine}
+ *       ({@link RemittanceLineRefresh}) re-links a line whose detail received a payment to the
+ *       free part of its due.</li>
  *   <li><b>«Procesar»</b>: declared action {@code process} ({@link RemittanceProcessAction}),
  *       Classic's {@code REMRemittanceProcess}; 422 when already processed, without lines, or
  *       refused by REM. <b>«Reactivar»</b>: {@code reactivate}, the same process with action
@@ -325,6 +327,7 @@ public class RemittanceHeaderHandler extends RemittanceAccountRules implements N
   public Map<String, NeoActionContract> actionContracts() {
     Map<String, NeoActionContract> contracts = new LinkedHashMap<>();
     RemittanceDueItems.addContracts(contracts);
+    RemittanceLineRefresh.addContract(contracts);
     RemittanceProcessAction.addContract(contracts);
     RemittanceSepaFileData.addContract(contracts);
     RemittanceFileAction.addContracts(contracts);
@@ -362,6 +365,11 @@ public class RemittanceHeaderHandler extends RemittanceAccountRules implements N
   /** Seam over {@link RemittanceDueItems#sync}. */
   NeoResponse syncDueItems(Remittance remittance, JSONObject params) throws JSONException {
     return RemittanceDueItems.sync(remittance, params);
+  }
+
+  /** Seam over {@link RemittanceLineRefresh#refresh}. */
+  NeoResponse refreshLine(Remittance remittance, JSONObject params) throws JSONException {
+    return RemittanceLineRefresh.refresh(remittance, params);
   }
 
   @Override

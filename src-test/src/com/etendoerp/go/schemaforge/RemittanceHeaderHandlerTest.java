@@ -1687,8 +1687,8 @@ class RemittanceHeaderHandlerTest {
   @Test
   void theHeaderDeclaresTheDueItemsAndProcessActions() {
     assertTrue(handler.servesActions());
-    assertEquals(List.of("availableDueItems", "selectDueItems", "syncDueItems", "process",
-        "reactivate", "sepaFileData", "saveCreditorId", "fileReadiness", "confirm", "downloadFile",
+    assertEquals(List.of("availableDueItems", "selectDueItems", "syncDueItems", "refreshLine",
+        "process", "reactivate", "sepaFileData", "saveCreditorId", "fileReadiness", "confirm", "downloadFile",
         "markSent", "markCollected", "markPendingSend", "returnState", "returnLines",
         "prepareRemittanceAccount"),
         new ArrayList<>(handler.actionContracts().keySet()));
@@ -2816,6 +2816,39 @@ class RemittanceHeaderHandlerTest {
     assertEquals(422, response.getHttpStatus());
     assertEquals(RemittanceHeaderHandler.MSG_PROCESSED, messageKey(response));
     verify(handler, never()).syncDueItems(any(), any());
+  }
+
+  // ETP-6516: «Actualizar línea».
+  @Test
+  void refreshLineIsRoutedWithItsBodyOnlyOnPostAndNeverOnAProcessedRemittance() throws Exception {
+    Remittance stored = stubStored(false);
+    JSONObject body = new JSONObject().put("lineId", "LINE-1");
+    NeoResponse refreshed = NeoResponse.ok(new JSONObject().put("refreshed", true));
+    doReturn(refreshed).when(handler).refreshLine(stored, body);
+
+    assertTrue(RemittanceHeaderActions.serves("refreshLine"));
+    assertEquals(405, handler.handle(action("GET", "refreshLine", body)).getHttpStatus());
+    assertSameResponse(refreshed, handler.handle(action("POST", "refreshLine", body)));
+    verify(handler, never()).syncDueItems(any(), any());
+    verify(handler, never()).selectDueItems(any(), any());
+
+    stubStored(true);
+    NeoResponse response = handler.handle(action("POST", "refreshLine", body));
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_PROCESSED, messageKey(response));
+    verify(handler, org.mockito.Mockito.times(1)).refreshLine(any(), any());
+  }
+
+  @Test
+  void refreshLineRequiresALineIdAndAnswers403WhileTheFlagIsOff() throws Exception {
+    stubStored(false);
+    assertEquals(422, handler.handle(action("POST", "refreshLine", new JSONObject()))
+        .getHttpStatus());
+    verify(handler, never()).refreshLine(any(), any());
+
+    doReturn(false).when(handler).isFlagEnabled();
+    assertEquals(403, handler.handle(action("POST", "refreshLine",
+        new JSONObject().put("lineId", "LINE-1"))).getHttpStatus());
   }
 
   @Test
