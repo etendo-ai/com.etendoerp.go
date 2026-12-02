@@ -144,6 +144,16 @@ class InvoiceInboxProcessorTest {
     Client client1 = mock(Client.class);
     when(client1.getId()).thenReturn(CLIENT);
     when(row.getClient()).thenReturn(client1);
+    org.openbravo.model.common.enterprise.Organization org1 =
+        mock(org.openbravo.model.common.enterprise.Organization.class);
+    when(org1.getId()).thenReturn("ORG1");
+    when(row.getOrganization()).thenReturn(org1);
+    // The linked vendor resolves a purchase payment term: first the vendor's term id,
+    // then the term row (id, name, days, due) read by InvoiceInboxPaymentTerms.lookup.
+    org.hibernate.Session session = mock(org.hibernate.Session.class);
+    when(dal.getSession()).thenReturn(session);
+    when(session.doReturningWork(any())).thenReturn("TERM1").thenReturn(
+        new InvoiceInboxPaymentTerms.Choice("TERM1", "30 Días", 30L, java.time.LocalDate.of(2026, 11, 29)));
     when(row.getId()).thenReturn(ID);
     when(row.getStatus()).thenReturn("PENDING_REVIEW");
     when(dal.get(IncomingDocument.class, ID)).thenReturn(row);
@@ -272,6 +282,8 @@ class InvoiceInboxProcessorTest {
     assertTrue(document.getJSONObject("validation").getBoolean("valid"));
     assertEquals("linked", document.getJSONObject("header").getJSONObject("vendor")
         .getString("state"));
+    assertEquals("TERM1", document.getJSONObject("header").getJSONObject("paymentTerms")
+        .getString("id"));
     verify(row).setBusinessPartner(vendor);
     verify(row).setProcessingLease(null);
     verify(row).setProcessedAt(any());

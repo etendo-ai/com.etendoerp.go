@@ -46,6 +46,44 @@ class OcrSanitizerTest {
   }
 
   @Test
+  @DisplayName("the purchase OCR keeps structured deadline evidence and drops unknown fields")
+  void keepsTypedPaymentEvidence() throws JSONException {
+    JSONObject schema = OcrConfig.get().forSpec("purchase-invoice").orElseThrow().getSchema();
+    JSONObject payload = new JSONObject().put("payment_terms_raw", "30 / 60 days")
+        .put("mixed_payment_schedule", true).put("payment_deadlines", new JSONArray()
+            .put(new JSONObject().put("source", "Second deadline").put("date", "2026-12-29")
+                .put("days", JSONObject.NULL).put("undeclared", "ignored"))
+            .put("not a deadline object")
+            .put(new JSONObject().put("source", "First deadline").put("days", 30)));
+
+    JSONObject result = OcrSanitizer.sanitize(payload, schema);
+    JSONArray deadlines = result.getJSONArray("payment_deadlines");
+    assertEquals("30 / 60 days", result.getString("payment_terms_raw"));
+    assertTrue(result.getBoolean("mixed_payment_schedule"));
+    assertEquals(2, deadlines.length());
+    assertEquals("Second deadline", deadlines.getJSONObject(0).getString("source"));
+    assertEquals("2026-12-29", deadlines.getJSONObject(0).getString("date"));
+    assertTrue(deadlines.getJSONObject(0).isNull("days"));
+    assertFalse(deadlines.getJSONObject(0).has("undeclared"));
+    assertEquals(30, deadlines.getJSONObject(1).getInt("days"));
+    assertTrue(deadlines.getJSONObject(1).isNull("date"));
+  }
+
+  @Test
+  @DisplayName("older purchase OCR payloads produce null payment evidence")
+  void toleratesOlderPurchasePayloads() throws JSONException {
+    JSONObject schema = OcrConfig.get().forSpec("purchase-invoice").orElseThrow().getSchema();
+    JSONObject result = OcrSanitizer.sanitize(new JSONObject().put("document_no", "F-1"), schema);
+
+    assertEquals("F-1", result.getString("document_no"));
+    for (String key : new String[] {
+        "payment_terms_raw", "payment_deadlines", "mixed_payment_schedule" }) {
+      assertTrue(result.has(key));
+      assertTrue(result.isNull(key));
+    }
+  }
+
+  @Test
   @DisplayName("keys the schema does not declare are dropped, so the document cannot add its own")
   void dropsUnknownKeys() throws JSONException {
     JSONObject out = OcrSanitizer.sanitize(new JSONObject().put("vendor_name", "ACME")

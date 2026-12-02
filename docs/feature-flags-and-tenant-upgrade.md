@@ -153,9 +153,13 @@ redeploy.
 
 `etendo.go.configcat.sdkKey` (JVM system property or `Openbravo.properties`) or the environment
 variable `ETGO_CONFIGCAT_SDK_KEY` selects ConfigCat when the Datadog arm is not selected. Note the
-spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. While Datadog rolls
-out, ConfigCat stays as the second arm so an environment whose image has not gained the agent keeps
-reading hosted flags.
+spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. Datadog is the
+primary control plane since ETP-5751. ConfigCat is kept **on purpose** as the second arm
+(fallback): an environment whose image has not gained the Datadog agent keeps reading hosted flags,
+and the `VITE_FLAGS_PROVIDER=configcat` rollback of the web client stays available. Retiring it (the
+`configcat` dependency, its registration in `GoFeatureFlags`, the `Email` attribute spelling and
+`@configcat/sdk` in the web client) is out of scope of ETP-5751 and belongs to the infrastructure
+owners; until then, do not remove the arm.
 
 The provider is bound to the OpenFeature **domain** `etendo-go` rather than the global default
 provider, so this module cannot clobber a provider installed by another module.
@@ -191,6 +195,10 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
+| `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
+| `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
+| `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
+| `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | *(pattern for a new flag)* | `etendo.go.flags.<key>` | `ETGO_FLAG_<KEY>` | absent ⇒ **`false`** |
 
 `bp-portal-link` (ETP-5267, extended in ETP-6209) decides whether a sales document email —
@@ -1157,6 +1165,74 @@ toggle points (`Psd2ImportSettingsFlag.isEnabled()` in the four handlers), delet
 (`BankStatementDeletion#prepareLegacy`, `MSG_STATEMENT_BANK_CONNECTED`,
 `FinancialAccountBankConnectionSupport#fetchProviderLogo`), the flag constant, this section and its
 table row, and the hosted setting. Keep the registry feature entry.
+
+### `unified-support-copilot` (ETP-6521, epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `unified-support-copilot` in this module's `flags-registry.json` (paths and
+> test specs); its header (description, owner, TTL) lives in `etendo_schema_forge`
+> `flags-registry.json`. The only evaluator is `SupportFeatureFlags`
+> (`GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT`).
+
+The Copilot (AI agent chat) is the one help and support window. Positive polarity: `true` = the
+unified window. Default and every failure = `false`: the legacy support chat, and the Copilot without
+support. **Evaluation scope: per account.** `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)` plus
+the `clientId` attribute (`SupportFeatureFlags.isEnabled`); write Datadog/ConfigCat rules on the
+lowercase `email` attribute. Locally `etendo.go.flags.unified-support-copilot=true` /
+`ETGO_FLAG_UNIFIED_SUPPORT_COPILOT=true` (Tomcat restart).
+
+**What it gates** (off ⇒ every answer exactly as before):
+- `capabilities.unifiedSupportCopilot`, published by `SFWindowAccessMap` (the SPA reads it on top of
+  `webmcp-agent-chat` and never evaluates it) and by `GET /sws/support/capabilities` (the AI BFF asks
+  it with the user's own credential before offering `consult_support`, handing a message to the
+  person or using its unified prompt; it never trusts the browser);
+- `SupportConversationsServlet` honours a Copilot chat id as the support case id (`conversationId`
+  on create) only when it is on, and a reopen resets the satisfaction rating only then;
+- the app context of support messages (the SPA's capture of screen, last actions and failed calls
+  with their `X-Request-Id`), validated by `SupportAppContext`;
+- seeded in ValerIA's session state with the two flags below: ValerIA's own diagnostics (server log,
+  GitHub known failures and roadmap, known errors).
+
+**TTL 2027-03-31 — placeholder, not a commitment.** Retire it when the rollout to every account is
+done: unwrap `SupportFeatureFlags.unifiedSupportCopilot`, the flag constant, this section and its
+table row, and the hosted setting. Keep the registry feature entry.
+
+### `copilot-native-support` (ETP-6521, epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `copilot-native-support` in this module's `flags-registry.json`. The only
+> evaluator is `SupportFeatureFlags.copilotNativeSupport`.
+
+The Copilot answers support itself (manual, escalation to a person through the core, diagnostics),
+without ValerIA. Positive polarity, default `false`. **Only meaningful with
+`unified-support-copilot` on:** `copilotNativeSupport` is unified AND native, so it reads off whenever
+the unified flag is off. Same per-account evaluation (email + `clientId`) and the same local property
+form (`etendo.go.flags.copilot-native-support` / `ETGO_FLAG_COPILOT_NATIVE_SUPPORT`).
+
+**What it gates:** `capabilities.copilotNativeSupport` of `GET /sws/support/capabilities` (the AI BFF
+reads both capabilities with the user's credential; the browser reads it from `SFWindowAccessMap`
+only to offer attaching files to the chat); `POST /sws/support/diagnostics` (roadmap, known
+failures, known-errors catalogue, server log of the failed requests; `404` when off, as if it did not
+exist); the escalation to a person with the files the user attached (`SupportJiraEscalation`,
+`SupportJiraAttachments`, kept in Etendo by `SupportAttachmentStore`). Off, the Copilot keeps
+consulting ValerIA through `consult_support`. TTL 2027-03-31, placeholder; retire it together with
+`unified-support-copilot`.
+
+### `support-ticket-on-escalation-only` and `support-direct-escalation` (ETP-6521, epic ETP-3504) — ValerIA's behaviour, per account, off by default
+
+> Contribution entries of the same names in this module's `flags-registry.json`. The only evaluator
+> is `SupportFeatureFlags` (`valeriaFlags`).
+
+ValerIA has no flag client. `SupportConversationsServlet` evaluates the flags when it creates the
+conversation (email + `clientId`, same lowercase `email` rules) and
+`SupportIntegrationClient.buildSessionState` seeds the result in the ADK session state (`flags`);
+ValerIA reads it with `feature_enabled`. A conversation created before the flags (no `flags` in its
+state) behaves as before.
+
+- `support-ticket-on-escalation-only`: ValerIA opens the Jira ticket only when a person is needed.
+  Off: she opens it on the first answered turn, as before.
+- `support-direct-escalation`: on a system failure she escalates directly. Off: she offers to
+  escalate, as before.
+
+Local properties: `etendo.go.flags.<key>=true`. TTL 2027-03-31, placeholder.
 
 ### `usage-aggregation-schedule` (ETP-5051) — backend-only, strictly off by default
 

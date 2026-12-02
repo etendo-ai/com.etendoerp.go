@@ -117,6 +117,9 @@ final class InvoiceInboxApply {
   static final String CODE_REQUEST_TOO_LARGE = "request_too_large";
   static final String CODE_DOCUMENT_TOO_LARGE = "document_too_large";
   static final String CODE_INVALID_VALUE = "invalid_value";
+  static final String CODE_DUE_DATE_UNREACHABLE = "due_date_unreachable";
+  static final String CODE_PAYMENT_TERM_INSTALLMENTS = "payment_term_installments";
+  static final String CODE_PAYMENT_TERM_OUT_OF_ORG = "payment_term_out_of_org";
   static final String CODE_LINE_NOT_FOUND = "line_not_found";
   static final String CODE_TOO_MANY_LINES = "too_many_lines";
   static final String CODE_UNKNOWN_VENDOR = "unknown_vendor";
@@ -168,7 +171,8 @@ final class InvoiceInboxApply {
       "postalCode", "city", "countryName", "email", "phone");
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
-      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE),
+      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE,
+          InvoiceInboxPaymentTerms.TERM_ID, InvoiceInboxPaymentTerms.DUE, InvoiceInboxPaymentTerms.NEW_DAYS),
       OP_SET_LINE, Set.of(KEY_OP, K_INDEX, K_DESCRIPTION, K_QUANTITY, K_UNIT_PRICE, K_TAX_RATE,
           K_DISCOUNT, KEY_TAX_ID),
       OP_ADD_LINE, Set.of(KEY_OP),
@@ -329,6 +333,9 @@ final class InvoiceInboxApply {
       throw invalidRequest();
     }
     validateOptionalIds(op);
+    if (OP_SET_HEADER.equals(op.optString(KEY_OP))) {
+      InvoiceInboxPaymentTerms.validateShape(op);
+    }
     if (OP_NEW_VENDOR.equals(op.optString(KEY_OP)) && op.has(KEY_FIELDS)) {
       validateVendorFields(op.opt(KEY_FIELDS));
     }
@@ -368,6 +375,7 @@ final class InvoiceInboxApply {
     // filters every query by the role's readable clients and organizations.
     OBContext.setAdminMode(true);
     try {
+      InvoiceInboxPaymentTerms.initialize(document, row);
       for (JSONObject op : operations) {
         run(edit, op);
       }
@@ -479,7 +487,10 @@ final class InvoiceInboxApply {
   private static void run(Edit edit, JSONObject op) throws JSONException {
     switch (op.optString(KEY_OP)) {
       case OP_SET_HEADER:
+        String previousDate = text(edit.header(), K_INVOICE_DATE);
         setHeader(edit, op);
+        InvoiceInboxPaymentTerms.edit(edit, op,
+            !previousDate.equals(text(edit.header(), K_INVOICE_DATE)), false);
         break;
       case OP_SET_LINE:
         setLine(edit, op);
@@ -491,10 +502,8 @@ final class InvoiceInboxApply {
         removeLine(edit, op);
         break;
       case OP_SELECT_VENDOR:
-        InvoiceInboxApplyResolution.selectVendor(edit, op);
-        break;
       case OP_NEW_VENDOR:
-        InvoiceInboxApplyResolution.newVendor(edit, op);
+        editVendor(edit, op);
         break;
       case OP_SELECT_PRODUCT:
         InvoiceInboxApplyResolution.selectProduct(edit, op);
@@ -506,6 +515,19 @@ final class InvoiceInboxApply {
         InvoiceInboxApplyResolution.newProduct(edit, op);
         break;
     }
+  }
+
+  private static void editVendor(Edit edit, JSONObject op) throws JSONException {
+    JSONObject before = edit.vendor();
+    String previous = before.optString(K_STATE) + ":" + before.optString(K_ID, "");
+    if (OP_SELECT_VENDOR.equals(op.optString(KEY_OP))) {
+      InvoiceInboxApplyResolution.selectVendor(edit, op);
+    } else {
+      InvoiceInboxApplyResolution.newVendor(edit, op);
+    }
+    JSONObject after = edit.vendor();
+    String current = after.optString(K_STATE) + ":" + after.optString(K_ID, "");
+    InvoiceInboxPaymentTerms.edit(edit, op, false, !previous.equals(current));
   }
 
   // ── Header and lines ─────────────────────────────────────────────────────────────────────────

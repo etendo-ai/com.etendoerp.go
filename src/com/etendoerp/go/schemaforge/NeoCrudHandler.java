@@ -972,6 +972,10 @@ class NeoCrudHandler {
     // (currency-typed property of the line or of its parent) and only when an amount is derived.
     NeoCommercialLinePolicy.injectCommercialAmounts(filteredBody,
         NeoCurrencyPrecision.forWrite(adTab, filteredBody, null));
+    // ETP-6481: the customization's last word on the filtered body (see the hook's javadoc).
+    if (handler != null) {
+      handler.completeFilteredWrite(context, filteredBody);
+    }
     stripContactsPreCreateBillingDefaults(filteredBody, context, adTab);
     // Coerce String primitives injected by injectMandatoryDefaults to their correct Java types.
     // Utility.getDefault() always returns String; JsonToDataConverter has no String→BigDecimal/
@@ -1160,6 +1164,13 @@ class NeoCrudHandler {
     // ETP-5703: rounded to the document currency's standard precision (see executePostCreate).
     NeoCommercialLinePolicy.injectCommercialAmounts(filteredBody,
         NeoCurrencyPrecision.forWrite(context.getAdTab(), filteredBody, context.getRecordId()));
+    // ETP-6481: the customization's last word on the filtered body (see the hook's javadoc).
+    // Resolved statically, as in executePostCreate.
+    NeoHandler handler = NeoHandlerLookup.forEntity(context.getSfEntity(),
+        NeoServletSupport::lookupHandler);
+    if (handler != null) {
+      handler.completeFilteredWrite(context, filteredBody);
+    }
     // ETP-4531: re-apply accountingDate now that filtering (which stripped it, correctly, as a
     // read-only field the CLIENT should never write directly) has run. Each header handler's
     // handle() pre-hook (e.g. AbstractInvoiceHeaderHandler#mirrorAccountingDate) mirrors the
