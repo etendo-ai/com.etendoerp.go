@@ -647,6 +647,7 @@ com.etendoerp.go.supportaccess.classic.SupportDurationDefaultExpressionTest
 com.etendoerp.go.terms.TermsAndConditionsServiceTest
 com.etendoerp.go.testsupport.OpenbravoPropertiesPreloadListenerTest
 com.etendoerp.go.testsupport.StaticStateLeakListenerTest
+com.etendoerp.go.testsupport.UsageEventPersistenceGuardTest
 com.etendoerp.go.usage.AiSpendCounterTest
 com.etendoerp.go.usage.BillingResourceEventHandlerTest
 com.etendoerp.go.usage.IsolatedDalReadTest
