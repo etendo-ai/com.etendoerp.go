@@ -40,7 +40,7 @@ public class UsageEventPersistenceGuardTest {
     assertTrue("the UsageEventPersistenceGuard listener did not run in this JVM",
         UsageEventTestSupport.isDiscarding());
 
-    NeoWriteUsage.record(new NeoWriteUsage.Write("product", "product",
+    NeoWriteUsage.recordWrite(new NeoWriteUsage.Write("product", "product",
         NeoWriteUsage.ACTION_CREATE, true, null, "guard-test", null));
 
     assertTrue("recording must not swap the discarding writer for the production one",

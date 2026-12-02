@@ -123,7 +123,7 @@ class NeoWriteUsageTest {
           new NeoWriteChannel.Caller("etendo-copilot", "conv-9"));
       NeoBatchScope scope = NeoBatchScope.open(false);
       try {
-        NeoWriteUsage.record(CREATE_OK);
+        NeoWriteUsage.recordWrite(CREATE_OK);
       } finally {
         NeoBatchScope.close(scope);
         NeoWriteChannel.restoreCaller(previousCaller);

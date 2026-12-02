@@ -99,7 +99,7 @@ public final class NeoWriteUsage {
    *
    * @param write the write; ignored when null
    */
-  public static void record(Write write) {
+  public static void recordWrite(Write write) {
     if (write == null) {
       return;
     }
@@ -135,7 +135,7 @@ public final class NeoWriteUsage {
         id = BatchService.extractRecordId(response.getBody());
       }
       long durationMs = Math.max(0L, (System.nanoTime() - startedAtNanos) / 1_000_000L);
-      record(new Write(spec, entity, action, ok, ok ? null : errorCodeOf(response), id,
+      recordWrite(new Write(spec, entity, action, ok, ok ? null : errorCodeOf(response), id,
           durationMs));
     } catch (Throwable t) { // NOSONAR — usage recording must never fail the write it describes.
       log.debug("Could not record a business write usage event.", t);

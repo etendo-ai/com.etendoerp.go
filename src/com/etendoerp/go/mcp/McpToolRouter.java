@@ -241,13 +241,13 @@ public class McpToolRouter {
             return handleGet(specName, arguments);
           // ETP-6557: each single write is one business write usage event (McpWriteUsage).
           case "etendo_create":
-            return McpWriteUsage.record(specName, arguments, NeoWriteUsage.ACTION_CREATE,
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_CREATE,
                 () -> handleCreate(specName, arguments));
           case "etendo_update":
-            return McpWriteUsage.record(specName, arguments, NeoWriteUsage.ACTION_UPDATE,
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_UPDATE,
                 () -> handleUpdate(specName, arguments));
           case "etendo_delete":
-            return McpWriteUsage.record(specName, arguments, NeoWriteUsage.ACTION_DELETE,
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_DELETE,
                 () -> handleDelete(specName, arguments));
           case "etendo_selectors":
             return handleSelectors(specName, arguments);
@@ -272,14 +272,14 @@ public class McpToolRouter {
           case "etendo_action":
             // ETP-5945 (in ETP-5852): every action result also carries success + message.
             // ETP-6013: a successful DocAction also queues the document's server-side PDF.
-            return McpWriteUsage.record(specName, arguments, NeoWriteUsage.ACTION_ACTION,
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_ACTION,
                 () -> McpActionEnvelope.normalize(
                     McpPrintTrigger.queueingServerPdf(this::handleAction).run(specName, arguments)));
           case McpConstants.TOOL_NEO_ACTION_BATCH: {
             // ETP-6557: one business write event per document, like etendo_action.
             McpActionBatch.ActionRunner runner = McpPrintTrigger.queueingServerPdf(this::handleAction);
             return McpActionBatch.handle(specName, arguments,
-                (spec, documentArgs) -> McpWriteUsage.record(spec, documentArgs,
+                (spec, documentArgs) -> McpWriteUsage.recordCall(spec, documentArgs,
                     NeoWriteUsage.ACTION_ACTION, () -> runner.run(spec, documentArgs)));
           }
           case McpConstants.TOOL_GENERATE_AMORTIZATION_PLAN:

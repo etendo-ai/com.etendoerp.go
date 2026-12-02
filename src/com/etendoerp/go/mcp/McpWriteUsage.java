@@ -62,7 +62,7 @@ final class McpWriteUsage {
    * @return what the handler returned
    * @throws Exception whatever the handler threw
    */
-  static JSONObject record(String specName, JSONObject args, String action, WriteCall call)
+  static JSONObject recordCall(String specName, JSONObject args, String action, WriteCall call)
       throws Exception { // NOSONAR java:S112 — see WriteCall
     long startedAt = System.nanoTime();
     JSONObject result = null;
@@ -70,7 +70,7 @@ final class McpWriteUsage {
       result = call.run();
       return result;
     } finally {
-      NeoWriteUsage.record(write(specName, args, action, result,
+      NeoWriteUsage.recordWrite(write(specName, args, action, result,
           Math.max(0L, (System.nanoTime() - startedAt) / 1_000_000L)));
     }
   }

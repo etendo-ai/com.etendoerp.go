@@ -81,12 +81,12 @@ class McpWriteUsageTest {
   void recordPassesTheResultThroughAndRecordsOnce() throws Exception {
     JSONObject result = textResult(new JSONObject().put("id", "N2"), false);
     try (MockedStatic<NeoWriteUsage> usage = mockStatic(NeoWriteUsage.class)) {
-      JSONObject answered = McpWriteUsage.record("product", new JSONObject(),
+      JSONObject answered = McpWriteUsage.recordCall("product", new JSONObject(),
           NeoWriteUsage.ACTION_ACTION, () -> result);
 
       assertSame(result, answered);
       ArgumentCaptor<NeoWriteUsage.Write> write = ArgumentCaptor.forClass(NeoWriteUsage.Write.class);
-      usage.verify(() -> NeoWriteUsage.record(write.capture()));
+      usage.verify(() -> NeoWriteUsage.recordWrite(write.capture()));
       assertEquals("action", write.getValue().action());
       assertEquals("N2", write.getValue().recordId());
     }
@@ -95,12 +95,12 @@ class McpWriteUsageTest {
   @Test
   void aThrowingHandlerIsRecordedAsAServerErrorAndRethrown() {
     try (MockedStatic<NeoWriteUsage> usage = mockStatic(NeoWriteUsage.class)) {
-      assertThrows(IllegalStateException.class, () -> McpWriteUsage.record("product",
+      assertThrows(IllegalStateException.class, () -> McpWriteUsage.recordCall("product",
           new JSONObject(), NeoWriteUsage.ACTION_DELETE, () -> {
             throw new IllegalStateException("boom");
           }));
       ArgumentCaptor<NeoWriteUsage.Write> write = ArgumentCaptor.forClass(NeoWriteUsage.Write.class);
-      usage.verify(() -> NeoWriteUsage.record(write.capture()));
+      usage.verify(() -> NeoWriteUsage.recordWrite(write.capture()));
       assertFalse(write.getValue().ok());
       assertEquals(McpConstants.ERROR_SERVER, write.getValue().errorCode());
     }

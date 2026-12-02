@@ -1249,7 +1249,7 @@ public class BatchService {
     }
     boolean delete = isDeleteOperation(op);
     String id = recordId != null || !delete ? recordId : op.optString(FIELD_RECORD_ID, null);
-    NeoWriteUsage.record(new NeoWriteUsage.Write(op.optString(FIELD_SPEC, null),
+    NeoWriteUsage.recordWrite(new NeoWriteUsage.Write(op.optString(FIELD_SPEC, null),
         op.optString(FIELD_ENTITY, null),
         delete ? NeoWriteUsage.ACTION_DELETE : NeoWriteUsage.ACTION_CREATE, ok, errorCode, id,
         null));
