@@ -107,6 +107,10 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
   private static final String FIELD_PRICE_LIST_IDENTIFIER = "priceList$_identifier";
   private static final String FIELD_RESOLVED_PRICE_LIST_ID = "resolvedPriceListId";
   private static final String FIELD_RESOLVED_PRICE_LIST_IDENTIFIER = "resolvedPriceList$_identifier";
+  /** The amount "Generar factura" would invoice now (ETP-6323), the sales order's same key. */
+  static final String FIELD_PENDING_INVOICE_AMOUNT =
+      AbstractOrderHeaderHandler.FIELD_PENDING_INVOICE_AMOUNT;
+  private static final String DOC_STATUS_COMPLETED = "CO";
 
   @Inject
   private CreateDraftInvoiceHandler createDraftInvoiceHandler;
@@ -166,12 +170,14 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
    * The keys {@link #afterHandle} adds to a GET record that no spec field backs (ETP-5714):
    * {@code invoiceStatus} (0 to 100: the percentage of the shipment already invoiced),
    * {@code linkedOrders}, {@code linkedInvoices}, {@code returnReceipts}, {@code canCreateReturn},
-   * {@code issuerOrg} and the resolved price list. Declared so an MCP {@code fields:[…]}
-   * projection does not report them in {@code unknownFields} while the same response carries them.
+   * {@code issuerOrg}, the resolved price list and (ETP-6323, single record only)
+   * {@code pendingInvoiceAmount}. Declared so an MCP {@code fields:[…]} projection does not report
+   * them in {@code unknownFields} while the same response carries them.
    */
   static final Set<String> RESPONSE_ENRICHED_FIELDS = Set.of(FIELD_INVOICE_STATUS,
-      FIELD_LINKED_ORDERS, "linkedInvoices", "returnReceipts", "canCreateReturn", "issuerOrg",
-      FIELD_RESOLVED_PRICE_LIST_ID, FIELD_RESOLVED_PRICE_LIST_IDENTIFIER);
+      FIELD_LINKED_ORDERS, FIELD_LINKED_INVOICES, "returnReceipts", "canCreateReturn", "issuerOrg",
+      FIELD_RESOLVED_PRICE_LIST_ID, FIELD_RESOLVED_PRICE_LIST_IDENTIFIER,
+      FIELD_PENDING_INVOICE_AMOUNT);
 
   /**
    * {@inheritDoc} The keys {@link #afterHandle} adds to a GET record (see
@@ -276,6 +282,8 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
         enrichResolvedPriceList(shipmentRec, context.getRecordId());
         enrichReturnReceipts(shipmentRec, context.getRecordId());
         enrichCanCreateReturn(shipmentRec, context.getRecordId());
+        // Last read of the GET: a DB failure in it cannot spoil a later query (ETP-6323).
+        enrichPendingInvoiceAmount(shipmentRec, context.getRecordId());
       } else {
         annotateBatch(dataArr);
         if (context.isMcpOrigin()) {
@@ -614,6 +622,53 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       }
     } catch (SQLException | JSONException e) {
       log.warn("Could not compute canCreateReturn for shipment {}: {}", shipmentId, e.getMessage());
+    }
+  }
+
+  /**
+   * Puts {@link #FIELD_PENDING_INVOICE_AMOUNT} on a completed, not fully invoiced shipment's
+   * single-record GET (ETP-6323): the amount "Generar factura" would invoice for it now, so the
+   * modal no longer shows the linked order's total. Same key and same arithmetic as the sales
+   * order's ({@link OrderInvoicePendingAmount}). Advisory, like every {@code enrich*} here: when it
+   * cannot be computed the key is left out and the modal keeps its own figure.
+   */
+  private void enrichPendingInvoiceAmount(JSONObject shipmentRec, String shipmentId) {
+    if (!DOC_STATUS_COMPLETED.equals(shipmentRec.optString(FIELD_DOCUMENT_STATUS, null))
+        || shipmentRec.optInt(FIELD_INVOICE_STATUS, 0) >= 100) {
+      return;
+    }
+    try {
+      BigDecimal amount = pendingInvoiceAmount(shipmentId);
+      if (amount != null) {
+        shipmentRec.put(FIELD_PENDING_INVOICE_AMOUNT, amount);
+      }
+    } catch (Exception e) {
+      log.warn("Could not compute {} for shipment {}: {}", FIELD_PENDING_INVOICE_AMOUNT,
+          shipmentId, e.getMessage());
+    }
+  }
+
+  /**
+   * What {@code createDraftInvoice} would invoice for {@code shipmentId} without explicit
+   * {@code lines}: the action's own draft-aware pending quantities
+   * ({@link CreateDraftInvoiceHandler#computePendingQtyPerLineOrThrow}, the rule behind
+   * {@code pendingInvoiceLines}), priced by {@link OrderInvoicePendingAmount#forShipment}.
+   *
+   * @return the gross amount, or {@code null} when the shipment is missing or has no order
+   */
+  BigDecimal pendingInvoiceAmount(String shipmentId) {
+    OBContext.setAdminMode(true);
+    try {
+      ShipmentInOut shipment = OBDal.getInstance().get(ShipmentInOut.class, shipmentId);
+      if (shipment == null) {
+        return null;
+      }
+      Map<String, BigDecimal> pending = createDraftInvoiceHandler != null
+          ? createDraftInvoiceHandler.computePendingQtyPerLineOrThrow(shipmentId, true)
+          : NeoInvoiceSupport.computePendingQtyPerLineOrThrow(shipmentId, true);
+      return OrderInvoicePendingAmount.forShipment(shipment, pending);
+    } finally {
+      OBContext.restorePreviousMode();
     }
   }
 
