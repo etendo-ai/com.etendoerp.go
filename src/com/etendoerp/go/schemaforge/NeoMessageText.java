@@ -150,6 +150,20 @@ public final class NeoMessageText {
   }
 
   /**
+   * The text of {@code key} from the versioned catalog only — the request language's, else the
+   * English one — without reading the database. For a caller that must word a refusal on a session
+   * where {@code AD_MESSAGE} may not be readable ({@link NeoErrorClassifier#displayMessage}, after a
+   * failed write) and whose key may have no {@code AD_MESSAGE} row at all (ETP-6247).
+   *
+   * @param key the message key
+   * @return the catalog text, or {@code null} when neither catalog has the key
+   */
+  static String catalogText(String key) {
+    String text = NeoHints.catalogText(key, currentLanguage());
+    return text != null ? text : NeoHints.catalogText(key, ENGLISH);
+  }
+
+  /**
    * The request language, or {@code null} when there is no usable context: the one captured at the
    * start of the request when there is one ({@link NeoLanguage#requestCode()}, which a Classic call
    * cannot change, ETP-6158), else the current {@code OBContext} language.

@@ -199,6 +199,8 @@ final class InvoiceInboxReview {
             .put("params", info.get().paramsJson()));
       }
     }
+    out.put("organizationId", row.getOrganization() == null ? JSONObject.NULL
+        : row.getOrganization().getId());
     out.put("reviewed", Boolean.TRUE.equals(row.isReviewed()));
     out.put("adjusted", Boolean.TRUE.equals(row.isAdjusted()));
     out.put("updated", orNull(NeoDateFormat.toAuditToken(row.getUpdated())));
@@ -405,6 +407,7 @@ final class InvoiceInboxReview {
     if (document == null) {
       document = skeleton();
     }
+    InvoiceInboxPaymentTerms.refreshProposal(document, row);
     document.put(K_VALIDATION, InvoiceInboxLiveChecks.verdict(document, row).toJson());
     enrich(document, lookupsFor(row.getTargetType()));
     return document;

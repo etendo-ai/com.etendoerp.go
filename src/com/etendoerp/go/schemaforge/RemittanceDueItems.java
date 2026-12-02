@@ -323,6 +323,10 @@ final class RemittanceDueItems {
       return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_SELECTION_FAILED,
           failure);
     }
+    NeoResponse taken = RemittanceTakenDetailsGuard.refuse(remittance);
+    if (taken != null) {
+      return taken;
+    }
     long created = Math.max(0L, countLines(remittance) - before);
     JSONObject body = new JSONObject();
     body.put("created", created);
@@ -481,6 +485,10 @@ final class RemittanceDueItems {
         rollback();
         return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_SELECTION_FAILED,
             failure);
+      }
+      NeoResponse taken = RemittanceTakenDetailsGuard.refuse(remittance);
+      if (taken != null) {
+        return taken;
       }
       message = RemittanceDueSelection.successText(result, plan.created + (long) plan.updated);
     }

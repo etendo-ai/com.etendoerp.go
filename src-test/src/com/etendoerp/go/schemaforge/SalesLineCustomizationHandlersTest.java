@@ -274,6 +274,9 @@ class SalesLineCustomizationHandlersTest {
 
     assertNull(response);
     assertAmount(handler.getSimpleName(), "490", patch, "lineNetAmount");
+    // ETP-6477: the stored price and tax ride along, for the derivation REST runs after the hook.
+    assertAmount(handler.getSimpleName(), "24.5", patch, "unitPrice");
+    assertEquals(TAX_ID, patch.optString("tax"), handler.getSimpleName());
     assertAmount("plain parent", null, plainPatch, "lineNetAmount");
   }
 

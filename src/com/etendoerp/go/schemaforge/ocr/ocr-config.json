@@ -4,7 +4,7 @@
       "id": "purchase-invoice",
       "toolName": "SimpleOcrTool",
       "resolver": "purchase-invoice",
-      "question": "Extract all invoice fields: vendor name, vendor tax id, vendor address (street, postal code, city, country), vendor email and phone, document number, invoice date, total amount with taxes, currency, line items (description, quantity, unit of measure, unit price). Return the ISO 4217 currency code in currency only when the document makes it certain (a printed code such as EUR or USD, or an unambiguous symbol such as the euro sign); a bare $, \u00a3 or \u00a5 is ambiguous, so then currency is null and currency_raw carries the symbol. Return strict JSON.",
+      "question": "Extract all invoice fields: vendor name, vendor tax id, vendor address (street, postal code, city, country), vendor email and phone, document number, invoice date, total amount with taxes, currency, line items (description, quantity, unit of measure, unit price). Return the ISO 4217 currency code in currency only when the document makes it certain (a printed code such as EUR or USD, or an unambiguous symbol such as the euro sign); a bare $, \u00a3 or \u00a5 is ambiguous, so then currency is null and currency_raw carries the symbol. Extract payment terms exactly as printed and each separately printed payment deadline, including explicit dates and relative installment days. Immediate or cash payment wording (such as \u00abal contado\u00bb, \u00abcontado\u00bb, \u00abpago inmediato\u00bb, \u00abpago al contado\u00bb, \u00abpago a la recepci\u00f3n\u00bb, \u00abcash\u00bb, \u00abimmediate payment\u00bb) is one payment_deadlines entry with days 0: it is stated wording, not an inferred due date. Keep absolute dates in YYYY-MM-DD only when unambiguous. Never infer a due date from the invoice date or invent payment terms. Set mixed_payment_schedule true only for a printed multi-installment schedule, even when a deadline is illegible. Return strict JSON.",
       "dataKeys": [
         "vendor_name",
         "tax_id",
@@ -38,6 +38,60 @@
               "string",
               "null"
             ]
+          },
+          "payment_terms_raw": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Payment condition text exactly as printed, or null when absent."
+          },
+          "payment_deadlines": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "All explicitly printed payment deadlines. Keep each distinct installment; do not add inferred dates.",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The printed date or installment wording."
+                },
+                "date": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Unambiguous printed due date normalized to YYYY-MM-DD, or null."
+                },
+                "days": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "Explicitly stated whole days after invoice date, or null. Immediate or cash payment wording (\u00abal contado\u00bb, \u00abcontado\u00bb, \u00abpago inmediato\u00bb, \u00abpago al contado\u00bb, \u00abcash\u00bb) is 0 days, not null."
+                }
+              },
+              "required": [
+                "source",
+                "date",
+                "days"
+              ]
+            }
+          },
+          "mixed_payment_schedule": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True for multiple printed installments even when only one deadline can be interpreted; null if unstated."
           },
           "total_amount": {
             "type": [
@@ -285,6 +339,9 @@
           "tax_id",
           "document_no",
           "invoice_date",
+          "payment_terms_raw",
+          "payment_deadlines",
+          "mixed_payment_schedule",
           "total_amount",
           "currency",
           "currency_raw",

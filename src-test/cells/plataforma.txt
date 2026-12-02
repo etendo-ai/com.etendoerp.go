@@ -4,7 +4,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (674)
+# --- con mocks (682)
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest
@@ -455,6 +455,7 @@ com.etendoerp.go.schemaforge.NeoServletTabFilterTest
 com.etendoerp.go.schemaforge.NeoSessionAccountIdentityTest
 com.etendoerp.go.schemaforge.NeoSessionBrandingUpdatedTest
 com.etendoerp.go.schemaforge.NeoSimSearchEndpointTest
+com.etendoerp.go.schemaforge.NeoSingleFieldDefaultTest
 com.etendoerp.go.schemaforge.NeoStagedAttachmentTest
 com.etendoerp.go.schemaforge.NeoStagedDocumentsTest
 com.etendoerp.go.schemaforge.NeoSubEndpointDispatcherTest
@@ -624,8 +625,15 @@ com.etendoerp.go.startup.NeoAccessStartupTest
 com.etendoerp.go.startup.StoredColumnQueueScheduleStartupTest
 com.etendoerp.go.startup.TemplateRoleAccessStartupTest
 com.etendoerp.go.startup.UsageAggregationScheduleStartupTest
+com.etendoerp.go.support.SupportAppContextTest
+com.etendoerp.go.support.SupportAttachmentStoreTest
 com.etendoerp.go.support.SupportConversationsServletTest
+com.etendoerp.go.support.SupportCopilotTranscriptChatTest
+com.etendoerp.go.support.SupportDiagnosticsTest
+com.etendoerp.go.support.SupportFeatureFlagsTest
 com.etendoerp.go.support.SupportIntegrationClientTest
+com.etendoerp.go.support.SupportJiraAttachmentsTest
+com.etendoerp.go.support.SupportJiraEscalationTest
 com.etendoerp.go.support.SupportJiraWebhookHandlerTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest
 com.etendoerp.go.supportaccess.SupportAccessServiceTest

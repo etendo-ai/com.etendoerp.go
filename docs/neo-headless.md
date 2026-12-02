@@ -2910,6 +2910,106 @@ Error details are keys of the `error` object: `field` and `index` (`invalid_valu
 holds the HTTP code). The server texts are the English defaults of `InvoiceInboxMessages` (no
 `AD_MESSAGE` row, like discard and review); the SPA translates by `error.code`.
 
+**Payment terms and due date (ETP-6360).** The purchase invoice OCR schema sends
+`payment_terms_raw`, `payment_deadlines` (objects with `source`, `date`, and `days`), and
+`mixed_payment_schedule` (`payment_deadlines` is bounded at 32 entries). Each entry is one installment (its printed date, else the date its days give from the invoice date; a date and days on the same entry are one installment); two distinct installments, however expressed, or one that cannot be dated next to another, make the schedule mixed and the earliest resolved date is proposed. These structured fields are optional in stored extractions. Older
+extractions are reused without OCR. On review, `document.header` adds `paymentTerms` (an existing
+term with `id`, `name`, and `days`), `proposedPaymentTerms` (a deferred term with `name`,
+`days`, `scopeKey` and, when an inactive term will be reactivated at confirmation instead of created,
+`reactivate: true` with that term's name), `dueDate`, `printedDueDate`, `printedPaymentTerms` (the printed
+condition text), `printedDueUnreachable` (true when the printed date was NOT used because the supplier's
+fixed pay days cannot produce it: the supplier chain applied, see below), `mixedPaymentSchedule`, `originalPayment`
+(the AI proposal: `paymentTerms`, `proposedPaymentTerms`, `dueDate`, stored once at initialization,
+absent on documents initialized before it: for a document that predates the feature it is captured at the first edit, not at extraction), `paymentNotice` (`supplierTermInstallments` when the
+supplier's own term was skipped, else null), `requestedDueDate` (the date the user typed; null after any
+other payment edit, a term pick, a number of days or an invoice date change) and `dueDateShifted`
+(true when the shown `dueDate` differs from the requested date, typed or else printed, only because the
+term moves a non-business day to the next one: the weekday test is the native `c_get_isoweek_day` that
+`c_paymentduedate` applies, and it is evaluated on a typed due date and at initialization from a printed
+one, then cleared by every other recalculation). Either term object can be null. Calendar dates use
+`yyyy-MM-dd`. There is no append-only history in the document: the history is derived as AI value
+(`originalPayment`) versus final value; a legacy `paymentHistory` found in a stored document is
+dropped on the next write.
+
+- **A term is identified by its days.** A due date (printed or edited) reuses an existing *simple*
+  term of the client (days rule, `IsDueFixed = N`, no month offset, no installment line) with those
+  days, in the organization tree of the document, whatever its next-business-day setting and
+  including an inactive one; when only an inactive one exists the header carries a proposal, and
+  confirmation reactivates it instead of creating another. Fixed-day terms never win a due-date
+  match. The `dueDate` stored is always the one native Etendo generates (`c_paymentduedate` with the
+  vendor's fixed purchase pay days), so a printed Saturday that a next-business-day term moves to
+  Monday is stored as Monday and the SPA shows the printed one as a hint. A term that does not exist
+  is proposed with the regular naming (`PaymentTermCreateDefaults.deriveName`, `N Días`). An invoice
+  date change re-resolves a proposal the same way (an existing or inactive term keeps its own
+  next-business-day setting). When a simple term of those days exists in the client but outside the
+  document's organization tree, an explicit due-date or days edit is refused 422
+  `payment_term_out_of_org` (`error.field = dueDate`, `termName`, `orgName`) instead of proposing a
+  creation the payment-term rules would reject; reuse stays scoped to the tree and initialization
+  is never refused. The review answer carries `organizationId` (the document's), which the SPA
+  sends as `organization` to the payment-term selector.
+- **Unreachable printed date (D22).** At initialization, when the supplier has fixed purchase pay days and
+  the term for the printed date would not produce it (the same test as `due_date_unreachable`), no
+  new-term proposal is made: the supplier chain (purchase term, `isdefault` term, header default) applies
+  and `printedDueUnreachable` is set so the SPA can say «El documento indica X, pero el proveedor tiene días
+  de pago fijos: el vencimiento queda el Y». It is not set when the chain gives no usable term (the fields
+  stay empty). An explicit payment edit or a supplier change clears it. A typed date is still refused.
+- **Immediate payment (D23).** The OCR schema and prompt map «al contado», «contado», «pago inmediato» and
+  similar wording to `payment_deadlines[].days = 0`; 0 days is valid and resolves to the «Inmediato» term.
+- **Date format of the note (D26).** The dates in the description note of a mixed schedule are written in
+  the instance's `dateFormat.java` pattern (`NeoDateFormat.formatUiDate`), not ISO.
+- Initial review prefers the printed deadline, using the earliest for a mixed schedule. It otherwise
+  resolves the printed term, then uses an existing supplier's purchase term, else the organization-
+  applicable default, else the term the purchase invoice header's `/defaults` shows (resolved by the
+  same chain, `NeoSingleFieldDefault` over the header's `paymentTerms` field for the document's
+  organization; today the first option of the combo) when the document supplies no payment evidence.
+  That last term is only taken when it is usable here (client and organization tree, active, no
+  installments); otherwise the field stays empty. A stored proposal is re-resolved when the review is
+  READ (`InvoiceInboxPaymentTerms.refreshProposal`, in the answer only): when
+  another confirmation created the term meanwhile the answer carries it (id, native due date, no
+  `adjusted`, `originalPayment` untouched) and the stored document is not rewritten. When the simple term
+  of those days now exists in the client but outside the document's organization tree (D13) the answer
+  drops the proposal and carries `header.paymentError = {code: payment_term_out_of_org, termName,
+  orgName}`, the refusal an edit would get. Confirmation does not call `refreshProposal`: a stored real
+  term is still compared with the date the user last saw (`payment_term_mismatch`), while a stored
+  proposal whose term now exists is accepted with that term's own native date when the stored date is the
+  one the proposal had (what the review showed); any other stored date is refused. A new (unlinked) supplier never
+  gets the default: both fields stay empty and confirmation is blocked until they are filled, also
+  after switching to a new supplier. A supplier change re-applies the supplier's term (or the
+  default) only when the document carried no printed payment data (no printed due date, no printed
+  terms, no mixed schedule); with printed data the term and the due date are kept and only the
+  native date is recomputed for the new supplier.
+- A term with installment lines is not supported: the SPA's selector asks for
+  `excludeInstallments=Y` on the purchase invoice header's `paymentTerms` SELECTOR
+  (`PurchaseInvoicePaymentTermSelector`, served by the header's own customization; without the
+  parameter the generic selector answers, so the purchase invoice window is unchanged), a submitted
+  one is refused `payment_term_installments`, and a supplier term with installments is replaced by the
+  default with `paymentNotice` set.
+- `apply` accepts `paymentTermId`, `dueDate`, or `newPaymentTermDays` through `setHeader`,
+  one payment edit per operation. Dates before the invoice, inactive or unusable terms are refused
+  `invalid_value`. When the supplier has purchase fixed pay days and the date asked for cannot be
+  produced (the native date differs), the edit is refused `due_date_unreachable` (`error.field =
+  dueDate`) at once, not at confirmation; a date that only moves to the next business day is
+  accepted. Only these explicit payment operations set `adjusted`; recalculating because the
+  invoice date or the supplier changed saves the new values without marking. Review and
+  confirmation report `paymentTerms` in their missing-field verdict when the choice is incomplete.
+- Confirmation rechecks the expected date using Etendo's payment date calculation
+  (`payment_term_mismatch` when the term no longer produces it). A proposed term is resolved under a
+  per-client advisory lock: the simple term of those days is reused (an inactive one is
+  reactivated) or created in the same transaction through the `payment-term` spec
+  (`PaymentTermHandler`: its naming, search key, next business day and duplicate/range checks; a
+  refusal fails the confirmation at the `paymentTerm` step and rolls everything back). The invoice
+  receives the selected term, and a newly created supplier receives it as its purchase term. The
+  native completion creates the actual payment schedule. A mixed OCR schedule adds an explanation to
+  the purchase invoice description. The note and the refusal texts are `AD_MESSAGE` rows
+  (`ETGO_InvoiceInboxPaymentNote*`, `ETGO_InvoiceInboxConfirmPaymentTermMismatch`,
+  `ETGO_InvoiceInboxDueDateUnreachable`, `ETGO_InvoiceInboxPaymentTermInstallments`,
+  `ETGO_InvoiceInboxPaymentTermOutOfOrg`) with the English text. Their Spanish text resolves
+  through `messages/neo_hints_es.properties` before the `AD_MESSAGE` row (`com.etendoerp.go` is not
+  a translation module, so no `AD_MESSAGE_TRL` is exported), which is what makes the description
+  note Spanish for a Spanish request. Catalog entries use `@name@` tokens, not `{0}`, and no single
+  quote (they go through `MessageFormat`); `InvoiceInboxMessages.text` fills the tokens. The SPA
+  still translates the refusals by `error.code` / failure code.
+
 **Confirm (ETP-6051): `confirm`.** `POST /sws/neo/invoice-inbox/header/{id}/action/confirm`, optional body
 `{"updated": "<token>"}` (no other key), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
 split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`, `...Attachment`,
@@ -3073,14 +3173,49 @@ not recorded by `CopilotToolUsageRecorder` (the client calls the service directl
 Classic's «Remittance» window (`org.openbravo.module.remittance`, window
 `FF8080812E71F7C7012E71FD0499001B`) served as the spec `remittance`: header `remittance`
 (`REM_Remittance`) and `lines` (`REM_RemittanceLine`, only «A remesar» editable). Behind the per-account flag
-`sepa-remittances` (`SepaRemittancesFlag`, off by default). `com.etendoerp.go` adds no column to
-the remittance tables: everything is Classic's model. The one remittance column it adds is on the
-invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed remittance* below).
+`sepa-remittances` (`SepaRemittancesFlag`, off by default). Everything is Classic's model except
+three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
+`STORED-COMPUTED-COLUMNS.md`):
+- `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed remittance* below);
+- `REM_Remittance.EM_Etgo_Line_Count` (DAL/NEO property `etgoLineCount`, function
+  `ETGO_GET_REM_LINE_COUNT`) and `REM_Remittance.EM_Etgo_Total_Amt` (`etgoTotalAmt`,
+  `ETGO_GET_REM_TOTAL_AMT`), ETP-6148 CP-8: the number of active lines and the sum of their
+  `Amount`, 0 without lines, for the remittance list (filterable and sortable). One dependency
+  each on `REM_RemittanceLine` through `TARGET_LINK_COLUMN_ID` = `REM_Remittance_ID` (a parent
+  FK, so the `COALESCE(NEW, OLD)` resolver), insert/delete plus updates of `IsActive` (and
+  `Amount` for the total). Read-only (the DAL maps them `insert=false update=false`).
+  Because these columns read a table of `org.openbravo.module.remittance`, that module is
+  declared in GO's `AD_MODULE_DEPENDENCY` (from 5.2.1, MAJOR), not only in `build.gradle`.
 
-- **No per-account switch.** Every **Bank** (`B`) financial account created while the flag is on for
-  the acting user gets the two remittance payment methods; Cash and Card accounts never do. Accounts
-  created before, or with the flag off, are not revisited — there is no backfill and no data-fix.
-  Three creation paths, all through `RemittanceSepaProvisioning`:
+- **EUR only (ETP-6247, product decision 2026-11-30).** Only a financial account in euros
+  (`C_Currency_ID = '102'`) can be used for a SEPA remittance. One predicate,
+  `RemittanceSepaProvisioning.isEurAccount` (its HQL form `a.currency.id = :eur` in the account
+  selector and the onboarding, `isEurCurrency` for a bare currency id), drives every rule: the
+  `financialAccount` selector lists only EUR accounts; the `remittanceType` selector answers an
+  empty page for an account in another currency; every header write that sets the account or the
+  type (`accountRefusal`), `prepareRemittanceAccount` and `sepaFileData` (`eligibilityRefusal`)
+  answer `422 ETGO_RemittanceAccountNotEur` right after the Bank check; neither the lazy
+  provisioning (`provisionIfNeverLinked`, `NOT_NEEDED` with nothing written), the creation-time
+  provisioning (`FinancialAccountRemittanceSupport.appliesTo`) nor the onboarding
+  (`OnboardingRemittanceSetupService`, which links only the tenant's EUR Bank accounts) ever gives
+  a non-EUR account the remittance methods; and a draft saved on a non-EUR account
+  before the rule is refused by `process` and `confirm`
+  (`RemittanceProcessAction.nonEurAccountRefusal`) with the same 422 before any payment is created
+  (nothing written, so nothing to roll back). The file readiness keeps its own per-account
+  problem `ETGO_RemittanceFileAccountNotEur`. Invoices already follow the account currency
+  (`RemittanceDueItems` requires invoice currency = account currency); there is no currency
+  conversion. `ETGO_RemittanceAccountNotEur` is catalog-only (`neo_hints`), no `AD_MESSAGE` row.
+- **No per-account switch.** Every **Bank** (`B`) financial account **in euros** created while the
+  flag is on for the acting user gets the two remittance payment methods; Cash and Card accounts,
+  and Bank accounts in any other currency, never do. On create the currency is the validated body
+  `currency` (REST/MCP; a create without one is refused earlier) or the bank account's ISO code
+  (Bank connection). A persisted account with no currency is not EUR; only a create body whose
+  currency cannot be read (no path reaches the check without one) keeps the type-and-flag rule,
+  since every downstream rule checks the currency again. There
+  is no data-fix: an account created before, or with the flag off, gets them **lazily, from
+  `prepareRemittanceAccount` or on the first remittance header write that names it** (CP-16 of
+  ETP-6148, below). Three creation paths, all
+  through `RemittanceSepaProvisioning`:
   - `financial-account/account` create (REST single and batch, MCP), `FinancialAccountHandler` with
     `FinancialAccountRemittanceSupport`: the flag is read in the pre-hook, which runs
     `ensureClient` last, after every validation, in the transaction that inserts the account — a
@@ -3094,6 +3229,46 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     «Cuenta de Banco» (Bank, no IBAN). `OnboardingRemittanceSetupService` runs after the sample data,
     after the commit, best effort, reading the flag for the account receiving the tenant (the
     onboarding runs as System, so a DAL observer could not read it).
+- **Never-linked Bank accounts (CP-16 of ETP-6148).** A Bank account created before the flag was
+  on, or with it off, has no remittance-method link at all, active or not
+  (`RemittanceLazyProvisioning.isNeverLinkedBankAccount`, condition `anyRemittanceLinkExists`).
+  - **Selectors, pure reads.** The `financialAccount` selector lists it next to the linked
+    accounts (`activeRemittanceLinkExists OR NOT anyRemittanceLinkExists`), and `eligibilityRefusal`
+    (also behind `sepaFileData`) accepts it. The `remittanceType` selector offers it the client's
+    provisioned types without the link condition: the types the write will link it to. A client
+    that was never provisioned has no types, so nothing is offered until the action below runs.
+  - **`prepareRemittanceAccount`** (declared write action of the header,
+    `RemittanceAccountPreparation`; POST `{accountId}` at the top level, like `sepaFileData`; record
+    id = the remittance or `new`, not read). The SPA calls it on every account pick, and agents
+    before saving with an account the type selector offers no type for. It runs
+    `provisionIfNeverLinked` and answers `{status: NOT_NEEDED | PROVISIONED, accountId}`. Errors:
+    405 for anything but POST, 403 with the flag off, the contract's 422 without `accountId`, 404
+    for an account the tenant does not own or whose organization the caller cannot read
+    (`getReadableOrganizations`, the account selector's rule; the provisioning runs in admin
+    mode). 422 `ETGO_RemittanceAccountNotBank` for a Cash or
+    Card account. 422 `ETGO_RemittanceAccountNotEur` for an account not in euros (nothing is set
+    up). 422 `ETGO_RemittanceAccountNotAllowed` when provisioning fails or leaves the
+    account unlinked, or for a Bank account whose links were deactivated. Every 422 is built
+    before the rollback, and nothing is kept (inside a batch, the batch rolls the whole set back).
+    Idempotent.
+  - **Fallback: the header write provisions it**
+    (`RemittanceHeaderWrites.provisionNamedAccount`, a create or update whose body names
+    `financialAccount`): first on a create, before anything is loaded; on an update right after
+    the processed check, so a refused update never provisions. A never-linked account of an
+    organization the caller cannot read is refused (`ETGO_RemittanceAccountNotAllowed`) without
+    provisioning. `provisionIfNeverLinked` runs `ensureClient` only when the client has no
+    remittance types yet (`isClientProvisioned`), then `ensureAccountLinks`. An account already linked costs
+    one count query. A failure, or an account still unlinked afterwards, answers 422
+    `ETGO_RemittanceAccountNotAllowed` (built from the catalog before the rollback) and rolls back,
+    unless a batch owns the transaction, in which case the failed operation rolls the whole batch
+    back. Because the provisioning runs before the field checks, a write refused later (for
+    example the generic 400 for a missing `remittanceType`) still leaves the client set up and the
+    account linked outside a batch, so the type selector offers the types on the next call.
+  - EUR only (ETP-6247, the bullet above): a never-linked account in another currency is neither
+    offered nor provisioned, and `prepareRemittanceAccount` / the header write answer
+    `422 ETGO_RemittanceAccountNotEur` without writing a link. An account whose links were deactivated
+    when it left Bank keeps its (inactive) links, so it is neither offered nor re-provisioned (the
+    type-change rule below).
 - **Type change.** A Bank account with open remittances (REM status `PE`/`PR`/`SB`/`CP`/`PP`, of a
   provisioned type) cannot leave Bank: an update that changes `type` away from `B` answers
   `422 ETGO_RemittanceAccountTypeChangeBlocked` with the count
@@ -3120,15 +3295,17 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
   the setup Classic's `checkPMSetup` requires; links are never removed, only deactivated when the
   account leaves Bank (above).
 - **Header** (`RemittanceHeaderHandler`, `@NeoExtension(spec = "remittance", entity =
-  "remittance")`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
-  Bank account (else `422 ETGO_RemittanceAccountNotBank`) with a valid IBAN for its country — the
+  "remittance")`; its account rules and their seams live in the base class `RemittanceAccountRules`,
+  the lazy provisioning in `RemittanceLazyProvisioning`): flag off is `403 feature_disabled` on every surface. A **remittance account** is a
+  Bank account (else `422 ETGO_RemittanceAccountNotBank`) in euros (else
+  `422 ETGO_RemittanceAccountNotEur`, ETP-6247) with a valid IBAN for its country — the
   account form's own pair check, `FinancialAccountCountrySupport.validateIbanCountryPair` (else
   `422 ETGO_RemittanceAccountIbanRequired`) — and an active link to a remittance method (else
   `422 ETGO_RemittanceAccountNotAllowed`). The link requirement keeps out the Bank accounts created
   before the feature, which have no methods and would only fail later, at «Procesar», in
   `checkPMSetup`. Writes need a remittance account and a provisioned type linked to it (`422`); a
   processed remittance is not editable (`422`). Selectors are served in `handle()`:
-  `financialAccount` offers the active Bank accounts with an active remittance-method link, **with
+  `financialAccount` offers the active Bank accounts in euros with an active remittance-method link, **with
   or without a valid IBAN** (the header lets the user give the account one, below); the link
   condition is `RemittanceSepaProvisioning.activeRemittanceLinkExists`, the same one
   `hasRemittanceMethodLink` runs, and every item is `{id, label, iban (raw or null), ibanValid}`
@@ -3357,6 +3534,22 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
   case change; the IBAN is not otherwise validated here. IBANs stored before ETP-6247 keep their
   spaces until the account is saved again; the remittance `fileReadiness` reports them
   (`ETGO_RemittanceFileLineInvalidIban`).
+- **Editing a customer bank account keeps the row** (ETP-6247; same customization). On `PUT`/`PATCH`
+  of an existing account, `ContactBankAccountHandler` loads the account and then its parent
+  business partner before the generic write — the order Classic's `JsonToDataConverter` produces
+  when it resolves `businessPartner`. Without it, an edit such as `{swiftCode}` alone deleted the
+  account: the `etabam` observer `BankAccountDefaultValidator.onUpdate` calls
+  `businessPartner.getBusinessPartnerBankAccountList().remove(current)` on the live bag (mapped
+  `cascade="all,delete-orphan"`), GO's filtered body never resolves `businessPartner`, and at flush
+  Hibernate orphan-deleted the row. Scoped to this entity; removable once `etabam` stops mutating
+  the live bag or a generic load-order fix lands in the write path. Any other write whose saved row
+  is gone when `NeoBatchJsonDataService.refreshBobsFromDb` re-reads it is now a `422
+  business_rule` with `messageKeys: ["ETGO_RecordRemovedOnSave"]` (catalog-only key, worded from
+  `neo_hints_<lang>.properties`) instead of a 500 `"refreshedBob" is null`; the rollback is the one
+  every failed write already gets (core's `JsonUtils.convertExceptionToJson`; a batch rolls back the
+  whole set). A
+  catalog-only key of a `MessageKeyedException` is shown with its catalog text instead of the
+  generic business-rule sentence (`NeoErrorClassifier.displayMessage`).
 - **Customer SEPA mandate** (contacts `businessPartner`, `BusinessPartnerHandler` →
   `ContactSepaMandateDefaults`, every write channel: REST single, `/batch`, MCP). The OBSEPAD
   columns `EM_Obsepad_Mandate_Identifier` (`obsepadMandateIdentifier`, max 35) and
@@ -3371,11 +3564,13 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     the stored one, cut to 35) when there is one, the date with the contact's `Created` date;
   - a value the caller sends always wins, and a stored non-empty value is never overwritten — a
     later change of the tax ID keeps the identifier, which must stay a stable mandate reference;
-  - **limitation — a clear is not remembered.** A body that sends a mandate key empty or `null`
-    clears it for that save, but no column records that the clear was intended, so the next save
-    that does not send the key fills it again from the tax ID / creation date. A mandate cannot be
-    left empty for good on a customer while the flag is on. Accepted (ETP-6148); a marker column
-    was ruled out;
+  - **an identifier sent empty or `null` is refilled in that same save** (CP-7, ETP-6148,
+    «Rellenar al guardar»): a customer with a tax ID never keeps an empty mandate reference, so the
+    identifier takes the tax ID (cut to 35). Without a tax ID the clear is kept;
+  - **limitation — a date clear is not remembered.** A body that sends the signature date empty or
+    `null` clears it for that save, but no column records that the clear was intended, so the next
+    save that does not send the key fills it again from the creation date. Accepted (ETP-6148); a
+    marker column was ruled out;
   - a non-customer gets nothing: a **create** of a non-customer drops both keys (they can only come
     from the form's DEFAULTS, fetched before the user picks the type); an update of one keeps what
     it carries;
@@ -3475,6 +3670,22 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     `{created, updated, removed, message}`, counted in dues. Removal is explicit on purpose: the
     dialog is paginated and searchable, so "whatever is not in the list" would drop every due off
     the loaded page.
+  - **Taken-detail guard (CP-16, ETP-6247), both actions.** After REM wrote the lines, every line
+    of the remittance must point to a FREE schedule detail: no payment linked
+    (`paymentDetails is null`) and not held by another unprocessed remittance
+    (`RemittanceTakenDetailsGuard.refuse`). Otherwise the whole operation is rolled back, 422
+    `ETGO_RemittanceDueDetailAlreadyTaken` ({0} = the invoice numbers). Up to REM 5.2.0
+    `REMSelectInvoicesAndOrders.addPaymentsToDetail` took every detail of the due when the amount
+    asked equalled its pending amount, including the part already in a confirmed remittance (fixed
+    in REM 5.2.1, ETP-5827, now GO's floor); the guard keeps GO safe whatever REM version runs.
+    **Readiness** (`fileReadiness`, the checks of `confirm`) compares each line, and the sum of a
+    due's lines, against the FREE part of the due (`InvoiceRemittance.payableAmount`: its details
+    without a payment; 0 for a line whose own detail already has one), never against
+    `FIN_PAYMENT_SCHEDULE.outstandingAmount`, which still counts what a confirmed but uncollected
+    remittance holds (`ETGO_RemittanceFileLineAmountInvalid` with that free amount as the max).
+    That free amount does NOT subtract the details held by another draft remittance (they have no
+    payment yet); the taken-detail guard only catches a line on the very same detail another
+    draft holds, not two drafts sharing a due's free amount through different details.
 - **SEPA file (ETP-6247)** — three declared actions of the header (`RemittanceFileAction`), record
   id = the remittance, flag-gated (403), all channels:
   - `fileReadiness` (read; GET or POST `{}`; `RemittanceFileReadiness`) → `{ready, scheme (CORE |
@@ -3626,14 +3837,22 @@ invoice, `C_Invoice.EM_ETGO_Remitted_Amt` (see *The invoice side of a confirmed 
     create (`markAutomaticOnCreate`, removed); remittances created then and still unprocessed are
     reset to `'N'` by `confirm` / `process`.
   - **Step-by-step flow: `PE` → `PR` → `SB` → `CT`/`PT`** (`RemittanceStatusAction`, ETP-6247).
-    Both actions are POST, no parameters, flag-gated (403), 405 otherwise, 404 unknown remittance.
-    Both lock the remittance row (`lockRemittance`, `SELECT … FOR UPDATE` + refresh) BEFORE checking
+    The three actions are POST, no parameters, flag-gated (403), 405 otherwise, 404 unknown
+    remittance. All lock the remittance row (`lockRemittance`, `SELECT … FOR UPDATE` + refresh) BEFORE checking
     its status, as `confirm` / `downloadFile` / `saveCreditorId` do: two concurrent «Cobrada» (or
     «Enviada» racing «Cobrada») cannot both pass the check and settle twice; the second waits and
     then sees the status the first one left:
     - `markSent` («Enviada al banco») — `PR → SB`, purely informational: only the status changes
       (`RemittanceStatusUtil.markSentToBank`); no payment, settlement or accounting row is touched.
       422 `ETGO_RemittanceMarkSentNotAllowed` unless the remittance is processed and `PR`. → `{status: "SB"}`.
+    - `markPendingSend` («Volver a pendiente de envío», ETP-6247) — `SB → PR`, the undo of `markSent`:
+      only the status changes back, nothing else was written by `markSent`. The status is refreshed
+      first, so a remittance that moved on (settled, returned) is refused. Written from GO
+      (`RemittanceStatusAction.markBackToProcessed`, the mirror of `RemittanceStatusUtil
+      .markSentToBank`; REM's `refresh` keeps `SB` on purpose and cannot be used). 422
+      `ETGO_RemittanceMarkPendingSendNotAllowed` unless the remittance is processed and `SB`
+      (from `CT`/`PT` it can never go back). → `{status: "PR"}`. From `PR` the remittance can be
+      sent again (`markSent`) or collected directly (`markCollected`).
     - `markCollected` («Cobrada») — from `PR` or `SB`; one transaction, all or nothing. Settles every
       distinct payment of the remittance on the remittance **due date** (always, whatever the type's
       `ETAR_SETTLE_ON_DUEDATE` says; a remittance without a due date falls back to the invoice date)
@@ -9308,6 +9527,20 @@ telematic-filing refusal `NO_CERTIFICATE`, formerly a hardcoded English sentence
 `NeoMessageText.text("ETGO_FiscalSubmitNoCertificate")` (catalog only, no `AD_MESSAGE`; same wording
 as the SPA's `fm.aeat.error.noCertificate`).
 
+**`Content-Language` (ETP-6456).** Right after that capture, `NeoServlet` sets the response header
+`Content-Language` to `NeoLanguage.requestCode()` in Etendo format (`es_ES`), on every authenticated
+REST answer, success or error, whatever the spec or entity; nothing is set when no language could be
+resolved. It names the language captured at the start of the request, so a handler that switches
+the `OBContext` language mid-request (`SiiSendHandler`) does not change it. It is the effective
+language: the `Accept-Language` code when it named an active `AD_Language`, otherwise the user's
+default (an unknown or inactive code is ignored silently). The public API gateway relays it to its
+clients as BCP 47 (`es-ES`, see `schema_forge/docs/public-api.md` §4.13). The SPA does not read it,
+so it is not in `Access-Control-Expose-Headers`. Every authenticated REST answer also carries
+`Vary: Accept-Language` (added with `addHeader`, so an existing `Vary` is kept), so a shared cache
+never mixes languages. Both are set only once authentication succeeded: a `401` from
+`authenticateRequest` and the routes `handleUnauthenticatedRoute` answers carry neither header;
+neither do MCP answers.
+
 **Identity (`messageKeys`).** When a recognised text sits in an `error` object, or next to an
 existing `messageKeys` array, its `AD_MESSAGE` key is added there (once). On MCP the root of an
 error tool result is that error object (`McpResponseSanitizer#renderError`, used by
@@ -10056,7 +10289,7 @@ This is a plain duplicate-key conflict, not the concurrency conflict from §4.3.
 
   **Sales order: a draft only blocks when it covers everything left (ETP-5828).** A header whose invoice action invoices what is pending net of the draft invoices overrides `invoicePendingNetOfDrafts()` (`SalesOrderHeaderHandler`, from its `OrderDocumentAvailability.Flow.invoiceNetOfDrafts`); for it `needsInvoiceDoc = totalPending != 0 AND (no LINKED draft invoice OR some line still pending net of the drafts)`. The second part is one extra query, run only for the page's orders that have a linked draft (`batchFindOrdersPendingPastDrafts`): the `OrderInvoicePending` rule in SQL (active line with a product other than the Total Discount line, `QtyOrdered − QtyInvoiced` non-zero with the ordered sign, and still so after subtracting `SUM(QtyInvoiced)` of the active lines of `DR` invoices of the direction). Purchase Order and Sales Quotation keep the default `false`, i.e. the formula above unchanged. The form's local fallback (`OrderCreateInvoice.jsx`, used only for a record without the annotation) cannot see draft line quantities and keeps the conservative "any draft hides it".
 
-  **`pendingInvoiceAmount` — what "Generar factura" would invoice now (ETP-5828, sales order only).** The SINGLE-record GET of a COMPLETED sales order whose `needsInvoiceDoc` is `true` also carries `pendingInvoiceAmount` (with nothing to invoice it is neither computed nor sent; never a list page — the SPA's list-kebab launcher reads it with one single-record GET instead, because it costs a few queries per order; never purchase orders or quotations — the base hook `AbstractOrderHeaderHandler#pendingInvoiceAmount` returns `null` and only `SalesOrderHeaderHandler` overrides it). Quantities: exactly the action's rule, `ImportOrderLinesIntoInvoiceHandler#shipmentScopedPending` (net of draft sales invoices, shipment-scoped; no explicit `lines`). Amount (`OrderInvoicePendingAmount`): per line, quantity × the order line's net unit price at the currency precision; per tax, the order's global discount % taken off that tax's subtotal at 2 decimals (as `TotalDiscountService` builds the invoice's discount lines); tax per rate on the discounted base at the currency precision; total = bases + taxes. `0` when nothing is pending. It is a read-only annotation, declared in `SalesOrderHeaderHandler#responseEnrichedFields` (so an MCP `fields:[…]` projection accepts it); it is not a spec field, so a write that sends it changes nothing. The manage-documents modal shows it as «X € pendientes de facturar» (fallback: order total − completed invoices when absent). **Rounding / known differences** vs the generated invoice: a tax-included price list (the invoice derives the net from the gross price; here the net unit price is used), summary-level or cascading taxes (the line tax's own rate is applied), and a shipment line the native copy would take whole where the pending quantity is smaller — each can move the figure by cents (or more for the last). A failure computing it leaves the key out and never fails the GET; it is the GET's last read (`DocumentListTotals.injectInto`, which runs after it, is a no-op on a single-record GET), so a DB failure cannot spoil a later query.
+  **`pendingInvoiceAmount` — what "Generar factura" would invoice now (ETP-5828, sales order only).** The SINGLE-record GET of a COMPLETED sales order whose `needsInvoiceDoc` is `true` also carries `pendingInvoiceAmount` (with nothing to invoice it is neither computed nor sent; never a list page — the SPA's list-kebab launcher reads it with one single-record GET instead, because it costs a few queries per order; never purchase orders or quotations — the base hook `AbstractOrderHeaderHandler#pendingInvoiceAmount` returns `null` and only `SalesOrderHeaderHandler` overrides it). Quantities: exactly the action's rule, `ImportOrderLinesIntoInvoiceHandler#shipmentScopedPending` (net of draft sales invoices, shipment-scoped; no explicit `lines`). Amount (`OrderInvoicePendingAmount`): per line, quantity × the order line's net unit price at the currency precision; per tax, the order's global discount % taken off that tax's subtotal at 2 decimals (as `TotalDiscountService` builds the invoice's discount lines); tax per rate on the discounted base at the currency precision; total = bases + taxes. `0` when nothing is pending. It is a read-only annotation, declared in `SalesOrderHeaderHandler#responseEnrichedFields` (so an MCP `fields:[…]` projection accepts it); it is not a spec field, so a write that sends it changes nothing. The manage-documents modal shows it as «X € pendientes de facturar» (fallback: order total − completed invoices when absent). **Rounding / known differences** vs the generated invoice: a tax-included price list (the invoice derives the net from the gross price; here the net unit price is used), a tax on an alternate base (`BaseAmount` TBA/TBATAX, taken on the line net), and a shipment line the native copy would take whole where the pending quantity is smaller — each can move the figure by cents (or more for the last). **Summary taxes (ETP-6323)** are applied through ALL their child taxes in line order — active or not, because `C_INVOICELINETAX_INSERT` (like `C_ORDERLINETAX_INSERT`) loops `WHERE Parent_Tax_ID = … ORDER BY Line` with no `IsActive` filter and the figure must be what will be invoiced — never by the parent's own `Rate` (meaningless on a summary tax: 0, 12 or 21 across variants of the same family): each child rounded on its own as its `C_InvoiceTax` row, a cascading child on the base plus the taxes before it, a `TAX`/`LNATAX` child on its base tax's amount; a `BaseAmount` outside LNA/LNATAX/TBA/TBATAX starts from 0, as in the DB functions — the invoice's rule (`C_INVOICELINETAX_INSERT`, arithmetic of `C_GET_TAX_AMT_FROM_NET`), mirrored in `OrderInvoicePendingAmount#taxAmount` (core has no Java counterpart). A summary/base-tax nesting deeper than 10 levels (a configuration cycle) throws, and the key is left out rather than sent wrong. Further cent-level differences: the same child tax also used directly on another line (the invoice rounds the merged `C_InvoiceTax` row once, here per group), and a cascading child with two or more earlier taxes at document level (`C_INVOICELINETAX_TRG` takes `MAX(TaxAmt) + MAX(base)` of the earlier ones, here their sum). Before ETP-6323 a line under «Servicios prestados nacional 21%-24%R» entered with 0 tax, so an order of 2.562,32 € showed 2.566,37 €. **Sales goods shipment (ETP-6323).** The single-record GET of a COMPLETED goods shipment whose `invoiceStatus` is below 100 carries the same key, computed by `GoodsShipmentHeaderHandler` with the same arithmetic (`OrderInvoicePendingAmount#forShipment`) over the action's own quantities: the draft-aware pending per shipment line (`computePendingQtyPerLineOrThrow(id, true)`, the rule behind `pendingInvoiceLines`) through `MultiDocumentInvoiceSupport#resolveInOutLineQty`, priced at each line's order line, with the shipment's order's global discount and at the precision of the shipment's own currency — the route `createFromShipments` takes for a shipment with an order. A shipment line without an order line adds nothing (that route skips it); a shipment without an order gets no key (its lines are priced from the Tarifa chosen in the modal). Declared in `GoodsShipmentHeaderHandler#responseEnrichedFields`. The SPA's shipment «Generar factura» modal shows it instead of the linked order's total (before, a shipment without the order's service line showed 2.562,32 € and generated 2.431,37 €). Goods receipts and the return windows do not carry it. A failure computing it leaves the key out and never fails the GET; it is the GET's last read (`DocumentListTotals.injectInto`, which runs after it, is a no-op on a single-record GET), so a DB failure cannot spoil a later query.
 
   **"LINKED invoice" is the union of two paths, not `C_Invoice.C_Order_ID` alone.** The form reads its invoice list from the `listInvoices` action (`OrderInvoiceListSupport#listInvoices`, shared by `CreateDraftInvoiceHandler` for sales and `CreatePurchaseInvoiceHandler` for `purchase-order`), which runs two queries and merges them deduplicating by invoice id: (1) through the invoice lines — `C_InvoiceLine.C_OrderLine_ID → C_OrderLine.C_Order_ID`, covering invoices created from the classic Etendo UI and every partial-invoicing-by-lines flow — and (2) directly through `C_Invoice.C_Order_ID`, covering the edge case of an invoice created by our own action that has no lines yet. `batchFetchLinkedInvoiceTotals` reproduces exactly that with a single `UNION` subquery (the `UNION` *is* the dedup by `(order, invoice)`), aggregated by `(order, DocStatus)` in one pass. Note that `batchCheckLinkedDocuments`, which backs `hasLinkedDocuments`, covers only `C_Order_ID` — that is a narrower, separate concern and **is not the spec for linkage here**; using it would make the flags disagree with the form in precisely the partial-invoicing cases the ticket is about.
 
@@ -11766,6 +11999,15 @@ rows differs (period-activity `BETWEEN` vs Balance Sheet's cumulative `<=`, `rep
 `'Y'`, no `income_summary`/`net_income` synthetic row). No Java class here is structurally linked
 to its Node counterpart — see each handler's own class javadoc for what must be mirrored by hand
 on either side.
+
+**Deliberate divergence — the report roots (ETP-6083, QA CP-4).** Node's `buildAccountReportTree`
+takes a `listRoots` option, set from the balance-sheet contract's `listReportRoots: true`. With it,
+each report root ("A - ACTIVO" / "P - PATRIMONIO NETO Y PASIVO") is listed as an indent-0 row worth
+its formula TOTAL child (marked `isReportRoot`), so the SPA can fold the Balance by "Masa".
+`AccountReportTree.java` does not port this: it still treats every root as a container that is
+never a row, so `generate_balance_sheet` starts at the groups ("A.A", "A.B", "A.TOTAL", …). Its
+amounts are unaffected, and the side totals are still there as the `A.TOTAL` / `P.TOTAL` rows. Port
+the option only if an MCP client needs the Masa level.
 
 `generate_balance_sheet`'s and `generate_profit_loss`'s responses share the exact same shape — a
 flattened, document-ordered list of account-tree rows (`node_id`, `value`, `name`, `element`
@@ -14147,8 +14389,47 @@ How:
   not below it). Without a sent discount the stored one is reset to 0: it was the previous
   product's.
 
-Known gap: on invoice lines, an update can persist a `lineNetAmount` of 0 or keep a stale
-`grossAmount` (any update, not only a product change; ETP-6477).
+##### Invoice-line amounts on every update (ETP-6477)
+
+An update of a sales or purchase invoice line used to store a `lineNetAmount` of 0 or keep a stale
+`grossAmount`, on any update, not only a product change (2 × 0.83 patched to quantity 3: net 0,
+gross 1.66 instead of 2.49 / 2.49). Two causes, one per channel, both fixed in
+`InvoiceLineAmountSupport` (called by `SalesInvoiceLineHandler` and `PurchaseInvoiceLineHandler`;
+nothing changed in shared code):
+
+- **REST: the derivation after the pre-hook saw a sparse body.** `deriveAmountsOnUpdate` derives
+  the net, gross and tax base over the stored line overlaid with the patch, but they are read-only,
+  so `filterWriteRequest` drops them and `NeoCommercialLinePolicy.injectCommercialAmounts` derives
+  them again over the body alone. A quantity-only patch had no price there (net 0, old gross); a
+  price, discount or tax patch had no quantity (net and gross unchanged). Now
+  `completeAmountInputsOnUpdate` carries into the body the stored quantity, `unitPrice`,
+  `grossUnitPrice` and tax it lacks, as ETP-6012 does for order lines
+  (`StoredLine.carryAmountInputsInto`). On a product change only the quantity is carried
+  (`carryQuantityInto`, ETP-6107): the stored price and tax are the previous product's, and the
+  re-fire brings the new tax. A body with a `unitPrice` does not get the stored `grossUnitPrice`
+  (it would be stale). On a tax-included price list the carried `grossUnitPrice` is the input, so
+  a tax-only patch keeps the gross (`grossUnitPrice × quantity`); not measured live, the tenant used
+  has no tax-included list. The carried values equal the stored ones, so the re-fire fires nothing for
+  them (see *The callout re-fire* above).
+- **MCP: a 0 from the re-fire was taken as the caller's amount.** MCP re-fires before the pre-hook,
+  and the product callout's chained `SL_Invoice_Amt` publishes `inplinenetamt` and `inptaxbaseamt`
+  computed from the selector's price, which is 0 on invoice lines. `deriveAmountsOnUpdate` kept any
+  amount in the body as sent, so a product change stored net 0 next to the right gross. A 0
+  `lineNetAmount`, `grossAmount` or `taxableAmount` on an update is now server-derived and derived
+  again, as `dropZeroGrossOnUpdate` does on order lines. A non-zero amount in the body is still
+  kept.
+
+Measured on the local F&B tenant (US organization), REST and MCP, sales and purchase, each patch
+compared with a line created directly with the same final data: `lineNetAmount` and `grossAmount`
+match for quantity, price, discount, tax, product, and product + price.
+
+Known gap (not fixed here, ETP-6481): on REST, a quantity, price or discount update still leaves
+`TaxBaseAmt` (`taxableAmount`) at its previous value; MCP stores the new net. It is read-only, so
+`filterWriteRequest` drops the value the pre-hook writes, and the callout re-fire does not replace
+it. `C_INVOICELINE_TRG2` passes it to `C_INVOICELINETAX_INSERT` only as the alternate tax base, so
+the invoice's taxes and totals, which come from `LineNetAmt`, are right. The REST create path has its own
+cases: a line created with a 10 % discount stored 1.50 for a net of 1.49, and one created with an
+explicit tax stored 0.
 
 ##### Where a caller's value is replaced
 
@@ -16128,7 +16409,7 @@ the document is in a final state. The header handlers inject keys that no spec f
 | Entity | Keys | Meaning |
 |---|---|---|
 | goods receipt | `invoiceStatus`, `returnStatus`, `linkedInvoices`, `linkedReturns`, `linkedOrders`, `resolvedPriceListId`, `resolvedPriceList$_identifier` | `invoiceStatus` / `returnStatus`: percentage (0 to 100, rounded, capped) of the receipt already invoiced / returned. `returnStatus` (ETP-6054) is units returned over units received summed across every line (it mixes the units of different products), counting returns with the rule of `ReturnableQuantity` (non-voided, drafts included): the received quantity of each line is read once and the returned quantity is aggregated per source line in a sub-select (the former join repeated the line once per return and inflated the denominator); the linked lists are `[{id, documentNo, documentStatus, ...}]` |
-| goods shipment | `invoiceStatus`, `linkedOrders`, `linkedInvoices`, `returnReceipts`, `canCreateReturn`, `issuerOrg`, `resolvedPriceListId`, `resolvedPriceList$_identifier` | as above, sales side |
+| goods shipment | `invoiceStatus`, `linkedOrders`, `linkedInvoices`, `returnReceipts`, `canCreateReturn`, `issuerOrg`, `resolvedPriceListId`, `resolvedPriceList$_identifier`; single-record GET of a completed, not fully invoiced shipment with an order: `pendingInvoiceAmount` (ETP-6323) | as above, sales side; `pendingInvoiceAmount`: the gross amount `createDraftInvoice` would invoice for the shipment now (see *Sales order: a draft only blocks…*) |
 | return to vendor, customer return | `sourceReceipts` / `sourceShipments`, `sourceReceiptDocNo` / `sourceShipmentDocNo`, `returnInvoices`, `hasReturnInvoice`, `linesCount`, `invoiceStatus`, `issuerOrg` | |
 | purchase and sales order | `hasLinkedDocuments`, `needsPrimaryDoc`, `needsInvoiceDoc`; sales order only, single-record GET of a completed order: `pendingInvoiceAmount` (ETP-5828) | `hasLinkedDocuments`: an active invoice or goods document points at the order; `pendingInvoiceAmount`: the gross amount `createDraftInvoice` would invoice now (see *Sales order: a draft only blocks…*) |
 

@@ -45,6 +45,8 @@ import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.common.currency.Currency;
+import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceType;
 import org.openbravo.module.remittance.RemittanceTypeParameter;
@@ -245,6 +247,29 @@ class RemittanceFileActionTest {
     assertTrue(error.getString("message").contains("2"), error.getString("message"));
     verify(remittance, never()).setETARAutomaticprocess(any());
     action.verify(() -> RemittanceFileAction.runProcess(anyString(), anyString()), never());
+  }
+
+  /**
+   * ETP-6247: SEPA remittances are EUR only. A draft saved on an account not in euros is refused
+   * 422 ETGO_RemittanceAccountNotEur before the readiness, before the settlement flag is touched
+   * and before REM runs: no payment is created, nothing to roll back.
+   */
+  @Test
+  void confirmingARemittanceOnAnAccountNotInEurosIsRefusedBeforeAnyPayment() throws Exception {
+    Currency dollar = mock(Currency.class);
+    when(dollar.getId()).thenReturn("100");
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    when(account.getCurrency()).thenReturn(dollar);
+    when(remittance.getFinancialAccount()).thenReturn(account);
+
+    NeoResponse response = confirm(new JSONObject());
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR, messageKey(response));
+    readiness.verify(() -> RemittanceFileReadiness.evaluate(any()), never());
+    verify(remittance, never()).setETARAutomaticprocess(any());
+    action.verify(() -> RemittanceFileAction.runProcess(anyString(), anyString()), never());
+    processAction.verify(RemittanceProcessAction::rollback, never());
   }
 
   // ---------------------------------------------------------------- confirm happy path
