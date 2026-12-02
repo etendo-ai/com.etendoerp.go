@@ -59,7 +59,9 @@ import org.openbravo.module.sii.utils.SIIUtils;
  * with the check on and a type other than F5 / LC is written as F5 — the backend form of the SIF
  * tab's {@code importDuaInvoiceTypeToSet} (SPA {@code importDua.js}), which the MCP and API paths
  * never ran, so they completed with the generic F1 (or none) and SII refused it. LC stays a valid
- * explicit choice; turning the check off is never undone here.
+ * explicit choice. Turning the stored check off on such a draft writes F1 back
+ * ({@link #revertTypeOnUncheck}) unless the caller sends a type itself — the backend form of the
+ * SPA's {@code importDuaUncheckPatch} — so an unchecked invoice is no longer read as an import.
  */
 final class PurchaseInvoiceImportDua {
 
@@ -77,6 +79,9 @@ final class PurchaseInvoiceImportDua {
 
   /** The SII invoice type an import with DUA gets when it has another one (the SIF tab's). */
   static final String DEFAULT_IMPORT_TYPE = "F5";
+
+  /** The SII invoice type an unchecked import goes back to (SPA {@code IMPORT_DUA_UNCHECK_TYPE}). */
+  static final String UNCHECK_TYPE = "F1";
 
   private static final Logger log = LogManager.getLogger(PurchaseInvoiceImportDua.class);
 
@@ -160,11 +165,17 @@ final class PurchaseInvoiceImportDua {
       return;
     }
     JSONObject body = PurchaseInvoiceTaxExtension.dataNode(context.getRequestBody());
-    if (body == null || !SiiImportDuaFlag.isEnabled()) {
+    if (body == null) {
       return;
     }
     Invoice stored = create ? null : readInvoice(context.getRecordId());
     if (!create && (stored == null || PurchaseInvoiceTaxExtension.isLocked(stored))) {
+      return;
+    }
+    if (!create) {
+      revertTypeOnUncheck(context, body, stored);
+    }
+    if (!SiiImportDuaFlag.isEnabled()) {
       return;
     }
     boolean check = HeaderState.flag(body, FIELD_IMPORT_DUA, stored != null && storedCheck(stored));
@@ -177,6 +188,53 @@ final class PurchaseInvoiceImportDua {
     } catch (JSONException e) {
       log.debug("[ETP-6284] Could not set the import SII invoice type: {}", e.getMessage());
     }
+  }
+
+  /**
+   * The update counterpart of the SPA's {@code importDuaUncheckPatch}: an update that turns the
+   * stored check off on an unlocked draft (the caller checked before) whose SII type is F5 / LC,
+   * without naming a type itself, also writes F1 when the organization files SII for the invoice —
+   * otherwise {@link #isImportDua} would still read the invoice as an import and it would go to SII
+   * as F5. A type the caller sent in the same request wins. The write is declared on the context
+   * ({@link NeoContext#markServerWritten}), so MCP {@code etendo_update} reports it as
+   * {@code adjustedFields}. Not gated by the feature flag: turning the check off is always allowed.
+   * Never throws.
+   *
+   * @param context the header update
+   * @param body the update body (its data node)
+   * @param stored the invoice before the update, an unlocked draft
+   */
+  static void revertTypeOnUncheck(NeoContext context, JSONObject body, Invoice stored) {
+    if (!body.has(FIELD_IMPORT_DUA) || isYes(body.opt(FIELD_IMPORT_DUA)) || !storedCheck(stored)
+        || callerSentType(context, body)) {
+      return;
+    }
+    String previous = stored.getAeatsiiClaveTipoFc();
+    if (!isImportKey(previous)
+        || !orgFilesSii(orgIdOf(body, stored), accountingDateOf(body, stored))) {
+      return;
+    }
+    try {
+      body.put(FIELD_SII_TYPE, UNCHECK_TYPE);
+      context.markServerWritten(FIELD_SII_TYPE, previous);
+    } catch (JSONException e) {
+      log.debug("[ETP-6284] Could not set the SII invoice type of an unchecked import: {}",
+          e.getMessage());
+    }
+  }
+
+  /**
+   * Whether the caller named the SII invoice type in this request. On MCP the body may already
+   * carry keys the callout re-fire added, so the caller's own values
+   * ({@link NeoContext#ATTR_CLIENT_SENT_VALUES}) decide when present; on REST the body is what the
+   * caller sent.
+   */
+  private static boolean callerSentType(NeoContext context, JSONObject body) {
+    Object sent = context.getAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES);
+    if (sent instanceof JSONObject) {
+      return ((JSONObject) sent).has(FIELD_SII_TYPE);
+    }
+    return body.has(FIELD_SII_TYPE);
   }
 
   /**

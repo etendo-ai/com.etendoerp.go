@@ -83,6 +83,10 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  *       default ({@link #governedCreateFields}). {@code taxAmount} is optional on create
  *       ({@link #serverResolvedCreateFields}). A compensatory "=0%" row is left as sent: its
  *       amount is not base x rate (rate 0).</li>
+ *   <li><b>Import invoices only</b>: a create or update of a row on an invoice that is not an
+ *       import with DUA ({@link PurchaseInvoiceImportDua#isImportDua}) is refused with 422
+ *       {@code validation_error} (field {@code tax}): the check must be saved on the invoice
+ *       first. Deleting a row left on an invoice unchecked later stays allowed.</li>
  * </ul>
  *
  * <p>Nothing here names another entity; it is the customization of
@@ -108,6 +112,8 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   static final String MSG_TAX_REQUIRED_HINT = "purchaseInvoiceTaxRequiredHint";
   static final String MSG_NO_INVOICE = "purchaseInvoiceTaxNoInvoice";
   static final String MSG_UNKNOWN_INVOICE = "purchaseInvoiceTaxUnknownInvoice";
+  static final String MSG_NOT_IMPORT = "purchaseInvoiceTaxNotImport";
+  static final String MSG_NOT_IMPORT_HINT = "purchaseInvoiceTaxNotImportHint";
   static final String FIELD_LINE_NO = InvoiceTax.PROPERTY_LINENO;
   private static final long LINE_STEP = 10L;
 
@@ -310,6 +316,9 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     if (delete) {
       return null;
     }
+    if (!PurchaseInvoiceImportDua.isImportDua(invoice)) {
+      return notAnImport();
+    }
     if (create && body != null) {
       body.put(FIELD_RECALCULATE, false);
     }
@@ -465,6 +474,23 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     String hint = NeoMessageText.text(MSG_TAX_REQUIRED_HINT);
     error.put(NeoCrudHandler.KEY_HINT, listed
         ? NeoReferenceSelectorValidation.withOptionsSentence(hint, FIELD_TAX) : hint);
+    return NeoResponse.error(HTTP_UNPROCESSABLE, error);
+  }
+
+  /**
+   * 422 for a create or update of a row on an invoice that is not an import with DUA
+   * ({@link PurchaseInvoiceImportDua#isImportDua}: check not stored on and SII type not F5 / LC).
+   * The check must be saved first; a row the SPA could otherwise save while the check was only on
+   * in the unsaved form (FC1000070) is refused here on every channel. Delete is not refused: rows
+   * left behind on an invoice unchecked later can still be removed.
+   */
+  private static NeoResponse notAnImport() throws JSONException {
+    JSONObject error = new JSONObject()
+        .put(NeoCrudHandler.KEY_STATUS, HTTP_UNPROCESSABLE)
+        .put(NeoCrudHandler.KEY_ERROR, ERROR_VALIDATION)
+        .put(NeoCrudHandler.KEY_DETAIL, NeoMessageText.text(MSG_NOT_IMPORT))
+        .put(NeoCrudHandler.KEY_FIELD, FIELD_TAX)
+        .put(NeoCrudHandler.KEY_HINT, NeoMessageText.text(MSG_NOT_IMPORT_HINT));
     return NeoResponse.error(HTTP_UNPROCESSABLE, error);
   }
 

@@ -449,6 +449,39 @@ class McpSupersededDefaultsReportTest {
   }
 
   @Test
+  @DisplayName("a field the update pre-hook wrote without the caller sending it is reported")
+  void serverWrittenUpdateFieldIsReported() throws Exception {
+    JSONObject body = new JSONObject();
+    JSONObject pre = new JSONObject().put("etgoImportDua", false);
+    JSONObject fin = new JSONObject().put("etgoImportDua", false)
+        .put("aeatsiiClaveTipoFc", "F1");
+    NeoContext ctx = NeoContext.builder().specName("s").entityName("e").httpMethod("PUT")
+        .build();
+    ctx.markServerWritten("aeatsiiClaveTipoFc", "F5");
+
+    McpSupersededReconciler.reportUpdateAdjustments(body, pre, fin, ctx);
+
+    JSONObject entry = body.getJSONObject("adjustedFields").getJSONObject("aeatsiiClaveTipoFc");
+    assertTrue(entry.isNull("sent"));
+    assertEquals("F5", entry.getString("previous"));
+    assertEquals("F1", entry.getString("persisted"));
+    assertFalse(body.getJSONObject("adjustedFields").has("etgoImportDua"));
+    assertTrue(body.getString("adjustedFieldsHint").contains("\"previous\""));
+  }
+
+  @Test
+  @DisplayName("without a declared write, an unsent key the pre-hook added is not reported")
+  void undeclaredUnsentFieldIsNotReported() throws Exception {
+    JSONObject body = new JSONObject();
+    McpSupersededReconciler.reportUpdateAdjustments(body,
+        new JSONObject().put("etgoImportDua", false),
+        new JSONObject().put("etgoImportDua", false).put("aeatsiiClaveTipoFc", "F1"),
+        NeoContext.builder().specName("s").entityName("e").httpMethod("PUT").build());
+
+    assertFalse(body.has("adjustedFields"));
+  }
+
+  @Test
   @DisplayName("handleUpdate snapshots before the pre-hook dispatch and reports after the write")
   void updateSnapshotsBeforeDispatchAndReportsAfter() {
     String update = McpSourceScanner.methodBody(

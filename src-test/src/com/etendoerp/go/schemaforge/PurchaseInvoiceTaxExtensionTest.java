@@ -287,12 +287,16 @@ public class PurchaseInvoiceTaxExtensionTest {
     assertNull(extension.handle(crud("POST", null, newRow())));
   }
 
+  /**
+   * Múltiple DUA on an invoice that is not an import: the line DUA rule does not apply — the row
+   * is refused as not an import instead (422), never as a missing line DUA (400).
+   */
   @Test
-  public void multiDuaOnANonImportInvoiceDoesNotRequireLineDua() throws Exception {
+  public void multiDuaOnANonImportInvoiceIsRefusedAsNotAnImportNotForLineDua() throws Exception {
     when(invoice.isAeatsiiMultiDua()).thenReturn(true);
     when(invoice.getAeatsiiClaveTipoFc()).thenReturn("F1");
 
-    assertNull(extension.handle(crud("POST", null, newRow())));
+    assertNotAnImport(extension.handle(crud("POST", null, newRow())));
   }
 
   @Test
@@ -779,5 +783,62 @@ public class PurchaseInvoiceTaxExtensionTest {
 
     assertEquals(10L, numeric.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
     assertEquals("10", noParent.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+  }
+
+  // ── import invoices only (FC1000070: a row saved while the check was on in the unsaved form) ─
+
+  /** An invoice that is not an import: the check not stored on and an SII type other than F5/LC. */
+  private void notAnImport() {
+    when(invoice.getAeatsiiClaveTipoFc()).thenReturn("F1");
+    when(invoice.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(false);
+  }
+
+  private static void assertNotAnImport(NeoResponse response) throws Exception {
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = response.getBody();
+    assertEquals(PurchaseInvoiceTaxExtension.ERROR_VALIDATION, error.getString("error"));
+    assertEquals(PurchaseInvoiceTaxExtension.FIELD_TAX, error.getString("field"));
+    assertTrue(error.getString("detail").startsWith("Import taxes can only be added"));
+    assertTrue(error.has("hint"));
+  }
+
+  @Test
+  public void creatingARowOnAnInvoiceThatIsNotAnImportIsRefused() throws Exception {
+    notAnImport();
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+
+    assertNotAnImport(extension.handle(crud("POST", null, body)));
+  }
+
+  @Test
+  public void updatingARowOfAnInvoiceUncheckedLaterIsRefused() throws Exception {
+    notAnImport();
+
+    assertNotAnImport(extension.handle(crud("PATCH", TAX_ID,
+        new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 200))));
+  }
+
+  @Test
+  public void deletingARowOfAnInvoiceUncheckedLaterIsAllowed() throws Exception {
+    notAnImport();
+
+    assertNull(extension.handle(crud("DELETE", TAX_ID, null)));
+  }
+
+  @Test
+  public void creatingARowOnAnInvoiceWithTheStoredCheckOnIsAllowed() throws Exception {
+    when(invoice.getAeatsiiClaveTipoFc()).thenReturn("F1");
+    when(invoice.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(true);
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+
+    assertNull(extension.handle(crud("POST", null, body)));
+  }
+
+  @Test
+  public void creatingARowOnALegacyLcImportIsAllowed() throws Exception {
+    when(invoice.getAeatsiiClaveTipoFc()).thenReturn("LC");
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+
+    assertNull(extension.handle(crud("POST", null, body)));
   }
 }

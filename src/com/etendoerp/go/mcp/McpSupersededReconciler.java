@@ -173,6 +173,24 @@ final class McpSupersededReconciler {
    */
   static void reportUpdateAdjustments(JSONObject body, JSONObject preHookValues,
       JSONObject finalBody) {
+    reportUpdateAdjustments(body, preHookValues, finalBody, null);
+  }
+
+  /**
+   * {@link #reportUpdateAdjustments(JSONObject, JSONObject, JSONObject)} plus the fields the
+   * pre-hook declared it wrote although the caller did not send them
+   * ({@link NeoContext#ATTR_SERVER_WRITTEN_FIELDS}, ETP-6284): each is reported with
+   * {@code sent: null}, the value the record held before as {@code previous}, and what is saved
+   * as {@code persisted}. A declared field the caller did send is compared as usual. Generic: it
+   * names no entity or field.
+   *
+   * @param body          the flattened response body, receives {@code adjustedFields}
+   * @param preHookValues {@link #snapshotCallerValues} taken before the pre-hook dispatch
+   * @param finalBody     the update body after the pre-hook, what is handed to persistence
+   * @param hookCtx       the context the pre-hook ran under, or {@code null}
+   */
+  static void reportUpdateAdjustments(JSONObject body, JSONObject preHookValues,
+      JSONObject finalBody, NeoContext hookCtx) {
     if (body == null || preHookValues == null || finalBody == null) {
       return;
     }
@@ -183,8 +201,46 @@ final class McpSupersededReconciler {
         putAdjusted(adjusted, field, preHookValues.opt(field), finalBody.opt(field));
       }
     }
+    boolean unsent = false;
+    for (Map.Entry<String, Object> written : serverWritten(hookCtx).entrySet()) {
+      String field = written.getKey();
+      if (!preHookValues.has(field) && finalBody.has(field)) {
+        putAdjusted(adjusted, field, null, finalBody.opt(field));
+        putPrevious(adjusted, field, written.getValue());
+        unsent = true;
+      }
+    }
     if (adjusted.length() > 0) {
       putAdjustedReport(body, adjusted);
+    }
+    if (unsent) {
+      appendUnsentHint(body);
+    }
+  }
+
+  private static void appendUnsentHint(JSONObject body) {
+    try {
+      body.put("adjustedFieldsHint", body.optString("adjustedFieldsHint", "")
+          + " An entry with \"sent\": null is a field you did not send that the same rule wrote; "
+          + "\"previous\" is what the record held before.");
+    } catch (JSONException ignored) {
+      // a missing diagnostic must not break the write
+    }
+  }
+
+  /** The pre-hook's {@link NeoContext#ATTR_SERVER_WRITTEN_FIELDS}, never {@code null}. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> serverWritten(NeoContext hookCtx) {
+    Object declared = hookCtx == null ? null
+        : hookCtx.getAttribute(NeoContext.ATTR_SERVER_WRITTEN_FIELDS);
+    return declared instanceof Map ? (Map<String, Object>) declared : Map.of();
+  }
+
+  private static void putPrevious(JSONObject adjusted, String field, Object previous) {
+    try {
+      adjusted.getJSONObject(field).put("previous", previous != null ? previous : JSONObject.NULL);
+    } catch (JSONException ignored) {
+      // a missing diagnostic must not break the write
     }
   }
 
