@@ -153,9 +153,13 @@ redeploy.
 
 `etendo.go.configcat.sdkKey` (JVM system property or `Openbravo.properties`) or the environment
 variable `ETGO_CONFIGCAT_SDK_KEY` selects ConfigCat when the Datadog arm is not selected. Note the
-spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. While Datadog rolls
-out, ConfigCat stays as the second arm so an environment whose image has not gained the agent keeps
-reading hosted flags.
+spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. Datadog is the
+primary control plane since ETP-5751. ConfigCat is kept **on purpose** as the second arm
+(fallback): an environment whose image has not gained the Datadog agent keeps reading hosted flags,
+and the `VITE_FLAGS_PROVIDER=configcat` rollback of the web client stays available. Retiring it (the
+`configcat` dependency, its registration in `GoFeatureFlags`, the `Email` attribute spelling and
+`@configcat/sdk` in the web client) is out of scope of ETP-5751 and belongs to the infrastructure
+owners; until then, do not remove the arm.
 
 The provider is bound to the OpenFeature **domain** `etendo-go` rather than the global default
 provider, so this module cannot clobber a provider installed by another module.
