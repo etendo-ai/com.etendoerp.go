@@ -1,0 +1,4 @@
+{
+  "_formato": "Ver SupportKnownErrors.java. Cada entrada: id, match (regex sobre el mensaje de error que vio el usuario), explicacion, y opcionales que_hacer, path (regex sobre la ruta), ticket (nunca se muestra), activo (false para desactivarla). Es la misma tabla que usa ValerIA (agent/known_errors.json).",
+  "errors": []
+}
