@@ -161,7 +161,8 @@ public class PurchaseInvoiceTaxExtensionTest {
 
   private static JSONObject newRow() throws Exception {
     return new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID, INVOICE_ID)
-        .put(PurchaseInvoiceTaxExtension.FIELD_RECALCULATE, true);
+        .put(PurchaseInvoiceTaxExtension.FIELD_RECALCULATE, true)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAX, IMPORT_TAX_ID);
   }
 
   private static void assertRefused(NeoResponse response, int status, String key)
@@ -588,5 +589,78 @@ public class PurchaseInvoiceTaxExtensionTest {
         .specName("purchase-invoice").entityName("tax")
         .httpMethod("GET").endpointType(NeoEndpointType.SELECTOR).fieldName(field)
         .adTab(adTab).sfEntity(mock(SFEntity.class)).queryParams(new HashMap<>(params)).build();
+  }
+  // ── ETP-6284 (live re-verification, HIGH): the tax is the caller's choice ───────────────
+
+  /**
+   * {@code etendo_create} with only {@code taxableAmount} stored the server-defaulted non-import
+   * tax "Adquisición Bienes Inversión 10%": the defaults pass put it in the body before the
+   * pre-hook, and only a value the caller sends was checked. The caller's key set decides.
+   */
+  @Test
+  public void anMcpCreateWhoseTaxIsOnlyAServerDefaultIsRefusedWithTheImportTaxes()
+      throws Exception {
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAX, LEASE_TAX_ID)
+        .put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+    NeoContext create = crud("POST", null, body);
+    create.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of(PurchaseInvoiceTaxExtension.FIELD_PARENT_ID,
+            PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT));
+    JSONArray options = new JSONArray()
+        .put(new JSONObject().put("id", IMPORT_TAX_ID).put("label", "Importaciones 21%"));
+    try (MockedStatic<NeoReferenceSelectorValidation> validation = mockStatic(
+        NeoReferenceSelectorValidation.class)) {
+      validation.when(() -> NeoReferenceSelectorValidation.customizedOptions(any(),
+          eq(PurchaseInvoiceTaxExtension.FIELD_TAX), any())).thenReturn(options);
+
+      NeoResponse response = extension.handle(create);
+
+      assertEquals(422, response.getHttpStatus());
+      JSONObject error = response.getBody();
+      assertEquals(PurchaseInvoiceTaxExtension.ERROR_VALIDATION, error.getString("error"));
+      assertEquals(PurchaseInvoiceTaxExtension.FIELD_TAX, error.getString("field"));
+      assertEquals(IMPORT_TAX_ID, error.getJSONArray(NeoInvalidReferenceResponse.KEY_OPTIONS)
+          .getJSONObject(0).getString("id"));
+      assertTrue(error.getString("hint").contains("'options'"));
+    }
+  }
+
+  /** REST: the pre-hook runs before any default, so a body without tax is refused as is. */
+  @Test
+  public void aCreateWithoutTaxOrWithAnEmptyOneIsRefused() throws Exception {
+    JSONObject noTax = newRow();
+    noTax.remove(PurchaseInvoiceTaxExtension.FIELD_TAX);
+    JSONObject emptyTax = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAX,
+        new JSONObject().put("id", ""));
+
+    assertEquals(422, extension.handle(crud("POST", null, noTax)).getHttpStatus());
+    assertEquals(422, extension.handle(crud("POST", null, emptyTax)).getHttpStatus());
+    assertFalse(extension.handle(crud("POST", null, emptyTax)).getBody()
+        .has(NeoInvalidReferenceResponse.KEY_OPTIONS));
+  }
+
+  /** An MCP create whose agent sent the tax itself goes on to CRUD. */
+  @Test
+  public void anMcpCreateWithACallerTaxContinuesToCrud() throws Exception {
+    NeoContext create = crud("POST", null, newRow());
+    create.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of(PurchaseInvoiceTaxExtension.FIELD_TAX));
+
+    assertNull(extension.handle(create));
+  }
+
+  @Test
+  public void anUpdateClearingTheTaxIsRefused() throws Exception {
+    JSONObject body = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAX, JSONObject.NULL);
+
+    assertEquals(422, extension.handle(crud("PATCH", TAX_ID, body)).getHttpStatus());
+  }
+
+  @Test
+  public void theTaxIsCallerRequiredAndNeverADefaultOnCreate() {
+    assertEquals(Collections.singleton(PurchaseInvoiceTaxExtension.FIELD_TAX),
+        extension.callerRequiredCreateFields());
+    assertEquals(Collections.singleton(PurchaseInvoiceTaxExtension.FIELD_TAX),
+        extension.createUnsetFields());
   }
 }

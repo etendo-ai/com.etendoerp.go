@@ -19,7 +19,9 @@ package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -28,6 +30,7 @@ import java.util.Set;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
@@ -46,6 +49,9 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  * <ul>
  *   <li><b>Create</b> always makes a manual row: {@code recalculate} is forced to {@code false}
  *       whatever the caller sent.</li>
+ *   <li><b>Tax required</b>: a create the caller sent without a {@code tax}, or an update that
+ *       clears it, is refused (422 {@code validation_error}, with the import taxes on offer as
+ *       {@code options}). A server default (a non-import tax) never stands in for it.</li>
  *   <li><b>Update / delete</b> of an automatic row ({@code Recalculate = 'Y'}, derived by the core
  *       from the invoice lines) is refused: the core would overwrite or recreate it anyway.</li>
  *   <li><b>Any write</b> is refused when the invoice is not a draft, is processed, or was already
@@ -94,6 +100,9 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   static final String MSG_AUTOMATIC = "ETGO_PurchaseInvoiceTaxAutomatic";
   static final String MSG_DUA_REQUIRED = "ETGO_PurchaseInvoiceTaxDuaRequired";
 
+  static final String ERROR_VALIDATION = "validation_error";
+
+  private static final int HTTP_UNPROCESSABLE = 422;
   private static final String METHOD_POST = "POST";
   private static final String METHOD_DELETE = "DELETE";
   private static final BigDecimal HUNDRED = new BigDecimal("100");
@@ -155,6 +164,25 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     return Set.of(FIELD_TAX_AMOUNT);
   }
 
+  /**
+   * {@code tax} is the caller's choice: a create without one is refused ({@link #handle}), so
+   * {@code etendo_schema(view:"create")} lists it as required, never {@code serverDefaulted}.
+   */
+  @Override
+  public Set<String> callerRequiredCreateFields() {
+    return Set.of(FIELD_TAX);
+  }
+
+  /**
+   * The generic default of {@code tax} is a non-import tax, so {@code etendo_defaults} must not
+   * offer it: a caller that echoed it would be refused. The row is never saved without a tax — the
+   * create is refused instead ({@link #callerRequiredCreateFields}).
+   */
+  @Override
+  public Set<String> createUnsetFields() {
+    return Set.of(FIELD_TAX);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     NeoResponse taxSelector = PurchaseInvoiceImportTaxSelector.handleIfTaxSelector(context);
@@ -186,7 +214,7 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     }
     OBContext.setAdminMode(true);
     try {
-      return checkWrite(invoice, existing, body, create, delete);
+      return checkWrite(context, invoice, existing, body, create, delete);
     } catch (JSONException e) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
           "Invalid tax line body: " + e.getMessage());
@@ -211,8 +239,8 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
    * The guards of a write on a visible invoice: locked invoice, automatic row, then (create and
    * update only) the forced manual flag and the per-line DUA rule. {@code null} lets CRUD run.
    */
-  private static NeoResponse checkWrite(Invoice invoice, InvoiceTax existing, JSONObject body,
-      boolean create, boolean delete) throws JSONException {
+  private static NeoResponse checkWrite(NeoContext context, Invoice invoice, InvoiceTax existing,
+      JSONObject body, boolean create, boolean delete) throws JSONException {
     if (isLocked(invoice)) {
       return NeoMessageText.error(HttpServletResponse.SC_CONFLICT, MSG_LOCKED);
     }
@@ -224,6 +252,9 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     }
     if (create && body != null) {
       body.put(FIELD_RECALCULATE, false);
+    }
+    if (create ? !callerSentTax(context, body) : clearsTax(body)) {
+      return taxRequired(context, invoice);
     }
     if (requiresLineDua(invoice) && !hasDuaAndDate(body, existing)) {
       return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_DUA_REQUIRED);
@@ -250,6 +281,71 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
       return;
     }
     body.put(FIELD_TAX_AMOUNT, taxAmountOf(base, tax.getRate(), pricePrecisionOf(invoice)));
+  }
+
+  /**
+   * Whether the caller itself set a tax on this create. On MCP {@code etendo_create} (and
+   * {@code /batch}) the mandatory-defaults pass runs before this pre-hook and may already have put
+   * a server default in the body (a non-import tax: "Adquisición Bienes Inversión 10%"), so the
+   * key set the caller sent ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) decides; on REST the
+   * pre-hook runs first and the body is what the caller sent.
+   */
+  static boolean callerSentTax(NeoContext context, JSONObject body) {
+    if (body == null || !hasReference(body.opt(FIELD_TAX))) {
+      return false;
+    }
+    Object provided = context == null ? null
+        : context.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
+    return !(provided instanceof Collection) || ((Collection<?>) provided).contains(FIELD_TAX);
+  }
+
+  /** An update that names {@code tax} with no value would leave the row without one. */
+  static boolean clearsTax(JSONObject body) {
+    return body != null && body.has(FIELD_TAX) && !hasReference(body.opt(FIELD_TAX));
+  }
+
+  private static boolean hasReference(Object value) {
+    Object raw = value instanceof JSONObject ? ((JSONObject) value).opt("id") : value;
+    return isPresent(raw);
+  }
+
+  /**
+   * 422 for a row without a tax: the import tax is the caller's choice, never a server default.
+   * Same shape as the not-offered refusal, {@code options} included (the first import taxes the
+   * field's selector offers for this invoice), so the caller can pick one at once.
+   */
+  private static NeoResponse taxRequired(NeoContext context, Invoice invoice) throws JSONException {
+    JSONObject error = new JSONObject()
+        .put(NeoCrudHandler.KEY_STATUS, HTTP_UNPROCESSABLE)
+        .put(NeoCrudHandler.KEY_ERROR, ERROR_VALIDATION)
+        .put(NeoCrudHandler.KEY_DETAIL, "Field '" + FIELD_TAX + "' is required on a tax line: "
+            + "send an import tax ('import' in its name). The server does not default it.")
+        .put(NeoCrudHandler.KEY_FIELD, FIELD_TAX)
+        .put("missingFields", new JSONArray().put(new JSONObject().put("name", FIELD_TAX)
+            .put("type", "foreignKey").put("hasSelector", true)));
+    JSONArray options = context == null ? null
+        : NeoReferenceSelectorValidation.customizedOptions(context.getSfEntity(), FIELD_TAX,
+            selectorContext(invoice));
+    boolean listed = options != null && options.length() > 0;
+    if (listed) {
+      error.put(NeoInvalidReferenceResponse.KEY_OPTIONS, options);
+    }
+    error.put(NeoCrudHandler.KEY_HINT, "Send tax with one of the import taxes the selector of '"
+        + FIELD_TAX + "' returns (etendo_selectors on this entity)"
+        + (listed ? "; 'options' lists the first ones." : "."));
+    return NeoResponse.error(HTTP_UNPROCESSABLE, error);
+  }
+
+  /** The record context the tax selector reads for a row of {@code invoice}. */
+  private static Map<String, String> selectorContext(Invoice invoice) {
+    Map<String, String> context = new HashMap<>();
+    context.put("C_Invoice_ID", invoice.getId());
+    context.put(FIELD_INVOICE, invoice.getId());
+    if (invoice.getOrganization() != null) {
+      context.put("AD_Org_ID", invoice.getOrganization().getId());
+      context.put("organization", invoice.getOrganization().getId());
+    }
+    return context;
   }
 
   /** base x rate / 100 at {@code scale}, HALF_UP — {@code SL_InvoiceTax_Amt}'s own arithmetic. */
