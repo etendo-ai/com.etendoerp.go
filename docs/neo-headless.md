@@ -9117,7 +9117,7 @@ contract to the field descriptor in `etendo_schema`, `formState` and the create 
   "type": "image",
   "format": "etendo-image-id",
   "valueType": "string",
-  "hint": "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send a URL here ... call etendo_request_image_upload ... or etendo_upload_image for an image under 256 KB ... Then write the returned imageId to this field with etendo_update."
+  "hint": "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send a URL here ... call etendo_request_upload with purpose:'image' ... or the same call with data_base64 for an image under 256 KB ... Then write the returned imageId to this field with etendo_update."
 }
 ```
 
@@ -9143,12 +9143,12 @@ elicitation — i.e. it formalizes the ticket pattern. Server-side fetching of a
 considered and **rejected**: it would make the ERP an outbound HTTP client. The ticket is inbound,
 the same direction as every other NEO call.
 
-> **ETP-6568: one upload tool.** The three image tools below are published as
-> `etendo_request_upload {purpose:"image"}` (the ticket; with `data_base64` the inline fallback) and
-> `etendo_get_upload {token}`. The headings keep the old names because the old names still run, with
-> a `supersededBy` note, and the behaviour is the same code (`McpImageTools`). See §4.12.46.
+> **Legacy names (ETP-6568).** The image flow is published as `etendo_request_upload {purpose:"image"}`
+> (the ticket; with `data_base64` the inline fallback) and `etendo_get_upload {token}`. The former
+> `etendo_request_image_upload`, `etendo_upload_image` and `etendo_get_image_upload` still run, with a
+> `supersededBy` note, and are the same code (`McpImageTools`). See §4.12.46.
 
-#### `etendo_request_image_upload` — the primary path (~50 tokens)
+#### `etendo_request_upload {purpose:"image"}` — the primary path (~50 tokens)
 
 | Param | Required | Notes |
 |---|---|---|
@@ -9192,7 +9192,7 @@ an expired one. If Etendo GO ever runs multi-node, or behind a load balancer tha
 client to a node, that class must be replaced by a small AD table; the class Javadoc states the
 condition and the replacement.
 
-#### `etendo_upload_image` — the base64 fallback
+#### `etendo_request_upload {purpose:"image", data_base64}` — the base64 fallback
 
 | Param | Required | Notes |
 |---|---|---|
@@ -9205,7 +9205,7 @@ the token cost by paying it. Over the cap the call is rejected with a message na
 `etendo_request_upload` (without `data_base64`). Type is sniffed from magic bytes and cross-checked against a supplied
 `mime_type`, so a lying `mime_type` cannot store an arbitrary blob.
 
-#### `etendo_get_image_upload`
+#### `etendo_get_upload`
 
 Takes the `token` and returns `{ status: "pending" | "completed", expiresAt }` plus `imageId` once
 completed — for an agent that did not see the PUT's own output. Read-only, same token.
