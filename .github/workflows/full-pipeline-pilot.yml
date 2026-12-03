@@ -200,7 +200,7 @@ jobs:
 
   go-tests:
     name: Go tests + Sonar + coverage
-    # branch-merge-policy.yml already rejects any other branch into main; this keeps such a PR
+    # PR Guards (pr-guards.yml) already rejects any other branch into main; this keeps such a PR
     # from also spending runners before it is closed.
     needs: route
     # Skipped on a push to main that merges a cut the pilot already validated (ETP-6316).
