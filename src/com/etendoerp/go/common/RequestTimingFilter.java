@@ -53,6 +53,9 @@ import org.apache.logging.log4j.ThreadContext;
  * {@link ThreadContext} under {@value #MDC_KEY} (printed at the end of every log line of the
  * request by log4j2-web.xml) and back to the browser in the same response header, so a failed
  * call seen by the user — and by the support chat — can be found in the server logs.</p>
+ *
+ * <p>A servlet may add context to the slow-request line through the request attribute
+ * {@link #SLOW_REQUEST_DETAIL_ATTRIBUTE}; the filter itself never reads the body.</p>
  */
 @WebFilter(urlPatterns = "/*")
 public class RequestTimingFilter implements Filter {
@@ -65,6 +68,17 @@ public class RequestTimingFilter implements Filter {
    * latency of normal CRUD calls so only genuinely slow requests (e.g. onboarding) show up.
    */
   private static final long SLOW_REQUEST_THRESHOLD_SECONDS = 10L;
+
+  /**
+   * Optional request attribute: a servlet can set it to a short {@link String} summary of the
+   * call (no arguments, record ids or customer data) so the slow-request line says what was slow.
+   * Read only when the request is slow; absent or blank leaves the line unchanged.
+   */
+  public static final String SLOW_REQUEST_DETAIL_ATTRIBUTE =
+      "com.etendoerp.go.slowRequestDetail";
+  /** Upper bound of the detail, marker included; a cut detail ends in {@code ...}. */
+  static final int MAX_DETAIL_LENGTH = 200;
+  private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
 
   static final String REQUEST_ID_HEADER = "X-Request-Id";
   static final String MDC_KEY = "rid";
@@ -109,8 +123,14 @@ public class RequestTimingFilter implements Filter {
       long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
       if (elapsedMillis > thresholdMillis && request instanceof HttpServletRequest) {
         HttpServletRequest httpReq = (HttpServletRequest) request;
-        log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
-            httpReq.getMethod(), buildFullUrl(httpReq), elapsedMillis, thresholdMillis);
+        String detail = readDetail(httpReq);
+        if (detail == null) {
+          log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
+              httpReq.getMethod(), buildFullUrl(httpReq), elapsedMillis, thresholdMillis);
+        } else {
+          log.error("Slow Etendo GO request: {} {} [{}] took {} ms (threshold {} ms)",
+              httpReq.getMethod(), buildFullUrl(httpReq), detail, elapsedMillis, thresholdMillis);
+        }
       }
       // Pooled threads: never let an id leak into the next request (forwards/includes re-enter
       // the filter on the same thread, so restore rather than blindly remove).
@@ -120,6 +140,20 @@ public class RequestTimingFilter implements Filter {
         ThreadContext.put(MDC_KEY, previousId);
       }
     }
+  }
+
+  /** The servlet's detail, control characters removed and bounded; null when absent or blank. */
+  static String readDetail(HttpServletRequest req) {
+    Object raw = req.getAttribute(SLOW_REQUEST_DETAIL_ATTRIBUTE);
+    if (!(raw instanceof String)) {
+      return null;
+    }
+    String detail = CONTROL_CHARS.matcher((String) raw).replaceAll("?").trim();
+    if (detail.isEmpty()) {
+      return null;
+    }
+    return detail.length() <= MAX_DETAIL_LENGTH ? detail
+        : detail.substring(0, MAX_DETAIL_LENGTH - 3) + "...";
   }
 
   /** The front's id if well-formed, else the ALB trace root, else a new UUID. */

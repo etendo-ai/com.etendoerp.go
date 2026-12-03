@@ -41,11 +41,13 @@ import javax.servlet.ServletResponse;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.ThreadContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import com.etendoerp.go.payment.TestLogCapture;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
@@ -231,5 +233,87 @@ class RequestTimingFilterTest {
     new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
 
     assertEquals("outer-request-id", ThreadContext.get("rid"));
+  }
+
+  // --- slow-request detail (ETP-6560) ---------------------------------------------------------
+
+  private static final String DETAIL_KEY = RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE;
+
+  /** Runs one slow request through the filter and returns the ERROR lines it logged. */
+  private java.util.List<String> slowLines(Object detail, String method, String uri)
+      throws Exception {
+    when(httpRequest.getMethod()).thenReturn(method);
+    when(httpRequest.getRequestURI()).thenReturn(uri);
+    when(httpRequest.getAttribute(DETAIL_KEY)).thenReturn(detail);
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.ERROR);
+    try {
+      new RequestTimingFilter(ALWAYS_SLOW).doFilter(httpRequest, httpResponse, chain);
+      return capture.messagesAt(Level.ERROR);
+    } finally {
+      capture.detach();
+    }
+  }
+
+  @Test
+  @DisplayName("A servlet detail is appended in brackets to the one slow line")
+  void slowRequestWithDetailAppendsItToTheLine() throws Exception {
+    java.util.List<String> lines = slowLines(
+        "mcp method=tools/call tool=etendo_list spec=sales-order", "POST", "/sws/mcp");
+
+    assertEquals(1, lines.size());
+    assertTrue(lines.get(0).contains(
+        "POST /sws/mcp [mcp method=tools/call tool=etendo_list spec=sales-order] took"),
+        lines.get(0));
+  }
+
+  @Test
+  @DisplayName("Without a detail the slow line is exactly the historical message")
+  void slowRequestWithoutDetailKeepsTheExactMessage() throws Exception {
+    java.util.List<String> lines = slowLines(null, "POST", "/sws/go/onboarding");
+
+    assertEquals(1, lines.size());
+    assertTrue(lines.get(0).matches(
+        "^Slow Etendo GO request: POST /sws/go/onboarding took \\d+ ms \\(threshold -1 ms\\)$"),
+        lines.get(0));
+  }
+
+  @Test
+  @DisplayName("A blank or non-String detail is ignored")
+  void blankOrNonStringDetailIsIgnored() throws Exception {
+    for (Object ignored : new Object[] {"   ", "", 42}) {
+      java.util.List<String> lines = slowLines(ignored, "POST", "/sws/mcp");
+      assertEquals(1, lines.size());
+      assertTrue(!lines.get(0).contains("["), lines.get(0));
+    }
+  }
+
+  @Test
+  @DisplayName("An overlong detail is cut at 200 chars with a visible marker, no line breaks")
+  void overlongDetailIsTruncatedAndControlCharsRemoved() throws Exception {
+    StringBuilder big = new StringBuilder("mcp method=x\nforged");
+    while (big.length() < 500) {
+      big.append('a');
+    }
+
+    java.util.List<String> lines = slowLines(big.toString(), "POST", "/sws/mcp");
+
+    String line = lines.get(0);
+    String bracket = line.substring(line.indexOf('[') + 1, line.indexOf(']'));
+    assertEquals(RequestTimingFilter.MAX_DETAIL_LENGTH, bracket.length());
+    assertTrue(bracket.endsWith("..."), bracket);
+    assertTrue(!line.contains("\n"), line);
+  }
+
+  @Test
+  @DisplayName("A fast request logs nothing and never reads the detail")
+  void fastRequestNeverReadsTheDetail() throws Exception {
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.ERROR);
+    try {
+      new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+      assertTrue(capture.messagesAt(Level.ERROR).isEmpty());
+    } finally {
+      capture.detach();
+    }
+    verify(httpRequest, never()).getAttribute(DETAIL_KEY);
   }
 }

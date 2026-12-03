@@ -2355,4 +2355,37 @@ public class McpServletTest {
 
     assertFalse(getResponseBody().contains("\"status\":403"));
   }
+
+  // ── Slow-request detail (ETP-6560) ──────────────────────────────────────
+
+  @Test
+  public void doPostPublishesTheSlowRequestDetailBeforeRouting() throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    setRequestBody(new JSONObject().put("jsonrpc", "2.0").put("id", 7).put("method", "tools/call")
+        .put("params", new JSONObject().put("name", "etendo_unknown")).toString());
+
+    servlet.doPost(request, response);
+
+    org.mockito.ArgumentCaptor<Object> detail = org.mockito.ArgumentCaptor.forClass(Object.class);
+    verify(request).setAttribute(
+        eq(com.etendoerp.go.common.RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE),
+        detail.capture());
+    assertTrue(String.valueOf(detail.getValue()).startsWith(
+        "mcp method=tools/call tool=etendo_unknown"));
+  }
+
+  @Test
+  public void aFailingDetailDoesNotChangeTheAnswer() throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    setRequestBody(new JSONObject().put("jsonrpc", "2.0").put("id", 7).put("method", "ping")
+        .toString());
+    org.mockito.Mockito.doThrow(new IllegalStateException("boom")).when(request).setAttribute(
+        eq(com.etendoerp.go.common.RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE),
+        org.mockito.ArgumentMatchers.any());
+
+    servlet.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_OK);
+    assertEquals(7, new JSONObject(getResponseBody()).getInt("id"));
+  }
 }
