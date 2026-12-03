@@ -204,14 +204,6 @@ public class McpServlet extends HttpServlet {
 
     response.setContentType(CONTENT_TYPE_JSON);
 
-    String body = readRequestBody(request);
-    if (body == null) {
-      // ETP-4558: over the JSON body cap; answered before anything parses or buffers the rest.
-      writeRpcError(response, null, JSON_RPC_INVALID_REQUEST, "Request body too large (limit "
-          + NeoRequestBodyParser.MAX_JSON_BODY_BYTES / (1024 * 1024) + " MB)",
-          HttpServletResponse.SC_BAD_REQUEST, null);
-      return;
-    }
     // Telemetry only (B1): started before parsing so the measured duration is the whole call, and
     // read here because nothing downstream sees the raw request.
     long startedAtNanos = System.nanoTime();
@@ -220,14 +212,15 @@ public class McpServlet extends HttpServlet {
     String method = null;
     McpRequestEra.Classification era = McpRequestEra.Classification.legacy();
 
+    String body;
     JSONObject rpcMessage;
     try {
+      body = readRequestBody(request);
       rpcMessage = BoundedJsonParser.parseObject(body);
     } catch (MalformedJsonException e) {
-      // The client's error, not ours: JSON-RPC parse error, and no id can be read from the body.
-      // Answered before any telemetry thread-local is bound, so there is nothing to clear.
-      writeRpcError(response, null, JSON_RPC_PARSE_ERROR, "Parse error",
-          HttpServletResponse.SC_BAD_REQUEST, null);
+      // The client's error, not ours: a body over the cap (ETP-4558) or not JSON, and no id can be
+      // read from it. Answered before any telemetry thread-local is bound: nothing to clear.
+      writeBodyRefusal(response, e);
       return;
     }
 
@@ -1093,15 +1086,16 @@ public class McpServlet extends HttpServlet {
   // ── Utility methods ─────────────────────────────────────────────────────
 
   /**
-   * The JSON-RPC body, with its line breaks dropped as it always was, or {@code null} when it is
+   * The JSON-RPC body, with its line breaks dropped as it always was; refused when it is
    * larger than {@link NeoRequestBodyParser#MAX_JSON_BODY_BYTES} (ETP-4558: the cap of every JSON
    * body of {@code /sws/neo}), by its declared length or while reading — read in chunks, so nothing
    * past the cap is buffered.
    */
-  private String readRequestBody(HttpServletRequest request) throws IOException {
+  private String readRequestBody(HttpServletRequest request)
+      throws IOException, NeoRequestBodyParser.BodyTooLargeException {
     long cap = NeoRequestBodyParser.MAX_JSON_BODY_BYTES;
     if (request.getContentLengthLong() > cap) {
-      return null;
+      throw new NeoRequestBodyParser.BodyTooLargeException();
     }
     StringBuilder sb = new StringBuilder();
     char[] chunk = new char[8192];
@@ -1114,11 +1108,26 @@ public class McpServlet extends HttpServlet {
           }
         }
         if (sb.length() > cap) {
-          return null;
+          throw new NeoRequestBodyParser.BodyTooLargeException();
         }
       }
     }
     return sb.toString();
+  }
+
+  /**
+   * Answers a body that cannot be read as a JSON-RPC message, with HTTP 400: one over the cap is an
+   * invalid request ({@code -32600}) naming only the limit, anything else a parse error.
+   */
+  private void writeBodyRefusal(HttpServletResponse response, MalformedJsonException e)
+      throws IOException {
+    if (e instanceof NeoRequestBodyParser.BodyTooLargeException) {
+      writeRpcError(response, null, JSON_RPC_INVALID_REQUEST, e.getMessage(),
+          HttpServletResponse.SC_BAD_REQUEST, null);
+    } else {
+      writeRpcError(response, null, JSON_RPC_PARSE_ERROR, "Parse error",
+          HttpServletResponse.SC_BAD_REQUEST, null);
+    }
   }
 
   private Set<String> parseScopes(String scopes) {

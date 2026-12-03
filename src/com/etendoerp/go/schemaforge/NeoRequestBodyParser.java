@@ -74,7 +74,8 @@ public final class NeoRequestBodyParser {
 
     private static final long serialVersionUID = 1L;
 
-    BodyTooLargeException() {
+    /** The refusal; its message names only the limit. */
+    public BodyTooLargeException() {
       super(TOO_LARGE_MESSAGE);
     }
   }
