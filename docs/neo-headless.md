@@ -3317,8 +3317,8 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   as `recordContext.financialAccount` (or `FIN_Financial_Account_ID`) and passes it on (ETP-5850;
   before, the key was dropped and the selector answered no types). Writes stay strict: saving with
   an account without a valid IBAN is
-  `422 ETGO_RemittanceAccountIbanRequired`. DEFAULTS keep the strict rule too and never prefill an
-  account that is not a remittance account, an IBAN-less one included. Interactive
+  `422 ETGO_RemittanceAccountIbanRequired`. DEFAULTS prefill no account and no type at all (ETP-6516, see
+  «DEFAULTS of a new remittance»). Interactive
   callouts never reach Classic's `REM_RemittanceType_FinAccount` (it runs type → account, the
   reverse of this window, and fails on a cleared type); the handler answers them itself.
 - **«Datos para el fichero SEPA»** — declared read action `sepaFileData` of the header
@@ -3577,17 +3577,28 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   - **DEFAULTS** of a new contact prefill `obsepadMandateDate` with today (flag on, OBSEPAD
     installed); the identifier is not prefilled, the tax ID is not known when the form opens;
   - flag off: both keys are dropped from the write body (never persisted, never refused).
-- **Name suggestion.** On a new remittance, a callout for `dueDate` or `remittanceType` answers
-  `updates.name = {value, suggested: true}` with «Cobros noviembre 2026» (pay-in type), «Pagos
-  noviembre 2026» (pay-out type) or «Remesa noviembre 2026» (no type yet); English «Collections /
-  Payments / Remittance November 2026». Words from the `neo_hints` catalog
+- **Name suggestion (ETP-6516: a placeholder, not a value).** The name field of a new remittance
+  starts EMPTY and shows the suggestion as its grey placeholder. The suggestion travels under the
+  companion key `name$_placeholder` (display-only; the SPA never saves it, like `$_identifier`):
+  in the **DEFAULTS** response (`defaults["name$_placeholder"]`, from the default `dueDate`, no type
+  yet) and in a **callout** for `dueDate` or `remittanceType` on a new remittance
+  (`updates["name$_placeholder"] = {value}`). Never `updates.name`: the value of the name is not
+  written, so a typed name cannot be overwritten. Wording: «Cobros noviembre 2026» (pay-in type),
+  «Pagos noviembre 2026» (pay-out type) or «Remesa noviembre 2026» (no type yet); English
+  «Collections / Payments / Remittance November 2026». Words from the `neo_hints` catalog
   (`ETGO_RemittanceName{Collections,Payments,Generic}`), month from the JDK, both in the request
   language; at most 60 characters (`RemittanceNameSuggestion`). Not offered when the form carries an
-  `id` (an existing remittance keeps its name) or when its name is not itself a suggestion (a name
-  the user typed). `suggested: true` asks the SPA to apply it only to a name field the user never
-  edited in that form session, cleared included. Every other callout answers empty. A create
-  without a name but with a `dueDate` — REST, and MCP through `resolveServerCreateFields` — gets
-  the suggestion; a name the caller sends always wins, and updates are never touched.
+  `id` (an existing remittance keeps its name). Every other callout answers empty. A create
+  without a name but with a `dueDate` — REST, and MCP through `resolveServerCreateFields` — STORES
+  the suggestion, so a remittance never ends up without a name; a name the caller sends always wins,
+  and updates are never touched.
+- **DEFAULTS of a new remittance (ETP-6516).** `financialAccount` and `remittanceType` (and their
+  `$_identifier`) are dropped from the response, and so is a blank or suggestion-shaped `name`: the
+  generic first-combo-option fallback (`NeoMandatoryDefaultsService`/`NeoDefaultsService`, Classic
+  parity) is unchanged and other windows keep it; `RemittanceHeaderHandler#afterHandle` overrides its
+  answer for this entity only, through the DEFAULTS surface (every channel, REST and MCP
+  `etendo_defaults`). The dates keep their `@#Date@` defaults. The `remittanceType` selector adds `autoSelect: "single"` to its response (SPA: auto-select only when exactly one type is offered, so the user chooses among several), and a callout on `financialAccount` answers the generic `name$_placeholder` (the type is cleared).
+  **A create must choose both** (ETP-6516, every channel: REST single, batch, MCP): without `financialAccount` → 422 `ETGO_RemittanceAccountRequired`, without `remittanceType` → 422 `ETGO_RemittanceTypeRequired` (catalog-only `neo_hints`, no `AD_MESSAGE` row), refused first in `RemittanceHeaderWrites` so the generic first-combo-option injection never picks them. "Sent" is judged on the caller's own keys (`NeoContext.ATTR_CLIENT_PROVIDED_FIELDS` on MCP/batch, where defaults are injected before the pre-hook; the body on REST); blank or null counts as not sent. Updates that omit them are untouched.
 - **Lines** (`RemittanceLinesHandler`): `GET`, and `DELETE` while the remittance is not processed
   (the generic delete, which is all REM's `DeleteRemittanceLineActionHandler` does; a processed
   one is `422 ETGO_RemittanceProcessedNotEditable`, and `REM_REMITTANCELINE_TRG` refuses it too).
@@ -3670,6 +3681,23 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     `{created, updated, removed, message}`, counted in dues. Removal is explicit on purpose: the
     dialog is paginated and searchable, so "whatever is not in the list" would drop every due off
     the loaded page.
+  - `refreshLine` (POST; body `{lineId}`; ETP-6516; `RemittanceLineRefresh`) — refreshes a line (the ↺ arrow of «A remesar» in the SPA).
+    A payment registered on the invoice AFTER its line was added splits the due's schedule detail
+    (the paid 5.00 keeps the line, the rest, 9.52, is a new free detail). The line then points to a
+    paid detail: the file check says `ETGO_RemittanceFileLineDueSettled` (below), the inline «A remesar»
+    edit is refused (`ETGO_RemittanceLineDueSettled` while part of the due is free; amount invalid with max
+    0 when nothing is) and Classic would refuse to process («Out of range payment amount»). `syncDueItems`
+    cannot repair it: an included due sent with its current amount is left alone. `refreshLine`, in one
+    transaction: takes the amount the due has in this remittance (all its lines), caps it at the due's
+    free part (the candidate rules, `RemittanceDueItems.outstandingOf`: a part held by another unprocessed
+    remittance is not counted), removes those lines and adds the due back through the same
+    `REMSelectInvoicesAndOrders` run, which spreads the amount over the free details → `{refreshed, amount,
+    message}`. The new lines get new ids and go to the end of the line order. 422: `ETGO_RemittanceLineRefreshNotFound`
+    (the line is not in this remittance), `ETGO_RemittanceLineRefreshNoDue` (a line with no invoice due),
+    `ETGO_RemittanceLineRefreshNothingFree` (`{0}` = invoice; nothing is left to remit, the line can only
+    be removed), `ETGO_RemittanceProcessedNotEditable` (processed remittance), `ETGO_RemittanceDueItemsSelectionFailed`
+    and the taken-detail guard (both roll back). Same channels (REST, `etendo_action`, batch) and flag gate as
+    the other due-items actions; entity behavior stays inside the remittance customization.
   - **Taken-detail guard (CP-16, ETP-6247), both actions.** After REM wrote the lines, every line
     of the remittance must point to a FREE schedule detail: no payment linked
     (`paymentDetails is null`) and not held by another unprocessed remittance
@@ -3683,6 +3711,12 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     without a payment; 0 for a line whose own detail already has one), never against
     `FIN_PAYMENT_SCHEDULE.outstandingAmount`, which still counts what a confirmed but uncollected
     remittance holds (`ETGO_RemittanceFileLineAmountInvalid` with that free amount as the max).
+    **Due settled (ETP-6516):** when the line's own detail has a payment but the due still has a free
+    amount (`InvoiceRemittance.payableAmount ≠ 0`), the line problem is `ETGO_RemittanceFileLineDueSettled`
+    (`{1}` = invoice, `{2}` = the free amount; a `scope: line` problem with `lineId`, `lineIds`,
+    `invoiceId`, `documentNo` as the other amount problems) instead of `…AmountInvalid`; with nothing
+    free left the old message stays (the line can only be removed). The message points to the ↺ arrow of «A remesar»
+    on the line: the SPA has no button next to it, the arrow calls `refreshLine`.
     That free amount does NOT subtract the details held by another draft remittance (they have no
     payment yet); the taken-detail guard only catches a line on the very same detail another
     draft holds, not two drafts sharing a due's free amount through different details.
@@ -8501,6 +8535,26 @@ period close or the accounting entries these two actions created or dropped. The
 refused; a failing Classic close restores the periods it closed, but nothing restores them after
 a later batch failure.
 
+**Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
+The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
+flag) is answered by the Node engine from the `sql` block of its contract, not by this module. The MCP
+report tool and the classic report viewer keep using `InventoryStockReportHandler`, unchanged. The two
+answer the same question differently, on purpose, and nothing in an MCP response says so:
+
+| Aspect | SQL contract (SPA, dynamic exports) | `InventoryStockReportHandler` (MCP, classic viewer) |
+|---|---|---|
+| Date | Stock **at a date** (`dateTo`): `SUM(m_transaction.movementqty)` up to the end of that day; optional comparison date | **Current** stock from `m_storage_detail`, no date parameter |
+| Cost | `ETGO_PRODUCT_COST_AT(product, date)`, computed once per product and date (§4.18, *Cost at a date*); the compared date uses the cost at that date | `ETGO_PRODUCT_COST` (latest cost) |
+| Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
+| Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
+| Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` |
+
+For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
+the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent
+that asks the MCP for stock "at a date" gets today's stock. Closing this means giving the MCP tool a
+`stockDate` parameter that calls the same SQL (not planned in ETP-6417). The same debt is registered in
+`flags-registry.json` under `dynamic-reports`.
+
 #### 4.12.10 An excluded field does not exist, on every verb (ETP-5335, IMP-39)
 
 **A field the spec excludes is absent from `etendo_schema`, refused by `etendo_list` as a filter, and
@@ -9618,7 +9672,7 @@ condition here: the catalog is keyed by message only.
 searchable pickers of report parameters (`currency`, `bpartner`, `product`, `warehouse`, `org`, `account`,
 `acctschema`, `year`, `tax`, `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
-`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc).
+`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
 
 **`ids` - resolve exactly these records.** A report restored from a link (the SPA keeps its selections in
 the URL, `docs/dynamic-reports.md` in the functional repo) carries ids only. To label the chips it asks for
@@ -9631,7 +9685,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `product` | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |
@@ -9642,6 +9696,46 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 An id that comes back absent (deleted, other client, out of the role's reach) is the caller's signal that it
 is stale. The ids are bound with `setParameterList`, never concatenated. Tests: `ReportSelectorsServletTest`.
 The SPA dev server mirrors the rule in `tools/app-shell/vite-plugins/report-api.js`; keep both in sync.
+
+**Stock report selectors (ETP-6417).** The dynamic Stock report's scope pickers rely on four rules of this
+servlet. The dev twin (`vite-plugins/report-api.js`) implements the same four; a change to one without the
+other shows up only on one environment, so keep both in sync (the source-reading test
+`report-api-selector-ids.test.js` pins the twin):
+
+- **`?ids=` for `warehouse` and `product-category`**, besides `bpartner` / `product` / `product-all`, so a link
+  restored with warehouse and category ids can label its chips. An inactive warehouse or category still
+  resolves (`ids` ignores `isactive`, as for the other types), instead of vanishing from a saved link. The
+  product-category picker still excludes system categories (`em_etgo_issystemcategory`).
+- **`categoryIds` on `product` / `product-all`**: comma-separated category ids, bound as a list
+  (`m_product.m_product_category_id IN (:categoryIds)`), invalid ids dropped one by one. The Stock panel
+  narrows its product picker to the categories chosen in Alcance.
+- **Natural-tree org scope for locators.** When `selectedOrgId` is sent, stock is scoped by the org's natural
+  tree: its descendants **and** its parents, org `0` included, never its siblings
+  (`ad_isorgincluded(l.ad_org_id, :selectedOrgId, ...) <> -1 OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, ...) <> -1`).
+  Onboarding warehouses and their locators live in org `0`, so descendants alone matched nothing. This is the
+  scope the report itself uses.
+- **Role orgs come from the session.** The organizations the role may see are read from the session
+  (`AD_Role_OrgAccess`, expanded to their natural tree), never from a request parameter; a client-supplied
+  `roleOrgIds` is ignored in the dev twin as well.
+
+**Cost at a date: `ETGO_PRODUCT_COST_AT` (ETP-6417).** `ETGO_PRODUCT_COST_AT(p_m_product_id, p_date)`
+(`src-db/database/model/functions/ETGO_PRODUCT_COST_AT.xml`) is the "as of a date" twin of
+`ETGO_PRODUCT_COST`. It returns the `M_Costing` cost of the product in force at the **end of the calendar day**
+`p_date`, and feeds the Stock report's value (quantity at the date x cost at the date, the compared date using
+the cost at its own date). It is `STABLE`, a total function (NULL product or NULL date answer NULL, no cost row
+answers NULL, never an error) and is not a stored computed column, so any past date is valid.
+
+| Input | Cutoff the cost is read at |
+|---|---|
+| `p_date` in the past | the last instant of that day |
+| `p_date` today or later | `now()`. Etendo's database build translates `now()` in a function body to `TO_DATE(NOW())`, the **start of today**; `ETGO_PRODUCT_COST` is translated the same way, so a cost that starts later today is not yet in force in either, and a stock report at today's date equals the old report to the cent |
+
+Selection rule (**identical to `ETGO_PRODUCT_COST`, same `ORDER BY`**): cost types `STA` and `AVA` only;
+non-null cost, `datefrom` and `dateto`; rows already started at the cutoff before later-dated ones, then the
+latest `datefrom`, then the longest-lived `dateto`, then an organization-wide row (no warehouse) before a
+warehouse-specific one, then the newest row. A cost scheduled after the date is picked only when the product
+had no row started by then. Changing the rule means changing both functions together.
+Tests: the `costAt*` cases of `StorageDetailCostColumnsIntegrationTest` (null inputs, a cost change across a past day, today's cutoff, the tie-break).
 
 ## 5. Configuration
 
@@ -10007,7 +10101,12 @@ row. Three things generalize to any handler in this position:
   standard cost with `get(0)` over an unordered criteria, so overlapping date ranges make the
   applied cost depend on the query plan. The handler closes the adjacent ranges — what
   `StandardAlgorithm#insertCost` itself does — best-effort, so tidying failures never turn a valid
-  save into an error.
+  save into an error. Since ETP-6504 it does the same after a `PATCH`/`PUT` of a manual row, which
+  `handle` first re-validates against the stored dates (a PATCH carries only what changes).
+  Ranges are only shortened, never extended.
+
+The handler is bound by `@NeoExtension(spec = "product", entity = "costing")` (ETP-6504); its
+`Java_Qualifier` was removed.
 
 The class javadoc in `ProductCostingHandler.java` carries the per-column rationale (which core
 class reads each flag, and what breaks if it is wrong); the user-facing behaviour is written up in
