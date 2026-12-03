@@ -118,4 +118,25 @@ final class McpSupersededTools {
     }
     return out;
   }
+
+  /**
+   * Runs one of the three image tools ETP-6568 replaced and annotates its answer.
+   *
+   * @param toolName  the old image tool name
+   * @param arguments the call arguments
+   * @return the handler's result with the {@code supersededBy} note
+   * @throws JSONException when the result cannot be built
+   */
+  static JSONObject runImageTool(String toolName, JSONObject arguments)
+      throws JSONException {
+    JSONObject result;
+    if (McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD.equals(toolName)) {
+      result = McpImageTools.requestUpload(arguments);
+    } else if (McpConstants.TOOL_NEO_UPLOAD_IMAGE.equals(toolName)) {
+      result = McpImageTools.uploadImage(arguments);
+    } else {
+      result = McpImageTools.getUpload(arguments);
+    }
+    return annotate(McpToolResponses.imageToolResult(result), toolName, arguments);
+  }
 }

@@ -534,18 +534,7 @@ final class McpToolRouterSupport {
       java.util.Optional<NeoActionContract.SpecActions> declared = callable
           ? java.util.Optional.empty() : NeoActionContract.resolve(spec);
       if (callable) {
-        // Surface the report tool so the agent can call it directly instead of guessing an entity
-        // for etendo_list (ETP-4257). Since ETP-6568 it is the one etendo_report tool with this spec,
-        // and the report's full input schema is here, no longer in tools/list: the same builder as
-        // the 422 of a bad etendo_report call.
-        specObj.put("reportTool", McpConstants.TOOL_NEO_REPORT);
-        specObj.put("reportArguments", new JSONObject().put(McpConstants.PARAM_SPEC, spec.getName()));
-        java.util.Optional<NeoReportContract> contract = NeoReportCallability.resolveReportContract(spec);
-        if (contract != null && contract.isPresent()) {
-          specObj.put("reportParameters",
-              McpReportTool.toJson(McpReportTool.parametersSchema(contract.get())));
-          specObj.put("formats", new JSONArray(contract.get().getFormats()));
-        }
+        McpReportTool.putDiscoverEntry(specObj, spec);
       } else if (declared.isPresent()) {
         String entity = declared.get().getEntityName();
         specObj.put("status", STATUS_ACTIONS_ONLY);

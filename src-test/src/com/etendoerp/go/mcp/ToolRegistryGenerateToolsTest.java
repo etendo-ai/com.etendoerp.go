@@ -809,10 +809,10 @@ class ToolRegistryGenerateToolsTest {
     void catalogLineCarriesTheTitle() {
       assertEquals("aging-receivable - Aged receivables [dateFrom, dateTo]",
           McpReportTool.catalogLine(
-              new McpReportTool.Entry("aging-receivable", "Aged receivables", RICH_CONTRACT)));
+              new McpReportTool.Entry("aging-receivable", "Aged receivables", RICH_CONTRACT.get())));
       assertEquals("aging-receivable [dateFrom, dateTo]",
           McpReportTool.catalogLine(
-              new McpReportTool.Entry("aging-receivable", "aging-receivable", RICH_CONTRACT)));
+              new McpReportTool.Entry("aging-receivable", "aging-receivable", RICH_CONTRACT.get())));
     }
 
     /**
