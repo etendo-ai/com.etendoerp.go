@@ -50,6 +50,27 @@ class CspPolicyTest {
   }
 
   @Test
+  void connectSrcAllowsMarketingAnalyticsOrigins() {
+    String csp = CspPolicy.reportOnlyValue("/r", List.of("https://glitchtip.example.com"));
+    String connect = null;
+    for (String directive : csp.split("; ")) {
+      if (directive.startsWith("connect-src ")) {
+        connect = directive;
+      }
+    }
+    assertTrue(connect != null);
+    List<String> tokens = List.of(connect.split(" "));
+    int previous = tokens.indexOf(CspPolicy.AWS_RUM_ORIGIN);
+    for (String origin : CspPolicy.ANALYTICS_CONNECT_ORIGINS) {
+      assertTrue(origin.matches("https://[A-Za-z0-9.-]+"), origin);
+      int at = tokens.indexOf(origin);
+      assertTrue(at > previous, origin);
+      previous = at;
+    }
+    assertTrue(tokens.indexOf("https://glitchtip.example.com") > previous);
+  }
+
+  @Test
   void omitsUpgradeInsecureRequestsInReportOnly() {
     assertFalse(CspPolicy.reportOnlyValue("/r", List.of()).contains("upgrade-insecure-requests"));
   }

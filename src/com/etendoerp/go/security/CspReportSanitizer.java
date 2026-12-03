@@ -41,6 +41,9 @@ public final class CspReportSanitizer {
   static final String REDACTED = "[redacted]";
 
   private static final Set<String> TELEMETRY_HOSTS = Set.of("dataplane.rum.eu-west-3.amazonaws.com");
+  /** Hosts of the marketing analytics the GTM container uses; derived from the policy's own list. */
+  private static final Set<String> ANALYTICS_HOSTS = CspPolicy.ANALYTICS_CONNECT_ORIGINS.stream()
+      .map(origin -> origin.substring("https://".length())).collect(Collectors.toUnmodifiableSet());
   /** Hosts of the Google sign-in flow; the SPA verifies identity server-side, so none is allowed. */
   private static final Set<String> SSO_HOSTS = Set.of("accounts.google.com", "apis.google.com",
       "www.gstatic.com");
@@ -181,6 +184,9 @@ public final class CspReportSanitizer {
     String host = host(blocked);
     if (TELEMETRY_HOSTS.contains(host)) {
       return "INVENTORY_TELEMETRY";
+    }
+    if (ANALYTICS_HOSTS.contains(host)) {
+      return "INVENTORY_ANALYTICS";
     }
     if (SSO_HOSTS.contains(host)) {
       return "INVENTORY_SSO";

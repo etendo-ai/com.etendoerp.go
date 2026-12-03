@@ -30,6 +30,9 @@ import java.util.regex.Pattern;
  * automation (ETP-4573) consumes; a unit test fails when this class and that file differ.
  * {@code upgrade-insecure-requests} is deliberately absent: browsers ignore it in Report-Only and
  * it is added at enforcement (ETP-4574).
+ *
+ * <p>{@code connect-src} also carries the fixed origins the marketing GTM container contacts
+ * (Google Analytics, HubSpot), see {@link #ANALYTICS_CONNECT_ORIGINS}.
  */
 public final class CspPolicy {
 
@@ -43,6 +46,16 @@ public final class CspPolicy {
   public static final String REPORTING_GROUP = "csp-endpoint";
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
+
+  /**
+   * Origins the GTM container (ETP-6363; {@code schema_forge/tools/app-shell/src/lib/marketing/gtm.js})
+   * contacts for Google Analytics 4 and HubSpot, taken from the CSP reports of ETP-6546. Explicit
+   * https origins only, never wildcards; each one must match {@code https://host} with no port or path
+   * because {@code CspReportSanitizer} derives the analytics hosts from this list.
+   */
+  public static final List<String> ANALYTICS_CONNECT_ORIGINS = List.of(
+      "https://analytics.google.com", "https://stats.g.doubleclick.net", "https://www.google.com",
+      "https://forms.hscollectedforms.net", "https://js.hs-banner.com");
 
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
@@ -72,6 +85,7 @@ public final class CspPolicy {
     List<String> connect = new ArrayList<>();
     connect.add("'self'");
     connect.add(AWS_RUM_ORIGIN);
+    connect.addAll(ANALYTICS_CONNECT_ORIGINS);
     for (String origin : extraConnectOrigins) {
       if (origin == null || !HTTPS_ORIGIN.matcher(origin).matches()) {
         throw new IllegalArgumentException("Invalid CSP connect-src origin: " + origin);

@@ -8,7 +8,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
   form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; frame-src 'self' blob:;
-  connect-src 'self' <AWS RUM> <deployment origins>; report-uri /sws/go/csp-report;
+  connect-src 'self' <AWS RUM> <marketing analytics> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
 - `Permissions-Policy: camera=(), geolocation=(), microphone=()`.
@@ -34,6 +34,7 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | Area | Treatment | Classification |
 |---|---|---|
 | Telemetry: AWS RUM | `connect-src` entry (hardcoded) | `INVENTORY_TELEMETRY` if reported |
+| Marketing: GTM container (ETP-6363): Google Analytics 4, HubSpot banner and collected forms | fixed `connect-src` entries (`CspPolicy.ANALYTICS_CONNECT_ORIGINS`, ETP-6546) | `INVENTORY_ANALYTICS` |
 | Telemetry: Sentry/GlitchTip | origin from validated `VITE_SENTRY_DSN`, passed at render time | `UNEXPECTED` until configured |
 | Telemetry: Mixpanel (opt-in) | endpoint measured during soak | `UNEXPECTED` until added |
 | SSO (Google) | identity verified server-side; no script/frame entry allowed | `INVENTORY_SSO` (Google sign-in hosts) |
@@ -41,6 +42,13 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |
 | Anything else | triage during soak | `UNEXPECTED` |
+
+The analytics list follows the GTM container, which marketing edits outside the code: a new tag's
+endpoint shows up as `UNEXPECTED` and must be added to `CspPolicy.ANALYTICS_CONNECT_ORIGINS`.
+`www.google.com` is kept because GA4 posts `/g/collect` there; it adds no exfiltration surface
+beyond the already-allowed `analytics.google.com`. `script-src`/`img-src` for GTM and HubSpot are
+not covered (enforcement, ETP-4574). The `version` of the JSON is informational for the edge
+automation, which must apply the new `connect-src` for the served header to change.
 
 Not covered here: attaching the headers at the edge (ETP-4573) and the staging Playwright soak
 (login, SSO, OCR, attachments, telemetry), which needs a deployed staging with the header applied.

@@ -106,6 +106,18 @@ class CspReportSanitizerTest {
   }
 
   @Test
+  void classifiesMarketingAnalyticsReports() throws Exception {
+    for (String blocked : new String[] {"https://analytics.google.com/g/collect?v=2&tid=G-X",
+        "https://js.hs-banner.com/v2/activity/view",
+        "https://forms.hscollectedforms.net:443/collected-forms/v1/config/json",
+        "https://stats.g.doubleclick.net/g/collect"}) {
+      assertEquals("INVENTORY_ANALYTICS", CspReportSanitizer.sanitize(
+          legacy(blocked, "https://app.etendo.ai/", "connect-src")).orElseThrow()
+          .getString("classification"), blocked);
+    }
+  }
+
+  @Test
   void rejectsMalformedOrOversizedInput() {
     assertTrue(CspReportSanitizer.sanitize("not json").isEmpty());
     assertTrue(CspReportSanitizer.sanitize("{}").isEmpty());
