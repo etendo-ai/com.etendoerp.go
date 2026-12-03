@@ -375,6 +375,100 @@ public class GoodsShipmentHeaderHandlerTest {
     }
   }
 
+  /**
+   * ETP-6323: the single-record GET carries {@code pendingInvoiceAmount} — what "Generar factura"
+   * would invoice for this shipment — only when the shipment is completed, not fully invoiced
+   * ({@code invoiceStatus} &lt; 100) and has a header order. The value is the shipment's own
+   * pending quantity (2 of the 5 moved) at its order line's price: 2 × 10.00 = 20.00. A draft or a
+   * fully invoiced shipment does not even ask for the pending quantities; without a header order
+   * there is no figure; a failing calculation leaves the key out and the GET still answers with
+   * the rest of its enrichment.
+   */
+  @Test
+  public void afterHandle_pendingInvoiceAmountOnlyOnACompletedPendingShipmentWithAnOrder()
+      throws Exception {
+    Object[][] cases = {
+        // label, documentStatus, invoiceStatus, header order, calculation throws, expected
+        { "completed, partly invoiced, with order", "CO", 40, true, false, "20.00" },
+        { "draft", "DR", 0, true, false, null },
+        { "fully invoiced", "CO", 100, true, false, null },
+        { "no header order", "CO", 0, false, false, null },
+        { "the calculation throws", "CO", 0, true, true, null },
+    };
+    for (Object[] c : cases) {
+      String label = (String) c[0];
+      boolean gatedOut = !"CO".equals(c[1]) || (Integer) c[2] >= 100;
+
+      CreateDraftInvoiceHandler invoiceHandler = mock(CreateDraftInvoiceHandler.class);
+      if (Boolean.TRUE.equals(c[4])) {
+        when(invoiceHandler.computePendingQtyPerLineOrThrow("sh-1", true))
+            .thenThrow(new IllegalStateException("db down"));
+      } else {
+        when(invoiceHandler.computePendingQtyPerLineOrThrow("sh-1", true))
+            .thenReturn(java.util.Map.of("sl-1", new java.math.BigDecimal("2")));
+      }
+      GoodsShipmentHeaderHandler handler = handlerWithMocks(invoiceHandler, null, null);
+
+      org.openbravo.model.common.order.OrderLine orderLine =
+          mock(org.openbravo.model.common.order.OrderLine.class);
+      when(orderLine.getUnitPrice()).thenReturn(new java.math.BigDecimal("10.00"));
+      ShipmentInOutLine shipmentLine = mock(ShipmentInOutLine.class);
+      when(shipmentLine.getId()).thenReturn("sl-1");
+      when(shipmentLine.isActive()).thenReturn(true);
+      when(shipmentLine.getMovementQuantity()).thenReturn(new java.math.BigDecimal("5"));
+      when(shipmentLine.getSalesOrderLine()).thenReturn(orderLine);
+      org.openbravo.model.common.order.Order order = Boolean.TRUE.equals(c[3])
+          ? mock(org.openbravo.model.common.order.Order.class) : null;
+      ShipmentInOut shipment = mock(ShipmentInOut.class);
+      when(shipment.getSalesOrder()).thenReturn(order);
+      when(shipment.getMaterialMgmtShipmentInOutLineList())
+          .thenReturn(java.util.List.of(shipmentLine));
+
+      ResultSet emptyRs = mock(ResultSet.class);
+      when(emptyRs.next()).thenReturn(false);
+      PreparedStatement otherPs = mock(PreparedStatement.class);
+      when(otherPs.executeQuery()).thenReturn(emptyRs);
+      ResultSet statusRs = mock(ResultSet.class);
+      when(statusRs.next()).thenReturn(true, false);
+      when(statusRs.getInt(2)).thenReturn((Integer) c[2]);
+      PreparedStatement statusPs = mock(PreparedStatement.class);
+      when(statusPs.executeQuery()).thenReturn(statusRs);
+      Connection conn = mock(Connection.class);
+      when(conn.prepareStatement(anyString())).thenAnswer(inv ->
+          ((String) inv.getArgument(0)).contains("WITH shipment_lines") ? statusPs : otherPs);
+      OBDal dal = mock(OBDal.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(dal.get(ShipmentInOut.class, "sh-1")).thenReturn(shipment);
+
+      JSONObject body = shipmentBody("sh-1");
+      body.getJSONObject("response").getJSONArray("data").getJSONObject(0)
+          .put("documentStatus", c[1]);
+      NeoContext ctx = getDetailCtx("sh-1");
+      ctx.setPreviousResult(NeoResponse.ok(body));
+
+      try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+
+        NeoResponse result = handler.afterHandle(ctx);
+
+        assertNotNull(label + ": the GET still answers", result);
+        JSONObject rec = result.getBody().getJSONObject("response").getJSONArray("data")
+            .getJSONObject(0);
+        assertEquals(label, c[2], rec.getInt("invoiceStatus"));
+        if (c[5] == null) {
+          assertFalse(label + ": " + rec, rec.has("pendingInvoiceAmount"));
+        } else {
+          assertEquals(label, new java.math.BigDecimal((String) c[5]),
+              rec.get("pendingInvoiceAmount"));
+        }
+        verify(invoiceHandler, Mockito.times(gatedOut ? 0 : 1))
+            .computePendingQtyPerLineOrThrow("sh-1", true);
+      }
+    }
+  }
+
   // ── handle() — createReturnReceiptHandler dispatch ────────────────────────
 
   /**
@@ -1589,7 +1683,8 @@ public class GoodsShipmentHeaderHandlerTest {
   @org.junit.jupiter.api.DisplayName("goods shipment: enriched response keys are declared")
   void enrichedKeysAreDeclaredGoodsShipmentHeaderHandler() {
     java.util.Set<String> declared = new GoodsShipmentHeaderHandler().responseEnrichedFields();
-    for (String key : java.util.List.of("invoiceStatus", "linkedOrders", "linkedInvoices", "returnReceipts", "canCreateReturn")) {
+    for (String key : java.util.List.of("invoiceStatus", "linkedOrders", "linkedInvoices",
+        "returnReceipts", "canCreateReturn", "pendingInvoiceAmount")) {
       org.junit.jupiter.api.Assertions.assertTrue(declared.contains(key), key + " in " + declared);
     }
   }

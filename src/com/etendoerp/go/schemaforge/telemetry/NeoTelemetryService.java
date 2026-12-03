@@ -39,6 +39,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.NeoWriteChannel;
 
 /**
  * Backend observability facade for NEO authoritative events and timings.
@@ -271,6 +272,8 @@ public class NeoTelemetryService {
       PROP_LOCATION,
       "category",
       "channel",
+      // ETP-6557: the agent chat conversation an MCP call of the Etendo copilot belongs to.
+      "conversationKey",
       "count",
       PROP_CORRECT_COUNT,
       PROP_CRITICAL,
@@ -478,6 +481,8 @@ public class NeoTelemetryService {
     properties.put("operation", operationFor(context.getHttpMethod()));
     properties.put("status", statusFor(response, error));
     properties.put(PROP_DURATION_MS, durationMillis(startedAt, nanoClock.getAsLong()));
+    // ETP-6557: rest, mcp, rest_batch or mcp_batch — which caller family made the write.
+    properties.put("channel", NeoWriteChannel.current());
     if (response != null) {
       properties.put(PROP_HTTP_STATUS, response.getHttpStatus());
     }

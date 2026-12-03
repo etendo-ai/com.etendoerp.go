@@ -133,6 +133,12 @@ public class PurchaseInvoiceLineHandler extends InvoiceLineHandler {
     return InvoiceLineAmountSupport.deriveAmountsOnWrite(context);
   }
 
+  /** Keeps the tax base equal to the final net on REST and batch writes (ETP-6481). */
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(body);
+  }
+
   private NeoResponse defaultTax(NeoContext context) {
     if (!"POST".equals(context.getHttpMethod())) {
       return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,

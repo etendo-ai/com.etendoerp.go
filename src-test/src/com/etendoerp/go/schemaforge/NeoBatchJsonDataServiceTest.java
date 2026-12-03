@@ -334,4 +334,77 @@ class NeoBatchJsonDataServiceTest {
       assertEquals(NeoErrorClassifier.CODE_BUSINESS_RULE, classification.getString("code"));
     }
   }
+
+  /**
+   * ETP-6247: a row the save itself removed (the etabam observer orphan-deleted a contact's bank
+   * account through its partner's bag) is no longer in the database when the write re-reads it.
+   * Core dereferenced the missing object and failed with a NullPointerException, answered as an
+   * unexplained 500; it is now a keyed 422 worded from the catalog, answered through the same
+   * failure path (and so the same rollback) as any other failed write, without committing.
+   */
+  @Test
+  @DisplayName("a saved row the save removed is a keyed refusal, not a NullPointerException")
+  void savedRowRemovedBySaveIsAKeyedRefusal() throws Exception {
+    when(dal.get("Order", "A")).thenReturn(null);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.getAdditionalProperties(any())).thenReturn(Collections.emptyList());
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(new org.openbravo.erpCommon.utility.OBError());
+
+      JSONObject result = new JSONObject(service.update(params(), "{\"data\":{\"id\":\"A\"}}"));
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertNotNull(classification);
+      assertEquals(422, classification.getInt("status"));
+      assertEquals(NeoErrorClassifier.CODE_BUSINESS_RULE, classification.getString("code"));
+      assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
+          classification.getJSONArray("messageKeys").getString(0));
+      // No request language in a unit test: the English catalog words it, never the generic text.
+      assertEquals("The record could not be saved: a system process removed it while saving it.",
+          classification.getString("message"));
+      verify(dal, never()).commitAndClose();
+      verify(service, never()).doPostAction(any(), anyString(), any(), anyString());
+    }
+  }
+
+  @Test
+  @DisplayName("a saved row the save removed inside a batch is the same keyed refusal, not committed")
+  void savedRowRemovedInsideABatchIsAKeyedRefusal() throws Exception {
+    when(dal.get("Order", "A")).thenReturn(null);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(new org.openbravo.erpCommon.utility.OBError());
+      BatchService.beginCallerOwnedTransaction();
+      JSONObject result;
+      try {
+        result = new JSONObject(service.update(params(), "{\"data\":{\"id\":\"A\"}}"));
+      } finally {
+        BatchService.endCallerOwnedTransaction();
+      }
+
+      JSONObject classification = NeoErrorResponses.classificationOf(
+          result.getJSONObject(JsonConstants.RESPONSE_RESPONSE));
+      assertEquals(422, classification.getInt("status"));
+      assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
+          classification.getJSONArray("messageKeys").getString(0));
+      verify(dal, never()).commitAndClose();
+    }
+  }
 }

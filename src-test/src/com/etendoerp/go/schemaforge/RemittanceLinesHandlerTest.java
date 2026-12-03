@@ -239,6 +239,36 @@ class RemittanceLinesHandlerTest {
     assertEquals("ETGO_RemittanceLineAmountNotEditable", messageKey(response));
   }
 
+  /**
+   * ETP-6516: a payment registered on the invoice split the due's detail; the line still points to
+   * the paid 5.00 while 9.52 is free. The detail's amount is no limit any more: the edit is refused
+   * with the «refresh the line first» message, never accepted up to the stale 5.00.
+   */
+  @Test
+  void aLineOnAPaidDetailWithFreeAmountLeftMustBeRefreshedFirst() throws Exception {
+    doReturn(lineOnPaidDetail("9.52")).when(handler).loadLine(LINE_ID);
+
+    NeoResponse response = handler.handle(update("PATCH", new JSONObject().put("amount", 5),
+        false));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceLineDueSettled", messageKey(response));
+  }
+
+  /** With nothing free left in the due the line can carry nothing: the max is 0. */
+  @Test
+  void aLineOnAPaidDetailWithNothingFreeAnswersAmountInvalidWithMaxZero() throws Exception {
+    doReturn(lineOnPaidDetail(null)).when(handler).loadLine(LINE_ID);
+
+    NeoResponse response = handler.handle(update("PATCH", new JSONObject().put("amount", 5),
+        false));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("ETGO_RemittanceLineAmountInvalid", messageKey(response));
+    assertEquals(0, BigDecimal.ZERO.compareTo(new BigDecimal(
+        response.getBody().getJSONObject("error").get("max").toString())));
+  }
+
   @Test
   void anUpdateOfAnUnknownLineIsLeftToTheGenericWrite() throws Exception {
     doReturn(null).when(handler).loadLine(LINE_ID);
@@ -325,6 +355,28 @@ class RemittanceLinesHandlerTest {
     when(due.getAmount()).thenReturn(new BigDecimal(dueAmount));
     RemittanceLine line = lineOf(processed);
     when(line.getPaymentScheduleDetail()).thenReturn(due);
+    return line;
+  }
+
+  /** A line whose own 5.00 detail has a payment; {@code freeAmount} is the free detail of its due. */
+  private static RemittanceLine lineOnPaidDetail(String freeAmount) {
+    FIN_PaymentScheduleDetail paid = mock(FIN_PaymentScheduleDetail.class);
+    when(paid.getAmount()).thenReturn(new BigDecimal("5.00"));
+    when(paid.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+    java.util.List<FIN_PaymentScheduleDetail> details = new java.util.ArrayList<>();
+    details.add(paid);
+    if (freeAmount != null) {
+      FIN_PaymentScheduleDetail free = mock(FIN_PaymentScheduleDetail.class);
+      when(free.getAmount()).thenReturn(new BigDecimal(freeAmount));
+      details.add(free);
+    }
+    org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule due =
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule.class);
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList()).thenReturn(details);
+    when(paid.getInvoicePaymentSchedule()).thenReturn(due);
+    RemittanceLine line = lineOf(false);
+    when(line.getPaymentScheduleDetail()).thenReturn(paid);
     return line;
   }
 

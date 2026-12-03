@@ -110,7 +110,8 @@ final class RemittanceFileAction {
             + "Remitted; nothing is settled and the invoices stay unpaid) and checks that its "
             + "SEPA file can be generated, all or nothing; the remittance status becomes PR. The "
             + "file is not stored: get it with downloadFile. Refused when it is already "
-            + "processed, has no lines or is not ready (the refusal lists the problems, as "
+            + "processed, its account is not in euros (422 ETGO_RemittanceAccountNotEur, "
+            + "nothing created), has no lines or is not ready (the refusal lists the problems, as "
             + "fileReadiness). Returns status (the remittance status code) and fileName.",
         RemittanceProcessAction.groupingParam())
         .withIdDescription(ID_DESCRIPTION)
@@ -188,6 +189,11 @@ final class RemittanceFileAction {
   static NeoResponse confirm(Remittance remittance, JSONObject params) throws JSONException {
     if (Boolean.TRUE.equals(remittance.isProcessed())) {
       return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceProcessAction.MSG_ALREADY_PROCESSED);
+    }
+    // ETP-6247: a draft saved on an account not in euros is refused before any payment exists.
+    NeoResponse notEur = RemittanceProcessAction.nonEurAccountRefusal(remittance);
+    if (notEur != null) {
+      return notEur;
     }
     RemittanceFileReadiness.Result readiness = RemittanceFileReadiness.evaluate(remittance);
     if (readiness.lineCount == 0) {

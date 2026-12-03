@@ -51,6 +51,7 @@ class InvoiceInboxMarkReviewedTest {
 
   private static final String VALID = "{version:1,header:{vendor:{state:'linked',id:'V1',"
       + "name:'ACME',candidates:[],extracted:{}},documentNo:'FC-1',invoiceDate:'2026-11-02',"
+      + "paymentTerms:{id:'PT1',name:'Net 1',days:1},dueDate:'2026-11-03',"
       + "totalAmount:121,totalSource:'lines',receiver:{check:'absent'}},lines:[{index:0,"
       + "description:'Tornillo',quantity:10,unitPrice:10,taxRate:21,product:{state:'linked',"
       + "id:'P1'},tax:{state:'resolved',id:'T21'}}],notices:[]}";

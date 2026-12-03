@@ -115,7 +115,9 @@ class UsageEventTypesTest {
   @ParameterizedTest
   @ValueSource(strings = { "session.login", "publicapi.request", "ai.decision.execute",
       "portal.link.sent", "portal.link.opened", "portal.link.renewed",
-      "portal.document.downloaded", "ai.tool.execute", "ai.support.message" })
+      "portal.document.downloaded", "ai.tool.execute", "ai.support.message",
+      // ETP-6557: agentic usage KPIs.
+      "neo.write.completed", "batch.job.finished", "ai.agent.feedback" })
   void serverOnlyTypesAreFlagged(String type) {
     assertTrue(UsageEventTypes.isServerOnly(type));
     assertTrue(UsageEventTypes.isKnown(type));

@@ -89,6 +89,7 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceLineHandler
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesRectificativeLineLinkSupport
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceShipmentLineResolver
  */
@@ -274,6 +275,9 @@ class SalesLineCustomizationHandlersTest {
 
     assertNull(response);
     assertAmount(handler.getSimpleName(), "490", patch, "lineNetAmount");
+    // ETP-6477: the stored price and tax ride along, for the derivation REST runs after the hook.
+    assertAmount(handler.getSimpleName(), "24.5", patch, "unitPrice");
+    assertEquals(TAX_ID, patch.optString("tax"), handler.getSimpleName());
     assertAmount("plain parent", null, plainPatch, "lineNetAmount");
   }
 
@@ -560,6 +564,35 @@ class SalesLineCustomizationHandlersTest {
   void salesInvoiceLineHandlerDeclaresSourceInvoiceLineIdAsACreateDirective() {
     assertTrue(new SalesInvoiceLineHandler().createDirectives().containsKey("sourceInvoiceLineId"));
     assertFalse(new InvoiceLineHandler().createDirectives().containsKey("sourceInvoiceLineId"));
+  }
+
+  /** ETP-6481: both invoice-line customizations keep the tax base equal to the net saved. */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("invoiceLineHandlers")
+  void invoiceLineHandlersCompleteTheFilteredWriteWithTheTaxBaseFollowingTheNet(String label,
+      NeoHandler handler) throws Exception {
+    JSONObject body = new JSONObject("{\"lineNetAmount\":245,\"taxableAmount\":0}");
+
+    handler.completeFilteredWrite(null, body);
+
+    assertAmount(label, "245", body, "taxableAmount");
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("invoiceLineHandlers")
+  void invoiceLineHandlersLeaveANetlessFilteredBodyAlone(String label, NeoHandler handler)
+      throws Exception {
+    JSONObject body = new JSONObject("{\"project\":\"P1\"}");
+
+    handler.completeFilteredWrite(null, body);
+
+    assertFalse(body.has("taxableAmount"), label);
+  }
+
+  static Stream<Arguments> invoiceLineHandlers() {
+    return Stream.of(
+        Arguments.of("sales-invoice/lines", new SalesInvoiceLineHandler()),
+        Arguments.of("purchase-invoice/lines", new PurchaseInvoiceLineHandler()));
   }
 
   private static final String PARENT_ID_KEY = "parentId";

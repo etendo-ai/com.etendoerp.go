@@ -61,6 +61,7 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.model.financialmgmt.payment.PaymentTerm;
 import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
@@ -70,6 +71,8 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
 
 /**
  * The unit of work of the confirmation: what is created and in which order (a new vendor and its
@@ -79,6 +82,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * the completion are mocked: what is asserted is what is sent to them and what comes out.
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmWork
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxPaymentTerms
  */
 class InvoiceInboxConfirmWorkTest {
 
@@ -89,6 +93,7 @@ class InvoiceInboxConfirmWorkTest {
   private MockedStatic<BatchService> batchStatic;
   private MockedStatic<TenantOwnership> tenant;
   private MockedStatic<InvoiceInboxLiveChecks> live;
+  private MockedStatic<InvoiceInboxPaymentTerms> paymentTerms;
   private MockedStatic<ContactTypeRules> contactType;
   private MockedStatic<InvoiceInboxConfirmLookups> confirmLookups;
   private MockedStatic<InvoiceInboxConfirmVerify> totalsVerify;
@@ -105,6 +110,8 @@ class InvoiceInboxConfirmWorkTest {
   private Session session;
   private BatchService batch;
   private Invoice invoice;
+  private PaymentTerm term;
+  private BusinessPartner createdSupplier;
   private IncomingDocument row;
   private OcrLookups lookups;
   private final List<JSONArray> batches = new ArrayList<>();
@@ -127,6 +134,14 @@ class InvoiceInboxConfirmWorkTest {
     invoice = mock(Invoice.class);
     when(invoice.getGrandTotalAmount()).thenReturn(new BigDecimal("12.10"));
     when(dal.get(Invoice.class, "REC-inv")).thenReturn(invoice);
+    createdSupplier = mock(BusinessPartner.class);
+    when(dal.get(BusinessPartner.class, "REC-bp")).thenReturn(createdSupplier);
+    term = mock(PaymentTerm.class);
+    when(term.getId()).thenReturn("PT1");
+    paymentTerms = mockStatic(InvoiceInboxPaymentTerms.class);
+    paymentTerms.when(() -> InvoiceInboxPaymentTerms.resolveForConfirmation(any(), any()))
+        .thenReturn(term);
+    paymentTerms.when(() -> InvoiceInboxPaymentTerms.mixedScheduleNote(any())).thenReturn("");
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
     contextStatic = mockStatic(OBContext.class);
@@ -192,6 +207,7 @@ class InvoiceInboxConfirmWorkTest {
     totalsVerify.close();
     confirmLookups.close();
     contactType.close();
+    paymentTerms.close();
     live.close();
     tenant.close();
     batchStatic.close();
@@ -232,6 +248,7 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   private InvoiceInboxConfirmWork.Done run(JSONObject document) {
+    when(row.getCurrentData()).thenReturn(document.toString());
     return InvoiceInboxConfirmWork.run(row, document, Optional.of(lookups));
   }
 
@@ -276,6 +293,8 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals("F-1", body.getString("orderReference"));
     assertEquals("2026-11-02", body.getString("invoiceDate"));
     assertEquals("EUR-ID", body.getString("currency"));
+    assertEquals("PT1", body.getString("paymentTerms"));
+    verify(invoice).setPaymentTerms(term);
     assertEquals("ORG-1", body.getString("organization"));
 
     JSONObject line = opAt(0, 1);
@@ -350,6 +369,7 @@ class InvoiceInboxConfirmWorkTest {
     InvoiceInboxConfirmWork.Done done = run(document(NEW_VENDOR, EXISTING_LINE, NEW_PRODUCT_LINE));
 
     assertTrue(done.createdVendor);
+    verify(createdSupplier).setPOPaymentTerms(term);
     assertEquals(1, done.createdProducts);
     assertEquals(2, batches.size());
 
@@ -683,6 +703,8 @@ class InvoiceInboxConfirmWorkTest {
         InvoiceInboxConfirmWork.stepParams(failureOf("loc", "x", null), ops));
     assertEquals(java.util.Map.of("step", "header"),
         InvoiceInboxConfirmWork.stepParams(failureOf("inv", "x", null), ops));
+    assertEquals(java.util.Map.of("step", "paymentTerm"),
+        InvoiceInboxConfirmWork.stepParams(failureOf("term", "x", null), ops));
     assertEquals(java.util.Map.of("step", "line", "n", 8),
         InvoiceInboxConfirmWork.stepParams(failureOf("ln7", "x", null), ops));
     assertEquals(java.util.Map.of("step", "product", "name", "Cable"),
@@ -795,5 +817,149 @@ class InvoiceInboxConfirmWorkTest {
     ArgumentCaptor<JSONObject> document = ArgumentCaptor.forClass(JSONObject.class);
     summary.verify(() -> InvoiceInboxSummary.totalMismatch(document.capture(), any()));
     assertEquals("F-1", document.getValue().getJSONObject("header").getString("documentNo").trim());
+  }
+
+  // ------------------------------------------------------------------ the mixed schedule note
+
+  /** Confirms with the given prior description and mixed-schedule note, and returns the saved description. */
+  private String confirmedDescription(String prior, String note) throws Exception {
+    when(invoice.getDescription()).thenReturn(prior);
+    paymentTerms.when(() -> InvoiceInboxPaymentTerms.mixedScheduleNote(any())).thenReturn(note);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+    verify(invoice).setDescription(description.capture());
+    return description.getValue();
+  }
+
+  /** The real note builder (and the header reader it uses) instead of the stubbed one. */
+  private void realMixedScheduleNote() {
+    paymentTerms.when(() -> InvoiceInboxPaymentTerms.mixedScheduleNote(any())).thenCallRealMethod();
+    paymentTerms.when(() -> InvoiceInboxPaymentTerms.text(any(), anyString()))
+        .thenCallRealMethod();
+  }
+
+  @Test
+  @DisplayName("no mixed schedule: the invoice description is not touched")
+  void withoutANoteTheDescriptionIsLeftAlone() throws Exception {
+    when(invoice.getDescription()).thenReturn("Created by the vendor");
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(invoice, never()).setDescription(any());
+  }
+
+  @Test
+  @DisplayName("an existing description is kept, then a newline, then the note")
+  void anExistingDescriptionIsKeptBeforeTheNote() throws Exception {
+    assertEquals("Delivery to dock 3\nOne due date only.",
+        confirmedDescription("Delivery to dock 3", "One due date only."));
+  }
+
+  @Test
+  @DisplayName("a missing description gets only the note, with no leading newline")
+  void aMissingDescriptionGetsOnlyTheNote() throws Exception {
+    assertEquals("One due date only.", confirmedDescription(null, "One due date only."));
+  }
+
+  @Test
+  @DisplayName("a blank description is not kept: the note alone, with no leading newline")
+  void aBlankDescriptionGetsOnlyTheNote() throws Exception {
+    assertEquals("One due date only.", confirmedDescription("   ", "One due date only."));
+  }
+
+  @Test
+  @DisplayName("a note past 255 characters is abbreviated and the earlier text is dropped")
+  void aTooLongNoteIsAbbreviatedTo255() throws Exception {
+    String description = confirmedDescription("Earlier text", "n".repeat(300));
+
+    assertEquals(255, description.length());
+    assertTrue(description.endsWith("..."), description);
+    assertEquals("n".repeat(252) + "...", description);
+  }
+
+  @Test
+  @DisplayName("with exactly 4 characters available the earlier text is abbreviated into them")
+  void fourAvailableCharactersStillKeepAbbreviatedEarlierText() throws Exception {
+    String note = "n".repeat(250);
+
+    String description = confirmedDescription("Earlier text", note);
+
+    assertEquals("E...\n" + note, description);
+    assertEquals(255, description.length());
+  }
+
+  @Test
+  @DisplayName("with fewer than 4 characters available the earlier text is dropped")
+  void fewerThanFourAvailableCharactersDropTheEarlierText() throws Exception {
+    String note = "n".repeat(251);
+
+    String description = confirmedDescription("Earlier text", note);
+
+    assertEquals(note, description);
+  }
+
+  @Test
+  @DisplayName("an earlier text that does not fit is abbreviated so the whole stays within 255")
+  void aLongEarlierTextIsAbbreviatedToFitBesideTheNote() throws Exception {
+    String note = "Applied due date: 2026-11-23.";
+    String prior = "p".repeat(400);
+
+    String description = confirmedDescription(prior, note);
+
+    assertEquals(255, description.length());
+    assertTrue(description.endsWith("...\n" + note), description);
+    assertTrue(description.startsWith("ppp"), description);
+  }
+
+  @Test
+  @DisplayName("a Spanish request writes the note in Spanish, with the printed and applied dates")
+  void aSpanishRequestWritesTheSpanishNote() throws Exception {
+    realMixedScheduleNote();
+    JSONObject document = document(LINKED, EXISTING_LINE);
+    document.getJSONObject("header").put("mixedPaymentSchedule", true)
+        .put("printedDueDate", "2026-11-20").put("dueDate", "2026-11-23");
+    when(invoice.getDescription()).thenReturn(null);
+
+    try (MockedStatic<NeoLanguage> language = mockStatic(NeoLanguage.class);
+        MockedStatic<NeoDateFormat> format = mockStatic(NeoDateFormat.class)) {
+      language.when(NeoLanguage::requestCode).thenReturn("es_ES");
+      displayDatesAs(format, "dd/MM/yyyy");
+      run(document);
+    }
+
+    ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+    verify(invoice).setDescription(description.capture());
+    assertEquals("El documento indica varios vencimientos. La bandeja admite un único "
+        + "vencimiento. Vencimiento más próximo: 20/11/2026. Vencimiento aplicado: "
+        + "23/11/2026.", description.getValue());
+  }
+
+  @Test
+  @DisplayName("an English request writes the note in English")
+  void anEnglishRequestWritesTheEnglishNote() throws Exception {
+    realMixedScheduleNote();
+    JSONObject document = document(LINKED, EXISTING_LINE);
+    document.getJSONObject("header").put("mixedPaymentSchedule", true)
+        .put("printedDueDate", "2026-11-20").put("dueDate", "2026-11-23");
+
+    try (MockedStatic<NeoLanguage> language = mockStatic(NeoLanguage.class);
+        MockedStatic<NeoDateFormat> format = mockStatic(NeoDateFormat.class)) {
+      language.when(NeoLanguage::requestCode).thenReturn("en_US");
+      displayDatesAs(format, "dd/MM/yyyy");
+      run(document);
+    }
+
+    ArgumentCaptor<String> description = ArgumentCaptor.forClass(String.class);
+    verify(invoice).setDescription(description.capture());
+    assertEquals("The document shows multiple due dates. The inbox supports one due date. "
+        + "Earliest due date: 20/11/2026. Applied due date: 23/11/2026.", description.getValue());
+  }
+
+  /** The instance's display date format (decision D26): the note prints dates with it. */
+  private static void displayDatesAs(MockedStatic<NeoDateFormat> format, String pattern) {
+    format.when(() -> NeoDateFormat.formatUiDate(any())).thenAnswer(
+        call -> java.time.format.DateTimeFormatter.ofPattern(pattern).format(call.getArgument(0)));
   }
 }
