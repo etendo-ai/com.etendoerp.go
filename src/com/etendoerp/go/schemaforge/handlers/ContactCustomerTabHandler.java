@@ -21,13 +21,18 @@ import java.util.List;
 
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 
+import com.etendoerp.go.schemaforge.ContactsCalloutSupport;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtension;
+import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
  * Contacts spec, Customer tab ({@code C_BPartner}): "at least one contact type" guard
  * (ETP-5791), see {@link ContactTypeFlagGuardHandler}; and an MCP list without a parent keeps the
- * customers (ETP-5852), see {@link ContactRoleListScope}.
+ * customers (ETP-5852), see {@link ContactRoleListScope}; and on CALLOUT it drops the
+ * non-column {@code ismulticurrencyenabled} key that core\'s Payment Method callout returns for
+ * {@code paymentMethod} (ETP-5673), see {@link ContactsCalloutSupport}.
  */
 @NeoExtension(spec = "contacts", entity = "customer")
 public class ContactCustomerTabHandler extends ContactTypeFlagGuardHandler {
@@ -36,5 +41,13 @@ public class ContactCustomerTabHandler extends ContactTypeFlagGuardHandler {
   public List<String> readPredicates(NeoContext context) {
     return ContactRoleListScope.forList(context,
         "e." + BusinessPartner.PROPERTY_CUSTOMER + " = true");
+  }
+
+  @Override
+  public NeoResponse afterHandle(NeoContext ctx) {
+    if (ctx != null && ctx.getEndpointType() == NeoEndpointType.CALLOUT) {
+      return ContactsCalloutSupport.stripNonColumnCalloutKeys(ctx);
+    }
+    return super.afterHandle(ctx);
   }
 }
