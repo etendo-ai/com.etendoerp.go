@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -318,6 +319,63 @@ class RemittanceFileLineCheckTest {
 
     assertEquals(List.of(RemittanceFileLineCheck.MSG_AMOUNT_INVALID), codes(problems));
     assertEquals("0", problems.getJSONObject(0).getJSONArray("params").getString(2));
+  }
+
+  /**
+   * ETP-6516: an invoice of 14.52 with a payment of 5.00 registered after the line was added. The
+   * due's detail was split: the line still points to the paid 5.00, 9.52 is free. The problem is
+   * «due settled» (refreshable) and carries the free amount, not the old «amount invalid».
+   */
+  @Test
+  void aPaidDetailWithFreeAmountLeftInTheDueIsReportedAsSettledWithTheFreeAmount() throws Exception {
+    FIN_PaymentScheduleDetail free = mock(FIN_PaymentScheduleDetail.class);
+    when(free.getAmount()).thenReturn(new BigDecimal("9.52"));
+    when(psd.getAmount()).thenReturn(new BigDecimal("5.00"));
+    when(psd.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+    when(due.getFINPaymentScheduleDetailInvoicePaymentScheduleList())
+        .thenReturn(new ArrayList<>(List.of(psd, free)));
+    when(line.getAmount()).thenReturn(new BigDecimal("14.52"));
+
+    JSONArray problems = check(false, true);
+
+    assertEquals(List.of(RemittanceFileLineCheck.MSG_DUE_SETTLED), codes(problems));
+    JSONObject problem = problems.getJSONObject(0);
+    assertEquals("ETGO_RemittanceFileLineDueSettled", problem.getString("code"));
+    assertEquals("line", problem.getString("scope"));
+    assertEquals("L1", problem.getString("lineId"));
+    assertEquals("F-1", problem.getString("documentNo"));
+    assertEquals("9.52", problem.getJSONArray("params").getString(2));
+    assertEquals("F-1", problem.getJSONArray("params").getString(1));
+  }
+
+  /** A paid detail with nothing free in the due keeps the old message: the line can only go. */
+  @Test
+  void aPaidDetailWithNothingFreeKeepsTheAmountInvalidMessage() throws Exception {
+    when(psd.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+
+    assertEquals(List.of(RemittanceFileLineCheck.MSG_AMOUNT_INVALID), codes(check(false, true)));
+    assertNull(RemittanceFileLineCheck.settledDueFreeAmount(psd));
+  }
+
+  /** The free detail the line already points to is not «settled»: a too-high amount is plain invalid. */
+  @Test
+  void aFreeDetailWithTooHighAnAmountIsNotReportedAsSettled() throws Exception {
+    when(line.getAmount()).thenReturn(new BigDecimal("100.01"));
+
+    assertEquals(List.of(RemittanceFileLineCheck.MSG_AMOUNT_INVALID), codes(check(false, true)));
+    assertNull(RemittanceFileLineCheck.settledDueFreeAmount(psd));
+    assertNull(RemittanceFileLineCheck.settledDueFreeAmount(null));
+  }
+
+  /** Processed remittance: the amount is not checked, so nothing is settled-reported either. */
+  @Test
+  void aSettledDetailIsNotReportedOnAProcessedRemittance() throws Exception {
+    when(psd.getPaymentDetails()).thenReturn(
+        mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail.class));
+
+    assertEquals(0, check(false, false).length());
   }
 
   /** Once processed, the payments have settled the dues: the amount is not checked. */
