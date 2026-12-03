@@ -44,6 +44,7 @@ import com.etendoerp.go.roles.UserRoleCompositionService;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
+import com.etendoerp.go.supportaccess.SupportUserExclusion;
 import com.etendoerp.webhookevents.services.BaseWebhookService;
 
 /**
@@ -212,8 +213,9 @@ public class SFRolesOverview extends BaseWebhookService {
 
   /**
    * ETP-5402 — the "Informes" (Reports) subsection: the exact 9 reports the real
-   * `report-viewer` gallery shows (8 Finance, 1 Inventory — see {@link ReportAccessCatalog}'s own
-   * class javadoc for the corrected, live-QA-verified inventory; only 4 of the 9 even have an
+   * `report-viewer` gallery shows (5 Finance, 2 Treasury, 1 Taxes, 1 Inventory — see {@link
+   * ReportAccessCatalog}'s own class javadoc for the corrected, live-QA-verified inventory; only 4
+   * of the 9 even have an
    * {@code ETGO_SF_SPEC} row at all, so none is a candidate for {@link
    * RoleAccessMatrix#resolveActiveEtendoGoWindowsById()}, which only ever queries {@code
    * SPEC_TYPE = 'W'}).
@@ -565,6 +567,9 @@ public class SFRolesOverview extends BaseWebhookService {
         userIds.add(userRole.getUserContact().getId());
       }
     }
+    // ETP-5351 (T6): the tenant's "Soporte Etendo" user holds the admin role but is not one of
+    // the tenant's users, so it never counts on a card.
+    SupportUserExclusion.removeFrom(userIds, role.getClient().getId());
     return userIds;
   }
 

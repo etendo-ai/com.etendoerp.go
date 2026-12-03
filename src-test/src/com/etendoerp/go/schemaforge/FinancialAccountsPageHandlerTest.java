@@ -66,10 +66,8 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
-import org.openbravo.financial.FinancialUtils;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.system.Language;
-import org.openbravo.model.common.currency.ConversionRate;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.geography.Country;
 
@@ -658,45 +656,33 @@ public class FinancialAccountsPageHandlerTest {
   }
 
   /**
-   * Verifies that {@code lookupRate()} delegates to core
-   * {@code FinancialUtils.getConversionRate} with the current org/client and
-   * returns the multiply rate, or {@code null} for a missing or zero rate.
+   * Verifies that {@code lookupRate()} asks {@link ConversionRateLookup} (ETP-6365: the last range
+   * of today, organization tree walked as core did) for today's rate with the current org/client
+   * ids, and returns the multiply rate, or {@code null} for a missing or zero rate.
    */
   @Test
-  public void testLookupRateDelegatesToFinancialUtils() {
-    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
-        MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
-        MockedStatic<FinancialUtils> finUtils = mockStatic(FinancialUtils.class)) {
-      OBDal dal = mock(OBDal.class);
-      obDalMock.when(OBDal::getInstance).thenReturn(dal);
-      org.openbravo.model.common.currency.Currency usd =
-          mock(org.openbravo.model.common.currency.Currency.class);
-      org.openbravo.model.common.currency.Currency eur =
-          mock(org.openbravo.model.common.currency.Currency.class);
-      when(dal.getProxy(org.openbravo.model.common.currency.Currency.class, USD_ID)).thenReturn(usd);
-      when(dal.getProxy(org.openbravo.model.common.currency.Currency.class, EUR_ID)).thenReturn(eur);
+  public void testLookupRateDelegatesToTheDayRuleLookup() {
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<ConversionRateLookup> lookup = mockStatic(ConversionRateLookup.class)) {
       OBContext ctx = mock(OBContext.class);
       Organization org = mock(Organization.class);
+      when(org.getId()).thenReturn("ORG-1");
       Client client = mock(Client.class);
+      when(client.getId()).thenReturn("CLIENT-1");
       when(ctx.getCurrentOrganization()).thenReturn(org);
       when(ctx.getCurrentClient()).thenReturn(client);
       obContextMock.when(OBContext::getOBContext).thenReturn(ctx);
 
-      ConversionRate rate = mock(ConversionRate.class);
-      when(rate.getMultipleRateBy()).thenReturn(new BigDecimal("0.92"));
-      finUtils.when(() -> FinancialUtils.getConversionRate(any(), eq(usd), eq(eur), eq(org),
-          eq(client))).thenReturn(rate);
-      assertEquals(new BigDecimal("0.92"), handler.lookupRate(USD_ID, EUR_ID));
-
-      when(rate.getMultipleRateBy()).thenReturn(BigDecimal.ZERO);
-      assertNull("a zero rate is unusable", handler.lookupRate(USD_ID, EUR_ID));
-
-      when(rate.getMultipleRateBy()).thenReturn(null);
-      assertNull("a rate with no multiply value is unusable", handler.lookupRate(USD_ID, EUR_ID));
-
-      finUtils.when(() -> FinancialUtils.getConversionRate(any(), any(), any(), any(), any()))
-          .thenReturn(null);
-      assertNull("no rate configured", handler.lookupRate(USD_ID, EUR_ID));
+      Object[][] cases = {
+          { new BigDecimal("0.92"), new BigDecimal("0.92"), "a configured rate is returned" },
+          { BigDecimal.ZERO, null, "a zero rate is unusable" },
+          { null, null, "no rate configured" },
+      };
+      for (Object[] c : cases) {
+        lookup.when(() -> ConversionRateLookup.orgTreeMultiplyRateOrNull(any(java.util.Date.class),
+            eq(USD_ID), eq(EUR_ID), eq("ORG-1"), eq("CLIENT-1"))).thenReturn((BigDecimal) c[0]);
+        assertEquals((String) c[2], c[1], handler.lookupRate(USD_ID, EUR_ID));
+      }
     }
   }
 
@@ -873,6 +859,71 @@ public class FinancialAccountsPageHandlerTest {
         arr.getJSONObject(0).getBoolean("bankConnected"));
     assertFalse("offline account serialises bankConnected=false",
         arr.getJSONObject(1).getBoolean("bankConnected"));
+  }
+
+  /**
+   * ETP-5089: a connected account whose active connection is stale serialises
+   * {@code bankConnectionStale=true} while {@code bankReconnectable} stays {@code false}. The two
+   * must never be conflated: the SPA reads {@code bankReconnectable} as "deactivated, can be
+   * revived" and uses it to block transfers and to swap the connected actions out, which would be
+   * wrong for an account that is still linked and paying.
+   *
+   * @throws Exception
+   *     if the JSON traversal fails
+   */
+  @Test
+  public void testBuildAccountsArrayEmitsBankConnectionStaleApartFromReconnectable() throws Exception {
+    AccountRow stale = account("acc-1", "BBVA Bank", "B", new BigDecimal("100.00"), "EUR");
+    stale.bankConnected = true;
+    stale.bankConnectionStale = true;
+    AccountRow healthy = account("acc-2", "Santander", "B", new BigDecimal("0.00"), "EUR");
+    healthy.bankConnected = true;
+
+    JSONArray arr = handler.buildAccountsArray(Arrays.asList(stale, healthy), Collections.emptySet());
+
+    assertTrue("stale connection serialises bankConnectionStale=true",
+        arr.getJSONObject(0).getBoolean("bankConnectionStale"));
+    assertFalse("a stale connection is NOT reconnectable in the deactivated sense",
+        arr.getJSONObject(0).getBoolean("bankReconnectable"));
+    assertFalse("healthy connection serialises bankConnectionStale=false",
+        arr.getJSONObject(1).getBoolean("bankConnectionStale"));
+  }
+
+  /**
+   * ETP-5089: pins the staleness rule inside {@code ACCOUNTS_SQL}. It has to match
+   * {@code SaltEdgeAccountLinkHelper.isConnectionStale} and the Classic header's Reconnect logic:
+   * the account's ACTIVE connection (same Salt Edge account, status {@code AC}) with a failure that
+   * is newer than its last success, or a failure and no success at all. Appended as column 26,
+   * after the last sync date, because {@code loadAccounts} reads every column by position.
+   *
+   * @throws Exception
+   *     if the mocked JDBC chain fails
+   */
+  @Test
+  public void testAccountsSqlCarriesTheStaleConnectionRuleAsLastColumn() throws Exception {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(conn.createArrayOf(eq("varchar"), any())).thenReturn(mock(Array.class));
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(false);
+
+    loadAccountsWithGoLanguage(conn);
+
+    org.mockito.ArgumentCaptor<String> sql = org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(conn).prepareStatement(sql.capture());
+    String normalized = sql.getValue().replaceAll("\\s+", " ");
+    assertTrue("restricts to the active connection of the linked Salt Edge account",
+        normalized.contains("sc.salt_edge_account_id = fa.em_psd2_salt_edge_account_id")
+            && normalized.contains("sc.connection_status = 'AC'"));
+    assertTrue("stale = a failure newer than the last success, or no success at all",
+        normalized.contains("sc.last_fail_at IS NOT NULL")
+            && normalized.contains("sc.last_success_at IS NULL "
+            + "OR sc.last_fail_at > sc.last_success_at"));
+    assertTrue("appended after the last sync date, so existing positions do not shift",
+        normalized.indexOf("fa.em_psd2_last_sync_date,") < normalized.indexOf("EXISTS (SELECT 1 FROM "
+            + "psd2_finacc_connection sc"));
   }
 
   /**
@@ -1235,6 +1286,9 @@ public class FinancialAccountsPageHandlerTest {
     when(rs.getString(23)).thenReturn("BBVAESMM", null);
     // Column 25 (em_psd2_last_sync_date): first row synced once, second never (SQL NULL).
     when(rs.getTimestamp(25)).thenReturn(java.sql.Timestamp.from(SYNC_OLD), null);
+    // Column 26 (ETP-5089, the EXISTS over psd2_finacc_connection): the first row's active
+    // connection is stale, the second's is not.
+    when(rs.getBoolean(26)).thenReturn(true, false);
 
     List<AccountRow> rows = loadAccountsWithGoLanguage(conn);
 
@@ -1256,6 +1310,7 @@ public class FinancialAccountsPageHandlerTest {
     assertEquals("first row maps column 23 into swiftCode", "BBVAESMM", first.swiftCode);
     assertEquals("first row maps column 25 into lastSyncDate", SYNC_OLD,
         first.lastSyncDate.toInstant());
+    assertTrue("first row maps column 26 into bankConnectionStale", first.bankConnectionStale);
 
     AccountRow second = rows.get(1);
     assertEquals("acc-2", second.id);
@@ -1269,6 +1324,7 @@ public class FinancialAccountsPageHandlerTest {
     assertEquals("a null column 23 becomes \"\", never the literal \"null\"",
         "", second.swiftCode);
     assertNull("a null column 25 leaves lastSyncDate null (never synced)", second.lastSyncDate);
+    assertFalse("a false column 26 leaves bankConnectionStale false", second.bankConnectionStale);
 
     verify(ps).setString(1, GO_LANGUAGE);
     verify(ps).setString(2, CLIENT_ID);
@@ -1333,8 +1389,10 @@ public class FinancialAccountsPageHandlerTest {
         sql.contains("LEFT JOIN c_country_trl ctryt ON ctryt.c_country_id = ctry.c_country_id"));
     int languagePlaceholder = sql.indexOf("ctryt.ad_language = ?");
     assertTrue("filters the translation row by a bound ad_language", languagePlaceholder >= 0);
+    // Anchored on the OUTER filter: the select list also carries an EXISTS subquery (ETP-5089)
+    // with a WHERE of its own, which a bare " WHERE " search would hit first.
     assertTrue("the language join sits before the WHERE clause",
-        languagePlaceholder < sql.indexOf(" WHERE "));
+        languagePlaceholder < sql.indexOf(" WHERE fa.ad_client_id = ?"));
     assertEquals("the ad_language '?' is the first placeholder of the statement",
         languagePlaceholder + "ctryt.ad_language = ".length(), sql.indexOf('?'));
 

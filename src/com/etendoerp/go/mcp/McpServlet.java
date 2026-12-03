@@ -20,7 +20,6 @@ package com.etendoerp.go.mcp;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,20 +38,28 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.auth.EnvironmentRequestAuthenticator;
+import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.auth.EffectiveClientResolver;
 import com.etendoerp.go.common.CorsUtils;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.common.ProtocolErrorAdapters;
 import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.oauth2.ApiScopes;
 import com.etendoerp.go.oauth2.OAuth2Filter;
-import com.etendoerp.go.payment.EnvironmentAccessPolicy;
-import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
+import com.etendoerp.go.payment.EnvironmentAccessGuard;
+import com.etendoerp.go.schemaforge.NeoPrintAfterComplete;
+import com.etendoerp.go.schemaforge.NeoWriteChannel;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
+import com.etendoerp.go.schemaforge.NeoTenantWriteGuard;
 import com.etendoerp.go.session.GoLegacyBearer;
 import com.etendoerp.go.session.GoNeoAuth;
 import com.etendoerp.go.session.GoSessionAuthResult;
 import com.etendoerp.go.session.GoSessionAuthenticator;
 import com.etendoerp.go.session.GoSessionRecord;
+import com.etendoerp.go.session.GoSessionRoleReconciler;
 import com.etendoerp.go.session.GoSessionService;
 import com.etendoerp.go.session.JdbcGoSessionStore;
+import com.etendoerp.go.session.SessionRoleRevokedException;
 
 /**
  * MCP (Model Context Protocol) servlet implementing Streamable HTTP transport.
@@ -77,6 +84,8 @@ public class McpServlet extends HttpServlet {
   private static final Logger log = LogManager.getLogger(McpServlet.class);
 
   private static final String CONTENT_TYPE_JSON = "application/json;charset=UTF-8";
+  /** JSON-RPC 2.0: the body is not valid JSON. */
+  static final int JSON_RPC_PARSE_ERROR = -32700;
   /** JSON-RPC 2.0: the method does not exist or is not available. */
   static final int JSON_RPC_METHOD_NOT_FOUND = -32601;
   /** JSON-RPC 2.0: internal JSON-RPC error. */
@@ -85,12 +94,22 @@ public class McpServlet extends HttpServlet {
   private static final String UNKNOWN_CLIENT = "unknown";
   /** Message prefix of a JSON-RPC "method not found". */
   private static final String METHOD_NOT_FOUND_PREFIX = "Method not found: ";
+  /** Request header naming the language the call's messages are answered in. */
+  private static final String HEADER_ACCEPT_LANGUAGE = "Accept-Language";
   /** The legacy-era liveness method, removed by MCP 2026-07-28. */
   private static final String PING = "ping";
   /** Where MCP 2026-07-28 requests carry the client's identity, under {@code params._meta}. */
   static final String META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
   /** The handshake method: the one request that carries no {@code MCP-Protocol-Version}. */
   private static final String INITIALIZE = "initialize";
+  /** Tool {@code _meta} flag that makes Claude Code load the tool up front (ETP-6421). */
+  static final String ALWAYS_LOAD = "anthropic/alwaysLoad";
+  /**
+   * The 503 answer when the tenant of a credential cannot be judged: its role lookup or the
+   * environment access check failed (ETP-5047). Retryable, so it says so.
+   */
+  private static final String ENVIRONMENT_UNVERIFIED =
+      "The environment of this credential could not be verified; retry later";
   /** The only JSON-RPC method that produces a telemetry row (B1). */
   private static final String TOOLS_CALL = "tools/call";
   // Browser sessions use the validated legacy JWT path. RBAC still filters the
@@ -98,27 +117,17 @@ public class McpServlet extends HttpServlet {
   private static final String LEGACY_JWT_FALLBACK_SCOPES = String.join(" ",
       ApiScopes.READ, ApiScopes.WRITE, ApiScopes.PROCESS, ApiScopes.REPORT);
 
+  /**
+   * The commercial access check (ETP-5047). An instance field rather than a static so a test can
+   * substitute it by reflection.
+   */
+  private transient EnvironmentAccessGuard environmentAccessGuard = new EnvironmentAccessGuard();
+
   private static final GoSessionAuthenticator SESSION_AUTHENTICATOR =
       new GoSessionAuthenticator(new GoSessionService(new JdbcGoSessionStore()));
 
-  // javax.servlet.http.HttpServletResponse predates RFC 7231 and has no 402 constant.
-  private static final int SC_PAYMENT_REQUIRED = 402;
-
-  private final transient TenantEnvironmentLifecycleService lifecycleService;
-
-  /** Production wiring: the tenant lifecycle policy every environment surface shares. */
-  public McpServlet() {
-    this(new TenantEnvironmentLifecycleService());
-  }
-
-  /**
-   * Wiring with an explicit lifecycle service, for tests.
-   *
-   * @param lifecycleService answers the commercial access decision for a client
-   */
-  McpServlet(TenantEnvironmentLifecycleService lifecycleService) {
-    this.lifecycleService = lifecycleService;
-  }
+  // ETP-5270 — package-visible so tests can swap the database-backed role lookups for a fake.
+  GoSessionRoleReconciler sessionRoleReconciler = new GoSessionRoleReconciler();
 
   // ── CORS ───────────────────────────────────────────────────────────────
 
@@ -154,11 +163,39 @@ public class McpServlet extends HttpServlet {
     setCorsHeaders(request, response);
 
     // Authenticate via OAuth2 Bearer token
-    AuthIdentity identity = authenticate(request, response);
-    if (identity == null) {
+    AuthIdentity authenticated = authenticate(request, response);
+    if (authenticated == null) {
       return; // Response already sent by authenticate()
     }
-    if (refuseCommerciallyBlocked(request, response, identity)) {
+    // ETP-5047 — the tenant the call acts on, resolved once: the guard below judges it, and
+    // McpSessionManager.executeInContext builds the call's context with the same value. A failed
+    // role lookup refuses the call: falling back to "0" would be allowed unjudged.
+    AuthIdentity identity;
+    try {
+      identity = authenticated.withClientId(EffectiveClientResolver.effectiveClientId(
+          authenticated.clientId, authenticated.roleId));
+    } catch (EffectiveClientResolver.ResolutionException e) {
+      log.warn("Refusing MCP request of user {}: {}", authenticated.userId, e.getMessage(), e);
+      sendJsonError(request, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          ENVIRONMENT_UNVERIFIED);
+      return;
+    }
+    identity = identity.withLanguage(
+        NeoLanguage.fromAcceptLanguage(request.getHeader(HEADER_ACCEPT_LANGUAGE)));
+    boolean accessAllowed;
+    try {
+      accessAllowed = isEnvironmentAccessAllowed(response, identity);
+    } catch (RuntimeException e) {
+      // ETP-5047 — the guard could not decide (e.g. its lifecycle lookup hit a DB error). Fail
+      // closed, with the same JSON 503 as a failed role lookup: an escaped exception would reach
+      // the client as Tomcat's HTML 500, and the request must not run unjudged.
+      log.warn("Refusing MCP request of user {} into client {}: the environment access check "
+          + "failed", identity.userId, identity.clientId, e);
+      sendJsonError(request, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          ENVIRONMENT_UNVERIFIED);
+      return;
+    }
+    if (!accessAllowed) {
       return; // 402 already sent
     }
 
@@ -173,10 +210,25 @@ public class McpServlet extends HttpServlet {
     String method = null;
     McpRequestEra.Classification era = McpRequestEra.Classification.legacy();
 
+    JSONObject rpcMessage;
+    try {
+      rpcMessage = BoundedJsonParser.parseObject(body);
+    } catch (MalformedJsonException e) {
+      // The client's error, not ours: JSON-RPC parse error, and no id can be read from the body.
+      // Answered before any telemetry thread-local is bound, so there is nothing to clear.
+      writeRpcError(response, null, JSON_RPC_PARSE_ERROR, "Parse error",
+          HttpServletResponse.SC_BAD_REQUEST, null);
+      return;
+    }
+
     McpUsageTelemetry.setCurrentSessionKey(
         StringUtils.trimToNull(request.getHeader(McpUsageTelemetry.HEADER_SESSION_ID)));
+    // ETP-5791: label the writes this call makes as MCP (telemetry only). Restored in the finally.
+    String previousChannel = NeoWriteChannel.enter(NeoWriteChannel.MCP);
+    NeoPrintAfterComplete.Deferral printRenders = null;
     try {
-      JSONObject rpcMessage = new JSONObject(body);
+      // ETP-6013: server-side PDF renders queued by this call wait until its work is done.
+      printRenders = NeoPrintAfterComplete.deferUntilEnd();
       method = rpcMessage.optString("method", "");
       Object id = rpcMessage.opt("id");
       callParams = rpcMessage.optJSONObject("params");
@@ -211,9 +263,14 @@ public class McpServlet extends HttpServlet {
       String rendered = rpcResponse.toString();
       response.setStatus(HttpServletResponse.SC_OK);
       response.getWriter().write(rendered);
+      // The call's writes are all flushed: a queued render now waits (FOR SHARE) for its final
+      // commit, not for a commit made in the middle of the call.
+      printRenders.release();
 
-      // AFTER the business transaction has been committed and closed by McpSessionManager, and
-      // after the caller already has its answer: nothing below can affect either.
+      // AFTER the caller already has its answer, and after McpSessionManager flushed the call's
+      // writes. The business transaction is NOT committed yet: DalRequestFilter commits it once
+      // doPost returns (the released print renders wait for exactly that commit). Nothing below
+      // writes to it, so nothing below can affect the answer or the transaction.
       recordToolCall(identity, new McpCallObservation(McpUsageTelemetry.currentSessionKey(), body,
           rendered, startedAtNanos), toolName, callParams, result, null);
 
@@ -234,6 +291,15 @@ public class McpServlet extends HttpServlet {
       McpUsageTelemetry.clearCurrentSessionKey();
       McpUsageTelemetry.clearCurrentClient();
       McpUsageTelemetry.clearCurrentTenant();
+      NeoWriteChannel.restore(previousChannel);
+      closeQuietly(printRenders);
+    }
+  }
+
+  /** Ends this call's deferral of server-side PDF renders (ETP-6013); null when it never opened. */
+  private static void closeQuietly(NeoPrintAfterComplete.Deferral printRenders) {
+    if (printRenders != null) {
+      printRenders.close();
     }
   }
 
@@ -259,8 +325,8 @@ public class McpServlet extends HttpServlet {
   private String writeRpcError(HttpServletResponse response, String body, int code,
       String message, int httpStatus, JSONObject data) throws IOException {
     try {
-      Object rpcId = new JSONObject(body).opt("id");
-      JSONObject error = buildJsonRpcError(rpcId, code, message);
+      Object rpcId = requestId(body);
+      JSONObject error = ProtocolErrorAdapters.buildJsonRpcError(rpcId, code, message);
       if (data != null) {
         error.getJSONObject("error").put("data", data);
       }
@@ -271,6 +337,21 @@ public class McpServlet extends HttpServlet {
     } catch (Exception ex) {
       response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
       response.getWriter().write("{\"error\":\"Internal server error\"}");
+      return null;
+    }
+  }
+
+  /**
+   * The JSON-RPC id of the request in {@code body}, or {@code null} when there is none to read —
+   * no body, or one that is not a parseable JSON object.
+   */
+  private static Object requestId(String body) {
+    if (body == null) {
+      return null;
+    }
+    try {
+      return BoundedJsonParser.parseObject(body).opt("id");
+    } catch (MalformedJsonException e) {
       return null;
     }
   }
@@ -349,7 +430,8 @@ public class McpServlet extends HttpServlet {
     }
     log.warn("MCP modern request refused ({}): {} (method={}, client={}) session={}",
         refusal.code(), refusal.message(), method, client, McpUsageTelemetry.sessionForLog());
-    JSONObject error = buildJsonRpcError(id, refusal.code(), refusal.message());
+    JSONObject error = ProtocolErrorAdapters.buildJsonRpcError(id, refusal.code(),
+        refusal.message());
     if (refusal.data() != null) {
       error.getJSONObject("error").put("data", refusal.data());
     }
@@ -417,8 +499,9 @@ public class McpServlet extends HttpServlet {
    * Hand one {@code tools/call} to {@link McpUsageLogger}, which writes it on its own thread, on its
    * own connection, in its own transaction.
    * <p>
-   * Called only once the response has been written, so the user's answer is already out and the
-   * business transaction is already committed and closed. The whole body is wrapped in a
+   * Called only once the response has been written, so the user's answer is already out; the
+   * business transaction is flushed but committed later, by {@code DalRequestFilter}, after
+   * {@code doPost} returns — the logger's own connection keeps it out of that transaction. The whole body is wrapped in a
    * {@code catch (Throwable)} for the same reason the logger is: a defect in telemetry must not turn
    * a successful tool call into a failed HTTP request.
    *
@@ -427,6 +510,8 @@ public class McpServlet extends HttpServlet {
    */
   private void recordToolCall(AuthIdentity identity, McpCallObservation call, String toolName,
       JSONObject params, JSONObject result, String forcedErrorCode) {
+    // ETP-6230: before the usage-log switch below — the KPI must not depend on it.
+    observeAccountingKpi(identity, toolName, params, result);
     try {
       if (StringUtils.isBlank(toolName) || !McpUsageLogger.isEnabled()) {
         return;
@@ -471,7 +556,7 @@ public class McpServlet extends HttpServlet {
           .rowType(isFeedback ? McpUsageRow.ROW_TYPE_FEEDBACK : McpUsageRow.ROW_TYPE_TOOL_CALL)
           .payload(payload)
           .build();
-      McpUsageLogger.enqueue(row);
+      McpUsageLogger.enqueue(row, McpUsageTelemetry.currentIdentity());
       if (payload != null) {
         // ETP-5639: Datadog sees an accepted report, and where to read it — counts only.
         McpFeedbackTool.logReceived(row);
@@ -479,6 +564,19 @@ public class McpServlet extends HttpServlet {
     } catch (Throwable t) { // NOSONAR — telemetry never escalates to the caller.
       log.debug("Could not record MCP usage for tool '{}'.", toolName, t);
     }
+  }
+
+  /** Feeds the accounting KPI telemetry (ETP-6230) with one finished tool call; never throws. */
+  private static void observeAccountingKpi(AuthIdentity identity, String toolName,
+      JSONObject params, JSONObject result) {
+    McpUsageTelemetry.Tenant tenant = McpUsageTelemetry.currentTenant();
+    String clientId = null;
+    if (tenant != null) {
+      clientId = tenant.getClientId();
+    } else if (identity != null) {
+      clientId = identity.clientId;
+    }
+    McpAccountingKpiObserver.observe(clientId, toolName, params, result);
   }
 
   /**
@@ -589,6 +687,15 @@ public class McpServlet extends HttpServlet {
 
     // Try OAuth2 token first
     Map<String, String> tokenIdentity = OAuth2Filter.validateToken(bearerToken);
+    if (tokenIdentity != null
+        && Boolean.parseBoolean(tokenIdentity.get(OAuth2Filter.ATTR_PUBLIC_API_KEY))) {
+      // ETP-6057 — a public API key is for the public API only (counted and limited there); the
+      // same refusal OAuth2Filter answers on the filtered mappings.
+      log.warn("Refused MCP request made with a public API key token");
+      sendJsonError(request, response, HttpServletResponse.SC_FORBIDDEN,
+          OAuth2Filter.MSG_PUBLIC_KEY_NOT_FOR_MCP);
+      return null;
+    }
     if (tokenIdentity != null) {
       return new AuthIdentity(
           tokenIdentity.get(OAuth2Filter.ATTR_USER_ID),
@@ -599,21 +706,30 @@ public class McpServlet extends HttpServlet {
     }
 
     // Fallback: try JWT token
+    com.auth0.jwt.interfaces.DecodedJWT jwt;
     try {
-      com.auth0.jwt.interfaces.DecodedJWT jwt =
-          com.smf.securewebservices.utils.SecureWebServicesUtils.decodeToken(bearerToken);
-      return new AuthIdentity(
-          jwt.getClaim("user").asString(),
-          jwt.getClaim("role").asString(),
-          jwt.getClaim("client").asString(),
-          jwt.getClaim("organization").asString(),
-          LEGACY_JWT_FALLBACK_SCOPES);
+      jwt = com.smf.securewebservices.utils.SecureWebServicesUtils.decodeToken(bearerToken);
     } catch (Exception e) {
       log.warn("Both OAuth2 and JWT authentication failed for MCP request");
       sendJsonError(request, response, HttpServletResponse.SC_UNAUTHORIZED,
           "Invalid or expired token (OAuth2 and JWT both failed)");
       return null;
     }
+    AuthIdentity identity = new AuthIdentity(
+        jwt.getClaim("user").asString(),
+        jwt.getClaim("role").asString(),
+        jwt.getClaim("client").asString(),
+        jwt.getClaim("organization").asString(),
+        LEGACY_JWT_FALLBACK_SCOPES);
+    // ETP-5270 — the role claim is the role at login; refuse it once an admin has revoked it.
+    try {
+      sessionRoleReconciler.requireHeldRole(identity.userId, identity.roleId, identity.clientId);
+    } catch (SessionRoleRevokedException e) {
+      log.warn("Unauthorized MCP request: {}", e.getMessage());
+      sendJsonError(request, response, HttpServletResponse.SC_UNAUTHORIZED, e.getMessage());
+      return null;
+    }
+    return identity;
   }
 
   /**
@@ -677,43 +793,44 @@ public class McpServlet extends HttpServlet {
           "Session has no environment selected");
       return null;
     }
+    // ETP-5270 — the same rebind EnvironmentRequestAuthenticator runs for every other surface
+    // (ETP-5395): a role an admin revoked since the session entered must not reach the tools.
+    // Rebinds `session` in place, so the identity below reads the role the user holds now.
+    try {
+      sessionRoleReconciler.reconcile(session);
+    } catch (SessionRoleRevokedException e) {
+      log.warn("Unauthorized MCP request: {}", e.getMessage());
+      sendJsonError(request, response, HttpServletResponse.SC_UNAUTHORIZED, e.getMessage());
+      return null;
+    }
     return new AuthIdentity(session.getUserId(), session.getRoleId(), session.getCtxClientId(),
         session.getCtxOrgId(), LEGACY_JWT_FALLBACK_SCOPES);
   }
 
   /**
-   * Refuse an environment whose commercial access is cut (ETP-5642).
+   * ETP-5047 — refuses an MCP request into a tenant whose commercial access was cut off (demo
+   * trial expired, subscription grace elapsed), exactly as NEO does: HTTP 402 with the shared
+   * {@link EnvironmentAccessGuard} error body — a plain HTTP error, deliberately not a JSON-RPC
+   * error object, so an MCP client sees the same status NEO answers. Before this, MCP was the one
+   * tenant entry point that never asked, so an agent kept reading and writing a blocked tenant's
+   * data. Every credential scheme (OAuth2, legacy JWT, cookie session) reaches it with the
+   * EFFECTIVE tenant ({@link EffectiveClientResolver#effectiveClientId}): a wildcard token's
+   * {@code "0"} is already resolved to its role's client, since asking about System would allow.
+   * The guard owns the decision and the kill switch; it runs as system because MCP has no
+   * {@code OBContext} of its own at this point.
    *
-   * <p>NEO, Copilot and the account endpoints answer 402 once a demo trial expires or a
-   * subscription's grace elapses, but this servlet resolves its identity on its own and never
-   * asked: an MCP client kept reading and writing the blocked tenant through every scheme. The
-   * check runs once, after {@link #authenticate} and before any method dispatch, so it covers the
-   * cookie session, OAuth2 and legacy JWT alike — and {@code initialize}/{@code tools/list} too:
-   * a tool catalog for an environment that cannot be used is of no use to the client.
-   *
-   * <p>The answer is an HTTP 402 rather than an in-band tool error, with NEO's exact wording, so a
-   * client stops instead of retrying and the SPA recognizes the same decision. The decision is
-   * evaluated on the effective client — a credential carrying the System wildcard runs under its
-   * role's client — so the check sees exactly the tenant the call would touch. A null decision is
-   * a tenant that predates lifecycle metadata: the controlled legacy transition, not a refusal,
-   * exactly as in {@code EnvironmentRequestAuthenticator}.
-   *
-   * @return true when the request was refused and the response already written
+   * @return true when the request may proceed
    */
-  private boolean refuseCommerciallyBlocked(HttpServletRequest request,
-      HttpServletResponse response, AuthIdentity identity) throws IOException {
-    String clientId = McpSessionManager.resolveEffectiveClientId(identity.clientId,
-        identity.roleId);
-    EnvironmentAccessPolicy.Decision decision =
-        lifecycleService.evaluateAccess(clientId, true, Instant.now());
-    if (decision == null || decision == EnvironmentAccessPolicy.Decision.ALLOWED) {
-      return false;
+  private boolean isEnvironmentAccessAllowed(HttpServletResponse response, AuthIdentity identity)
+      throws IOException {
+    EnvironmentAccessGuard.Denial denial =
+        environmentAccessGuard.checkAsSystem(identity.clientId, "mcp");
+    if (denial == null) {
+      return true;
     }
-    log.warn("Refused MCP request: environment {} is commercially blocked ({})", clientId,
-        decision);
-    sendJsonError(request, response, SC_PAYMENT_REQUIRED,
-        EnvironmentRequestAuthenticator.MSG_ACCESS_PREFIX + decision.name());
-    return true;
+    // The guard already logged the refusal (ETP-5047: one line, whichever surface refused).
+    denial.writeTo(response);
+    return false;
   }
 
   // ── JSON-RPC method dispatch ────────────────────────────────────────────
@@ -782,6 +899,8 @@ public class McpServlet extends HttpServlet {
     result.put("protocolVersion", negotiated);
     result.put("capabilities", McpModernResults.capabilities());
     result.put("serverInfo", McpModernResults.serverInfo());
+    // ETP-6421: clients that read it (Claude Code, ChatGPT, Cursor) learn up front which Etendo this is.
+    result.put(McpModernResults.KEY_INSTRUCTIONS, McpHowToTool.INSTRUCTIONS);
     return result;
   }
 
@@ -802,7 +921,7 @@ public class McpServlet extends HttpServlet {
   private JSONObject handleToolsList(AuthIdentity identity) throws Exception {
     return McpSessionManager.executeInContext(
         identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
+        identity.orgId, null, identity.language, () -> {
           OBContext.setAdminMode(true);
           try {
             ToolRegistry registry = new ToolRegistry();
@@ -834,6 +953,10 @@ public class McpServlet extends HttpServlet {
     toolJson.put("description", tool.getDescription());
     toolJson.put("inputSchema", mapToJsonObject(tool.getInputSchema()));
     toolJson.put("annotations", McpToolAnnotations.of(tool.getName()));
+    if (McpConstants.TOOL_NEO_HOW_TO.equals(tool.getName())) {
+      // ETP-6421: Claude Code loads it with the session instead of deferring it behind tool search.
+      toolJson.put(McpModernResults.META, new JSONObject().put(ALWAYS_LOAD, true));
+    }
     return toolJson;
   }
 
@@ -850,17 +973,27 @@ public class McpServlet extends HttpServlet {
     log.info("MCP tools/call: tool={}, user={}, role={}, client={}, org={}",
         toolName, identity.userId, identity.roleId, identity.clientId, identity.orgId);
 
-    return McpSessionManager.executeInContext(
-        identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
-          OBContext.setAdminMode(true);
-          try {
-            McpToolRouter router = new McpToolRouter();
-            return router.route(toolName, arguments, parseScopes(identity.scopes));
-          } finally {
-            OBContext.restorePreviousMode();
-          }
-        });
+    // ETP-5819: outside executeInContext so its closing flush, and its rollback, are guarded too.
+    try {
+      return NeoTenantWriteGuard.call(() -> McpSessionManager.executeInContext(
+          identity.userId, identity.roleId, identity.clientId,
+          identity.orgId, null, identity.language, () -> {
+            OBContext.setAdminMode(true);
+            try {
+              McpToolRouter router = new McpToolRouter();
+              return router.route(toolName, arguments, parseScopes(identity.scopes));
+            } finally {
+              OBContext.restorePreviousMode();
+            }
+          }));
+    } catch (org.openbravo.base.exception.OBSecurityException e) {
+      // A write refused at the closing flush, after the router already answered: still a
+      // permanent refusal, so forbidden like the router's own, not a retryable server error.
+      log.warn("MCP tool '{}' write refused for the current tenant: {} session={}", toolName,
+          e.getMessage(), McpUsageTelemetry.sessionForLog());
+      return McpToolRouter.wrapAsErrorContent(McpRouterErrorBodies.forbidden(toolName,
+          e.getMessage()));
+    }
   }
 
   // ── Handler: resources/list ─────────────────────────────────────────────
@@ -870,7 +1003,7 @@ public class McpServlet extends HttpServlet {
     McpAuthorizationService.authorizeResourceRead(scopes);
     return McpSessionManager.executeInContext(
         identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
+        identity.orgId, null, identity.language, () -> {
           OBContext.setAdminMode(true);
           try {
             McpResourceProvider provider = new McpResourceProvider();
@@ -899,7 +1032,7 @@ public class McpServlet extends HttpServlet {
     McpAuthorizationService.authorizeResourceRead(scopes);
     return McpSessionManager.executeInContext(
         identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
+        identity.orgId, null, identity.language, () -> {
           OBContext.setAdminMode(true);
           try {
             McpResourceProvider provider = new McpResourceProvider();
@@ -932,12 +1065,6 @@ public class McpServlet extends HttpServlet {
             OBContext.restorePreviousMode();
           }
         });
-  }
-
-  // ── JSON-RPC error builder ──────────────────────────────────────────────
-
-  private JSONObject buildJsonRpcError(Object id, int code, String message) throws JSONException {
-    return ProtocolErrorAdapters.buildJsonRpcError(id, code, message);
   }
 
   // ── Utility methods ─────────────────────────────────────────────────────
@@ -1020,13 +1147,33 @@ public class McpServlet extends HttpServlet {
     final String clientId;
     final String orgId;
     final String scopes;
+    /** Request language ({@code xx_YY}) from {@code Accept-Language}; {@code null} when absent. */
+    final String language;
 
     AuthIdentity(String userId, String roleId, String clientId, String orgId, String scopes) {
+      this(userId, roleId, clientId, orgId, scopes, null);
+    }
+
+    AuthIdentity(String userId, String roleId, String clientId, String orgId, String scopes,
+        String language) {
       this.userId = userId;
       this.roleId = roleId;
       this.clientId = clientId;
       this.orgId = orgId;
       this.scopes = scopes;
+      this.language = language;
+    }
+
+    /** The same identity acting on {@code effectiveClientId}; {@code this} when it is unchanged. */
+    AuthIdentity withClientId(String effectiveClientId) {
+      return StringUtils.equals(clientId, effectiveClientId) ? this
+          : new AuthIdentity(userId, roleId, effectiveClientId, orgId, scopes, language);
+    }
+
+    /** The same identity answering in {@code requestLanguage}; {@code this} when it is unchanged. */
+    AuthIdentity withLanguage(String requestLanguage) {
+      return StringUtils.equals(language, requestLanguage) ? this
+          : new AuthIdentity(userId, roleId, clientId, orgId, scopes, requestLanguage);
     }
   }
 

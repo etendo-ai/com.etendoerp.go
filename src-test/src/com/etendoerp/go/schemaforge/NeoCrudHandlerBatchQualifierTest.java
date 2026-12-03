@@ -21,12 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
@@ -35,9 +37,12 @@ import static org.mockito.Mockito.when;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -56,7 +61,11 @@ import com.etendoerp.go.schemaforge.util.NeoCrudHelper;
 import com.etendoerp.go.schemaforge.util.NeoTypeCoercionHelper;
 
 /**
- * ETP-5184 — regression guard for the {@code etendo_batch} NPE on entities carrying a
+ * ETP-6481 — also guards {@code NeoHandler#completeFilteredWrite}: the default create and update
+ * steps call it, after {@code injectCommercialAmounts}, on the body that is saved, and also on the
+ * servlet-less batch path.
+ *
+ * <p>ETP-5184 — regression guard for the {@code etendo_batch} NPE on entities carrying a
  * {@code Java_Qualifier}.
  *
  * <p><b>Defect guarded.</b> {@code executePostCreate} resolved the entity's {@link NeoHandler}
@@ -271,7 +280,7 @@ class NeoCrudHandlerBatchQualifierTest {
       // what is already here", and these fields are by their nature absent from the body.
       ArgumentCaptor<Set<String>> suppressedFields = ArgumentCaptor.forClass(Set.class);
       pipeline.cascade.verify(() -> NeoDefaultsCascadeHelper.executeCalloutCascade(eq(context),
-          eq(adTab), any(), any(), any(), suppressedFields.capture()));
+          eq(adTab), any(), any(), any(), suppressedFields.capture(), any()));
       assertTrue(suppressedFields.getValue().contains(HANDLER_PROTECTED_FIELD),
           "the handler's declared protected field must be honoured by the cascade");
     }
@@ -309,7 +318,7 @@ class NeoCrudHandlerBatchQualifierTest {
       // A missing handler is not an error: the create still runs to the DAL write.
       assertInstanceOf(NullPointerException.class, cause);
       pipeline.cascade.verify(() -> NeoDefaultsCascadeHelper.executeCalloutCascade(eq(context),
-          eq(adTab), any(), any(), any(), any()));
+          eq(adTab), any(), any(), any(), any(), any()));
     }
   }
 
@@ -338,6 +347,81 @@ class NeoCrudHandlerBatchQualifierTest {
   }
 
   @Test
+  @DisplayName("ETP-5669: a fallback pick is not protected from the cascade; a real default is")
+  @SuppressWarnings("unchecked")
+  void fallbackPicksAreNotProtectedFromTheCascade() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("accountingDate", "2026-06-20");
+    Tab adTab = mock(Tab.class);
+    NeoContext context = contextWithQualifier(adTab, "   ", body);
+
+    try (Pipeline pipeline = new Pipeline()) {
+      // After the defaults pass the body holds a first-combo-row period and a genuine default.
+      pipeline.crudHelper.when(() -> NeoCrudHelper.snapshotMandatoryBodyFields(any(), any()))
+          .thenReturn(new HashSet<>(Set.of("period", "organization")));
+      pipeline.mandatoryDefaults.when(() -> NeoMandatoryDefaultsService.injectMandatoryDefaults(
+          any(), any(), any(), any(), anyBoolean())).thenAnswer(inv -> {
+            context.addFallbackDefault("period");
+            return null;
+          });
+
+      executePostCreateToTheDalWrite(new NeoCrudHandler(null), context, adTab,
+          passThroughFilter(body));
+
+      ArgumentCaptor<Set<String>> protectedFields = ArgumentCaptor.forClass(Set.class);
+      pipeline.cascade.verify(() -> NeoDefaultsCascadeHelper.executeCalloutCascade(eq(context),
+          eq(adTab), any(), any(), protectedFields.capture(), any(), any()));
+      assertFalse(protectedFields.getValue().contains("period"),
+          "the DateAcct callout must be free to replace the first-row period");
+      assertTrue(protectedFields.getValue().contains("organization"),
+          "a genuine default stays protected (ETP-4258)");
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-5669: the cascade's value replaces a fallback pick; a submitted value survives")
+  void cascadeValueReachesTheRecordForAFallbackFieldOnly() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("accountingDate", "2026-06-20");
+    body.put("description", "mine");
+    Tab adTab = mock(Tab.class);
+    NeoContext context = contextWithQualifier(adTab, "   ", body);
+
+    try (Pipeline pipeline = new Pipeline()) {
+      pipeline.crudHelper.when(() -> NeoCrudHelper.snapshotBodyFields(any()))
+          .thenReturn(new HashSet<>(Set.of("accountingDate", "description")));
+      pipeline.crudHelper.when(() -> NeoCrudHelper.snapshotMandatoryBodyFields(any(), any()))
+          .thenReturn(new HashSet<>(Set.of("accountingDate", "description", "period")));
+      pipeline.mandatoryDefaults.when(() -> NeoMandatoryDefaultsService.injectMandatoryDefaults(
+          any(), any(), any(), any(), anyBoolean())).thenAnswer(inv -> {
+            body.put("period", "FIRST-ROW");
+            context.addFallbackDefault("period");
+            return null;
+          });
+      // The cascade proposes a value for both; like the real merge, it keeps a protected field
+      // that already holds a value.
+      pipeline.cascade.when(() -> NeoDefaultsCascadeHelper.executeCalloutCascade(any(), any(),
+          any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            JSONObject target = inv.getArgument(2);
+            Set<String> kept = inv.getArgument(4);
+            for (String field : new String[] {"period", "description"}) {
+              if (!kept.contains(field) || !target.has(field)) {
+                target.put(field, "CASCADE");
+              }
+            }
+            return null;
+          });
+
+      executePostCreateToTheDalWrite(new NeoCrudHandler(null), context, adTab,
+          passThroughFilter(body));
+
+      assertEquals("CASCADE", body.getString("period"));
+      assertEquals("mine", body.getString("description"));
+      assertEquals("2026-06-20", body.getString("accountingDate"));
+    }
+  }
+
+  @Test
   @DisplayName("The cascade sees the body the field filter returned")
   void theFilteredBodyIsWhatTheCascadeSees() throws Exception {
     JSONObject body = new JSONObject();
@@ -355,8 +439,247 @@ class NeoCrudHandlerBatchQualifierTest {
 
       ArgumentCaptor<JSONObject> captured = ArgumentCaptor.forClass(JSONObject.class);
       pipeline.cascade.verify(() -> NeoDefaultsCascadeHelper.executeCalloutCascade(eq(context),
-          eq(adTab), captured.capture(), any(), any(), any()));
+          eq(adTab), captured.capture(), any(), any(), any(), any()));
       assertEquals("PROD-1", captured.getValue().getString("product"));
     }
+  }
+
+  // ── ETP-6481: NeoHandler#completeFilteredWrite on create and update ──────────────────────
+
+  /** Statics the update pipeline reaches before the JSON service; the service itself is null. */
+  private static final class UpdatePipeline implements AutoCloseable {
+    final MockedStatic<DocTypeResolver> docType = mockStatic(DocTypeResolver.class);
+    final MockedStatic<DocumentNoRepreviewHelper> docNo = mockStatic(
+        DocumentNoRepreviewHelper.class);
+    final MockedStatic<NeoUpdateCalloutRefire> refire = mockStatic(NeoUpdateCalloutRefire.class);
+    final MockedStatic<NeoCommercialLinePolicy> linePolicy = mockStatic(
+        NeoCommercialLinePolicy.class);
+    final MockedStatic<NeoCurrencyPrecision> precision = mockStatic(NeoCurrencyPrecision.class);
+    final MockedStatic<NeoServletSupport> servletSupport = mockStatic(NeoServletSupport.class);
+    final MockedStatic<NeoTypeCoercionHelper> coercion = mockStatic(NeoTypeCoercionHelper.class);
+    /** The bodies handed to the JSON service wrapper, i.e. the bodies that are saved. */
+    final List<JSONObject> saved = new ArrayList<>();
+
+    UpdatePipeline() {
+      coercion.when(() -> NeoTypeCoercionHelper.wrapForSmartclient(any(), anyString(), any()))
+          .thenAnswer(inv -> {
+            saved.add(inv.getArgument(0));
+            return "{\"data\":{}}";
+          });
+    }
+
+    @Override
+    public void close() {
+      coercion.close();
+      servletSupport.close();
+      precision.close();
+      linePolicy.close();
+      refire.close();
+      docNo.close();
+      docType.close();
+    }
+  }
+
+  private static NeoContext updateContext(Tab adTab, JSONObject body) {
+    SFEntity sfEntity = mock(SFEntity.class);
+    when(sfEntity.getJavaQualifier()).thenReturn(QUALIFIER);
+    return NeoContext.builder()
+        .specName("sales-invoice")
+        .entityName("lines")
+        .httpMethod("PATCH")
+        .recordId("LINE-1")
+        .requestBody(body)
+        .queryParams(new HashMap<>())
+        .adTab(adTab)
+        .sfEntity(sfEntity)
+        .obContext(mock(OBContext.class))
+        .endpointType(NeoEndpointType.CRUD)
+        .build();
+  }
+
+  /** Runs the private {@code executeUpdate} with a null JSON service; returns what it raised. */
+  private static Throwable executeUpdateToTheJsonService(NeoContext context,
+      NeoFieldFilter filter) throws Exception {
+    Method method = NeoCrudHandler.class.getDeclaredMethod("executeUpdate", NeoContext.class,
+        String.class, NeoFieldFilter.class, DefaultJsonDataService.class, Map.class);
+    method.setAccessible(true);
+    InvocationTargetException raised = assertThrows(InvocationTargetException.class,
+        () -> method.invoke(new NeoCrudHandler(null), context, "InvoiceLine", filter, null,
+            new HashMap<String, String>()));
+    return raised.getCause();
+  }
+
+  /** What {@code filterWriteRequest} does to a PATCH: drops the read-only tax base. */
+  private static NeoFieldFilter droppingTheTaxBase(JSONObject filtered) {
+    NeoFieldFilter filter = mock(NeoFieldFilter.class);
+    when(filter.filterWriteRequest(any())).thenReturn(filtered);
+    return filter;
+  }
+
+  private static void assertDecimal(String expected, Object actual) {
+    assertEquals(0, new BigDecimal(expected).compareTo(new BigDecimal(String.valueOf(actual))),
+        "expected " + expected + " but was " + actual);
+  }
+
+  @Test
+  @DisplayName("ETP-6481: update calls the hook after the amounts, on the body that is saved")
+  void updateCompletesTheFilteredWriteAfterTheAmountsOnTheSavedBody() throws Exception {
+    JSONObject filtered = new JSONObject();
+    filtered.put("invoicedQuantity", 20);
+    Tab adTab = mock(Tab.class);
+    NeoContext context = updateContext(adTab, new JSONObject().put("invoicedQuantity", 20));
+    NeoHandler handler = mock(NeoHandler.class);
+    List<String> order = new ArrayList<>();
+    org.mockito.Mockito.doAnswer(inv -> {
+      order.add("hook");
+      assertEquals(490, ((JSONObject) inv.getArgument(1)).getInt("lineNetAmount"),
+          "the hook must see the net the amounts step injected");
+      return null;
+    }).when(handler).completeFilteredWrite(any(), any());
+
+    try (UpdatePipeline pipeline = new UpdatePipeline()) {
+      pipeline.servletSupport.when(() -> NeoServletSupport.lookupHandler(QUALIFIER))
+          .thenReturn(handler);
+      pipeline.linePolicy.when(() -> NeoCommercialLinePolicy.injectCommercialAmounts(any(), any()))
+          .thenAnswer(inv -> {
+            order.add("amounts");
+            ((JSONObject) inv.getArgument(0)).put("lineNetAmount", 490);
+            return null;
+          });
+
+      Throwable cause = executeUpdateToTheJsonService(context, droppingTheTaxBase(filtered));
+
+      assertEquals(List.of("amounts", "hook"), order);
+      verify(handler).completeFilteredWrite(eq(context), same(filtered));
+      assertEquals(1, pipeline.saved.size());
+      assertSame(filtered, pipeline.saved.get(0), "the hook ran on the body that is saved");
+      // Batch path: no servlet, so the create stops only at the null JSON service.
+      assertInstanceOf(NullPointerException.class, cause);
+      assertFalse(String.valueOf(cause.getMessage()).contains("servlet"), cause.getMessage());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6481: a tax base dropped by the filter is back as the net in the saved update")
+  void updateRestoresTheTaxBaseTheFilterDroppedAsTheNet() throws Exception {
+    for (NeoHandler handler : new NeoHandler[] {new SalesInvoiceLineHandler(),
+        new PurchaseInvoiceLineHandler()}) {
+      // The caller patched the quantity and sent a tax base; the filter dropped the tax base.
+      JSONObject raw = new JSONObject().put("invoicedQuantity", 20).put("taxableAmount", 123);
+      JSONObject filtered = new JSONObject().put("invoicedQuantity", 20);
+      Tab adTab = mock(Tab.class);
+      NeoContext context = updateContext(adTab, raw);
+
+      try (UpdatePipeline pipeline = new UpdatePipeline()) {
+        pipeline.servletSupport.when(() -> NeoServletSupport.lookupHandler(QUALIFIER))
+            .thenReturn(handler);
+        pipeline.linePolicy.when(
+            () -> NeoCommercialLinePolicy.injectCommercialAmounts(any(), any()))
+            .thenAnswer(inv -> {
+              ((JSONObject) inv.getArgument(0)).put("lineNetAmount", 490);
+              return null;
+            });
+
+        executeUpdateToTheJsonService(context, droppingTheTaxBase(filtered));
+
+        assertDecimal("490", pipeline.saved.get(0).get("taxableAmount"));
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6481: an update with no customization saves the body untouched")
+  void updateWithoutACustomizationSavesTheBodyUntouched() throws Exception {
+    JSONObject filtered = new JSONObject().put("invoicedQuantity", 20);
+    Tab adTab = mock(Tab.class);
+    NeoContext context = updateContext(adTab, new JSONObject().put("invoicedQuantity", 20));
+
+    try (UpdatePipeline pipeline = new UpdatePipeline()) {
+      pipeline.servletSupport.when(() -> NeoServletSupport.lookupHandler(QUALIFIER))
+          .thenReturn(null);
+
+      Throwable cause = executeUpdateToTheJsonService(context, droppingTheTaxBase(filtered));
+
+      assertInstanceOf(NullPointerException.class, cause);
+      assertFalse(pipeline.saved.get(0).has("taxableAmount"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6481: create calls the hook after the amounts, on the body that is saved")
+  void createCompletesTheFilteredWriteAfterTheAmountsOnTheSavedBody() throws Exception {
+    JSONObject body = new JSONObject().put("product", "PROD-1");
+    Tab adTab = mock(Tab.class);
+    NeoContext context = contextWithQualifier(adTab, QUALIFIER, body);
+    NeoHandler handler = handlerProtecting();
+    List<String> order = new ArrayList<>();
+    org.mockito.Mockito.doAnswer(inv -> {
+      order.add("hook");
+      assertEquals(245, ((JSONObject) inv.getArgument(1)).getInt("lineNetAmount"));
+      return null;
+    }).when(handler).completeFilteredWrite(any(), any());
+
+    try (Pipeline pipeline = new Pipeline()) {
+      pipeline.servletSupport.when(() -> NeoServletSupport.lookupHandler(anyString()))
+          .thenReturn(handler);
+      pipeline.linePolicy.when(() -> NeoCommercialLinePolicy.injectCommercialAmounts(any(), any()))
+          .thenAnswer(inv -> {
+            order.add("amounts");
+            ((JSONObject) inv.getArgument(0)).put("lineNetAmount", 245);
+            return null;
+          });
+
+      // new NeoCrudHandler(null): the batch path reaches the hook without a servlet.
+      Throwable cause = executePostCreateToTheDalWrite(new NeoCrudHandler(null), context, adTab,
+          passThroughFilter(body));
+
+      assertEquals(List.of("amounts", "hook"), order);
+      verify(handler).completeFilteredWrite(eq(context), same(body));
+      assertInstanceOf(NullPointerException.class, cause);
+      assertFalse(String.valueOf(cause.getMessage()).contains("servlet"), cause.getMessage());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6481: a sales line created with an explicit tax and taxableAmount 0 saves the net")
+  void salesInvoiceLineCreateWithAnExplicitTaxSavesTheTaxBaseAsTheNet() throws Exception {
+    for (JSONObject body : new JSONObject[] {
+        new JSONObject().put("tax", "TAX21").put("taxableAmount", 0),
+        new JSONObject().put("tax", "TAX21")}) {
+      Tab adTab = mock(Tab.class);
+      NeoContext context = contextWithQualifier(adTab, QUALIFIER, body);
+
+      try (Pipeline pipeline = new Pipeline()) {
+        pipeline.servletSupport.when(() -> NeoServletSupport.lookupHandler(anyString()))
+            .thenReturn(new SalesInvoiceLineHandler());
+        pipeline.linePolicy.when(
+            () -> NeoCommercialLinePolicy.injectCommercialAmounts(any(), any()))
+            .thenAnswer(inv -> {
+              ((JSONObject) inv.getArgument(0)).put("lineNetAmount", 245);
+              return null;
+            });
+
+        executePostCreateToTheDalWrite(new NeoCrudHandler(null), context, adTab,
+            passThroughFilter(body));
+
+        assertDecimal("245", body.get("taxableAmount"));
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6481: the default completeFilteredWrite leaves the body alone")
+  void theDefaultCompleteFilteredWriteIsANoOp() throws Exception {
+    NeoHandler plain = new NeoHandler() {
+      @Override
+      public NeoResponse handle(NeoContext context) {
+        return null;
+      }
+    };
+    JSONObject body = new JSONObject().put("lineNetAmount", 5);
+
+    plain.completeFilteredWrite(null, body);
+
+    assertEquals("{\"lineNetAmount\":5}", body.toString());
   }
 }

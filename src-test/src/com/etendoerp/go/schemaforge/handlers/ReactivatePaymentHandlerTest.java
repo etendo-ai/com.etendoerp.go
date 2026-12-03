@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -40,12 +41,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import javax.inject.Named;
 import javax.servlet.http.HttpServletResponse;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.criterion.Criterion;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -73,7 +74,10 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentPropDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
+import org.openbravo.module.remittance.Remittance;
+import org.openbravo.module.remittance.RemittanceLine;
 
+import com.etendoerp.go.schemaforge.InvoiceRemittance;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -89,7 +93,7 @@ import com.etendoerp.payment.removal.util.PaymentRemovalUtil;
  * <p>Covers the ETP-4479 addition: on a single-record GET, {@code afterHandle} injects a
  * nullable {@code financialTransactionId} so the payment-in / payment-out detail view can
  * navigate to the reconciled {@code FIN_Finacc_Transaction}. The Reactivate/Confirm action
- * behavior is pre-existing and only re-verified at the {@code @Named} qualifier level here.
+ * behavior is pre-existing and not re-verified here.
  * The Remove action ({@code eTPRRemovePayment}) is fully covered below — it is the new
  * behavior fixing the "cannot be deleted, see Linked Items" FK violation on applied payments.
  *
@@ -202,20 +206,6 @@ public class ReactivatePaymentHandlerTest {
   private static void verifyNoInvoiceRecompute(MockedStatic<PaymentRemovalUtil> removalUtilMock) {
     removalUtilMock.verify(
         () -> PaymentRemovalUtil.updateInvoicesAfterPaymentRemoval(Mockito.anySet()), never());
-  }
-
-  // ── @Named qualifier ──────────────────────────────────────────────────────
-
-  /**
-   * The class must carry {@code @Named("payment-reactivate")} so {@code lookupHandler()} can
-   * match it against the {@code ETGO_SF_ENTITY.Java_Qualifier} value shared by both the
-   * payment-in and payment-out windows.
-   */
-  @Test
-  public void carriesPaymentReactivateNamedQualifier() {
-    Named named = ReactivatePaymentHandler.class.getAnnotation(Named.class);
-    assertNotNull("ReactivatePaymentHandler must be annotated @Named", named);
-    assertEquals("payment-reactivate", named.value());
   }
 
   // ── handle — Remove action (eTPRRemovePayment) ────────────────────────────
@@ -1108,6 +1098,119 @@ public class ReactivatePaymentHandlerTest {
     assertNull(new ReactivatePaymentHandler().afterHandle(ctx));
   }
 
+  private static PaymentListSummary.Group summaryGroup(String status, String amount, long count) {
+    return new PaymentListSummary.Group("eur", "EUR", "cash", "Cash", status,
+        new BigDecimal(amount), count);
+  }
+
+  /** A handler whose summary seams are stubbed, so no DAL or rate table is needed. */
+  private static ReactivatePaymentHandler summaryHandler(
+      List<PaymentListSummary.Group> groups) {
+    ReactivatePaymentHandler handler = spy(new ReactivatePaymentHandler());
+    Mockito.doReturn(groups).when(handler).loadSummaryGroups(any(NeoContext.class));
+    Mockito.doReturn(new com.etendoerp.go.schemaforge.NeoCurrencyTotals.TargetCurrency("eur",
+        "EUR", 2)).when(handler).resolveOrgCurrency();
+    Mockito.doReturn(null).when(handler).lookupRate(anyString(), anyString());
+    return handler;
+  }
+
+  /** The sidebar must be able to show a zeroed panel for a filter that matches nothing. */
+  @Test
+  public void afterHandleInjectsTheSummaryOnAnEmptyList() throws JSONException {
+    JSONObject body = new JSONObject().put("response",
+        new JSONObject().put("data", new JSONArray()));
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+
+    NeoResponse result = summaryHandler(List.of()).afterHandle(ctx);
+
+    assertNotNull(result);
+    JSONObject summary = result.getBody().getJSONObject("response").getJSONObject("summary");
+    assertEquals(0, summary.getInt("rowCount"));
+    assertEquals("EUR", summary.getString("orgCurrencyIso"));
+  }
+
+  @Test
+  public void afterHandleSummaryReflectsTheGroupedRowsAndLockFlagsStillApply()
+      throws JSONException {
+    JSONObject body = singleRecordBody("pay-1");
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+
+    NeoResponse result = summaryHandler(
+        List.of(summaryGroup("RPR", "10.00", 2), summaryGroup("RPAP", "5.00", 1)))
+            .afterHandle(ctx);
+
+    JSONObject response = result.getBody().getJSONObject("response");
+    assertEquals(3, response.getJSONObject("summary").getInt("rowCount"));
+    assertEquals(1, response.getJSONObject("summary").getInt("draftCount"));
+    assertTrue(response.getJSONArray("data").getJSONObject(0).has("pisLocked"));
+  }
+
+  /** The list must never fail because its sidebar could not be computed. */
+  @Test
+  public void afterHandleSwallowsASummaryFailureAndStillInjectsLockFlags()
+      throws JSONException {
+    JSONObject body = singleRecordBody("pay-1");
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+    ReactivatePaymentHandler handler = spy(new ReactivatePaymentHandler());
+    Mockito.doThrow(new IllegalStateException("boom")).when(handler)
+        .loadSummaryGroups(any(NeoContext.class));
+
+    NeoResponse result = handler.afterHandle(ctx);
+
+    assertNotNull(result);
+    JSONObject response = result.getBody().getJSONObject("response");
+    assertFalse(response.has("summary"));
+    assertTrue(response.getJSONArray("data").getJSONObject(0).has("pisLocked"));
+  }
+
+  /** Lock flags run first: a summary that aborts the transaction must not cost them. */
+  @Test
+  public void afterHandleInjectsLockFlagsBeforeTheSummaryRuns() throws JSONException {
+    JSONObject body = singleRecordBody("pay-1");
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+    ReactivatePaymentHandler handler = spy(new ReactivatePaymentHandler());
+    final boolean[] flagsPresentWhenSummaryLoads = new boolean[1];
+    Mockito.doAnswer(inv -> {
+      flagsPresentWhenSummaryLoads[0] = body.getJSONObject("response").getJSONArray("data")
+          .getJSONObject(0).has("pisLocked");
+      return List.of();
+    }).when(handler).loadSummaryGroups(any(NeoContext.class));
+    Mockito.doReturn(null).when(handler).resolveOrgCurrency();
+
+    handler.afterHandle(ctx);
+
+    assertTrue(flagsPresentWhenSummaryLoads[0]);
+  }
+
+  @Test
+  public void afterHandleLeavesAnEmptyListUntouchedWhenTheSummaryFails() throws JSONException {
+    JSONObject body = new JSONObject().put("response",
+        new JSONObject().put("data", new JSONArray()));
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+    ReactivatePaymentHandler handler = spy(new ReactivatePaymentHandler());
+    Mockito.doThrow(new IllegalStateException("boom")).when(handler)
+        .loadSummaryGroups(any(NeoContext.class));
+
+    assertNull(handler.afterHandle(ctx));
+  }
+
+  /** Without the handover attribute (MCP list path) nothing is aggregated. */
+  @Test
+  public void afterHandleAddsNoSummaryWhenNoAggregateQueryWasRemembered() throws JSONException {
+    JSONObject body = singleRecordBody("pay-1");
+    NeoContext ctx = getCtx(null, "GET");
+    ctx.setPreviousResult(NeoResponse.ok(body));
+
+    NeoResponse result = new ReactivatePaymentHandler().afterHandle(ctx);
+
+    assertFalse(result.getBody().getJSONObject("response").has("summary"));
+  }
+
   /**
    * Non-GET methods (e.g. the Reactivate/Confirm ACTION requests handled by the pre-hook)
    * must not be touched by the post-hook.
@@ -1372,7 +1475,9 @@ public class ReactivatePaymentHandlerTest {
     FIN_Payment[] payment = new FIN_Payment[1];
     OBDal[] dal = new OBDal[1];
     try (MockedStatic<NeoButtonActionHelper> buttons =
-             Mockito.mockStatic(NeoButtonActionHelper.class);
+             Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
         MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class)) {
       NeoResponse result = runOnForeignPayment(fieldName, payment, dal);
 
@@ -1536,6 +1641,10 @@ public class ReactivatePaymentHandlerTest {
   // etendo_schema publishes each button as {name: <property>, action: <DB column>}, and the button
   // lookup accepts either spelling. Matched on the property name alone, the column spelling skipped
   // this handler: Reactivate ran without action=RE and Eliminar without the agent's gate.
+  //
+  // Every test here mocks OBContext too: resolving the column enters admin mode before the lookup,
+  // and the real OBContext needs an initialized DAL. Without the mock these tests only passed when
+  // an earlier DB-backed test had left the DAL up in the same JVM, and failed alone or in goTestUnit.
 
   private static final String ENTITY_ID = "entity-payment";
 
@@ -1583,7 +1692,9 @@ public class ReactivatePaymentHandlerTest {
     FIN_Payment payment = mock(FIN_Payment.class);
     when(payment.getStatus()).thenReturn("RPAP");
     try (MockedStatic<NeoButtonActionHelper> buttons =
-             Mockito.mockStatic(NeoButtonActionHelper.class);
+             Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
         MockedStatic<ModelProvider> models = Mockito.mockStatic(ModelProvider.class);
         MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class);
         MockedStatic<OBContext> ctx = Mockito.mockStatic(OBContext.class)) {
@@ -1625,11 +1736,14 @@ public class ReactivatePaymentHandlerTest {
   public void mcpRemoveByColumnNameRefusesVoidPayment() throws Exception {
     FIN_Payment payment = processedPayment("pay-void", "RPVOID");
     try (MockedStatic<NeoButtonActionHelper> buttons =
-             Mockito.mockStatic(NeoButtonActionHelper.class);
+             Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
         MockedStatic<ModelProvider> models = Mockito.mockStatic(ModelProvider.class);
         MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
         MockedStatic<PisDeferredPaymentService> pis = Mockito.mockStatic(
-            PisDeferredPaymentService.class, Mockito.CALLS_REAL_METHODS)) {
+            PisDeferredPaymentService.class, Mockito.CALLS_REAL_METHODS);
+        MockedStatic<OBContext> ctx = Mockito.mockStatic(OBContext.class)) {
       stubButton(buttons, models, "em_etpr_remove_payment", "eTPRRemovePayment");
 
       NeoResponse result = runRemove(buttonCtx("em_etpr_remove_payment", "pay-void", true),
@@ -1647,7 +1761,10 @@ public class ReactivatePaymentHandlerTest {
   @Test
   public void unknownActionWithEntityIsLeftToDefaultPath() {
     try (MockedStatic<NeoButtonActionHelper> buttons =
-             Mockito.mockStatic(NeoButtonActionHelper.class)) {
+             Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
+        MockedStatic<OBContext> ctx = Mockito.mockStatic(OBContext.class)) {
       buttons.when(() -> NeoButtonActionHelper.findButtonColumn(ENTITY_ID, "somethingElse"))
           .thenReturn(null);
 
@@ -1660,8 +1777,11 @@ public class ReactivatePaymentHandlerTest {
   @Test
   public void otherButtonByColumnNameIsLeftToDefaultPath() {
     try (MockedStatic<NeoButtonActionHelper> buttons =
-             Mockito.mockStatic(NeoButtonActionHelper.class);
-        MockedStatic<ModelProvider> models = Mockito.mockStatic(ModelProvider.class)) {
+             Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
+        MockedStatic<ModelProvider> models = Mockito.mockStatic(ModelProvider.class);
+        MockedStatic<OBContext> ctx = Mockito.mockStatic(OBContext.class)) {
       stubButton(buttons, models, "Posted", "posted");
 
       assertNull(new ReactivatePaymentHandler().handle(buttonCtx("Posted", "pay-1", true)));
@@ -1796,7 +1916,9 @@ public class ReactivatePaymentHandlerTest {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<FIN_Utility> utilMock = Mockito.mockStatic(FIN_Utility.class);
-         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class);
+         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
          MockedConstruction<ReconciliationHandler> reconHandlers =
              Mockito.mockConstruction(ReconciliationHandler.class)) {
       ReactivateScenario sc = wireScenario(obDalMock, ctxMock, actionMock, STATUS_RECONCILED, true, true);
@@ -1826,7 +1948,9 @@ public class ReactivatePaymentHandlerTest {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<FIN_Utility> utilMock = Mockito.mockStatic(FIN_Utility.class);
-         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class);
+         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
          MockedConstruction<ReconciliationHandler> reconHandlers =
              Mockito.mockConstruction(ReconciliationHandler.class)) {
       ReactivateScenario sc = wireScenario(obDalMock, ctxMock, actionMock, STATUS_RECONCILED, true, true);
@@ -1845,7 +1969,9 @@ public class ReactivatePaymentHandlerTest {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<FIN_Utility> utilMock = Mockito.mockStatic(FIN_Utility.class);
-         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class);
+         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
          MockedConstruction<ReconciliationHandler> reconHandlers =
              Mockito.mockConstruction(ReconciliationHandler.class)) {
       ReactivateScenario sc =
@@ -1869,7 +1995,9 @@ public class ReactivatePaymentHandlerTest {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<FIN_Utility> utilMock = Mockito.mockStatic(FIN_Utility.class);
-         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class);
+         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
          MockedConstruction<ReconciliationHandler> reconHandlers =
              Mockito.mockConstruction(ReconciliationHandler.class)) {
       ReactivateScenario sc = wireScenario(obDalMock, ctxMock, actionMock, STATUS_RECONCILED, true, false);
@@ -1897,7 +2025,9 @@ public class ReactivatePaymentHandlerTest {
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<FIN_Utility> utilMock = Mockito.mockStatic(FIN_Utility.class);
-         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class);
+         MockedStatic<NeoButtonActionHelper> actionMock = Mockito.mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : Mockito.RETURNS_DEFAULTS.answer(inv));
          MockedConstruction<ReconciliationHandler> reconHandlers =
              Mockito.mockConstruction(ReconciliationHandler.class)) {
       ReactivateScenario sc = wireScenario(obDalMock, ctxMock, actionMock, STATUS_RECONCILED, true, false);
@@ -1916,6 +2046,173 @@ public class ReactivatePaymentHandlerTest {
       assertEquals(STATUS_RECONCILED, sc.status);
       assertFalse(normalizedAnything(reconHandlers));
       verify(sc.line, never()).setMatchingtype(Mockito.<String>any());
+    }
+  }
+
+  // ── ETP-6247: a payment of a confirmed remittance (REM_SENT) belongs to the remittance ──
+
+  private static final String REMITTED_PAYMENT = "pay-rem";
+
+  /**
+   * Runs {@code ctx} on an own payment in {@code status}; a remittance line points at it. The
+   * caller keeps the button-action and removal mocks open, so it can verify nothing was delegated.
+   */
+  @SuppressWarnings("unchecked")
+  private static NeoResponse runOnPaymentInStatus(NeoContext ctx, String status,
+      OBDal[] dalOut) {
+    FIN_Payment payment = processedPayment(REMITTED_PAYMENT, status);
+    Remittance remittance = mock(Remittance.class);
+    when(remittance.getId()).thenReturn("rem-1");
+    when(remittance.getDocumentNo()).thenReturn("REM-0042");
+    RemittanceLine line = mock(RemittanceLine.class);
+    when(line.getRemittance()).thenReturn(remittance);
+    OBCriteria<RemittanceLine> lineCrit = mock(OBCriteria.class);
+    when(lineCrit.add(any(Criterion.class))).thenReturn(lineCrit);
+    when(lineCrit.uniqueResult()).thenReturn(line);
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalOut[0] = dal;
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(FIN_Payment.class, REMITTED_PAYMENT)).thenReturn(payment);
+      when(dal.createCriteria(RemittanceLine.class)).thenReturn(lineCrit);
+      return new ReactivatePaymentHandler().handle(ctx);
+    }
+  }
+
+  private static void assertRefusedAsInRemittance(NeoResponse result) throws JSONException {
+    assertNotNull(result);
+    assertEquals(422, result.getHttpStatus());
+    JSONObject error = result.getBody().getJSONObject("error");
+    assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+        error.getJSONArray("messageKeys").getString(0));
+    assertEquals("rem-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+    assertEquals("REM-0042", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+    assertTrue(error.getString("message").contains("REM-0042"));
+  }
+
+  @Test
+  public void reactivateRefusesARemittedPayment() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class);
+        MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+      NeoResponse result = runOnPaymentInStatus(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT),
+          InvoiceRemittance.STATUS_REMITTED, dal);
+
+      assertRefusedAsInRemittance(result);
+      buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+          anyString(), any()), never());
+      verify(dal[0], never()).save(any());
+      // The ownership 404 and the remittance 422 are decided on one load of the payment.
+      verify(dal[0], times(1)).get(FIN_Payment.class, REMITTED_PAYMENT);
+    }
+  }
+
+  /**
+   * ETP-6247 — a voided payment (e.g. undone by a remittance return) cannot be reactivated, as in
+   * Classic, which offers no action on it. Refused with a keyed 422 on the same single load,
+   * before any remittance lookup, and nothing is delegated or written.
+   */
+  @Test
+  public void reactivateRefusesAVoidedPayment() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class);
+        MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+      NeoResponse result = runOnPaymentInStatus(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT),
+          "RPVOID", dal);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      JSONObject error = result.getBody().getJSONObject("error");
+      assertEquals(ReactivatePaymentHandler.MSG_PAYMENT_VOID_NOT_REACTIVABLE,
+          error.getJSONArray("messageKeys").getString(0));
+      // Resolved from the neo_hints catalog, never the bare key.
+      String message = error.getString("message");
+      assertFalse(message.isEmpty());
+      assertFalse(ReactivatePaymentHandler.MSG_PAYMENT_VOID_NOT_REACTIVABLE.equals(message));
+      buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+          anyString(), any()), never());
+      verify(dal[0], never()).save(any());
+      verify(dal[0], never()).createCriteria(RemittanceLine.class);
+      verify(dal[0], times(1)).get(FIN_Payment.class, REMITTED_PAYMENT);
+    }
+  }
+
+  /**
+   * An unknown id is answered with the ownership 404 by the same single load that would have
+   * found a remitted payment: no remittance lookup, nothing delegated.
+   */
+  @Test
+  public void reactivateOfAMissingPaymentAnswers404OnASingleLoad() throws Exception {
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class);
+        MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(FIN_Payment.class, "pay-missing")).thenReturn(null);
+
+      NeoResponse result =
+          new ReactivatePaymentHandler().handle(actionCtx(REACTIVATE_ACTION, "pay-missing"));
+
+      assertNotNull(result);
+      assertEquals(404, result.getHttpStatus());
+      assertEquals("Payment not found: pay-missing",
+          result.getBody().getJSONObject("error").getString("message"));
+      verify(dal, times(1)).get(FIN_Payment.class, "pay-missing");
+      verify(dal, never()).createCriteria(RemittanceLine.class);
+      buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+          anyString(), any()), never());
+    }
+  }
+
+  @Test
+  public void reactivateOfANonRemittedPaymentStillDelegates() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class);
+        MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+      buttons.when(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+          anyString(), any())).thenReturn(NeoResponse.ok(new JSONObject()));
+
+      NeoResponse result = runOnPaymentInStatus(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT),
+          "RPR", dal);
+
+      assertEquals(200, result.getHttpStatus());
+      buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(),
+          Mockito.eq(REMITTED_PAYMENT), Mockito.eq(REACTIVATE_ACTION), any()));
+      // The remittance is only looked up for a REM_SENT payment.
+      verify(dal[0], never()).createCriteria(RemittanceLine.class);
+    }
+  }
+
+  @Test
+  public void restRemoveRefusesARemittedPayment() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class)) {
+      NeoResponse result = runOnPaymentInStatus(removeActionCtx(REMITTED_PAYMENT),
+          InvoiceRemittance.STATUS_REMITTED, dal);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  public void mcpRemoveRefusesARemittedPayment() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
+        MockedStatic<PisDeferredPaymentService> pis =
+            Mockito.mockStatic(PisDeferredPaymentService.class)) {
+      NeoResponse result = runOnPaymentInStatus(mcpRemoveCtx(REMITTED_PAYMENT),
+          InvoiceRemittance.STATUS_REMITTED, dal);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      pis.verifyNoInteractions();
     }
   }
 

@@ -24,11 +24,13 @@ import java.util.Collections;
 import java.util.List;
 
 import javax.inject.Inject;
-import javax.inject.Named;
+
+import org.openbravo.model.common.invoice.Invoice;
 
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
@@ -37,11 +39,14 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.User;
 import org.openbravo.model.common.enterprise.DocumentType;
 
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 import com.etendoerp.go.schemaforge.handlers.DocumentPostingService;
+import com.etendoerp.go.schemaforge.handlers.ReactivationUnpost;
 import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
+import org.openbravo.base.structure.BaseOBObject;
 
 /**
  * NeoHandler for the Purchase Invoice header entity.
@@ -58,6 +63,8 @@ import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
  *   <li>{@code registerPayment} / {@code invoicePayments} / {@code invoiceAccounts} → {@link RegisterPaymentOutHandler}</li>
  *   <li>{@code Em_Aeatsii_Send} → {@link SiiSendHandler}</li>
  *   <li>{@code Em_Tbai_Xmlgenerator} → {@link TbaiXmlgeneratorHandler}</li>
+ *   <li>{@code siiDeferredVat} (GET) → {@link PurchaseInvoiceSiiDeferredVat} (ETP-6284)</li>
+ *   <li>"Importación con DUA" header rule → {@link PurchaseInvoiceImportDua} (ETP-6284)</li>
  *   <li>{@code createGoodsReceipt} → {@link FollowUpActionHandler} with a {@link FollowUpFlow}
  *       of {@link InvoicePendingResolver} + {@link InOutFollowUpCreator} ({@code PURCHASE}): the
  *       draft goods receipt for the still-pending quantities (ETP-5576)</li>
@@ -76,11 +83,21 @@ import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
  *   <li>legacy fallback — {@code APC} (Credit Note) or {@code API} + isReturn (Return Invoice) → RECTIFICATIVA</li>
  *   <li>otherwise → FAC (Standard Invoice)</li>
  * </ul>
+ *
+ * <p><b>Binding.</b> {@link NeoExtension} only (ETP-5588): the ETGO_SF_ENTITY row carries no
+ * {@code Java_Qualifier} and the class no {@code @Named}. Every surface — REST single and batch,
+ * MCP, callout, actions, field filter — reaches it through the annotation. See
+ * {@code neo-headless.md} §5.3.a.
  */
-@Named("purchaseInvoiceHeaderHandler")
+@NeoExtension(spec = "purchase-invoice", entity = "header")
 public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(PurchaseInvoiceHeaderHandler.class);
+
+  /** Header field of the vendor's contact ({@code C_Invoice.AD_User_ID}). */
+  static final String FIELD_USER_CONTACT = "userContact";
+  /** Header field and {@code /defaults} record-context key of the vendor. */
+  static final String FIELD_BUSINESS_PARTNER = "businessPartner";
 
   @Inject
   private NeoCloneRecordHandler cloneRecordHandler;
@@ -97,11 +114,32 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
   @Inject
   private TotalDiscountService totalDiscountService;
 
+  /**
+   * ETP-5840: the rate is the one valid on the {@code accountingDate} ({@code DateAcct}) — not the
+   * invoice date — shown as "Accounting date". Invoice-family rules in
+   * {@link DocumentRateGuards#guardInvoiceHeader}.
+   */
+  static final DocumentCurrencyRate.RateType RATE_TYPE = new DocumentCurrencyRate.RateType(
+      Invoice.ENTITY_NAME, Invoice.PROPERTY_ETGOCURRENCYRATE, Invoice.PROPERTY_ACCOUNTINGDATE,
+      DocumentRateMessages.LABEL_ACCOUNTING_DATE);
+
+  private final DocumentCurrencyRate currencyRate = new DocumentCurrencyRate(RATE_TYPE);
+
+
   @Inject
   private DocumentPostingService postingService;
 
   @Inject
   private CurrencyOptionsHandler currencyOptionsHandler;
+
+  @Inject
+  private ImportOrderLinesIntoInvoiceHandler importOrderLinesHandler;
+
+  @Inject
+  private ImportInOutLinesIntoInvoiceHandler importReceiptLinesHandler;
+
+  @Inject
+  private ImportOriginInvoiceLinesHandler importOriginInvoiceLinesHandler;
 
   /** Package-private seam so unit tests can inject a mocked {@link DocumentPostingService}. */
   void setPostingService(DocumentPostingService postingService) {
@@ -109,10 +147,22 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
   }
 
   /**
+   * {@inheritDoc} ETP-6365: the header currency is picked from {@code currencyOptions} (routed by this header),
+   * so it is accepted when that action would list it ({@link
+   * CurrencyOptionsHandler#offersHeaderCurrency}) rather than through the generic
+   * {@code Currency} selector and its EUR/USD/GBP allowlist.
+   */
+  @Override
+  public Optional<Boolean> offersReference(String propertyName, String candidateId,
+      Map<String, String> mergedRecord) {
+    return CurrencyOptionsHandler.offersHeaderCurrency(propertyName, candidateId, mergedRecord);
+  }
+
+  /**
    * The actions this header serves through its delegates, declared for agents (ETP-5558): the
    * invoice payment actions, {@code currencyOptions}, the follow-up document actions
-   * ({@link FollowUpSupport#actionContracts()}, ETP-5576) and {@code post} / {@code unpost}
-   * (ETP-5692). Published by the MCP next to the AD
+   * ({@link FollowUpSupport#actionContracts()}, ETP-5576), {@code post} / {@code unpost}
+   * (ETP-5692) and {@code cloneRecord} (ETP-5709). Published by the MCP next to the AD
    * buttons; REST and the SPA do not read it.
    */
   @Override
@@ -124,6 +174,17 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     // ETP-5692: post / unpost were served (DocumentPostingService) but undeclared, so an agent
     // had to guess them; the raw `posted` AD button is hidden by MCP_CONFIG in their favour.
     contracts.putAll(InvoicePostingGate.CONTRACTS);
+    // ETP-5709: cloneRecord was served (see handle) but undeclared.
+    contracts.put(NeoCloneRecordHandler.CONTRACT.getName(), NeoCloneRecordHandler.CONTRACT);
+    // ETP-5713: import the pending lines of a completed order / goods receipt into this draft.
+    contracts.putAll(ImportOrderLinesIntoInvoiceHandler.contracts(false));
+    contracts.putAll(ImportInOutLinesIntoInvoiceHandler.contracts(false));
+    // ETP-5876: a DRAFT rectificative takes its lines from a return or from the invoice it
+    // rectifies instead (the window's "Import from return" / "Import from source invoice").
+    contracts.putAll(ImportInOutLinesIntoInvoiceHandler.returnContracts(false));
+    contracts.putAll(ImportOriginInvoiceLinesHandler.contracts(false));
+    // ETP-6284: read-only deferred-VAT answer (offers the compensatory import-tax line).
+    contracts.put(PurchaseInvoiceSiiDeferredVat.ACTION_NAME, PurchaseInvoiceSiiDeferredVat.CONTRACT);
     return contracts;
   }
 
@@ -136,18 +197,43 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     return CompletedInvoiceWriteFence.purchaseHeaderEditableWhenCompleted();
   }
 
+  /**
+   * {@inheritDoc} Reactivate is ruled out for an invoice {@link InvoiceReactivationGuard} would
+   * refuse to reactivate (ETP-5714), and the import actions that do not suit the kind of invoice
+   * it is: the order and goods ones on a rectificative, the return and origin ones on any other
+   * (ETP-5876).
+   */
+  @Override
+  public Map<String, String> unavailableActions(BaseOBObject subject) {
+    return InvoiceDocumentAvailability.unavailable(subject,
+        RectificativeImportPolicy.forHeader(this::classifyDocType, false));
+  }
+
   /** The PIS actions: served to the SPA, never to an agent (ETP-5558). */
   @Override
   public Set<String> agentExcludedActions() {
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
-  @Override
-  public NeoResponse handle(NeoContext context) {
-    NeoResponse paymentMethodSelector = PaymentMethodSelectorSupport.handleIfPaymentMethodSelector(context,
-        PaymentMethodSelectorSupport.DirectionFallback.WINDOW);
-    if (paymentMethodSelector != null) {
-      return paymentMethodSelector;
+  /**
+   * The answers given before anything is captured or written: the read-only actions and selectors
+   * this header serves itself, then the write guards. {@code null} lets the request continue.
+   */
+  private NeoResponse answerBeforeCapture(NeoContext context) {
+    // ETP-6284: a read-only GET action, served before anything with side effects runs.
+    NeoResponse siiDeferredVat = PurchaseInvoiceSiiDeferredVat.handleIfDeferredVat(context);
+    if (siiDeferredVat != null) {
+      return siiDeferredVat;
+    }
+    // ETP-6365: the header's own selectors — payment method, and the currency currencyOptions lists
+    NeoResponse ownSelector = HeaderCurrencySelector.handleIfHeaderSelector(context);
+    if (ownSelector != null) {
+      return ownSelector;
+    }
+    // ETP-6360: payment terms without installments, only when the caller (the invoice inbox) asks
+    NeoResponse singleDueTerms = PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(context);
+    if (singleDueTerms != null) {
+      return singleDueTerms;
     }
     // ETP-5692: completed-invoice write fence + unpost status gate, before anything is captured.
     NeoResponse invoiceGuard =
@@ -155,8 +241,29 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     if (invoiceGuard != null) {
       return invoiceGuard;
     }
+    // ETP-6284: "Importación con DUA" on → DUA and DUA date required (unless Multiple DUA).
+    return PurchaseInvoiceImportDua.checkHeaderWrite(context);
+  }
+
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse early = answerBeforeCapture(context);
+    if (early != null) {
+      return early;
+    }
     NeoHandlerUtils.mirrorAccountingDateOnCreate(context, "invoiceDate", "accountingDate");
-    captureOriginInvoice(context);
+    // ETP-5840 (QA CP-12b): an update that changes the invoice date copies it into the accounting
+    // and operation dates, as the UI callout does; before the rate guard, which reads that date.
+    mirrorInvoiceDateOnUpdate(context);
+    // ETP-5703: server-side defaults for a write that leaves them out (an agent; the SPA sends both).
+    resolveServerCreateFields(context);
+    // ETP-5840: exchange rate — recalculation on the accounting date, save and completion
+    // validation — before anything with side effects runs.
+    NeoResponse rateRefusal = DocumentRateGuards.guardInvoiceHeader(context, currencyRate);
+    if (rateRefusal != null) {
+      return rateRefusal;
+    }
+    rectificationLinks.captureOriginInvoice(context);
     NeoResponse siiAuthError = captureAndValidateSiiAuthorization(context);
     if (siiAuthError != null) {
       return siiAuthError;
@@ -169,6 +276,12 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     // commitment; a receipt — especially an unconfirmed one — is not. See
     // AbstractInvoiceHeaderHandler's "removed" note for the full rationale. Over-invoicing relative
     // to the ORDER is still rejected, by the core, in C_INVOICE_POST (@QtyInvoicedHigherOrdered@).
+    // ETP-5710: refuse to complete an invoice with a line that kept a net amount of 0 next to a
+    // quantity and a price — before the discount is recalculated and before the document action runs.
+    NeoResponse unpricedLines = InvoiceCompletionLineGuard.refuseIfLinesHaveNoAmount(context);
+    if (unpricedLines != null) {
+      return unpricedLines;
+    }
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
     AbstractOrderHeaderHandler.applyTotalDiscountBeforeComplete(context, totalDiscountService, true);
@@ -182,6 +295,26 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
         return lockError;
       }
     }
+    // ETP-5745: refuse reactivation of a fiscally-accepted invoice already rectified by a
+    // completed rectificativa.
+    NeoResponse reactivationGuard = InvoiceReactivationGuard.checkReactivation(context);
+    if (reactivationGuard != null) {
+      return reactivationGuard;
+    }
+    // ETP-5876: the import actions go with the KIND of invoice, as in the window — order and
+    // receipt on a normal one, return and origin invoice on a rectificative — and the delegates
+    // classify through this header's own rule, handed in on the request.
+    RectificativeImportPolicy importPolicy =
+        RectificativeImportPolicy.forHeader(this::classifyDocType, false);
+    context.setAttribute(RectificativeImportPolicy.ATTRIBUTE, importPolicy);
+    NeoResponse importKindRefusal = RectificativeImportGate.refuse(context, importPolicy);
+    if (importKindRefusal != null) {
+      return importKindRefusal;
+    }
+    NeoResponse unpostRefusal = unpostBeforeReactivation(context, postingService);
+    if (unpostRefusal != null) {
+      return unpostRefusal;
+    }
     return NeoHeaderActionRouter.dispatch(
         context,
         currencyOptionsHandler,
@@ -189,18 +322,33 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
         registerPaymentOutHandler,
         siiSendHandler,
         tbaiXmlgeneratorHandler,
+        importOrderLinesHandler,
+        importReceiptLinesHandler,
+        importOriginInvoiceLinesHandler,
         followUp.actionHandler());
   }
 
   /**
-   * Post-callout hook: blocks callout-driven currency updates and appends an exchange-rate
-   * warning when the user directly changes the invoice currency (ETP-4029), and blocks
+   * Post-callout hook: blocks callout-driven currency updates (ETP-4029), returns the exchange rate
+   * recalculated for the accounting date when the currency or that date changes (ETP-5840), and
+   * blocks
    * callout-driven document type updates once the invoice has been saved (ETP-4535). Mirrors
    * {@code AbstractOrderHeaderHandler#afterCallout}.
    */
   @Override
   public NeoResponse afterCallout(NeoContext context) {
-    return handleInvoiceAfterCallout(context);
+    return handleInvoiceAfterCallout(context, currencyRate);
+  }
+
+  /**
+   * ETP-6284: also declares {@code hasManualTaxLines} ({@link PurchaseInvoiceManualTaxLines}), so a
+   * {@code fields:[...]} read naming it is not reported as unknown.
+   */
+  @Override
+  public Set<String> responseEnrichedFields() {
+    Set<String> keys = new HashSet<>(super.responseEnrichedFields());
+    keys.add(PurchaseInvoiceManualTaxLines.FIELD);
+    return keys;
   }
 
   /**
@@ -226,6 +374,16 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
    */
   @Override
   public NeoResponse afterHandle(NeoContext context) {
+    // ETP-6036: a contact default that is not one of the vendor's contacts is not a default.
+    dropForeignContactDefault(context);
+    // ETP-5684: say what ran when the reactivation un-posted the invoice first.
+    ReactivationUnpost.notePartial(context);
+    // ETP-5840: a create whose currency or accounting date only the create cascade derived; before
+    // the rate-document sync, which must see the resolved rate.
+    NeoResponse rateRefusal = currencyRate.afterWrite(context);
+    if (rateRefusal != null) {
+      return rateRefusal;
+    }
     autoCreateOrUpdateConversionRateDocument(context);
     try {
       // POST/PUT/PATCH: persist origin invoice relationship after the record is saved.
@@ -234,13 +392,17 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
       // was silently never persisted for that flow (confirmed empty C_Invoice_Reverse table).
       if (NeoEndpointType.CRUD.equals(context.getEndpointType())
           && NeoHandlerUtils.isWriteMethod(context.getHttpMethod())) {
-        persistOriginInvoice(context);
+        rectificationLinks.persistOriginInvoice(context);
         persistSiiAuthorizationno(context);
       }
 
       // GET: enrich response with virtual fields
       JSONArray dataArr = NeoHandlerUtils.extractGetDataArray(context);
       if (dataArr == null) {
+        // ETP-5757: an empty list page still carries the (zeroed) whole-set footer totals.
+        if (DocumentListTotals.injectInto(context, true)) {
+          return NeoResponse.ok(context.getPreviousResult().getBody());
+        }
         // ETP-4783: for PATCH/POST, inject aeatsiiAuthorizationno written by
         // persistSiiAuthorizationno() into the save response so the frontend sees the
         // correct value (the CRUD write response was captured before afterHandle ran).
@@ -258,18 +420,63 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
       if (context.getRecordId() != null) {
         JSONObject rec = dataArr.getJSONObject(0);
         enrichLinkedReceipts(rec, context.getRecordId());
-        enrichOriginInvoice(rec, context.getRecordId());
+        InvoiceDetailEnrichment.enrichLinkedOrders(rec, context.getRecordId()); // ETP-5828
+        rectificationLinks.enrichOriginInvoice(rec, context.getRecordId());
+        rectificationLinks.enrichRectifyingInvoices(rec, context.getRecordId());
         enrichDocTypeLocked(rec);
         enrichIsRectificative(rec);
-        enrichHasRectifications(rec, context.getRecordId());
+        rectificationLinks.enrichHasRectifications(rec, context.getRecordId());
         InvoiceExemptTaxes.enrich(rec, context.getRecordId());
         SifSubRecordAttachments.enrich(rec, context.getRecordId());
+        InvoiceReactivationGuard.enrichReactivationBlock(rec, context.getRecordId());
+        PurchaseInvoiceManualTaxLines.enrich(rec, context.getRecordId()); // ETP-6284
       }
+      DocumentListTotals.injectInto(context, true); // ETP-5757, last: see AbstractInvoiceHeaderHandler
       return NeoResponse.ok(body);
     } catch (Exception e) {
       log.error("Error enriching purchase invoice", e);
       return null;
     }
+  }
+
+  /**
+   * ETP-6036 — removes {@code userContact} from a {@code /defaults} answer unless it is a contact
+   * of the business partner the caller sent as record context.
+   *
+   * <p>{@code C_Invoice.AD_User_ID} has no AD default, so the generic defaults resolution
+   * preselected the first row of the user combo — {@code Admin}, whoever was logged in — and an
+   * agent copying it into {@code etendo_create} would name Admin as the vendor's contact
+   * (pre-ticket etendo-ai#50). Fixed here, in this window's customization, and not in the shared
+   * combo fallback, which other windows rely on (price lists, payment methods, SII keys). With a
+   * business partner sent, a contact of that partner (what its callout sets) is kept.</p>
+   *
+   * @param context the current request; anything but a {@code DEFAULTS} answer is left untouched
+   */
+  static void dropForeignContactDefault(NeoContext context) {
+    if (context == null || !NeoEndpointType.DEFAULTS.equals(context.getEndpointType())
+        || context.getPreviousResult() == null || context.getPreviousResult().getBody() == null) {
+      return;
+    }
+    JSONObject defaults = context.getPreviousResult().getBody().optJSONObject("defaults");
+    String contactId = defaults == null ? null
+        : StringUtils.trimToNull(defaults.optString(FIELD_USER_CONTACT, null));
+    if (contactId == null) {
+      return;
+    }
+    Map<String, String> params = context.getQueryParams();
+    String partnerId = params == null ? null
+        : StringUtils.trimToNull(params.get(FIELD_BUSINESS_PARTNER));
+    if (partnerId != null && isContactOf(contactId, partnerId)) {
+      return;
+    }
+    defaults.remove(FIELD_USER_CONTACT);
+    defaults.remove(FIELD_USER_CONTACT + "$_identifier");
+  }
+
+  private static boolean isContactOf(String userId, String partnerId) {
+    User user = OBDal.getInstance().get(User.class, userId);
+    return user != null && user.getBusinessPartner() != null
+        && partnerId.equals(user.getBusinessPartner().getId());
   }
 
   @Override
@@ -298,13 +505,27 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
    */
   @Override
   protected String classifyDocType(DocumentType dt) {
+    return isRectificativeDocType(dt) ? SUBTYPE_RECTIFICATIVA : SUBTYPE_FAC;
+  }
+
+  /**
+   * The AP rectificative rule behind {@link #classifyDocType}, callable without a handler instance
+   * — the AP twin of {@code SalesInvoiceHeaderHandler.isRectificativeDocType}; the Currency
+   * Conversion KPI uses both to leave returns and credit notes out (ETP-6365).
+   *
+   * @param dt the document type, may be {@code null}
+   * @return {@code true} for the unified rectificative type, APC, and API with {@code IsReturn}
+   */
+  static boolean isRectificativeDocType(DocumentType dt) {
+    if (dt == null) {
+      return false;
+    }
     if (RectificativeSupport.isRectificative(dt)) {
-      return SUBTYPE_RECTIFICATIVA;
+      return true;
     }
     String category = dt.getDocumentCategory();
-    if ("APC".equals(category)) return SUBTYPE_RECTIFICATIVA;
-    if ("API".equals(category) && Boolean.TRUE.equals(dt.isReturn())) return SUBTYPE_RECTIFICATIVA;
-    return SUBTYPE_FAC;
+    return "APC".equals(category)
+        || ("API".equals(category) && Boolean.TRUE.equals(dt.isReturn()));
   }
 
   /**

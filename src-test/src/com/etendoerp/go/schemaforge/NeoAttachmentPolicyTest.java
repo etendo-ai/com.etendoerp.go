@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -210,6 +211,89 @@ public class NeoAttachmentPolicyTest {
     assertTrue("application/rtf must be allowed", hasRtf);
   }
 
+  // ── resolveMimeType: the MIME the policy tables imply, content-checked ───────
+
+    private static final byte[] JPEG_HEADER = new byte[] { (byte) 0xFF, (byte) 0xD8, (byte) 0xFF,
+      (byte) 0xE0, 0x00, 0x10 };
+
+  @Test
+  public void resolveMimeTypeReturnsThePrimaryMimeWhenTheSignatureMatches() throws IOException {
+    assertEquals("image/webp",
+        NeoAttachmentPolicy.resolveMimeType("a.webp", writeFile("a.webp", NeoAttachmentTestFixtures.WEBP)));
+    assertEquals("image/png",
+        NeoAttachmentPolicy.resolveMimeType("a.png", writeFile("a.png", PNG_HEADER)));
+    assertEquals("image/jpeg",
+        NeoAttachmentPolicy.resolveMimeType("a.jpg", writeFile("a.jpg", JPEG_HEADER)));
+    assertEquals("image/jpeg",
+        NeoAttachmentPolicy.resolveMimeType("a.jpeg", writeFile("a.jpeg", JPEG_HEADER)));
+    assertEquals("application/pdf",
+        NeoAttachmentPolicy.resolveMimeType("a.pdf", writeFile("a.pdf", PDF_HEADER)));
+  }
+
+  @Test
+  public void resolveMimeTypeIsCaseInsensitiveOnTheExtension() throws IOException {
+    assertEquals("image/webp",
+        NeoAttachmentPolicy.resolveMimeType("PHOTO.WEBP", writeFile("PHOTO.WEBP", NeoAttachmentTestFixtures.WEBP)));
+  }
+
+  @Test
+  public void resolveMimeTypeReturnsNullWhenTheBytesDoNotMatchTheExtension() throws IOException {
+    assertNull(NeoAttachmentPolicy.resolveMimeType("a.webp", writeFile("a.webp", PDF_HEADER)));
+    assertNull(NeoAttachmentPolicy.resolveMimeType("a.pdf", writeFile("a.pdf", NeoAttachmentTestFixtures.WEBP)));
+  }
+
+  @Test
+  public void resolveMimeTypeReturnsNullForADisallowedOrMissingExtension() throws IOException {
+    assertNull(NeoAttachmentPolicy.resolveMimeType("virus.exe", writeFile("virus.exe", PDF_HEADER)));
+    assertNull(NeoAttachmentPolicy.resolveMimeType("noextension", writeFile("noextension", PDF_HEADER)));
+    assertNull(NeoAttachmentPolicy.resolveMimeType("trailingdot.", null));
+    assertNull(NeoAttachmentPolicy.resolveMimeType("", null));
+    assertNull(NeoAttachmentPolicy.resolveMimeType(null, null));
+  }
+
+  @Test
+  public void resolveMimeTypeFallsBackToTheExtensionWhenThereIsNoReadableFile() throws IOException {
+    assertEquals("image/webp", NeoAttachmentPolicy.resolveMimeType("a.webp", null));
+    // not a regular file (a directory): the head cannot be read, the extension decides
+    assertEquals("image/webp",
+        NeoAttachmentPolicy.resolveMimeType("a.webp", tempFolder.newFolder("dir")));
+    // a path that does not exist
+    assertEquals("image/png", NeoAttachmentPolicy.resolveMimeType("a.png",
+        new File(tempFolder.getRoot(), "missing.png")));
+  }
+
+  @Test
+  public void resolveMimeTypeResolvesAnAmbiguousContainerByExtension() throws IOException {
+    assertEquals("application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        NeoAttachmentPolicy.resolveMimeType("a.docx", writeFile("a.docx", ZIP_HEADER)));
+    assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        NeoAttachmentPolicy.resolveMimeType("a.xlsx", writeFile("a.xlsx", ZIP_HEADER)));
+  }
+
+  // ── OCR-readable types (ETP-5735) ────────────────────────────────────────────
+
+  @Test
+  public void isOcrDocumentAcceptsPdfAndTheThreeImageFormatsInAnyCase() {
+    for (String name : new String[] {"a.pdf", "a.jpg", "a.jpeg", "a.png", "a.webp", "A.PDF",
+        "A.Jpg", "A.JPEG", "A.PNG", "A.WebP"}) {
+      assertTrue(name, NeoAttachmentPolicy.isOcrDocument(name));
+    }
+  }
+
+  @Test
+  public void isOcrDocumentRejectsEverythingElse() {
+    for (String name : new String[] {"a.gif", "a.svg", "a.docx", "a.xlsx", "a.zip", "a.bmp",
+        "a.exe", "noextension", "trailingdot.", "", null}) {
+      assertFalse(String.valueOf(name), NeoAttachmentPolicy.isOcrDocument(name));
+    }
+  }
+
+  @Test
+  public void ocrExtensionsListsTheReadableTypesInTableOrder() {
+    assertEquals(Arrays.asList("pdf", "png", "jpg", "jpeg", "webp"),
+        NeoAttachmentPolicy.ocrExtensions());
+  }
+
   // ── Helpers ─────────────────────────────────────────────────────────────────
 
   private File writeFile(String name, byte[] content) throws IOException {
@@ -223,5 +307,102 @@ public class NeoAttachmentPolicyTest {
     System.arraycopy(a, 0, result, 0, a.length);
     System.arraycopy(b, 0, result, a.length, b.length);
     return result;
+  }
+
+  /**
+   * ETP-6047 — the whole-request limit is {@code BULK_MAX_FILES} files of the per-file limit plus
+   * a margin for the multipart framing, and the per-file byte limit is the same number of
+   * megabytes the policy advertises. {@code NeoServlet}'s multipart config reads both.
+   */
+  @Test
+  public void requestAndFileLimitsAreDerivedFromTheSameMegabyteCap() {
+    long tenMegabytes = 10L * 1024 * 1024;
+
+    assertEquals(NeoAttachmentPolicy.MAX_SIZE_MB * 1024L * 1024L,
+        NeoAttachmentPolicy.MAX_FILE_BYTES);
+    assertEquals(tenMegabytes, NeoAttachmentPolicy.MAX_FILE_BYTES);
+    assertEquals(20, NeoAttachmentPolicy.BULK_MAX_FILES);
+    assertEquals(tenMegabytes, NeoAttachmentPolicy.MULTIPART_MARGIN_BYTES);
+    assertEquals(20 * tenMegabytes + tenMegabytes, NeoAttachmentPolicy.MAX_REQUEST_BYTES);
+  }
+
+  // ── ETP-4571 (SEC-09b): abuse / regression cases ─────────────────────────────
+
+  @Test
+  public void rejectsEmptyFile() throws IOException {
+    File file = writeFile("empty.pdf", new byte[0]);
+    assertNotNull(NeoAttachmentPolicy.validateContent("empty.pdf", file));
+  }
+
+  @Test
+  public void rejectsOversizedFile() {
+    assertNotNull(NeoAttachmentPolicy.validateMetadata("big.pdf",
+        NeoAttachmentPolicy.MAX_FILE_BYTES + 1));
+  }
+
+  @Test
+  public void rejectsMimeSpoofedHtmlRenamedAsPdf() throws IOException {
+    File file = writeFile("x.pdf", "<html><script>alert(1)</script></html>"
+        .getBytes(StandardCharsets.UTF_8));
+    assertNotNull(NeoAttachmentPolicy.validateContent("x.pdf", file));
+  }
+
+  @Test
+  public void rejectsActiveInnerExtensionInDoubleExtension() {
+    for (String name : Arrays.asList("evil.html.pdf", "evil.php.png", "evil.svg.pdf",
+        "evil.js.pdf", "evil.exe.pdf", "EVIL.HTM.PDF", "a.jsp.docx")) {
+      assertNotNull(name, NeoAttachmentPolicy.validateMetadata(name, 10));
+    }
+  }
+
+  @Test
+  public void acceptsHarmlessDottedNames() {
+    assertNull(NeoAttachmentPolicy.validateMetadata("invoice.2026.v2.pdf", 10));
+  }
+
+  @Test
+  public void rejectsTraversalAndControlCharsInRawNames() {
+    for (String name : Arrays.asList("../../etc/passwd.pdf", "a/b.pdf", "a\\b.pdf",
+        "a\u0000.pdf", "a\r\nSet-Cookie: x.pdf", "a\u007f.pdf", "..pdf\u0001")) {
+      assertNotNull(name, NeoAttachmentPolicy.validateMetadata(name, 10));
+    }
+  }
+
+  @Test
+  public void rejectsOverlongName() {
+    String name = new String(new char[300]).replace('\0', 'a') + ".pdf";
+    assertNotNull(NeoAttachmentPolicy.validateMetadata(name, 10));
+  }
+
+  @Test
+  public void sanitizeFileNameStripsTraversal() {
+    assertEquals("passwd.pdf", NeoAttachmentPolicy.sanitizeFileName("../../etc/passwd.pdf"));
+  }
+
+  @Test
+  public void svgAndXmlAreNeverServedAsActiveContent() {
+    assertEquals("application/octet-stream", NeoAttachmentPolicy.inertMimeType("logo.svg"));
+    assertEquals("application/octet-stream", NeoAttachmentPolicy.inertMimeType("f.xml"));
+    assertEquals("application/octet-stream", NeoAttachmentPolicy.inertMimeType("x.html"));
+    assertEquals("application/octet-stream", NeoAttachmentPolicy.inertMimeType("noext"));
+    assertEquals("application/pdf", NeoAttachmentPolicy.inertMimeType("a.pdf"));
+    assertEquals("image/png", NeoAttachmentPolicy.inertMimeType("a.PNG"));
+  }
+
+  @Test
+  public void rejectsPngBytesNamedPdfWhateverTheDeclaredType() throws IOException {
+    // The declared Content-Type is not an input of the policy; the bytes decide.
+    File file = writeFile("photo.pdf", PNG_HEADER);
+    assertNotNull(NeoAttachmentPolicy.validateContent("photo.pdf", file));
+  }
+
+  @Test
+  public void acceptsOrdinaryMultiDotUnicodeAndDottedHostNames() throws IOException {
+    for (String name : Arrays.asList("informe.v2.final.pdf", "factura_año.pdf", "acme.com.pdf",
+        "www.empresa.com.factura.pdf", "v1..2.pdf", "script.py.pdf")) {
+      assertNull(name, NeoAttachmentPolicy.validateMetadata(name, 10));
+      assertNull(name, NeoAttachmentPolicy.validateContent(name,
+          writeFile(Integer.toHexString(name.hashCode()) + ".pdf", PDF_HEADER)));
+    }
   }
 }

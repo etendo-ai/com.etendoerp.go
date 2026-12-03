@@ -17,9 +17,13 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.Arrays;
 
 import org.apache.commons.lang3.StringUtils;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.base.structure.ClientEnabled;
 import org.openbravo.base.structure.OrganizationEnabled;
@@ -49,8 +53,11 @@ import org.openbravo.model.common.enterprise.Organization;
  * guard and a DAL-backed query always agree on what the caller may see. Both are derived from the
  * role at login and are <b>not</b> widened by admin mode, which only suppresses the entity-access
  * check.
+ *
+ * <p>The NEO write paths use the client-only variant, {@link #loadOwnedByClient(String, String)},
+ * for every reference a request sets (ETP-5785, see {@link NeoReferenceOwnership}).
  */
-final class TenantOwnership {
+public final class TenantOwnership {
 
   private TenantOwnership() {
   }
@@ -63,7 +70,7 @@ final class TenantOwnership {
    * @param <T>         the entity type
    * @return the entity, or {@code null} when the id is blank, unknown, or owned by another tenant
    */
-  static <T extends BaseOBObject> T loadOwned(Class<T> entityClass, String id) {
+  public static <T extends BaseOBObject> T loadOwned(Class<T> entityClass, String id) {
     if (StringUtils.isBlank(id)) {
       return null;
     }
@@ -74,8 +81,9 @@ final class TenantOwnership {
   /**
    * True when {@code entity} is readable by the current client and organization.
    *
-   * <p>An entity that is not client-enabled (a system/reference table) is always visible: those rows
-   * are shared by design and carry no tenant of their own.
+   * <p>A {@link Client} row is judged by its own id: it IS the tenant. Any other entity that is not
+   * client-enabled (a system/reference table) is always visible: those rows are shared by design and
+   * carry no tenant of their own.
    */
   static boolean isVisibleToCurrentTenant(BaseOBObject entity) {
     if (entity == null) {
@@ -90,7 +98,162 @@ final class TenantOwnership {
     return hasReadableClient(entity, context) && hasReadableOrganization(entity, context);
   }
 
+  /**
+   * Loads a row by entity name and id, but only when it belongs to a client the caller may read:
+   * its own, or System ({@code 0}). Unlike {@link #loadOwned(Class, String)} the organization is
+   * NOT judged (ETP-5785).
+   *
+   * <p>For callers that know the entity only from the DAL model — a foreign key resolved
+   * structurally from a request, a parent tab — rather than as a class. The client-only scope is
+   * deliberate: a reference to a row of another organization of the SAME tenant is an
+   * organization-access question with rules of its own (the natural tree, the referenced-org check
+   * of {@code OBInterceptor}), not a tenant leak.
+   *
+   * @param entityName the DAL entity name
+   * @param id         the id, typically straight from a request body
+   * @return the row, or {@code null} when the id is blank, unknown, or owned by another tenant
+   */
+  static BaseOBObject loadOwnedByClient(String entityName, String id) {
+    if (StringUtils.isBlank(entityName) || StringUtils.isBlank(id)) {
+      return null;
+    }
+    BaseOBObject row = OBDal.getInstance().get(entityName, id);
+    return belongsToReadableClient(row) ? row : null;
+  }
+
+  /**
+   * Typed form of {@link #loadOwnedByClient(String, String)}, for a caller that knows the class.
+   *
+   * @param entityClass the DAL entity class
+   * @param id          the id, typically straight from a request
+   * @param <T>         the entity type
+   * @return the row, or {@code null} when the id is blank, unknown, or owned by another tenant
+   */
+  static <T extends BaseOBObject> T loadOwnedByClient(Class<T> entityClass, String id) {
+    if (StringUtils.isBlank(id)) {
+      return null;
+    }
+    T row = OBDal.getInstance().get(entityClass, id);
+    return belongsToReadableClient(row) ? row : null;
+  }
+
+  /**
+   * True when {@code entity} belongs to a client the caller may read — its own or System — with
+   * no opinion on its organization. See {@link #loadOwnedByClient(String, String)} for why.
+   *
+   * <p>A {@link Client} row is judged by its own id: it IS the tenant. Any other row that is not
+   * client-enabled is shared reference data and always passes, exactly as in
+   * {@link #isVisibleToCurrentTenant(BaseOBObject)}.
+   */
+  static boolean belongsToReadableClient(BaseOBObject entity) {
+    if (entity == null) {
+      return false;
+    }
+    OBContext context = OBContext.getOBContext();
+    if (context == null) {
+      // Same fail-open contract as isVisibleToCurrentTenant: no session, no tenant to compare.
+      return true;
+    }
+    return hasReadableClient(entity, context);
+  }
+
+  /**
+   * Prepares a raw-SQL read of one row by id, restricted to the clients the caller may read: its
+   * own and System, the scope of {@link #loadOwnedByClient(String, String)} (ETP-6176).
+   *
+   * <p>For a pre-hook that reads the stored row an update targets straight from the database: the
+   * id comes from the request, and a bare {@code WHERE x_id = ?} reads another tenant's row as
+   * readily as the caller's. With the filter, another tenant's row reads as a missing one.
+   *
+   * <p>{@code selectByIdSql} must end in {@code WHERE <key> = ?} on a table with an
+   * {@code ad_client_id} column; the filter is appended to it. Without a session the read is left
+   * unscoped, the same fail-open contract as {@link #belongsToReadableClient(BaseOBObject)}; a
+   * session without readable clients reads nothing.
+   *
+   * @param conn          the connection of the request
+   * @param selectByIdSql the read, ending in its single id parameter
+   * @param id            the id to bind
+   * @return the prepared statement with every parameter bound; the caller closes it
+   * @throws SQLException if the statement cannot be prepared or bound
+   */
+  public static PreparedStatement prepareByIdForReadableClients(Connection conn,
+      String selectByIdSql, String id) throws SQLException {
+    OBContext context = OBContext.getOBContext();
+    String[] clients = null;
+    if (context != null) {
+      String[] readable = context.getReadableClients();
+      clients = readable != null ? readable : new String[0];
+    }
+    PreparedStatement ps = conn.prepareStatement(
+        clients == null ? selectByIdSql : selectByIdSql + " AND ad_client_id = ANY(?)");
+    try {
+      ps.setString(1, id);
+      if (clients != null) {
+        ps.setArray(2, conn.createArrayOf("varchar", clients));
+      }
+      return ps;
+    } catch (SQLException | RuntimeException e) {
+      ps.close();
+      throw e;
+    }
+  }
+
+  /**
+   * True when rows of {@code entity} belong to a tenant: the entity is client-enabled, or it is the
+   * client entity itself. Anything else is shared by every tenant, so ownership cannot be violated
+   * through it and there is nothing to look up.
+   *
+   * @param entity a DAL model entity; {@code null} is not tenant-scoped
+   */
+  static boolean isTenantScoped(Entity entity) {
+    return entity != null
+        && (entity.isClientEnabled() || Client.ENTITY_NAME.equals(entity.getName()));
+  }
+
+  /**
+   * Whether an existing row belongs to the current client and a writable organization.
+   * Readable System rows are legitimate references, but are not writable by another client.
+   * No session, unknown ownership or missing write scope fails closed.
+   */
+  static boolean isWritableByCurrentTenant(BaseOBObject row) {
+    OBContext context = OBContext.getOBContext();
+    if (row == null || context == null || context.getCurrentClient() == null) {
+      return false;
+    }
+    String currentClient = context.getCurrentClient().getId();
+    if (currentClient == null) {
+      return false;
+    }
+    if (row instanceof Client && !currentClient.equals(row.getId())) {
+      return false;
+    }
+    if (row instanceof ClientEnabled) {
+      Client client = ((ClientEnabled) row).getClient();
+      if (client == null || !currentClient.equals(client.getId())) {
+        return false;
+      }
+    } else if (!(row instanceof Client) && !"0".equals(currentClient)) {
+      // Tables without a client are shared platform data, not tenant-owned writable rows.
+      return false;
+    }
+    Organization organization = owningOrganization(row);
+    return organization == null || (context.getWritableOrganizations() != null
+        && context.getWritableOrganizations().contains(organization.getId()));
+  }
+
+  /** The organization a row belongs to: itself for an organization, else its own, if any. */
+  private static Organization owningOrganization(BaseOBObject row) {
+    if (row instanceof Organization) {
+      return (Organization) row;
+    }
+    return row instanceof OrganizationEnabled ? ((OrganizationEnabled) row).getOrganization() : null;
+  }
+
   private static boolean hasReadableClient(BaseOBObject entity, OBContext context) {
+    if (entity instanceof Client) {
+      // Client is not ClientEnabled: without this every tenant's Client row would pass.
+      return contains(context.getReadableClients(), entity.getId().toString());
+    }
     if (!(entity instanceof ClientEnabled)) {
       return true;
     }

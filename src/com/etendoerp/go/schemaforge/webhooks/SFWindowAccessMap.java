@@ -26,9 +26,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
-import org.hibernate.Session;
 import org.hibernate.criterion.Restrictions;
-import org.hibernate.query.NativeQuery;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
@@ -36,8 +34,18 @@ import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.access.WindowAccess;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.featureflags.FeatureFlagContext;
+import com.etendoerp.go.featureflags.GoFeatureFlags;
+import com.etendoerp.go.schemaforge.InvoiceInboxFlag;
+import com.etendoerp.go.schemaforge.ProductMovementsPolicy;
+import com.etendoerp.go.schemaforge.CurrencyConversionV2Flag;
+import com.etendoerp.go.schemaforge.SepaRemittancesFlag;
+import com.etendoerp.go.schemaforge.SiiImportDuaFlag;
+import com.etendoerp.go.support.SupportFeatureFlags;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
 import com.etendoerp.webhookevents.services.BaseWebhookService;
 
@@ -89,6 +97,49 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * Roles" menu item, backed by {@code SFRolesOverview} — up front, instead of showing them to
  * every role and handling denial only once the page itself loads.</p>
  *
+ * <p>{@code capabilities.structuredAddressForSepa} (ETP-5806, TTL 2026-11-15) mirrors the backend-only
+ * {@code structured-address-for-sepa} flag ({@link GoFeatureFlags#FLAG_STRUCTURED_ADDRESS_FOR_SEPA}). It is
+ * the only signal the frontend ever reads for this flag: it never evaluates the flag key itself.
+ * The 4 address popups and the onboarding Company step render the structured Street/Number/
+ * Building Name fields only while this is {@code true}; off, they fall back to the pre-ETP-5806
+ * single-line address editor, matching what the backend accepts/returns for the same flag state.
+ * Evaluated per-account (the requesting user's {@code ETGO_ACCOUNT} email, resolved via {@link
+ * GoAccountResolver#currentAccountEmail()}) so a Datadog targeting rule can stage the
+ * rollout — the value is still computed once, identically regardless of which branch below
+ * resolved, since it does not itself depend on role/admin status.</p>
+ *
+ * <p>{@code capabilities.productMovements} (ETP-5889) mirrors the backend-only
+ * {@code product-movements-tab} flag ({@link GoFeatureFlags#FLAG_PRODUCT_MOVEMENTS_TAB}). Like
+ * {@code structuredAddressForSepa} it is per account: it is evaluated for the account resolved for
+ * this request (see {@link ProductMovementsPolicy}), so two users of the same role can get different
+ * values. It is the only signal the frontend reads for it: the Product "Movements" tab hides itself,
+ * requests nothing and emits no telemetry while it is {@code false}. It is read when the session loads
+ * the access map, so a change on the control plane reaches a user at the next load.</p>
+ *
+ * <p>{@code capabilities.invoiceInbox} (ETP-6049) mirrors the backend-only {@code invoice-inbox}
+ * flag. Same shape as {@code productMovements}: per account, evaluated for the account resolved for
+ * this request, outside the admin branch (an admin is not exempt from the flag). {@link
+ * InvoiceInboxFlag} stays the one evaluator of the key; the Invoice Inbox menu entry and window read
+ * this capability and never evaluate the flag.</p>
+ *
+ * <p>{@code capabilities.sepaRemittances} (ETP-6148) mirrors the backend-only
+ * {@code sepa-remittances} flag. Same shape as {@code invoiceInbox}: per account, outside the admin
+ * branch. {@link SepaRemittancesFlag} stays the one evaluator of the key; the Remittance menu entry
+ * and window and the SEPA mandate section of a contact read this capability and never evaluate the
+ * flag.</p>
+ *
+ * <p>{@code capabilities.siiImportDua} (ETP-6284) mirrors the backend-only {@code sii-import-dua}
+ * flag. Same shape as {@code sepaRemittances}: per account, outside the admin branch. {@link
+ * SiiImportDuaFlag} stays the one evaluator of the key; the purchase-invoice SIF tab (DUA and
+ * import-taxes cards) and the Confirm of an import invoice without lines read this capability and
+ * never evaluate the flag.</p>
+ *
+ * <p>{@code capabilities.currencyConversionV2} (ETP-6365) mirrors the backend-only
+ * {@code currency-conversion-v2} flag. Same shape as {@code siiImportDua}: per account, outside the
+ * admin branch. {@link CurrencyConversionV2Flag} stays the one evaluator of the key; the
+ * {@code conversion-rates} route of the SPA reads this capability to choose between the redesigned
+ * Currency Conversion page and the read-only generated window, and never evaluates the flag.</p>
+ *
  * GET /webhooks/SFWindowAccessMap
  */
 public class SFWindowAccessMap extends BaseWebhookService {
@@ -112,6 +163,50 @@ public class SFWindowAccessMap extends BaseWebhookService {
 
   /** JSON key used for the tenant-owner capability (ETP-5395, backed by ETP-4830's owner flag). */
   private static final String IS_OWNER = "isOwner";
+
+  /**
+   * JSON key used for the {@code structured-address-for-sepa} backend-only flag's capability signal
+   * (ETP-5806, TTL 2026-11-15). Evaluated per-account (ETP-5806 staged rollout); same value in
+   * both branches of {@link #buildAccessMap}, unlike {@code showAccountingFields}/
+   * {@code isAdminOrClientAdmin} which do vary by branch — it does not itself depend on role.
+   */
+  private static final String STRUCTURED_ADDRESS = "structuredAddressForSepa";
+
+  /**
+   * JSON key used for the {@code product-movements-tab} backend-only flag's capability signal
+   * (ETP-5889). Per account like {@link #STRUCTURED_ADDRESS}: evaluated with the account of the user
+   * making the request, so it can differ between two users of the same role. Same value in both
+   * branches of {@link #buildAccessMap}, like {@code isOwner}.
+   */
+  private static final String PRODUCT_MOVEMENTS = "productMovements";
+
+  /**
+   * JSON key used for the {@code invoice-inbox} backend-only flag's capability signal (ETP-6049).
+   * Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #PRODUCT_MOVEMENTS}.
+   */
+  private static final String INVOICE_INBOX = "invoiceInbox";
+
+  /**
+   * JSON key used for the {@code sepa-remittances} backend-only flag's capability signal
+   * (ETP-6148). Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #INVOICE_INBOX}.
+   */
+  private static final String SEPA_REMITTANCES = "sepaRemittances";
+
+  /**
+   * JSON key used for the {@code sii-import-dua} backend-only flag's capability signal (ETP-6284).
+   * Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #SEPA_REMITTANCES}.
+   */
+  private static final String SII_IMPORT_DUA = "siiImportDua";
+
+  /**
+   * JSON key used for the {@code currency-conversion-v2} backend-only flag's capability signal
+   * (ETP-6365). Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #SII_IMPORT_DUA}.
+   */
+  private static final String CURRENCY_CONVERSION_V2 = "currencyConversionV2";
 
   /** Access-tier value for a role with full (read+write) access to a window. */
   private static final String FULL = "full";
@@ -142,9 +237,20 @@ public class SFWindowAccessMap extends BaseWebhookService {
     String currentUserId = currentContext != null && currentContext.getUser() != null
         ? currentContext.getUser().getId() : null;
 
+    // ETP-5806 — same reasoning as currentUserId above: the account whose email is the
+    // structured-address-for-sepa targeting key must be the one actually making this request, not
+    // whatever OBContext exposes once admin mode (below) has replaced the user. Resolved here,
+    // before that switch, and threaded through to buildAccessMap.
+    String currentAccountEmail = GoAccountResolver.currentAccountEmail();
+
+    // Epic ETP-3504 — the support flags also target by tenant, like the support servlet's: the client of
+    // this request, captured before admin mode like the user and the account above. Null when unknown.
+    String currentClientId = currentContext != null && currentContext.getCurrentClient() != null
+        ? currentContext.getCurrentClient().getId() : null;
+
     OBContext.setAdminMode();
     try {
-      JSONObject result = buildAccessMap(currentRole, currentUserId);
+      JSONObject result = buildAccessMap(currentRole, currentUserId, currentAccountEmail, currentClientId);
       responseVars.put("result", result.toString());
     } catch (Exception e) {
       log.error("Error in SFWindowAccessMap", e);
@@ -177,8 +283,14 @@ public class SFWindowAccessMap extends BaseWebhookService {
    * @param userId the user resolved for this request, used only for the {@code isOwner}
    *     capability (ETP-5395) — ownership is orthogonal to admin status, so it is resolved the
    *     same way in both branches below rather than only for the non-bypass role
+   * @param accountEmail the {@code ETGO_ACCOUNT} email resolved for this request (ETP-5806),
+   *     used only for the {@code structuredAddressForSepa} capability's targeting key; {@code
+   *     null} when no account resolves, which {@link FeatureFlagContext#forAccount(String)}
+   *     turns into an untargeted evaluation, never into "allow"
+   * @param clientId the tenant of this request, for the support flags' per-client targeting; may be {@code null}
    */
-  private JSONObject buildAccessMap(Role role, String userId) throws JSONException {
+  private JSONObject buildAccessMap(Role role, String userId, String accountEmail, String clientId)
+      throws JSONException {
     JSONObject windowAccess = new JSONObject();
     JSONObject capabilities = new JSONObject();
     boolean isOwner = OwnerSupport.isOwner(userId);
@@ -195,11 +307,41 @@ public class SFWindowAccessMap extends BaseWebhookService {
       capabilities.put(IS_OWNER, isOwner);
     } else {
       populateWindowAccessForRole(role, windowAccess);
-      capabilities.put(SHOW_ACCOUNTING_FIELDS, resolveShowAccountingFields(role));
+      capabilities.put(SHOW_ACCOUNTING_FIELDS, NeoAccountingAccessPolicy.canSeeAccounting(role));
       capabilities.put(IS_ADMIN_OR_CLIENT_ADMIN, false);
       capabilities.put(PUBLIC_API_KEY_MANAGEMENT, true);
       capabilities.put(IS_OWNER, isOwner);
     }
+
+    // ETP-5806 — identical in both branches above (unlike the per-role capabilities), so computed
+    // once here rather than duplicated in each arm. Per-account targeting key (staged rollout).
+    capabilities.put(STRUCTURED_ADDRESS,
+        GoFeatureFlags.isEnabled(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA,
+            FeatureFlagContext.forAccount(accountEmail)));
+
+    // ETP-5889 — same account, same reasoning: per account, identical in both branches above.
+    capabilities.put(PRODUCT_MOVEMENTS, ProductMovementsPolicy.isEnabledFor(accountEmail));
+
+    // ETP-6049 — same account, same reasoning; InvoiceInboxFlag never throws (false on any error).
+    capabilities.put(INVOICE_INBOX, InvoiceInboxFlag.isEnabledFor(accountEmail));
+
+    // Epic ETP-3504 (11-26) — unified help and support: per account, the browser never evaluates it.
+    capabilities.put(SupportFeatureFlags.CAPABILITY_UNIFIED_SUPPORT_COPILOT,
+        SupportFeatureFlags.unifiedSupportCopilot(accountEmail, clientId));
+
+    // Epic ETP-3504 (11-30, F4) — native support: the browser only needs it to let the user attach files to
+    // the chat (the AI BFF and the core read the flag themselves). Same account, same reasoning.
+    capabilities.put(SupportFeatureFlags.CAPABILITY_COPILOT_NATIVE_SUPPORT,
+        SupportFeatureFlags.copilotNativeSupport(accountEmail, clientId));
+
+    // ETP-6148 — same account, same reasoning; SepaRemittancesFlag never throws (false on any error).
+    capabilities.put(SEPA_REMITTANCES, SepaRemittancesFlag.isEnabledFor(accountEmail));
+
+    // ETP-6284 — same account, same reasoning; SiiImportDuaFlag never throws (false on any error).
+    capabilities.put(SII_IMPORT_DUA, SiiImportDuaFlag.isEnabledFor(accountEmail));
+
+    // ETP-6365 — same account, same reasoning; never throws (false on any error).
+    capabilities.put(CURRENCY_CONVERSION_V2, CurrencyConversionV2Flag.isEnabledFor(accountEmail));
 
     JSONObject result = new JSONObject();
     result.put(WINDOW_ACCESS, windowAccess);
@@ -279,30 +421,5 @@ public class SFWindowAccessMap extends BaseWebhookService {
       String tier = Boolean.TRUE.equals(access.isEditableField()) ? FULL : READ_ONLY;
       windowAccess.put(window.getId(), tier);
     }
-  }
-
-  /**
-   * Reads {@code AD_Role.EM_ETGO_Show_Acct_Fields} directly for {@code role} via native SQL,
-   * rather than through the DAL entity model — this extension column was added straight to the
-   * physical table (ETP-4520) and is not yet mapped as a typed entity property, so a native
-   * query is the safe, immediately-functional way to read it without requiring an entity-model
-   * regeneration first.
-   *
-   * @param role the role to resolve the capability for (never the admin/client-admin bypass,
-   *             which always answers {@code true} without querying this column)
-   * @return {@code true} when the column is {@code 'Y'} for this role; {@code false} otherwise
-   *         (including when the role cannot be found, or the column is {@code 'N'}/unset)
-   */
-  private static boolean resolveShowAccountingFields(Role role) {
-    Session session = OBDal.getInstance().getSession();
-    // Result type is deliberately Object, not String: Hibernate maps a PostgreSQL char(1) column
-    // to Character for a plain scalar native query (no explicit addScalar type), and a
-    // generics-erased List<String>.get(0) throws ClassCastException: Character cannot be cast to
-    // String on any real row (confirmed live, ETP-4515 onboarding — same query shape).
-    NativeQuery<Object> query = session.createNativeQuery(
-        "SELECT em_etgo_show_acct_fields FROM ad_role WHERE ad_role_id = :roleId");
-    query.setParameter("roleId", role.getId());
-    List<Object> results = query.getResultList();
-    return !results.isEmpty() && results.get(0) != null && "Y".equals(results.get(0).toString());
   }
 }

@@ -17,6 +17,16 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.AMOUNT_INPUTS;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.changesAmountInput;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.changesOnlyListPrice;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.hasValue;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.isUpdate;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.sentExplicitGrossPrice;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.shouldApplyDiscount;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.shouldDeriveDiscountFromPrice;
+import static com.etendoerp.go.schemaforge.OrderLineBodyRules.storedDiscount;
+
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collections;
@@ -24,6 +34,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntSupplier;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -46,32 +57,48 @@ import org.openbravo.service.json.DataToJsonConverter;
 import com.etendoerp.go.schemaforge.util.NeoTypeCoercionHelper;
 
 /**
- * Line-price rules of the sales order and sales quotation lines, for the two customizations that
- * call it: {@link SalesOrderLineHandler} and {@link SalesQuotationLineHandler} (ETP-5528).
+ * Line-price rules of the order lines, for the customizations that call it through
+ * {@link OrderLineCustomization}: {@link SalesOrderLineHandler}, {@link SalesQuotationLineHandler}
+ * (ETP-5528) and {@link PurchaseOrderLineHandler} (ETP-5852).
  *
  * <p><b>Entity knowledge, called explicitly.</b> Everything here is specific to {@code C_OrderLine}
  * — its {@code orderedQuantity}, its {@code salesOrder} parent, its {@code standardPrice}, the core
  * {@code SL_Order_Amt} callout on its {@code discount} column. That is why it is reached only from
- * the two customizations that call it (ETP-5415 T12), never from a shared write path: no entity is
- * selected here by a property-name guard. Purchase-order lines stay on the plain
- * {@link OrderLineHandler} and never get here. {@code McpLinePriceInjector} stays what it was — a
+ * the customizations that call it (ETP-5415 T12), never from a shared write path: no entity is
+ * selected here by a property-name guard. {@code McpLinePriceInjector} stays what it was — a
  * shared MCP compensation for every commercial line, tolerated until migration M4; nothing here
  * changes it or depends on its internals, only on the value it leaves in {@code unitPrice}.
  *
- * <p><b>Three rules, all applied in the pre-hook, in this order.</b>
+ * <p><b>The rules, all applied in the pre-hook, in this order</b> ({@link #applyLineRules}).
  * <ol>
  *   <li>{@link #setStandardPriceOnCreate}: a created line gets the standard price of its product in
  *       the parent order's price list — the same value the form persists, whatever unit price the
- *       caller sent.</li>
+ *       caller sent — and, for a product with no list price, that standard price as its list
+ *       price, as the form does.</li>
  *   <li>{@link #applyDiscount}: a discount the price does not reflect yet is turned into a price by
- *       re-firing {@code SL_Order_Amt} for {@code discount}, the only code that does that.</li>
+ *       re-firing {@code SL_Order_Amt} for {@code discount}, the only code that does that. An
+ *       update that sets only the list price
+ *       ({@link OrderLineBodyRules#changesOnlyListPrice}: {@code listPrice} without
+ *       {@code unitPrice}, {@code discount} or an explicit gross price, CP-13) takes the same
+ *       re-fire with the line's stored discount, so {@code unitPrice = listPrice × (1 −
+ *       discount / 100)} and the amounts follow, as when the form changes "Precio".</li>
+ *   <li>{@link #applyUnitPrice}: an update that changes only the net price gets the discount the
+ *       price implies, re-firing {@code SL_Order_Amt} for {@code unitPrice}. Reached by REST and
+ *       batch only: on MCP, {@code McpLinePriceInjector.applyAgentPriceOnUpdate} (ETP-5852) turns
+ *       a lone {@code unitPrice} into the form's "Precio" first — {@code listPrice} = the sent
+ *       value, {@code unitPrice} = it with the line's discount — which this rule then reads as the
+ *       price the line already has.</li>
+ *   <li>{@link #deriveAmountsOnUpdate(NeoContext)}: any other update of quantity, price or tax gets
+ *       its {@code lineGrossAmount} refreshed.</li>
  *   <li>{@link #deriveAmountsOnCreate(NeoContext)}: every created line gets its
  *       {@code lineGrossAmount} from {@link NeoCommercialLinePolicy#injectCommercialAmounts}, which
  *       {@code etendo_create} never reaches through the shared path.</li>
  * </ol>
  * The value rule that decides whether an amount in the body is the caller's or a stale
  * server-derived one lives in {@link LineAmountSupport}, shared with the sales invoice line
- * customization ({@link InvoiceLineAmountSupport}).
+ * customization ({@link InvoiceLineAmountSupport}). The predicates that read which rule a body
+ * asks for ({@link OrderLineBodyRules}) live apart, so this class stays within Sonar's method
+ * budget.
  *
  * <p><b>When the discount is applied — the form's own rule.</b> The form always sends
  * {@code unitPrice = listPrice × (1 − discount / 100)} ({@code computeUnitPriceForPost}). The body
@@ -99,11 +126,12 @@ import com.etendoerp.go.schemaforge.util.NeoTypeCoercionHelper;
  * line's current price as its standard price ({@link #alignStandardPriceWithCurrentPrice}), or it
  * would misread the line's current discount.
  *
- * <p><b>Not reachable from here:</b> the IMP-45 {@code supersededDefaults} entry {@code etendo_create}
- * attaches for {@code discount} (the defaults cascade proposed 0, the caller's 5 was kept). It is
- * recorded on the router's own cascade context, not on the hook context this class receives, so it
- * is still reported although the discount is applied — declared in {@code neo-headless.md}
- * §4.12.20.
+ * <p><b>The {@code discount} superseded default.</b> The IMP-45 {@code supersededDefaults} entry
+ * {@code etendo_create} attaches for {@code discount} is recorded on the router's own cascade
+ * context, not on the hook context this class receives. It is dropped by the customization
+ * declaring {@code discount} governed on an MCP create that sends it or whose cascade discount was
+ * reset ({@code OrderLineCustomization#governedCreateFields},
+ * {@link OrderLineCreateDiscount#governsDiscountOnCreate}) — see {@code neo-headless.md} §4.12.20.
  */
 final class OrderLineDiscountSupport {
 
@@ -124,12 +152,46 @@ final class OrderLineDiscountSupport {
   static final String FIELD_LINE_GROSS_AMOUNT = "lineGrossAmount";
 
   private static final String METHOD_POST = "POST";
-  private static final String METHOD_PUT = "PUT";
-  private static final String METHOD_PATCH = "PATCH";
+
+  /**
+   * {@code C_OrderLine.C_Currency_ID}: the line's currency, read for its rounding precision and set
+   * to the order's on create ({@link OrderLineCurrencyConversion}).
+   */
+  static final String FIELD_CURRENCY = OrderLine.PROPERTY_CURRENCY;
+
+  /**
+   * The price fields {@code McpLinePriceInjector} fills from the price list on {@code etendo_create},
+   * in the order {@link #setStandardPriceOnCreate} passes their raw amounts.
+   */
+  private static final String[] RAW_CATALOG_FIELDS = { FIELD_UNIT_PRICE, FIELD_LIST_PRICE,
+      OrderLine.PROPERTY_PRICELIMIT };
 
   /** The amounts {@link NeoCommercialLinePolicy#injectCommercialAmounts} derives for an order line. */
   private static final List<String> AMOUNT_OUTPUTS = Arrays.asList(FIELD_LINE_NET_AMOUNT,
       FIELD_LINE_GROSS_AMOUNT);
+
+  /**
+   * The fields of a new sales order or quotation line the server derives on create from another
+   * field of the body, declared by both customizations through
+   * {@link NeoHandler#serverResolvedCreateFields()} so {@code etendo_schema(view:"create")} does not
+   * list them as required (ETP-5535, ETP-5528).
+   * <ul>
+   *   <li>{@code tax} ({@code C_Tax_ID}): {@code SL_Order_Product}, the callout of
+   *       {@code C_OrderLine.M_Product_ID}, sets it from the product's tax category, the header's
+   *       date and the organization.</li>
+   *   <li>{@code lineNetAmount} ({@code LineNetAmt}): {@code SL_Order_Amt}, the callout of
+   *       {@code PriceActual}, {@code QtyOrdered} and {@code C_Tax_ID}, publishes
+   *       {@code inplinenetamt} whenever the cascade reaches it from the product's price; and the
+   *       {@code C_ORDERLINE_TRG} trigger recomputes {@code LineNetAmt} on every insert and update
+   *       ({@code ROUND(QtyOrdered × PriceActual)} on a net list, the net of the gross on a
+   *       tax-included one), so a value sent by the caller is never the one persisted.</li>
+   * </ul>
+   * Both are filled by the create callout cascade, which {@code etendo_create} runs before its
+   * mandatory pre-check, and which REST and {@code etendo_batch} run in
+   * {@code NeoCrudHandler#executePostCreate}; the trigger covers every channel regardless.
+   */
+  static final Set<String> SERVER_RESOLVED_CREATE_FIELDS = Collections.unmodifiableSet(
+      new HashSet<>(Arrays.asList(FIELD_TAX, FIELD_LINE_NET_AMOUNT)));
 
   /**
    * The standard prices the discount re-fire may not write: the form keeps them undiscounted. The
@@ -150,12 +212,35 @@ final class OrderLineDiscountSupport {
    * {@code PriceStd 0} — or, with an explicit {@code unitPrice}, the price the defaults cascade
    * copied from it ({@code SL_Order_Amt} on {@code unitPrice} publishes {@code inppricestd}).
    *
+   * <p><b>A line sent without a price</b> (ETP-5881) also gets {@code unitPrice} (and the catalog
+   * {@code listPrice}, when the product has one) from that same price-list entry
+   * ({@link LinePriceListSupport}), on every channel: REST single and batch run no product callout
+   * for it, and {@code McpLinePriceInjector} only covers MCP. A non-zero price in the body is never
+   * replaced.
+   *
+   * <p><b>A line of a foreign-currency order</b> (ETP-6177) gets the order's currency, and the
+   * price-list prices written here — {@code unitPrice}, {@code listPrice}, {@code standardPrice},
+   * and on {@code etendo_create} / {@code etendo_batch} the raw {@code unitPrice},
+   * {@code listPrice} and {@code priceLimit} {@code McpLinePriceInjector} wrote — are
+   * converted by the order's org→document rate ({@link OrderLineCurrencyConversion}), as the form
+   * converts the price of a product picked into a line. A price the caller sent is never converted.
+   *
+   * <p><b>A line sent with only its list price</b> is priced from it,
+   * {@code unitPrice = listPrice × (1 − discount / 100)}. Over {@code etendo_create} the
+   * {@code discount} the agent did not send is first reset to 0 when the body has no price yet
+   * ({@link OrderLineCreateDiscount#resetCascadeDiscount}, ETP-5528): the defaults cascade leaves
+   * there the 100 % that {@code SL_Order_Amt} derives from a price of 0, which priced the line at 0.
+   * {@code discount} is then governed ({@code OrderLineCustomization#governedCreateFields}), so the
+   * cascade's 100 is not reported as a superseded default.
+   *
    * <p><b>Why overwriting is safe.</b> {@code standardPrice} is published read-only
    * ({@code ETGO_SF_FIELD.IsReadOnly = Y}, visibility {@code system}) on both sales-order/lines and
    * sales-quotation/quotationLine, so it is never a value the caller chose: MCP refuses it, and the
    * form sends the product callout's value, which is this same price-list standard price.
-   * {@code unitPrice} is never touched. {@code listPrice} is NOT set here: it is editable on both
-   * entities, so a value in the body may be the caller's.
+   * A {@code unitPrice} the caller sent is never replaced; one that is absent or 0 is filled from
+   * the caller's list price or from the catalog, as described above. {@code listPrice} is editable on both entities, so it is
+   * only filled in the one state the form itself corrects — a product with no list price, priced
+   * at its standard price ({@link #listPriceFromStandard}); otherwise it is left as the body has it.
    *
    * <p>Abstains, leaving the body untouched, when the product or the parent order cannot be read,
    * when the order has no price list, when the list includes tax (its standard price is gross and
@@ -173,10 +258,47 @@ final class OrderLineDiscountSupport {
     if (body == null) {
       return;
     }
+    // A lone list price over etendo_create carries the cascade's discount, not the agent's: 0 first.
+    OrderLineCreateDiscount.resetCascadeDiscount(ctx);
     try {
-      BigDecimal standardPrice = resolveStandardPrice(body);
+      // The caller's own list price is the price (ETP-5881): the price list is not applied to it.
+      boolean clientPriced = LinePriceListSupport.applyClientListPrice(body, FIELD_UNIT_PRICE,
+          FIELD_LIST_PRICE, FIELD_DISCOUNT);
+      // ETP-6177: a line with a product is in its order's currency — whether or not the product
+      // has a price in the list — and the price list's prices are converted into it by the
+      // order's rate when the order is in a foreign currency, as the form does. The order is read
+      // only once the guards pass (a product and a parent order): no read otherwise.
+      String orderId = parentOrderId(body);
+      if (StringUtils.isBlank(body.optString(FIELD_PRODUCT, null))
+          || StringUtils.isBlank(orderId)) {
+        return;
+      }
+      OrderLineCurrencyConversion conversion = OrderLineCurrencyConversion.forOrder(
+          OBDal.getInstance().get(Order.class, orderId));
+      conversion.applyLineCurrency(body);
+      ProductPrice productPrice = resolveProductPrice(body);
+      if (productPrice == null) {
+        return;
+      }
+      BigDecimal standardPrice = conversion.convert(productPrice.getStandardPrice());
+      BigDecimal catalogList = conversion.convert(productPrice.getListPrice());
+      // A line sent without a price takes the price list's (ETP-5881); a price the caller sent stays.
+      // Not after the client's own list price: a 100% discount leaves a unit price of 0, which
+      // would otherwise read as "no price" and be replaced by the catalog's.
+      if (!clientPriced && !LinePriceListSupport.applyCatalogPrice(body, standardPrice,
+          catalogList, FIELD_UNIT_PRICE, FIELD_LIST_PRICE)
+          && OrderLineCreateDiscount.agentLeftPriceToServer(ctx)) {
+        // etendo_create / etendo_batch: McpLinePriceInjector already wrote the raw list prices.
+        conversion.convertRawPrices(body, RAW_CATALOG_FIELDS, new BigDecimal[] {
+            productPrice.getStandardPrice(), productPrice.getListPrice(),
+            productPrice.getPriceLimit() });
+      }
       if (standardPrice != null) {
         body.put(FIELD_STANDARD_PRICE, standardPrice);
+      }
+      BigDecimal listPrice = listPriceFromStandard(body, catalogList, standardPrice);
+      if (listPrice != null) {
+        body.put(FIELD_LIST_PRICE, listPrice);
       }
     } catch (Exception e) {
       log.warn("[ORDER-LINE-PRICE] Could not fill the standard price on {} {}: {}",
@@ -184,10 +306,60 @@ final class OrderLineDiscountSupport {
     }
   }
 
+
   /**
-   * @return the price list's standard price for the line's product, or {@code null} to abstain
+   * The list price the form gives a new line whose product has no list price in the order's price
+   * list (CP-8 of ETP-5528): its standard price.
+   *
+   * <p>The form never keeps a list price of 0 next to a standard price. Picking a product copies
+   * the selector's {@code standardPrice} into both {@code unitPrice} and {@code listPrice}
+   * ({@code DataTable.jsx#updateSnapshotWithSelectedItem}, {@code EntityForm.jsx#applyLookupAuxData},
+   * {@code detailViewHelpers.jsx#mergeSelectorContextFields}), and when the product callout then
+   * answers a list price of 0 — {@code SL_Order_Product} publishes the selector's {@code _PLIST}
+   * as {@code inppricelist} — {@code detailViewHelpers.jsx#applyProductCalloutPriceAdjustments}
+   * puts the standard price back. A line created through {@code etendo_create} got
+   * {@code listPrice 0} from {@code McpLinePriceInjector} instead (it copies the price list's
+   * {@code PriceList}), so the line's list-based subtotal and discount did not add up, here and in
+   * the order converted from it.
+   *
+   * <p>Fires only on the state the form would have corrected — the catalog list price is 0, the
+   * catalog standard price is not, the body's {@code listPrice} is absent or 0, and the body's
+   * {@code unitPrice} IS that standard price (the price the product was priced at). Everything
+   * else is left alone:
+   * <ul>
+   *   <li>the form always sends a non-zero {@code listPrice} for such a product, so it never
+   *       reaches the rule; a line the user priced at 0 sends {@code listPrice 0} with
+   *       {@code unitPrice 0}, which the last condition excludes;</li>
+   *   <li>a caller's own {@code unitPrice} (any other value) keeps today's behaviour: the line
+   *       is not the form's "product just picked" state, and which list price the form would show
+   *       then depends on what the user typed.</li>
+   * </ul>
+   *
+   * <p><b>Overwrites an explicit {@code listPrice: 0}.</b> The pre-hook cannot tell the 0
+   * {@code McpLinePriceInjector} left from a 0 the caller sent, so in the state above a caller's 0
+   * is replaced too — deliberately, as the form never keeps it (declared in {@code neo-headless.md}
+   * §4.12.20, "Where a caller's value is replaced").
+   *
+   * @param body         the create body
+   * @param catalogList  the product's list price in the order's price list
+   * @param catalogStd   the product's standard price in the order's price list
+   * @return the list price to write, or {@code null} to leave the body as it is
    */
-  static BigDecimal resolveStandardPrice(JSONObject body) {
+  static BigDecimal listPriceFromStandard(JSONObject body, BigDecimal catalogList,
+      BigDecimal catalogStd) {
+    if (body == null || !isZero(catalogList) || isZero(catalogStd)
+        || !isZero(body.opt(FIELD_LIST_PRICE))
+        || !sameAmount(body.opt(FIELD_UNIT_PRICE), catalogStd)) {
+      return null;
+    }
+    return catalogStd;
+  }
+
+  /**
+   * @return the product's entry in the parent order's price list at the order date, or
+   *         {@code null} to abstain
+   */
+  static ProductPrice resolveProductPrice(JSONObject body) {
     String productId = body.optString(FIELD_PRODUCT, null);
     String orderId = parentOrderId(body);
     if (StringUtils.isBlank(productId) || StringUtils.isBlank(orderId)) {
@@ -202,16 +374,15 @@ final class OrderLineDiscountSupport {
     if (priceList == null || Boolean.TRUE.equals(priceList.isPriceIncludesTax())) {
       return null;
     }
-    ProductPrice productPrice = FinancialUtils.getProductPrice(product, order.getOrderDate(),
+    return FinancialUtils.getProductPrice(product, order.getOrderDate(),
         Boolean.TRUE.equals(order.isSalesTransaction()), priceList, false);
-    return productPrice != null ? productPrice.getStandardPrice() : null;
   }
 
   /**
    * The parent order of a create body: {@code salesOrder} on {@code etendo_create} (its
    * {@code parentId} is already resolved into the FK), {@code parentId} on REST and batch creates.
    */
-  private static String parentOrderId(JSONObject body) {
+  static String parentOrderId(JSONObject body) {
     String salesOrder = body.optString(FIELD_SALES_ORDER, null);
     if (StringUtils.isNotBlank(salesOrder) && !"null".equals(salesOrder)) {
       return salesOrder;
@@ -224,41 +395,53 @@ final class OrderLineDiscountSupport {
    * discount yet (see the class javadoc for the rule), and writes back the derived price and
    * amounts.
    *
+   * <p>An update that sets only the list price ({@link OrderLineBodyRules#changesOnlyListPrice},
+   * CP-13) qualifies too: the stored line's discount is written into the body
+   * ({@link OrderLineBodyRules#storedDiscount}, unchanged, and so protected from the callout) and
+   * the re-fire prices the line from the new list price.
+   *
    * <p>Total: never throws. A body that does not qualify, a line that cannot be read, or a callout
-   * that fails leaves the body exactly as it was.
+   * that fails leaves the body as it was (a lone list price may keep the stored discount it was
+   * given, the value the line already has).
    *
    * @param ctx the pre-hook context; its request body is mutated in place
+   * @return {@code true} when the re-fire ran to the end — on an update its amounts are then
+   *         already derived, so {@link #applyLineRules} does not derive them a second time
    */
-  static void applyDiscount(NeoContext ctx) {
-    if (ctx == null || !NeoEndpointType.CRUD.equals(ctx.getEndpointType())) {
-      return;
+  static boolean applyDiscount(NeoContext ctx) {
+    return applyDiscount(ctx, new StoredLine(ctx));
+  }
+
+  /**
+   * {@link #applyDiscount(NeoContext)} reading the stored line through {@code storedLine}, so the
+   * steps of one request share a single read ({@link #applyLineRules}).
+   */
+  static boolean applyDiscount(NeoContext ctx, StoredLine storedLine) {
+    if (!qualifiesForDiscountRefire(ctx)) {
+      return false;
     }
-    String method = ctx.getHttpMethod();
-    boolean create = METHOD_POST.equals(method);
-    boolean update = METHOD_PUT.equals(method) || METHOD_PATCH.equals(method);
+    boolean create = METHOD_POST.equals(ctx.getHttpMethod());
+    boolean update = !create;
     JSONObject body = ctx.getRequestBody();
-    // Cheap pre-check before any read: without a discount, or with an explicit gross price, the
-    // full rule can never hold.
-    if ((!create && !update) || !hasValue(body, FIELD_DISCOUNT)
-        || sentExplicitGrossPrice(body)) {
-      return;
-    }
-    // Every write channel builds its hook context with the tab, and NeoCalloutService reads it off
-    // the context rather than off the argument, so a context without one cannot run the callout.
+    // A list price sent alone on an update (CP-13) re-prices the line with its current discount.
+    boolean listPriceOnly = update && changesOnlyListPrice(body);
     Tab adTab = ctx.getAdTab();
-    if (adTab == null) {
-      return;
-    }
     try {
-      JSONObject formState = create ? createFormState(body)
-          : updateFormState(ctx.getRecordId(), body);
+      JSONObject formState = create ? createFormState(body) : storedLine.get();
       if (formState == null || isZero(formState.opt(FIELD_LIST_PRICE))) {
         // No list price: the callout's discount branch has nothing to discount from and would
         // publish a price of 0. Abstain rather than write that over whatever comes later.
-        return;
+        return false;
+      }
+      if (listPriceOnly) {
+        // Into the callout's input too: a stored NULL discount stays JSONObject.NULL in the form
+        // state, and the cascade skips a NULL trigger, so no callout would run.
+        BigDecimal discount = storedDiscount(formState);
+        body.put(FIELD_DISCOUNT, discount);
+        formState.put(FIELD_DISCOUNT, discount);
       }
       if (!shouldApplyDiscount(body, formState.opt(FIELD_LIST_PRICE))) {
-        return;
+        return false;
       }
       alignStandardPriceWithCurrentPrice(formState);
       JSONObject before = new JSONObject(body.toString());
@@ -268,13 +451,270 @@ final class OrderLineDiscountSupport {
           Collections.singletonList(FIELD_DISCOUNT), protectedFields(body, staleAmounts),
           SUPPRESSED_ON_REFIRE);
       if (update) {
-        deriveAmountsOnUpdate(body, formState, before);
+        deriveAmountsOnUpdate(body, formState, before,
+            NeoCurrencyPrecision.forWrite(adTab, formState, ctx.getRecordId()));
       } else {
         dropStaleGrossAfterRefire(body, staleAmounts);
       }
       coerceDerivedValues(body, before);
+      return true;
     } catch (Exception e) {
+      // The shared state may already carry this step's callout input: the next step re-reads.
+      storedLine.discard();
       log.warn("[ORDER-LINE-DISCOUNT] Could not apply the discount on {} {}: {}",
+          ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
+      return false;
+    }
+  }
+
+  /**
+   * The cheap entry guard of {@link #applyDiscount(NeoContext, StoredLine)}, checked before any
+   * read: a CRUD create or update whose body carries a discount (or, on an update, a lone list
+   * price — {@link OrderLineBodyRules#changesOnlyListPrice}), no explicit gross price, and a
+   * context with its tab.
+   * Every write channel builds its hook context with the tab, and {@code NeoCalloutService} reads
+   * it off the context rather than off the argument, so a context without one cannot run the
+   * callout.
+   */
+  static boolean qualifiesForDiscountRefire(NeoContext ctx) {
+    if (ctx == null || !NeoEndpointType.CRUD.equals(ctx.getEndpointType())
+        || ctx.getAdTab() == null) {
+      return false;
+    }
+    String method = ctx.getHttpMethod();
+    boolean update = isUpdate(method);
+    if (!METHOD_POST.equals(method) && !update) {
+      return false;
+    }
+    JSONObject body = ctx.getRequestBody();
+    boolean requestsDiscount = hasValue(body, FIELD_DISCOUNT)
+        || (update && changesOnlyListPrice(body));
+    return requestsDiscount && !sentExplicitGrossPrice(body);
+  }
+
+  /**
+   * Every rule of the two customizations, in order — the single entry point
+   * {@link SalesOrderLineHandler} and {@link SalesQuotationLineHandler} call from their pre-hook,
+   * so the order lives once:
+   * <ol>
+   *   <li>{@link #setStandardPriceOnCreate} — the standard price (and, for a product with no list
+   *       price, the list price) of a new line;</li>
+   *   <li>{@link #applyDiscount} — a discount the price does not reflect yet, or an update that
+   *       sets only the list price (re-priced with the line's stored discount);</li>
+   *   <li>{@link #applyUnitPrice} — an update that changes only the net price: the discount
+   *       follows it, as {@code SL_Order_Amt} does (REST and batch; see the class javadoc for
+   *       MCP);</li>
+   *   <li>{@link #deriveAmountsOnUpdate(NeoContext)} — any other update that changes an amount
+   *       input, when neither re-fire above ran (they derive the amounts themselves);</li>
+   *   <li>{@link #deriveAmountsOnCreate(NeoContext)} — the gross amount of a new line.</li>
+   * </ol>
+   *
+   * @param ctx the pre-hook context; its request body is mutated in place
+   */
+  static void applyLineRules(NeoContext ctx) {
+    setStandardPriceOnCreate(ctx);
+    OrderLineCreateDiscount.derive(ctx);
+    // One lazy read of the stored line for the whole update: each step that needs it asks, the
+    // first one reads, and a request no step needs it for reads nothing.
+    StoredLine storedLine = new StoredLine(ctx);
+    dropZeroGrossOnUpdate(ctx);
+    if (storedLine.changesProduct()) {
+      // ETP-6107: the stored prices and tax belong to the previous product, so nothing is derived
+      // from them nor carried. The new product is priced from the order's price list, as a new
+      // line is (OrderLineProductChangePrice); its tax and unit come from the callout re-fire. Only
+      // the quantity is the line's own: without it the gross cannot be derived. On MCP the re-fire
+      // already ran, so the gross derived here is final; on REST lineGrossAmount is read-only, so
+      // this write is dropped and derived again after the re-fire.
+      OrderLineProductChangePrice.reprice(ctx);
+      storedLine.carryQuantityInto(ctx);
+      deriveAmountsOnUpdate(ctx, storedLine);
+      return;
+    }
+    // Judged on what the caller sent: the steps below write lineGrossAmount into the body, which
+    // changesAmountInput would then read as the caller's own gross.
+    boolean sentAmountInput = ctx != null && changesAmountInput(ctx.getRequestBody());
+    boolean repriced = applyDiscount(ctx, storedLine) || applyUnitPrice(ctx, storedLine);
+    if (!repriced) {
+      deriveAmountsOnUpdate(ctx, storedLine);
+    }
+    if (sentAmountInput || repriced) {
+      storedLine.carryAmountInputsInto(ctx);
+    }
+    deriveAmountsOnCreate(ctx);
+  }
+
+
+  /**
+   * ETP-6107: on an update, a {@code lineGrossAmount} of 0 in the body is the callout re-fire's,
+   * not the caller's. On MCP the re-fire runs before the pre-hook, and {@code SL_Order_Amt}
+   * publishes {@code grossUnitPrice × qty}, 0 on a net list, so a new tax or product left the line
+   * with a gross of 0 that the derivation below kept as sent. 0 is server-derived, as on create
+   * ({@link #dropStaleGrossAfterRefire}); the derivation computes it again (0 when quantity or
+   * price is 0). On REST the gross is read-only and never in the body here.
+   */
+  static void dropZeroGrossOnUpdate(NeoContext ctx) {
+    if (ctx == null || !isUpdate(ctx.getHttpMethod()) || ctx.getRequestBody() == null) {
+      return;
+    }
+    JSONObject body = ctx.getRequestBody();
+    if (body.has(FIELD_LINE_GROSS_AMOUNT) && isZero(body.opt(FIELD_LINE_GROSS_AMOUNT))) {
+      body.remove(FIELD_LINE_GROSS_AMOUNT);
+    }
+  }
+
+  /**
+   * Carries into a sparse update the amount inputs it does not send — quantity, price, gross price
+   * and tax — from the stored line (ETP-6012).
+   *
+   * <p>On REST {@code lineGrossAmount} is read-only, so {@code filterWriteRequest} drops the gross
+   * {@link #deriveAmountsOnUpdate(NeoContext)} wrote, and {@code NeoCrudHandler#executeUpdate}
+   * derives it again over the BODY alone. A public API {@code PATCH} that sends only quantity and
+   * discount has no {@code tax} there, so the gross was stored at a 0 % rate (the net, 67.5 instead
+   * of 81.68 at 21 %); one that sends only the quantity also lacks the price, and the gross was
+   * zeroed. The form never hit it: its inline edit sends the whole row. Writing the stored values
+   * back changes nothing in the line; it only lets that derivation see the line it saves.
+   *
+   * <p>Only when the patch changes an amount input
+   * ({@link OrderLineBodyRules#changesAmountInput}). In {@link #applyLineRules} it runs after the
+   * re-fires (their price is the body's and is kept), on what the caller sent. Total: never
+   * throws.
+   *
+   * @param ctx the pre-hook context; its request body is mutated in place
+   */
+  static void completeAmountInputsOnUpdate(NeoContext ctx) {
+    if (ctx == null) {
+      return;
+    }
+    StoredLine storedLine = new StoredLine(ctx);
+    // ETP-6107: the stored tax and prices belong to the previous product (see applyLineRules).
+    if (storedLine.changesProduct()) {
+      OrderLineProductChangePrice.reprice(ctx);
+      storedLine.carryQuantityInto(ctx);
+    } else if (changesAmountInput(ctx.getRequestBody())) {
+      storedLine.carryAmountInputsInto(ctx);
+    }
+  }
+
+  /**
+   * An update that sets {@code unitPrice} without a {@code discount} (CP-9 of ETP-5528): the
+   * discount follows the price, as {@code SL_Order_Amt} does when {@code inppriceactual} changes —
+   * {@code discount = (listPrice − unitPrice) / listPrice}. Before this, {@code etendo_update
+   * unitPrice:270} on a line at list 300, discount 20, qty 5 persisted price 270 and net 1350 but
+   * kept discount 20 and the stale gross 1452 (expected discount 10, gross 1633.50).
+   *
+   * <p>Re-fires the core callout for {@code unitPrice} rather than computing the discount here, so
+   * price adjustments and the currency's precision are applied by core. The caller's
+   * {@code unitPrice} is protected (every body key is), {@code standardPrice} and
+   * {@code baseGrossUnitPrice} are suppressed as in {@link #applyDiscount}, and the callout's
+   * input standard price is the new price ({@link #alignStandardPriceWithCurrentPrice}), so the
+   * {@code discount} it publishes, chained back into its own {@code inpdiscount} branch, finds
+   * nothing left to change. Amounts are then derived as on a discount update.
+   *
+   * <p><b>Not reached by a lone {@code unitPrice} on MCP any more.</b>
+   * {@code McpLinePriceInjector.applyAgentPriceOnUpdate} (ETP-5852, called by
+   * {@code McpToolRouter} before the pre-hook) rewrites it as the form's "Precio":
+   * {@code listPrice} = the sent value, {@code unitPrice} = it × (1 − the line's discount / 100).
+   * {@link OrderLineBodyRules#shouldDeriveDiscountFromPrice} then sees the price the list and
+   * discount already give and abstains, so the discount is kept and only the amounts are derived.
+   * What still reaches this rule is a REST {@code PATCH}/{@code PUT} or an {@code etendo_batch}
+   * update that sends {@code unitPrice} without {@code discount}. An update that sends only
+   * {@code listPrice} is {@link #applyDiscount}'s (CP-13).
+   *
+   * <p><b>The form never reaches it.</b> {@code unitPrice} is not a form input on either entity
+   * (decisions: {@code grid:false, form:false}); both UI line writes send it computed as
+   * {@code listPrice × (1 − discount / 100)} — see
+   * {@link OrderLineBodyRules#shouldDeriveDiscountFromPrice}, which is a no-op on exactly that
+   * value.
+   *
+   * <p>Total: never throws.
+   *
+   * @param ctx the pre-hook context; its request body is mutated in place
+   * @return {@code true} when the re-fire ran to the end
+   */
+  static boolean applyUnitPrice(NeoContext ctx) {
+    return applyUnitPrice(ctx, new StoredLine(ctx));
+  }
+
+  /** {@link #applyUnitPrice(NeoContext)} over the request's shared {@link StoredLine}. */
+  static boolean applyUnitPrice(NeoContext ctx, StoredLine storedLine) {
+    if (ctx == null || !NeoEndpointType.CRUD.equals(ctx.getEndpointType())
+        || !isUpdate(ctx.getHttpMethod())) {
+      return false;
+    }
+    JSONObject body = ctx.getRequestBody();
+    // Cheap pre-check before any read.
+    if (!hasValue(body, FIELD_UNIT_PRICE) || body.has(FIELD_DISCOUNT)
+        || sentExplicitGrossPrice(body)) {
+      return false;
+    }
+    Tab adTab = ctx.getAdTab();
+    if (adTab == null) {
+      return false;
+    }
+    try {
+      JSONObject formState = storedLine.get();
+      if (!shouldDeriveDiscountFromPrice(body, formState)) {
+        return false;
+      }
+      alignStandardPriceWithCurrentPrice(formState);
+      JSONObject before = new JSONObject(body.toString());
+      NeoDefaultsCascadeHelper.executeCalloutsForTriggerFields(ctx, adTab, formState, body,
+          Collections.singletonList(FIELD_UNIT_PRICE),
+          protectedFields(body, Collections.<String>emptySet(), true), SUPPRESSED_ON_REFIRE);
+      deriveAmountsOnUpdate(body, formState, before);
+      coerceDerivedValues(body, before);
+      return true;
+    } catch (Exception e) {
+      storedLine.discard();
+      log.warn("[ORDER-LINE-PRICE] Could not derive the discount from the price on {} {}: {}",
+          ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
+      return false;
+    }
+  }
+
+  /**
+   * An update that changes an amount input — {@code orderedQuantity}, {@code unitPrice},
+   * {@code grossUnitPrice} or {@code tax} — and that no re-fire handled (CP-7 of ETP-5528).
+   * {@code etendo_update orderedQuantity:6} on a line at list 300, discount 20 persisted net 1440
+   * (the {@code C_OrderLine} trigger derives it) but kept the previous {@code lineGrossAmount}
+   * 1161.60 instead of 1742.40: nothing on that path derived the gross.
+   *
+   * <p>Derives it with {@link #deriveAmountsOnUpdate(JSONObject, JSONObject, JSONObject)} over the
+   * stored line overlaid with the patch. Never over an amount the patch carries — a patch that
+   * already sends {@code lineGrossAmount} is not even read.
+   *
+   * <p><b>The form is unchanged.</b> On REST {@code lineGrossAmount} is read-only on both entities
+   * ({@code ETGO_SF_FIELD.IsReadOnly = Y}), so {@code filterWriteRequest} drops what this writes
+   * before the save, and {@code NeoCrudHandler#executeUpdate} derives it with
+   * {@code injectCommercialAmounts} exactly as before. The inline edit sends the whole row, its
+   * {@code lineGrossAmount} included, so it is not even read.
+   *
+   * <p>Total: never throws.
+   *
+   * @param ctx the pre-hook context; its request body is mutated in place
+   */
+  static void deriveAmountsOnUpdate(NeoContext ctx) {
+    deriveAmountsOnUpdate(ctx, new StoredLine(ctx));
+  }
+
+  /** {@link #deriveAmountsOnUpdate(NeoContext)} over the request's shared {@link StoredLine}. */
+  static void deriveAmountsOnUpdate(NeoContext ctx, StoredLine storedLine) {
+    if (ctx == null || !NeoEndpointType.CRUD.equals(ctx.getEndpointType())
+        || !isUpdate(ctx.getHttpMethod())) {
+      return;
+    }
+    JSONObject body = ctx.getRequestBody();
+    if (!changesAmountInput(body)) {
+      return;
+    }
+    try {
+      JSONObject formState = storedLine.get();
+      if (formState == null) {
+        return;
+      }
+      deriveAmountsOnUpdate(body, formState, new JSONObject(body.toString()));
+    } catch (Exception e) {
+      log.warn("[ORDER-LINE-AMOUNTS] Could not derive the line amounts on {} {}: {}",
           ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
     }
   }
@@ -306,47 +746,30 @@ final class OrderLineDiscountSupport {
   }
 
   /**
-   * The form's rule (see the class javadoc): the body carries a discount, no explicit gross price,
-   * and either no {@code unitPrice}, or a non-zero discount with {@code unitPrice} equal to the
-   * undiscounted {@code listPrice}. Amounts compare by value, scale-insensitive
-   * ({@code 18 == 18.00}).
-   *
-   * @param body      the write body
-   * @param listPrice the line's list price — the body's on a create, the stored line overlaid with
-   *                  the patch on an update
-   */
-  static boolean shouldApplyDiscount(JSONObject body, Object listPrice) {
-    if (!hasValue(body, FIELD_DISCOUNT) || sentExplicitGrossPrice(body)) {
-      return false;
-    }
-    if (!hasValue(body, FIELD_UNIT_PRICE)) {
-      return true;
-    }
-    return !isZero(body.opt(FIELD_DISCOUNT)) && sameAmount(body.opt(FIELD_UNIT_PRICE), listPrice);
-  }
-
-  /**
-   * A non-zero {@code grossUnitPrice} is a price the caller chose. A zero one is not: it is what a
-   * net price list carries ({@code NeoCommercialLinePolicy.normalizeOrderLineSelectorPriceMapping}
-   * zeroes it) and what the defaults pass injects.
-   */
-  static boolean sentExplicitGrossPrice(JSONObject body) {
-    return hasValue(body, FIELD_GROSS_UNIT_PRICE) && !isZero(body.opt(FIELD_GROSS_UNIT_PRICE));
-  }
-
-  /**
    * Keys the callout may not overwrite: everything in the body except the price the rule just
    * decided to re-derive — {@code unitPrice} (absent, or equal to the undiscounted list price), a
    * zero {@code grossUnitPrice} — and, on a create, the amounts judged server-derived by
    * {@link #serverDerivedAmounts}.
    */
   static Set<String> protectedFields(JSONObject body, Set<String> staleAmounts) {
+    return protectedFields(body, staleAmounts, false);
+  }
+
+  /**
+   * {@link #protectedFields(JSONObject, Set)}, keeping {@code unitPrice} protected when
+   * {@code keepUnitPrice} — the {@link #applyUnitPrice} re-fire, where the price is the caller's
+   * and only the discount and the amounts follow it.
+   */
+  static Set<String> protectedFields(JSONObject body, Set<String> staleAmounts,
+      boolean keepUnitPrice) {
     Set<String> fields = new HashSet<>();
     Iterator<String> keys = body.keys();
     while (keys.hasNext()) {
       fields.add(keys.next());
     }
-    fields.remove(FIELD_UNIT_PRICE);
+    if (!keepUnitPrice) {
+      fields.remove(FIELD_UNIT_PRICE);
+    }
     if (!sentExplicitGrossPrice(body)) {
       fields.remove(FIELD_GROSS_UNIT_PRICE);
     }
@@ -397,6 +820,109 @@ final class OrderLineDiscountSupport {
   }
 
   /**
+   * The stored line overlaid with the update patch ({@link #updateFormState}), read lazily and at
+   * most once per request — the update steps of {@link #applyLineRules} share it instead of each
+   * reading and serializing the line again (a side-panel save that sends {@code unitPrice} without
+   * a discount used to read it twice: {@link #applyUnitPrice} abstained, then
+   * {@link #deriveAmountsOnUpdate(NeoContext)} read it again).
+   *
+   * <p><b>Why sharing is safe.</b> The overlay is taken from the patch at read time; a step that
+   * abstains does so before touching the state or the body, and a step that re-fires and finishes
+   * ends the update steps ({@code repriced}). The only way a later step could see a state an
+   * earlier one changed is a step that fails after starting to change it, and that step
+   * {@link #discard}s it, so the next one reads afresh — as each step did on its own before.
+   */
+  static final class StoredLine {
+    private final String recordId;
+    private final JSONObject patch;
+    private boolean read;
+    private JSONObject formState;
+
+    StoredLine(NeoContext ctx) {
+      this.recordId = ctx != null ? ctx.getRecordId() : null;
+      this.patch = ctx != null ? ctx.getRequestBody() : null;
+    }
+
+    /** The overlay, reading the line on the first call only; {@code null} when it cannot be read. */
+    JSONObject get() throws JSONException {
+      if (!read) {
+        formState = patch == null ? null : updateFormState(recordId, patch);
+        read = true;
+      }
+      return formState;
+    }
+
+    /** Writes into an update's body the stored line's amount inputs it lacks. Never throws. */
+    void carryAmountInputsInto(NeoContext ctx) {
+      carryInto(ctx, AMOUNT_INPUTS);
+    }
+
+    /**
+     * Carries only the stored quantity (ETP-6107): on a product change the stored prices and tax
+     * are the previous product's, but the gross of the new one is derived over the quantity.
+     */
+    void carryQuantityInto(NeoContext ctx) {
+      carryInto(ctx, Collections.singletonList(FIELD_ORDERED_QTY));
+    }
+
+    private void carryInto(NeoContext ctx, List<String> inputs) {
+      if (ctx == null || !NeoEndpointType.CRUD.equals(ctx.getEndpointType())
+          || !isUpdate(ctx.getHttpMethod())) {
+        return;
+      }
+      JSONObject body = ctx.getRequestBody();
+      if (body == null) {
+        return;
+      }
+      try {
+        JSONObject stored = get();
+        if (stored == null) {
+          return;
+        }
+        // A new net price makes the stored gross price stale, and the gross derivation prefers it.
+        // Read before the loop: the loop itself carries the stored unitPrice into the body.
+        boolean sentUnitPrice = body.has(FIELD_UNIT_PRICE);
+        for (String input : inputs) {
+          boolean staleGrossPrice = sentUnitPrice && FIELD_GROSS_UNIT_PRICE.equals(input);
+          if (!staleGrossPrice && !body.has(input) && stored.has(input)
+              && !stored.isNull(input)) {
+            body.put(input, stored.get(input));
+          }
+        }
+      } catch (Exception e) {
+        log.warn("[ORDER-LINE-AMOUNTS] Could not complete the amount inputs on {} {}: {}",
+            ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
+      }
+    }
+
+    /**
+     * Whether an update sets a product other than the stored one. Read from the line itself:
+     * {@link #get} already overlays the patch, so it shows the new product.
+     */
+    boolean changesProduct() {
+      String sent = patch == null ? null : patch.optString(FIELD_PRODUCT, null);
+      if (StringUtils.isBlank(recordId) || StringUtils.isBlank(sent)) {
+        return false;
+      }
+      try {
+        OrderLine line = OBDal.getInstance().get(OrderLine.class, recordId);
+        return line != null
+            && (line.getProduct() == null || !sent.equals(line.getProduct().getId()));
+      } catch (Exception e) {
+        log.warn("[ORDER-LINE-PRICE] Could not read the stored product of {}: {}", recordId,
+            e.getMessage());
+        return false;
+      }
+    }
+
+    /** Drops the cached overlay, so the next {@link #get} reads the line again. */
+    void discard() {
+      read = false;
+      formState = null;
+    }
+  }
+
+  /**
    * On update the body is a patch, so the callout would read zeros for quantity, list price and
    * tax. It reads the stored line overlaid with the patch instead, in the same flat shape a read
    * returns (DAL property names, a foreign key as its id).
@@ -428,11 +954,41 @@ final class OrderLineDiscountSupport {
    *
    * <p>The view carries only those inputs, never the stored amounts: a stale non-zero
    * {@code lineGrossAmount} would otherwise read as a client-supplied one and be kept.
+   *
+   * <p>ETP-5703: rounds to the LINE's currency precision on its own, read from the order line's
+   * {@code currency} (the body's, else the stored line's in {@code formState}). Why here and not in
+   * the callers: the ETP-5528 update paths ({@code applyUnitPrice},
+   * {@code deriveAmountsOnUpdate(NeoContext, StoredLine)}) call this 3-argument overload and must
+   * get the right precision after a merge without any manual step. No currency (or a failed lookup)
+   * rounds to 2, with no DAL access when the id is absent; EUR/USD lines are unchanged.
    */
   static void deriveAmountsOnUpdate(JSONObject body, JSONObject formState, JSONObject sentBody)
       throws JSONException {
+    deriveAmountsOnUpdate(body, formState, sentBody,
+        NeoCurrencyPrecision.forCurrencyId(lineCurrencyId(body, formState)));
+  }
+
+  /** The line's currency id: the body's, else the stored line's; {@code null} when neither. */
+  static String lineCurrencyId(JSONObject body, JSONObject formState) {
+    for (JSONObject source : new JSONObject[] { body, formState }) {
+      if (source != null && source.has(FIELD_CURRENCY) && !source.isNull(FIELD_CURRENCY)) {
+        String id = source.optString(FIELD_CURRENCY, "").trim();
+        if (!id.isEmpty() && !"null".equals(id)) {
+          return id;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * {@link #deriveAmountsOnUpdate(JSONObject, JSONObject, JSONObject)} rounding to
+   * {@code amountScale} — the line currency's standard precision (ETP-5703).
+   */
+  static void deriveAmountsOnUpdate(JSONObject body, JSONObject formState, JSONObject sentBody,
+      IntSupplier amountScale) throws JSONException {
     JSONObject view = amountInputs(body, formState);
-    NeoCommercialLinePolicy.injectCommercialAmounts(view);
+    NeoCommercialLinePolicy.injectCommercialAmounts(view, amountScale);
     for (String out : AMOUNT_OUTPUTS) {
       if (view.has(out) && !sentBody.has(out)) {
         body.put(out, view.get(out));
@@ -491,7 +1047,8 @@ final class OrderLineDiscountSupport {
     }
     try {
       JSONObject view = amountInputs(body, null);
-      NeoCommercialLinePolicy.injectCommercialAmounts(view);
+      NeoCommercialLinePolicy.injectCommercialAmounts(view,
+          NeoCurrencyPrecision.forWrite(ctx.getAdTab(), body, null));
       if (!view.has(FIELD_LINE_GROSS_AMOUNT)) {
         return;
       }
@@ -547,10 +1104,6 @@ final class OrderLineDiscountSupport {
       String key = derivedKeys.next();
       body.put(key, derived.get(key));
     }
-  }
-
-  private static boolean hasValue(JSONObject body, String key) {
-    return body != null && body.has(key) && !body.isNull(key);
   }
 
   /** Scale-insensitive equality of two amounts; {@code false} when either is not a number. */

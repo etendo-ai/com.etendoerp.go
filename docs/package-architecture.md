@@ -11,16 +11,18 @@ This document records the package boundaries introduced during the `feature/ETP-
 | `com.etendoerp.go.attributes` | Configurable product attributes: value and definition rules, DAL event observers, the tenant write guard and the Product list filter/sort. | Entity-specific attribute logic stays here; shared NEO code only gets generic hooks such as `NeoHandler#listPage`. See `product-attributes.md`. |
 | `com.etendoerp.go.common` | Cross-surface servlet helpers such as CORS, JWT extraction, response writing, and protocol error adapters. | Keep generic HTTP/auth helpers here only when they are reusable across OAuth2, MCP, and NEO surfaces. |
 | `com.etendoerp.go.featureflags` | Backend feature-flag evaluation: the OpenFeature entry point, the provider backing it, and the vendor-neutral targeting context. | Application code must depend only on `GoFeatureFlags` and `FeatureFlagContext`; no OpenFeature type may leak outside this package. The provider is chosen in exactly one method (`GoFeatureFlags.createProvider()`) — keep provider-specific config, scheduling and failure handling inside the provider so a control-plane change stays a one-method swap. See `feature-flags-and-tenant-upgrade.md`. |
+| `com.etendoerp.go.llm` | Server-side calls to the LLM gateway (`llm.etendo.software`, LiteLLM). Today: `LlmDecider`, the Decisions API client (typed predicate/choice/score questions answered with probabilities). | Configuration and key resolution stay in `LlmConfig` (Copilot credentials, no settings of its own); callers never read the key or build HTTP requests themselves. No window-specific questions here — callers build `DecisionInput`/`DecisionQuestion`. See `llm-decisions.md`. |
 | `com.etendoerp.go.mcp` | MCP servlet, resource provider, tool registry, authorization checks, and tool routing. | MCP-specific protocol behavior belongs here; reusable access logic should delegate to `schemaforge.util`. |
 | `com.etendoerp.go.oauth2` | OAuth2 servlet plus extracted authorization-code, authorization-page, and client-policy helpers. | Do not add more flow logic to `OAuth2Servlet` when it can live in a flow-specific support or policy class. |
 | `com.etendoerp.go.onboarding` | Onboarding dataset import and sample-data packaging support. | Keep runtime dataset loading separate from NEO request routing. |
 | `com.etendoerp.go.payment` | Tenant commercial concerns: the onboarding paywall decision, payment-token validation, and the tenant plan marker. | The paywall decision must stay a standalone testable unit, never inline servlet code — it is an authoritative permission check. Swapping `MockPaymentService` for a real gateway must not require touching the paywall or the plan marker. |
 | `com.etendoerp.go.rest` | REST/JWT compatibility endpoints outside the NEO servlet. | Keep protocol adapters in `common` if they are shared. |
+| `com.etendoerp.go.signup` | The signup API (`/sws/go/signup/v1`, ETP-5847): its servlet, request validation, published options and API-key check. | A versioned contract for server callers: keep it in its own servlet, never add routes to `EtendoGoJwtServlet` for it. Account rules and the background provisioning live in `rest.SignupAccountService` / `rest.AccountRegistrationService`; this package only adapts them to HTTP. See `signup-api.md`. |
 | `com.etendoerp.go.schemaforge.email` | Transactional email framework, provider adapter boundary, contract SPI, DTOs, safety controls, and shared contract base classes. | Keep this package implementation-agnostic. New document families must not add document-specific branches or methods to shared framework resolvers. |
 | `com.etendoerp.go.schemaforge.email.contracts` | Built-in transactional email contract implementations and their DAL-backed record resolvers. | Add built-in contracts here through `EmailContractProvider`; each document family injects its own `EmailDocumentRecordResolver`. Future module-owned implementations may live in their own packages as long as they implement the SPI. |
 | `com.etendoerp.go.schemaforge` | NEO Headless HTTP routing, CRUD/process/report/callout/defaults orchestration, selector execution, and window-specific handlers. | Generic orchestration stays here; reusable low-level helpers should move to `schemaforge.util`; selector metadata and policies must stay in selector subpackages. |
 | `com.etendoerp.go.schemaforge.data` | Generated DAL entities for `ETGO_SF_*` tables. | Do not add hand-written business logic to generated entity classes. |
-| `com.etendoerp.go.schemaforge.util` | Shared NEO helpers, especially access and action utility code. | Utilities here must not become window-specific behavior. |
+| `com.etendoerp.go.schemaforge.util` | Shared NEO helpers, especially access and action utility code (e.g. `PostingAccountGuard`, the write-side posting-account rule the accounting customizations call). | Utilities here must not become window-specific behavior. |
 | `com.etendoerp.go.schemaforge.webhooks` | Schema Forge metadata management webhooks. | Keep webhook DTO/parsing behavior local to webhook handlers unless reused by runtime NEO endpoints. |
 
 ## Selector package split
@@ -31,7 +33,7 @@ Selector code is intentionally split by responsibility. `NeoSelectorService` rem
 |---|---|---|
 | `com.etendoerp.go.schemaforge` selector execution | Request orchestration, selector query execution, response shaping, and legacy package-private execution helpers. | `NeoSelectorService`, `SelectorQueryBuilder`, `SelectorQueryExecutor`, `ComboReferenceSelectorExecutor`, `ListReferenceSelectorExecutor`, `SelectorAuxResolver`, `NeoSelectorExecutionHelper`, `SelectorResponseSupport` |
 | `com.etendoerp.go.schemaforge.selector.meta` | AD/OBUISEL metadata discovery and normalized selector descriptors. This package should not perform query execution. | `SelectorMeta`, `RichFieldMeta`, `AuxFieldMeta`, `ObuiselFieldLists`, `SelectorContextResolver`, `SelectorDescriptorBuilder`, `SelectorDescriptorResolver` |
-| `com.etendoerp.go.schemaforge.selector.policy` | Selector-specific policy SPI, policy registry, reference overrides, context-derived filters, virtual-column policies, and response enrichments. | `SelectorContextPolicy`, `SelectorEnrichmentPolicy`, `SelectorPolicyRegistry`, `NeoSelectorPolicy`, `ContextParamSelectorPolicy`, `ProductPriceSelectorPolicy`, `ReferenceOverrideSelectorPolicy`, `AddressVirtualSelectorPolicy`, `PostingAccountCombinationSelectorPolicy` |
+| `com.etendoerp.go.schemaforge.selector.policy` | Selector-specific policy SPI, policy registry, reference overrides, context-derived filters, virtual-column policies, and response enrichments. | `SelectorContextPolicy`, `SelectorEnrichmentPolicy`, `SelectorSearchPolicy`, `SelectorPolicyRegistry`, `NeoSelectorPolicy`, `ContextParamSelectorPolicy`, `ProductPriceSelectorPolicy`, `ReferenceOverrideSelectorPolicy`, `AddressVirtualSelectorPolicy`, `PostingAccountCombinationSelectorPolicy` |
 
 ### Selector call flow
 
@@ -42,6 +44,7 @@ NeoServlet
       -> SelectorContextResolver (validated context params)
       -> NeoSelectorPolicy / SelectorPolicyRegistry
           -> SelectorContextPolicy implementations (extra HQL filters)
+          -> SelectorSearchPolicy implementations (ids OR'ed into the search, simple selectors only)
       -> SelectorQueryExecutor or reference-specific executor
       -> SelectorResponseSupport
       -> SelectorEnrichmentPolicy implementations (post-query response enrichment)
@@ -52,7 +55,7 @@ NeoServlet
 When adding selector behavior:
 
 1. Metadata shape changes go in `selector.meta`.
-2. Entity-specific filters or enrichments go behind `SelectorContextPolicy` or `SelectorEnrichmentPolicy` in `selector.policy`.
+2. Entity-specific filters, enrichments or search matches go behind `SelectorContextPolicy`, `SelectorEnrichmentPolicy` or `SelectorSearchPolicy` in `selector.policy`. A search policy returns the ids a term matches beyond the display column (e.g. a tax by the rate its picker shows, ETP-5948); they are OR'ed into the search predicate inside every other filter.
 3. Query execution changes stay in the execution classes under `schemaforge` unless they can be fully isolated without expanding public surface area.
 4. Do not add window-specific branches to `NeoSelectorService`; use a policy or a `NeoHandler` where the behavior is tied to one window/entity.
 
@@ -69,6 +72,7 @@ The current execution classes remain in `com.etendoerp.go.schemaforge` to avoid 
 | `OAuth2AuthorizationCodeSupport` | Authorization-code payload construction and JWT-backed user context extraction. |
 | `OAuth2ClientPolicy` | Client policy validation that does not require servlet state, including redirect URI safety/registration and scope validation. |
 | `OAuth2Utils` | Token, secret, and hashing helpers. |
+| `PublicApiKeyStore` | Persistence and role checks of the self-service API key lifecycle: the key through DAL, its tokens through SQL. |
 | `OAuth2Filter` | Servlet filter integration for OAuth2-protected requests. |
 
 New OAuth2 validation rules should prefer `OAuth2ClientPolicy` when they are pure policy decisions. Endpoint parsing/rendering should prefer a support class instead of increasing `OAuth2Servlet` method count or cognitive complexity.
@@ -85,10 +89,12 @@ client contract:
 | `POST /oauth2/api-keys/{id}/rotate` | Replace the hash and return a plaintext secret once; revoke existing tokens |
 | `POST /oauth2/api-keys/{id}/revoke-tokens` | Idempotently revoke active tokens without returning credential data |
 
-`OAuth2Servlet` derives `client`, `organization`, `user`, and `role` from the authenticated JWT and
-validates the active role through DAL entities before any operation. Persistence and ownership
-queries use the generated `OAuth2Client`/`OAuth2Token` entities through `OBDal`; callers cannot
-submit AD identity or internal scope IDs. The only accepted capabilities are
+`OAuth2Servlet` derives `client`, `organization`, `user`, and `role` from the authenticated session
+and validates the active role through DAL entities before any operation (`PublicApiKeyStore`).
+The key and its ownership queries use the generated `OAuth2Client` entity through `OBDal`. Its
+tokens are revoked and deleted by SQL: they are inserted with the tenant organization on the
+System-level `ETGO_OAUTH2_TOKEN`, which the DAL refuses to flush (ETP-5781). Callers cannot submit
+AD identity or internal scope IDs. The only accepted capabilities are
 `public-api:read`, `public-api:write`, and `public-api:process`, mapped server-side to the internal
 OAuth scopes after checking the active role's access. Public credentials also carry the private
 server-managed `neo:public-api-key` scope marker, keeping them separate from legacy administrative
@@ -98,7 +104,8 @@ from a private owner-organization scope marker and owner predicates. OAuth2 toke
 resolution derives the operational client from the token organization.
 
 The active-key limit is the named `PublicApiKeyPolicy.MAX_ACTIVE_KEYS_PER_OWNER` constant (10),
-and active names are unique case-insensitively per user/tenant/organization. Secrets are hashed at
+and active names are unique case-insensitively per user/tenant/organization; both rules also apply
+when a key is reactivated. Secrets are hashed at
 rest, never included in list/update/error/audit payloads, and are returned only by create or rotate.
 Opaque `client_credentials` tokens are accepted by NeoServlet through the existing
 `OAuth2Filter.validateToken` fallback; a healthy local deployment is still required for an
@@ -157,6 +164,7 @@ New validity-related policy belongs with these constants and `normalizeValidityS
 - `--all-issues` produces full-project reports;
 - `--allow-dirty` is an explicit exploratory escape hatch, not the canonical path;
 - PR-only reports combine `git diff "$BASE_REF"...HEAD` with Sonar `inNewCodePeriod=true` so local reports match the Cloud PR view more closely.
+- with `--base-ref origin/<name>`, `scripts/sonar-base-branch.sh` first makes the local `<name>` match `origin/<name>`, because Sonar gets the base as a bare name and reads the local branch before origin's (ETP-6067): it fast-forwards a branch that is only behind, and stops the run on one that is checked out or has commits of its own.
 
 Generated reports include both full-project and PR/new-code views:
 

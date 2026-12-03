@@ -73,6 +73,19 @@ public class SelectorContextParamsTest {
   }
 
   @Test
+  public void testBuildSelectorContextParamsMapsFinancialAccount() throws Exception {
+    // ETP-5850: the remittance type selector reads the account the form holds
+    for (String key : new String[] { "financialAccount", "FIN_Financial_Account_ID" }) {
+      JSONObject args = new JSONObject();
+      args.put(McpConstants.PARAM_RECORD_CONTEXT, new JSONObject().put(key, "ACC-001"));
+
+      Map<String, String> result = McpSelectorContextHelper.buildSelectorContextParams(args, null);
+
+      assertEquals(key, "ACC-001", result.get("FIN_Financial_Account_ID"));
+    }
+  }
+
+  @Test
   public void testBuildSelectorContextParamsMapsPriceList() throws Exception {
     JSONObject args = new JSONObject();
     JSONObject recordContext = new JSONObject();
@@ -196,6 +209,27 @@ public class SelectorContextParamsTest {
   }
 
   // ── buildSelectorContextParams — isSOTrx derivation from Tab ──────────
+
+  /**
+   * ETP-5852 (M-57): a payment's direction reaches core's rule (@Isreceipt@, spelled that way):
+   * from the record when sent, else from the window — payments out are the purchase side.
+   */
+  @Test
+  public void testPaymentDirectionReachesTheRule() throws Exception {
+    Tab purchaseTab = Mockito.mock(Tab.class);
+    Window purchaseWindow = Mockito.mock(Window.class);
+    when(purchaseTab.getWindow()).thenReturn(purchaseWindow);
+    when(purchaseWindow.isSalesTransaction()).thenReturn(false);
+
+    Map<String, String> derived =
+        McpSelectorContextHelper.buildSelectorContextParams(new JSONObject(), purchaseTab);
+    assertEquals("N", derived.get("Isreceipt"));
+    assertEquals("N", derived.get("IsReceipt"));
+
+    JSONObject args = new JSONObject().put("recordContext", new JSONObject().put("receipt", true));
+    Map<String, String> sent = McpSelectorContextHelper.buildSelectorContextParams(args, purchaseTab);
+    assertEquals("the record's own direction wins", "Y", sent.get("Isreceipt"));
+  }
 
   @Test
   public void testBuildSelectorContextParamsDerivesIsSOTrxFromSalesTab() throws Exception {

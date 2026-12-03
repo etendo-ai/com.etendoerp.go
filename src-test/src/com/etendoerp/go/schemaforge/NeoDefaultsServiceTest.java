@@ -52,6 +52,7 @@ import java.util.Set;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.junit.After;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.base.model.Entity;
@@ -94,6 +95,18 @@ import com.etendoerp.sequences.SequenceUtils;
  */
 public class NeoDefaultsServiceTest {
 
+  /**
+   * ETP-5953: without a DAL, {@code OBContext.setAdminMode()} pushes onto its thread-local stack
+   * and only then throws (no session factory), so the production {@code try/finally} that would
+   * restore it is never entered. The production code is balanced; the push leaks only here, and a
+   * later DB-backed class in the same worker running as a non-admin user then fails OBBaseTest's
+   * admin-mode check (NeoReferenceOwnershipIntegrationTest in the merge-block cut).
+   */
+  @After
+  public void clearAdminModeLeakedWithoutDal() {
+    OBContext.clearAdminModeStack();
+  }
+
   // ── Helpers ──────────────────────────────────────────────────────────────────
 
   private static void assertAmountEquals(double expected, double actual) {
@@ -132,6 +145,11 @@ public class NeoDefaultsServiceTest {
     when(col.isKeyColumn()).thenReturn(isKey);
     when(col.isActive()).thenReturn(isActive);
     return col;
+  }
+
+  /** A defaults request for {@code column} with no parent, session or window context. */
+  private static NeoDefaultsService.FieldDefaultRequest fieldRequest(Column column) {
+    return new NeoDefaultsService.FieldDefaultRequest(column, null, null, null, null, null);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1112,7 +1130,7 @@ public class NeoDefaultsServiceTest {
       assertEquals(200, response.getHttpStatus());
       // Verify cascade was called
       cascadeMock.verify(() -> NeoDefaultsCascadeHelper.executeCalloutCascade(
-          eq(ctx), eq(adTab), any(JSONObject.class), any(Set.class)));
+          eq(ctx), eq(adTab), any(JSONObject.class), any(Set.class), any(Set.class)));
       // Verify DocTypeResolver reapply was called
       docTypeMock.verify(() -> DocTypeResolver.reapplyDocTypeFromTabFilter(
           any(JSONObject.class), eq(adTab), eq(ctx)));
@@ -3041,8 +3059,8 @@ public class NeoDefaultsServiceTest {
     // When resolved is non-null it must be returned verbatim, without touching the selector.
     try (MockedStatic<NeoSelectorService> selectorMock = mockStatic(NeoSelectorService.class)) {
       Object result = invokePrivate("resolveOrFirstComboOption",
-          new Class<?>[]{ NeoContext.class, Column.class, Object.class },
-          ctx, column, "ALREADY-RESOLVED");
+          new Class<?>[]{ NeoContext.class, Column.class, Object.class, String.class },
+          ctx, column, "ALREADY-RESOLVED", null);
 
       assertEquals("ALREADY-RESOLVED", result);
       selectorMock.verify(() -> NeoSelectorService.getBaseReferenceId(any(Column.class)),
@@ -3076,8 +3094,8 @@ public class NeoDefaultsServiceTest {
           .thenReturn(selectorResp);
 
       Object result = invokePrivate("resolveOrFirstComboOption",
-          new Class<?>[]{ NeoContext.class, Column.class, Object.class },
-          ctx, column, null);
+          new Class<?>[]{ NeoContext.class, Column.class, Object.class, String.class },
+          ctx, column, null, null);
 
       assertEquals("FIRST-OPTION-ID", result);
     }
@@ -3817,14 +3835,112 @@ public class NeoDefaultsServiceTest {
       parentMock.when(() -> NeoParentValuesLoader.load(adTab, null))
           .thenReturn(java.util.Collections.emptyMap());
 
+      cascadeMock.when(() -> NeoDefaultsCascadeHelper.injectSafeTypeDefault(
+          eq(body), eq("processingStatus"), eq(flagCol))).thenAnswer(inv -> {
+            body.put("processingStatus", "N");
+            return null;
+          });
+
       NeoMandatoryDefaultsService.injectMandatoryDefaults(body, adTab, ctx);
 
       // The mandatory column must reach the safe-type fallback — proving the !mandatory gate
       // does NOT short-circuit mandatory columns (NOT NULL parity preserved).
       cascadeMock.verify(() -> NeoDefaultsCascadeHelper.injectSafeTypeDefault(
           eq(body), eq("processingStatus"), eq(flagCol)));
+      // ETP-5669: and the placeholder is recorded, so the create's cascade may refine it.
+      assertTrue(ctx.getFallbackDefaults().contains("processingStatus"));
     }
   }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testInjectMandatoryDefaultsRecordsAFirstComboPickAsAFallback() {
+    JSONObject body = new JSONObject();
+    Tab adTab = mock(Tab.class);
+    Table table = mock(Table.class);
+    OBContext obContext = mock(OBContext.class);
+    SFEntity sfEntity = mock(SFEntity.class);
+    Entity dalEntity = mock(Entity.class);
+    VariablesSecureApp vars = mock(VariablesSecureApp.class);
+    OBDal obDal = mock(OBDal.class);
+
+    // Mandatory non-FK column with no AD default, no session, no parent value. Passes 1-3
+    // fail; because it IS mandatory, execution must continue past the !mandatory gate and
+    // reach the NOT-NULL fallbacks (combo lookup, then injectSafeTypeDefault).
+    Column flagCol = mock(Column.class);
+    when(flagCol.getDBColumnName()).thenReturn("ProcessingStatus");
+    when(flagCol.isMandatory()).thenReturn(true);
+    when(flagCol.isActive()).thenReturn(true);
+    when(flagCol.isKeyColumn()).thenReturn(false);
+    when(flagCol.getDefaultValue()).thenReturn(null);
+    when(flagCol.isLinkToParentColumn()).thenReturn(false);
+    when(flagCol.isUseAutomaticSequence()).thenReturn(false);
+
+    Property flagProp = mock(Property.class);
+    when(flagProp.getName()).thenReturn("processingStatus");
+    when(flagProp.isAuditInfo()).thenReturn(false);
+    when(dalEntity.getPropertyByColumnName("ProcessingStatus")).thenReturn(flagProp);
+
+    when(adTab.getTable()).thenReturn(table);
+    when(table.getId()).thenReturn("TABLE-FLAG");
+    when(table.getADColumnList()).thenReturn(Collections.singletonList(flagCol));
+
+    when(vars.getSessionValue(anyString())).thenReturn("");
+
+    OBCriteria<SFField> sfFieldCriteria = mock(OBCriteria.class);
+    when(sfFieldCriteria.add(any())).thenReturn(sfFieldCriteria);
+    when(sfFieldCriteria.list()).thenReturn(Collections.emptyList());
+    when(obDal.createCriteria(SFField.class)).thenReturn(sfFieldCriteria);
+    when(sfEntity.getId()).thenReturn("entity-flag");
+
+    NeoContext ctx = NeoContext.builder()
+        .sfEntity(sfEntity)
+        .obContext(obContext)
+        .build();
+
+    try (MockedStatic<ModelProvider> modelMock = mockStatic(ModelProvider.class);
+         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+         MockedStatic<NeoCalloutService> calloutMock = mockStatic(NeoCalloutService.class);
+         MockedStatic<NeoDefaultsCascadeHelper> cascadeMock =
+             mockStatic(NeoDefaultsCascadeHelper.class);
+         MockedStatic<Utility> utilityMock = mockStatic(Utility.class);
+         MockedStatic<DocTypeResolver> docTypeMock = mockStatic(DocTypeResolver.class);
+         MockedStatic<NeoSelectorService> selectorMock = mockStatic(NeoSelectorService.class);
+         MockedStatic<NeoParentValuesLoader> parentMock =
+             mockStatic(NeoParentValuesLoader.class);
+         MockedStatic<NeoDefaultsService> defaultsMock =
+             mockStatic(NeoDefaultsService.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      // ETP-5669: the first-combo branch fills the key (GL_Journal.C_Period_ID's case).
+      defaultsMock.when(() -> NeoDefaultsService.resolveFirstComboOption(eq(flagCol), any(), any()))
+          .thenReturn("FIRST-ROW");
+      defaultsMock.when(() -> NeoDefaultsService.tryInjectIdentifier(any(), any(), anyString(),
+          anyString())).thenAnswer(inv -> null);
+      ModelProvider mp = mock(ModelProvider.class);
+      modelMock.when(ModelProvider::getInstance).thenReturn(mp);
+      when(mp.getEntityByTableId("TABLE-FLAG")).thenReturn(dalEntity);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      obContextMock.when(() -> OBContext.setAdminMode(true)).thenAnswer(inv -> null);
+      obContextMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      calloutMock.when(() -> NeoCalloutService.buildVars(obContext, adTab)).thenReturn(vars);
+      utilityMock.when(() -> Utility.getPreference(eq(vars), eq("ProcessingStatus"), anyString()))
+          .thenReturn(null);
+      docTypeMock.when(() -> DocTypeResolver.resolveDefaultDocTypeId(eq(flagCol), any()))
+          .thenReturn(null);
+      // Combo first-pick (pass 4) returns no combo reference, so pass 5 (safe-type) must run.
+      selectorMock.when(() -> NeoSelectorService.getBaseReferenceId(flagCol)).thenReturn("10");
+      parentMock.when(() -> NeoParentValuesLoader.load(adTab, null))
+          .thenReturn(java.util.Collections.emptyMap());
+
+      NeoMandatoryDefaultsService.injectMandatoryDefaults(body, adTab, ctx);
+
+      assertEquals("FIRST-ROW", body.optString("processingStatus"));
+      cascadeMock.verify(() -> NeoDefaultsCascadeHelper.injectSafeTypeDefault(any(), anyString(),
+          any()), never());
+      assertTrue(ctx.getFallbackDefaults().contains("processingStatus"));
+    }
+  }
+
 
   // ═══════════════════════════════════════════════════════════════════════════
   // injectMandatoryDefaults — a business partner created without IsProspect gets
@@ -5723,7 +5839,7 @@ public class NeoDefaultsServiceTest {
 
       try (MockedStatic<NeoSelectorService> selectorMock = mockStatic(NeoSelectorService.class)) {
         Object result = invokePrivate("resolveFirstComboOption",
-            new Class<?>[]{ Column.class, NeoContext.class }, adColumn, null);
+            new Class<?>[]{ Column.class, NeoContext.class, String.class }, adColumn, null, null);
 
         assertNull("resolveFirstComboOption must refuse to resolve a value for the excluded "
             + "column " + columnName + " — the primitive itself is now the guard, not a "
@@ -5763,11 +5879,133 @@ public class NeoDefaultsServiceTest {
           .thenReturn(selectorResp);
 
       Object result = invokePrivate("resolveFirstComboOption",
-          new Class<?>[]{ Column.class, NeoContext.class }, column, null);
+          new Class<?>[]{ Column.class, NeoContext.class, String.class }, column, null, null);
 
       assertEquals("A non-excluded column must still resolve via the normal combo "
           + "first-option mechanism — the guard must not weaken it for everyone else",
           "FIRST-OPTION-ID", result);
+    }
+  }
+
+  // ETP-5745 CP-17 note: applyDefaultWithComboFallback is now also gated on the column being
+  // mandatory, mirroring the identical gate the tryInjectFirstFromLookup method of
+  // NeoMandatoryDefaultsService already applies on the CREATE path from ETP-4274. The /defaults
+  // bootstrap path never had that gate, so an optional List-reference column with no declared
+  // default and no AD_Ref_List row flagged as the default fell through to whichever row sorts
+  // first. List references order by their sequence number, and a reference whose rows were never
+  // given one falls back to the AD_Ref_List row id, which is an arbitrary ordering. That was the
+  // root cause of the ghost default picking up the fourth rectification reason for SII's own
+  // motivo field during the ETP-5745 investigation: that field is nullable since its check
+  // constraint only requires it conditionally, and its AD_Ref_List rows all had an empty sequence
+  // number, so picking the first row by id landed on that fourth reason purely by accident.
+
+  @Test
+  public void testApplyDefaultWithComboFallbackSkipsForOptionalColumnWithNoResolvedValue()
+      throws Exception {
+    SFField sfField = mock(SFField.class);
+    when(sfField.isReadOnly()).thenReturn(false);
+    Column adColumn = mockColumn("EM_Aeatsii_Motivo_Rectif", false, false, true);
+    // Regression fix: the mandatory gate is now scoped to List-reference columns (AD_Reference_ID =
+    // "17") only — this field's real-world reference IS a List (a fixed set of rectification
+    // reason codes), so it must stay excluded as an optional column.
+    Reference reference = mock(Reference.class);
+    when(reference.getId()).thenReturn("17");
+    when(adColumn.getReference()).thenReturn(reference);
+    Entity dalEntity = mock(Entity.class);
+    JSONObject defaults = new JSONObject();
+
+    try (MockedStatic<NeoSelectorService> selectorMock = mockStatic(NeoSelectorService.class)) {
+      invokePrivate("applyDefaultWithComboFallback",
+          new Class<?>[]{ NeoDefaultsService.FieldDefaultRequest.class, SFField.class, Object.class,
+              JSONObject.class, String.class, Entity.class },
+          fieldRequest(adColumn), sfField, null, defaults, "aeatsiiMotivoRectif", dalEntity);
+
+      assertFalse("an OPTIONAL List-reference column with no genuine default must stay absent "
+              + "from /defaults — never an arbitrarily-ordered 'first' AD_Ref_List row",
+          defaults.has("aeatsiiMotivoRectif"));
+      // Proves the short-circuit happens BEFORE resolveFirstComboOption's own selector query —
+      // not merely that the selector happened to answer empty.
+      selectorMock.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  public void testApplyDefaultWithComboFallbackStillAppliesForOptionalTableReferenceColumn()
+      throws Exception {
+    // Regression repro: ETP-5745's mandatory gate over-applied to TABLE/TABLEDIR
+    // reference combos too, which broke sales-order/sales-quotation defaults for
+    // FIN_Paymentmethod_ID (ISMANDATORY = 'N') — the field came back absent from /defaults
+    // whenever the third-party callout had nothing to fill it with, and the order/quotation
+    // later failed to complete with APRM_PAYMENTMETHOD_MISSING. A non-mandatory TABLE-reference
+    // column must still receive the first-option fallback, exactly as it did before ETP-5745.
+    SFField sfField = mock(SFField.class);
+    when(sfField.isReadOnly()).thenReturn(false);
+    Column adColumn = mockColumn("FIN_Paymentmethod_ID", false, false, true);
+    Reference reference = mock(Reference.class);
+    when(reference.getId()).thenReturn(NeoSelectorService.REF_TABLE);
+    when(adColumn.getReference()).thenReturn(reference);
+    Entity dalEntity = mock(Entity.class);
+    JSONObject defaults = new JSONObject();
+
+    JSONObject item = new JSONObject();
+    item.put("id", "FIRST-PAYMENTMETHOD-ID");
+    JSONArray items = new JSONArray();
+    items.put(item);
+    JSONObject selectorBody = new JSONObject();
+    selectorBody.put("items", items);
+    NeoResponse selectorResp = NeoResponse.ok(selectorBody);
+
+    try (MockedStatic<NeoSelectorService> selectorMock = mockStatic(NeoSelectorService.class)) {
+      selectorMock.when(() -> NeoSelectorService.getBaseReferenceId(adColumn))
+          .thenReturn(NeoSelectorService.REF_TABLE);
+      selectorMock.when(() -> NeoSelectorService.hasObuiselSelector(adColumn)).thenReturn(false);
+      selectorMock.when(() -> NeoSelectorService.querySelectorByColumn(
+          eq(adColumn), eq("FIN_Paymentmethod_ID"), eq(null), eq(1), eq(0), any()))
+          .thenReturn(selectorResp);
+
+      invokePrivate("applyDefaultWithComboFallback",
+          new Class<?>[]{ NeoDefaultsService.FieldDefaultRequest.class, SFField.class, Object.class,
+              JSONObject.class, String.class, Entity.class },
+          fieldRequest(adColumn), sfField, null, defaults, "paymentMethod", dalEntity);
+
+      assertEquals("an OPTIONAL TABLE-reference column must still fall back to the first combo "
+              + "option — the mandatory gate only applies to List-reference columns",
+          "FIRST-PAYMENTMETHOD-ID", defaults.getString("paymentMethod"));
+    }
+  }
+
+  @Test
+  public void testApplyDefaultWithComboFallbackStillAppliesForMandatoryColumnWithNoResolvedValue()
+      throws Exception {
+    SFField sfField = mock(SFField.class);
+    when(sfField.isReadOnly()).thenReturn(false);
+    Column adColumn = mockColumn("C_DocType_ID", true, false, true);
+    Entity dalEntity = mock(Entity.class);
+    JSONObject defaults = new JSONObject();
+
+    JSONObject item = new JSONObject();
+    item.put("id", "FIRST-DOCTYPE-ID");
+    JSONArray items = new JSONArray();
+    items.put(item);
+    JSONObject selectorBody = new JSONObject();
+    selectorBody.put("items", items);
+    NeoResponse selectorResp = NeoResponse.ok(selectorBody);
+
+    try (MockedStatic<NeoSelectorService> selectorMock = mockStatic(NeoSelectorService.class)) {
+      selectorMock.when(() -> NeoSelectorService.getBaseReferenceId(adColumn)).thenReturn("17");
+      selectorMock.when(() -> NeoSelectorService.hasObuiselSelector(adColumn)).thenReturn(false);
+      selectorMock.when(() -> NeoSelectorService.querySelectorByColumn(
+          eq(adColumn), eq("C_DocType_ID"), eq(null), eq(1), eq(0), any()))
+          .thenReturn(selectorResp);
+
+      invokePrivate("applyDefaultWithComboFallback",
+          new Class<?>[]{ NeoDefaultsService.FieldDefaultRequest.class, SFField.class, Object.class,
+              JSONObject.class, String.class, Entity.class },
+          fieldRequest(adColumn), sfField, null, defaults, "transactionDocument", dalEntity);
+
+      assertEquals("a MANDATORY (NOT NULL) column with no genuine default must still fall back "
+              + "to the first combo option, to avoid a NOT NULL violation on save",
+          "FIRST-DOCTYPE-ID", defaults.getString("transactionDocument"));
     }
   }
 

@@ -45,7 +45,6 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBDateUtils;
 import org.openbravo.erpCommon.utility.OBError;
-import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
@@ -168,12 +167,18 @@ public final class PaymentRegistrationService {
           "Financial account not found");
     }
 
+    // ETP-6247: a partly or fully remitted installment takes no more than its payable part.
+    NeoResponse remittanceError = InvoiceRemittance.installmentRefusal(schedule, amount, null);
+    if (remittanceError != null) {
+      return remittanceError;
+    }
+
     try {
       FIN_Payment payment = registerPaymentCore(invoice, schedule, amount, paymentDate, account,
           isReceipt);
       return builtPaymentResponse(payment);
     } catch (OBException e) {
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e);
     }
   }
 
@@ -467,6 +472,7 @@ public final class PaymentRegistrationService {
     if (!Boolean.TRUE.equals(p.isProcessed())) {
       item.put("creditSourcesUsed", PaymentInvoiceApplications.creditSourcesUsedByPayment(p));
     }
+    InvoiceRemittance.putRemittance(item, p);
     return item;
   }
 
@@ -643,6 +649,17 @@ public final class PaymentRegistrationService {
         scheduleId);
     if (writeoffLimitError != null) {
       return writeoffLimitError;
+    }
+    // ETP-6247: part of the installment may sit in a confirmed remittance. Funds over what is still
+    // payable would become credit and the remittance would collect them again, so refuse before
+    // anything is written (a PIS transfer included). Same known gap as the write-off guard above
+    // for the deferred replay.
+    NeoResponse remittanceError = InvoiceRemittance.installmentRefusal(
+        PaymentOwnership.scheduleOf(scheduleId, invoice),
+        cash.add(PaymentCreditConsumer.requestedFunding(body.optJSONArray("creditSources"))),
+        body.optString(KEY_PAYMENT_ID, null));
+    if (remittanceError != null) {
+      return remittanceError;
     }
 
     Organization org = invoice.getOrganization();
@@ -1040,7 +1057,7 @@ public final class PaymentRegistrationService {
 
       if (!FIN_Utility.isPeriodOpen(invoice.getClient().getId(), docBaseType,
           invoice.getOrganization().getId(), strDate)) {
-        throw new OBException(OBMessageUtils.messageBD("PeriodNotAvailable"));
+        throw new MessageKeyedException("PeriodNotAvailable");
       }
     } catch (OBException e) {
       throw e;

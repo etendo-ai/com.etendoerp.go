@@ -16,10 +16,13 @@
  */
 package com.etendoerp.go.schemaforge.selector.policy;
 
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.apache.commons.lang3.StringUtils;
 import org.openbravo.model.ad.datamodel.Column;
 
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -33,12 +36,39 @@ public final class NeoSelectorPolicy {
   private static final SelectorPolicyRegistry REGISTRY = new SelectorPolicyRegistry(
       List.of(new ContextParamSelectorPolicy(), new FinancialAccountPaymentMethodSelectorPolicy(),
           new CurrencyIsoAllowlistSelectorPolicy(), new GoodsMovementProductSelectorPolicy(),
-          new ProductCategorySystemFlagSelectorPolicy(), new PostingAccountCombinationSelectorPolicy()),
+          new ProductCategorySystemFlagSelectorPolicy(), new SupportUserSelectorPolicy(),
+          new PostingAccountCombinationSelectorPolicy()),
       List.of(new ProductPriceSelectorPolicy(), new InventoryProductSelectorPolicy(),
           new InvoiceLineTaxSifSelectorPolicy(), new ProductSystemCategorySelectorPolicy()));
 
 
+  private static final List<SelectorSearchPolicy> SEARCH_POLICIES =
+      List.of(new InvoiceLineTaxSifSelectorPolicy());
+
   private NeoSelectorPolicy() {
+  }
+
+  /**
+   * Ids the search term also matches, beyond the display column (ETP-5948). Empty for a blank
+   * term or when no {@link SelectorSearchPolicy} applies.
+   *
+   * @param meta resolved selector metadata
+   * @param contextParams validated selector context parameters
+   * @param search the raw search term
+   * @return the matching record ids, never {@code null}
+   */
+  public static Set<String> resolveSearchMatchIds(SelectorMeta meta,
+      Map<String, String> contextParams, String search) {
+    if (StringUtils.isBlank(search) || meta == null) {
+      return Collections.emptySet();
+    }
+    Set<String> ids = new LinkedHashSet<>();
+    for (SelectorSearchPolicy policy : SEARCH_POLICIES) {
+      if (policy.supports(meta, contextParams)) {
+        ids.addAll(policy.searchMatchIds(meta, contextParams, search));
+      }
+    }
+    return ids;
   }
 
   /**
@@ -62,6 +92,21 @@ public final class NeoSelectorPolicy {
   public static String resolveContextParamFilter(String entityName,
       Map<String, String> contextParams, String alias) {
     return REGISTRY.resolveContextFilter(entityName, contextParams, alias);
+  }
+
+  /**
+   * Resolve the organization-tree predicates of an entity's dictionary where clause once per
+   * request, instead of once per row (ETP-5707).
+   *
+   * @param entityName target DAL entity name of the selector
+   * @param alias HQL alias of the selector entity
+   * @param hql dictionary where clause with its context placeholders bound to named parameters
+   * @param params the named parameters of {@code hql}
+   * @return the rewritten clause and parameters, or {@code null} when no policy applies
+   */
+  public static OrgTreeWhereSelectorPolicy.Rewrite resolveOrgTreeWhere(String entityName,
+      String alias, String hql, Map<String, Object> params) {
+    return OrgTreeWhereSelectorPolicy.rewrite(entityName, alias, hql, params);
   }
 
   /**
@@ -107,6 +152,57 @@ public final class NeoSelectorPolicy {
    */
   public static Set<String> serverResolvedFieldNames(SFEntity entity) {
     return AddressVirtualSelectorPolicy.serverResolvedFieldNames(entity);
+  }
+
+  /**
+   * The {@code etendo_schema} field name a caller should see for a DB column, when a handler
+   * downstream already publishes it under a different name than the raw DAL property (ETP-5806
+   * naming unification — see {@code AddressVirtualSelectorPolicy#PUBLISHED_NAME_OVERRIDES}).
+   *
+   * @param dbColumnName AD column DB name (any case)
+   * @return the published name override, or {@code null} when the column has none
+   */
+  public static String publishedNameOverride(String dbColumnName) {
+    return AddressVirtualSelectorPolicy.publishedNameOverride(dbColumnName);
+  }
+
+  /**
+   * The {@code maxLength} {@code etendo_schema} should publish for a DB column whose enforced cap
+   * is narrower than the column itself (ETP-5806 CP-6b — see
+   * {@code AddressVirtualSelectorPolicy#MAX_LENGTH_OVERRIDES}).
+   *
+   * @param dbColumnName AD column DB name (any case)
+   * @return the enforced maximum length, or {@code null} when the AD column's own length applies
+   */
+  public static Integer maxLengthOverride(String dbColumnName) {
+    return AddressVirtualSelectorPolicy.maxLengthOverride(dbColumnName);
+  }
+
+  /**
+   * Whether the structured-address composer owns this column's value on write, so the schema must
+   * publish it read-only rather than as something a caller may set (ETP-5806 CP-13 — see
+   * {@code AddressVirtualSelectorPolicy#COMPOSER_OWNED_COLUMNS}).
+   *
+   * @param dbColumnName AD column DB name (any case)
+   * @return {@code true} when a caller's value for this column is replaced by the composer
+   */
+  public static boolean isComposerOwnedColumn(String dbColumnName) {
+    return AddressVirtualSelectorPolicy.isComposerOwnedColumn(dbColumnName);
+  }
+
+  /**
+   * The DAL property behind a published structured-address field name, when the given entity's
+   * OWN table carries the backing column directly — e.g. {@code bp-location}, whose entity IS
+   * {@code C_Location} (ETP-5806 CP-12g; see {@code AddressVirtualSelectorPolicy#ownPropertyForPublishedName}
+   * for why this needs to be asked separately from {@link #hasVirtualColumns}).
+   *
+   * @param dalEntity     the DAL entity a write targets
+   * @param publishedName the field name as a caller may have sent it, e.g. {@code streetName}
+   * @return the property, or {@code null} when it does not apply
+   */
+  public static org.openbravo.base.model.Property ownPropertyForPublishedName(
+      org.openbravo.base.model.Entity dalEntity, String publishedName) {
+    return AddressVirtualSelectorPolicy.ownPropertyForPublishedName(dalEntity, publishedName);
   }
 
   /**

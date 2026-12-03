@@ -24,8 +24,11 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import java.util.List;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -40,9 +43,16 @@ import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoExtensionDispatcher;
+import com.etendoerp.go.schemaforge.NeoExtensionRequest;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.usage.quota.QuotaDefinition;
+import com.etendoerp.go.usage.quota.QuotaEvaluation;
+import com.etendoerp.go.usage.quota.QuotaVerdict;
+import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 
 /**
  * Unit tests for {@link McpHookExecutor}.
@@ -55,6 +65,9 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
  * {@code OBContext}; the CRUD/DEFAULTS context builders remain integration-covered.
  *
  * @covers com.etendoerp.go.mcp.McpHookExecutor
+ * @covers com.etendoerp.go.schemaforge.NeoQuotaWriteGate
+ * @covers com.etendoerp.go.mcp.McpMessageKeyHints
+ * @covers com.etendoerp.go.mcp.McpToolResponses
  */
 public class McpHookExecutorTest {
 
@@ -119,6 +132,31 @@ public class McpHookExecutorTest {
 
     assertNotNull(result);
     assertTrue("400 must set isError", result.getBoolean(FIELD_IS_ERROR));
+  }
+
+  /**
+   * ETP-5051 — an {@code etendo_create} refused by a plan quota reaches the agent as an MCP error
+   * that still carries the 403, the {@code QUOTA_EXCEEDED} code, the sentence and the QuotaItem.
+   */
+  @Test
+  public void testNeoResponseToMcpResultKeepsAQuotaRefusalMachineReadable() throws Exception {
+    QuotaDefinition quota = QuotaDefinition.builder().resourceId("RES-DOCS")
+        .resourceKey("POSTED_SALES_INVOICES").resourceName("Posted sales invoices")
+        .unitLabel("Inv").enforcementMode("block").includedQty(100L).build();
+    NeoResponse refusal = NeoQuotaWriteGate.refusalResponse(
+        new QuotaEvaluation(quota, "month", null, 100L, QuotaVerdict.DENY));
+
+    JSONObject result = McpHookExecutor.neoResponseToMcpResult(refusal);
+
+    assertTrue(result.getBoolean(FIELD_IS_ERROR));
+    JSONObject body = new JSONObject(
+        result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT));
+    assertEquals(403, body.getInt(FIELD_STATUS));
+    assertEquals("QUOTA_EXCEEDED", body.getString("code"));
+    assertEquals("Quota exceeded: Posted sales invoices (100/100 Inv)", body.getString("detail"));
+    assertEquals("POSTED_SALES_INVOICES",
+        body.getJSONObject("quota").getString("resourceKey"));
+    assertEquals(100L, body.getJSONObject("quota").getLong("consumed"));
   }
 
   @Test
@@ -210,6 +248,150 @@ public class McpHookExecutorTest {
     assertEquals(422, envelope.getInt(FIELD_STATUS));
     assertEquals("Este registro está siendo contabilizado por otro proceso", envelope.getString("message"));
     assertEquals("OtherPostingProcessActive", envelope.getJSONArray("messageKeys").getString(0));
+  }
+
+  /**
+   * ETP-5577: a refusal keyed {@code PeriodNotAvailable} — a completion's flat body or a payment's
+   * nested {@code error} — reaches the agent with a hint naming the {@code openClose} action.
+   */
+  @Test
+  public void testNeoResponseToMcpResultAddsPeriodNotAvailableHint() throws Exception {
+    JSONObject flat = new JSONObject();
+    flat.put("status", "error");
+    flat.put("message", "El Periodo no existe o no está abierto");
+    flat.put("messageKeys", new JSONArray().put("PeriodNotAvailable"));
+    JSONObject nested = new JSONObject().put("error", new JSONObject()
+        .put("message", "El Periodo no existe o no está abierto").put("status", 400)
+        .put("messageKeys", new JSONArray().put("PeriodNotAvailable")));
+
+    for (JSONObject body : List.of(flat, nested)) {
+      JSONObject result = McpHookExecutor.neoResponseToMcpResult(NeoResponse.error(400, body));
+      JSONObject envelope = new JSONObject(
+          result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT));
+      assertEquals(McpMessageKeyHints.PERIOD_NOT_AVAILABLE_HINT, envelope.getString("hint"));
+    }
+  }
+
+  /**
+   * ETP-5577: core's raw {@code @ETPR_PeriodClosedForUnRemovePayment@} is named on MCP as on REST,
+   * so the agent gets the keyed refusal and the hint, never the raw token.
+   */
+  @Test
+  public void testNeoResponseToMcpResultNamesTheRawCorePeriodToken() throws Exception {
+    JSONObject result = McpHookExecutor.neoResponseToMcpResult(
+        NeoResponse.error(400, "@ETPR_PeriodClosedForUnRemovePayment@"));
+    String text = result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT);
+    JSONObject envelope = new JSONObject(text);
+    assertFalse(text.contains("ETPR_"));
+    assertEquals(McpMessageKeyHints.PERIOD_NOT_AVAILABLE_HINT, envelope.getString("hint"));
+  }
+
+  /** Any other refusal keeps its envelope without the period hint. */
+  @Test
+  public void testNeoResponseToMcpResultHasNoPeriodHintForOtherKeys() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("message", "locked");
+    body.put("messageKeys", new JSONArray().put("OtherPostingProcessActive"));
+
+    JSONObject result = McpHookExecutor.neoResponseToMcpResult(NeoResponse.error(422, body));
+
+    JSONObject envelope = new JSONObject(
+        result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT));
+    assertFalse(envelope.has("hint"));
+  }
+
+  /**
+   * ETP-5714: core's "Documento ya procesado" (message key {@code 20501}) gets a hint that names
+   * reactivation and the actions view, wherever the key sits — keyed on the message identity, never
+   * on the entity — and a body that already carries its own hint keeps it.
+   */
+  @Test
+  public void testNeoResponseToMcpResultAddsProcessedDocumentHint() throws Exception {
+    JSONObject flat = new JSONObject().put("message", "Documento ya procesado")
+        .put("messageKeys", new JSONArray().put("20501"));
+    JSONObject nested = new JSONObject().put("error", new JSONObject()
+        .put("message", "Documento ya procesado").put("status", 400)
+        .put("messageKeys", new JSONArray().put("20501")));
+
+    for (JSONObject body : List.of(flat, nested)) {
+      JSONObject result = McpHookExecutor.neoResponseToMcpResult(NeoResponse.error(400, body));
+      JSONObject envelope = new JSONObject(
+          result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT));
+      assertEquals(McpMessageKeyHints.DOCUMENT_PROCESSED_HINT, envelope.getString("hint"));
+    }
+    assertTrue(McpMessageKeyHints.DOCUMENT_PROCESSED_HINT.contains("documentAction RE"));
+    assertTrue(McpMessageKeyHints.DOCUMENT_PROCESSED_HINT.contains("view:'actions'"));
+    assertFalse("the hint is keyed by message, not entity: no goods-specific wording",
+        McpMessageKeyHints.DOCUMENT_PROCESSED_HINT.contains("goods"));
+
+    JSONObject own = new JSONObject().put("message", "x").put("hint", "mine")
+        .put("messageKeys", new JSONArray().put("20501"));
+    JSONObject kept = new JSONObject(McpHookExecutor.neoResponseToMcpResult(
+        NeoResponse.error(400, own)).getJSONArray(FIELD_CONTENT).getJSONObject(0)
+        .getString(FIELD_TEXT));
+    assertEquals("mine", kept.getString("hint"));
+  }
+
+  /**
+   * ETP-5714: a classified write failure (the DAL path) that carries message key {@code 20501}
+   * gets the keyed hint, not the generic one of its class; without a known key the class hint
+   * stays. Covers purchase and sales lines alike: the key is the identity, never the entity.
+   */
+  @Test
+  public void testClassifiedEnvelopePrefersTheMessageKeyHint() throws Exception {
+    JSONObject keyed = McpToolResponses.classifiedEnvelope(400, "business_rule",
+        "Documento ya procesado", List.of("20501"));
+    JSONObject plain = McpToolResponses.classifiedEnvelope(400, "business_rule", "rule",
+        List.of("OtherKey"));
+    JSONObject none = McpToolResponses.classifiedEnvelope(400, "business_rule", "rule", null);
+
+    assertEquals(McpMessageKeyHints.DOCUMENT_PROCESSED_HINT, keyed.getString("hint"));
+    assertTrue(plain.getString("hint").startsWith("A business rule rejected"));
+    assertTrue(none.getString("hint").startsWith("A business rule rejected"));
+  }
+
+  /** The two keyed hints do not leak into each other, and a key that merely contains 20501 is not it. */
+  @Test
+  public void testMessageKeyHintsAreKeyedExactly() throws Exception {
+    JSONObject period = new JSONObject().put("message", "p")
+        .put("messageKeys", new JSONArray().put("PeriodNotAvailable"));
+    JSONObject lookalike = new JSONObject().put("message", "l")
+        .put("messageKeys", new JSONArray().put("205010"));
+
+    JSONObject periodEnvelope = new JSONObject(McpHookExecutor.neoResponseToMcpResult(
+        NeoResponse.error(400, period)).getJSONArray(FIELD_CONTENT).getJSONObject(0)
+        .getString(FIELD_TEXT));
+    JSONObject lookalikeEnvelope = new JSONObject(McpHookExecutor.neoResponseToMcpResult(
+        NeoResponse.error(400, lookalike)).getJSONArray(FIELD_CONTENT).getJSONObject(0)
+        .getString(FIELD_TEXT));
+
+    assertEquals(McpMessageKeyHints.PERIOD_NOT_AVAILABLE_HINT, periodEnvelope.getString("hint"));
+    assertFalse(lookalikeEnvelope.has("hint"));
+  }
+
+  /**
+   * ETP-5714: the retryable posting refusal keeps its own code through the MCP funnel, with the
+   * 409, {@code retryable} and {@code retryAfterSeconds}, instead of the generic code the status
+   * would give it.
+   */
+  @Test
+  public void testNeoResponseToMcpResultKeepsTheCostNotCalculatedCode() throws Exception {
+    JSONObject body = new JSONObject().put("success", false)
+        .put("message", "Cost has not yet been calculated for all products in the document.")
+        .put("messageKeys", new JSONArray().put("NotCalculatedCost"))
+        .put("error", "costNotCalculated").put("status", 409).put("retryable", true)
+        .put("retryAfterSeconds", 30).put("hint", "wait");
+
+    JSONObject result = McpHookExecutor.neoResponseToMcpResult(NeoResponse.error(409, body));
+
+    assertTrue(result.getBoolean(FIELD_IS_ERROR));
+    JSONObject envelope = new JSONObject(
+        result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT));
+    assertEquals("costNotCalculated", envelope.getString("error"));
+    assertEquals(409, envelope.getInt(FIELD_STATUS));
+    assertTrue(envelope.getBoolean("retryable"));
+    assertEquals(30, envelope.getInt("retryAfterSeconds"));
+    assertEquals("wait", envelope.getString("hint"));
   }
 
   // ── runPreHook ────────────────────────────────────────────────────────
@@ -476,36 +658,85 @@ public class McpHookExecutorTest {
         .getString(FIELD_TEXT).contains("replaced"));
   }
 
-  // ── resolveEntityHandler (early-exit paths, no CDI) ──────────────────
+  // ── runReadHook resolution (ETP-5806 follow-up) ───────────────────────
 
+  /**
+   * Repro for the live regression: an {@code @NeoExtension}-only handler (no
+   * {@code Java_Qualifier}, exactly {@code BpLocationHandler}'s binding) must still have its
+   * {@code afterHandle} run over an MCP {@code etendo_get}/{@code etendo_list} read.
+   *
+   * <p>Before the fix, {@code runReadHook} resolved its POST-phase handler with
+   * {@code resolveEntityHandler(sfEntity)} — {@code NeoHandlerLookup.byQualifier} alone, no
+   * annotation fallback. With a blank qualifier that always resolved to {@code null}, so the real
+   * dispatch call ({@code NeoExtensionDispatcher.dispatch}, left unmocked here) short-circuited on
+   * {@code NO_CUSTOMIZATION} and {@code afterHandle} never ran — the response the caller built
+   * came back unchanged. This test proves the opposite: with only
+   * {@code NeoExtensionDispatcher.resolveOnly} stubbed to return a handler (standing in for what
+   * the {@code @NeoExtension} annotation index would resolve) and {@code dispatch} itself real, the
+   * handler's {@code afterHandle} is invoked and its replacement body is what the read returns. A
+   * Mockito test that calls {@code handler.afterHandle(ctx)} directly — the shape
+   * {@code BpLocationHandlerTest}'s existing flag-off suite uses — would stay green through this
+   * exact regression, because it never exercises how {@code runReadHook} resolves the handler in
+   * the first place.
+   */
   @Test
-  public void testResolveEntityHandlerNullQualifierReturnsNull() {
+  public void testRunReadHookInvokesAfterHandleOnAnAnnotationOnlyHandler() throws Exception {
+    SFEntity sfEntity = mock(SFEntity.class);
+    when(sfEntity.getJavaQualifier()).thenReturn(null); // @NeoExtension-only, no Java_Qualifier
+    Tab adTab = mock(Tab.class);
+    NeoHandler handler = mock(NeoHandler.class);
+    JSONObject originalBody = new JSONObject().put("id", "loc-1")
+        .put("response", new JSONObject().put("data",
+            new JSONArray().put(new JSONObject().put("id", "loc-1")
+                .put("streetName", "Real St"))));
+    JSONObject strippedBody = new JSONObject().put("id", "loc-1")
+        .put("response", new JSONObject().put("data", new JSONArray().put(new JSONObject()
+            .put("id", "loc-1"))));
+    when(handler.afterHandle(any(NeoContext.class))).thenReturn(NeoResponse.ok(strippedBody));
+
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<NeoExtensionDispatcher> dispatcher =
+            mockStatic(NeoExtensionDispatcher.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      obContextMock.when(OBContext::getOBContext).thenReturn(null);
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any(NeoExtensionRequest.class)))
+          .thenReturn(handler);
+
+      McpHookExecutor.ReadHookOutcome outcome = McpHookExecutor.runReadHook(
+          "bp-location", "bpLocation", "loc-1", adTab, sfEntity, originalBody);
+
+      verify(handler).afterHandle(any(NeoContext.class));
+      assertNull(outcome.mcpError());
+      assertEquals(strippedBody, outcome.body());
+      assertFalse(outcome.body().getJSONObject("response").getJSONArray("data")
+          .getJSONObject(0).has("streetName"));
+    }
+  }
+
+  /**
+   * Symmetric case: when resolution finds nothing (no annotation, no qualifier — the ordinary
+   * entity with no customization at all), the read's own body is returned unchanged, exactly as
+   * before this fix.
+   */
+  @Test
+  public void testRunReadHookWithNoResolvedHandlerKeepsTheOriginalBody() throws Exception {
     SFEntity sfEntity = mock(SFEntity.class);
     when(sfEntity.getJavaQualifier()).thenReturn(null);
+    Tab adTab = mock(Tab.class);
+    JSONObject originalBody = new JSONObject().put("id", "x");
 
-    NeoHandler result = McpHookExecutor.resolveEntityHandler(sfEntity);
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<NeoExtensionDispatcher> dispatcher =
+            mockStatic(NeoExtensionDispatcher.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      obContextMock.when(OBContext::getOBContext).thenReturn(null);
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any(NeoExtensionRequest.class)))
+          .thenReturn(null);
 
-    assertNull(result);
-  }
+      McpHookExecutor.ReadHookOutcome outcome = McpHookExecutor.runReadHook(
+          "product", "product", "p-1", adTab, sfEntity, originalBody);
 
-  @Test
-  public void testResolveEntityHandlerBlankQualifierReturnsNull() {
-    SFEntity sfEntity = mock(SFEntity.class);
-    when(sfEntity.getJavaQualifier()).thenReturn("   ");
-
-    NeoHandler result = McpHookExecutor.resolveEntityHandler(sfEntity);
-
-    assertNull(result);
-  }
-
-  @Test
-  public void testResolveEntityHandlerEmptyQualifierReturnsNull() {
-    SFEntity sfEntity = mock(SFEntity.class);
-    when(sfEntity.getJavaQualifier()).thenReturn("");
-
-    NeoHandler result = McpHookExecutor.resolveEntityHandler(sfEntity);
-
-    assertNull(result);
+      assertNull(outcome.mcpError());
+      assertEquals(originalBody, outcome.body());
+    }
   }
 
   // ── buildActionHookContext (ETP-4285) ─────────────────────────────────
@@ -535,5 +766,126 @@ public class McpHookExecutorTest {
       assertEquals(adTab, ctx.getAdTab());
       assertEquals(sfEntity, ctx.getSfEntity());
     }
+  }
+
+  // ── runPostHook after the write committed (ETP-5782) ─────────────────
+
+  /**
+   * The write before the post-hook is committed, so a refusal raised by {@code afterHandle} — here
+   * a keyed one, a 422 anywhere else — is the server-side 500 it always was, with a hint telling
+   * the agent to read the record before re-sending, never a "correct and retry" refusal.
+   */
+  @Test
+  public void testPostHookFailureAfterTheCommitIsNotARetryableRefusal() throws Exception {
+    NeoContext ctx = NeoContext.builder().httpMethod("POST").specName("sales-order")
+        .entityName("header").build();
+    com.etendoerp.go.schemaforge.NeoExtensionRequest request =
+        com.etendoerp.go.schemaforge.NeoExtensionRequest.builder()
+            .qualifier("q").specName("sales-order").entityName("header")
+            .surface(com.etendoerp.go.schemaforge.NeoExtensionSurface.of(ctx))
+            .channel(com.etendoerp.go.schemaforge.NeoExtensionChannel.MCP)
+            .context(ctx).build();
+    org.openbravo.dal.service.OBDal dal = mock(org.openbravo.dal.service.OBDal.class);
+
+    try (MockedStatic<com.etendoerp.go.schemaforge.NeoExtensionDispatcher> dispatcher =
+        mockStatic(com.etendoerp.go.schemaforge.NeoExtensionDispatcher.class);
+        MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+            mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      dispatcher.when(() -> com.etendoerp.go.schemaforge.NeoExtensionDispatcher.dispatch(any()))
+          .thenThrow(new org.openbravo.base.exception.OBException("@20502@"));
+      obdal.when(org.openbravo.dal.service.OBDal::getInstance).thenReturn(dal);
+
+      JSONObject result = McpHookExecutor.runPostHook(request, new JSONObject().put("id", "A"));
+
+      assertTrue(result.getBoolean(FIELD_IS_ERROR));
+      JSONObject envelope = new JSONObject(
+          result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString(FIELD_TEXT));
+      assertEquals(500, envelope.getInt(FIELD_STATUS));
+      assertEquals("server_error", envelope.getString("error"));
+      assertEquals(com.etendoerp.go.schemaforge.NeoErrorResponses.AFTER_COMMIT_HINT,
+          envelope.getString("hint"));
+      verify(dal).rollbackAndClose();
+    }
+  }
+  // ── ETP-5680: placeholder forwarding ──
+
+  /** The placeholders the mandatory-defaults pass recorded reach the pre-hook's context. */
+  @Test
+  public void testFallbackPlaceholdersAreForwardedToTheHookContext() {
+    NeoContext from = NeoContext.builder()
+        .specName("product").entityName("product").httpMethod("POST").build();
+    from.addFallbackDefault("taxCategory");
+    from.addFallbackDefault("uOM");
+    NeoContext to = NeoContext.builder()
+        .specName("product").entityName("product").httpMethod("POST").build();
+
+    McpHookExecutor.forwardFallbackDefaults(from, to);
+
+    assertEquals(java.util.Set.of("taxCategory", "uOM"), to.getFallbackDefaults());
+    assertFalse(to.getFallbackDefaults().contains("productType"));
+  }
+
+  /** With nothing recorded (a value the caller sent is never recorded) nothing is forwarded. */
+  @Test
+  public void testNoPlaceholdersMeansNothingForwarded() {
+    NeoContext from = NeoContext.builder()
+        .specName("product").entityName("product").httpMethod("POST").build();
+    NeoContext to = NeoContext.builder()
+        .specName("product").entityName("product").httpMethod("POST").build();
+
+    McpHookExecutor.forwardFallbackDefaults(from, to);
+
+    assertTrue(to.getFallbackDefaults().isEmpty());
+  }
+
+  // ── resolveServerCreateFields (ETP-5710) ──────────────────────────────
+
+  @Test
+  public void testResolveServerCreateFieldsCallsCustomizationWithLiveBody() throws Exception {
+    NeoHandler customization = mock(NeoHandler.class);
+    SFEntity sfEntity = mock(SFEntity.class);
+    JSONObject body = new JSONObject().put("businessPartner", "bp-1");
+
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<NeoHandlerLookup> lookup = mockStatic(NeoHandlerLookup.class)) {
+      obContextMock.when(OBContext::getOBContext).thenReturn(null);
+      lookup.when(() -> NeoHandlerLookup.forEntity(sfEntity)).thenReturn(customization);
+
+      McpHookExecutor.resolveServerCreateFields("sales-invoice", "header", null, sfEntity, body);
+
+      verify(customization).resolveServerCreateFields(argThat(ctx ->
+          ctx.getRequestBody() == body && "POST".equals(ctx.getHttpMethod())
+              && ctx.getRecordId() == null && ctx.getEndpointType() == NeoEndpointType.CRUD));
+    }
+  }
+
+  @Test
+  public void testResolveServerCreateFieldsWithoutCustomizationOrOnFailureLeavesBody()
+      throws Exception {
+    SFEntity sfEntity = mock(SFEntity.class);
+    JSONObject body = new JSONObject().put("a", "b");
+
+    try (MockedStatic<NeoHandlerLookup> lookup = mockStatic(NeoHandlerLookup.class)) {
+      lookup.when(() -> NeoHandlerLookup.forEntity(sfEntity)).thenReturn(null);
+      McpHookExecutor.resolveServerCreateFields("s", "e", null, sfEntity, body);
+
+      lookup.when(() -> NeoHandlerLookup.forEntity(sfEntity))
+          .thenThrow(new IllegalStateException("boom"));
+      McpHookExecutor.resolveServerCreateFields("s", "e", null, sfEntity, body);
+    }
+    assertEquals(1, body.length());
+  }
+
+  @Test
+  public void testNeoHandlerDefaultResolveServerCreateFieldsIsNoOp() throws Exception {
+    NeoHandler plain = new NeoHandler() {
+      @Override
+      public NeoResponse handle(NeoContext context) {
+        return null;
+      }
+    };
+    JSONObject body = new JSONObject().put("a", "b");
+    plain.resolveServerCreateFields(NeoContext.builder().requestBody(body).build());
+    assertEquals(1, body.length());
   }
 }

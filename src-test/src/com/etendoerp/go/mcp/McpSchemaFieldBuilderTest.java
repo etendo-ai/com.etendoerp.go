@@ -20,13 +20,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +45,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -56,6 +62,8 @@ import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
@@ -71,25 +79,105 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * per-entity field metadata load used by etendo_schema.</p>
  *
  * @covers com.etendoerp.go.mcp.McpSchemaFieldBuilder
+ * @covers com.etendoerp.go.mcp.McpPathFieldSchema
+ * @covers com.etendoerp.go.mcp.McpUserRequiredOverride
+ * @covers com.etendoerp.go.mcp.McpFieldLabels
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class McpSchemaFieldBuilderTest {
-
-  @Test
-  @DisplayName("Utility class hides its constructor")
-  void utilityClassHidesConstructor() throws ReflectiveOperationException {
-    Constructor<McpSchemaFieldBuilder> constructor = McpSchemaFieldBuilder.class.getDeclaredConstructor();
-    assertEquals(Modifier.PRIVATE, constructor.getModifiers() & Modifier.PRIVATE);
-    constructor.setAccessible(true);
-    constructor.newInstance();
-  }
 
   private static Object invokeStatic(String methodName, Class<?>[] paramTypes, Object... args)
       throws Exception {
     Method method = McpSchemaFieldBuilder.class.getDeclaredMethod(methodName, paramTypes);
     method.setAccessible(true);
     return method.invoke(null, args);
+  }
+
+  // ─── addMaxLength ───────────────────────────────────────────────────
+
+  /**
+   * ETP-5806 CP-6b (QA finding) — {@code etendo_schema} must publish the ENFORCED cap, not the AD
+   * column's own {@code FIELDLENGTH}, for a column whose write path validates against a narrower
+   * limit. {@code EM_OBSEPA_StrtNm} is {@code VARCHAR(70)} while
+   * {@code StructuredAddressComposer} rejects a street over 60, so the schema used to advertise a
+   * width {@code etendo_create} then refused with {@code 400 validation_error}.
+   */
+  @Nested
+  @DisplayName("addMaxLength")
+  class AddMaxLength {
+
+    private Column column(String dbColumnName, Long length) {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn(dbColumnName);
+      when(col.getLength()).thenReturn(length);
+      return col;
+    }
+
+    @Test
+    @DisplayName("a plain text column still publishes the AD column length")
+    void plainTextColumnUsesAdLength() throws Exception {
+      JSONObject field = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(field, column("Name", 40L), "string");
+      assertEquals(40L, field.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+    }
+
+    @Test
+    @DisplayName("streetName publishes the composer's 60, not the column's 70")
+    void streetNamePublishesEnforcedCap() throws Exception {
+      JSONObject field = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(field, column("EM_OBSEPA_StrtNm", 70L), "string");
+      assertEquals(60L, field.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+    }
+
+    @Test
+    @DisplayName("the override is matched case-insensitively, as AD column resolution is")
+    void overrideIsCaseInsensitive() throws Exception {
+      JSONObject field = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(field, column("em_obsepa_strtnm", 70L), "string");
+      assertEquals(60L, field.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+    }
+
+    @Test
+    @DisplayName("buildingNumber and buildingName publish the composer's caps too")
+    void buildingColumnsPublishEnforcedCaps() throws Exception {
+      JSONObject number = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(number, column("EM_OBSEPA_BldgNb", 60L), "string");
+      assertEquals(16L, number.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+
+      JSONObject name = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(name, column("EM_OBSEPA_BldgNm", 60L), "string");
+      assertEquals(35L, name.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+    }
+
+    @Test
+    @DisplayName("a column narrower than its override publishes the column, not the override")
+    void columnNarrowerThanOverrideWins() throws Exception {
+      // The override says what the write path enforces; the column says what the row can hold.
+      // Publishing the override here would promise 60 on a VARCHAR(40) — the CP-6b bug reversed.
+      JSONObject field = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(field, column("EM_OBSEPA_StrtNm", 40L), "string");
+      assertEquals(40L, field.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+    }
+
+    @Test
+    @DisplayName("an overridden column with no AD length still publishes the enforced cap")
+    void overrideSurvivesMissingAdLength() throws Exception {
+      for (Long length : new Long[] { null, 0L }) {
+        JSONObject field = new JSONObject();
+        McpSchemaFieldBuilder.addMaxLength(field, column("EM_OBSEPA_StrtNm", length), "string");
+        assertEquals(60L, field.getLong(McpSchemaFieldBuilder.KEY_MAX_LENGTH),
+            String.valueOf(length));
+      }
+    }
+
+    @Test
+    @DisplayName("a non-text field carries no maxLength, override or not")
+    void nonTextTypeCarriesNoMaxLength() throws Exception {
+      JSONObject field = new JSONObject();
+      McpSchemaFieldBuilder.addMaxLength(field, column("EM_OBSEPA_StrtNm", 70L), "number");
+      assertFalse(field.has(McpSchemaFieldBuilder.KEY_MAX_LENGTH));
+    }
   }
 
   // ─── mapColumnType ──────────────────────────────────────────────────
@@ -335,6 +423,310 @@ class McpSchemaFieldBuilderTest {
           new Class<?>[]{ org.openbravo.base.model.Entity.class, String.class },
           entity, "Bad_Col");
       assertEquals("Bad_Col", result);
+    }
+
+    /**
+     * ETP-5806 naming unification: the 3 structured SEPA columns publish the name every handler
+     * agrees on in its own JSON ({@code streetName}/{@code buildingNumber}/{@code buildingName}),
+     * never the raw Hibernate property codegen produced for the column
+     * ({@code oBSEPAStreetName}/...). Checked BEFORE the DAL lookup — a non-null entity whose
+     * {@code getPropertyByColumnName} would answer something else must still be overridden.
+     */
+    @Test
+    void structuredAddressColumnIsOverriddenBeforeTheDalLookup() throws Exception {
+      org.openbravo.base.model.Entity entity = mock(org.openbravo.base.model.Entity.class);
+      Property rawProp = mock(Property.class);
+      when(rawProp.getName()).thenReturn("oBSEPAStreetName");
+      when(entity.getPropertyByColumnName("EM_OBSEPA_StrtNm")).thenReturn(rawProp);
+
+      String result = (String) invokeStatic("resolvePropertyName",
+          new Class<?>[]{ org.openbravo.base.model.Entity.class, String.class },
+          entity, "EM_OBSEPA_StrtNm");
+
+      assertEquals("streetName", result);
+    }
+
+    @Test
+    void structuredAddressColumnIsOverriddenEvenWithANullEntity() throws Exception {
+      String result = (String) invokeStatic("resolvePropertyName",
+          new Class<?>[]{ org.openbravo.base.model.Entity.class, String.class },
+          null, "EM_OBSEPA_BldgNb");
+
+      assertEquals("buildingNumber", result);
+    }
+  }
+
+  // ─── McpFieldLabels.elementTranslation ───────────────────────────────
+
+  /**
+   * ETP-5806 / CP-10b — {@link McpFieldLabels#elementTranslation(String, String)} is the direct
+   * {@code AD_ELEMENT_TRL} lookup {@link McpSchemaFieldBuilder#resolveSchemaFieldLabel} relies on
+   * to bypass {@code Element.getName()}'s ambient-session-language resolution. New coverage: this
+   * method had none before ETP-5806.
+   */
+  @Nested
+  @DisplayName("McpFieldLabels.elementTranslation")
+  class ElementTranslation {
+
+    @SuppressWarnings("unchecked")
+    private OBCriteria<org.openbravo.model.ad.ui.ElementTrl> stubCriteria(OBDal dal) {
+      OBCriteria<org.openbravo.model.ad.ui.ElementTrl> criteria = mock(OBCriteria.class);
+      when(dal.createCriteria(org.openbravo.model.ad.ui.ElementTrl.class)).thenReturn(criteria);
+      when(criteria.setMaxResults(org.mockito.ArgumentMatchers.anyInt())).thenReturn(criteria);
+      return criteria;
+    }
+
+    @Test
+    @DisplayName("returns the translated name when a matching AD_ELEMENT_TRL row exists")
+    void returnsTranslatedNameWhenRowExists() {
+      OBDal dal = mock(OBDal.class);
+      OBCriteria<org.openbravo.model.ad.ui.ElementTrl> criteria = stubCriteria(dal);
+      org.openbravo.model.ad.ui.ElementTrl trl = mock(org.openbravo.model.ad.ui.ElementTrl.class);
+      when(trl.getName()).thenReturn("Nombre de calle");
+      when(criteria.uniqueResult()).thenReturn(trl);
+
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+          MockedStatic<OBContext> ctxStatic = mockStatic(OBContext.class)) {
+        dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+        String result = McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "es_ES");
+
+        assertEquals("Nombre de calle", result);
+      }
+    }
+
+    /**
+     * ETP-5806 follow-up — every other case in this class exercises {@code langCode = "es_ES"}
+     * only. This proves the resolved label actually follows the passed-in {@code langCode}
+     * parameter (a second active, non-Spanish language, {@code en_US}) rather than being
+     * hardcoded to Spanish anywhere in the lookup: the restriction built from {@code langCode} is
+     * captured and must carry {@code "en_US"}, never {@code "es_ES"}.
+     */
+    @Test
+    @DisplayName("follows the passed-in langCode, not a hardcoded es_ES, for a second active language")
+    void queriesTheGivenLangCodeNotAHardcodedSpanish() {
+      OBDal dal = mock(OBDal.class);
+      OBCriteria<org.openbravo.model.ad.ui.ElementTrl> criteria = stubCriteria(dal);
+      org.openbravo.model.ad.ui.ElementTrl trl = mock(org.openbravo.model.ad.ui.ElementTrl.class);
+      when(trl.getName()).thenReturn("Street Name");
+      when(criteria.uniqueResult()).thenReturn(trl);
+
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+          MockedStatic<OBContext> ctxStatic = mockStatic(OBContext.class)) {
+        dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+        String result = McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "en_US");
+
+        assertEquals("Street Name", result);
+        ArgumentCaptor<org.hibernate.criterion.Criterion> captor =
+            ArgumentCaptor.forClass(org.hibernate.criterion.Criterion.class);
+        verify(criteria, times(2)).add(captor.capture());
+        String restrictions = captor.getAllValues().toString();
+        assertTrue(restrictions.contains("en_US"),
+            "expected the language restriction to carry the passed langCode: " + restrictions);
+        assertFalse(restrictions.contains("es_ES"),
+            "the language restriction must not be hardcoded to es_ES: " + restrictions);
+      }
+    }
+
+    @Test
+    @DisplayName("returns null when no AD_ELEMENT_TRL row matches")
+    void returnsNullWhenNoRowMatches() {
+      OBDal dal = mock(OBDal.class);
+      OBCriteria<org.openbravo.model.ad.ui.ElementTrl> criteria = stubCriteria(dal);
+      when(criteria.uniqueResult()).thenReturn(null);
+
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+          MockedStatic<OBContext> ctxStatic = mockStatic(OBContext.class)) {
+        dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+        assertNull(McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "es_ES"));
+      }
+    }
+
+    @Test
+    @DisplayName("blank elementId answers null without querying")
+    void blankElementIdReturnsNull() {
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+        assertNull(McpFieldLabels.elementTranslation("", "es_ES"));
+        assertNull(McpFieldLabels.elementTranslation(null, "es_ES"));
+        dalStatic.verifyNoInteractions();
+      }
+    }
+
+    @Test
+    @DisplayName("blank langCode answers null without querying")
+    void blankLangCodeReturnsNull() {
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+        assertNull(McpFieldLabels.elementTranslation("ELEM-STREET-NAME", ""));
+        assertNull(McpFieldLabels.elementTranslation("ELEM-STREET-NAME", null));
+        dalStatic.verifyNoInteractions();
+      }
+    }
+
+    @Test
+    @DisplayName("a query failure is swallowed — total function, never throws")
+    void queryExceptionIsSwallowed() {
+      OBDal dal = mock(OBDal.class);
+      when(dal.createCriteria(org.openbravo.model.ad.ui.ElementTrl.class))
+          .thenThrow(new IllegalStateException("AD_ELEMENT_TRL not readable"));
+
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+          MockedStatic<OBContext> ctxStatic = mockStatic(OBContext.class)) {
+        dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+        assertNull(McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "es_ES"));
+      }
+    }
+  }
+
+  // ─── McpSchemaFieldBuilder.resolveSchemaFieldLabel ───────────────────
+
+  /**
+   * ETP-5806 / CP-10b — the label precedence {@link McpSchemaFieldBuilder#buildSchemaField} applies
+   * for the 3 structured SEPA address columns, scoped to never leak into any other column. New
+   * coverage: {@code resolveSchemaFieldLabel} had none before ETP-5806.
+   */
+  @Nested
+  @DisplayName("resolveSchemaFieldLabel")
+  class ResolveSchemaFieldLabel {
+
+    private String resolveSchemaFieldLabel(Column col, String langCode) throws Exception {
+      return (String) invokeStatic("resolveSchemaFieldLabel",
+          new Class<?>[]{ Column.class, String.class }, col, langCode);
+    }
+
+    @Test
+    @DisplayName("a structured address column with a matching translation uses it, not the base name")
+    void structuredAddressColumnUsesTranslationWhenPresent() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("EM_OBSEPA_StrtNm");
+      org.openbravo.model.ad.ui.Element element = mock(org.openbravo.model.ad.ui.Element.class);
+      when(element.getId()).thenReturn("ELEM-STREET-NAME");
+      when(element.getName()).thenReturn("Street Name");
+      when(col.getApplicationElement()).thenReturn(element);
+
+      try (MockedStatic<McpFieldLabels> labels = mockStatic(McpFieldLabels.class)) {
+        labels.when(() -> McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "es_ES"))
+            .thenReturn("Nombre de calle");
+
+        assertEquals("Nombre de calle", resolveSchemaFieldLabel(col, "es_ES"));
+      }
+    }
+
+    /**
+     * ETP-5806 follow-up — every other case in this class exercises {@code langCode = "es_ES"}
+     * only. This proves {@code resolveSchemaFieldLabel} passes through the actual langCode it was
+     * given (a second active, non-Spanish language, {@code en_US}) and does not resolve against a
+     * hardcoded Spanish lookup anywhere in the mocked {@code McpFieldLabels} chain.
+     */
+    @Test
+    @DisplayName("resolves through the passed-in langCode for a second active, non-Spanish language")
+    void resolvesWithANonSpanishLangCode() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("EM_OBSEPA_StrtNm");
+      org.openbravo.model.ad.ui.Element element = mock(org.openbravo.model.ad.ui.Element.class);
+      when(element.getId()).thenReturn("ELEM-STREET-NAME");
+      when(element.getName()).thenReturn("Street Name");
+      when(col.getApplicationElement()).thenReturn(element);
+
+      try (MockedStatic<McpFieldLabels> labels = mockStatic(McpFieldLabels.class)) {
+        labels.when(() -> McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "en_US"))
+            .thenReturn("Street Name (EN)");
+        labels.when(() -> McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "es_ES"))
+            .thenReturn("Nombre de calle");
+
+        assertEquals("Street Name (EN)", resolveSchemaFieldLabel(col, "en_US"));
+
+        labels.verify(() -> McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "en_US"));
+        labels.verify(() -> McpFieldLabels.elementTranslation("ELEM-STREET-NAME", "es_ES"), never());
+      }
+    }
+
+    /**
+     * ETP-5806 follow-up — a {@code null} langCode (the legacy test-only
+     * {@code buildSchemaFieldsArray} overload, or any direct caller with no resolved language)
+     * must still resolve cleanly, without throwing. Deliberately does NOT mock
+     * {@link McpFieldLabels}: the real {@code elementTranslation(id, null)} is exercised, whose own
+     * blank-check ({@code StringUtils.isAnyBlank}) short-circuits before touching OBDal — proving
+     * the full call chain, not just the isolated blank-check unit, tolerates a null langCode.
+     */
+    @Test
+    @DisplayName("a null langCode falls back cleanly to the base AD_Element name, through the real chain")
+    void nullLangCodeFallsBackToElementNameThroughTheRealChain() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("EM_OBSEPA_StrtNm");
+      org.openbravo.model.ad.ui.Element element = mock(org.openbravo.model.ad.ui.Element.class);
+      when(element.getId()).thenReturn("ELEM-STREET-NAME");
+      when(element.getName()).thenReturn("Street Name");
+      when(col.getApplicationElement()).thenReturn(element);
+
+      assertEquals("Street Name", resolveSchemaFieldLabel(col, null));
+    }
+
+    /** Same null-langCode safety, on the no-AD_Element branch that skips elementTranslation entirely. */
+    @Test
+    @DisplayName("a null langCode with no AD_Element falls back to the raw column name")
+    void nullLangCodeWithNoElementFallsBackToColumnName() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("EM_OBSEPA_BldgNm");
+      when(col.getApplicationElement()).thenReturn(null);
+      when(col.getName()).thenReturn("Building Name");
+
+      assertEquals("Building Name", resolveSchemaFieldLabel(col, null));
+    }
+
+    @Test
+    @DisplayName("a structured address column with no translation falls back to the base AD_Element name")
+    void structuredAddressColumnFallsBackToElementNameWhenNoTranslation() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("EM_OBSEPA_BldgNb");
+      org.openbravo.model.ad.ui.Element element = mock(org.openbravo.model.ad.ui.Element.class);
+      when(element.getId()).thenReturn("ELEM-BUILDING-NUMBER");
+      when(element.getName()).thenReturn("Building Number");
+      when(col.getApplicationElement()).thenReturn(element);
+
+      try (MockedStatic<McpFieldLabels> labels = mockStatic(McpFieldLabels.class)) {
+        labels.when(() -> McpFieldLabels.elementTranslation("ELEM-BUILDING-NUMBER", "es_ES"))
+            .thenReturn(null);
+
+        assertEquals("Building Number", resolveSchemaFieldLabel(col, "es_ES"));
+      }
+    }
+
+    @Test
+    @DisplayName("a structured address column with no AD_Element falls back to the raw column name")
+    void structuredAddressColumnWithNoElementFallsBackToColumnName() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("EM_OBSEPA_BldgNm");
+      when(col.getApplicationElement()).thenReturn(null);
+      when(col.getName()).thenReturn("Building Name");
+
+      try (MockedStatic<McpFieldLabels> labels = mockStatic(McpFieldLabels.class)) {
+        assertEquals("Building Name", resolveSchemaFieldLabel(col, "es_ES"));
+        labels.verifyNoInteractions();
+      }
+    }
+
+    /**
+     * Scoping guarantee: an ordinary column always answers {@code col.getName()}, regardless of
+     * language or whether it carries an {@code AD_Element} — the CP-10b fix must not leak into any
+     * column outside the 3 structured SEPA ones.
+     */
+    @Test
+    @DisplayName("a column outside STRUCTURED_ADDRESS_COLUMNS always uses the raw column name")
+    void ordinaryColumnAlwaysUsesColumnName() throws Exception {
+      Column col = mock(Column.class);
+      when(col.getDBColumnName()).thenReturn("Description");
+      org.openbravo.model.ad.ui.Element element = mock(org.openbravo.model.ad.ui.Element.class);
+      when(element.getId()).thenReturn("ELEM-DESCRIPTION");
+      when(col.getApplicationElement()).thenReturn(element);
+      when(col.getName()).thenReturn("Description");
+
+      try (MockedStatic<McpFieldLabels> labels = mockStatic(McpFieldLabels.class)) {
+        assertEquals("Description", resolveSchemaFieldLabel(col, "es_ES"));
+        labels.verifyNoInteractions();
+      }
     }
   }
 
@@ -725,7 +1117,8 @@ class McpSchemaFieldBuilderTest {
 
     private static final Class<?>[] SIGNATURE = {
         org.openbravo.model.ad.datamodel.Column.class, java.util.Set.class,
-        McpSchemaFieldBuilder.FieldMetadata.class };
+        McpSchemaFieldBuilder.FieldMetadata.class,
+        McpSchemaFieldBuilder.StructuredAddressGate.class };
 
     private McpSchemaFieldBuilder.FieldMetadata metadata(String... excludedColumnIds) {
       return new McpSchemaFieldBuilder.FieldMetadata(new HashMap<>(), new HashMap<>(),
@@ -751,8 +1144,15 @@ class McpSchemaFieldBuilderTest {
     private boolean include(org.openbravo.model.ad.datamodel.Column col,
         java.util.Set<String> systemCols, McpSchemaFieldBuilder.FieldMetadata fieldMetadata)
         throws Exception {
+      return include(col, systemCols, fieldMetadata,
+          new McpSchemaFieldBuilder.StructuredAddressGate());
+    }
+
+    private boolean include(org.openbravo.model.ad.datamodel.Column col,
+        java.util.Set<String> systemCols, McpSchemaFieldBuilder.FieldMetadata fieldMetadata,
+        McpSchemaFieldBuilder.StructuredAddressGate gate) throws Exception {
       return (boolean) invokeStatic("shouldIncludeSchemaColumn", SIGNATURE, col, systemCols,
-          fieldMetadata);
+          fieldMetadata, gate);
     }
 
     @Test
@@ -818,6 +1218,108 @@ class McpSchemaFieldBuilderTest {
           java.util.Set.of(), metadata()));
       assertFalse(include(column("col-button", "ad_org_id", true, "28"),
           java.util.Set.of("AD_ORG_ID"), metadata()));
+    }
+
+    /**
+     * ETP-5806 — the 3 structured SEPA address columns are gated behind
+     * {@code structured-address-for-sepa}: excluded while it is off, whatever the spec/system-column
+     * checks would otherwise decide, stubbed directly so the assertion is independent of the local
+     * {@code Openbravo.properties} toggle.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "EM_OBSEPA_StrtNm", "EM_OBSEPA_BldgNb", "EM_OBSEPA_BldgNm" })
+    @DisplayName("a structured SEPA address column is excluded when the flag is off")
+    void structuredAddressColumnExcludedWhenFlagOff(String dbColumnName) throws Exception {
+      try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        flags.when(() -> GoFeatureFlags.isEnabled(
+            eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(false);
+
+        assertFalse(include(column("col-sepa", dbColumnName, true, null),
+            java.util.Set.of(), metadata()));
+      }
+    }
+
+    /**
+     * ETP-5806 — with the flag on, the same 3 columns are published exactly like any other
+     * exposed, non-system column.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "EM_OBSEPA_StrtNm", "EM_OBSEPA_BldgNb", "EM_OBSEPA_BldgNm" })
+    @DisplayName("a structured SEPA address column is published when the flag is on")
+    void structuredAddressColumnPublishedWhenFlagOn(String dbColumnName) throws Exception {
+      try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        flags.when(() -> GoFeatureFlags.isEnabled(
+            eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(true);
+
+        assertTrue(include(column("col-sepa", dbColumnName, true, null),
+            java.util.Set.of(), metadata()));
+      }
+    }
+
+    /**
+     * ETP-5806 follow-up — the gate is PER ACCOUNT: the same environment publishes the column to
+     * a targeted account's agent and withholds it from everyone else. An account-less evaluation
+     * here would have answered the global default to every account, contradicting the per-account
+     * capability signal the SPA already renders from.
+     */
+    @Test
+    @DisplayName("a structured SEPA address column is gated per account")
+    void structuredAddressColumnIsGatedPerAccount() throws Exception {
+      try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+          MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        flags.when(() -> GoFeatureFlags.isEnabled(
+            eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(false);
+        flags.when(() -> GoFeatureFlags.isEnabled(
+            eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA),
+            argThat(ctx -> ctx != null
+                && "localization@etendo.software".equals(ctx.getTargetingKey())))).thenReturn(true);
+
+        accounts.when(GoAccountResolver::currentAccountEmail)
+            .thenReturn("localization@etendo.software");
+        assertTrue(include(column("col-sepa", "EM_OBSEPA_StrtNm", true, null),
+            java.util.Set.of(), metadata()));
+
+        accounts.when(GoAccountResolver::currentAccountEmail)
+            .thenReturn("someone.else@example.com");
+        assertFalse(include(column("col-sepa", "EM_OBSEPA_StrtNm", true, null),
+            java.util.Set.of(), metadata()));
+      }
+    }
+
+    /**
+     * ETP-5806 follow-up — the account is resolved ONCE for a whole schema walk, and not at all on
+     * a table that carries none of the 3 structured columns. Before the gate was threaded down,
+     * this call site resolved it inline per matching column — up to 3 account lookups (each of
+     * which can issue 2 queries) per address-bearing table — contradicting the "resolved once per
+     * request, never re-resolved per check" invariant stated in {@code GoFeatureFlags} and
+     * {@code docs/feature-flags-and-tenant-upgrade.md}.
+     */
+    @Test
+    @DisplayName("the account is resolved once per walk, and never without a structured column")
+    void theStructuredAddressAccountIsResolvedOncePerWalk() throws Exception {
+      try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+          MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+        flags.when(() -> GoFeatureFlags.isEnabled(
+            eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(true);
+        accounts.when(GoAccountResolver::currentAccountEmail)
+            .thenReturn("localization@etendo.software");
+
+        McpSchemaFieldBuilder.StructuredAddressGate gate =
+            new McpSchemaFieldBuilder.StructuredAddressGate();
+        for (String dbColumnName : java.util.List.of("EM_OBSEPA_StrtNm", "EM_OBSEPA_BldgNb",
+            "EM_OBSEPA_BldgNm")) {
+          assertTrue(include(column("col-sepa", dbColumnName, true, null), java.util.Set.of(),
+              metadata(), gate));
+        }
+        accounts.verify(GoAccountResolver::currentAccountEmail, times(1));
+
+        // A table with none of the 3 columns pays nothing at all.
+        McpSchemaFieldBuilder.StructuredAddressGate untouched =
+            new McpSchemaFieldBuilder.StructuredAddressGate();
+        assertTrue(include(column("col-1", "Name", true, null), java.util.Set.of(), metadata(),
+            untouched));
+        accounts.verify(GoAccountResolver::currentAccountEmail, times(1));
+      }
     }
   }
 
@@ -933,6 +1435,25 @@ class McpSchemaFieldBuilderTest {
       assertEquals("OBUIAPP", fieldObj.getString("processType"));
       assertEquals("Complete Order", fieldObj.getString("processName"));
       assertEquals("OBUIAPP-PROC-001", fieldObj.getString("processId"));
+    }
+
+    @Test
+    @DisplayName("ETP-5669: action is the field (DAL property) name; column keeps the DB name")
+    void buttonActionIsTheFieldName() throws Exception {
+      org.openbravo.model.ad.datamodel.Column col = mock(
+          org.openbravo.model.ad.datamodel.Column.class);
+      when(col.getDBColumnName()).thenReturn("DocAction");
+
+      JSONObject fieldObj = new JSONObject();
+      fieldObj.put("name", "documentAction");
+      fieldObj.put("column", "DocAction");
+      invokeStatic("addButtonInfo",
+          new Class<?>[]{ JSONObject.class, org.openbravo.model.ad.datamodel.Column.class,
+              String.class, boolean.class },
+          fieldObj, col, null, false);
+
+      assertEquals("documentAction", fieldObj.getString("action"));
+      assertEquals("DocAction", fieldObj.getString("column"));
     }
 
     @Test
@@ -1229,13 +1750,13 @@ class McpSchemaFieldBuilderTest {
               java.util.Map.class,
               java.util.Map.class,
               java.util.Map.class,
-              java.util.Set.class },
+              java.util.Set.class, String.class },
           col, tab, null,
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
-          new java.util.HashSet<>());
+          new java.util.HashSet<>(), null);
 
       assertEquals("button", result.getString("type"));
       assertEquals("Y", result.getString("triggerValue"));
@@ -1440,13 +1961,13 @@ class McpSchemaFieldBuilderTest {
               java.util.Map.class,
               java.util.Map.class,
               java.util.Map.class,
-              java.util.Set.class },
+              java.util.Set.class, String.class },
           col, tab, null,
           new java.util.HashMap<>(),
           businessCriticalMap,
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
-          new java.util.HashSet<>());
+          new java.util.HashSet<>(), null);
 
       assertTrue(result.getBoolean("businessCritical"));
     }
@@ -1465,13 +1986,13 @@ class McpSchemaFieldBuilderTest {
               java.util.Map.class,
               java.util.Map.class,
               java.util.Map.class,
-              java.util.Set.class },
+              java.util.Set.class, String.class },
           col, tab, null,
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
-          new java.util.HashSet<>());
+          new java.util.HashSet<>(), null);
 
       assertFalse(result.getBoolean("businessCritical"));
     }
@@ -1493,13 +2014,13 @@ class McpSchemaFieldBuilderTest {
               java.util.Map.class,
               java.util.Map.class,
               java.util.Map.class,
-              java.util.Set.class },
+              java.util.Set.class, String.class },
           col, tab, null,
           new java.util.HashMap<>(),
           businessCriticalMap,
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
-          new java.util.HashSet<>());
+          new java.util.HashSet<>(), null);
 
       assertFalse(result.getBoolean("businessCritical"));
     }
@@ -1536,13 +2057,13 @@ class McpSchemaFieldBuilderTest {
               java.util.Map.class,
               java.util.Map.class,
               java.util.Map.class,
-              java.util.Set.class },
+              java.util.Set.class, String.class },
           col, buildTab(), null,
           new java.util.HashMap<>(),
           businessCriticalMap,
           new java.util.HashMap<>(),
           new java.util.HashMap<>(),
-          new java.util.HashSet<>());
+          new java.util.HashSet<>(), null);
     }
 
     /**
@@ -1938,9 +2459,9 @@ class McpSchemaFieldBuilderTest {
               java.util.Map.class,
               java.util.Map.class,
               java.util.Map.class,
-              java.util.Set.class },
+              java.util.Set.class, String.class },
           col, tab, null, visibilityMap, new java.util.HashMap<>(), readOnlyMap,
-          new java.util.HashMap<>(), new java.util.HashSet<>());
+          new java.util.HashMap<>(), new java.util.HashSet<>(), null);
     }
 
     /**
@@ -2272,6 +2793,123 @@ class McpSchemaFieldBuilderTest {
     }
   }
 
+  // ─── MCP_CONFIG fields.userRequired override (ETP-5791) ─────────────
+
+  @Nested
+  @DisplayName("fields.userRequired override")
+  class UserRequiredOverride {
+
+    /** An editable descriptor whose userRequired is derived exactly as buildSchemaField does. */
+    private JSONObject derivedEditable(boolean mandatory) throws Exception {
+      JSONObject fieldObj = new JSONObject().put("name", "vendor").put("required", mandatory);
+      invokeStatic("addVisibility",
+          new Class<?>[]{ JSONObject.class, String.class, boolean.class },
+          fieldObj, McpSchemaFieldBuilder.VISIBILITY_EDITABLE, mandatory);
+      return fieldObj;
+    }
+
+    /**
+     * The override replaces the structural rule in both directions, and leaves it standing when
+     * unstated. The raw {@code required} (AD NOT NULL) is the contract and is never touched.
+     */
+    @ParameterizedTest(name = "mandatory={0} override={1} -> userRequired={2}")
+    @CsvSource({
+        "true,  false, false",
+        "true,  -,     true",
+        "false, true,  true",
+        "false, -,     false",
+    })
+    void overrideReplacesTheDerivedFlag(boolean mandatory, String override, boolean expected)
+        throws Exception {
+      JSONObject fieldObj = derivedEditable(mandatory);
+      Boolean configured = "-".equals(override) ? null : Boolean.valueOf(override);
+
+      McpUserRequiredOverride.apply(fieldObj, configured);
+
+      assertEquals(expected, fieldObj.getBoolean(McpSchemaFieldBuilder.KEY_USER_REQUIRED));
+      assertEquals(mandatory, fieldObj.getBoolean("required"),
+          "the override changes the advice, never the AD contract");
+    }
+
+    @Test
+    @DisplayName("a button ignores the override — it carries no payload value to require")
+    void buttonIgnoresTheOverride() throws Exception {
+      JSONObject button = new JSONObject().put("name", "docAction").put("type", "button");
+
+      McpUserRequiredOverride.apply(button, Boolean.TRUE);
+
+      assertFalse(button.has(McpSchemaFieldBuilder.KEY_USER_REQUIRED));
+    }
+
+    @Test
+    @DisplayName("a precondition requirement still forces userRequired over a false override")
+    void preconditionOutranksAFalseOverride() throws Exception {
+      JSONObject fieldObj = derivedEditable(true);
+      McpUserRequiredOverride.apply(fieldObj, Boolean.FALSE);
+      JSONArray fields = new JSONArray().put(fieldObj);
+
+      McpSchemaFieldBuilder.applyPreconditionRequirements(fields, Map.of("vendor", ""));
+
+      assertTrue(fields.getJSONObject(0).getBoolean(McpSchemaFieldBuilder.KEY_USER_REQUIRED));
+    }
+
+    @Nested
+    @DisplayName("loadFieldMetadata")
+    class Load {
+
+      private OBDal mockOBDal;
+      private MockedStatic<OBDal> obDalMock;
+
+      @BeforeEach
+      void setUp() {
+        // The real fields section must be registered; see McpFieldViewTest#isolateSectionRegistry.
+        McpConfigSections.resetForTests();
+        McpConfigCache.invalidateAll();
+        mockOBDal = mock(OBDal.class);
+        obDalMock = mockStatic(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(mockOBDal);
+      }
+
+      @AfterEach
+      void tearDown() {
+        obDalMock.close();
+        McpConfigSections.resetForTests();
+        McpConfigCache.invalidateAll();
+      }
+
+      private SFField sfField(String id, String columnId, String fieldConfig) {
+        SFField field = mock(SFField.class);
+        Column col = mock(Column.class);
+        when(col.getId()).thenReturn(columnId);
+        when(field.getId()).thenReturn(id);
+        when(field.getADColumn()).thenReturn(col);
+        when(field.getVisibility()).thenReturn(McpSchemaFieldBuilder.VISIBILITY_EDITABLE);
+        when(field.isIncluded()).thenReturn(Boolean.TRUE);
+        when(field.isReadOnly()).thenReturn(Boolean.FALSE);
+        when(field.get(SFField.PROPERTY_MCPCONFIG)).thenReturn(fieldConfig);
+        return field;
+      }
+
+      @Test
+      @DisplayName("maps only the columns whose override states userRequired")
+      @SuppressWarnings("unchecked")
+      void mapsOnlyStatedOverrides() {
+        SFEntity sfEntity = mock(SFEntity.class);
+        when(sfEntity.getId()).thenReturn("entity-user-required");
+        SFField overridden = sfField("sf-ur-1", "col-vendor",
+            "{\"fields\":{\"userRequired\":false,\"reason\":\"inherited from the category\"}}");
+        SFField plain = sfField("sf-ur-2", "col-name", null);
+        OBCriteria<SFField> crit = mock(OBCriteria.class);
+        when(mockOBDal.createCriteria(SFField.class)).thenReturn(crit);
+        when(crit.list()).thenReturn(List.of(overridden, plain));
+
+        McpSchemaFieldBuilder.FieldMetadata meta = McpSchemaFieldBuilder.loadFieldMetadata(sfEntity);
+
+        assertEquals(Map.of("col-vendor", Boolean.FALSE), meta.userRequiredByColumnId);
+      }
+    }
+  }
+
   // ─── applyCuratedLabels (IMP-1) ─────────────────────────────────────
 
   @Nested
@@ -2337,6 +2975,90 @@ class McpSchemaFieldBuilderTest {
       assertEquals("EM_Aeatsii_Descripcion_Sii", fields.getJSONObject(0).getString("label"));
       McpSchemaFieldBuilder.applyCuratedLabels(fields, null);
       assertEquals("EM_Aeatsii_Descripcion_Sii", fields.getJSONObject(0).getString("label"));
+    }
+  }
+
+  // ─── loadFieldLabels: versioned label catalog (ETP-5840, QA CP-12c) ─
+
+  /**
+   * {@code mcp_field_labels_<lang>.properties} wins over {@code AD_FIELD_TRL} / {@code AD_FIELD.name}
+   * (and, under {@code .description}, over the AD description) for the language it has an entry in;
+   * any other language or column keeps the AD text. No
+   * {@code AD_FIELD_TRL} row is stubbed, so the AD label is the field's base name.
+   */
+  @Nested
+  @DisplayName("loadFieldLabels catalog")
+  class LoadFieldLabelsCatalog {
+
+    private org.openbravo.model.ad.ui.Field field(String id, String colName, String name) {
+      org.openbravo.model.ad.datamodel.Column col = mock(
+          org.openbravo.model.ad.datamodel.Column.class);
+      when(col.getDBColumnName()).thenReturn(colName);
+      org.openbravo.model.ad.ui.Field f = mock(org.openbravo.model.ad.ui.Field.class);
+      when(f.getId()).thenReturn(id);
+      when(f.isActive()).thenReturn(true);
+      when(f.getColumn()).thenReturn(col);
+      when(f.getName()).thenReturn(name);
+      when(f.getDescription()).thenReturn(name + " description");
+      return f;
+    }
+
+    private Map<String, String[]> labels(String tableName, String langCode) {
+      org.openbravo.model.ad.ui.Field rate = field("f1", "EM_ETGO_Currency_Rate", "Exchange rate");
+      org.openbravo.model.ad.ui.Field other = field("f2", "DateOrdered", "Order Date");
+      org.openbravo.model.ad.datamodel.Table table = mock(
+          org.openbravo.model.ad.datamodel.Table.class);
+      when(table.getDBTableName()).thenReturn(tableName);
+      org.openbravo.model.ad.ui.Tab tab = mock(org.openbravo.model.ad.ui.Tab.class);
+      when(tab.getTable()).thenReturn(table);
+      when(tab.getADFieldList()).thenReturn(java.util.Arrays.asList(rate, other));
+      @SuppressWarnings("unchecked")
+      OBCriteria<org.openbravo.model.ad.ui.FieldTrl> crit = mock(OBCriteria.class);
+      when(crit.list()).thenReturn(java.util.Collections.emptyList());
+      OBDal dal = mock(OBDal.class);
+      when(dal.createCriteria(org.openbravo.model.ad.ui.FieldTrl.class)).thenReturn(crit);
+      try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+          MockedStatic<OBContext> ctxStatic = mockStatic(OBContext.class)) {
+        dalStatic.when(OBDal::getInstance).thenReturn(dal);
+        return McpSchemaFieldBuilder.loadFieldLabels(tab, langCode);
+      }
+    }
+
+    @ParameterizedTest(name = "{0} {1} → {3}")
+    @CsvSource({
+        "C_Order,   es_ES, EM_ETGO_CURRENCY_RATE, Tasa de cambio",
+        "C_Invoice, es_ES, EM_ETGO_CURRENCY_RATE, Tasa de cambio",
+        "C_Order,   es_AR, EM_ETGO_CURRENCY_RATE, Tasa de cambio",
+        "C_Order,   en_US, EM_ETGO_CURRENCY_RATE, Exchange rate",
+        "C_Order,   es_ES, DATEORDERED,           Order Date",
+        "M_InOut,   es_ES, EM_ETGO_CURRENCY_RATE, Exchange rate",
+    })
+    void catalogEntryWinsOnlyForItsLanguageAndColumn(String tableName, String langCode,
+        String columnKey, String expected) {
+      String[] labelDesc = labels(tableName, langCode).get(columnKey);
+
+      assertEquals(expected, labelDesc[0]);
+    }
+
+    @ParameterizedTest(name = "{0} {1} {2} → catalog description: {3}")
+    @CsvSource({
+        "C_Order,   es_ES, EM_ETGO_CURRENCY_RATE, true",
+        "C_Invoice, es_ES, EM_ETGO_CURRENCY_RATE, true",
+        "C_Order,   en_US, EM_ETGO_CURRENCY_RATE, false",
+        "C_Order,   es_ES, DATEORDERED,           false",
+        "M_InOut,   es_ES, EM_ETGO_CURRENCY_RATE, false",
+    })
+    void catalogDescriptionWinsOnlyForItsLanguageAndColumn(String tableName, String langCode,
+        String columnKey, boolean fromCatalog) {
+      String description = labels(tableName, langCode).get(columnKey)[1];
+
+      if (fromCatalog) {
+        assertTrue(description.startsWith("Tasa de cambio de la moneda de la organizaci\u00f3n"),
+            description);
+      } else {
+        String adName = "DATEORDERED".equals(columnKey) ? "Order Date" : "Exchange rate";
+        assertEquals(adName + " description", description);
+      }
     }
   }
 
@@ -2408,7 +3130,7 @@ class McpSchemaFieldBuilderTest {
             .thenReturn(List.of());
 
         JSONArray fields = McpSchemaFieldBuilder.buildVirtualFieldsArray(sfEntity, null,
-            java.util.Set.of());
+            java.util.Set.of(), null);
 
         assertEquals(0, fields.length());
       }
@@ -2456,7 +3178,7 @@ class McpSchemaFieldBuilderTest {
         models.when(ModelProvider::getInstance).thenReturn(modelProvider);
 
         JSONArray fields = McpSchemaFieldBuilder.buildVirtualFieldsArray(sfEntity, wrapperTab,
-            java.util.Set.of());
+            java.util.Set.of(), null);
 
         assertEquals(2, fields.length());
         for (int i = 0; i < fields.length(); i++) {
@@ -2499,12 +3221,112 @@ class McpSchemaFieldBuilderTest {
         models.when(ModelProvider::getInstance).thenReturn(modelProvider);
 
         JSONArray fields = McpSchemaFieldBuilder.buildVirtualFieldsArray(sfEntity, wrapperTab,
-            java.util.Set.of());
+            java.util.Set.of(), null);
 
         String prompt = fields.getJSONObject(0).getString("agentPrompt");
         assertTrue(prompt.contains("regionName"), "prompt must state the exclusion with regionName");
         assertTrue(prompt.contains("country"), "prompt must state the dependency on the country");
       }
+    }
+  }
+
+  // ─── buildPropertyPathFieldsArray (ETP-6148) ─────────────────────────
+
+  /**
+   * ETP-6148: the descriptors {@code etendo_schema} publishes for the property-path fields of the
+   * mocked remittance-line model ({@code NeoPropertyPathsTestSupport}): read-only, typed and
+   * labelled from the column the path ends on, and naming the path the value comes from.
+   */
+  @Nested
+  @DisplayName("buildPropertyPathFieldsArray")
+  class BuildPropertyPathFieldsArray {
+
+    private JSONArray build() throws Exception {
+      com.etendoerp.go.schemaforge.data.SFEntity sfEntity =
+          mock(com.etendoerp.go.schemaforge.data.SFEntity.class);
+      Entity dalEntity = mock(Entity.class);
+      when(dalEntity.getName()).thenReturn("REM_RemittanceLine");
+      com.etendoerp.go.schemaforge.NeoFieldFilter filter =
+          mock(com.etendoerp.go.schemaforge.NeoFieldFilter.class);
+      com.etendoerp.go.schemaforge.NeoPropertyPaths paths =
+          com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.allPaths();
+      when(filter.propertyPaths()).thenReturn(paths);
+      Column partnerColumn = column("Business Partner", "30");
+      Column amountColumn = column("Amount", "12");
+      OBDal dal = mock(OBDal.class);
+      when(dal.get(Column.class,
+          com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.COLUMN_PARTNER))
+          .thenReturn(partnerColumn);
+      when(dal.get(Column.class,
+          com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.COLUMN_AMOUNT))
+          .thenReturn(amountColumn);
+
+      try (MockedStatic<com.etendoerp.go.schemaforge.NeoFieldFilter> filters =
+          mockStatic(com.etendoerp.go.schemaforge.NeoFieldFilter.class);
+          MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
+        filters.when(() -> com.etendoerp.go.schemaforge.NeoFieldFilter.forEntity(sfEntity,
+            "REM_RemittanceLine")).thenReturn(filter);
+        dalStatic.when(OBDal::getInstance).thenReturn(dal);
+        return McpPathFieldSchema.build(sfEntity, dalEntity);
+      }
+    }
+
+    private Column column(String name, String referenceId) {
+      org.openbravo.model.ad.domain.Reference reference =
+          mock(org.openbravo.model.ad.domain.Reference.class);
+      when(reference.getId()).thenReturn(referenceId);
+      Column column = mock(Column.class);
+      when(column.getName()).thenReturn(name);
+      when(column.getReference()).thenReturn(reference);
+      return column;
+    }
+
+    @Test
+    @DisplayName("one read-only descriptor per path field, in declaration order")
+    void oneReadOnlyDescriptorPerPathField() throws Exception {
+      JSONArray fields = build();
+
+      assertEquals(3, fields.length());
+      assertEquals("scheduleBusinessPartner", fields.getJSONObject(0).getString("name"));
+      assertEquals("scheduleAmount", fields.getJSONObject(1).getString("name"));
+      assertEquals("partnerCreditUsed", fields.getJSONObject(2).getString("name"));
+      for (int i = 0; i < fields.length(); i++) {
+        JSONObject field = fields.getJSONObject(i);
+        assertTrue(field.getBoolean(McpSchemaFieldBuilder.KEY_READ_ONLY));
+        assertEquals(McpSchemaFieldBuilder.VISIBILITY_READ_ONLY,
+            field.getString(McpSchemaFieldBuilder.KEY_VISIBILITY));
+        assertFalse(field.getBoolean("required"));
+        assertFalse(field.getBoolean("businessCritical"));
+        assertFalse(McpSchemaFieldBuilder.isAgentSuppliable(field),
+            field.getString("name") + " must never be offered for a write");
+      }
+    }
+
+    @Test
+    @DisplayName("type and label come from the column the path ends on")
+    void typeAndLabelComeFromTheTargetColumn() throws Exception {
+      JSONArray fields = build();
+
+      JSONObject partner = fields.getJSONObject(0);
+      assertEquals("Business Partner", partner.getString(McpConstants.KEY_LABEL));
+      assertEquals(McpSchemaFieldBuilder.mapColumnType("30"), partner.getString("type"));
+      assertEquals("paymentScheduleDetail.businessPartner", partner.getString("propertyPath"));
+      JSONObject amount = fields.getJSONObject(1);
+      assertEquals("Amount", amount.getString(McpConstants.KEY_LABEL));
+      assertEquals(McpSchemaFieldBuilder.mapColumnType("12"), amount.getString("type"));
+      JSONObject computed = fields.getJSONObject(2);
+      assertEquals("creditUsed", computed.getString(McpConstants.KEY_LABEL),
+          "no column behind it: the property name");
+      assertEquals(McpSchemaFieldBuilder.mapColumnType(null), computed.getString("type"));
+    }
+
+    @Test
+    @DisplayName("nothing without an entity")
+    void nothingWithoutAnEntity() throws Exception {
+      assertEquals(0, McpPathFieldSchema.build(null,
+          mock(Entity.class)).length());
+      assertEquals(0, McpPathFieldSchema.build(
+          mock(com.etendoerp.go.schemaforge.data.SFEntity.class), null).length());
     }
   }
 }

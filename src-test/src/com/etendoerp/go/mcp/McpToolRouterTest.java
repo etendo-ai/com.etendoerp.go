@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
@@ -46,10 +47,17 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * instance via OBBaseTest. These tests cover the pure-logic, no-DAL parts
  * plus the authorization guard and exception-wrapping logic of {@code route()}.
  *
+ * <p>ETP-5051: {@code etendo_create} runs its insert inside the plan-quota gate. The router method
+ * needs a live DAL and an {@code AD_Tab}, so that wiring is pinned with {@link McpSourceScanner}
+ * (as the other MCP call-site guards are); the gate's behaviour is covered by
+ * {@code NeoQuotaWriteGateTest} and the refusal's MCP translation by {@code McpHookExecutorTest}.
+ *
  * @covers com.etendoerp.go.mcp.McpToolRouter
  * @covers com.etendoerp.go.mcp.McpToolResponses
  * @covers com.etendoerp.go.mcp.McpResponseSanitizer
  * @covers com.etendoerp.go.mcp.McpSchemaFieldBuilder
+ * @covers com.etendoerp.go.mcp.McpWriteRequestSupport
+ * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
  */
 public class McpToolRouterTest {
 
@@ -178,6 +186,25 @@ public class McpToolRouterTest {
     assertFalse("error result must not be pretty-printed: " + text, text.contains("\n"));
   }
 
+  /**
+   * ETP-6158: the root of an MCP error result is the error object the client reads, so a Classic
+   * fiscal message recognised there (here already reworded for GO) publishes its AD_MESSAGE key
+   * in a root {@code messageKeys}.
+   */
+  @Test
+  public void testWrapAsErrorContentPublishesTheClassicMessageKeyAtTheRoot() throws Exception {
+    JSONObject error = new JSONObject().put("status", "error").put("title", "Error: ")
+        .put("message", "El contacto no está marcado como Factura Simplificada, así que su NIF es obligatorio. Complétalo en Contactos.").put("error", "validation_error")
+        .put("detail", "Request failed with status 400");
+
+    JSONObject result = McpToolRouter.wrapAsErrorContent(error);
+
+    JSONObject parsed = new JSONObject(
+        result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString("text"));
+    assertEquals("El contacto no está marcado como Factura Simplificada, así que su NIF es obligatorio. Complétalo en Contactos.", parsed.getString("message"));
+    assertEquals("TBAI_EmptyNifCode", parsed.getJSONArray("messageKeys").getString(0));
+  }
+
   /** IMP-53: the unexpected-failure envelope is rendered compact. */
   @Test
   public void testUnexpectedErrorBodyIsCompact() throws Exception {
@@ -215,6 +242,148 @@ public class McpToolRouterTest {
     JSONObject block = content.getJSONObject(0);
     assertEquals("text", block.getString("type"));
     assertEquals("Something failed", block.getString("text"));
+  }
+
+  /**
+   * ETP-6158: an exception message passed as plain text can carry a Classic fiscal message; it
+   * leaves the MCP reworded for GO, in the language captured for the request (here the current
+   * {@code OBContext} language, nothing having been captured). The SII sentence and the raw
+   * {@code @KEY@} token need no AD_MESSAGE row, so no database is involved.
+   */
+  @Test
+  public void testWrapAsErrorContentRemapsAClassicMessageInThePlainText() throws Exception {
+    try (MockedStatic<OBContext> ctx = contextInLanguage("es_ES")) {
+      JSONObject result = McpToolRouter.wrapAsErrorContent("Process execution failed: "
+          + "La factura debe contener información en el campo Clave tipo factura.");
+
+      assertTrue(result.getBoolean(FIELD_IS_ERROR));
+      assertEquals("Process execution failed: La factura debe contener información en el campo "
+          + "Tipo factura.", result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString("text"));
+    }
+    try (MockedStatic<OBContext> ctx = contextInLanguage("en_US")) {
+      JSONObject result = McpToolRouter.wrapAsErrorContent("Error: @TBAI_ConfigNotFound@");
+
+      assertEquals("Error: There is no active TicketBAI configuration for this organization. "
+          + "Check it in Taxes → Fiscal Configuration (TicketBAI tab).",
+          result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString("text"));
+    }
+  }
+
+  /**
+   * ETP-6158: every JSON tool result rendered by {@link McpResponseSanitizer#render} has its
+   * Classic fiscal messages reworded, at any depth; a plain (non-error) result gets no root
+   * {@code messageKeys}, only the {@code error} object inside it does.
+   */
+  @Test
+  public void testRenderRemapsClassicMessagesAtAnyDepth() throws Exception {
+    JSONObject body = new JSONObject()
+        .put("message", "Error: @TBAI_ConfigNotFound@")
+        .put("results", new JSONArray().put(new JSONObject().put("error", new JSONObject()
+            .put("message", "@TBAI_ConfigNotFound@ (organización 2)"))));
+
+    String rendered;
+    try (MockedStatic<OBContext> ctx = contextInLanguage("es_ES")) {
+      rendered = McpResponseSanitizer.render(body);
+    }
+
+    JSONObject parsed = new JSONObject(rendered);
+    String go = "No hay ninguna configuración de TicketBAI activa para esta organización. "
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI).";
+    assertEquals("Error: " + go, parsed.getString("message"));
+    assertFalse(parsed.has("messageKeys"));
+    JSONObject error = parsed.getJSONArray("results").getJSONObject(0).getJSONObject("error");
+    assertEquals(go + " (organización 2)", error.getString("message"));
+    assertEquals("TBAI_ConfigNotFound", error.getJSONArray("messageKeys").getString(0));
+  }
+
+  /**
+   * ETP-5806 CP-8b (QA Pasada 2, bloqueante, persists) — repro for one of the 3 affected
+   * entities: an {@code etendo_list} on {@code warehouse}/{@code contacts}/{@code bp-location}
+   * returned the raw {@code IdentifierProvider}-built {@code locationAddress$_identifier}
+   * (address-wrapper FK identifier) with consecutive {@code " - "} separators wherever an
+   * optional address segment (second line, region) was blank — e.g.
+   * {@code "Poligono Industrial Norte, s/n - Nave 3 - - - Getafe - - España"}. A client-side fix
+   * only cleaned what the SPA itself rendered; an MCP agent reading {@code etendo_list} directly
+   * still saw the raw string. {@link McpResponseSanitizer#render} must now clean every
+   * {@code "<prop>$_identifier"} (and the bare {@code "_identifier"}) key, at any depth, the same
+   * way every other JSON result it renders is sanitised.
+   */
+  @Test
+  public void testRenderCleansDashJoinedIdentifiersAtAnyDepth() throws Exception {
+    JSONObject row = new JSONObject()
+        .put("id", "bpl-1")
+        .put("locationAddress$_identifier",
+            "Poligono Industrial Norte, s/n - Nave 3 - - - Getafe - - España")
+        .put("_identifier", "Nave 3 - - Getafe");
+    JSONObject body = new JSONObject()
+        .put("response", new JSONObject().put("data", new JSONArray().put(row)));
+
+    String rendered = McpResponseSanitizer.render(body);
+
+    JSONObject parsed = new JSONObject(rendered);
+    JSONObject cleanedRow = parsed.getJSONObject("response").getJSONArray("data").getJSONObject(0);
+    assertEquals("Poligono Industrial Norte, s/n - Nave 3 - Getafe - España",
+        cleanedRow.getString("locationAddress$_identifier"));
+    assertEquals("Nave 3 - Getafe", cleanedRow.getString("_identifier"));
+  }
+
+  /**
+   * An identifier with no blank segment at all — the common case for most entities — is left
+   * byte-for-byte unchanged, including one that legitimately contains {@code " - "} between two
+   * non-blank segments (ETP-5806 CP-8b).
+   */
+  @Test
+  public void testRenderLeavesACleanDashJoinedIdentifierUnchanged() throws Exception {
+    JSONObject row = new JSONObject().put("name$_identifier", "Product A - Variant B");
+    JSONObject body = new JSONObject().put("row", row);
+
+    String rendered = McpResponseSanitizer.render(body);
+
+    assertEquals("Product A - Variant B",
+        new JSONObject(rendered).getJSONObject("row").getString("name$_identifier"));
+  }
+
+  /**
+   * Direct coverage of {@link McpResponseSanitizer#sanitizeDashJoinedIdentifier} for a
+   * separator-run sitting at the very START of the string (leading blank segment(s)) — reviewed
+   * by hand during ETP-5806 CP-8b follow-up but never pinned as a test until now.
+   */
+  @Test
+  public void testSanitizeDashJoinedIdentifierDropsALeadingSeparatorRun() {
+    assertEquals("Madrid",
+        McpResponseSanitizer.sanitizeDashJoinedIdentifier(" -  - Madrid"));
+  }
+
+  /**
+   * Mirror case: a separator-run at the very END of the string (trailing blank segment(s)).
+   */
+  @Test
+  public void testSanitizeDashJoinedIdentifierDropsATrailingSeparatorRun() {
+    assertEquals("Madrid",
+        McpResponseSanitizer.sanitizeDashJoinedIdentifier("Madrid -  - "));
+  }
+
+  /**
+   * A literal 3+-consecutive-blank run in the middle collapses to a single separator, same as a
+   * single blank segment would — {@link McpResponseSanitizer}'s dash-run pattern matches the
+   * whole repeated-token run regardless of how many blank segments produced it.
+   */
+  @Test
+  public void testSanitizeDashJoinedIdentifierCollapsesALongBlankRun() {
+    assertEquals("A - B",
+        McpResponseSanitizer.sanitizeDashJoinedIdentifier("A - - - - B"));
+  }
+
+  /** A static OBContext whose language is {@code code}; the caller closes it. */
+  private static MockedStatic<OBContext> contextInLanguage(String code) {
+    org.openbravo.model.ad.system.Language language =
+        mock(org.openbravo.model.ad.system.Language.class);
+    when(language.getLanguage()).thenReturn(code);
+    OBContext context = mock(OBContext.class);
+    when(context.getLanguage()).thenReturn(language);
+    MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+    ctx.when(OBContext::getOBContext).thenReturn(context);
+    return ctx;
   }
 
   /** Tests that wrapAsErrorContent handles an empty error message. */
@@ -1507,4 +1676,438 @@ public class McpToolRouterTest {
     assertFalse(body.startsWith("Error executing"));
   }
 
+  /**
+   * ETP-5051 — the quota gate wraps the insert of {@code etendo_create}: the add is the create
+   * handed to {@code NeoQuotaWriteGate.run} (which picks its service, refuses before the write when
+   * the client's quotas cannot be read, and checks the created row right after it), and a refusal
+   * leaves the router through the MCP error translation before anything reads the add result.
+   */
+  @Test
+  public void testCreateRunsItsInsertInsideTheQuotaGate() {
+    String body = McpSourceScanner.stripComments(McpSourceScanner.methodBody(
+        McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleCreate"));
+
+    // Anchored on the calls, never on local variable names, and each searched after the one
+    // before it, so a rename does not break it and an earlier unrelated call cannot satisfy it.
+    int run = indexOf(body, "NeoQuotaWriteGate.run(", 0);
+    int add = indexOf(body, ".add(", run);
+    int refusal = indexOf(body, "neoResponseToMcpResult(", add);
+    int successRead = indexOf(body, "new JSONObject(", refusal);
+
+    assertTrue("the add is the create handed to the gate (never run before it)", run < add);
+    assertTrue("a refusal returns before the add result is read as a success",
+        add < refusal && refusal < successRead);
+    assertEquals("etendo_create inserts exactly once", 1,
+        body.split("\\.\\s*add\\s*\\(", -1).length - 1);
+  }
+
+  private static int indexOf(String body, String code, int from) {
+    int at = body.replaceAll("\\s+", " ").indexOf(code, from);
+    assertTrue("handleCreate no longer contains `" + code + "`: the ETP-5051 quota gate was"
+        + " dropped from etendo_create, or refactored and this guard needs updating", at >= 0);
+    return at;
+  }
+
+  // ── handleCreate: what the pre-hook can tell about the agent's choices ─
+
+  /**
+   * {@code etendo_create} fills the mandatory defaults into the body BEFORE it dispatches the
+   * entity's pre-hook, so key presence there no longer says what the agent sent (a contact's
+   * {@code customer=true} is the AD default as often as a choice). The pre-hook must therefore be
+   * handed the key set of {@code userProvided} — the snapshot taken before the defaults pass and
+   * never reassigned — on the very context it is dispatched with. The consumer side (a defaulted
+   * key outside that set is not explicit) is specified in {@code ContactTypeRulesTest}.
+   *
+   * <p>Asserted on the source, as the other {@code handleCreate} call-site guards are
+   * ({@link McpSourceScanner}): reaching the dispatch needs {@code DefaultJsonDataService},
+   * {@code ModelProvider} and an {@code AD_Tab}, which cannot run in a unit test.</p>
+   */
+  @Test
+  public void testCreatePreHookIsHandedTheKeysTheAgentSentBeforeDefaults() {
+    String body = McpSourceScanner.methodBody(
+        McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleCreate")
+        .replaceAll("\\s+", "");
+
+    int snapshot = indexOrFail(body, "JSONObjectuserProvided=newJSONObject(filteredBody.toString());");
+    int defaults = indexOrFail(body, "NeoMandatoryDefaultsService.injectMandatoryDefaults(");
+    int hookContext = indexOrFail(body, "NeoContexthookCtx=McpHookExecutor.buildHookContext(");
+    int attribute = indexOrFail(body, "hookCtx.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,"
+        + "NeoCrudHelper.snapshotBodyFields(userProvided));");
+    int handedOver = indexOrFail(body, ".context(hookCtx)");
+    int dispatch = indexOrFail(body, "NeoExtensionDispatcher.dispatch(");
+
+    assertTrue("userProvided must be captured before injectMandatoryDefaults fills the body",
+        snapshot < defaults);
+    assertEquals("userProvided must not be reassigned after the snapshot", 1,
+        body.split("userProvided=", -1).length - 1);
+    assertTrue("the client-provided keys must be set on the hook context before it is dispatched",
+        hookContext < attribute && attribute < handedOver && handedOver < dispatch);
+  }
+
+  // ── property-path fields (ETP-6148) ─────────────────────────────────
+
+  /**
+   * ETP-6148: {@code etendo_list} and {@code etendo_get} read the property-path fields exactly as
+   * the REST list and GET by id do: the paths are applied to the datasource parameters before
+   * core runs the fetch, and the field filter hands the values back under their API keys after
+   * it. Asserted on the source ({@link McpSourceScanner}) like the other router call sites; the
+   * rewriting itself is specified in {@code NeoPropertyPathsTest}.
+   */
+  @Test
+  public void testListAndGetApplyThePropertyPathsBeforeTheFetch() {
+    String source = McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java");
+    for (String method : new String[] { "handleList", "handleGet" }) {
+      String body = McpSourceScanner.stripComments(McpSourceScanner.methodBody(source, method))
+          .replaceAll("\\s+", "");
+      int apply = body.indexOf("NeoPropertyPaths.of(fieldFilter).applyToReadParams(params);");
+      int fetch = body.indexOf("jsonService.fetch(params)");
+      int restore = body.indexOf("fieldFilter.filterGetResponse(responseJson);");
+      assertTrue(method + " no longer applies the property paths to its read params",
+          apply >= 0);
+      assertTrue(method + ": the paths must be applied before the fetch", apply < fetch);
+      assertTrue(method + ": the field filter restores the API keys after the fetch",
+          fetch < restore);
+    }
+  }
+
+  /** ETP-6148: etendo_schema publishes the property-path descriptors with the virtual fields. */
+  @Test
+  public void testSchemaPublishesThePropertyPathFields() {
+    String body = McpSourceScanner.stripComments(McpSourceScanner.methodBody(
+        McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleSchema"))
+        .replaceAll("\\s+", "");
+    int paths = body.indexOf("McpSchemaFieldBuilder.appendVirtualFields(fieldsArray,"
+        + "McpPathFieldSchema.build(sfEntity,dalEntity));");
+    int preconditions = body.indexOf("McpSchemaFieldBuilder.applyPreconditionRequirements(");
+    assertTrue("handleSchema no longer appends the property-path descriptors", paths >= 0);
+    assertTrue("the path descriptors must be in the array the views are built from",
+        paths < preconditions);
+  }
+
+  private static int indexOrFail(String body, String anchor) {
+    int index = body.indexOf(anchor);
+    assertTrue("handleCreate no longer contains " + anchor + " — either the call was dropped or"
+        + " the method was refactored and this guard needs updating", index >= 0);
+    return index;
+  }
+
+  // ── classified failures (ETP-5782) ───────────────────────────────────
+
+  /** A keyed refusal thrown out of a tool is a business rule the agent can act on, not a fault. */
+  @Test
+  public void testUnexpectedKeyedRefusalIsABusinessRuleEnvelope() throws Exception {
+    org.openbravo.erpCommon.utility.OBError translated =
+        new org.openbravo.erpCommon.utility.OBError();
+    translated.setMessage("Cannot change business partner or price list if there are lines.");
+    try (MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+        mockStatic(org.openbravo.dal.service.OBDal.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(org.openbravo.dal.service.OBDal::getInstance)
+          .thenReturn(mock(org.openbravo.dal.service.OBDal.class));
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(
+          org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+          org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString()))
+          .thenReturn(translated);
+
+      JSONObject envelope = new JSONObject(McpToolResponses.buildUnexpectedErrorBody(
+          "etendo_update", new org.openbravo.base.exception.OBException("@20502@")));
+
+      assertEquals(422, envelope.getInt("status"));
+      assertEquals("validation_error", envelope.getString("error"));
+      assertEquals("business_rule", envelope.getString("code"));
+      assertEquals("Cannot change business partner or price list if there are lines.",
+          envelope.getString("detail"));
+      assertEquals("20502", envelope.getJSONArray("messageKeys").getString(0));
+      assertFalse("a refusal is not a bug to report", envelope.has("feedback"));
+      String hint = envelope.getString("hint").toLowerCase(java.util.Locale.ROOT);
+      assertFalse("a post-hook can fail after the main write committed",
+          hint.contains("nothing was written"));
+      assertTrue("the caller must reconcile the current state before retrying",
+          hint.matches("(?s).*(check|verify|inspect|confirm).*"));
+    }
+  }
+
+  /** A row still referenced, captured by NEO's write service, is a 409 conflict on MCP too. */
+  @Test
+  public void testCapturedWriteFailureFollowsItsClassification() throws Exception {
+    JSONObject response = dalFailure("Some core prose");
+    JSONObject classification = new JSONObject().put("status", 409)
+        .put("code", "record_in_use").put("message", "This record cannot be deleted because "
+            + "other records use it.").put("messageKeys", new JSONArray());
+    response.getJSONObject("response").getJSONObject("error")
+        .put("neoClassification", classification);
+
+    JSONObject envelope = invokeCheckJsonServiceError(response, McpConstants.SEE_ALSO_WRITING);
+
+    assertEquals(409, envelope.getInt("status"));
+    assertEquals("conflict", envelope.getString("error"));
+    assertEquals("record_in_use", envelope.getString("code"));
+    assertEquals(McpConstants.SEE_ALSO_WRITING, envelope.getString("seeAlso"));
+  }
+
+  /**
+   * ETP-6158: a classified write failure that already carries a key keeps it; the key of the
+   * Classic message recognised in its {@code detail} is appended once, also when the error result
+   * is rendered a second time (the text is then already the GO one).
+   */
+  @Test
+  public void testClassifiedFailureKeepsItsKeysAndAppendsTheClassicOneOnce() throws Exception {
+    JSONObject response = dalFailure("Some core prose");
+    response.getJSONObject("response").getJSONObject("error").put("neoClassification",
+        new JSONObject().put("status", 422).put("code", "business_rule")
+            .put("message", "No se pudo completar: @TBAI_ConfigNotFound@")
+            .put("messageKeys", new JSONArray().put("APRM_PAYMENTMETHOD_MISSING")));
+    String go = "No hay ninguna configuración de TicketBAI activa para esta organización. "
+        + "Revísala en Impuestos → Configuración Fiscal (pestaña TicketBAI).";
+
+    JSONObject first;
+    JSONObject second;
+    try (MockedStatic<OBContext> ctx = contextInLanguage("es_ES")) {
+      JSONObject envelope = invokeCheckJsonServiceError(response, McpConstants.SEE_ALSO_WRITING);
+      first = new JSONObject(contentText(McpToolRouter.wrapAsErrorContent(envelope)));
+      second = new JSONObject(contentText(McpToolRouter.wrapAsErrorContent(
+          new JSONObject(first.toString()))));
+    }
+
+    for (JSONObject rendered : List.of(first, second)) {
+      assertEquals("No se pudo completar: " + go, rendered.getString("detail"));
+      JSONArray keys = rendered.getJSONArray("messageKeys");
+      assertEquals(rendered.toString(), 2, keys.length());
+      assertEquals("APRM_PAYMENTMETHOD_MISSING", keys.getString(0));
+      assertEquals("TBAI_ConfigNotFound", keys.getString(1));
+    }
+  }
+
+  /** A captured fault keeps this channel's existing answer for a refused write (declared, §4.12.9). */
+  @Test
+  public void testCapturedServerFaultKeepsTheExistingWriteAnswer() throws Exception {
+    JSONObject response = dalFailure("Some core prose");
+    response.getJSONObject("response").getJSONObject("error").put("neoClassification",
+        new JSONObject().put("status", 500).put("code", "server_error"));
+
+    JSONObject envelope = invokeCheckJsonServiceError(response, McpConstants.SEE_ALSO_WRITING);
+
+    assertEquals(422, envelope.getInt("status"));
+    assertEquals("Some core prose", envelope.getString("detail"));
+  }
+
+  /**
+   * An id that resolves to no row: the generic answer, identical whichever entity and id were sent,
+   * so it cannot tell an agent whether the id exists for another tenant.
+   */
+  @Test
+  public void testUnknownReferenceIsGenericAndIdentical() throws Exception {
+    JSONObject first = invokeCheckJsonServiceError(unknownReference("BusinessPartner", "4028E6C7"),
+        McpConstants.SEE_ALSO_WRITING);
+    JSONObject second = invokeCheckJsonServiceError(unknownReference("PriceList", "FFFF0000"),
+        McpConstants.SEE_ALSO_WRITING);
+
+    assertEquals(422, first.getInt("status"));
+    assertEquals("unknown_reference", first.getString("code"));
+    assertFalse(first.toString().contains("BusinessPartner"));
+    assertFalse(first.toString().contains("4028E6C7"));
+    assertEquals(first.toString(), second.toString());
+  }
+
+  private JSONObject unknownReference(String entity, String id) throws Exception {
+    JSONObject errors = new JSONObject().put("id", "New object " + entity + "(null)  (key: " + id
+        + "_" + entity + ") refered to but not present in the import set");
+    JSONObject inner = new JSONObject().put("status", -4).put("errors", errors);
+    return new JSONObject().put("response", inner);
+  }
+
+  // ── ETP-5684: accounting status never reaches a role without showAccountingFields ──
+
+  private static String contentText(JSONObject result) throws Exception {
+    return result.getJSONArray("content").getJSONObject(0).getString("text");
+  }
+
+  private static JSONObject recordWithAccounting() throws Exception {
+    JSONObject row = new JSONObject().put("id", "INV-1").put("posted", "Y")
+        .put("posted$_identifier", "Posted").put("etblkpAccountingstatus", "Y")
+        .put("documentNo", "FV1000003");
+    return new JSONObject().put("data", new JSONArray().put(row));
+  }
+
+  /** Tests that every accounting property is removed, at any depth, for a role without access. */
+  @Test
+  public void testAccountingPropertiesStrippedWithoutTheCapability() throws Exception {
+    try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy> policy =
+        mockStatic(com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      policy.when(com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy::currentRoleSeesAccounting)
+          .thenReturn(false);
+      JSONObject row = new JSONObject(contentText(McpToolRouter.wrapAsTextContent(recordWithAccounting())))
+          .getJSONArray("data").getJSONObject(0);
+      assertFalse(row.has("posted"));
+      assertFalse(row.has("posted$_identifier"));
+      assertFalse(row.has("etblkpAccountingstatus"));
+      assertEquals("FV1000003", row.getString("documentNo"));
+    }
+  }
+
+  /** Tests that a role with access keeps the accounting properties. */
+  @Test
+  public void testAccountingPropertiesKeptWithTheCapability() throws Exception {
+    try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy> policy =
+        mockStatic(com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      policy.when(com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy::currentRoleSeesAccounting)
+          .thenReturn(true);
+      JSONObject row = new JSONObject(contentText(McpToolRouter.wrapAsTextContent(recordWithAccounting())))
+          .getJSONArray("data").getJSONObject(0);
+      assertEquals("Y", row.getString("posted"));
+      assertEquals("Y", row.getString("etblkpAccountingstatus"));
+    }
+  }
+
+  /** Tests that a body with no accounting property never reads the role flag. */
+  @Test
+  public void testNoAccountingPropertyNeverReadsTheRole() throws Exception {
+    try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy> policy =
+        mockStatic(com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      McpToolRouter.wrapAsTextContent(new JSONObject().put("documentNo", "FV1"));
+      policy.verify(com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy::currentRoleSeesAccounting,
+          org.mockito.Mockito.never());
+    }
+  }
+
+  // ── handleUpdate: product change re-derives uOM (QA CP-15, AD message 20111) ──
+
+  /**
+   * {@code etendo_update} on a line that changes {@code product} must re-derive {@code uOM} from
+   * the NEW product, as the REST update does. The agent cannot send uOM (read-only), so without
+   * this the line hits the C_OrderLine trigger with the old unit and is refused (20111).
+   *
+   * <p>Wiring is asserted on the source, as the neighbouring {@code handleCreate} guards are:
+   * reaching it needs {@code DefaultJsonDataService}, {@code ModelProvider} and an AD_Tab. The
+   * derivation itself is specified in {@code NeoCommercialLinePolicyTest}.</p>
+   */
+  @Test
+  public void testUpdateRederivesUomRightAfterTheAgentPriceAndNeverDefersToAClientValue() {
+    String body = McpSourceScanner.methodBody(
+        McpSourceScanner.read("com/etendoerp/go/mcp/McpToolRouter.java"), "handleUpdate")
+        .replaceAll("\\s+", "");
+
+    int price = indexOrFail(body, "McpLinePriceInjector.applyAgentPriceOnUpdate(");
+    int uom = indexOrFail(body, "injectLineUomIfApplicable(filteredBody,dalEntity,false);");
+    int mandatory = indexOrFail(body, "McpWriteRequestSupport.rejectClearedMandatoryFields(");
+    int write = indexOrFail(body, "NeoExtensionDispatcher.dispatch(");
+
+    assertTrue("uOM is re-derived after the agent price and before the write is dispatched",
+        price < uom && uom < mandatory && mandatory < write);
+    assertEquals("handleUpdate derives uOM exactly once, never deferring to a sent value", 1,
+        body.split("injectLineUomIfApplicable\\(", -1).length - 1);
+  }
+
+  private static void invokeInjectLineUom(JSONObject body,
+      org.openbravo.base.model.Entity entity) throws Exception {
+    java.lang.reflect.Method m = McpToolRouter.class.getDeclaredMethod(
+        "injectLineUomIfApplicable", JSONObject.class, org.openbravo.base.model.Entity.class,
+        boolean.class);
+    m.setAccessible(true);
+    m.invoke(new McpToolRouter(), body, entity, false);
+  }
+
+  private static org.openbravo.base.model.Entity lineEntity(boolean declaresUom,
+      boolean transactional) {
+    org.openbravo.base.model.Entity entity = mock(org.openbravo.base.model.Entity.class);
+    when(entity.hasProperty("uOM")).thenReturn(declaresUom);
+    when(entity.hasProperty("orderedQuantity")).thenReturn(transactional);
+    return entity;
+  }
+
+  private static org.openbravo.model.common.plm.Product productWithUom(String uomId) {
+    org.openbravo.model.common.uom.UOM uom = mock(org.openbravo.model.common.uom.UOM.class);
+    when(uom.getId()).thenReturn(uomId);
+    org.openbravo.model.common.plm.Product product =
+        mock(org.openbravo.model.common.plm.Product.class);
+    when(product.getUOM()).thenReturn(uom);
+    return product;
+  }
+
+  /** A changed product writes the NEW product's uOM, replacing whatever the body held. */
+  @Test
+  public void testUpdateLineUomIsTheNewProductsAndReplacesAnyClientValue() throws Exception {
+    JSONObject body = new JSONObject().put("product", "P-NEW").put("uOM", "STALE-UOM");
+    org.openbravo.model.common.plm.Product product = productWithUom("UOM-NEW");
+    try (MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+        mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      org.openbravo.dal.service.OBDal dal = mock(org.openbravo.dal.service.OBDal.class);
+      obdal.when(org.openbravo.dal.service.OBDal::getInstance).thenReturn(dal);
+      when(dal.get(org.openbravo.model.common.plm.Product.class, "P-NEW")).thenReturn(product);
+
+      invokeInjectLineUom(body, lineEntity(true, true));
+
+      assertEquals("UOM-NEW", body.getString("uOM"));
+    }
+  }
+
+  /** A price- or quantity-only update (no product key) is left untouched and never reads the DAL. */
+  @Test
+  public void testUpdateWithoutProductAddsNoUom() throws Exception {
+    JSONObject body = new JSONObject().put("unitPrice", 12);
+    try (MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+        mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      invokeInjectLineUom(body, lineEntity(true, true));
+
+      assertFalse(body.has("uOM"));
+      obdal.verifyNoInteractions();
+    }
+  }
+
+  /** Entities that do not declare uOM, or are not transactional lines, are untouched. */
+  @Test
+  public void testUpdateOnEntityWithoutUomOrNotATransactionalLineIsUntouched() throws Exception {
+    try (MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+        mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      JSONObject noUom = new JSONObject().put("product", "P-NEW");
+      invokeInjectLineUom(noUom, lineEntity(false, true));
+      assertFalse(noUom.has("uOM"));
+
+      JSONObject notALine = new JSONObject().put("product", "P-NEW");
+      invokeInjectLineUom(notALine, lineEntity(true, false));
+      assertFalse(notALine.has("uOM"));
+
+      obdal.verifyNoInteractions();
+    }
+  }
+
+  /** A {@code $ref:} product is a batch placeholder, not an id: nothing is resolved or written. */
+  @Test
+  public void testUpdateWithRefPrefixedProductAddsNoUom() throws Exception {
+    JSONObject body = new JSONObject().put("product", "$ref:line1.product");
+    try (MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+        mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      invokeInjectLineUom(body, lineEntity(true, true));
+
+      assertFalse(body.has("uOM"));
+      obdal.verifyNoInteractions();
+    }
+  }
+
+  /** Unknown product, or one without a UOM: no uOM injected and no exception (the trigger decides). */
+  @Test
+  public void testUpdateWithUnresolvableProductOrUomInjectsNothingAndDoesNotThrow()
+      throws Exception {
+    try (MockedStatic<org.openbravo.dal.service.OBDal> obdal =
+        mockStatic(org.openbravo.dal.service.OBDal.class)) {
+      org.openbravo.dal.service.OBDal dal = mock(org.openbravo.dal.service.OBDal.class);
+      obdal.when(org.openbravo.dal.service.OBDal::getInstance).thenReturn(dal);
+      org.openbravo.model.common.plm.Product noUom =
+          mock(org.openbravo.model.common.plm.Product.class);
+      when(dal.get(org.openbravo.model.common.plm.Product.class, "P-MISSING")).thenReturn(null);
+      when(dal.get(org.openbravo.model.common.plm.Product.class, "P-NOUOM")).thenReturn(noUom);
+
+      JSONObject missing = new JSONObject().put("product", "P-MISSING");
+      invokeInjectLineUom(missing, lineEntity(true, true));
+      assertFalse(missing.has("uOM"));
+
+      JSONObject withoutUom = new JSONObject().put("product", "P-NOUOM");
+      invokeInjectLineUom(withoutUom, lineEntity(true, true));
+      assertFalse(withoutUom.has("uOM"));
+    }
+  }
 }

@@ -35,7 +35,9 @@ import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.schemaforge.handlers.DocumentPostingService;
+import com.etendoerp.go.schemaforge.handlers.ReactivationUnpost;
 
 /**
  * NeoHandler for the {@code header} entity of the {@code amortization} spec.
@@ -125,6 +127,14 @@ public class AmortizationHeaderHandler implements NeoHandler {
     if (confirmRejection != null) {
       return confirmRejection;
     }
+    // ETP-5684: a posted amortization is un-posted on the server, as the last step before it is
+    // reactivated — callers no longer send an unpost first (it needs showAccountingFields).
+    if (AmortizationConfirmGuard.isReactivation(context)) {
+      NeoResponse unpostRefusal = ReactivationUnpost.unpostFirst(context, postingService);
+      if (unpostRefusal != null) {
+        return unpostRefusal;
+      }
+    }
     // Rewrite the list "Posted" boolean filter into correct binary String semantics
     // (Posted = 'Y' / Posted <> 'Y') before the default CRUD query builds. See class Javadoc.
     rewritePostedFilter(context);
@@ -166,11 +176,11 @@ public class AmortizationHeaderHandler implements NeoHandler {
   static String rewritePostedInCriteria(String rawCriteria) throws JSONException {
     String trimmed = rawCriteria.trim();
     if (trimmed.startsWith("[")) {
-      JSONArray arr = new JSONArray(trimmed);
+      JSONArray arr = BoundedJsonParser.parseArray(trimmed);
       rewriteCriteriaArray(arr);
       return arr.toString();
     }
-    JSONObject obj = new JSONObject(trimmed);
+    JSONObject obj = BoundedJsonParser.parseObject(trimmed);
     rewriteCriteriaObject(obj);
     return obj.toString();
   }
@@ -231,6 +241,8 @@ public class AmortizationHeaderHandler implements NeoHandler {
    */
   @Override
   public NeoResponse afterHandle(NeoContext context) {
+    // ETP-5684: say what ran when the reactivation un-posted the amortization first.
+    ReactivationUnpost.notePartial(context);
     if (!NeoEndpointType.DEFAULTS.equals(context.getEndpointType())) {
       return null;
     }
@@ -270,7 +282,8 @@ public class AmortizationHeaderHandler implements NeoHandler {
     }
     try {
       BaseOBObject asset = OBDal.getInstance().get(ASSET_ENTITY_NAME, assetId);
-      if (asset == null) {
+      // ETP-5819: another tenant's asset falls back like a missing one.
+      if (asset == null || !TenantOwnership.isVisibleToCurrentTenant(asset)) {
         log.debug("Asset not found for id '{}', using fallback name", assetId);
         return NAME_FALLBACK;
       }

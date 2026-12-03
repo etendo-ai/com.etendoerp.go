@@ -2,6 +2,7 @@
 package com.etendoerp.go.payment;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -10,6 +11,13 @@ import java.time.Instant;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 
+/**
+ * Specs for how {@link SubscriptionLifecycleApplier} maps a Stripe event onto a subscription
+ * outcome — the one mapping the webhook and the billing reconciliation both read, so they cannot
+ * disagree.
+ *
+ * @covers com.etendoerp.go.payment.SubscriptionLifecycleApplier
+ */
 public class SubscriptionLifecycleApplierTest {
 
   private final SubscriptionLifecycleApplier applier = new SubscriptionLifecycleApplier();
@@ -28,6 +36,17 @@ public class SubscriptionLifecycleApplierTest {
   }
 
   @Test
+  public void freeSecondMonthInvoiceKeepsAccessAndAdvancesCalendarPeriod() throws Exception {
+    SubscriptionEventOutcome outcome = applier.evaluate("invoice.paid", event(
+        "{\"data\":{\"object\":{\"subscription\":\"sub_gift\",\"amount_paid\":0,"
+            + "\"lines\":{\"data\":[{\"period\":{\"start\":1740700800,\"end\":1743379200}}]}}}}"));
+    assertTrue(outcome.isApplied());
+    assertEquals(EnvironmentAccessPolicy.SubscriptionStatus.CURRENT, outcome.status());
+    assertEquals(Instant.ofEpochSecond(1743379200L), outcome.periodEnd());
+    assertEquals(null, outcome.dueAt());
+  }
+
+  @Test
   public void paymentFailedAnchorsOnThePaidPeriodEnd() throws Exception {
     // period_end 2026-11-04T00:00:00Z = 1793750400
     SubscriptionEventOutcome outcome = applier.evaluate("invoice.payment_failed",
@@ -35,6 +54,24 @@ public class SubscriptionLifecycleApplierTest {
     assertTrue(outcome.isApplied());
     assertEquals(EnvironmentAccessPolicy.SubscriptionStatus.PAST_DUE, outcome.status());
     assertEquals(Instant.ofEpochSecond(1793750400L), outcome.dueAt());
+  }
+
+  /**
+   * ETP-5053 — the unpaid invoice of a plan change is no failed renewal: the change waits for it
+   * as a pending update and the subscription stays current on its plan.
+   */
+  @Test
+  public void aFailedPlanChangeInvoiceIsNotARenewalFailure() throws Exception {
+    SubscriptionEventOutcome outcome = applier.evaluate("invoice.payment_failed",
+        event("{\"data\":{\"object\":{\"subscription\":\"sub_1\",\"period_end\":1793750400,"
+            + "\"billing_reason\":\"subscription_update\"}}}"));
+    assertTrue(outcome.isIgnored());
+    assertEquals(SubscriptionLifecycleApplier.PLAN_CHANGE_INVOICE, outcome.reason());
+
+    SubscriptionEventOutcome renewal = applier.evaluate("invoice.payment_failed",
+        event("{\"data\":{\"object\":{\"subscription\":\"sub_1\",\"period_end\":1793750400,"
+            + "\"billing_reason\":\"subscription_cycle\"}}}"));
+    assertEquals(EnvironmentAccessPolicy.SubscriptionStatus.PAST_DUE, renewal.status());
   }
 
   @Test
@@ -52,6 +89,76 @@ public class SubscriptionLifecycleApplierTest {
             + "\"cancel_at_period_end\":true}}}"));
     assertTrue(outcome.isApplied());
     assertEquals(EnvironmentAccessPolicy.SubscriptionStatus.CURRENT, outcome.status());
+    // ETP-5051 (O-1b) — carried for display, never as a status.
+    assertEquals(CancelAtPeriodEnd.SET, outcome.cancelAtPeriodEnd());
+    assertNull(outcome.dueAt());
+  }
+
+  @Test
+  public void aSubscriptionUpdateCarriesAClearedCancelFlagAndNoneWhenAbsent() throws Exception {
+    assertEquals(CancelAtPeriodEnd.CLEARED, applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"cancel_at_period_end\":false}}}")).cancelAtPeriodEnd());
+    assertEquals(CancelAtPeriodEnd.NOT_REPORTED, applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\"}}}"))
+        .cancelAtPeriodEnd());
+    // An invoice event never reports it, so the stored flag is left alone.
+    assertEquals(CancelAtPeriodEnd.NOT_REPORTED, applier.evaluate("invoice.paid",
+        event("{\"data\":{\"object\":{\"subscription\":\"sub_1\"}}}")).cancelAtPeriodEnd());
+  }
+
+  /**
+   * ETP-6060 — the Customer Portal of recent API versions schedules "cancel at the period end"
+   * with a {@code cancel_at} date and leaves {@code cancel_at_period_end} false.
+   */
+  @Test
+  public void aCancelAtDateSchedulesTheCancellationWhateverTheFlagSays() throws Exception {
+    assertEquals(CancelAtPeriodEnd.SET, applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"cancel_at_period_end\":false,\"cancel_at\":1796083200}}}")).cancelAtPeriodEnd());
+    assertEquals(CancelAtPeriodEnd.SET, applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"cancel_at\":1796083200}}}")).cancelAtPeriodEnd());
+  }
+
+  /** Resuming from the portal clears {@code cancel_at} to null: nothing is scheduled any more. */
+  @Test
+  public void aNullCancelAtClearsTheScheduledCancellation() throws Exception {
+    assertEquals(CancelAtPeriodEnd.CLEARED, applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"cancel_at\":null}}}")).cancelAtPeriodEnd());
+    assertEquals(CancelAtPeriodEnd.CLEARED, applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"cancel_at_period_end\":false,\"cancel_at\":null}}}")).cancelAtPeriodEnd());
+  }
+
+  @Test
+  public void aSubscriptionUpdateCarriesTheItemPriceExpandedOrBare() throws Exception {
+    // ETP-5053 — the item price is how an applied plan change shows up; the price may arrive
+    // expanded (an object) or as its bare id.
+    SubscriptionEventOutcome expanded = applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"items\":{\"data\":[{\"price\":{\"id\":\"price_pro\"}}]}}}}"));
+    SubscriptionEventOutcome bare = applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\","
+            + "\"items\":{\"data\":[{\"price\":\"price_core\"}]}}}}"));
+    SubscriptionEventOutcome none = applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"active\"}}}"));
+    assertEquals("price_pro", expanded.providerPriceId());
+    assertEquals("price_core", bare.providerPriceId());
+    assertNull(none.providerPriceId());
+    // A paid invoice names no item price: nothing to compare, nothing rolled over.
+    assertNull(applier.evaluate("invoice.paid",
+        event("{\"data\":{\"object\":{\"subscription\":\"sub_1\"}}}")).providerPriceId());
+  }
+
+  @Test
+  public void anIgnoredSubscriptionUpdateCarriesNoCancelFlag() throws Exception {
+    SubscriptionEventOutcome outcome = applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"incomplete\","
+            + "\"cancel_at_period_end\":true}}}"));
+    assertTrue(outcome.isIgnored());
+    assertEquals(CancelAtPeriodEnd.NOT_REPORTED, outcome.cancelAtPeriodEnd());
   }
 
   @Test
@@ -67,6 +174,105 @@ public class SubscriptionLifecycleApplierTest {
     SubscriptionEventOutcome outcome = applier.evaluate("customer.subscription.updated",
         event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"incomplete\"}}}"));
     assertTrue(outcome.isIgnored());
+  }
+
+  /**
+   * ETP-5048 — {@code incomplete_expired}: the first payment never succeeded and Stripe gave up.
+   * Terminal, like {@code canceled}, so it closes the row at {@code ended_at}.
+   */
+  @Test
+  public void incompleteExpiredClosesTheSubscriptionLikeCanceled() throws Exception {
+    SubscriptionEventOutcome outcome = applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"incomplete_expired\","
+            + "\"ended_at\":1793750400}}}"));
+    assertTrue(outcome.isApplied());
+    assertEquals(EnvironmentAccessPolicy.SubscriptionStatus.EXPIRED, outcome.status());
+    assertTrue(outcome.closesSubscription());
+    assertEquals(Instant.ofEpochSecond(1793750400L), outcome.endedAt());
+  }
+
+  /**
+   * ETP-5048 — {@code paused} is alert-only: the outcome is an ignore with the public reason the
+   * webhook and the reconciliation recognise, and it never closes the row or changes the status.
+   */
+  @Test
+  public void pausedIsIgnoredWithThePausedReasonAndNeverCloses() throws Exception {
+    SubscriptionEventOutcome outcome = applier.evaluate("customer.subscription.updated",
+        event("{\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"paused\","
+            + "\"ended_at\":1793750400}}}"),
+        new SubscriptionLifecycleApplier.StoredState(
+            EnvironmentAccessPolicy.SubscriptionStatus.CURRENT, null, null));
+    assertTrue(outcome.isIgnored());
+    assertEquals(SubscriptionLifecycleApplier.REASON_PAUSED, outcome.reason());
+    assertFalse(outcome.closesSubscription());
+  }
+
+  // ===================== providerStateAt — the provider instant of a re-read (ETP-5048) =========
+
+  private static Instant stateAt(String objectJson) throws Exception {
+    return SubscriptionLifecycleApplier.providerStateAt(new JSONObject(objectJson));
+  }
+
+  @Test
+  public void aClosedSubscriptionIsAssertedWhenItEnded() throws Exception {
+    assertEquals("ended_at wins over canceled_at and the period", Instant.ofEpochSecond(300L),
+        stateAt("{\"status\":\"canceled\",\"ended_at\":300,\"canceled_at\":200,"
+            + "\"current_period_start\":400,\"start_date\":100,\"created\":50}"));
+    assertEquals("canceled_at without ended_at", Instant.ofEpochSecond(200L),
+        stateAt("{\"status\":\"canceled\",\"canceled_at\":200,\"current_period_start\":400}"));
+    assertEquals("incomplete_expired is a close too", Instant.ofEpochSecond(300L),
+        stateAt("{\"status\":\"incomplete_expired\",\"ended_at\":300,"
+            + "\"current_period_start\":400}"));
+  }
+
+  @Test
+  public void aClosedSubscriptionWithoutAnEndFallsBackToItsStartThenItsCreation()
+      throws Exception {
+    assertEquals(Instant.ofEpochSecond(100L), stateAt("{\"status\":\"canceled\","
+        + "\"current_period_start\":400,\"start_date\":100,\"created\":50}"));
+    assertEquals(Instant.ofEpochSecond(50L), stateAt("{\"status\":\"incomplete_expired\","
+        + "\"created\":50}"));
+  }
+
+  @Test
+  public void anOpenSubscriptionIsAssertedAtTheLaterOfItsPeriodStartAndItsLastPayment()
+      throws Exception {
+    assertEquals("the payment followed the period start", Instant.ofEpochSecond(500L),
+        stateAt("{\"status\":\"active\",\"current_period_start\":400,"
+            + "\"latest_invoice\":{\"status_transitions\":{\"paid_at\":500}}}"));
+    assertEquals("the period started after the last payment", Instant.ofEpochSecond(400L),
+        stateAt("{\"status\":\"active\",\"current_period_start\":400,"
+            + "\"latest_invoice\":{\"status_transitions\":{\"paid_at\":350}}}"));
+    assertEquals("only the payment is known", Instant.ofEpochSecond(500L),
+        stateAt("{\"status\":\"past_due\","
+            + "\"latest_invoice\":{\"status_transitions\":{\"paid_at\":500}}}"));
+    assertEquals("the period read from the first item", Instant.ofEpochSecond(400L),
+        stateAt("{\"status\":\"trialing\",\"items\":{\"data\":[{\"current_period_start\":"
+            + "400}]}}"));
+  }
+
+  @Test
+  public void anUnexpandedOrUnpaidLatestInvoiceIsIgnored() throws Exception {
+    assertEquals(Instant.ofEpochSecond(400L), stateAt("{\"status\":\"active\","
+        + "\"current_period_start\":400,\"latest_invoice\":\"in_1\"}"));
+    assertEquals(Instant.ofEpochSecond(400L), stateAt("{\"status\":\"active\","
+        + "\"current_period_start\":400,\"latest_invoice\":{\"status_transitions\":"
+        + "{\"paid_at\":null}}}"));
+  }
+
+  @Test
+  public void anOpenSubscriptionWithoutAPeriodOrPaymentFallsBackToItsStartThenItsCreation()
+      throws Exception {
+    assertEquals(Instant.ofEpochSecond(100L), stateAt("{\"status\":\"active\","
+        + "\"start_date\":100,\"created\":50}"));
+    assertEquals(Instant.ofEpochSecond(50L), stateAt("{\"status\":\"active\",\"created\":50}"));
+  }
+
+  @Test
+  public void aSubscriptionWithNoInstantAtAllHasNoProviderState() throws Exception {
+    assertNull(stateAt("{\"status\":\"active\"}"));
+    assertNull(stateAt("{}"));
+    assertNull(SubscriptionLifecycleApplier.providerStateAt(null));
   }
 
   // ===================== Past-due subscriptions anchor on the paid period =====================

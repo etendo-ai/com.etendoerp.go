@@ -26,8 +26,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import javax.inject.Named;
-
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -37,9 +35,6 @@ import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.advpaymentmngt.process.FIN_AddPayment;
 import org.openbravo.advpaymentmngt.utility.FIN_Utility;
-import org.openbravo.base.model.Entity;
-import org.openbravo.base.model.ModelProvider;
-import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
@@ -53,10 +48,14 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentProposal;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentPropDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 
+import com.etendoerp.go.schemaforge.InvoiceRemittance;
 import com.etendoerp.go.schemaforge.NeoActionRecordGuard;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoCurrencyTotals;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.PaymentInvoiceApplications;
 import com.etendoerp.go.schemaforge.PaymentRegistrationService;
@@ -70,9 +69,15 @@ import com.etendoerp.psd2.bank.integration.data.PisPayment;
 
 /**
  * Shared {@code NeoHandler} for the payment Reactivate, Confirm, and Remove actions, used
- * by both the payment-in (cobros) and payment-out (pagos) windows. Any payment header
- * entity that registers {@code JAVA_QUALIFIER = 'payment-reactivate'} on its
- * {@code ETGO_SF_ENTITY} record routes through this handler.
+ * by both the payment-in (cobros) and payment-out (pagos) windows.
+ *
+ * <p><b>Binding.</b> The behaviour lives here; the {@code (spec, entity)} binding lives in the two
+ * concrete subclasses, {@link PaymentInReactivateHandler} ({@code payment-in/finPayment}) and
+ * {@link PaymentOutReactivateHandler} ({@code payment-out/header}), each carrying its own
+ * {@link com.etendoerp.go.schemaforge.NeoExtension} because the annotation is not repeatable (the
+ * same shape {@code SalesOrderLineHandler}/{@code SalesQuotationLineHandler} use). Neither
+ * ETGO_SF_ENTITY row carries a {@code Java_Qualifier} and this class has no {@code @Named}
+ * (ETP-5588), so nothing binds this class itself. See {@code neo-headless.md} §5.3.a.
  *
  * <p><b>Reactivate ({@code etprReactivatePayment}):</b> The backing process
  * {@code com.etendoerp.payment.removal.handler.ReactivatePayment} requires a mandatory
@@ -132,13 +137,10 @@ import com.etendoerp.psd2.bank.integration.data.PisPayment;
  * three multi-currency extras {@code accountCurrency} / {@code conversionRate} /
  * {@code financialTransactionAmount} — see {@link #injectMultiCurrencyExtras}.
  *
- * <p>{@code @Named} only — never a normal CDI scope. {@code lookupHandler()} reads the
- * {@code @Named} annotation off the concrete handler class; a normal-scoped bean would be a
- * Weld client proxy whose subclass does not carry the (non-{@code @Inherited}) {@code @Named},
- * so the handler would be silently skipped. {@code @Named}-only defaults to {@code @Dependent}
- * (no proxy).
+ * <p>Never give this class or its subclasses a normal CDI scope: they are {@code @Dependent}
+ * beans (bean discovery mode {@code all}), so every resolution gets a fresh instance and no Weld
+ * client proxy hides the class from {@code NeoExtensionIndex}.
  */
-@Named("payment-reactivate")
 public class ReactivatePaymentHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(ReactivatePaymentHandler.class);
@@ -198,8 +200,13 @@ public class ReactivatePaymentHandler implements NeoHandler {
       CONFIRM_ACTION_FIELD, REMOVE_ACTION_FIELD, PIS_RETRY_ACTION_FIELD, PIS_STATUS_ACTION_FIELD);
   /** Mirrors {@code PisDeferredPaymentService.PAYMENT_STATUS_ERROR}, which is not visible here. */
   private static final String PAYMENT_STATUS_ERROR = "ETGOERR";
-  /** A voided payment; the payment window does not offer Eliminar on it. */
+  /** A voided payment; the payment window offers neither Eliminar nor Reactivar on it. */
   private static final String PAYMENT_STATUS_VOID = "RPVOID";
+  /**
+   * Catalog key ({@code neo_hints_<lang>.properties}, no {@code AD_MESSAGE}) of the 422 refusing to
+   * reactivate a voided payment (ETP-6247).
+   */
+  static final String MSG_PAYMENT_VOID_NOT_REACTIVABLE = "ETGO_PaymentVoidNotReactivable";
   private static final String FIELD_PIS_PAYMENT_ID = "pisPaymentId";
   /**
    * Read-only flag telling the UI that this payment's lifecycle belongs to its bank transfer, so
@@ -235,6 +242,8 @@ public class ReactivatePaymentHandler implements NeoHandler {
   private static final String HTTP_GET = "GET";
   private static final String KEY_RESPONSE = "response";
   private static final String KEY_DATA = "data";
+  private static final String KEY_SUMMARY = "summary";
+  private static final String MSG_PAYMENT_NOT_FOUND = "Payment not found: ";
 
   /**
    * Pre-hook: intercepts {@code etprReactivatePayment} (injects {@code action = "RE"}),
@@ -288,7 +297,7 @@ public class ReactivatePaymentHandler implements NeoHandler {
     try {
       Column button = NeoButtonActionHelper.findButtonColumn(context.getSfEntity().getId(),
           fieldName);
-      String property = button == null ? null : propertyNameOf(button);
+      String property = button == null ? null : NeoButtonActionHelper.propertyNameOf(button);
       return property == null ? fieldName : property;
     } catch (RuntimeException e) {
       log.debug("Could not resolve action {} to its button: {}", fieldName, e.getMessage());
@@ -298,11 +307,32 @@ public class ReactivatePaymentHandler implements NeoHandler {
     }
   }
 
-  private static String propertyNameOf(Column column) {
-    Entity dal = ModelProvider.getInstance()
-        .getEntityByTableName(column.getTable().getDBTableName());
-    Property property = dal == null ? null : dal.getPropertyByColumnName(column.getDBColumnName());
-    return property == null ? null : property.getName();
+  /**
+   * The refusals of Reactivate, on one load of the payment: the 404 of
+   * {@link #requireOwnedPayment} (ETP-5558); then ETP-6247's 422
+   * {@value #MSG_PAYMENT_VOID_NOT_REACTIVABLE} for a voided payment ({@code RPVOID}, e.g. one a
+   * remittance return undid), on which Classic offers no action at all and the payment window shows
+   * no Reactivar; then ETP-6247's 422 {@code ETGO_PaymentInRemittance} when the payment belongs to
+   * a confirmed remittance ({@code REM_SENT}). Classic REM owns that payment until the remittance
+   * is collected, reactivated or returned; reactivating it here would leave the remittance pointing
+   * at a payment that no longer matches it. See {@link InvoiceRemittance#paymentRefusal}. Every
+   * action channel (REST and MCP) reaches this through the same handler, so none diverges.
+   */
+  private static NeoResponse reactivationRefusal(NeoContext context) {
+    OBContext.setAdminMode(true);
+    try {
+      FIN_Payment payment = NeoActionRecordGuard.loadOwned(FIN_Payment.class,
+          context.getRecordId());
+      if (payment == null) {
+        return NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
+      }
+      if (StringUtils.equals(PAYMENT_STATUS_VOID, payment.getStatus())) {
+        return NeoMessageText.error(422, MSG_PAYMENT_VOID_NOT_REACTIVABLE);
+      }
+      return InvoiceRemittance.paymentRefusal(payment);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
   }
 
   /**
@@ -316,7 +346,7 @@ public class ReactivatePaymentHandler implements NeoHandler {
     try {
       return NeoActionRecordGuard.loadOwned(FIN_Payment.class, context.getRecordId()) != null
           ? null
-          : NeoResponse.error(404, "Payment not found: " + context.getRecordId());
+          : NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
     } finally {
       OBContext.restorePreviousMode();
     }
@@ -336,9 +366,9 @@ public class ReactivatePaymentHandler implements NeoHandler {
    * user to edit that draft.
    */
   private NeoResponse handleReactivate(NeoContext context) {
-    NeoResponse notOwned = requireOwnedPayment(context);
-    if (notOwned != null) {
-      return notOwned;
+    NeoResponse refused = reactivationRefusal(context);
+    if (refused != null) {
+      return refused;
     }
     ReconciledPaymentReactivation.Prepared reconciled = null;
     try {
@@ -501,7 +531,11 @@ public class ReactivatePaymentHandler implements NeoHandler {
       FIN_Payment payment = NeoActionRecordGuard.loadOwned(FIN_Payment.class,
           context.getRecordId());
       if (payment == null) {
-        return NeoResponse.error(404, "Payment not found: " + context.getRecordId());
+        return NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
+      }
+      NeoResponse inRemittance = InvoiceRemittance.paymentRefusal(payment);
+      if (inRemittance != null) {
+        return inRemittance;
       }
       if (context.isMcpOrigin()) {
         NeoResponse refused = agentRemovalRefusal(payment);
@@ -708,7 +742,7 @@ public class ReactivatePaymentHandler implements NeoHandler {
   @Override
   public NeoResponse afterHandle(NeoContext context) {
     if (isListGet(context)) {
-      return injectLockFlagOnList(context);
+      return enrichList(context);
     }
     if (!isSingleRecordGet(context)) {
       return null;
@@ -735,28 +769,76 @@ public class ReactivatePaymentHandler implements NeoHandler {
   }
 
   /**
-   * List counterpart of {@link #afterHandle}: adds {@link #FIELD_PIS_LOCKED} and
-   * {@link #FIELD_INVOICE_ID} to every row.
+   * List counterpart of {@link #afterHandle}: adds the whole-set {@code response.summary}
+   * (ETP-5778), then {@link #FIELD_PIS_LOCKED} and {@link #FIELD_INVOICE_ID} to every row.
    *
-   * <p>The other enrichments stay single-record — they each cost a query and the grid does not show
-   * them. This one is worth it because the grid's kebab offers Reactivate and its row actions offer
-   * Delete, and it is answered for the whole page in one query.
+   * <p>The other row enrichments stay single-record — they each cost a query and the grid does not
+   * show them. The lock flags are worth it because the grid's kebab offers Reactivate and its row
+   * actions offer Delete, and they are answered for the whole page in one query. The summary is
+   * injected even when the page is empty, so the sidebar can show a zeroed panel.
    *
    * @return the enriched response, or {@code null} to leave the previous result untouched
    */
-  private NeoResponse injectLockFlagOnList(NeoContext context) {
+  private NeoResponse enrichList(NeoContext context) {
     try {
       JSONObject body = context.getPreviousResult().getBody();
+      boolean changed = false;
       JSONArray dataArr = extractDataArray(body);
-      if (dataArr == null || dataArr.length() == 0) {
-        return null;
+      if (dataArr != null && dataArr.length() > 0) {
+        injectLockFlags(dataArr);
+        changed = true;
       }
-      injectLockFlags(dataArr);
-      return NeoResponse.ok(body);
+      // Last on purpose: if the grouped query fails in Postgres (timeout, SQL error) the
+      // transaction is aborted, and any query after it would fail too. The lock flags must not
+      // be the casualty.
+      changed |= injectSummaryQuietly(context, body);
+      return changed ? NeoResponse.ok(body) : null;
     } catch (Exception e) {
-      log.error("Could not flag bank-transfer-locked payments on the list response", e);
+      log.error("Could not enrich the payment list response", e);
       return null;
     }
+  }
+
+  /**
+   * Adds {@code response.summary}. A failure is logged and swallowed: the list must never fail
+   * because its sidebar could not be computed.
+   *
+   * @return whether the summary was added
+   */
+  private boolean injectSummaryQuietly(NeoContext context, JSONObject body) {
+    try {
+      JSONObject wrapper = body.optJSONObject(KEY_RESPONSE);
+      List<PaymentListSummary.Group> groups = loadSummaryGroups(context);
+      if (wrapper == null || groups == null) {
+        return false;
+      }
+      NeoCurrencyTotals.TargetCurrency org = resolveOrgCurrency();
+      wrapper.put(KEY_SUMMARY,
+          PaymentListSummary.build(groups, org, new NeoCurrencyTotals(this::lookupRate)));
+      return true;
+    } catch (Exception e) {
+      log.warn("Could not build the payment list summary: {}", e.getMessage());
+      return false;
+    }
+  }
+
+  /**
+   * Package-private seam: the grouped rows over the list's filtered set, or {@code null} when this
+   * request did not go through the default list path.
+   */
+  List<PaymentListSummary.Group> loadSummaryGroups(NeoContext context) {
+    NeoListAggregateQuery query = NeoListAggregateQuery.of(context);
+    return query == null ? null : PaymentListSummary.load(query);
+  }
+
+  /** Package-private seam: the organization's functional currency, or {@code null}. */
+  NeoCurrencyTotals.TargetCurrency resolveOrgCurrency() {
+    return NeoCurrencyTotals.resolveOrgCurrency();
+  }
+
+  /** Package-private seam: today's multiply rate between two currency ids, or {@code null}. */
+  BigDecimal lookupRate(String fromCurrencyId, String toCurrencyId) {
+    return NeoCurrencyTotals.todayMultiplyRate(fromCurrencyId, toCurrencyId);
   }
 
   /**

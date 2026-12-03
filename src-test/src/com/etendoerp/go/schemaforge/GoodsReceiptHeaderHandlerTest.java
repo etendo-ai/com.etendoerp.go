@@ -52,6 +52,7 @@ import org.openbravo.model.common.enterprise.Warehouse;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 import org.openbravo.model.pricing.pricelist.PriceList;
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 /**
  * Unit tests for {@link GoodsReceiptHeaderHandler}.
@@ -66,6 +67,8 @@ import org.openbravo.model.pricing.pricelist.PriceList;
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.GoodsReceiptHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.InOutInvoiceLinks
+ * @covers com.etendoerp.go.schemaforge.InvoiceSifPreset
  */
 public class GoodsReceiptHeaderHandlerTest {
 
@@ -472,6 +475,86 @@ public class GoodsReceiptHeaderHandlerTest {
       // invoiceStatus must be populated (non-zero)
       assertNotNull(enriched.opt("invoiceStatus"));
     }
+  }
+
+  // ── afterHandle — returnStatus (ETP-6054) ────────────────────────────────────
+
+  /** Runs the single-record enrichment with the return-status query answering {@code rows}. */
+  private static int returnStatusFor(String[][] rows) throws Exception {
+    GoodsReceiptHeaderHandler handler = new GoodsReceiptHeaderHandler();
+    JSONObject body = new JSONObject().put("response", new JSONObject()
+        .put("data", new JSONArray().put(new JSONObject().put("id", "r-1"))));
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").recordId("r-1")
+        .previousResult(new NeoResponse(200, body)).build();
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      OBDal roInst = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(roInst);
+      Connection conn = mock(Connection.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+        PreparedStatement ps = mock(PreparedStatement.class);
+        ResultSet rs = mock(ResultSet.class);
+        when(ps.executeQuery()).thenReturn(rs);
+        if (GoodsReceiptHeaderHandler.RETURN_STATUS_SQL.equals(inv.getArgument(0))) {
+          int[] i = {-1};
+          when(rs.next()).thenAnswer(x -> ++i[0] < rows.length);
+          when(rs.getBigDecimal(1)).thenAnswer(x -> new BigDecimal(rows[i[0]][0]));
+          when(rs.getBigDecimal(2)).thenAnswer(x -> new BigDecimal(rows[i[0]][1]));
+        } else {
+          when(rs.next()).thenReturn(false);
+        }
+        return ps;
+      });
+      Connection roConn = mock(Connection.class);
+      PreparedStatement roPs = mock(PreparedStatement.class);
+      ResultSet roRs = mock(ResultSet.class);
+      when(roInst.getConnection()).thenReturn(roConn);
+      when(roConn.prepareStatement(any())).thenReturn(roPs);
+      when(roPs.executeQuery()).thenReturn(roRs);
+      when(roRs.next()).thenReturn(false);
+      return handler.afterHandle(ctx).getBody().getJSONObject("response").getJSONArray("data")
+          .getJSONObject(0).getInt("returnStatus");
+    }
+  }
+
+  /**
+   * The ticket scenario: 100 + 60 + 112 received, two returns of 20 on the first line (one
+   * completed, one draft) are 40 of 272, which is 15 percent. The pre-fix join repeated the
+   * received quantity once per return and answered 7.
+   */
+  @Test
+  public void returnStatus_severalReturnsOnOneLineAreSummedAndTheReceivedQuantityCountedOnce()
+      throws Exception {
+    assertEquals(15, returnStatusFor(new String[][] {{"100", "40"}, {"60", "0"}, {"112", "0"}}));
+  }
+
+  /** A single return of 20 over the same 272 units is 7 percent (7.35 rounded). */
+  @Test
+  public void returnStatus_roundsToAnIntegerPercentage() throws Exception {
+    assertEquals(7, returnStatusFor(new String[][] {{"100", "20"}, {"60", "0"}, {"112", "0"}}));
+  }
+
+  /** The percentage never goes above 100, and a receipt that received nothing is 0. */
+  @Test
+  public void returnStatus_isCappedAt100AndZeroWhenNothingWasReceived() throws Exception {
+    assertEquals(100, returnStatusFor(new String[][] {{"10", "15"}}));
+    assertEquals(0, returnStatusFor(new String[][] {{"0", "0"}}));
+    assertEquals(0, returnStatusFor(new String[][] {}));
+  }
+
+  /**
+   * The query aggregates the returns per source line in a sub-select (never a row-multiplying
+   * join) and counts them with the rule of {@link ReturnableQuantity}: voided excluded, drafts
+   * included.
+   */
+  @Test
+  public void returnStatusSql_aggregatesPerSourceLineWithTheSharedCountingRule() {
+    String sql = GoodsReceiptHeaderHandler.RETURN_STATUS_SQL;
+    assertTrue(sql, sql.contains("GROUP BY rl.canceled_inoutline_id"));
+    assertTrue(sql, sql.contains(ReturnableQuantity.COUNTED_RETURN_LINES_FILTER));
+    assertTrue(sql, sql.contains(ReturnableQuantity.COUNTED_RETURN_LINES_FROM));
   }
 
   // ── afterHandle — batch mode, record without id in data ──────────────────────
@@ -936,6 +1019,362 @@ public class GoodsReceiptHeaderHandlerTest {
           .orElseThrow(() -> new AssertionError("invoiceStatus query was not executed"));
       assertTrue("invoiceStatus must read M_MatchInv", statusSql.contains("FROM m_matchinv mt"));
       assertFalse("invoiceStatus must not read M_MatchSI", statusSql.contains("m_matchsi"));
+    }
+  }
+
+  // ── ETP-5653: invoiceStatus must be scoped to the requested receipt's lines ──
+
+  /**
+   * The built invoiceStatus SQL must resolve the requested receipt's lines once (in a CTE) and
+   * restrict each of its three aggregation arms — the {@code M_MatchInv} arm, {@code direct_qty}
+   * and {@code ol_qty} — to that set, while keeping a single placeholder for the receipt filter.
+   * Invoked directly via reflection: the builder is a pure string builder.
+   */
+  @Test
+  public void buildInvoiceStatusSql_scopesEveryArmToTheRequestedReceiptLines() throws Exception {
+    Method m = GoodsReceiptHeaderHandler.class.getDeclaredMethod(
+        "buildInvoiceStatusSql", String.class);
+    m.setAccessible(true);
+    String sql = (String) m.invoke(null, "iol.m_inout_id = ?");
+
+    String cte = "IN (SELECT m_inoutline_id FROM receipt_lines)";
+    assertTrue("the requested lines must be resolved once in a CTE",
+        sql.startsWith("WITH receipt_lines AS ("));
+    assertTrue("the M_MatchInv arm must be scoped", sql.contains("AND mt.m_inoutline_id " + cte));
+    assertTrue("the direct arm must be scoped", sql.contains("AND il2.m_inoutline_id " + cte));
+    assertTrue("the order-line arm must be scoped", sql.contains("AND iol2.m_inoutline_id " + cte));
+    assertTrue("the outer filter must use the CTE set",
+        sql.contains("WHERE iol.m_inoutline_id " + cte));
+    assertEquals("the receipt filter must be bound exactly once (in the CTE)",
+        sql.indexOf("iol.m_inout_id = ?"), sql.lastIndexOf("iol.m_inout_id = ?"));
+  }
+
+  // ── declared action contracts (ETP-5709) ──────────────────────────────────
+
+  @Test
+  public void actionContracts_declaresInvoiceWithItsBodyAndClone() {
+    java.util.Map<String, NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    assertEquals(java.util.List.of("documentAction", "availableOrders", "availableOrderLines",
+            "importOrderLines", "availableInvoices", "availableInvoiceLines",
+            "createPurchaseInvoice", "sifDefaults", "createPurchaseReturn", "cloneRecord", "post",
+            "unpost"),
+        java.util.List.copyOf(contracts.keySet()));
+    NeoActionContract invoice = contracts.get("createPurchaseInvoice");
+    assertEquals("POST", invoice.getHttpMethod());
+    assertEquals(java.util.List.of("receiptIds", "priceListId", "lines", "sifFields"),
+        invoice.getParams().stream().map(NeoActionContract.Param::getName)
+            .collect(java.util.stream.Collectors.toList()));
+    assertTrue("every body key is optional",
+        invoice.getParams().stream().noneMatch(NeoActionContract.Param::isRequired));
+    assertTrue(invoice.getDescription().contains("COMPLETES"));
+    assertTrue(contracts.get("cloneRecord").getParams().isEmpty());
+  }
+
+  @Test
+  public void actionContracts_acceptEveryBodyTheSpaSends() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    // GoodsReceiptActions: single receipt with a price list override.
+    assertNull(NeoActionContract.validate(contracts, "createPurchaseInvoice",
+        new JSONObject().put("priceListId", "PL1")));
+    // BulkInvoiceFromReceipt: several receipts plus the price list.
+    assertNull(NeoActionContract.validate(contracts, "createPurchaseInvoice",
+        new JSONObject().put("receiptIds", new JSONArray().put("R1").put("R2"))
+            .put("priceListId", "PL1")));
+    // Partial quantities and the empty body.
+    assertNull(NeoActionContract.validate(contracts, "createPurchaseInvoice", new JSONObject()
+        .put("lines", new JSONArray().put(new JSONObject().put("receiptLineId", "L1")
+            .put("quantity", "2")))));
+    assertNull(NeoActionContract.validate(contracts, "createPurchaseInvoice", new JSONObject()));
+    assertNull(NeoActionContract.validate(contracts, "cloneRecord", new JSONObject()));
+  }
+
+  @Test
+  public void actionContracts_rejectAnUndeclaredParameter() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "createPurchaseInvoice", new JSONObject().put("orderId", "O1")).getHttpStatus());
+  }
+
+  // ── documentAction contract (ETP-5709) ─────────────────────────────────────
+
+  @Test
+  public void actionContracts_declareDocumentActionWithOnlyComplete() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    NeoActionContract c = contracts.get("documentAction");
+    assertNotNull("documentAction must be declared so the MCP lists it as invokable", c);
+    assertEquals("POST", c.getHttpMethod());
+    assertEquals(1, c.getParams().size());
+    assertEquals("docAction", c.getParams().get(0).getName());
+    org.junit.Assert.assertTrue(c.getParams().get(0).isRequired());
+    assertEquals("[\"CO\"]", c.toJson().getJSONObject("parameters").getJSONObject("properties")
+        .getJSONObject("docAction").getJSONArray("enum").toString());
+    org.junit.Assert.assertTrue(c.getDescription().contains("DRAFT")
+        && c.getDescription().contains("CO"));
+  }
+
+  @Test
+  public void actionContracts_documentActionAcceptsCoAndRejectsEverythingElse() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    // The SPA (useDocumentAction) posts exactly this body.
+    assertNull(NeoActionContract.validate(contracts, "documentAction",
+        new JSONObject().put("docAction", "CO")));
+    for (String other : new String[] {"VO", "RE", "CL", "PR", "XX"}) {
+      assertEquals(other, NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+          "documentAction", new JSONObject().put("docAction", other)).getHttpStatus());
+    }
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "documentAction", new JSONObject()).getHttpStatus());
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "documentAction", new JSONObject().put("docAction", "CO").put("action", "CO"))
+        .getHttpStatus());
+  }
+
+  // ── createPurchaseReturn contract (ETP-5711) ─────────────────────────────────────────
+
+  /**
+   * The create-from-document return is published to agents with its lines optional: omitting them
+   * returns everything still returnable, and the result is always a draft.
+   */
+  @Test
+  public void actionContracts_createPurchaseReturnIsPublishedWithOptionalLines() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts = new GoodsReceiptHeaderHandler().actionContracts();
+
+    NeoActionContract c = contracts.get("createPurchaseReturn");
+    assertNotNull("createPurchaseReturn must be declared so agents can create the return", c);
+    assertEquals("POST", c.getHttpMethod());
+    assertEquals(java.util.List.of("lines", "reason"), c.getParams().stream()
+        .map(NeoActionContract.Param::getName).collect(java.util.stream.Collectors.toList()));
+    assertFalse("every body key is optional",
+        c.getParams().stream().anyMatch(NeoActionContract.Param::isRequired));
+    String description = c.getDescription();
+    org.junit.Assert.assertTrue(description,
+        description.contains("omit lines to return everything still returnable"));
+    org.junit.Assert.assertTrue(description, description.contains("left in draft"));
+    org.junit.Assert.assertTrue("it states what refuses an over-return",
+        description.contains("returnQuantityExceedsAvailable"));
+  }
+
+  @Test
+  public void actionContracts_createPurchaseReturnAcceptsTheSpaBodyAndTheEmptyBody() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts = new GoodsReceiptHeaderHandler().actionContracts();
+
+    assertNull(NeoActionContract.validate(contracts, "createPurchaseReturn", new JSONObject()));
+    assertNull(NeoActionContract.validate(contracts, "createPurchaseReturn", new JSONObject()
+        .put("lines", new JSONArray().put(
+            new JSONObject().put("lineId", "L1").put("returnQuantity", 2)))
+        .put("reason", "damaged")));
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "createPurchaseReturn", new JSONObject().put("lines", "x")).getHttpStatus());
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "createPurchaseReturn", new JSONObject().put("orderId", "O1")).getHttpStatus());
+  }
+
+
+  // ── order import (ETP-5713) ───────────────────────────────────────────────
+
+  private static GoodsReceiptHeaderHandler receiptWithImportDelegate(
+      ImportOrderLinesIntoInOutHandler delegate) throws Exception {
+    GoodsReceiptHeaderHandler handler = new GoodsReceiptHeaderHandler();
+    java.lang.reflect.Field field =
+        GoodsReceiptHeaderHandler.class.getDeclaredField("importOrderLinesHandler");
+    field.setAccessible(true);
+    field.set(handler, delegate);
+    return handler;
+  }
+
+  @Test
+  public void actionContracts_publishTheOrderImportInFlowOrder() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    assertTrue(contracts.keySet().containsAll(
+        java.util.List.of("availableOrders", "availableOrderLines", "importOrderLines")));
+    java.util.List<String> names = java.util.List.copyOf(contracts.keySet());
+    assertTrue("the import follows the document action, before the one-step actions",
+        names.indexOf("documentAction") < names.indexOf("availableOrders")
+            && names.indexOf("importOrderLines") < names.indexOf("createPurchaseInvoice"));
+    assertTrue("a receipt takes purchase orders, and names its one-step alternative",
+        contracts.get("importOrderLines").getDescription().contains("createGoodsReceipt"));
+    assertNull(NeoActionContract.validate(contracts, "importOrderLines",
+        new JSONObject().put("orderId", "o1")));
+    assertNull(NeoActionContract.validate(contracts, "importOrderLines",
+        new JSONObject().put("orderId", "o1").put("lines", new JSONArray().put(
+            new JSONObject().put("sourceLineId", "l1").put("quantity", 2)))));
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "importOrderLines", new JSONObject().put("orderId", "o1").put("foo", 1)).getHttpStatus());
+  }
+
+  @Test
+  public void handle_dispatchesTheOrderImportToItsDelegate() throws Exception {
+    ImportOrderLinesIntoInOutHandler delegate = mock(ImportOrderLinesIntoInOutHandler.class);
+    GoodsReceiptHeaderHandler handler = receiptWithImportDelegate(delegate);
+    NeoContext ctx = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+        .fieldName("importOrderLines").recordId("r1").build();
+    NeoResponse expected = NeoResponse.ok(new JSONObject().put("imported", true));
+    when(delegate.handle(ctx)).thenReturn(expected);
+
+    assertSame(expected, handler.handle(ctx));
+  }
+
+  @Test
+  public void handle_anActionTheDelegateDoesNotServe_fallsThrough() throws Exception {
+    ImportOrderLinesIntoInOutHandler delegate = mock(ImportOrderLinesIntoInOutHandler.class);
+    GoodsReceiptHeaderHandler handler = receiptWithImportDelegate(delegate);
+    NeoContext ctx = NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+        .fieldName("unknownAction").recordId("r1").build();
+    when(delegate.handle(ctx)).thenReturn(null);
+
+    assertNull(handler.handle(ctx));
+    verify(delegate).handle(ctx);
+  }
+
+  // ── invoice import listing (ETP-6099) ─────────────────────────────────────
+
+  /**
+   * availableInvoices / availableInvoiceLines go to the invoice-import delegate, which is handed
+   * the receipt's own policy on the context: nothing else names the purchase-side rules.
+   */
+  @Test
+  public void handle_dispatchesTheInvoiceListingWithTheReceiptPolicy() throws Exception {
+    ImportInvoiceLinesIntoInOutHandler delegate = mock(ImportInvoiceLinesIntoInOutHandler.class);
+    GoodsReceiptHeaderHandler handler = new GoodsReceiptHeaderHandler();
+    java.lang.reflect.Field field =
+        GoodsReceiptHeaderHandler.class.getDeclaredField("importInvoiceLinesHandler");
+    field.setAccessible(true);
+    field.set(handler, delegate);
+    for (String action : new String[] { "availableInvoices", "availableInvoiceLines" }) {
+      NeoContext ctx = NeoContext.builder().httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName(action).recordId("r1").build();
+      NeoResponse expected = NeoResponse.ok(new JSONObject().put("action", action));
+      when(delegate.handle(ctx)).thenReturn(expected);
+
+      assertSame(action, expected, handler.handle(ctx));
+      assertSame(action, GoodsReceiptHeaderHandler.INVOICE_IMPORT_POLICY,
+          ctx.getAttribute(ImportInvoiceLinesIntoInOutHandler.ATTRIBUTE));
+    }
+  }
+
+  /**
+   * The receipt's popup rules: invoices with a negative grand total are not offered (a missing
+   * total is), and pending deducts neither the delivered quantity nor this receipt's own draft.
+   */
+  @Test
+  public void invoiceImportPolicy_offersNoNegativeTotal_andDeductsOnlyOtherDrafts() {
+    ImportInvoiceLinesIntoInOutHandler.SourcePolicy policy =
+        GoodsReceiptHeaderHandler.INVOICE_IMPORT_POLICY;
+    Object[][] cases = { { "-0.01", false }, { "0", true }, { "120.50", true }, { null, true } };
+    for (Object[] c : cases) {
+      org.openbravo.model.common.invoice.Invoice invoice =
+          mock(org.openbravo.model.common.invoice.Invoice.class);
+      when(invoice.getGrandTotalAmount()).thenReturn(c[0] == null ? null
+          : new BigDecimal((String) c[0]));
+
+      assertEquals(String.valueOf(c[0]), c[1], policy.offered.test(invoice));
+    }
+    assertFalse("delivered is not deducted on a receipt", policy.deductsDelivered);
+    assertFalse("only OTHER draft receipts are deducted", policy.deductsTargetDraft);
+    assertTrue("the receipt's popup asks for pendingBasis classic (ETP-6099 follow-up)",
+        policy.offersClassicPending);
+    assertFalse("a caller with no policy is offered no classic basis",
+        ImportInvoiceLinesIntoInOutHandler.SourcePolicy.DEFAULT.offersClassicPending);
+    assertFalse("the receipt keeps the order-line rule; direct links are the shipment's "
+        + "(ETP-6002 CP-22)", policy.pendsByDirectLinks);
+  }
+
+  /**
+   * ETP-5714: the keys GoodsReceiptHeaderHandler's afterHandle adds to a GET record are declared, so an MCP
+   * {@code fields:[…]} projection does not report them in {@code unknownFields} while the same
+   * response carries them.
+   */
+  @org.junit.jupiter.api.Test
+  @org.junit.jupiter.api.DisplayName("goods receipt: enriched response keys are declared")
+  void enrichedKeysAreDeclaredGoodsReceiptHeaderHandler() {
+    java.util.Set<String> declared = new GoodsReceiptHeaderHandler().responseEnrichedFields();
+    for (String key : java.util.List.of("invoiceStatus", "returnStatus", "linkedInvoices", "linkedReturns", "linkedOrders")) {
+      org.junit.jupiter.api.Assertions.assertTrue(declared.contains(key), key + " in " + declared);
+    }
+  }
+
+  // ── ETP-5714: the unpost gate is wired in front of the posting service ─────
+
+  /** The behavior of the gate is covered in {@code GoodsPostingContractsTest}; this is the wiring. */
+  @Test
+  public void handle_unpostGateRunsBeforeThePostingService() throws Exception {
+    com.etendoerp.go.schemaforge.handlers.DocumentPostingService service =
+        mock(com.etendoerp.go.schemaforge.handlers.DocumentPostingService.class);
+    NeoContext ctx = NeoContext.builder().httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION).fieldName("unpost").recordId("r-1").build();
+    NeoResponse refusal = NeoResponse.error(422, "not posted");
+    GoodsReceiptHeaderHandler h = new GoodsReceiptHeaderHandler();
+    h.setPostingService(service);
+
+    try (MockedStatic<GoodsPostingContracts> gate = Mockito.mockStatic(GoodsPostingContracts.class)) {
+      gate.when(() -> GoodsPostingContracts.checkUnpost(ctx)).thenReturn(refusal);
+
+      assertSame(refusal, h.handle(ctx));
+      Mockito.verify(service, Mockito.never()).handleAction(any());
+    }
+  }
+
+  // ── sifDefaults: the SIF fields of the invoice it would create (ETP-6179) ──
+
+  /** sifDefaults is declared as a read action that creates nothing and documents its answer. */
+  @Test
+  public void actionContracts_declaresSifDefaultsAsAReadOnlyPreview() {
+    java.util.Map<String, com.etendoerp.go.schemaforge.util.NeoActionContract> contracts =
+        new GoodsReceiptHeaderHandler().actionContracts();
+
+    assertSame(CreatePurchaseInvoiceHandler.RECEIPT_SIF_DEFAULTS_CONTRACT,
+
+        contracts.get(InvoiceSifPreset.ACTION_SIF_DEFAULTS));
+    InvoiceSifPreviewTestSupport.assertReadOnlySifDefaultsContract(
+        contracts.get(InvoiceSifPreset.ACTION_SIF_DEFAULTS));
+    assertTrue(contracts.get("createPurchaseInvoice").getParams().stream()
+        .anyMatch(p -> InvoiceSifPreset.PARAM_SIF_FIELDS.equals(p.getName())));
+  }
+
+  /**
+   * sifDefaults on a goods receipt previews the purchase invoice createPurchaseInvoice would
+   * create from it: SII only (never VERI*FACTU or TicketBAI) — and creates nothing.
+   */
+  @Test
+  public void handle_sifDefaultsPreviewsThePurchaseInvoiceOfTheReceiptWithSiiOnly()
+      throws Exception {
+    GoodsReceiptHeaderHandler handler = new GoodsReceiptHeaderHandler();
+    java.lang.reflect.Field field =
+        GoodsReceiptHeaderHandler.class.getDeclaredField("createPurchaseInvoiceHandler");
+    field.setAccessible(true);
+    field.set(handler, new CreatePurchaseInvoiceHandler());
+
+    try (InvoiceSifPreviewTestSupport.PreviewMocks mocks =
+
+        new InvoiceSifPreviewTestSupport.PreviewMocks(false)) {
+      org.openbravo.model.common.order.Order order =
+          InvoiceSifPreviewTestSupport.sourceOrder("API", "F1");
+      ShipmentInOut receipt = org.mockito.Mockito.mock(ShipmentInOut.class);
+      org.openbravo.model.common.enterprise.Organization sourceOrg =
+          InvoiceSifPreviewTestSupport.org();
+      org.mockito.Mockito.when(receipt.getOrganization()).thenReturn(sourceOrg);
+      org.mockito.Mockito.when(receipt.getSalesOrder()).thenReturn(order);
+      org.mockito.Mockito.when(mocks.dal.get(ShipmentInOut.class, "gr-1")).thenReturn(receipt);
+
+      NeoResponse response =
+
+          handler.handle(InvoiceSifPreviewTestSupport.sifDefaults("goods-receipt", "gr-1"));
+
+      JSONObject data = InvoiceSifPreviewTestSupport.assertPreview(response);
+      InvoiceSifPreviewTestSupport.assertNormalPurchasePreview(data);
+      org.mockito.Mockito.verify(mocks.dal, org.mockito.Mockito.never()).save(any());
     }
   }
 }

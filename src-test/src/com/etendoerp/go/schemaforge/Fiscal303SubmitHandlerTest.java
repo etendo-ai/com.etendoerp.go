@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -31,6 +32,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
@@ -39,10 +41,12 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import javax.servlet.http.HttpServletRequest;
@@ -68,6 +72,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.ad.system.Client;
+import org.openbravo.model.ad.system.Language;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 import org.openbravo.model.financialmgmt.calendar.Period;
@@ -78,6 +83,8 @@ import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
 import org.openbravo.module.taxreportlauncher.TaxReport;
 import org.openbravo.module.taxreportlauncher.erpCommon.ad_reports.OBTL_TaxReport_I;
 
+import com.etendoerp.go.schemaforge.FiscalAeatValidationOutcome.Outcome;
+import com.etendoerp.go.schemaforge.FiscalAeatValidationOutcome.Path;
 import com.etendoerp.go.schemaforge.data.FiscalDecl;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
@@ -100,7 +107,13 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  *       pre-flight gates (missing id, declaration not found, missing presenter, no certificate)
  *       and the full outcomes (test-mode success, production success with declaration
  *       persistence, AEAT error without persistence).</li>
+ *   <li>The validation that precedes a real presentation and the attempt-log rows every AEAT
+ *       call leaves (ETP-5716), through {@code submit(...)} / {@code SubmitRun}.</li>
  * </ul>
+ *
+ * @covers com.etendoerp.go.schemaforge.Fiscal303BoxesHandler
+ * @covers com.etendoerp.go.schemaforge.Fiscal303SubmissionSupport
+ * @covers com.etendoerp.go.schemaforge.FiscalAeatSubmissionSupport
  */
 public class Fiscal303SubmitHandlerTest {
 
@@ -453,6 +466,7 @@ public class Fiscal303SubmitHandlerTest {
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "missing-decl")).thenReturn(null);
 
       h.handle("submit", "POST", req, res);
@@ -474,6 +488,7 @@ public class Fiscal303SubmitHandlerTest {
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       FiscalDecl decl = matchingDecl("client1", "org1");
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
 
@@ -502,6 +517,7 @@ public class Fiscal303SubmitHandlerTest {
                 (mockService, ctx) -> when(mockService.hasOrgCertificate(any())).thenReturn(false))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       FiscalDecl decl = matchingDecl("client1", "org1");
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
@@ -513,6 +529,52 @@ public class Fiscal303SubmitHandlerTest {
     JSONObject body = new JSONObject(capturedBody.toString());
     assertEquals("ERROR", body.getString("status"));
     assertEquals("NO_CERTIFICATE", body.getString("errorCode"));
+  }
+
+  /**
+   * ETP-6158: the no-certificate refusal is GO text ({@code ETGO_FiscalSubmitNoCertificate}) in
+   * the request language, Spanish and English.
+   */
+  @Test
+  public void testHandleSubmit_noCertificateMessageIsInTheRequestLanguage() throws Exception {
+    assertEquals("Esta organización no tiene un certificado configurado. Sube uno desde "
+        + "Impuestos → Configuración Fiscal antes de presentar en producción (el modo de "
+        + "prueba no requiere certificado).", noCertificateMessage("es_ES"));
+    assertEquals("This organization has no certificate configured. Upload one from Taxes → Fiscal "
+        + "Configuration before submitting in production (test mode does not require a "
+        + "certificate).", noCertificateMessage("en_US"));
+  }
+
+  /** The {@code errors[0]} of a production submit refused for lack of a certificate. */
+  private String noCertificateMessage(String languageCode) throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1",
+        "{\"testMode\":false,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SA\"}");
+    Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class,
+                (mockService, ctx) -> when(mockService.hasOrgCertificate(any())).thenReturn(false))) {
+      Language language = mock(Language.class);
+      when(language.getLanguage()).thenReturn(languageCode);
+      when(OBContext.getOBContext().getLanguage()).thenReturn(language);
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      FiscalDecl decl = matchingDecl("client1", "org1");
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+      when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+
+      h.handle("submit", "POST", req, res);
+    }
+
+    verify(res).setStatus(HttpServletResponse.SC_CONFLICT);
+    JSONObject body = new JSONObject(capturedBody.toString());
+    assertEquals("NO_CERTIFICATE", body.getString("errorCode"));
+    return body.getJSONArray("errors").getString(0);
   }
 
   @SuppressWarnings("unchecked")
@@ -539,6 +601,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -584,6 +647,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -635,6 +699,7 @@ public class Fiscal303SubmitHandlerTest {
                 when(mockService.hasOrgCertificate(any())).thenReturn(true))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -724,6 +789,7 @@ public class Fiscal303SubmitHandlerTest {
                 when(mockService.hasOrgCertificate(any())).thenReturn(true))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -774,6 +840,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -824,6 +891,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -868,6 +936,7 @@ public class Fiscal303SubmitHandlerTest {
                     anyString())).thenReturn(testResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -905,6 +974,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -967,6 +1037,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1013,6 +1084,7 @@ public class Fiscal303SubmitHandlerTest {
           .thenReturn(TRANSLATED_MESSAGE);
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1056,6 +1128,7 @@ public class Fiscal303SubmitHandlerTest {
           .thenThrow(new NullPointerException("no OBContext"));
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1127,6 +1200,7 @@ public class Fiscal303SubmitHandlerTest {
             mockConstruction(AEAT303SubmissionService.class)) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
 
       h.handle("submit", "POST", req, res);
@@ -1211,6 +1285,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1256,6 +1331,7 @@ public class Fiscal303SubmitHandlerTest {
                 when(mockService.hasOrgCertificate(any())).thenReturn(true))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, ThrowingTaxReportGenerator.class);
@@ -1301,6 +1377,7 @@ public class Fiscal303SubmitHandlerTest {
           .thenReturn(TRANSLATED_MESSAGE);
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, KeyThrowingTaxReportGenerator.class);
@@ -1340,6 +1417,7 @@ public class Fiscal303SubmitHandlerTest {
           .thenThrow(new NullPointerException("no OBContext"));
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, KeyThrowingTaxReportGenerator.class);
@@ -1376,7 +1454,7 @@ public class Fiscal303SubmitHandlerTest {
     validationResult.setTestMode(true);
     validationResult.setPdfContent("draft-pdf".getBytes());
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1387,6 +1465,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1416,7 +1495,7 @@ public class Fiscal303SubmitHandlerTest {
     validationResult.setTestMode(true);
     validationResult.setPdfContent("draft-pdf".getBytes());
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1427,6 +1506,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1456,7 +1536,7 @@ public class Fiscal303SubmitHandlerTest {
     validationResult.setTestMode(true);
     // No PDF content — the attach path must not even be attempted.
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1467,6 +1547,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1494,7 +1575,7 @@ public class Fiscal303SubmitHandlerTest {
     prodResult.setCsv("CSV999");
     prodResult.setPdfContent("real-pdf".getBytes());
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1505,6 +1586,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1540,7 +1622,7 @@ public class Fiscal303SubmitHandlerTest {
     errorResult.setTestMode(true);
     errorResult.addError("E0100803 - some AEAT cause");
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1551,6 +1633,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(errorResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1578,7 +1661,7 @@ public class Fiscal303SubmitHandlerTest {
     errorResult.setTestMode(false);
     errorResult.addError("E0100803 - Razon social del Declarante");
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1589,6 +1672,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1637,6 +1721,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(errorResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1676,7 +1761,7 @@ public class Fiscal303SubmitHandlerTest {
 
     BaseOBObject staleIncFromPriorFailedAttempt = mock(BaseOBObject.class);
 
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<NeoAttachmentsHelper> attachMock = mockAttachInfra(aim);
@@ -1687,6 +1772,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(successResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1749,6 +1835,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1816,6 +1903,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(mixedResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1871,6 +1959,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(successResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1922,7 +2011,7 @@ public class Fiscal303SubmitHandlerTest {
     prodResult.addWarning("A001 - Aviso informativo AEAT.");
 
     BaseOBObject newInc = mock(BaseOBObject.class);
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class);
@@ -1934,6 +2023,7 @@ public class Fiscal303SubmitHandlerTest {
             })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -1978,7 +2068,7 @@ public class Fiscal303SubmitHandlerTest {
     validationResult.addWarning("A001 - Aviso informativo AEAT.");
 
     BaseOBObject newInc = mock(BaseOBObject.class);
-    AttachImplementationManager aim = mock(AttachImplementationManager.class);
+    AttachImplementationManager aim = NeoAttachmentTestFixtures.mockStorageManager();
     try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
         MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class);
@@ -1990,6 +2080,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal);
@@ -2051,6 +2142,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, RecordingTaxReportGenerator.class);
@@ -2086,6 +2178,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, RecordingTaxReportGenerator.class);
@@ -2127,6 +2220,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, RecordingTaxReportGenerator.class);
@@ -2165,6 +2259,7 @@ public class Fiscal303SubmitHandlerTest {
                     .thenReturn(validationResult))) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
       when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
       when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
       stubFileGeneration(obDal, RecordingTaxReportGenerator.class);
@@ -2341,6 +2436,552 @@ public class Fiscal303SubmitHandlerTest {
     };
   }
 
+  // ── validation before a real presentation + attempt log (ETP-5716) ─────────────────────
+
+  private static final String PRODUCTION_REQUEST =
+      "{\"testMode\":false,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SA\"}";
+  private static final String VALIDATOR_ERROR = "E0100803 - Razon social del Declarante.";
+  private static final String VALIDATOR_WARNING = "A001 - Aviso informativo AEAT.";
+
+  /** One {@code POST /fiscal303/submit} run: its fixtures, and what it left behind. */
+  private static final class SubmitRun {
+    final FiscalAeatAttemptLog attemptLog = mock(FiscalAeatAttemptLog.class);
+    final FiscalDecl decl = matchingDecl("client1", "org1");
+    final BaseOBObject staleIncident = mock(BaseOBObject.class);
+    final BaseOBObject newIncident = mock(BaseOBObject.class);
+    /** Makes the submission snapshot fail to compute. */
+    boolean snapshotFails;
+    OBDal obDal;
+    HttpServletResponse response;
+    JSONObject body;
+    /** The AEAT service the request built; null when it stopped before building one. */
+    AEAT303SubmissionService service;
+
+    /** The rows left in the attempt log, in order — all for the submitted declaration. */
+    List<FiscalAeatValidationOutcome> attemptRows(int expected) {
+      ArgumentCaptor<FiscalAeatAttemptLog.Declaration> declaration =
+          ArgumentCaptor.forClass(FiscalAeatAttemptLog.Declaration.class);
+      ArgumentCaptor<FiscalAeatValidationOutcome> outcome =
+          ArgumentCaptor.forClass(FiscalAeatValidationOutcome.class);
+      verify(attemptLog, times(expected)).recordAttempt(declaration.capture(), outcome.capture(), any());
+      for (FiscalAeatAttemptLog.Declaration d : declaration.getAllValues()) {
+        assertEquals(new FiscalAeatAttemptLog.Declaration("303", 2026, "T2", "decl-1", "org1"), d);
+      }
+      for (FiscalAeatValidationOutcome o : outcome.getAllValues()) {
+        assertEquals("303", o.model());
+      }
+      return outcome.getAllValues();
+    }
+
+    /** Asserts that neither the validator nor the presentation was called, and no row written. */
+    void assertTheAeatWasNeverCalled() {
+      if (service != null) {
+        verify(service, never()).submitValidation(anyString(), anyString(), anyString(),
+            anyString(), anyString());
+        verify(service, never()).submitValidation(anyString(), anyString(), anyString(),
+            anyString());
+        verify(service, never()).submitProduction(any());
+      }
+      verifyNoInteractions(attemptLog);
+    }
+  }
+
+  /**
+   * Runs {@code POST /fiscal303/submit} for declaration {@code decl-1} with the file generation
+   * and the incidents persistence stubbed, the attempt log replaced by {@code run.attemptLog}
+   * and the AEAT service built by the handler prepared by {@code aeat}.
+   */
+  @SuppressWarnings("unchecked")
+  private static SubmitRun submit(String jsonBody, SubmitRun run,
+      MockedConstruction.MockInitializer<AEAT303SubmissionService> aeat) throws Exception {
+    when(run.decl.getId()).thenReturn("decl-1");
+    StringWriter capturedBody = new StringWriter();
+    run.response = responseCapturing(capturedBody);
+    Fiscal303BoxesHandler h = new Fiscal303BoxesHandler(mock(NeoServlet.class)) {
+      @Override
+      JSONObject computeLivePayload(String orgId, int year, String period) throws Exception {
+        if (run.snapshotFails) {
+          throw new IllegalStateException("No periods found");
+        }
+        return new JSONObject(SNAPSHOT_JSON);
+      }
+    };
+    h.attemptLog = run.attemptLog;
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> providerMock = mockStatic(OBProvider.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class, aeat)) {
+      run.obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(run.obDal);
+      stubNoSiblingDeclarations(run.obDal);
+      when(run.obDal.get(FiscalDecl.class, "decl-1")).thenReturn(run.decl);
+      when(run.obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+      stubFileGeneration(run.obDal);
+      OBQuery<BaseOBObject> incQuery = mock(OBQuery.class);
+      when(run.obDal.createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+          anyString())).thenReturn(incQuery);
+      when(incQuery.list()).thenReturn(Collections.singletonList(run.staleIncident));
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      when(provider.get(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT))
+          .thenReturn(run.newIncident);
+
+      h.handle("submit", "POST", requestFor("2026", "T2", "decl-1", jsonBody), run.response);
+
+      run.service = serviceMock.constructed().isEmpty() ? null : serviceMock.constructed().get(0);
+      assertTrue("one AEAT service per request at most", serviceMock.constructed().size() <= 1);
+    }
+    run.body = new JSONObject(capturedBody.toString());
+    return run;
+  }
+
+  private static AEAT303SubmissionResult validatorResult(boolean accepted) {
+    AEAT303SubmissionResult r = new AEAT303SubmissionResult();
+    r.setStatus(accepted ? AEAT303SubmissionResult.Status.SUCCESS
+        : AEAT303SubmissionResult.Status.ERROR);
+    r.setTestMode(true);
+    return r;
+  }
+
+  private static AEAT303SubmissionResult presentationResult(boolean accepted) {
+    AEAT303SubmissionResult r = new AEAT303SubmissionResult();
+    r.setStatus(accepted ? AEAT303SubmissionResult.Status.SUCCESS
+        : AEAT303SubmissionResult.Status.ERROR);
+    r.setTestMode(false);
+    return r;
+  }
+
+  private static Object requestField(Object request, String name) throws Exception {
+    Field f = request.getClass().getDeclaredField(name);
+    f.setAccessible(true);
+    return f.get(request);
+  }
+
+  /**
+   * The validator rejects the file a real presentation is about to send: nothing is presented,
+   * the validator's errors and warnings replace the declaration's AEAT incidents, the
+   * declaration stays as it was and the only attempt row is the validation's.
+   */
+  @Test
+  public void testHandleSubmit_productionValidatorRejects_neverPresents() throws Exception {
+    AEAT303SubmissionResult rejected = validatorResult(false);
+    rejected.addError(VALIDATOR_ERROR);
+    rejected.addWarning(VALIDATOR_WARNING);
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(rejected);
+    });
+
+    verify(run.service, never()).submitProduction(any());
+    verify(run.obDal).remove(run.staleIncident);
+    verify(run.obDal, times(2)).save(run.newIncident);
+    verify(run.newIncident).set(FiscalDeclCrudHandler.PROPERTY_INCIDENT_CODE, "E0100803");
+    verify(run.newIncident).set(FiscalDeclCrudHandler.PROPERTY_INCIDENT_SEVERITY,
+        FiscalDeclCrudHandler.SEVERITY_BLOCK);
+    verify(run.newIncident).set(FiscalDeclCrudHandler.PROPERTY_INCIDENT_CODE, "A001");
+    verify(run.newIncident).set(FiscalDeclCrudHandler.PROPERTY_INCIDENT_SEVERITY,
+        FiscalDeclCrudHandler.SEVERITY_WARN);
+    verify(run.obDal, times(1)).commitAndClose();
+    verify(run.decl, never()).setDeclarationStatus(anyString());
+    verify(run.decl, never()).setSubmissionMethod(anyString());
+    verify(run.decl, never()).setSubmittedSnapshot(any());
+    verify(run.obDal, never()).save(run.decl);
+
+    verify(run.response).setStatus(HttpServletResponse.SC_OK);
+    assertEquals("ERROR", run.body.getString("status"));
+    assertEquals(FiscalAeatSubmissionSupport.STAGE_VALIDATION, run.body.getString("stage"));
+    assertFalse(run.body.getBoolean("testMode"));
+    assertEquals(VALIDATOR_ERROR, run.body.getJSONArray("errors").getString(0));
+    assertTrue(run.body.has("declarationData"));
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(1);
+    assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.REJECTED, rows.get(0).outcome());
+    assertEquals(List.of("E0100803"), rows.get(0).loggedErrorCodes());
+  }
+
+  /**
+   * The validator accepts: the presentation goes ahead with the very file that was validated,
+   * and the request leaves two rows — the validation, then the presentation.
+   */
+  @Test
+  public void testHandleSubmit_productionValidatorAccepts_presentsTheValidatedFile()
+      throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(validatorResult(true));
+      when(service.submitProduction(any())).thenReturn(presentationResult(true));
+    });
+
+    ArgumentCaptor<String> validated = ArgumentCaptor.forClass(String.class);
+    verify(run.service).submitValidation(eq("303"), validated.capture(), anyString(),
+        anyString(), eq("ES"));
+    ArgumentCaptor<AEAT303SubmissionService.ProductionSubmissionRequest> presented =
+        ArgumentCaptor.forClass(AEAT303SubmissionService.ProductionSubmissionRequest.class);
+    verify(run.service).submitProduction(presented.capture());
+    assertEquals(SAMPLE_303_CONTENT, validated.getValue());
+    assertEquals(validated.getValue(), requestField(presented.getValue(), "fileContent"));
+
+    assertEquals("SUCCESS", run.body.getString("status"));
+    assertFalse(run.body.has("stage"));
+    // A validated file: the answer does not say "not validated".
+    assertFalse(run.body.has(FiscalAeatSubmissionSupport.PARAM_PRE_VALIDATION));
+    verify(run.decl).setDeclarationStatus("submitted_ack");
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
+    assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.ACCEPTED, rows.get(0).outcome());
+    assertTrue(rows.get(0).testMode());
+    assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    assertEquals(Outcome.ACCEPTED, rows.get(1).outcome());
+    assertFalse(rows.get(1).testMode());
+  }
+
+  /**
+   * The AEAT call fails with a RuntimeException that is not an OBException (a response that
+   * cannot be parsed): the attempt is still recorded ({@code not_validated}) and the exception
+   * goes on as before — it leaves handleSubmit, so the request writes none of the 502
+   * {@code SUBMISSION_FAILED} JSON an OBException gets.
+   */
+  @Test
+  public void testHandleSubmit_unparseableAeatAnswer_isRecordedAndRethrown() throws Exception {
+    SubmitRun run = new SubmitRun();
+    try {
+      submit("{\"testMode\":true}", run, (service, ctx) -> when(service.submitValidation(anyString(),
+          anyString(), anyString(), anyString())).thenThrow(
+              new IllegalStateException("not a JSON object")));
+      fail("no JSON answer is expected: the RuntimeException must leave handleSubmit");
+    } catch (org.codehaus.jettison.json.JSONException expected) {
+      // the body is empty: the exception went on instead of being answered as SUBMISSION_FAILED
+    }
+    verify(run.response, never()).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+
+    ArgumentCaptor<FiscalAeatValidationOutcome> outcome =
+        ArgumentCaptor.forClass(FiscalAeatValidationOutcome.class);
+    verify(run.attemptLog).recordAttempt(any(), outcome.capture(), any());
+    assertEquals(Path.MANUAL_VALIDATION, outcome.getValue().path());
+    assertEquals(Outcome.NOT_VALIDATED, outcome.getValue().outcome());
+  }
+
+  /**
+   * The validator does not answer: what happens next is
+   * {@link FiscalAeatSubmissionSupport#PRESENT_WHEN_VALIDATOR_UNANSWERED} — present anyway, or
+   * stop with {@code VALIDATION_UNAVAILABLE}.
+   */
+  @Test
+  public void testHandleSubmit_productionValidatorThrows_followsThePolicy() throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(anyString(), anyString(), anyString(), anyString(),
+          anyString())).thenThrow(new OBException("timeout", new java.net.ConnectException()));
+      when(service.submitProduction(any())).thenReturn(presentationResult(true));
+    });
+
+    if (FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED) {
+      verify(run.service).submitProduction(any());
+      assertEquals("SUCCESS", run.body.getString("status"));
+      assertEquals(FiscalAeatSubmissionSupport.PRE_VALIDATION_NOT_VALIDATED,
+          run.body.getString(FiscalAeatSubmissionSupport.PARAM_PRE_VALIDATION));
+      List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
+      assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+      assertEquals(Outcome.CONNECTION_FAILURE, rows.get(0).outcome());
+      assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    } else {
+      verify(run.service, never()).submitProduction(any());
+      verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+      assertEquals(FiscalAeatSubmissionSupport.ERR_VALIDATION_UNAVAILABLE,
+          run.body.getString("errorCode"));
+      assertEquals(Outcome.CONNECTION_FAILURE, run.attemptRows(1).get(0).outcome());
+    }
+  }
+
+  /** The validator's EV0 answer for a model/exercise it has not loaded yet. */
+  private static final String MODEL_NOT_LOADED_ERROR =
+      "EV0 - Error al cargar el modelo: No existe información del modelo: 303, 2026.";
+
+  /**
+   * "Validar sin presentar" while the validator has not loaded the 303 for the exercise (EV0):
+   * no verdict, so a 200 {@code ERROR / NOT_VALIDATED} in test mode, and no AEAT incident stored
+   * — the declaration's incidents are neither replaced nor committed.
+   */
+  @Test
+  public void testHandleSubmit_testModeModelNotLoaded_isNotValidatedAndStoresNoIncidents()
+      throws Exception {
+    AEAT303SubmissionResult notLoaded = validatorResult(false);
+    notLoaded.addError(MODEL_NOT_LOADED_ERROR);
+
+    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+        when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
+            .thenReturn(notLoaded));
+
+    verify(run.response).setStatus(HttpServletResponse.SC_OK);
+    assertEquals("ERROR", run.body.getString("status"));
+    assertTrue(run.body.getBoolean("testMode"));
+    assertEquals(FiscalAeatSubmissionSupport.ERR_NOT_VALIDATED,
+        run.body.getString("errorCode"));
+    verify(run.service, never()).submitProduction(any());
+    verify(run.obDal, never()).remove(run.staleIncident);
+    verify(run.obDal, never()).save(run.newIncident);
+    verify(run.obDal, never()).commitAndClose();
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(1);
+    assertEquals(Path.MANUAL_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.NOT_VALIDATED, rows.get(0).outcome());
+  }
+
+  /**
+   * The validation before a real presentation answers EV0 (model not loaded): that is no verdict,
+   * never a rejection, so the attempt is {@code NOT_VALIDATED} and — under
+   * {@link FiscalAeatSubmissionSupport#PRESENT_WHEN_VALIDATOR_UNANSWERED} — the presentation to
+   * PresBasicaDos goes ahead.
+   */
+  @Test
+  public void testHandleSubmit_productionValidatorModelNotLoaded_followsThePolicy()
+      throws Exception {
+    AEAT303SubmissionResult notLoaded = validatorResult(false);
+    notLoaded.addError(MODEL_NOT_LOADED_ERROR);
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(notLoaded);
+      when(service.submitProduction(any())).thenReturn(presentationResult(true));
+    });
+
+    if (FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED) {
+      verify(run.service).submitProduction(any());
+      assertEquals("SUCCESS", run.body.getString("status"));
+      assertFalse(run.body.has("stage"));
+      // ETP-5716 — presented, but the answer says the file was not validated first.
+      assertEquals(FiscalAeatSubmissionSupport.PRE_VALIDATION_NOT_VALIDATED,
+          run.body.getString(FiscalAeatSubmissionSupport.PARAM_PRE_VALIDATION));
+      verify(run.decl).setDeclarationStatus("submitted_ack");
+      List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
+      assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+      assertEquals(Outcome.NOT_VALIDATED, rows.get(0).outcome());
+      assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+      assertEquals(Outcome.ACCEPTED, rows.get(1).outcome());
+    } else {
+      verify(run.service, never()).submitProduction(any());
+      verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+      assertEquals(FiscalAeatSubmissionSupport.ERR_VALIDATION_UNAVAILABLE,
+          run.body.getString("errorCode"));
+      assertEquals(Outcome.NOT_VALIDATED, run.attemptRows(1).get(0).outcome());
+    }
+  }
+
+  /**
+   * EV0 before the presentation, then PresBasicaDos rejects the filing: the answer is the usual
+   * {@code ERROR} (nothing presented) AND says the file was not validated first (ETP-5716).
+   */
+  @Test
+  public void testHandleSubmit_productionModelNotLoadedThenRejected_saysNotValidated()
+      throws Exception {
+    AEAT303SubmissionResult notLoaded = validatorResult(false);
+    notLoaded.addError(MODEL_NOT_LOADED_ERROR);
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(notLoaded);
+      when(service.submitProduction(any())).thenReturn(presentationResult(false));
+    });
+
+    if (FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED) {
+      verify(run.service).submitProduction(any());
+      assertEquals("ERROR", run.body.getString("status"));
+      assertFalse(run.body.getBoolean("testMode"));
+      assertEquals(FiscalAeatSubmissionSupport.PRE_VALIDATION_NOT_VALIDATED,
+          run.body.getString(FiscalAeatSubmissionSupport.PARAM_PRE_VALIDATION));
+      verify(run.decl, never()).setDeclarationStatus("submitted_ack");
+    }
+  }
+
+  /**
+   * EV0 before the presentation, then the filing call itself throws: the 502
+   * {@code SUBMISSION_FAILED} also says the file was not validated first (ETP-5716).
+   */
+  @Test
+  public void testHandleSubmit_productionModelNotLoadedThenCallFails_saysNotValidated()
+      throws Exception {
+    AEAT303SubmissionResult notLoaded = validatorResult(false);
+    notLoaded.addError(MODEL_NOT_LOADED_ERROR);
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(notLoaded);
+      when(service.submitProduction(any())).thenThrow(new OBException("refused"));
+    });
+
+    if (FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED) {
+      verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+      assertEquals("SUBMISSION_FAILED", run.body.getString("errorCode"));
+      assertEquals(FiscalAeatSubmissionSupport.PRE_VALIDATION_NOT_VALIDATED,
+          run.body.getString(FiscalAeatSubmissionSupport.PARAM_PRE_VALIDATION));
+    }
+  }
+
+  /** A real error the validator can return next to EV0: a verdict about the file. */
+  private static final String OTHER_VALIDATOR_ERROR = "PAR016 - Error en el parametro PERIODO.";
+
+  /**
+   * "Validar sin presentar" answered with EV0 AND another real error: the EV0 is not the whole
+   * answer, so it is a rejection — not {@code NOT_VALIDATED}. The AEAT incidents are replaced
+   * with both errors, committed, and the attempt row is {@code REJECTED}.
+   */
+  @Test
+  public void testHandleSubmit_testModeModelNotLoadedWithAnotherError_isRejected()
+      throws Exception {
+    AEAT303SubmissionResult mixed = validatorResult(false);
+    mixed.addError(MODEL_NOT_LOADED_ERROR);
+    mixed.addError(OTHER_VALIDATOR_ERROR);
+
+    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+        when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
+            .thenReturn(mixed));
+
+    verify(run.response).setStatus(HttpServletResponse.SC_OK);
+    assertEquals("ERROR", run.body.getString("status"));
+    assertTrue(run.body.getBoolean("testMode"));
+    assertFalse("a rejection is not NOT_VALIDATED", run.body.has("errorCode"));
+    assertEquals(2, run.body.getJSONArray("errors").length());
+    assertEquals(OTHER_VALIDATOR_ERROR, run.body.getJSONArray("errors").getString(1));
+    verify(run.service, never()).submitProduction(any());
+    verify(run.obDal).remove(run.staleIncident);
+    verify(run.obDal, times(2)).save(run.newIncident);
+    verify(run.newIncident).set(FiscalDeclCrudHandler.PROPERTY_INCIDENT_CODE, "EV0");
+    verify(run.newIncident).set(FiscalDeclCrudHandler.PROPERTY_INCIDENT_CODE, "PAR016");
+    verify(run.obDal).commitAndClose();
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(1);
+    assertEquals(Path.MANUAL_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.REJECTED, rows.get(0).outcome());
+  }
+
+  /**
+   * The validation before a real presentation answers EV0 AND another real error: a rejection,
+   * so the presentation stops — PresBasicaDos is never called — and the answer is the
+   * validation's, without {@code preValidation} (the file WAS validated, and rejected).
+   */
+  @Test
+  public void testHandleSubmit_productionModelNotLoadedWithAnotherError_neverPresents()
+      throws Exception {
+    AEAT303SubmissionResult mixed = validatorResult(false);
+    mixed.addError(MODEL_NOT_LOADED_ERROR);
+    mixed.addError(OTHER_VALIDATOR_ERROR);
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(mixed);
+      when(service.submitProduction(any())).thenReturn(presentationResult(true));
+    });
+
+    verify(run.service, never()).submitProduction(any());
+    verify(run.decl, never()).setDeclarationStatus(anyString());
+    verify(run.obDal, times(2)).save(run.newIncident);
+    verify(run.response).setStatus(HttpServletResponse.SC_OK);
+    assertEquals("ERROR", run.body.getString("status"));
+    assertEquals(FiscalAeatSubmissionSupport.STAGE_VALIDATION, run.body.getString("stage"));
+    assertFalse(run.body.getBoolean("testMode"));
+    assertFalse(run.body.has(FiscalAeatSubmissionSupport.PARAM_PRE_VALIDATION));
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(1);
+    assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.REJECTED, rows.get(0).outcome());
+  }
+
+  /** "Validar sin presentar": ONE call to the validator, one {@code manual_validation} row. */
+  @Test
+  public void testHandleSubmit_testMode_validatesOnceAndLeavesAManualValidationRow()
+      throws Exception {
+    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+        when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
+            .thenReturn(validatorResult(true)));
+
+    verify(run.service, times(1)).submitValidation(eq(SAMPLE_303_CONTENT), anyString(),
+        anyString(), eq("ES"));
+    verify(run.service, never()).submitValidation(anyString(), anyString(), anyString(),
+        anyString(), anyString());
+    verify(run.service, never()).submitProduction(any());
+    assertEquals("TEST_SUCCESS", run.body.getString("status"));
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(1);
+    assertEquals(Path.MANUAL_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.ACCEPTED, rows.get(0).outcome());
+    assertTrue(rows.get(0).testMode());
+  }
+
+  /** No certificate: refused before the validator is asked; not an attempt. */
+  @Test
+  public void testHandleSubmit_noCertificate_neverValidatesNorLogsAnAttempt() throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) ->
+        when(service.hasOrgCertificate(any())).thenReturn(false));
+
+    verify(run.response).setStatus(HttpServletResponse.SC_CONFLICT);
+    assertEquals("NO_CERTIFICATE", run.body.getString("errorCode"));
+    run.assertTheAeatWasNeverCalled();
+  }
+
+  /** Already submitted: refused before the AEAT service even exists; not an attempt. */
+  @Test
+  public void testHandleSubmit_alreadySubmitted_neverValidatesNorLogsAnAttempt()
+      throws Exception {
+    SubmitRun fixtures = new SubmitRun();
+    when(fixtures.decl.getDeclarationStatus()).thenReturn("submitted_ack");
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, fixtures, (service, ctx) ->
+        when(service.hasOrgCertificate(any())).thenReturn(true));
+
+    verify(run.response).setStatus(HttpServletResponse.SC_CONFLICT);
+    assertEquals("ALREADY_SUBMITTED", run.body.getString("errorCode"));
+    assertTrue("the AEAT service must not even be built", run.service == null);
+    run.assertTheAeatWasNeverCalled();
+  }
+
+  /** Figures that cannot be frozen: stopped before the validator is asked; not an attempt. */
+  @Test
+  public void testHandleSubmit_snapshotFails_neverValidatesNorLogsAnAttempt() throws Exception {
+    SubmitRun fixtures = new SubmitRun();
+    fixtures.snapshotFails = true;
+
+    SubmitRun run = submit(PRODUCTION_REQUEST, fixtures, (service, ctx) ->
+        when(service.hasOrgCertificate(any())).thenReturn(true));
+
+    verify(run.response).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+    assertEquals("SNAPSHOT_FAILED", run.body.getString("errorCode"));
+    run.assertTheAeatWasNeverCalled();
+  }
+
+  /** A presentation that fails with an exception is an attempt too: its row is still written. */
+  @Test
+  public void testHandleSubmit_presentationThrows_stillLeavesItsAttemptRow() throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(validatorResult(true));
+      when(service.submitProduction(any()))
+          .thenThrow(new OBException("AEAT unreachable", new java.net.SocketTimeoutException()));
+    });
+
+    verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals("SUBMISSION_FAILED", run.body.getString("errorCode"));
+    verify(run.decl, never()).setDeclarationStatus(anyString());
+
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
+    assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.ACCEPTED, rows.get(0).outcome());
+    assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+    assertFalse(rows.get(1).testMode());
+  }
+
   private static FiscalDecl matchingDecl(String clientId, String orgId) {
     FiscalDecl decl = mock(FiscalDecl.class);
     Client client = mock(Client.class);
@@ -2350,6 +2991,24 @@ public class Fiscal303SubmitHandlerTest {
     when(decl.getClient()).thenReturn(client);
     when(decl.getOrganization()).thenReturn(org);
     return decl;
+  }
+
+  /**
+   * ETP-5725 (reopened QA review, Blocker B1) — stubs {@code obDal.createQuery(ENTITY_FISCAL_DECL,
+   * ...)} (the shared {@code naturalKeyQuery} helper {@code AbstractFiscalHandler
+   * #guardCorrectiveConsistency} funnels through, now called from {@code
+   * Fiscal303SubmissionSupport#handleSubmit} before every production/test-mode AEAT filing) to
+   * report NO sibling declarations at all — matching the implicit single-declaration assumption
+   * every pre-existing {@code handleSubmit} test in this file already made. Mirrors {@code
+   * FiscalDeclCrudHandlerTest#stubNoSiblings}; duplicated rather than shared across test classes
+   * because the two mock {@code OBDal} independently within their own try-with-resources scopes.
+   */
+  @SuppressWarnings("unchecked")
+  private static void stubNoSiblingDeclarations(OBDal obDal) {
+    OBQuery<BaseOBObject> query = mock(OBQuery.class);
+    when(obDal.createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL), anyString()))
+        .thenReturn(query);
+    when(query.list()).thenReturn(Collections.emptyList());
   }
 
   /**

@@ -43,8 +43,11 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.service.json.DefaultJsonDataService;
 
+import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
 
 /**
@@ -109,6 +112,13 @@ import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
  *       underneath the batch, which no caller-side rollback can undo.</li>
  * </ul>
  *
+ * <p>Deletes (ETP-6143): an operation with {@code "method":"DELETE"} and a {@code "recordId"}
+ * removes that record instead of creating one, through the same access checks, write preflight and
+ * customization hooks as {@code DELETE /sws/neo/{spec}/{entity}/{id}}. It takes no {@code body}
+ * and no {@code parentRef}. A bulk delete is sent as {@code async:true}, one operation per record:
+ * each record is then its own row (its own transaction), so a record still in use fails alone and
+ * the job reports progress row by row.</p>
+ *
  * <p>Find-or-create logic is intentionally NOT in the server. Callers (the UI
  * descriptor or an LLM agent) decide whether to look up an entity first and
  * either embed an existing id or include a create op. This keeps the endpoint
@@ -118,6 +128,7 @@ import com.etendoerp.go.schemaforge.util.NeoMethodPolicy;
  */
 public class BatchService {
 
+  static final String KEY_ERROR = "error";
   private static final Logger log = LogManager.getLogger(BatchService.class);
 
   /**
@@ -144,16 +155,30 @@ public class BatchService {
   }
 
   /**
-   * The write path the current thread must use: the deferred-commit one while a batch owns the
-   * transaction, core's self-committing one otherwise. Single decision point — callers such as
-   * {@link NeoCrudHandler} ask for "the current service" and never branch themselves.
+   * Whether a batch owns the current thread's transaction: writes defer their commit to it, and a
+   * failure must not roll back or close the session under it (the batch rolls back the whole set).
    *
-   * @return the {@link DefaultJsonDataService} appropriate for the current thread
+   * @return {@code true} between {@link #beginCallerOwnedTransaction()} and
+   *         {@link #endCallerOwnedTransaction()}
    */
-  static DefaultJsonDataService currentJsonService() {
-    return Boolean.TRUE.equals(CALLER_OWNS_TRANSACTION.get())
-        ? NeoBatchJsonDataService.deferredCommitInstance()
-        : DefaultJsonDataService.getInstance();
+  static boolean callerOwnsTransaction() {
+    return Boolean.TRUE.equals(CALLER_OWNS_TRANSACTION.get());
+  }
+
+  /**
+   * The write path every NEO write uses: {@link NeoBatchJsonDataService}, which defers its commit
+   * while a batch owns the transaction and commits like core otherwise. Single decision point —
+   * callers such as {@link NeoCrudHandler} ask for "the current service" and never branch
+   * themselves.
+   *
+   * <p>Since ETP-5782 a single write goes through it too, not through core's service: it is the
+   * only write path that still holds the exception when a write fails, which is what lets the
+   * failure be classified by what it is rather than by its translated text.
+   *
+   * @return the {@link DefaultJsonDataService} for the current thread
+   */
+  public static DefaultJsonDataService currentJsonService() {
+    return NeoBatchJsonDataService.deferredCommitInstance();
   }
 
   /**
@@ -178,13 +203,39 @@ public class BatchService {
   public static final String FIELD_PERSISTED = "persisted";
   /** @see #FIELD_COMMITTED */
   public static final String FIELD_HINT = "hint";
+  /**
+   * ETP-5676: optional top-level boolean of a batch request (REST body, MCP {@code etendo_batch}
+   * argument). {@code true} lets every operation skip the work that only decorates the record a
+   * write echoes back — identifier enrichment, display flags — because a batch reads nothing but
+   * the new id from it. The batch response itself is unchanged: it always carried ids only.
+   */
+  public static final String PARAM_ONLY_RETURN_IDS = "_onlyReturnIds";
+  /**
+   * ETP-5676: optional top-level boolean of a batch request (REST body, MCP {@code etendo_batch}
+   * argument), default {@code false}. {@code true} lets a create-cascade callout be skipped once an
+   * earlier operation of the same batch, on the same tab, field and trigger value, proved that
+   * every value it writes is discarded by the caller's own fields (see
+   * {@link NeoCalloutDiscardMemory}). Without it every batch runs every callout. The server-side
+   * kill switch {@code batch-callout-skip-disabled} overrides it.
+   */
+  public static final String PARAM_SKIP_REDUNDANT_CALLOUTS = "_skipRedundantCallouts";
   private static final String FIELD_PARENT_ID = "parentId";
   private static final String FIELD_ID = "id";
   private static final String FIELD_ENTITY = "entity";
   private static final String FIELD_SPEC = "spec";
   private static final String FIELD_BODY = "body";
   private static final String FIELD_PARENT_REF = "parentRef";
+  /** Operation method: absent or {@code POST} creates, {@value #METHOD_DELETE} removes (ETP-6143). */
+  static final String FIELD_METHOD = "method";
+  /** The record a {@code DELETE} operation removes. */
+  static final String FIELD_RECORD_ID = "recordId";
+  static final String METHOD_DELETE = NeoMethodPolicy.METHOD_DELETE;
+  private static final String KEY_OPERATIONS = "operations";
+  private static final String MSG_BATCH_FAILED = "Batch failed: ";
   private static final String OPS_PREFIX = "operations[";
+  static final String OPERATION_PREFIX = "Operation '";
+  /** Ends the generic message of a refused operation; InvoiceInboxConfirmWork matches on it. */
+  static final String REJECTED_SUFFIX = "' rejected by server";
 
   private final NeoServlet servlet;
   private final NeoCrudHandler crudHandler;
@@ -232,33 +283,42 @@ public class BatchService {
         servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Empty request body");
         return;
       }
-      body = new JSONObject(raw);
+      body = BoundedJsonParser.parseObject(raw);
     } catch (JSONException e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Invalid JSON body: " + e.getMessage());
       return;
     }
 
-    JSONArray operations = body.optJSONArray("operations");
+    JSONArray operations = body.optJSONArray(KEY_OPERATIONS);
     if (operations == null || operations.length() == 0) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Missing or empty 'operations' array");
       return;
     }
 
+    // ETP-6057: a public API batch counts one request per operation; a no-op for any other caller.
+    NeoPublicApiUsage.noteBatchOperations(request, operations);
+
+    if (body.optBoolean(BatchJobService.PARAM_ASYNC, false)) {
+      handleAsync(body, operations, response);
+      return;
+    }
+
     JSONObject result;
     try {
-      result = executeBatch(operations);
+      result = executeBatch(operations, null, body.optBoolean(PARAM_ONLY_RETURN_IDS, false),
+          body.optBoolean(PARAM_SKIP_REDUNDANT_CALLOUTS, false));
     } catch (JSONException e) {
       log.error("[BATCH] JSON error while executing batch", e);
       servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          "Batch failed: " + e.getMessage());
+          MSG_BATCH_FAILED + e.getMessage());
       return;
     }
 
     int status = HttpServletResponse.SC_OK;
     if (!result.optBoolean(FIELD_COMMITTED, false)) {
-      JSONObject error = result.optJSONObject("error");
+      JSONObject error = result.optJSONObject(KEY_ERROR);
       if (error != null) {
         status = error.optInt("status", HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
       } else {
@@ -266,6 +326,61 @@ public class BatchService {
       }
     }
     servlet.writeResponse(response, new NeoResponse(status, result));
+  }
+
+  /**
+   * {@code POST /sws/neo/batch} with {@code async:true} (ETP-5677): records the batch as a job,
+   * answers {@code 202 {jobId, state, totalRows, totalOps}} at once and lets a worker run it row by
+   * row. Each row goes through the very same {@link #executeBatch} the synchronous request uses.
+   */
+  private void handleAsync(JSONObject body, JSONArray operations, HttpServletResponse response)
+      throws IOException {
+    boolean onlyReturnIds = body.optBoolean(PARAM_ONLY_RETURN_IDS, false);
+    boolean skipCallouts = body.optBoolean(PARAM_SKIP_REDUNDANT_CALLOUTS, false);
+    try {
+      JSONObject accepted = BatchJobService.getInstance().submit(BatchJobService.Owner.current(),
+          operations, "rest",
+          rowOps -> executeBatch(rowOps, null, onlyReturnIds, skipCallouts));
+      servlet.writeResponse(response, new NeoResponse(HttpServletResponse.SC_ACCEPTED, accepted));
+    } catch (BatchJobService.JobException e) {
+      writeJobError(response, e);
+    } catch (JSONException | RuntimeException e) {
+      log.error("[BATCH] could not submit the async batch", e);
+      servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "Could not start the batch job: " + e.getMessage());
+    }
+  }
+
+  /**
+   * {@code GET /sws/neo/batch/jobs/{id}} (status) and {@code DELETE /sws/neo/batch/jobs/{id}}
+   * (cancel) — only the job's owner sees it (ETP-5677).
+   */
+  void handleJob(String method, String jobId, HttpServletResponse response) throws IOException {
+    if (servlet == null) {
+      throw new IllegalStateException("BatchService.handleJob requires the servlet-bound constructor");
+    }
+    try {
+      BatchJobService.Owner owner = BatchJobService.Owner.current();
+      JSONObject job = "DELETE".equals(method)
+          ? BatchJobService.getInstance().cancel(owner, jobId)
+          : BatchJobService.getInstance().status(owner, jobId);
+      servlet.writeResponse(response, new NeoResponse(HttpServletResponse.SC_OK, job));
+    } catch (BatchJobService.JobException e) {
+      writeJobError(response, e);
+    } catch (JSONException | RuntimeException e) {
+      log.error("[BATCH] job request failed", e);
+      servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "Batch job request failed: " + e.getMessage());
+    }
+  }
+
+  private void writeJobError(HttpServletResponse response, BatchJobService.JobException e)
+      throws IOException {
+    NeoResponse error = NeoResponse.error(e.getStatus(), e.getMessage());
+    if (e.getRetryAfter() != null) {
+      error = error.withHeader("Retry-After", String.valueOf(e.getRetryAfter()));
+    }
+    servlet.writeResponse(response, error);
   }
 
   /**
@@ -328,6 +443,35 @@ public class BatchService {
    */
   public JSONObject executeBatch(JSONArray operations, OperationPreprocessor preprocessor)
       throws JSONException {
+    return executeBatch(operations, preprocessor, false);
+  }
+
+  /**
+   * Overload taking the request's {@link #PARAM_ONLY_RETURN_IDS} option (ETP-5676).
+   *
+   * @param operations    the ordered list of operation objects (must be non-null)
+   * @param preprocessor  invoked per operation, or {@code null}
+   * @param onlyReturnIds {@code true} to let each write skip decorating the record it echoes
+   * @return a JSONObject in one of the two shapes documented on {@link #executeBatch(JSONArray)}
+   * @throws JSONException only on truly unexpected JSON serialization failures
+   */
+  public JSONObject executeBatch(JSONArray operations, OperationPreprocessor preprocessor,
+      boolean onlyReturnIds) throws JSONException {
+    return executeBatch(operations, preprocessor, onlyReturnIds, false);
+  }
+
+  /**
+   * Overload taking both request options (ETP-5676).
+   *
+   * @param operations            the ordered list of operation objects (must be non-null)
+   * @param preprocessor          invoked per operation, or {@code null}
+   * @param onlyReturnIds         {@code true} to let each write skip decorating the record it echoes
+   * @param skipRedundantCallouts the request's {@link #PARAM_SKIP_REDUNDANT_CALLOUTS} option
+   * @return a JSONObject in one of the two shapes documented on {@link #executeBatch(JSONArray)}
+   * @throws JSONException only on truly unexpected JSON serialization failures
+   */
+  public JSONObject executeBatch(JSONArray operations, OperationPreprocessor preprocessor,
+      boolean onlyReturnIds, boolean skipRedundantCallouts) throws JSONException {
     if (operations == null) {
       return failureBody(-1, null, HttpServletResponse.SC_BAD_REQUEST,
           "Missing 'operations' array", null, null);
@@ -342,13 +486,19 @@ public class BatchService {
     // finally: the request thread is pooled, and a leaked flag would stop the next, unrelated
     // request on that thread from ever committing.
     beginCallerOwnedTransaction();
+    // ETP-5676: per-request state shared by the operations (the callout-discard memory). Opened
+    // after the claim and closed in the same finally, so it can never outlive this request.
     TransactionTracker tracker = new TransactionTracker();
+    NeoBatchScope previousScope = NeoBatchScope.open(onlyReturnIds, skipRedundantCallouts);
     try {
       for (int i = 0; i < operations.length(); i++) {
         JSONObject failure = processOperation(i, operations.optJSONObject(i), resolvedIds, opResults,
             tracker, preprocessor);
         if (failure != null) {
           rollbackQuietly();
+          // ETP-5782: a refusal classified mid-batch could not be translated on the batch's
+          // aborted session; now that it is rolled back, AD message keys resolve.
+          NeoErrorResponses.retranslateBatchFailure(failure);
           return failure;
         }
       }
@@ -357,17 +507,77 @@ public class BatchService {
       commitAttempted = true;
       OBDal.getInstance().commitAndClose();
       log.info("[BATCH] committed {} operation(s)", opResults.length());
+      // ETP-5791: side effects deferred until the batch is durable (see
+      // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope
+      // closed in the finally drops whatever was queued.
+      NeoBatchScope.runAfterCommitActions();
       JSONObject ok = new JSONObject();
       ok.put(FIELD_COMMITTED, true);
-      ok.put("operations", opResults);
+      ok.put(KEY_OPERATIONS, opResults);
       return ok;
     } catch (Exception e) {
-      log.error("[BATCH] unexpected failure", e);
       if (!commitAttempted) {
         rollbackQuietly();
       }
-      return failureBody(-1, null, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          "Batch failed: " + e.getMessage(), null, tracker.durable());
+      // ETP-5782: classified like any NEO failure (a deferred trigger refusing the commit is a 422,
+      // a customization's keyed refusal too); the session is already rolled back, so the
+      // classification's own rollback is skipped (the batch still owns the transaction) and the
+      // translation reads AD_Message on a usable session. A 5xx message is sanitized: it used to
+      // forward e.getMessage() verbatim.
+      NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] batch",
+          MSG_BATCH_FAILED);
+      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
+          BatchRefusals.detailOf(classified), tracker.durable());
+    } finally {
+      // Nested so the transaction claim is released whatever closing the scope does: a claim left
+      // on the pooled thread would stop the next, unrelated request from ever committing.
+      try {
+        NeoBatchScope.close(previousScope);
+      } finally {
+        endCallerOwnedTransaction();
+      }
+    }
+  }
+
+  /**
+   * Runs the operations through the very same pipeline as {@link #executeBatch(JSONArray)} but
+   * leaves the transaction to the caller (ETP-6051): nothing is committed, and the result is
+   * {@code {committed:false, operations:[{id, ok, recordId}, ...]}} on success. The caller flushes,
+   * writes whatever else belongs to the unit and commits once (the invoice inbox confirm commits
+   * through the invoice completion).
+   *
+   * <p>On a failure the session is rolled back here (a failed operation leaves it unusable) and the
+   * failure envelope of {@link #executeBatch(JSONArray)} is returned, so the caller never continues
+   * with half a unit. The claim of the transaction is always released, whatever happens: the
+   * request thread is pooled. The batch scope (memo, after-commit actions) belongs to the caller,
+   * who opens it before and closes it after the commit.</p>
+   *
+   * @param operations the ordered list of operation objects (must be non-null)
+   * @return the success or failure envelope
+   * @throws JSONException only on truly unexpected JSON serialization failures
+   */
+  JSONObject executeInCallerTransaction(JSONArray operations) throws JSONException {
+    Map<String, String> resolvedIds = new HashMap<>();
+    JSONArray opResults = new JSONArray();
+    TransactionTracker tracker = new TransactionTracker();
+    beginCallerOwnedTransaction();
+    try {
+      for (int i = 0; i < operations.length(); i++) {
+        JSONObject failure = processOperation(i, operations.optJSONObject(i), resolvedIds,
+            opResults, tracker, null);
+        if (failure != null) {
+          rollbackQuietly();
+          NeoErrorResponses.retranslateBatchFailure(failure);
+          return failure;
+        }
+      }
+      return new JSONObject().put(FIELD_COMMITTED, false).put(KEY_OPERATIONS, opResults);
+    } catch (Exception e) {
+      rollbackQuietly();
+      NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] unit",
+          MSG_BATCH_FAILED);
+      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
+          BatchRefusals.detailOf(classified), tracker.durable());
     } finally {
       endCallerOwnedTransaction();
     }
@@ -396,10 +606,15 @@ public class BatchService {
       return failureBody(i, opId, HttpServletResponse.SC_BAD_REQUEST,
           OPS_PREFIX + i + "].id duplicates an earlier op", null, tracker.durable());
     }
-    SFSpec spec = NeoServletSupport.findSpec(specName);
+    // ETP-5676: once per batch — a 1000-row import names the same spec on every operation.
+    SFSpec spec = NeoBatchScope.memoize(BatchService.class.getName() + "|spec|"
+        + specName.toLowerCase(java.util.Locale.ROOT), () -> NeoServletSupport.findSpec(specName));
     if (spec == null) {
       return failureBody(i, opId, HttpServletResponse.SC_NOT_FOUND,
           "Spec not found: " + specName, null, tracker.durable());
+    }
+    if (isDeleteOperation(op)) {
+      return processDeleteOperation(i, op, spec, resolvedIds, opResults, tracker);
     }
 
     JSONObject opBody = op.optJSONObject(FIELD_BODY);
@@ -422,13 +637,15 @@ public class BatchService {
     // ETP-5415: the caller's own body transforms, run here rather than over the whole array up
     // front — this is the first point where $ref placeholders are resolved and the parent exists.
     // See executeBatch(JSONArray, OperationPreprocessor).
-    JSONObject preprocessFailure = runPreprocessor(preprocessor,
-        new OperationContext(i, opId, specName, entityName, opBody, parentId), tracker);
+    OperationContext opContext = new OperationContext(i, opId, specName, entityName, opBody,
+        parentId);
+    JSONObject preprocessFailure = runPreprocessor(preprocessor, opContext, tracker);
     if (preprocessFailure != null) {
       return preprocessFailure;
     }
 
-    NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId);
+    NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId,
+        opContext.hookAttributes());
     String recordId = isSuccess(rowResp) ? extractRecordId(rowResp.getBody()) : null;
     if (StringUtils.isNotBlank(recordId)) {
       resolvedIds.put(opId, recordId);
@@ -446,11 +663,11 @@ public class BatchService {
     if (!isSuccess(rowResp)) {
       log.warn("[BATCH] op '{}' (index {}) failed with status {}", opId, i, rowResp.getHttpStatus());
       return failureBody(i, opId, rowResp.getHttpStatus(),
-          "Operation '" + opId + "' rejected by server", rowResp.getBody(), tracker.durable());
+          OPERATION_PREFIX + opId + REJECTED_SUFFIX, rowResp.getBody(), tracker.durable());
     }
     if (StringUtils.isBlank(recordId)) {
       return failureBody(i, opId, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          "Operation '" + opId + "' created but id missing in response", null, tracker.durable());
+          OPERATION_PREFIX + opId + "' created but id missing in response", null, tracker.durable());
     }
     return null;
   }
@@ -469,10 +686,12 @@ public class BatchService {
     try {
       return preprocessor.preprocess(op);
     } catch (Exception e) {
-      log.error("[BATCH] preprocessor failed on op '{}' (index {})", op.opId(), op.index(), e);
-      return failureBody(op.index(), op.opId(), HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-          "Failed to preprocess operation '" + op.opId() + "': " + e.getMessage(), null,
-          tracker.durable());
+      // ETP-5782: classified, and a 5xx message sanitized (it used to forward e.getMessage()).
+      NeoResponse classified = NeoErrorResponses.fromException(e, "POST",
+          "[BATCH] preprocessor on op '" + op.opId() + "' (index " + op.index() + ")",
+          "Failed to preprocess operation '" + op.opId() + "': ");
+      return failureBody(op.index(), op.opId(), classified.getHttpStatus(),
+          BatchRefusals.messageOf(classified), BatchRefusals.detailOf(classified), tracker.durable());
     }
   }
 
@@ -489,9 +708,29 @@ public class BatchService {
    *                   necessarily present in {@code body}: on a {@code parentRef} op it is
    *                   resolved from the earlier operation's result and injected only later, so a
    *                   preprocessor that needs the parent must read it from here.
+   * @param hookAttributes attributes the preprocessor leaves for the operation's pre-hook: each
+   *                   entry is copied into the {@link NeoContext} the customization receives
+   *                   ({@link NeoContext#setAttribute}). Mutable; empty unless a preprocessor
+   *                   fills it. ETP-6177: the MCP preprocessor puts there the keys the agent sent
+   *                   ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) before its injections ran.
    */
   public record OperationContext(int index, String opId, String specName, String entityName,
-      JSONObject body, String parentId) {
+      JSONObject body, String parentId, Map<String, Object> hookAttributes) {
+
+    /**
+     * An operation with no hook attributes yet.
+     *
+     * @param index      the operation's position in the batch
+     * @param opId       the operation's own id within the batch
+     * @param specName   the spec the operation targets
+     * @param entityName the entity within that spec
+     * @param body       the operation body, with every {@code $ref} already resolved
+     * @param parentId   the resolved parent record id, or {@code null} for a top-level entity
+     */
+    public OperationContext(int index, String opId, String specName, String entityName,
+        JSONObject body, String parentId) {
+      this(index, opId, specName, entityName, body, parentId, new HashMap<>());
+    }
   }
 
   /**
@@ -631,7 +870,7 @@ public class BatchService {
     if (detail != null) {
       error.put("detail", detail);
     }
-    body.put("error", error);
+    body.put(KEY_ERROR, error);
     return body;
   }
 
@@ -713,14 +952,131 @@ public class BatchService {
     return resolvedIds.get(opId);
   }
 
+  /** @return whether the operation removes a record rather than creating one (ETP-6143) */
+  static boolean isDeleteOperation(JSONObject op) {
+    return op != null && METHOD_DELETE.equalsIgnoreCase(op.optString(FIELD_METHOD, ""));
+  }
+
+  /**
+   * Process one {@code DELETE} operation. Same contract as {@link #processOperation}: {@code null}
+   * on success, otherwise the failure body the caller returns after rolling back.
+   */
+  private JSONObject processDeleteOperation(int i, JSONObject op, SFSpec spec,
+      Map<String, String> resolvedIds, JSONArray opResults, TransactionTracker tracker)
+      throws JSONException {
+    String opId = op.optString(FIELD_ID, null);
+    String entityName = op.optString(FIELD_ENTITY, null);
+    String recordId = op.optString(FIELD_RECORD_ID, null);
+    if (StringUtils.isBlank(recordId)) {
+      return failureBody(i, opId, HttpServletResponse.SC_BAD_REQUEST,
+          OPS_PREFIX + i + "] DELETE requires 'recordId'", null, tracker.durable());
+    }
+    if (op.has(FIELD_BODY) || op.has(FIELD_PARENT_REF)) {
+      return failureBody(i, opId, HttpServletResponse.SC_BAD_REQUEST,
+          OPS_PREFIX + i + "] DELETE takes no 'body' or 'parentRef'", null, tracker.durable());
+    }
+
+    NeoResponse rowResp = deleteRecord(spec, entityName, recordId);
+    tracker.noteOpFinished(opResults);
+    if (!isSuccess(rowResp)) {
+      log.warn("[BATCH] delete op '{}' (index {}) failed with status {}", opId, i,
+          rowResp.getHttpStatus());
+      return failureBody(i, opId, rowResp.getHttpStatus(),
+          deleteRefusalMessage(opId, rowResp), rowResp.getBody(), tracker.durable());
+    }
+    resolvedIds.put(opId, recordId);
+    JSONObject perOp = new JSONObject();
+    perOp.put(FIELD_ID, opId);
+    perOp.put("ok", true);
+    perOp.put(FIELD_METHOD, METHOD_DELETE);
+    perOp.put(FIELD_RECORD_ID, recordId);
+    opResults.put(perOp);
+    return null;
+  }
+
+  /**
+   * The message of a refused delete: the server's own reason when it gave one ("the record is in
+   * use…"), so a bulk delete can tell the user why each row stayed.
+   */
+  private static String deleteRefusalMessage(String opId, NeoResponse rowResp) {
+    String reason = BatchRefusals.messageOf(rowResp);
+    return StringUtils.isNotBlank(reason) ? reason
+        : OPERATION_PREFIX + opId + REJECTED_SUFFIX;
+  }
+
+  /**
+   * Run the NEO DELETE pipeline for one record without going through HTTP: the same access checks,
+   * method policy, write preflight and customization hooks as
+   * {@code DELETE /sws/neo/{spec}/{entity}/{id}} ({@code NeoCrudHandler#handleWindowEntityCrud}).
+   * The delete joins the batch's transaction (see {@link NeoBatchJsonDataService#remove}).
+   */
+  private NeoResponse deleteRecord(SFSpec spec, String entityName, String recordId) {
+    if (!NeoAccessHelper.hasWindowAccessForSpec(spec, NeoMethodPolicy.METHOD_DELETE)) {
+      return NeoResponse.error(HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to spec for current role");
+    }
+    if (!NeoAccountingAccessPolicy.isEntityNameAllowed(spec, entityName)) {
+      return NeoResponse.error(HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to accounting entity for current role");
+    }
+    SFEntity sfEntity = NeoBatchScope.memoize(BatchService.class.getName() + "|entity|"
+        + spec.getId() + "|" + entityName.toLowerCase(java.util.Locale.ROOT),
+        () -> findEntity(spec.getId(), entityName));
+    if (sfEntity == null) {
+      return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND,
+          "Entity not found in spec '" + spec.getId() + "': " + entityName);
+    }
+    if (!NeoMethodPolicy.isMethodEnabled(sfEntity, NeoMethodPolicy.METHOD_DELETE)) {
+      return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+          NeoMethodPolicy.buildNotEnabledMessage(NeoMethodPolicy.METHOD_DELETE, entityName));
+    }
+    Tab adTab = sfEntity.getADTab();
+    if (adTab == null) {
+      return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          "No AD_Tab linked to entity: " + entityName);
+    }
+
+    NeoContext ctx = NeoContext.builder()
+        .specName(spec.getName())
+        .entityName(entityName)
+        .httpMethod(NeoMethodPolicy.METHOD_DELETE)
+        .recordId(recordId)
+        .queryParams(Collections.emptyMap())
+        .adTab(adTab)
+        .sfEntity(sfEntity)
+        .obContext(OBContext.getOBContext())
+        .endpointType(NeoEndpointType.CRUD)
+        .build();
+
+    NeoResponse refusal = NeoWritePreflight.refusalFor(ctx);
+    if (refusal != null) {
+      return refusal;
+    }
+    return dispatchWithHooks(sfEntity, ctx);
+  }
+
   /**
    * Run the standard NEO POST pipeline (defaults injection, callout cascade,
    * field filtering, DefaultJsonDataService.add) for a single record without
    * going through HTTP. The OBDal session is shared across all calls within a
    * single batch request, so all writes participate in one transaction.
    */
-  private NeoResponse createRecord(SFSpec spec, String entityName, JSONObject body, String parentId) {
-    SFEntity sfEntity = findEntity(spec.getId(), entityName);
+  private NeoResponse createRecord(SFSpec spec, String entityName, JSONObject body, String parentId,
+      Map<String, Object> hookAttributes) {
+    // ETP-5772: /batch runs under admin mode, so DAL's own write check is off; without this the
+    // REST batch reached any spec, unlike MCP etendo_batch (authorizeSpecAccess per op).
+    if (!NeoAccessHelper.hasWindowAccessForSpec(spec, NeoMethodPolicy.METHOD_POST)) {
+      return NeoResponse.error(HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to spec for current role");
+    }
+    // ETP-5648: MCP etendo_batch swallows the findIncludedEntity refusal, so this is the gate.
+    if (!NeoAccountingAccessPolicy.isEntityNameAllowed(spec, entityName)) {
+      return NeoResponse.error(HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to accounting entity for current role");
+    }
+    SFEntity sfEntity = NeoBatchScope.memoize(BatchService.class.getName() + "|entity|"
+        + spec.getId() + "|" + entityName.toLowerCase(java.util.Locale.ROOT),
+        () -> findEntity(spec.getId(), entityName));
     if (sfEntity == null) {
       return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND,
           "Entity not found in spec '" + spec.getId() + "': " + entityName);
@@ -777,7 +1133,12 @@ public class BatchService {
         .sfEntity(sfEntity)
         .obContext(OBContext.getOBContext())
         .endpointType(NeoEndpointType.CRUD)
+        .idsOnlyResponse(isOnlyReturnIds())
         .build();
+    // ETP-6177: what the caller's preprocessor left for the pre-hook (none on REST /batch).
+    if (hookAttributes != null) {
+      hookAttributes.forEach(ctx::setAttribute);
+    }
 
     // Entities with a configured Java_Qualifier own logic the generic CRUD path knows
     // nothing about (e.g. locationAddress creates a nested C_Location from fields the
@@ -797,6 +1158,21 @@ public class BatchService {
     // customization, and returning to handleDefault here would have made the annotation work on
     // every path except batch. handleWithHooks falls back to handleDefault itself when nothing
     // resolves, so the generic behaviour for a genuinely uncustomised entity is unchanged.
+    // ETP-5785: same pre-dispatch check as a single REST write, before the customization runs.
+    NeoResponse refusal = NeoWritePreflight.refusalFor(ctx);
+    if (refusal != null) {
+      return refusal;
+    }
+    return dispatchWithHooks(sfEntity, ctx);
+  }
+
+  /**
+   * Hands one batch write (create or delete) to the customization pipeline on the
+   * {@code REST_BATCH} channel. The one place this class reads the legacy {@code Java_Qualifier}
+   * binding: {@code NeoServletSupport#handleWithHooks} still takes it as the fallback to the
+   * {@code @NeoExtension} index (ETP-5588).
+   */
+  private NeoResponse dispatchWithHooks(SFEntity sfEntity, NeoContext ctx) {
     return NeoServletSupport.handleWithHooks(sfEntity.getJavaQualifier(), ctx, crudHandler,
         NeoExtensionChannel.REST_BATCH);
   }
@@ -815,6 +1191,12 @@ public class BatchService {
     criteria.setMaxResults(1);
     List<SFEntity> results = criteria.list();
     return results.isEmpty() ? null : results.get(0);
+  }
+
+  /** Whether the batch running on this thread was sent with {@link #PARAM_ONLY_RETURN_IDS}. */
+  private static boolean isOnlyReturnIds() {
+    NeoBatchScope scope = NeoBatchScope.current();
+    return scope != null && scope.isOnlyReturnIds();
   }
 
   private static boolean isSuccess(NeoResponse response) {

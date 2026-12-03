@@ -17,11 +17,15 @@
 package com.etendoerp.go.rest;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -38,11 +42,21 @@ import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.payment.EnvironmentAccessEnforcementFlag;
+import com.etendoerp.go.payment.EnvironmentAccessGuard;
 import com.etendoerp.go.payment.EnvironmentAccessPolicy;
+import com.etendoerp.go.payment.EnvironmentPlanCache;
+import com.etendoerp.go.payment.SubscriptionService;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.payment.TenantPlanService;
+import com.etendoerp.go.terms.TermsAndConditionsService;
+import com.etendoerp.go.usage.quota.EnvironmentQuotaReport;
+import com.etendoerp.go.usage.quota.QuotaEvaluator;
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.schemaforge.data.Subscription;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
+import com.etendoerp.go.supportaccess.SupportAccessGuard;
+import com.etendoerp.go.supportaccess.SupportUserExclusion;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.smf.securewebservices.utils.SecureWebServicesUtils;
 
@@ -74,6 +88,7 @@ final class EtendoGoJwtDalHelper {
   private static final String FIELD_ADMIN_USER = "adminUser";
   private static final String FIELD_ADMIN_USER_NAME = "adminUserName";
   private static final String FIELD_PLAN = "plan";
+  private static final String FIELD_PLAN_KEY = "planKey";
   private static final String FIELD_ENVIRONMENT_TYPE = "environmentType";
   private static final String FIELD_TRIAL_STARTED_AT = "trialStartedAt";
   private static final String FIELD_TRIAL_EXPIRES_AT = "trialExpiresAt";
@@ -82,7 +97,12 @@ final class EtendoGoJwtDalHelper {
   private static final String FIELD_ASSOCIATED_WITH_PRODUCTIVE = "associatedWithProductive";
   private static final String FIELD_SUBSCRIPTION_STATUS = "subscriptionStatus";
   private static final String FIELD_RENEWAL_DUE_AT = "renewalDueAt";
+  private static final String FIELD_RENEWAL_AT = "renewalAt";
+  private static final String FIELD_GRACE_ENDS_AT = "graceEndsAt";
+  private static final String FIELD_ACCESS_ENFORCED = "accessEnforced";
+  private static final String FIELD_QUOTAS = "quotas";
   private static final String FIELD_RELATIONSHIP = "relationship";
+  private static final String FIELD_OWNED_BY_ACCOUNT = "ownedByAccount";
   private static final String PROPERTY_PASSWORD_CHANGED = Account.PROPERTY_PASSWORDCHANGED;
   private static final String PROPERTY_RESET_TOKEN_CONSUMED = Account.PROPERTY_RESETTOKENCONSUMED;
   private static final String PROPERTY_RESET_TOKEN_EXPIRES = Account.PROPERTY_RESETTOKENEXPIRES;
@@ -96,12 +116,26 @@ final class EtendoGoJwtDalHelper {
   static final String PROPERTY_VERIFY_TOKEN_HASH = "verifyTokenHash";
   static final String PROPERTY_VERIFY_TOKEN_EXPIRES = "verifyTokenExpires";
   static final String PROPERTY_EMAIL_VERIFIED = "emailVerified";
+  /** ETP-6081 — ETGO_ACCOUNT.PHONE. */
+  static final String PROPERTY_PHONE = "phone";
+  static final String PROPERTY_SECTOR = "sector";
+  /** ETP-6363 — ETGO_ACCOUNT.COUNTRYCODE, the country chosen at sign-up. */
+  static final String PROPERTY_COUNTRY_CODE = "countryCode";
+  /** ETP-6363 — the sign-up's lead attribution, sent to HubSpot's sign-up form. */
+  static final String PROPERTY_HUBSPOT_CONTEXT = "hubSpotContext";
   // ETP-5115: the constants naming the account's inline SSO columns are gone with the last reader
   // of those columns. The columns themselves stay as the migration fallback and are read only by
   // AccountIdentityDalHelper, through Account's own generated property names.
+  private static final SubscriptionService SUBSCRIPTION_SERVICE = new SubscriptionService();
   private static final TenantPlanService TENANT_PLAN_SERVICE = new TenantPlanService();
   private static final TenantEnvironmentLifecycleService ENVIRONMENT_LIFECYCLE_SERVICE =
       new TenantEnvironmentLifecycleService();
+  /**
+   * ETP-5047 — reports {@code accessState} as the decision the guard enforces, so the kill switch
+   * that lets a tenant in also stops the picker from showing it as suspended.
+   */
+  private static final EnvironmentAccessGuard ENVIRONMENT_ACCESS_GUARD =
+      new EnvironmentAccessGuard(ENVIRONMENT_LIFECYCLE_SERVICE);
   // ETP-4829: STATUS distinguishes an account that already owns a usable local password
   // ("active", the default for self-registration/SSO) from one an admin created on a user's
   // behalf, awaiting the ETP-4830 invite-email flow to set a password ("pending"). No login is
@@ -115,13 +149,22 @@ final class EtendoGoJwtDalHelper {
   private EtendoGoJwtDalHelper() {
   }
 
+  /**
+   * ETP-5351 (T5) — the lookups a credential is checked against (email, legacy token, reset token,
+   * SSO identity) never return the technical support account: it has no way in but a support pass.
+   * Only {@link #findActiveAccountById} returns it, for the sessions it already owns.
+   */
+  private static Account hideSupportAccount(Account account) {
+    return SupportAccessGuard.isSupportAccount(account) ? null : account;
+  }
+
   static Account findActiveAccountByEmail(String email) {
     OBQuery<Account> query = OBDal.getInstance().createQuery(Account.class,
         "as account where lower(account.email) = :" + PARAM_EMAIL + ACTIVE_ACCOUNT_FILTER);
     query.setNamedParameter(PARAM_EMAIL, email.toLowerCase());
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
-    return query.uniqueResult();
+    return hideSupportAccount(query.uniqueResult());
   }
 
   static Account findActiveAccountById(String accountId) {
@@ -138,7 +181,7 @@ final class EtendoGoJwtDalHelper {
     query.setNamedParameter(PARAM_TOKEN, token);
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
-    return query.uniqueResult();
+    return hideSupportAccount(query.uniqueResult());
   }
 
   /** Resolves only an account session token; environment JWTs are rejected for billing mutations. */
@@ -171,7 +214,7 @@ final class EtendoGoJwtDalHelper {
             user.getClient().getId());
         return null;
       }
-      return account;
+      return hideSupportAccount(account);
     } catch (Exception e) {
       log.debug("Bearer token could not be resolved to an account: {}", e.getMessage(), e);
       return null;
@@ -203,11 +246,36 @@ final class EtendoGoJwtDalHelper {
   // The lookup, the legacy-column fallback and the one-off migration all live in
   // AccountIdentityDalHelper; this stays as the name every caller already uses.
   static Account findActiveAccountBySsoIdentity(String provider, String subject) {
-    return AccountIdentityDalHelper.findAccountByIdentity(provider, subject);
+    return hideSupportAccount(AccountIdentityDalHelper.findAccountByIdentity(provider, subject));
   }
 
   static Account createAccount(String email, String passwordHash, String name, String sessionToken) {
+    return createAccount(email, passwordHash, name, sessionToken, null);
+  }
+
+  /**
+   * Same as {@link #createAccount(String, String, String, String)}, also storing the onboarding
+   * draft in the same commit (ETP-5847: the signup API carries the company data the app's wizard
+   * would otherwise ask for).
+   */
+  static Account createAccount(String email, String passwordHash, String name, String sessionToken,
+      String onboardingDraft) {
+    return createAccount(email, passwordHash, name, sessionToken, onboardingDraft, null);
+  }
+
+  /**
+   * Same, letting the caller set further properties before the one commit, so an account is
+   * never visible half-built.
+   *
+   * @param extraProperties applied to the new account before it is saved; may be {@code null}
+   */
+  static Account createAccount(String email, String passwordHash, String name, String sessionToken,
+      String onboardingDraft, Consumer<Account> extraProperties) {
     Account account = OBProvider.getInstance().get(Account.class);
+    account.setOnboardingDraft(onboardingDraft);
+    if (extraProperties != null) {
+      extraProperties.accept(account);
+    }
     account.setClient(OBDal.getInstance().get(Client.class, ZERO_ID));
     account.setOrganization(OBDal.getInstance().get(Organization.class, ZERO_ID));
     account.setEmail(email);
@@ -304,6 +372,18 @@ final class EtendoGoJwtDalHelper {
     AccountIdentityDalHelper.link(account, provider, subject, externalEmail, loginAt);
     flushAndCommitDalChanges();
     return account;
+  }
+
+  /**
+   * ETP-6081 — stamps the terms a new account accepted at sign-up. Saved but not committed: the
+   * caller's next commit (the account's HubSpot event) carries it.
+   *
+   * @param version    the accepted version, {@code null} when none is published
+   * @param acceptedAt when it was accepted
+   */
+  static void recordTermsAcceptance(Account account, String version, Date acceptedAt) {
+    TermsAndConditionsService.recordAcceptance(account, version, acceptedAt);
+    OBDal.getInstance().save(account);
   }
 
   static void updateSessionToken(Account account, String sessionToken) {
@@ -422,7 +502,7 @@ final class EtendoGoJwtDalHelper {
     query.setNamedParameter("now", now);
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
-    return query.uniqueResult();
+    return hideSupportAccount(query.uniqueResult());
   }
 
   static void consumePasswordReset(Account account, String passwordHash, Date changedAt) {
@@ -477,19 +557,71 @@ final class EtendoGoJwtDalHelper {
    * isolation for the resume decision.</p>
    */
   static boolean clientBelongsToAccountEmail(String clientId, String accountEmail) {
+    OBQuery<User> query = createClientUsersByAccountEmailQuery(clientId, accountEmail);
+    query.setMaxResult(1);
+    return query.uniqueResult() != null;
+  }
+
+  /**
+   * Returns {@code true} when the account is the OWNER of {@code clientId}, not merely one of its
+   * users (ETP-5743). {@link #clientBelongsToAccountEmail} also matches an invited member, whose
+   * environment user carries their own email; that is right for entering the tenant, but a demo
+   * used as a purchase source is copied into the buyer's new environment and then locked, so only
+   * its owner may choose it.
+   *
+   * <p>A tenant created before the owner flag existed (ETP-4830) has no owner recorded at all. For
+   * those the account match is the only evidence left, so they keep the
+   * {@link #clientBelongsToAccountEmail} behaviour until a backfill assigns an owner.</p>
+   *
+   * @param clientId the client to check
+   * @param accountEmail authenticated platform account email
+   * @return {@code true} when one of the account's users in the client is its flagged owner, or the
+   *     client has no owner flagged and the account has a user in it
+   */
+  static boolean clientOwnedByAccountEmail(String clientId, String accountEmail) {
+    return accountOwnsClient(clientId,
+        createClientUsersByAccountEmailQuery(clientId, accountEmail).list());
+  }
+
+  /**
+   * The ownership rule of {@link #clientOwnedByAccountEmail}, applied to users already resolved as
+   * the account's users in {@code clientId}.
+   */
+  static boolean accountOwnsClient(String clientId, List<User> accountUsersOfClient) {
+    if (accountUsersOfClient.isEmpty()) {
+      return false;
+    }
+    boolean flaggedOwner = false;
+    for (User accountUser : accountUsersOfClient) {
+      if (OwnerSupport.isOwner(accountUser.getId())) {
+        flaggedOwner = true;
+        break;
+      }
+    }
+    return ownerOrUnownedLegacyClient(flaggedOwner, clientId);
+  }
+
+  private static boolean ownerOrUnownedLegacyClient(boolean flaggedOwner, String clientId) {
+    return flaggedOwner || !OwnerSupport.clientHasOwner(clientId);
+  }
+
+  private static OBQuery<User> createClientUsersByAccountEmailQuery(String clientId,
+      String accountEmail) {
     OBQuery<User> query = OBDal.getInstance().createQuery(User.class,
         "as user where user.client.id = :" + PARAM_CLIENT_ID
             + " and (user.email = :" + PARAM_ACCOUNT_EMAIL
             + " or user.username = :" + PARAM_ACCOUNT_EMAIL
             + " or user.username like :" + PARAM_ACCOUNT_PREFIX + " escape '\\') "
-            + "and user.active = true");
+            + "and user.active = true and user.id <> :" + SupportUserExclusion.HQL_PARAM);
     query.setNamedParameter(PARAM_CLIENT_ID, clientId);
+    // ETP-5351: the support user is never paired with a GO account.
+    query.setNamedParameter(SupportUserExclusion.HQL_PARAM,
+        StringUtils.defaultString(SupportUserExclusion.supportUserIdOrNull(clientId)));
     query.setNamedParameter(PARAM_ACCOUNT_EMAIL, accountEmail);
     query.setNamedParameter(PARAM_ACCOUNT_PREFIX, AccountTextUtils.escapeLikeWildcards(accountEmail) + "+%");
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
-    query.setMaxResult(1);
-    return query.uniqueResult() != null;
+    return query;
   }
 
   static List<User> findEnvironmentUsersByAccountEmail(String accountEmail) {
@@ -503,7 +635,11 @@ final class EtendoGoJwtDalHelper {
     query.setNamedParameter(PARAM_ACCOUNT_PREFIX, AccountTextUtils.escapeLikeWildcards(accountEmail) + "+%");
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
-    return query.list();
+    List<User> users = new ArrayList<>(query.list());
+    // ETP-5351: the support user is never paired with a GO account (id derived per client).
+    users.removeIf(u -> u.getClient() != null
+        && SupportAccessGuard.isSupportUser(u.getId(), u.getClient().getId()));
+    return users;
   }
 
   static List<Organization> findNonStarOrganizations(String clientId) {
@@ -584,6 +720,14 @@ final class EtendoGoJwtDalHelper {
 
   /**
    * Returns every free client owned by the account except the excluded onboarding destination.
+   * A free client the account was only invited into is left out (ETP-5743): these are the demo
+   * sources a purchase copies from, and only an owner may give one away — see
+   * {@link #clientOwnedByAccountEmail}.
+   *
+   * <p>Every caller is looking for a purchase source, so "free" here means a free demo: a client
+   * whose plan reads free but which is positively a productive environment (a canceled one, see
+   * {@link TenantEnvironmentLifecycleService#isProductiveEnvironment}) is left out (ETP-5047). A
+   * tenant with no lifecycle type at all is kept.
    *
    * @param accountEmail authenticated platform account email
    * @param excludedClientId client id to omit from the candidates, or {@code null}
@@ -591,18 +735,122 @@ final class EtendoGoJwtDalHelper {
    */
   public static Set<String> findFreeTenantIdsByAccountEmail(String accountEmail,
       String excludedClientId) {
-    Set<String> freeClientIds = new HashSet<>();
+    Map<String, List<User>> accountUsersByClient = new LinkedHashMap<>();
     for (User environmentUser : findEnvironmentUsersByAccountEmail(accountEmail)) {
-      String clientId = environmentUser.getClient().getId();
+      accountUsersByClient
+          .computeIfAbsent(environmentUser.getClient().getId(), clientId -> new ArrayList<>())
+          .add(environmentUser);
+    }
+    Set<String> freeClientIds = new HashSet<>();
+    for (Map.Entry<String, List<User>> entry : accountUsersByClient.entrySet()) {
+      String clientId = entry.getKey();
       if (clientId.equals(excludedClientId)) continue;
-      if (TenantPlanService.PLAN_FREE.equals(TENANT_PLAN_SERVICE.resolvePlan(clientId))) {
+      // ETP-5047 — a canceled productive environment reads plan free too, but it is no demo:
+      // every caller looks for a purchase source, so it is left out. So is a demo the account
+      // was only invited into (ETP-5743).
+      if (TenantPlanService.PLAN_FREE.equals(TENANT_PLAN_SERVICE.resolvePlan(clientId))
+          && !ENVIRONMENT_LIFECYCLE_SERVICE.isProductiveEnvironment(clientId)
+          && accountOwnsClient(clientId, entry.getValue())) {
         freeClientIds.add(clientId);
       }
     }
     return Collections.unmodifiableSet(freeClientIds);
   }
 
-  static JSONObject buildEnvironmentJson(Client client, Organization organization, User environmentUser)
+  /**
+   * Serialises one environment for a caller that has no plan cache — a single-environment path,
+   * which can afford the one query the cache exists to avoid.
+   *
+   * @param client the tenant
+   * @param organization the organization inside it, may be null
+   * @param environmentUser the tenant's admin user linked to the account
+   * @return the environment object, carrying the same plan fields as the list endpoint
+   * @throws JSONException when the object cannot be built
+   */
+  static JSONObject buildEnvironmentJson(Client client, Organization organization,
+      User environmentUser) throws JSONException {
+    // ETP-5046-TRANSITIONAL-FALLBACK — the id is passed so this single-environment path resolves
+    // the plan exactly as the list endpoint does, including the retired-preference fallback for a
+    // tenant the R37 backfill has not reached. Delete the extra argument in Phase F.
+    Map<String, Subscription> subscriptions =
+        SUBSCRIPTION_SERVICE.findLatestForClients(List.of(client.getId()));
+    return buildEnvironmentJson(client, organization, environmentUser,
+        EnvironmentPlanCache.of(List.of(client.getId()), subscriptions),
+        quotaReport(subscriptions));
+  }
+
+  /**
+   * ETP-5051 (§4b) — the per-request quota report of a set of tenants, from the subscriptions the
+   * caller already loaded. One extra query at most (the enforced quota rows of the listed plans),
+   * none when no tenant has a plan; consumption only for a tenant with an enforced quota. Never
+   * throws: a failure reports {@code []}.
+   *
+   * @param subscriptionsByClient {@code SubscriptionService#findLatestForClients}
+   * @return the report
+   */
+  static EnvironmentQuotaReport quotaReport(Map<String, Subscription> subscriptionsByClient) {
+    try {
+      return EnvironmentQuotaReport.build(subscriptionsByClient, QuotaEvaluatorHolder.INSTANCE);
+    } catch (RuntimeException e) {
+      log.error("[QUOTA] Could not build the environment quota report; reporting none", e);
+      return EnvironmentQuotaReport.empty();
+    }
+  }
+
+  /** Built on first use, so loading this class wires no quota service. */
+  private static final class QuotaEvaluatorHolder {
+    private static final QuotaEvaluator INSTANCE = QuotaEvaluator.forReports();
+  }
+
+  /**
+   * Serialises one environment with no quota evaluation: {@code quotas} is {@code []}. For callers
+   * that never report quotas; the environment list passes its report to the five-argument form.
+   *
+   * @param client the tenant
+   * @param organization the organization inside it, may be null
+   * @param environmentUser the tenant's admin user linked to the account
+   * @param planCache the per-request plan cache, never null
+   * @return the environment object
+   * @throws JSONException when the object cannot be built
+   */
+  static JSONObject buildEnvironmentJson(Client client, Organization organization,
+      User environmentUser, EnvironmentPlanCache planCache) throws JSONException {
+    return buildEnvironmentJson(client, organization, environmentUser, planCache,
+        EnvironmentQuotaReport.empty());
+  }
+
+  /**
+   * Serialises one environment, reading its commercial state from a cache the caller built once
+   * for the whole page.
+   *
+   * <p><b>{@code plan} is byte-for-byte what it has always been.</b> Two live consumers read it
+   * directly — {@code environmentPresentation.js} and {@code UpgradePage.jsx} — and both compare
+   * it against the literal {@code "productive"}. The two fields added beside it are additive:
+   * a client that ignores them is unaffected.
+   *
+   * <p>{@code planKey} and {@code subscriptionStatus} are JSON null for a tenant with no
+   * subscription, deliberately <b>not</b> the string {@code "free"}: a plan key names a row in the
+   * Subscription Plan Catalog, and a free tenant has no such row. Reporting {@code "free"} there
+   * would invent a plan catalog entry that does not exist and that nothing could ever look up.
+   *
+   * <p><b>TRANSITIONAL (ETP-5046-TRANSITIONAL-FALLBACK).</b> One tenant shape carries
+   * {@code plan = "productive"} with both {@code planKey} and {@code subscriptionStatus} JSON
+   * null: a tenant still answered for by the retired {@code ETGO_TenantPlan} preference because
+   * the R37 backfill has not reached it. The nulls are the honest answer — there is no plan catalog
+   * row
+   * and no subscription — and they keep the gap visible to anyone reading the payload. This shape
+   * disappears with the fallback in Phase F.
+   *
+   * @param client the tenant
+   * @param organization the organization inside it, may be null
+   * @param environmentUser the tenant's admin user linked to the account
+   * @param planCache the per-request plan cache, never null
+   * @param quotaReport the per-request quota report (ETP-5051 §4b), never null
+   * @return the environment object
+   * @throws JSONException when the object cannot be built
+   */
+  static JSONObject buildEnvironmentJson(Client client, Organization organization,
+      User environmentUser, EnvironmentPlanCache planCache, EnvironmentQuotaReport quotaReport)
       throws JSONException {
     JSONObject env = new JSONObject();
     env.put(FIELD_CLIENT_ID, client.getId());
@@ -612,28 +860,66 @@ final class EtendoGoJwtDalHelper {
     env.put(FIELD_ADMIN_USER_ID, environmentUser.getId());
     env.put(FIELD_ADMIN_USER, environmentUser.getUsername());
     env.put(FIELD_ADMIN_USER_NAME, environmentUser.getName());
+    EnvironmentPlanCache.PlanView planView = planCache.viewFor(client.getId());
     // Additive since ETP-4686 so the environment picker can badge the plan. Older clients that
-    // ignore the field keep working, and a tenant with no plan marker reads back as free.
-    String plan = TENANT_PLAN_SERVICE.resolvePlan(client.getId());
-    env.put(FIELD_PLAN, plan);
-    env.put(FIELD_RELATIONSHIP, OwnerSupport.isOwner(environmentUser.getId()) ? "OWNER" : "INVITED");
+    // ignore the field keep working, and a tenant with no subscription reads back as free.
+    env.put(FIELD_PLAN, planView.legacyPlan());
+    // ETP-5046: the Subscription Plan Catalog key of the plan behind the subscription. JSON null
+    // (never "free") for a tenant with no subscription — a plan key names a plan catalog row,
+    // and a free tenant has none, so reporting "free" would invent an entry nothing could look up.
+    env.put(FIELD_PLAN_KEY,
+        planView.planKey() == null ? JSONObject.NULL : planView.planKey());
+    // ETP-5051 (O-1b): when this environment's own subscription next renews, so "Mis empresas"
+    // shows each row's date. Local ETGO_SUBSCRIPTION state from the same batched read as the plan
+    // (no Stripe call per environment); JSON null unless the subscription is renewing.
+    env.put(FIELD_RENEWAL_AT,
+        planView.renewalAt() == null ? JSONObject.NULL : planView.renewalAt().toString());
+    boolean flaggedOwner = OwnerSupport.isOwner(environmentUser.getId());
+    env.put(FIELD_RELATIONSHIP, flaggedOwner ? "OWNER" : "INVITED");
+    // ETP-5743: only an owned demo may be a purchase source. Unlike `relationship`, a legacy tenant
+    // with no owner flagged reads as owned, matching the checkout's server-side check.
+    env.put(FIELD_OWNED_BY_ACCOUNT, ownerOrUnownedLegacyClient(flaggedOwner, client.getId()));
     TenantEnvironmentLifecycleService.EnvironmentSnapshot lifecycle =
         ENVIRONMENT_LIFECYCLE_SERVICE.resolve(client.getId());
-    EnvironmentAccessPolicy.Decision access = ENVIRONMENT_LIFECYCLE_SERVICE
-        .evaluateAccess(client.getId(), true, Instant.now());
+    // The ENFORCED decision, not the raw policy one: with the kill switch on for this tenant a
+    // refusal reads ALLOWED, matching what NEO and MCP actually do. The subscription status and
+    // trial fields below stay the facts they are.
+    EnvironmentAccessPolicy.Decision access =
+        ENVIRONMENT_ACCESS_GUARD.enforcedDecision(client.getId());
     if (access != null) {
       env.put(FIELD_ACCESS_STATE, access.name());
     }
+    // ETP-5051 (§4.17): whether a refusal would be enforced for this tenant — false while the
+    // environment-access kill switch is on for it. Independent of today's decision: during payment
+    // grace accessState reads ALLOWED either way, and the grace banner reads this to drop its
+    // "will be blocked on <date>" promise when no block would follow.
+    env.put(FIELD_ACCESS_ENFORCED,
+        !EnvironmentAccessEnforcementFlag.isEnforcementSwitchedOff(client.getId()));
+    // ETP-5051 (§4b): the tenant's quotas at WARN or DENY, report-only; [] when none. Core's
+    // loginEnvironment() drops the session/environment body, so the SPA's quota banner reads
+    // this field, like graceEndsAt.
+    env.put(FIELD_QUOTAS, quotaReport.quotasJsonFor(client.getId()));
     // ETP-5548: a demo that already originated a productive environment is not offered as the
     // source of another purchase; the picker reads this to leave it out.
     env.put(FIELD_ASSOCIATED_WITH_PRODUCTIVE,
         ENVIRONMENT_LIFECYCLE_SERVICE.isAssociatedWithProductive(client.getId()));
     if (lifecycle != null) {
       env.put(FIELD_ENVIRONMENT_TYPE, lifecycle.getType().name());
+      // ETP-5046: ONE subscription status for the whole product. The snapshot derives it
+      // from the open ETGO_SUBSCRIPTION row, so the access policy and the Subscription Plan Catalog
+      // can never disagree about whether a tenant is paying.
       env.put(FIELD_SUBSCRIPTION_STATUS, lifecycle.getSubscriptionStatus().name());
       if (lifecycle.getRenewalDueAt() != null) {
         env.put(FIELD_RENEWAL_DUE_AT, lifecycle.getRenewalDueAt().toString());
       }
+      // ETP-5049: when a PAST_DUE subscription's payment grace ends, so the in-app grace banner
+      // needs no copy of the grace-days setting. The same rule as the access policy and as
+      // GET /billing/subscription. Present with the other lifecycle fields; JSON null unless the
+      // subscription is past due.
+      Instant graceEndsAt = EnvironmentAccessPolicy.graceEndsAt(
+          lifecycle.getSubscriptionStatus(), lifecycle.getRenewalDueAt(),
+          ENVIRONMENT_LIFECYCLE_SERVICE::configuration);
+      env.put(FIELD_GRACE_ENDS_AT, graceEndsAt == null ? JSONObject.NULL : graceEndsAt.toString());
       if (lifecycle.getType() == EnvironmentAccessPolicy.EnvironmentType.DEMO) {
         Instant now = Instant.now();
         EnvironmentAccessPolicy policy = new EnvironmentAccessPolicy();
@@ -658,13 +944,25 @@ final class EtendoGoJwtDalHelper {
     return query.uniqueResult();
   }
 
+  /**
+   * The user-role row of the tenant's provisioning admin (the user a pooled tenant's claim and the
+   * onboarding chain personalize). Never the tenant's "Soporte Etendo" user (ETP-5351, T6): it
+   * also holds the admin role, and personalizing it would hand the support identity to the owner.
+   *
+   * @param clientId the tenant
+   * @return the admin's user-role row, or {@code null} when the tenant has none
+   */
   static UserRoles findClientAdminUserRole(String clientId) {
     OBQuery<UserRoles> query = OBDal.getInstance().createQuery(UserRoles.class,
         "as userrole where userrole.role.client.id = :" + PARAM_CLIENT_ID
             + " and userrole.userContact.id <> :" + PARAM_SYSTEM_USER_ID
+            + " and userrole.userContact.id <> :" + SupportUserExclusion.HQL_PARAM
             + " order by userrole.role.creationDate");
     query.setNamedParameter(PARAM_CLIENT_ID, clientId);
     query.setNamedParameter(PARAM_SYSTEM_USER_ID, SYSTEM_USER_ID);
+    // A blank client matches no row anyway; bind a value that never is an id rather than null.
+    query.setNamedParameter(SupportUserExclusion.HQL_PARAM,
+        StringUtils.defaultString(SupportUserExclusion.supportUserIdOrNull(clientId)));
     query.setFilterOnReadableClients(false);
     query.setFilterOnReadableOrganization(false);
     query.setMaxResult(1);

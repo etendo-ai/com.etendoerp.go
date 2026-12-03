@@ -31,6 +31,8 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
+
 /**
  * Turns an MCP request/response pair into the <i>shape</i> of a call, for {@link McpUsageLogger}
  * (Track B1), and remembers what the {@code initialize} handshake said about the client.
@@ -153,7 +155,28 @@ final class McpUsageTelemetry {
    */
   private static final ThreadLocal<String> CURRENT_CALLER = new ThreadLocal<>();
 
+  /**
+   * The common Mixpanel identity (ETP-6228) of the call on this thread, captured by
+   * {@link McpSessionManager#executeInContext} while the call's DAL session and context are still
+   * live, and handed to the usage row's projection. Cleared with {@link #CURRENT_TENANT}.
+   */
+  private static final ThreadLocal<NeoTelemetryIdentity> CURRENT_IDENTITY = new ThreadLocal<>();
+
   private McpUsageTelemetry() {
+  }
+
+  /** Bind the identity captured for the current call. */
+  static void setCurrentIdentity(NeoTelemetryIdentity identity) {
+    CURRENT_IDENTITY.set(identity);
+  }
+
+  /**
+   * @return the identity captured for this call, or {@link NeoTelemetryIdentity#NONE} when the
+   *     request never entered {@link McpSessionManager#executeInContext}
+   */
+  static NeoTelemetryIdentity currentIdentity() {
+    NeoTelemetryIdentity identity = CURRENT_IDENTITY.get();
+    return identity == null ? NeoTelemetryIdentity.NONE : identity;
   }
 
   /** Bind the effective client/org the current call runs under. Never throws. */
@@ -164,6 +187,7 @@ final class McpUsageTelemetry {
   /** Unbind the effective tenant. Must run in a {@code finally} — the servlet thread is pooled. */
   static void clearCurrentTenant() {
     CURRENT_TENANT.remove();
+    CURRENT_IDENTITY.remove();
   }
 
   /**
@@ -430,6 +454,22 @@ final class McpUsageTelemetry {
         return "batch";
       case "etendo_action":
         return "action";
+      case "etendo_action_batch":
+        return "action_batch";
+      case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
+        return "attachment_upload";
+      case McpConstants.TOOL_NEO_LIST_ATTACHMENTS:
+        return "attachment_list";
+      case McpConstants.TOOL_NEO_DELETE_ATTACHMENT:
+        return "attachment_delete";
+      case McpConstants.TOOL_NEO_GET_DOCUMENT_PDF:
+        return "document_pdf";
+      case McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL:
+        return "document_email";
+      case McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD:
+        return "document_extraction_upload";
+      case McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT:
+        return "document_extraction";
       case "etendo_schema":
         return "schema";
       case "etendo_defaults":
@@ -440,6 +480,12 @@ final class McpUsageTelemetry {
         return "discover";
       case "etendo_vector_search":
         return "search";
+      case McpConstants.TOOL_NEO_WHOAMI:
+        return "whoami";
+      case McpConstants.TOOL_NEO_HOW_TO:
+        return "how_to";
+      case McpConstants.TOOL_NEO_ROUTINE:
+        return "routine";
       case "docs":
         return "docs";
       default:

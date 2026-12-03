@@ -17,7 +17,6 @@
 package com.etendoerp.go.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.lang.reflect.Field;
 
@@ -27,6 +26,8 @@ import org.junit.jupiter.api.Test;
 /**
  * Unit tests for {@link McpConstants}.
  * Verifies constant values used across MCP tool generation.
+ *
+ * @covers com.etendoerp.go.mcp.McpConstants
  */
 class McpConstantsTest {
 
@@ -65,11 +66,4 @@ class McpConstantsTest {
     assertEquals("generate_", getConstant("GENERATE_PREFIX"));
   }
 
-  @Test
-  @DisplayName("Label constants are not null")
-  void labelConstants() throws Exception {
-    assertNotNull(getConstant("LABEL_SPEC_NAME"));
-    assertNotNull(getConstant("LABEL_ENTITY_NAME"));
-    assertNotNull(getConstant("LABEL_ENTITY_NAME_WITH_EXAMPLE"));
-  }
 }

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -52,6 +53,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -65,17 +68,28 @@ import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import com.etendoerp.go.common.SpanishTaxIdValidator;
+import com.etendoerp.go.schemaforge.handlers.ContactSepaMandateDefaults;
+import com.etendoerp.go.featureflags.GoFeatureFlags;
 
 /**
  * Unit tests for {@link BusinessPartnerHandler}.
  *
  * <p>Covers the full decision tree of {@code handle()} and {@code afterHandle()}:
- * method guards (GET/non-write returns null), name derivation from firstname/lastname,
+ * method guards (GET/non-write returns null), the wiring of the person/company identity rules
+ * (ETP-6175; the rules themselves are specified in {@code ContactIdentityRulesTest}),
  * searchKey injection, pre-create billing field stripping, and the post-save
  * searchKey synchronisation from {@code em_etgo_identifier}.
  *
  * <p>Tests that touch the database use {@code mockStatic(OBDal.class)} to provide a
  * mock JDBC {@link Connection} and avoid requiring a live Etendo environment.
+ *
+ * <p>The contact-type rules themselves (the explicit/inherited matrix, the default category) are
+ * specified in {@code ContactTypeRulesTest}; this class only pins that {@code handle()} and
+ * {@code afterHandle()} apply them. Likewise the customer's SEPA mandate rules (ETP-6148) are
+ * specified in {@code ContactSepaMandateDefaultsTest}; here only that {@code handle()} applies
+ * them, behind the {@code sepa-remittances} flag.
+ *
+ * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -131,36 +145,127 @@ class BusinessPartnerHandlerTest {
   }
 
   /**
-   * When the POST body contains {@code etgoFirstname} and {@code etgoLastname} but no
-   * {@code name}, the handler must derive {@code name} by concatenating the two parts.
+   * A person POST ({@code etgoIsperson = true}) with {@code etgoFirstname} and {@code etgoLastname}
+   * but no {@code name}: the handler derives {@code name} by concatenating the two parts, and the
+   * rest of the hook then runs on it (searchKey placeholder).
    */
   @Test
   void testHandlePostDerivesNameFromFirstnameAndLastname() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("etgoIsperson", true);
     body.put("etgoFirstname", "Juan");
     body.put("etgoLastname", "García");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
 
-    handler.handle(ctx);
+    assertNull(handler.handle(ctx));
 
     assertEquals("Juan García", body.getString("name"));
+    assertEquals("Juan García", body.getString("searchKey"));
   }
 
   /**
-   * When only {@code etgoFirstname} is present and {@code etgoLastname} is absent,
-   * {@code name} must be set to the first name only.
+   * A person needs both parts (ETP-6175): a first name alone is refused with
+   * {@code MISSING_REQUIRED_FIELDS} naming the last name, and the hook stops there (no name, no
+   * searchKey placeholder). Before ETP-6175 the name was derived from the first name only.
    */
   @Test
-  void testHandlePostDerivesNameFromFirstnameOnly() throws Exception {
+  void testHandlePostPersonWithFirstnameOnlyIsRefusedForTheLastname() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("etgoIsperson", true);
     body.put("etgoFirstname", "María");
     when(ctx.getHttpMethod()).thenReturn("POST");
     when(ctx.getRequestBody()).thenReturn(body);
 
-    handler.handle(ctx);
+    try (AutoCloseable noDb = withoutMessageDb()) {
+      NeoResponse result = handler.handle(ctx);
 
-    assertEquals("María", body.getString("name"));
+      assertNotNull(result);
+      assertEquals(400, result.getHttpStatus());
+      JSONObject error = result.getBody().getJSONObject("error");
+      assertEquals("MISSING_REQUIRED_FIELDS", error.getString("code"));
+      assertEquals("etgoLastname", error.getJSONArray("fields").getString(0));
+      assertEquals(1, error.getJSONArray("fields").length());
+      assertEquals("ETGO_BPartnerPersonNamesRequired",
+          error.getJSONArray("messageKeys").getString(0));
+    }
+    assertFalse(body.has("name"));
+    assertFalse(body.has("searchKey"));
+  }
+
+  /**
+   * ETP-6175: a person's {@code name} is derived, so a different one is refused
+   * ({@code FIELD_NOT_ALLOWED} on {@code name}); one equal to the derivation is accepted. Without
+   * {@code etgoIsperson} the same body is a company and the name parts are refused instead.
+   */
+  @Test
+  void testHandlePostPersonNameMustBeTheDerivationAndACompanyRefusesTheParts() throws Exception {
+    when(ctx.getHttpMethod()).thenReturn("POST");
+
+    JSONObject different = new JSONObject().put("etgoIsperson", true).put("name", "Nombre Existente")
+        .put("etgoFirstname", "Juan").put("etgoLastname", "García");
+    when(ctx.getRequestBody()).thenReturn(different);
+    try (AutoCloseable noDb = withoutMessageDb()) {
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      JSONObject error = result.getBody().getJSONObject("error");
+      assertEquals("FIELD_NOT_ALLOWED", error.getString("code"));
+      assertEquals("name", error.getString("field"));
+    }
+
+    JSONObject same = new JSONObject().put("etgoIsperson", true).put("name", "Juan García")
+        .put("etgoFirstname", "Juan").put("etgoLastname", "García");
+    when(ctx.getRequestBody()).thenReturn(same);
+    assertNull(handler.handle(ctx));
+    assertEquals("Juan García", same.getString("name"));
+
+    JSONObject company = new JSONObject().put("name", "Nombre Existente")
+        .put("etgoFirstname", "Juan").put("etgoLastname", "García");
+    when(ctx.getRequestBody()).thenReturn(company);
+    try (AutoCloseable noDb = withoutMessageDb()) {
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      JSONObject error = result.getBody().getJSONObject("error");
+      assertEquals("FIELD_NOT_ALLOWED", error.getString("code"));
+      assertEquals("etgoFirstname", error.getString("field"));
+    }
+  }
+
+  /**
+   * A company POST with no name is refused with {@code MISSING_REQUIRED_FIELDS} on {@code name}
+   * (and the missing key {@code ETGO_BPartnerCompanyNameRequired}); {@code name} alone passes.
+   * Before ETP-6175 a POST without a name went through to the database.
+   */
+  @Test
+  void testHandlePostCompanyWithoutNameIsRefused() throws Exception {
+    JSONObject body = new JSONObject();
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    try (AutoCloseable noDb = withoutMessageDb()) {
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(400, result.getHttpStatus());
+      JSONObject error = result.getBody().getJSONObject("error");
+      assertEquals("MISSING_REQUIRED_FIELDS", error.getString("code"));
+      assertEquals("name", error.getJSONArray("fields").getString(0));
+      assertEquals("ETGO_BPartnerCompanyNameRequired",
+          error.getJSONArray("messageKeys").getString(0));
+    }
+    assertFalse(body.has("searchKey"));
+  }
+
+  /** Stubs the DAL statics so the message lookups of a refusal find no database row. */
+  private static AutoCloseable withoutMessageDb() {
+    MockedStatic<OBContext> context = mockStatic(OBContext.class);
+    MockedStatic<OBDal> dal = mockStatic(OBDal.class);
+    return () -> {
+      dal.close();
+      context.close();
+    };
   }
 
   // ── handle() — POST: searchKey injection ────────────────────────────────────
@@ -240,6 +345,93 @@ class BusinessPartnerHandlerTest {
     assertEquals("CLAVE_EXISTENTE", body.getString("searchKey"));
   }
 
+  /**
+   * ETP-5852 (M-107): MCP's mandatory pre-check runs before {@code handle()}, so the placeholder
+   * must already be there for a create that sends only a person's name parts.
+   */
+  @Test
+  void aCreateWithoutSearchKeyGetsItsPlaceholderBeforeTheMcpPrecheck() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("etgoIsperson", true);
+    body.put("etgoFirstname", "Ana");
+    body.put("etgoLastname", "Ruiz");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    handler.resolveServerCreateFields(ctx);
+
+    assertEquals("Ana Ruiz", body.getString("name"), "the person's name is derived for the pre-check");
+    assertEquals("Ana Ruiz", body.getString("searchKey"));
+    assertTrue(handler.serverResolvedCreateFields().contains("searchKey"));
+  }
+
+  /**
+   * ETP-6175: the MCP pre-pass derives a name only for a person. A company body without a name
+   * (here with name parts and no type) gets none, so the mandatory pre-check reports it.
+   */
+  @Test
+  void aCompanyCreateGetsNoDerivedNameFromTheMcpPrePass() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("etgoFirstname", "Ana");
+    body.put("etgoLastname", "Ruiz");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    handler.resolveServerCreateFields(ctx);
+
+    assertFalse(body.has("name"));
+    assertFalse(body.has("searchKey"));
+  }
+
+  /** ETP-5852 (M-107): a create without any name is left for the pre-check to report. */
+  @Test
+  void aCreateWithoutNameGetsNoPlaceholder() throws Exception {
+    JSONObject body = new JSONObject();
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    handler.resolveServerCreateFields(ctx);
+
+    assertFalse(body.has("searchKey"));
+  }
+
+  /**
+   * ETP-5852 (M-107): over MCP, a searchKey the caller sent and the number replaced is reported;
+   * one the server put itself, or one equal to the number, is not.
+   */
+  @Test
+  void aReplacedSearchKeyIsReportedOnlyWhenTheCallerSentIt() throws Exception {
+    JSONObject sent = new JSONObject().put("name", "X").put("searchKey", "MINE");
+    when(ctx.isMcpOrigin()).thenReturn(true);
+    when(ctx.getRequestBody()).thenReturn(sent);
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "searchKey"));
+    JSONObject answer = buildResponseBody();
+    answer.getJSONObject("response").getJSONArray("data").getJSONObject(0)
+        .put("searchKey", "1000005");
+
+    assertTrue(ContactSearchKey.noteReplaced(ctx, firstRecordOf(answer), answer));
+    assertTrue(answer.getJSONObject("response")
+        .getString(ContactSearchKey.KEY_SEARCH_KEY_NOTE).contains("'MINE'"));
+
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name"));
+    JSONObject untouched = buildResponseBody();
+    assertFalse(ContactSearchKey.noteReplaced(ctx, firstRecordOf(untouched), untouched));
+
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "searchKey"));
+    sent.put("searchKey", "1000005");
+    JSONObject same = buildResponseBody();
+    same.getJSONObject("response").getJSONArray("data").getJSONObject(0)
+        .put("searchKey", "1000005");
+    assertFalse(ContactSearchKey.noteReplaced(ctx, firstRecordOf(same), same));
+  }
+
+  private static JSONObject firstRecordOf(JSONObject body) throws Exception {
+    return body.getJSONObject("response").getJSONArray("data").getJSONObject(0);
+  }
+
   // ── handle() — PATCH: name derivation from persisted parts ───────────────────
 
   /**
@@ -261,6 +453,47 @@ class BusinessPartnerHandlerTest {
     assertNull(body.optString("priceList", null));
     assertNull(body.optString("priceList$_identifier", null));
     assertNull(body.optString("paymentMethod", null));
+  }
+
+  /**
+   * Over MCP a billing preference the agent itself sent is saved, while one the defaults pass put
+   * in is still cleared, as in the app. It used to be dropped without a word.
+   */
+  @Test
+  void testHandlePostKeepsBillingFieldsTheAgentSentOverMcp() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("paymentTerms", "PT_ID");
+    body.put("paymentTerms$_identifier", "30 días");
+    body.put("priceList", "PRICE_LIST_ID");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(true);
+    when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "paymentTerms"));
+
+    handler.handle(ctx);
+
+    assertEquals("PT_ID", body.optString("paymentTerms", null));
+    assertEquals("30 días", body.optString("paymentTerms$_identifier", null));
+    assertNull(body.optString("priceList", null));
+  }
+
+  /** The same body from the app's REST channel is cleared whole: the form never sends them. */
+  @Test
+  void testHandlePostStripsSentBillingFieldsOutsideMcp() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
+    body.put("paymentTerms", "PT_ID");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.isMcpOrigin()).thenReturn(false);
+    org.mockito.Mockito.lenient().when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS))
+        .thenReturn(java.util.Set.of("name", "paymentTerms"));
+
+    handler.handle(ctx);
+
+    assertNull(body.optString("paymentTerms", null));
   }
 
   // ── handle() — POST: org currency injection (ETP-4649) ───────────────────────
@@ -498,73 +731,130 @@ class BusinessPartnerHandlerTest {
   }
 
   /**
-   * On PATCH, when the persisted name is blank, the handler must derive it by merging
-   * persisted parts with the incoming body values.
+   * On PATCH of a person's first name, the handler merges the persisted last name and writes the
+   * derived {@code name} (here the stored name was blank).
    */
   @Test
   void testHandlePatchDerivesNameWhenPersistedNameIsBlank() throws Exception {
     JSONObject body = new JSONObject();
     body.put("etgoFirstname", "Pedro");
 
-    when(ctx.getHttpMethod()).thenReturn("PATCH");
-    when(ctx.getRequestBody()).thenReturn(body);
-    when(ctx.getRecordId()).thenReturn("REC_001");
-
-    Connection connMock = mock(Connection.class);
-    PreparedStatement psMock = mock(PreparedStatement.class);
-    ResultSet rsMock = mock(ResultSet.class);
-
-    when(rsMock.next()).thenReturn(true);
-    when(rsMock.getString(1)).thenReturn("");
-    when(rsMock.getString(2)).thenReturn("OldFirst");
-    when(rsMock.getString(3)).thenReturn("López");
-    when(psMock.executeQuery()).thenReturn(rsMock);
-    when(connMock.prepareStatement(anyString())).thenReturn(psMock);
-
-    try (MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
-      OBDal obDalMock = mock(OBDal.class);
-      when(obDalMock.getConnection()).thenReturn(connMock);
-      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
-
-      handler.handle(ctx);
-    }
+    patchAgainstStoredIdentity(body, "Y", "", "OldFirst", "López");
 
     assertEquals("Pedro López", body.getString("name"));
   }
 
   /**
-   * On PATCH, when the persisted name is already set, the handler must not overwrite it.
+   * ETP-6175: editing a person's first name re-derives {@code name} even when a name is already
+   * stored (before, a stored name was never touched).
    */
   @Test
-  void testHandlePatchSkipsNameDerivationWhenPersistedNameSet() throws Exception {
+  void testHandlePatchRederivesTheNameWhenAPersonsFirstNameIsEdited() throws Exception {
     JSONObject body = new JSONObject();
     body.put("etgoFirstname", "Pedro");
 
+    patchAgainstStoredIdentity(body, "Y", "Nombre Guardado", "OldFirst", "López");
+
+    assertEquals("Pedro López", body.getString("name"));
+  }
+
+  /**
+   * ETP-6175: a PATCH that converts a stored company into a person, sending the parts and a blank
+   * name (what the app sends), is accepted and gets the derived name.
+   */
+  @Test
+  void testHandlePatchConvertingACompanyToAPersonDerivesTheName() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("etgoIsperson", true);
+    body.put("name", "");
+    body.put("etgoFirstname", "Ana");
+    body.put("etgoLastname", "Ruiz");
+
+    patchAgainstStoredIdentity(body, "N", "Acme", "", "");
+
+    assertEquals("Ana Ruiz", body.getString("name"));
+  }
+
+  /**
+   * ETP-6175: a PATCH that converts a stored person into a company, sending its name, clears the
+   * stored first and last name.
+   */
+  @Test
+  void testHandlePatchConvertingAPersonToACompanyClearsTheStoredParts() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("etgoIsperson", false);
+    body.put("name", "Acme");
+
+    patchAgainstStoredIdentity(body, "Y", "Ana Ruiz", "Ana", "Ruiz");
+
+    assertEquals("", body.getString("etgoFirstname"));
+    assertEquals("", body.getString("etgoLastname"));
+  }
+
+  /**
+   * ETP-6175: the identity refusal of an update short-circuits the hook before the contact-type
+   * rules read the stored types.
+   */
+  @Test
+  void testHandlePatchIdentityRefusalStopsBeforeTheContactTypeRules() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "");
     when(ctx.getHttpMethod()).thenReturn("PATCH");
     when(ctx.getRequestBody()).thenReturn(body);
     when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = connectionStoringIdentity("N", "Acme", "", "");
+    givenStoredContactTypes(connMock, "Y", "N");
 
+    try (MockedStatic<OBDal> mDal = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obCtx = mockStatic(OBContext.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      JSONObject error = result.getBody().getJSONObject("error");
+      assertEquals("MISSING_REQUIRED_FIELDS", error.getString("code"));
+      assertEquals("name", error.getJSONArray("fields").getString(0));
+    }
+    verify(connMock, never()).prepareStatement(
+        argThat(s -> s != null && s.contains(CONTACT_TYPES_SQL_MARKER)));
+  }
+
+  /** A connection whose identity lookup answers one row: isperson, name, first name, last name. */
+  private static Connection connectionStoringIdentity(String isPerson, String name, String first,
+      String last) throws SQLException {
     Connection connMock = mock(Connection.class);
     PreparedStatement psMock = mock(PreparedStatement.class);
     ResultSet rsMock = mock(ResultSet.class);
-
     when(rsMock.next()).thenReturn(true);
-    when(rsMock.getString(1)).thenReturn("Nombre Guardado");
+    when(rsMock.getString(1)).thenReturn(isPerson);
+    when(rsMock.getString(2)).thenReturn(name);
+    when(rsMock.getString(3)).thenReturn(first);
+    when(rsMock.getString(4)).thenReturn(last);
     when(psMock.executeQuery()).thenReturn(rsMock);
     when(connMock.prepareStatement(anyString())).thenReturn(psMock);
+    return connMock;
+  }
+
+  /** Runs {@code handle()} on a PATCH of {@code body} against the stored identity given. */
+  private void patchAgainstStoredIdentity(JSONObject body, String isPerson, String name,
+      String first, String last) throws Exception {
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = connectionStoringIdentity(isPerson, name, first, last);
+    givenStoredContactTypes(connMock, "Y", "N");
 
     try (MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
       OBDal obDalMock = mock(OBDal.class);
       when(obDalMock.getConnection()).thenReturn(connMock);
       mDal.when(OBDal::getInstance).thenReturn(obDalMock);
 
-      handler.handle(ctx);
+      assertNull(handler.handle(ctx));
     }
-
-    assertNull(body.optString("name", null));
   }
-
-  // ── afterHandle() — method guard ─────────────────────────────────────────────
 
   /**
    * On PATCH, when the recordId is blank, the handler must skip name derivation
@@ -612,6 +902,7 @@ class BusinessPartnerHandlerTest {
   @Test
   void testHandleTaxIdBlankSkipsValidation() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
     body.put("taxID", "   ");
     body.put("oBTIKTaxIDKey", "1");
     when(ctx.getHttpMethod()).thenReturn("POST");
@@ -627,6 +918,7 @@ class BusinessPartnerHandlerTest {
   @Test
   void testHandlePostValidNifPassesValidation() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
     body.put("taxID", VALID_NIF);
     body.put("oBTIKTaxIDKey", "1");
     when(ctx.getHttpMethod()).thenReturn("POST");
@@ -684,6 +976,7 @@ class BusinessPartnerHandlerTest {
   @Test
   void testHandlePostValidPassportPassesValidation() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
     body.put("taxID", VALID_PASSPORT);
     body.put("oBTIKTaxIDKey", "3");
     when(ctx.getHttpMethod()).thenReturn("POST");
@@ -699,6 +992,7 @@ class BusinessPartnerHandlerTest {
   @Test
   void testHandlePostPassportIsNormalizedBeforeMatching() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
     body.put("taxID", "  ab123456c  ");
     body.put("oBTIKTaxIDKey", "3");
     when(ctx.getHttpMethod()).thenReturn("POST");
@@ -750,6 +1044,7 @@ class BusinessPartnerHandlerTest {
   @Test
   void testHandlePostUnhandledTaxIdKeySkipsValidation() throws Exception {
     JSONObject body = new JSONObject();
+    body.put("name", "Empresa Test");
     body.put("taxID", "anything-goes-here");
     body.put("oBTIKTaxIDKey", "4");
     when(ctx.getHttpMethod()).thenReturn("POST");
@@ -780,6 +1075,7 @@ class BusinessPartnerHandlerTest {
       when(rsMock.getString(2)).thenReturn("1");
       when(psMock.executeQuery()).thenReturn(rsMock);
       when(connMock.prepareStatement(anyString())).thenReturn(psMock);
+      givenStoredContactTypes(connMock, "Y", "N");
       OBDal obDalMock = mock(OBDal.class);
       when(obDalMock.getConnection()).thenReturn(connMock);
       mDal.when(OBDal::getInstance).thenReturn(obDalMock);
@@ -843,6 +1139,7 @@ class BusinessPartnerHandlerTest {
       when(rsMock.getString(2)).thenReturn("1"); // persisted key: NIF
       when(psMock.executeQuery()).thenReturn(rsMock);
       when(connMock.prepareStatement(anyString())).thenReturn(psMock);
+      givenStoredContactTypes(connMock, "Y", "N");
       OBDal obDalMock = mock(OBDal.class);
       when(obDalMock.getConnection()).thenReturn(connMock);
       mDal.when(OBDal::getInstance).thenReturn(obDalMock);
@@ -866,6 +1163,109 @@ class BusinessPartnerHandlerTest {
     when(ctx.getRecordId()).thenReturn("");
 
     assertNull(handler.handle(ctx));
+  }
+
+  /**
+   * ETP-6175: a create that omits {@code oBTIKTaxIDKey} is saved with the column's AD default
+   * (NIF) — the defaults pass runs after this hook — so an invalid NIF is refused, and a valid one
+   * passes.
+   */
+  @Test
+  void testHandlePostWithoutTaxIdKeyValidatesTheTaxIdAsNif() throws Exception {
+    JSONObject invalid = new JSONObject().put("name", "Empresa Test")
+        .put("taxID", INVALID_NIF_CHECK_DIGIT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(invalid);
+
+    NeoResponse result = handler.handle(ctx);
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+    assertEquals(SpanishTaxIdValidator.ERR_CHECK_DIGIT,
+        result.getBody().getJSONObject("error").getString("message"));
+
+    JSONObject valid = new JSONObject().put("name", "Empresa Test").put("taxID", VALID_NIF);
+    when(ctx.getRequestBody()).thenReturn(valid);
+
+    assertNull(handler.handle(ctx));
+  }
+
+  /** ETP-6175: a blank {@code oBTIKTaxIDKey} on a create counts as absent, so it is NIF too. */
+  @Test
+  void testHandlePostWithBlankTaxIdKeyValidatesTheTaxIdAsNif() throws Exception {
+    JSONObject invalid = new JSONObject().put("name", "Empresa Test")
+        .put("taxID", INVALID_NIF_FORMAT).put("oBTIKTaxIDKey", "  ");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(invalid);
+
+    NeoResponse result = handler.handle(ctx);
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+    assertEquals(SpanishTaxIdValidator.ERR_FORMAT,
+        result.getBody().getJSONObject("error").getString("message"));
+
+    JSONObject valid = new JSONObject().put("name", "Empresa Test").put("taxID", VALID_NIF)
+        .put("oBTIKTaxIDKey", "");
+    when(ctx.getRequestBody()).thenReturn(valid);
+
+    assertNull(handler.handle(ctx));
+  }
+
+  /**
+   * ETP-6175: a create sent in a {@code {"data": {...}}} envelope is judged on the envelope, the
+   * object generic CRUD persists — a company with a name passes the identity rules, and the tax id
+   * is validated against the NIF default there too (it used to skip validation entirely).
+   */
+  @Test
+  void testHandlePostInADataEnvelopeIsJudgedOnTheEnvelope() throws Exception {
+    JSONObject valid = new JSONObject().put("data", new JSONObject().put("name", "Empresa Test")
+        .put("searchKey", "EMP1").put("customer", true).put("taxID", VALID_NIF));
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(valid);
+
+    assertNull(handler.handle(ctx));
+
+    JSONObject invalid = new JSONObject().put("data", new JSONObject().put("name", "Empresa Test")
+        .put("taxID", INVALID_NIF_CHECK_DIGIT));
+    when(ctx.getRequestBody()).thenReturn(invalid);
+
+    NeoResponse result = handler.handle(ctx);
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+    assertEquals(SpanishTaxIdValidator.ERR_CHECK_DIGIT,
+        result.getBody().getJSONObject("error").getString("message"));
+  }
+
+  /**
+   * ETP-6175: the NIF default applies to a create only. On PATCH with no key in the body the
+   * persisted key dispatches: a stored "4" (foreign ID) lets a value no NIF rule would accept
+   * through.
+   */
+  @Test
+  void testHandlePatchWithoutTaxIdKeyKeepsUsingThePersistedKeyNotTheNifDefault() throws Exception {
+    JSONObject body = new JSONObject().put("taxID", "anything-goes-here");
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("BP_TAX_4");
+
+    try (MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      Connection connMock = mock(Connection.class);
+      PreparedStatement psMock = mock(PreparedStatement.class);
+      ResultSet rsMock = mock(ResultSet.class);
+      when(rsMock.next()).thenReturn(true);
+      when(rsMock.getString(1)).thenReturn("OLDVALUE123");
+      when(rsMock.getString(2)).thenReturn("4"); // persisted key: foreign ID, not validated
+      when(psMock.executeQuery()).thenReturn(rsMock);
+      when(connMock.prepareStatement(anyString())).thenReturn(psMock);
+      givenStoredContactTypes(connMock, "Y", "N");
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
   }
 
   /**
@@ -1134,9 +1534,11 @@ class BusinessPartnerHandlerTest {
     requestBody.put("etgoEmail", "a@b.com");
     when(ctx.getRequestBody()).thenReturn(requestBody);
 
-    handler.afterHandle(ctx);
-    // No assertion beyond "did not throw" — reaching this line without an exception proves
-    // OBDal.getInstance() was never invoked in this unmocked-static context.
+    try (MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      handler.afterHandle(ctx);
+      // The backfill is the only DAL work on this path: with neither flag sent it never starts.
+      mDal.verifyNoInteractions();
+    }
   }
 
   /**
@@ -1286,8 +1688,9 @@ class BusinessPartnerHandlerTest {
       when(obDalMock.getConnection()).thenThrow(new RuntimeException("connection pool exhausted"));
       mDal.when(OBDal::getInstance).thenReturn(obDalMock);
 
-      // Must not throw.
+      // Must not throw; the backfill was attempted and its failure absorbed.
       handler.afterHandle(ctx);
+      verify(obDalMock).getConnection();
     }
   }
 
@@ -1749,8 +2152,9 @@ class BusinessPartnerHandlerTest {
       // Read off the handler's own constants, never re-spelled here: a mock that declares its
       // own column names asserts the test's idea of the schema instead of the code's. That is
       // how `postcode` (the column C_Location does not have) passed this test while the real
-      // export silently produced blank address columns — see BusinessPartnerHandlerDbTest, which
-      // covers the half a mock structurally cannot: whether the names match the database.
+      // export silently produced blank address columns — see
+      // BusinessPartnerHandlerChildDataSqlIntegrationTest, which covers the half a mock
+      // structurally cannot: whether the names match the database.
       String[] cols = isLocation
           ? BusinessPartnerHandler.LOCATION_COLUMNS
           : BusinessPartnerHandler.CONTACT_COLUMNS;
@@ -1800,9 +2204,13 @@ class BusinessPartnerHandlerTest {
   @Test
   void attachesPrimaryAddressAndContactToEachListRow() throws Exception {
     JSONObject body = buildListBody("BP1", "BP2");
+    // Positional with LOCATION_COLUMNS: address1, street, buildingnumber, city, postal, country,
+    // region. BP1 is a structured address; BP2 a legacy one whose number column comes back blank.
     Map<String, String[]> locations = new HashMap<>();
-    locations.put("BP1", new String[] { "Calle Mayor 12", "Madrid", "28013", "Spain", "Madrid" });
-    locations.put("BP2", new String[] { "Av. Industria 45", "Barcelona", "08018", "Spain", "Barcelona" });
+    locations.put("BP1", new String[] { "Calle Mayor, 12", "Calle Mayor", "12",
+        "Madrid", "28013", "Spain", "Madrid" });
+    locations.put("BP2", new String[] { "Av. Industria 45", "Av. Industria 45", "   ",
+        "Barcelona", "08018", "Spain", "Barcelona" });
     Map<String, String[]> contacts = new HashMap<>();
     contacts.put("BP1", new String[] { "Lucía", "Fernández", "lucia@example.com", "610000101", "Compras" });
     contacts.put("BP2", new String[] { "Andrés", "Molina", "andres@example.com", "610000102", "Taller" });
@@ -1812,7 +2220,9 @@ class BusinessPartnerHandlerTest {
     assertNotNull(result);
     JSONObject row = result.getBody().getJSONObject("response").getJSONArray("data").getJSONObject(0);
     JSONObject child = row.getJSONObject("etgoChildData");
-    assertEquals("Calle Mayor 12", child.getString("address"));
+    assertEquals("Calle Mayor, 12", child.getString("address"));
+    assertEquals("Calle Mayor", child.getString("street"));
+    assertEquals("12", child.getString("buildingNumber"));
     assertEquals("Madrid", child.getString("city"));
     assertEquals("28013", child.getString("postal"));
     assertEquals("Spain", child.getString("country"));
@@ -1824,7 +2234,11 @@ class BusinessPartnerHandlerTest {
     assertEquals("Compras", child.getString("position"));
 
     JSONObject second = result.getBody().getJSONObject("response").getJSONArray("data").getJSONObject(1);
-    assertEquals("Barcelona", second.getJSONObject("etgoChildData").getString("city"));
+    JSONObject secondChild = second.getJSONObject("etgoChildData");
+    assertEquals("Barcelona", secondChild.getString("city"));
+    assertEquals("Av. Industria 45", secondChild.getString("street"));
+    // A blank column leaves its key out — never "" or "null", which a re-import would write.
+    assertFalse(secondChild.has("buildingNumber"));
   }
 
   /**
@@ -2063,6 +2477,7 @@ class BusinessPartnerHandlerTest {
   void testHandlePostStillDerivesNameWhenEndpointTypeIsCrud() throws Exception {
     when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
     JSONObject body = new JSONObject();
+    body.put("etgoIsperson", true);
     body.put("etgoFirstname", "Juan");
     body.put("etgoLastname", "García");
     when(ctx.getHttpMethod()).thenReturn("POST");
@@ -2071,6 +2486,311 @@ class BusinessPartnerHandlerTest {
     handler.handle(ctx);
 
     assertEquals("Juan García", body.getString("name"));
+  }
+
+  // ── Contact type (customer / vendor) rules ───────────────────────────────────
+
+  /** Distinctive part of the stored-types lookup {@code ContactTypeRules} runs on an update. */
+  private static final String CONTACT_TYPES_SQL_MARKER = "iscustomer, isvendor FROM c_bpartner";
+  /** Distinctive part of the category-types lookup {@code ContactTypeRules} runs on a create. */
+  private static final String CATEGORY_TYPES_SQL_MARKER = "em_etgo_isvendor FROM c_bp_group";
+  /** Distinctive part of the stored-category lookup {@code ContactTypeRules} runs on an update. */
+  private static final String CONTACT_CATEGORY_SQL_MARKER = "c_bp_group_id FROM c_bpartner";
+
+  /**
+   * A create that does not send {@code customer}/{@code vendor} takes them from its category, and
+   * the create then continues through the rest of the pre-save hook (searchKey placeholder).
+   */
+  @Test
+  void testHandlePostInheritsContactTypesFromTheCategoryAndContinues() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Proveedor SL");
+    body.put("businessPartnerCategory", "CAT_VENDORS");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    Connection connMock = mock(Connection.class);
+    givenTypesRow(connMock, CATEGORY_TYPES_SQL_MARKER, "N", "Y");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
+
+    assertFalse(body.getBoolean("customer"));
+    assertTrue(body.getBoolean("vendor"));
+    assertEquals("Proveedor SL", body.getString("searchKey"));
+  }
+
+  /**
+   * A create sent with neither type is refused with {@code ETGO_BPartnerContactTypeRequired}
+   * before any other pre-save step mutates the body.
+   */
+  @Test
+  void testHandlePostRejectsAContactSentWithNoType() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Sin tipo");
+    body.put("customer", false);
+    body.put("vendor", false);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
+      msg.when(() -> OBMessageUtils.messageBD(anyString())).thenAnswer(inv -> inv.getArgument(0));
+
+      assertContactTypeRejection(handler.handle(ctx));
+    }
+    assertFalse(body.has("searchKey"));
+  }
+
+  /**
+   * The header judges every update, not only one that sends a flag: a stored contact with no type
+   * is refused on its next edit of an unrelated field (the Customer/Vendor tabs do not — see
+   * {@code ContactTypeRulesTest}).
+   */
+  @Test
+  void testHandlePatchOfAContactStoredWithNoTypeIsRejectedOnAnUnrelatedEdit() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("description", "Unrelated edit");
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = mock(Connection.class);
+    givenStoredContactTypes(connMock, "N", "N");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+      msg.when(() -> OBMessageUtils.messageBD(anyString())).thenAnswer(inv -> inv.getArgument(0));
+
+      assertContactTypeRejection(handler.handle(ctx));
+    }
+    assertFalse(body.has("name"));
+  }
+
+  /**
+   * The header update path re-inherits the types on a category change: a PATCH that moves a
+   * customer-only contact to a vendor category and sends neither flag continues with both flags
+   * taken from the new category (the rule matrix itself is in {@code ContactTypeRulesTest}).
+   */
+  @Test
+  void testHandlePatchChangingTheCategoryWithoutFlagsReinheritsBothTypes() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("businessPartnerCategory", "CAT_VENDORS");
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = mock(Connection.class);
+    givenStoredContactTypes(connMock, "Y", "N");
+    ResultSet storedCategory = mock(ResultSet.class);
+    when(storedCategory.next()).thenReturn(true);
+    when(storedCategory.getString(1)).thenReturn("CAT_CUSTOMERS");
+    PreparedStatement psCategory = mock(PreparedStatement.class);
+    when(psCategory.executeQuery()).thenReturn(storedCategory);
+    when(connMock.prepareStatement(
+        argThat(s -> s != null && s.contains(CONTACT_CATEGORY_SQL_MARKER)))).thenReturn(psCategory);
+    givenTypesRow(connMock, CATEGORY_TYPES_SQL_MARKER, "N", "Y");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
+
+    verify(psCategory).setString(1, "REC_001");
+    assertFalse(body.getBoolean("customer"));
+    assertTrue(body.getBoolean("vendor"));
+  }
+
+  /**
+   * After a create, both posting-account backfills run bound to the new record: a type inherited
+   * from the category in {@code handle()} must not be left without its accounting row. Each
+   * statement is guarded in SQL by the contact's own flag, so running both is the contract.
+   */
+  @Test
+  void testAfterHandlePostProvisionsThePostingAccountRowsOfTheNewContact() throws Exception {
+    JSONObject body = buildResponseBody();
+    NeoResponse prevResult = mock(NeoResponse.class);
+    when(prevResult.getBody()).thenReturn(body);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(prevResult);
+
+    Connection connMock = mock(Connection.class);
+    ResultSet noIdentifier = mock(ResultSet.class);
+    when(noIdentifier.next()).thenReturn(false);
+    PreparedStatement psIdentifier = mock(PreparedStatement.class);
+    when(psIdentifier.executeQuery()).thenReturn(noIdentifier);
+    PreparedStatement psCustomer = mock(PreparedStatement.class);
+    PreparedStatement psVendor = mock(PreparedStatement.class);
+    when(connMock.prepareStatement(argThat(s -> s != null && s.contains("em_etgo_identifier"))))
+        .thenReturn(psIdentifier);
+    when(connMock.prepareStatement(argThat(s -> s != null && s.contains("c_bp_customer_acct"))))
+        .thenReturn(psCustomer);
+    when(connMock.prepareStatement(argThat(s -> s != null && s.contains("c_bp_vendor_acct"))))
+        .thenReturn(psVendor);
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      handler.afterHandle(ctx);
+    }
+
+    verify(psCustomer).setString(1, "REC_ID");
+    verify(psCustomer).executeUpdate();
+    verify(psVendor).setString(1, "REC_ID");
+    verify(psVendor).executeUpdate();
+  }
+
+  // ── Contact type rules — contact-category-type flag off (pre-ETP-5791 behaviour) ──────────
+
+  /**
+   * Flag off, a create is saved as before the ticket: a contact sent with no type is not refused,
+   * nothing is inherited from its category (the category is not even read) and the rest of the
+   * pre-save hook runs.
+   */
+  @Test
+  void testHandlePostWithTheContactTypeFlagOffNeitherRejectsNorInherits() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Sin tipo");
+    body.put("businessPartnerCategory", "CAT_VENDORS");
+    body.put("customer", false);
+    body.put("vendor", false);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    Connection connMock = mock(Connection.class);
+    givenTypesRow(connMock, CATEGORY_TYPES_SQL_MARKER, "Y", "Y");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
+
+    assertFalse(body.getBoolean("customer"));
+    assertFalse(body.getBoolean("vendor"));
+    assertEquals("Sin tipo", body.getString("searchKey"));
+    verify(connMock, never()).prepareStatement(
+        argThat(s -> s != null && s.contains(CATEGORY_TYPES_SQL_MARKER)));
+  }
+
+  /**
+   * Flag off, an update is not judged on the types and a category change re-inherits nothing: a
+   * contact stored with no type that moves to a vendor category is saved with the body untouched.
+   */
+  @Test
+  void testHandlePatchWithTheContactTypeFlagOffNeitherJudgesNorReinherits() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("businessPartnerCategory", "CAT_VENDORS");
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = mock(Connection.class);
+    givenStoredContactTypes(connMock, "N", "N");
+    givenTypesRow(connMock, CATEGORY_TYPES_SQL_MARKER, "N", "Y");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
+
+    assertFalse(body.has("customer"));
+    assertFalse(body.has("vendor"));
+    verify(connMock, never()).prepareStatement(
+        argThat(s -> s != null && s.contains(CONTACT_TYPES_SQL_MARKER)));
+    verify(connMock, never()).prepareStatement(
+        argThat(s -> s != null && s.contains(CATEGORY_TYPES_SQL_MARKER)));
+  }
+
+  /**
+   * Flag off, nothing was inherited in {@code handle()}, so {@code afterHandle()} of a create
+   * provisions no posting-account row (the INSERT trigger is the only provisioning, as before).
+   */
+  @Test
+  void testAfterHandlePostWithTheContactTypeFlagOffProvisionsNoPostingAccountRow()
+      throws Exception {
+    JSONObject body = buildResponseBody();
+    NeoResponse prevResult = mock(NeoResponse.class);
+    when(prevResult.getBody()).thenReturn(body);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(prevResult);
+
+    Connection connMock = mock(Connection.class);
+    ResultSet noIdentifier = mock(ResultSet.class);
+    when(noIdentifier.next()).thenReturn(false);
+    PreparedStatement psIdentifier = mock(PreparedStatement.class);
+    when(psIdentifier.executeQuery()).thenReturn(noIdentifier);
+    when(connMock.prepareStatement(argThat(s -> s != null && s.contains("em_etgo_identifier"))))
+        .thenReturn(psIdentifier);
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      handler.afterHandle(ctx);
+    }
+
+    verify(connMock, never()).prepareStatement(
+        argThat(s -> s != null && s.contains("c_bp_customer_acct")));
+    verify(connMock, never()).prepareStatement(
+        argThat(s -> s != null && s.contains("c_bp_vendor_acct")));
+  }
+
+  /** Pins the {@code contact-category-type} flag; every other flag keeps its mock default (off). */
+  private static MockedStatic<GoFeatureFlags> contactTypeFlag(boolean enabled) {
+    MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class);
+    flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_CONTACT_CATEGORY_TYPE), any()))
+        .thenReturn(enabled);
+    return flags;
+  }
+
+  private static void assertContactTypeRejection(NeoResponse result) throws Exception {
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+    assertEquals("ETGO_BPartnerContactTypeRequired",
+        result.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+  }
+
+  /**
+   * Routes the stored-types lookup that every contact update now runs to its own row, so a
+   * fixture whose generic statement answers another query (name parts, taxID) is not read as a
+   * contact with no type and rejected before the behaviour under test.
+   */
+  private static void givenStoredContactTypes(Connection conn, String isCustomer, String isVendor)
+      throws SQLException {
+    givenTypesRow(conn, CONTACT_TYPES_SQL_MARKER, isCustomer, isVendor);
+  }
+
+  private static void givenTypesRow(Connection conn, String sqlMarker, String first, String second)
+      throws SQLException {
+    ResultSet types = mock(ResultSet.class);
+    when(types.next()).thenReturn(true);
+    when(types.getString(1)).thenReturn(first);
+    when(types.getString(2)).thenReturn(second);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    when(ps.executeQuery()).thenReturn(types);
+    when(conn.prepareStatement(argThat(s -> s != null && s.contains(sqlMarker)))).thenReturn(ps);
   }
 
   private void stubEmptySelectorRequest(MockedStatic<RequestContext> reqCtx) {
@@ -2087,5 +2807,273 @@ class BusinessPartnerHandlerTest {
         ArgumentCaptor.forClass(org.hibernate.criterion.Criterion.class);
     verify(criteria, org.mockito.Mockito.atLeastOnce()).add(captor.capture());
     return (List<Object>) (List<?>) captor.getAllValues();
+  }
+
+  // ── handle() — the customer's SEPA mandate (ETP-6148) ─────────────────────────────────────────
+
+  /**
+   * Flag off: the mandate keys a stale client or an agent sent are dropped from the body, at the
+   * top level and inside {@code data}, and the rest of the pre-save hook still runs.
+   */
+  @Test
+  void testHandlePostWithSepaRemittancesOffDropsTheMandateKeys() throws Exception {
+    // The name is in both places: the envelope is what is persisted (and what the identity rules
+    // judge), the top-level copy is what the searchKey placeholder reads.
+    JSONObject data = new JSONObject().put("name", "Cliente SL")
+        .put(ContactSepaMandateDefaults.FIELD_MANDATE_DATE, "2026-01-01");
+    JSONObject body = new JSONObject();
+    body.put("name", "Cliente SL");
+    body.put(ContactSepaMandateDefaults.FIELD_MANDATE_ID, "MANDATE-1");
+    body.put("EM_Obsepad_Mandate_Date", "2026-01-01");
+    body.put("data", data);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    try (MockedStatic<SepaRemittancesFlag> flag = mockStatic(SepaRemittancesFlag.class)) {
+      flag.when(SepaRemittancesFlag::isEnabled).thenReturn(false);
+
+      assertNull(handler.handle(ctx));
+    }
+
+    assertFalse(body.has(ContactSepaMandateDefaults.FIELD_MANDATE_ID));
+    assertFalse(body.has("EM_Obsepad_Mandate_Date"));
+    assertFalse(data.has(ContactSepaMandateDefaults.FIELD_MANDATE_DATE));
+    assertEquals("Cliente SL", body.getString("searchKey"), "the rest of the hook ran");
+  }
+
+  /**
+   * Flag on: a customer created with a tax ID and no mandate gets the tax ID as its mandate
+   * identifier and today as its signature date.
+   */
+  @Test
+  void testHandlePostWithSepaRemittancesOnDefaultsTheCustomerMandate() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("name", "Cliente SL");
+    body.put("taxID", VALID_NIF);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    org.openbravo.base.model.Entity bpEntity = mock(org.openbravo.base.model.Entity.class);
+    when(bpEntity.hasProperty(anyString())).thenReturn(true);
+    org.openbravo.base.model.ModelProvider model =
+        mock(org.openbravo.base.model.ModelProvider.class);
+    when(model.getEntity("BusinessPartner", false)).thenReturn(bpEntity);
+
+    try (MockedStatic<SepaRemittancesFlag> flag = mockStatic(SepaRemittancesFlag.class);
+        MockedStatic<org.openbravo.base.model.ModelProvider> models =
+            mockStatic(org.openbravo.base.model.ModelProvider.class)) {
+      flag.when(SepaRemittancesFlag::isEnabled).thenReturn(true);
+      models.when(org.openbravo.base.model.ModelProvider::getInstance).thenReturn(model);
+
+      assertNull(handler.handle(ctx));
+    }
+
+    assertEquals(VALID_NIF, body.getString(ContactSepaMandateDefaults.FIELD_MANDATE_ID));
+    assertEquals(java.time.LocalDate.now().toString(),
+        body.getString(ContactSepaMandateDefaults.FIELD_MANDATE_DATE));
+  }
+
+  /** ETP-6225: a rejected phone/NIF 400 is keyed by field so the import can mark its column. */
+  @Test
+  void testInvalidPhoneIsKeyedByField() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("etgoPhone", "'+34 910 565 400");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    NeoResponse result = handler.handle(ctx);
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+    JSONObject errors = result.getBody().getJSONObject("response").getJSONObject("errors");
+    assertEquals("The phone number can only contain digits and the + ( ) - . characters, up to 15 characters.",
+        errors.getString("etgoPhone"));
+    assertEquals(errors.getString("etgoPhone"), result.getBody().getJSONObject("error").getString("message"));
+  }
+
+  /** ETP-6225: spaces never count against the 15-character cap and are not stored. */
+  @ParameterizedTest
+  @CsvSource({
+      "'+34 910 565 400', +34910565400",
+      "'912 345 678', 912345678",
+      "'+34 (910) 565-400', +34(910)565-400",
+      "' 653 120 012 ', 653120012",
+  })
+  void testHandlePostStoresThePhoneWithoutWhitespace(String typed, String stored) throws Exception {
+    JSONObject section = new JSONObject().put("name", "Cliente SL").put("etgoPhone", typed);
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false)) {
+      assertNull(handlePost(new JSONObject().put("data", section)));
+    }
+    assertEquals(stored, section.getString("etgoPhone"));
+  }
+
+  /** ETP-6225: the leading apostrophe survives the stripping, so the phone is still refused. */
+  @Test
+  void testStripPhoneWhitespaceKeepsTheApostropheAndIgnoresNonStrings() throws Exception {
+    JSONObject quoted = new JSONObject().put("etgoPhone", "'+34 910 565 400");
+    ContactPhoneText.stripWhitespace(quoted);
+    assertEquals("'+34910565400", quoted.getString("etgoPhone"));
+
+    JSONObject cleared = new JSONObject().put("etgoPhone", JSONObject.NULL);
+    ContactPhoneText.stripWhitespace(cleared);
+    assertTrue(cleared.isNull("etgoPhone"));
+
+    JSONObject untouched = new JSONObject().put("name", "x");
+    ContactPhoneText.stripWhitespace(untouched);
+    assertFalse(untouched.has("etgoPhone"));
+  }
+
+  /**
+   * ETP-6225: still too long once the spaces are gone (16 characters). Note the ticket's CP7 value,
+   * "+34 910 565 400 123", is exactly 15 once stripped, so it is accepted.
+   */
+  @Test
+  void testPhoneOverFifteenCharactersWithoutSpacesIsRefused() throws Exception {
+    NeoResponse result = handlePost(new JSONObject().put("etgoPhone", "+34 910 565 400 1234"));
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+  }
+
+  @Test
+  void testInvalidNifIsKeyedByField() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("taxID", INVALID_NIF_FORMAT);
+    body.put("oBTIKTaxIDKey", "1");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    NeoResponse result = handler.handle(ctx);
+
+    assertEquals(SpanishTaxIdValidator.ERR_FORMAT,
+        result.getBody().getJSONObject("response").getJSONObject("errors").getString("taxID"));
+  }
+
+  @Test
+  void testInvalidEmailIsKeyedByField() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("etgoEmail", "not-an-email");
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+
+    NeoResponse result = handler.handle(ctx);
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
+    JSONObject errors = result.getBody().getJSONObject("response").getJSONObject("errors");
+    assertEquals(result.getBody().getJSONObject("error").getString("message"), errors.getString("etgoEmail"));
+  }
+
+  // ── handle() — formats and contact type judged inside the data envelope (ETP-6176) ───────────
+
+  private NeoResponse handlePost(JSONObject body) throws Exception {
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(body);
+    return handler.handle(ctx);
+  }
+
+  /** The same invalid email is refused with the same message at the top level and in {@code data}. */
+  @Test
+  void testHandlePostRefusesAnInvalidEmailInsideTheEnvelopeLikeAtTheTopLevel() throws Exception {
+    NeoResponse topLevel = handlePost(new JSONObject().put("etgoEmail", "not-an-email"));
+    NeoResponse enveloped = handlePost(new JSONObject().put("data",
+        new JSONObject().put("etgoEmail", "not-an-email")));
+
+    assertNotNull(topLevel);
+    assertNotNull(enveloped);
+    assertEquals(400, enveloped.getHttpStatus());
+    assertEquals(topLevel.getBody().getJSONObject("error").getString("message"),
+        enveloped.getBody().getJSONObject("error").getString("message"));
+  }
+
+  /** A bad website or phone inside the envelope is refused too: every format rule reads the section. */
+  @Test
+  void testHandlePostRefusesAnInvalidWebsiteOrPhoneInsideTheEnvelope() throws Exception {
+    NeoResponse web = handlePost(new JSONObject().put("data",
+        new JSONObject().put("etgoWeb", "no-domain")));
+    NeoResponse phone = handlePost(new JSONObject().put("data",
+        new JSONObject().put("etgoPhone", "call me")));
+
+    assertNotNull(web);
+    assertEquals(400, web.getHttpStatus());
+    assertNotNull(phone);
+    assertEquals(400, phone.getHttpStatus());
+  }
+
+  /** A well-formed email inside the envelope is not refused by the format rules. */
+  @Test
+  void testHandlePostAcceptsAValidEmailInsideTheEnvelope() throws Exception {
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false)) {
+      assertNull(handlePost(new JSONObject().put("data",
+          new JSONObject().put("name", "Cliente SL").put("etgoEmail", "ventas@cliente.es"))));
+    }
+  }
+
+  /**
+   * An update whose enveloped email equals the stored one is not refused, even when the stored
+   * value is legacy dirt; the stored row is read through the readable-clients scope.
+   */
+  @Test
+  void testHandlePatchLetsAnUnchangedStoredEmailThroughInsideTheEnvelope() throws Exception {
+    JSONObject body = new JSONObject().put("data",
+        new JSONObject().put("etgoEmail", "legacy-dirt"));
+    when(ctx.getHttpMethod()).thenReturn("PATCH");
+    when(ctx.getRequestBody()).thenReturn(body);
+    when(ctx.getRecordId()).thenReturn("REC_001");
+    Connection connMock = mock(Connection.class);
+    ResultSet stored = mock(ResultSet.class);
+    when(stored.next()).thenReturn(true);
+    when(stored.getString(1)).thenReturn("legacy-dirt");
+    PreparedStatement psFormats = mock(PreparedStatement.class);
+    when(psFormats.executeQuery()).thenReturn(stored);
+    when(connMock.prepareStatement(
+        argThat(s -> s != null && s.contains("em_etgo_email")))).thenReturn(psFormats);
+    givenStoredContactTypes(connMock, "Y", "N");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handler.handle(ctx));
+    }
+    verify(psFormats).setString(1, "REC_001");
+  }
+
+  /** A contact sent with no type inside the envelope is refused, like one sent at the top level. */
+  @Test
+  void testHandlePostRejectsAnEnvelopedContactSentWithNoType() throws Exception {
+    JSONObject data = new JSONObject().put("name", "Sin tipo").put("customer", false)
+        .put("vendor", false);
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
+      msg.when(() -> OBMessageUtils.messageBD(anyString())).thenAnswer(inv -> inv.getArgument(0));
+
+      assertContactTypeRejection(handlePost(new JSONObject().put("data", data)));
+    }
+  }
+
+  /** The types inherited from the category are written into the section that is persisted. */
+  @Test
+  void testHandlePostInheritsContactTypesIntoTheEnvelope() throws Exception {
+    JSONObject data = new JSONObject().put("name", "Proveedor SL")
+        .put("businessPartnerCategory", "CAT_VENDORS");
+    JSONObject body = new JSONObject().put("data", data);
+    Connection connMock = mock(Connection.class);
+    givenTypesRow(connMock, CATEGORY_TYPES_SQL_MARKER, "N", "Y");
+
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(true);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      OBDal obDalMock = mock(OBDal.class);
+      when(obDalMock.getConnection()).thenReturn(connMock);
+      mDal.when(OBDal::getInstance).thenReturn(obDalMock);
+
+      assertNull(handlePost(body));
+    }
+
+    assertFalse(data.getBoolean("customer"));
+    assertTrue(data.getBoolean("vendor"));
+    assertFalse(body.has("customer"));
   }
 }

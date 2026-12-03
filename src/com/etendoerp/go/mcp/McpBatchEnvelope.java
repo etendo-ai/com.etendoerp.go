@@ -22,6 +22,8 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.schemaforge.BatchService;
+import com.etendoerp.go.schemaforge.NeoErrorClassifier;
+import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
 
 /**
  * The outcome envelope {@code etendo_batch} answers a failed batch with, whether the batch was
@@ -32,6 +34,9 @@ final class McpBatchEnvelope {
 
   private McpBatchEnvelope() {
   }
+
+  /** The machine-readable code a NEO handler error carries ({@code error.code}). */
+  private static final String KEY_CODE = "code";
 
   /**
    * Error codes of a batch operation that no change to its body can fix: the entity refuses the
@@ -137,6 +142,22 @@ final class McpBatchEnvelope {
       return result;
     }
 
+    if (isQuotaRefusal(detail)) {
+      // ETP-5051: a plan-quota refusal keeps its machine-readable code and QuotaItem, in the same
+      // flattened shape etendo_create answers with — never a validation_error with prose.
+      JSONObject flattened = McpToolRouterSupport.toMcpHandlerError(
+          new JSONObject(detail.toString()), status);
+      flattened.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+      result.put(McpConstants.KEY_ERROR, flattened);
+      return result;
+    }
+
+    JSONObject keyedRefusal = keyedRefusal(detail, status, message);
+    if (keyedRefusal != null) {
+      result.put(McpConstants.KEY_ERROR, keyedRefusal);
+      return result;
+    }
+
     String dalMessage = McpSupportInternals.extractDalMessage(detail);
 
     JSONObject clean = new JSONObject();
@@ -144,8 +165,64 @@ final class McpBatchEnvelope {
     clean.put(McpConstants.KEY_ERROR, McpSupportInternals.errorCodeForStatus(status));
     clean.put(McpConstants.KEY_DETAIL, dalMessage == null ? message : message + ": " + dalMessage);
     clean.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+    liftRefusalDetails(clean, detail);
     result.put(McpConstants.KEY_ERROR, clean);
     return result;
+  }
+
+  /**
+   * Keeps what the failing operation's refusal says about itself (its {@code code} and details),
+   * as {@code etendo_create} answers it. Additive: a key the envelope already has keeps its value,
+   * and the refusal's own {@code message} is left out, as the envelope states it in {@code detail}.
+   */
+  private static void liftRefusalDetails(JSONObject clean, JSONObject detail)
+      throws JSONException {
+    JSONObject nested = detail == null ? null : detail.optJSONObject(McpConstants.KEY_ERROR);
+    if (nested == null) {
+      return;
+    }
+    for (java.util.Iterator<?> keys = nested.keys(); keys.hasNext();) {
+      String key = String.valueOf(keys.next());
+      if (!McpConstants.KEY_MESSAGE.equals(key) && !clean.has(key)) {
+        clean.put(key, nested.get(key));
+      }
+    }
+  }
+
+  /**
+   * ETP-5945 (in ETP-5852): a refusal NEO identified by its message keys (a date with no valid
+   * period: REST answers it 400 with error.messageKeys) gets the envelope etendo_create answers
+   * for the same refusal — 422, code business_rule, the keys and their recovery hint — instead of
+   * a bare 400 "rejected by server". The op is already named by failedAt.
+   *
+   * @return the envelope, or {@code null} when the sub-response carries no message keys
+   */
+  private static JSONObject keyedRefusal(JSONObject detail, int status, String message)
+      throws JSONException {
+    JSONObject keyed = detail == null ? null : detail.optJSONObject(McpConstants.KEY_ERROR);
+    JSONArray keys = keyed == null ? null : keyed.optJSONArray("messageKeys");
+    if (keys == null || keys.length() == 0 || status >= 500) {
+      return null;
+    }
+    java.util.List<String> keyList = new java.util.ArrayList<>();
+    for (int i = 0; i < keys.length(); i++) {
+      keyList.add(keys.optString(i));
+    }
+    JSONObject envelope = McpToolResponses.classifiedEnvelope(status,
+        keyed.optString("code", NeoErrorClassifier.CODE_BUSINESS_RULE),
+        keyed.optString(McpConstants.KEY_MESSAGE, message), keyList);
+    envelope.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+    return envelope;
+  }
+
+  /**
+   * Whether the failing operation's sub-response is the NEO write gate's refusal: its nested
+   * {@code error.code} is {@code QUOTA_EXCEEDED} or {@code QUOTA_CHECK_FAILED}.
+   */
+  private static boolean isQuotaRefusal(JSONObject detail) {
+    JSONObject nested = detail == null ? null : detail.optJSONObject(McpConstants.KEY_ERROR);
+    String code = nested == null ? null : nested.optString(KEY_CODE, null);
+    return NeoQuotaWriteGate.CODE.equals(code) || NeoQuotaWriteGate.CHECK_FAILED_CODE.equals(code);
   }
 
   /**

@@ -19,6 +19,8 @@ package com.etendoerp.go.schemaforge.email;
 
 import java.util.Optional;
 
+import org.codehaus.jettison.json.JSONObject;
+
 /**
  * Server-side contract that translates an Etendo Go workflow command into a
  * provider-ready transactional email request.
@@ -110,5 +112,53 @@ public interface EmailContract {
    * @return resolved provider request or a contract-level rejection
    */
   EmailContractResolution resolve(EmailContractCommand command, EmailRecipientResolution recipient);
+
+  /**
+   * The NEO spec a given send belongs to, for the history row.
+   *
+   * <p>Defaults to {@link #getSpecName()}. A contract that sends on behalf of documents of several
+   * windows (the portal link renewal) answers per send.
+   *
+   * @param context the resolved send
+   * @return kebab-case spec name, or {@code null}
+   */
+  default String getSpecName(EmailSendContext context) {
+    return getSpecName();
+  }
+
+  /**
+   * Called once the provider accepted the email, i.e. only for a {@code SENT} outcome, and never
+   * for a duplicate, throttled, suppressed or failed one.
+   *
+   * <p>A no-op by default. Runs after the send's history and audit rows are written — and, for a
+   * send with an idempotency key, already committed by the DAL safety store — so a failure here
+   * can never take those rows back. What the contract writes here commits with the rest of the
+   * request. It must not throw: the email has left and the send is reported as sent whatever
+   * happens here (the service logs and swallows a failure).
+   *
+   * @param context the send that was delivered; {@code context.getProviderRequest()} carries the
+   *     contract's own {@link EmailProviderRequest#getSendCorrelationId() correlation id}
+   * @param sendLogId the {@code ETGO_Email_Send_Log} row written for it, or {@code null} when the
+   *     contract keeps no history or the row could not be written
+   */
+  default void onDelivered(EmailSendContext context, String sendLogId) {
+    // Nothing to do unless a contract needs to react to a delivered email.
+  }
+
+  /**
+   * Facts about what a delivered email actually carried, added to the {@code SENT} response's
+   * {@code data} so a caller reports what was sent rather than guessing it (ETP-6209: the MCP says
+   * whether the document email carried the customer portal link or the PDF link).
+   *
+   * <p>{@code null} by default: the response is unchanged. Keys must not clash with the service's
+   * own ({@code status}, {@code contract}, {@code message}, {@code providerStatus},
+   * {@code duplicate}, {@code retryAfterSeconds}).
+   *
+   * @param context the send that was delivered
+   * @return the extra fields, or {@code null}
+   */
+  default JSONObject deliveredFacts(EmailSendContext context) {
+    return null;
+  }
 
 }

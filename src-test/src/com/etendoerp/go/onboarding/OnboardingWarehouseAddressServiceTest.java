@@ -29,6 +29,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import org.junit.After;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBException;
@@ -44,7 +45,22 @@ import org.openbravo.model.common.geography.Location;
 
 import com.etendoerp.go.common.WarehouseLookupHelper;
 
+/**
+ * Aligning the default warehouse's address with the organization's fiscal address during
+ * onboarding.
+ *
+ * @covers com.etendoerp.go.onboarding.OnboardingWarehouseAddressService
+ */
 public class OnboardingWarehouseAddressServiceTest {
+
+  /**
+   * The context-restore tests install a mock OBContext as the "previous" context and assert the
+   * service puts it back; OBContext is a ThreadLocal, so it must not outlive the test (ETP-6069).
+   */
+  @After
+  public void clearContext() {
+    OBContext.setOBContext((OBContext) null);
+  }
 
   // ---------------------------------------------------------------------------
   // alignDefaultWarehouseAddress() orchestration — validation, client/org lookup,
@@ -598,6 +614,12 @@ public class OnboardingWarehouseAddressServiceTest {
         mock(org.openbravo.model.common.geography.City.class);
     when(src.getRegion()).thenReturn(region);
     when(src.getCity()).thenReturn(city);
+    // ETP-5806 — the 3 structured SEPA fields must travel with the rest of the address, so a
+    // warehouse address created from the onboarding fiscal address is not left with composed
+    // Address1/2 lines but no structured source data behind them.
+    when(src.getOBSEPAStreetName()).thenReturn("Gran Via");
+    when(src.getOBSEPABuildingNumber()).thenReturn("45");
+    when(src.getOBSEPABuildingName()).thenReturn("Torre A");
 
     service.copyAddressFields(src, dst);
 
@@ -609,6 +631,9 @@ public class OnboardingWarehouseAddressServiceTest {
     verify(dst).setRegion(region);
     verify(dst).setRegionName("Region");
     verify(dst).setCity(city);
+    verify(dst).setOBSEPAStreetName("Gran Via");
+    verify(dst).setOBSEPABuildingNumber("45");
+    verify(dst).setOBSEPABuildingName("Torre A");
     verify(dst, never()).setCountry(any());
   }
 

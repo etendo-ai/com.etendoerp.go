@@ -23,10 +23,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -211,7 +213,9 @@ public final class NeoAttachmentsHelper {
     try {
       String tableId = resolveTableId(tableName);
       Attachment main = findMainAttachment(tableId, recordId);
-      if (main == null) {
+      // ETP-5819: another tenant's main attachment reads as "none marked". Checked here and not
+      // in findMainAttachment, which the signed email download link also uses.
+      if (main == null || !TenantOwnership.isVisibleToCurrentTenant(main)) {
         return NeoResponse.ok(new JSONObject());
       }
       return NeoResponse.ok(toAttachmentJson(main));
@@ -241,12 +245,13 @@ public final class NeoAttachmentsHelper {
       return NeoResponse.error(400, ATTACHMENTID_REQUIRED);
     }
     try {
-      Attachment attachment = OBDal.getInstance().get(Attachment.class, attachmentId);
+      // ETP-5819: setMainFlag is native SQL the write guard cannot see.
+      Attachment attachment = TenantOwnership.loadOwned(Attachment.class, attachmentId);
       if (attachment == null) {
         return NeoResponse.error(404, ERR_ATTACHMENT_NOT_FOUND);
       }
       if (isMain) {
-        markAsMain(attachment);
+        markAsMain(attachment, false);
       } else {
         setMainFlag(attachment.getId(), false);
       }
@@ -266,18 +271,81 @@ public final class NeoAttachmentsHelper {
   }
 
   /**
-   * Marks the given attachment as its record's main document, deleting any
-   * previously-marked attachment for that same (table, record) first — always
-   * exactly one "main" attachment per record, sidebar and preview never diverge.
+   * Marks the given attachment as its record's main document — always exactly one "main"
+   * attachment per record, so sidebar and preview never diverge. What happens to the previous main
+   * attachment of that same (table, record) depends on {@code keepPrevious}:
+   * <ul>
+   *   <li>{@code false}: it is deleted first (the preview/upload flows, where a new main document
+   *       replaces the old one);</li>
+   *   <li>{@code true} (ETP-6247): it only loses the flag and stays as an ordinary attachment — for
+   *       records whose earlier documents must be kept (a remittance keeps every SEPA file it
+   *       generated).</li>
+   * </ul>
+   *
+   * @param attachment   the attachment to mark
+   * @param keepPrevious whether the previous main attachment is kept instead of deleted
    */
-  private static void markAsMain(Attachment attachment) {
+  static void markAsMain(Attachment attachment, boolean keepPrevious) {
     String tableId = attachment.getTable().getId();
     String recordId = attachment.getRecord();
-    Attachment previous = findMainAttachment(tableId, recordId);
-    if (previous != null && !previous.getId().equals(attachment.getId())) {
-      getAttachManager().delete(previous);
+    if (keepPrevious) {
+      for (String previousId : findMainAttachmentIds(tableId, recordId)) {
+        if (!previousId.equals(attachment.getId())) {
+          setMainFlag(previousId, false);
+        }
+      }
+    } else {
+      Attachment previous = findMainAttachment(tableId, recordId);
+      if (previous != null && !previous.getId().equals(attachment.getId())) {
+        getAttachManager().delete(previous);
+      }
     }
     setMainFlag(attachment.getId(), true);
+  }
+
+  /** Width of {@code C_File.C_DataType_ID}; a longer value would make the UPDATE fail. */
+  private static final int DATA_TYPE_MAX_LENGTH = 32;
+
+  /**
+   * Overwrites the stored data type (MIME) of an attachment with a native UPDATE, never through
+   * the DAL entity: a dirty {@code ADAttachment} is checked for write access at flush time, which
+   * happens at request commit outside any caller's try/catch, and would roll the upload back
+   * (same reason {@link #setMainFlag} is native SQL).
+   *
+   * <p>Best-effort and safe for the surrounding transaction: the statement runs inside a
+   * savepoint, so a failure (PostgreSQL would otherwise abort the whole transaction) is rolled
+   * back to it and only logged.</p>
+   *
+   * <p>The {@code Attachment} entity already loaded in the session keeps the stale value until
+   * the session is cleared or the row refreshed: it is not dirty, so nothing flushes it back.</p>
+   *
+   * @return {@code true} when the data type was written
+   */
+  static boolean updateDataType(String attachmentId, String dataType) {
+    if (attachmentId == null || dataType == null || dataType.isEmpty()
+        || dataType.length() > DATA_TYPE_MAX_LENGTH) {
+      return false;
+    }
+    try {
+      return OBDal.getInstance().getSession().doReturningWork(connection -> {
+        Savepoint savepoint = connection.setSavepoint();
+        try (PreparedStatement ps = connection.prepareStatement(
+            "UPDATE C_File SET C_DataType_ID = ? WHERE C_File_ID = ?")) {
+          ps.setString(1, dataType);
+          ps.setString(2, attachmentId);
+          boolean updated = ps.executeUpdate() == 1;
+          connection.releaseSavepoint(savepoint);
+          return updated;
+        } catch (SQLException e) {
+          connection.rollback(savepoint);
+          log.warn("Could not update the data type of attachment {}", attachmentId, e);
+          return false;
+        }
+      });
+    } catch (RuntimeException e) {
+      log.warn("Could not update the data type of attachment {}", attachmentId, e);
+      return false;
+    }
   }
 
   private static void setMainFlag(String attachmentId, boolean value) {
@@ -290,8 +358,9 @@ public final class NeoAttachmentsHelper {
 
   /**
    * Finds the attachment marked as main for the given (tableId, recordId), or
-   * {@code null} if none is marked. Package-private so {@link NeoDocumentDownloadService}
-   * can resolve the same "main" document for signed email download links (ETP-4315).
+   * {@code null} if none is marked. Package-private so {@link AnonymousAttachmentStreamer}
+   * can resolve the same "main" document for the session-less callers: signed email download links
+   * (ETP-4315) and the customer portal (ETP-6209). No client check here: callers add it.
    */
   static Attachment findMainAttachment(String tableId, String recordId) {
     Set<String> ids = findMainAttachmentIds(tableId, recordId);
@@ -345,72 +414,20 @@ public final class NeoAttachmentsHelper {
       return NeoResponse.error(400, "Expected multipart/form-data");
     }
 
-    File tempFile = null;
     try {
       Part filePart = request.getPart(MULTIPART_FILE_PART);
       if (filePart == null) {
         return NeoResponse.error(400, "Missing 'file' part");
       }
-
-      // ETP-5038: the size/type policy is enforced HERE, not only in the dropzone — the
-      // browser is not the only caller and the part's Content-Type is chosen by whoever
-      // is calling. Cheap checks (declared size, extension) run before a single byte is
-      // written to disk; the magic-byte check needs the materialized file and runs below.
-      String submittedName = resolveFileName(filePart);
-      String rejection = NeoAttachmentPolicy.validateMetadata(submittedName, filePart.getSize());
-      if (rejection != null) {
-        return NeoResponse.error(400, rejection);
-      }
-
-      String tableId = resolveTableId(tableName);
-      String tabId = resolveTabId(tableId, request.getParameter("tabId"));
-      if (tabId == null) {
-        return NeoResponse.error(400,
-            "Could not resolve a standard tab for table '" + tableName + "'");
-      }
-
-      // ETP-5309: an unsaved record (the SPA's literal id "new") used to reach the core,
-      // whose OBSecurityException came back as a raw 500. Answer a clean 404 instead.
-      if (!recordExists(tableId, recordId)) {
-        return NeoResponse.error(404, "Record '" + recordId + "' does not exist in table '"
-            + tableName + "'. Save it before attaching files.");
-      }
-
-      String orgId = OBContext.getOBContext().getCurrentOrganization().getId();
-
-      tempFile = materializeTempFile(filePart);
-
-      rejection = NeoAttachmentPolicy.validateContent(submittedName, tempFile);
-      if (rejection != null) {
-        return NeoResponse.error(400, rejection);
-      }
-
-      AttachImplementationManager aim = getAttachManager();
-      aim.upload(new HashMap<>(), tabId, recordId, orgId, tempFile);
-
-      JSONObject body = new JSONObject();
-      body.put("name", tempFile.getName());
-      body.put("message", "uploaded");
-
-      if (markAsMain) {
-        Attachment uploaded = findLatestUploadedAttachment(tableId, recordId, tempFile.getName());
-        if (uploaded != null) {
-          markAsMain(uploaded);
-          body.put("id", uploaded.getId());
-          body.put("isMain", true);
-        }
-      }
-      return NeoResponse.created(body);
-    } catch (OBException e) {
-      OBDal.getInstance().rollbackAndClose();
-      log.warn("Attachment upload failed for {}/{}: {}", tableName, recordId, e.getMessage());
-      return NeoResponse.error(500, e.getMessage());
+      // ETP-5715: everything after the part is in hand lives in NeoAttachmentStore, shared with
+      // the MCP upload link — one policy, one storage path, one main-document replacement.
+      return NeoAttachmentStore.store(new NeoAttachmentUpload(tableName, recordId,
+          request.getParameter("tabId"), resolveFileName(filePart), filePart.getSize(),
+          fileName -> materializeTempFile(filePart), markAsMain));
     } catch (Exception e) {
       OBDal.getInstance().rollbackAndClose();
       log.error("Attachment upload failed for {}/{}", tableName, recordId, e);
       return NeoResponse.error(500, "Internal error uploading attachment");
-    } finally {
-      cleanupTempFile(tempFile);
     }
   }
 
@@ -453,7 +470,9 @@ public final class NeoAttachmentsHelper {
       return NeoResponse.error(400, ATTACHMENTID_REQUIRED);
     }
     try {
-      Attachment attachment = OBDal.getInstance().get(Attachment.class, attachmentId);
+      // ETP-5819: the attach manager removes the file from disk before the row reaches the flush
+      // the write guard checks, so the ownership check must come first.
+      Attachment attachment = TenantOwnership.loadOwned(Attachment.class, attachmentId);
       if (attachment == null) {
         return NeoResponse.error(404, ERR_ATTACHMENT_NOT_FOUND);
       }
@@ -672,7 +691,7 @@ public final class NeoAttachmentsHelper {
    * used right after {@link AttachImplementationManager#upload} to identify the
    * row that call just created, since it has no return value of its own.
    */
-  private static Attachment findLatestUploadedAttachment(String tableId, String recordId,
+  static Attachment findLatestUploadedAttachment(String tableId, String recordId,
       String fileName) {
     OBCriteria<Attachment> criteria = OBDal.getInstance().createCriteria(Attachment.class);
     criteria.add(Restrictions.eq(Attachment.PROPERTY_TABLE + ".id", tableId));
@@ -775,6 +794,53 @@ public final class NeoAttachmentsHelper {
   }
 
   /**
+   * Copies the main attachment of a record into a temporary file of its own (ETP-6048), so a caller
+   * can read the bytes after its DAL session is closed, e.g. to send them to an extraction service.
+   *
+   * <p>The bytes are fetched through the configured attach handler ({@link
+   * AttachImplementation#downloadFile}), never from a hand-built path; the handler's own temporary
+   * copy, if any, is removed. The copy sits alone in an owner-only directory, named after the
+   * attachment. The caller removes it with {@link #cleanupTempFile(File)}.</p>
+   *
+   * @param tableName the table of the record, as {@code ETGO_INCOMING_DOCUMENT}'s {@code TABLE_NAME}
+   * @param recordId  the record id
+   * @return the copy, or {@code null} when the record has no main attachment or its bytes are gone
+   * @throws IOException when the copy cannot be written
+   */
+  static File copyMainAttachmentToTemp(String tableName, String recordId) throws IOException {
+    Attachment attachment = findMainAttachment(resolveTableId(tableName), recordId);
+    AttachImplementation handler = attachment == null || StringUtils.isBlank(attachment.getName())
+        ? null : resolveAttachHandler(attachment);
+    if (handler == null) {
+      return null;
+    }
+    File source = handler.downloadFile(attachment);
+    try {
+      if (source == null || !source.exists()) {
+        return null;
+      }
+      return copyToOwnerOnlyTemp(source, sanitizeFileName(attachment.getName()));
+    } finally {
+      if (handler.isTempFile()) {
+        cleanupTempFile(source);
+      }
+    }
+  }
+
+  private static File copyToOwnerOnlyTemp(File source, String fileName) throws IOException {
+    java.nio.file.Path directory = NeoAttachmentUploadEndpoint.createOwnerOnlyTempDirectory();
+    File copy = new File(directory.toFile(), fileName);
+    try {
+      Files.copy(source.toPath(), copy.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      return copy;
+    } catch (IOException | RuntimeException e) {
+      Files.deleteIfExists(copy.toPath());
+      Files.deleteIfExists(directory);
+      throw e;
+    }
+  }
+
+  /**
    * Persists the given multipart {@link Part} to a temporary file using its
    * original submitted file name.
    */
@@ -793,12 +859,19 @@ public final class NeoAttachmentsHelper {
     return tempFile;
   }
 
-  private static void cleanupTempFile(File tempFile) {
+  static void cleanupTempFile(File tempFile) {
     if (tempFile == null) {
       return;
     }
     try {
       Files.deleteIfExists(tempFile.toPath());
+      // ETP-5715: the upload link materializes the bytes in a directory of its own so two uploads
+      // of the same file name cannot overwrite each other; that directory goes with the file. The
+      // multipart path writes straight into the system temp dir, which is never removed.
+      File parent = tempFile.getParentFile();
+      if (parent != null && !parent.equals(new File(System.getProperty("java.io.tmpdir")))) {
+        Files.deleteIfExists(parent.toPath());
+      }
     } catch (IOException e) {
       log.warn("Could not delete temporary upload file: {}", tempFile.getAbsolutePath(), e);
     }
@@ -833,12 +906,7 @@ public final class NeoAttachmentsHelper {
    * path traversal when materializing the temporary file.
    */
   private static String sanitizeFileName(String name) {
-    String trimmed = name.trim();
-    int sep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-    if (sep >= 0) {
-      trimmed = trimmed.substring(sep + 1);
-    }
-    return trimmed.isEmpty() ? "attachment" : trimmed;
+    return NeoAttachmentPolicy.sanitizeFileName(name);
   }
 
   /**

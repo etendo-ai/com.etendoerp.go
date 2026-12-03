@@ -33,6 +33,8 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.domain.Preference;
 import org.openbravo.model.ad.system.Client;
 
+import com.etendoerp.go.schemaforge.data.Subscription;
+
 /**
  * The lifecycle preferences are system state read on every NEO request, as the calling user. A
  * role without read access on {@code AD_Preference} (any non-admin role) must still get an access
@@ -48,7 +50,8 @@ public class TenantEnvironmentLifecycleServiceAdminModeTest {
   private static final String TRANSITION_ACTIVATION = "2026-01-01T00:00:00Z";
 
   private final TenantEnvironmentLifecycleService service =
-      new TenantEnvironmentLifecycleService(mock(TenantPlanService.class));
+      new TenantEnvironmentLifecycleService(mock(TenantPlanService.class),
+          new SubscriptionService());
 
   @Test
   public void aRoleThatCannotReadPreferencesStillGetsTheLegacyDecision() {
@@ -91,7 +94,8 @@ public class TenantEnvironmentLifecycleServiceAdminModeTest {
     stored.put(TenantPlanService.PREFERENCE_ATTRIBUTE, TenantPlanService.PLAN_PRODUCTIVE);
     Writes writes = new Writes();
     TenantEnvironmentLifecycleService withRealPlan =
-        new TenantEnvironmentLifecycleService(new TenantPlanService());
+        new TenantEnvironmentLifecycleService(new TenantPlanService(),
+            new SubscriptionService());
     withTransitionActivation(TRANSITION_ACTIVATION, () -> runAsNonAdmin(stored, writes,
         () -> assertEquals(EnvironmentAccessPolicy.Decision.ALLOWED,
             withRealPlan.evaluateAccess(CLIENT_ID, true, NOW))));
@@ -103,7 +107,8 @@ public class TenantEnvironmentLifecycleServiceAdminModeTest {
   public void aFreeTenantGetsItsTransitionStartWithoutPreferenceAccess() {
     Writes writes = new Writes();
     TenantEnvironmentLifecycleService withRealPlan =
-        new TenantEnvironmentLifecycleService(new TenantPlanService());
+        new TenantEnvironmentLifecycleService(new TenantPlanService(),
+            new SubscriptionService());
     withTransitionActivation(TRANSITION_ACTIVATION, () -> runAsNonAdmin(new HashMap<>(), writes,
         () -> assertEquals(EnvironmentAccessPolicy.Decision.DEMO_TRIAL_EXPIRED,
             withRealPlan.evaluateAccess(CLIENT_ID, true, NOW))));
@@ -123,7 +128,8 @@ public class TenantEnvironmentLifecycleServiceAdminModeTest {
     stored.put(TenantEnvironmentLifecycleService.LEGACY_TRANSITION_STARTED_ATTRIBUTE, " ");
     Writes writes = new Writes();
     TenantEnvironmentLifecycleService withRealPlan =
-        new TenantEnvironmentLifecycleService(new TenantPlanService());
+        new TenantEnvironmentLifecycleService(new TenantPlanService(),
+            new SubscriptionService());
     withTransitionActivation(TRANSITION_ACTIVATION, () -> runAsNonAdmin(stored, writes,
         () -> assertEquals(EnvironmentAccessPolicy.Decision.DEMO_TRIAL_EXPIRED,
             withRealPlan.evaluateAccess(CLIENT_ID, true, NOW))));
@@ -188,7 +194,19 @@ public class TenantEnvironmentLifecycleServiceAdminModeTest {
       }
       return query;
     });
-    when(dalInstance.get(Client.class, CLIENT_ID)).thenReturn(mock(Client.class));
+    // ETP-5046 reads the subscription row first (SubscriptionService, in admin mode); these
+    // tenants have none, so the plan falls through to the preferences under test.
+    OBQuery<Subscription> noSubscription = mock(OBQuery.class);
+    when(dalInstance.createQuery(eq(Subscription.class), anyString())).thenAnswer(invocation -> {
+      if (adminDepth.get() == 0) {
+        throw new OBSecurityException("Entity ETGO_Subscription is not readable by the user U1");
+      }
+      return noSubscription;
+    });
+    // ETP-5047's setPreference refuses a client whose id is not a tenant, so the mock carries one.
+    Client tenant = mock(Client.class);
+    when(tenant.getId()).thenReturn(CLIENT_ID);
+    when(dalInstance.get(Client.class, CLIENT_ID)).thenReturn(tenant);
     doAnswer(invocation -> {
       if (adminDepth.get() == 0) {
         throw new OBSecurityException("Entity ADPreference is not writable by the user U1");

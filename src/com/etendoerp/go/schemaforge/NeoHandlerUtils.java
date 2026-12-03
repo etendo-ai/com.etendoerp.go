@@ -47,6 +47,7 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.handlers.DocumentPostingService;
+import com.etendoerp.go.schemaforge.util.NeoValueEquivalence;
 
 /**
  * Shared helpers for {@link NeoHandler} implementations.
@@ -156,7 +157,10 @@ final class NeoHandlerUtils {
     if (docTypeId != null && !docTypeId.isEmpty()) {
       try {
         CSResponse cs = DocumentNoData.nextDocType(conn, docTypeId, clientId, "Y");
-        if (cs != null && "1".equals(cs.exito) && StringUtils.isNotBlank(cs.razon)) {
+        // AD_Sequence_DocType returns only the number (razon); the generated wrapper never sets
+        // exito, so testing it would reject every doctype sequence and silently fall through to the
+        // table sequence, after having already consumed a doctype number (ETP-5709).
+        if (cs != null && StringUtils.isNotBlank(cs.razon)) {
           return cs.razon;
         }
       } catch (Exception ex) {
@@ -304,7 +308,7 @@ final class NeoHandlerUtils {
    * result is absent, collect the ids, bail when empty, loop the rows, return
    * {@code NeoResponse.ok(previousResult.getBody())}, log-and-passthrough on failure — was
    * byte-identical in three handlers ({@code MatchedInvoiceHandler},
-   * {@code PaymentScheduleDetailHandler}, {@code BinContentsHandler}) and tripped
+   * {@code PaymentScheduleDetailHandler} and a former bin-contents handler) and tripped
    * SonarQube's duplicated-lines-on-new-code gate, the same way
    * {@link #enrichLinesWithProductCode} was extracted before it.
    *
@@ -538,7 +542,9 @@ final class NeoHandlerUtils {
    *       extending {@code SE_Invoice_AccountingDate}) executed server-side by
    *       {@link NeoCalloutService}. Nothing gates that cascade: it is one-way by construction,
    *       because the callout registered on {@code DateAcct} is {@code SE_Invoice_TaxDate}, which
-   *       writes {@code Taxdate} and never {@code DateInvoiced} (CP-2).</li>
+   *       writes {@code Taxdate} and never {@code DateInvoiced} (CP-2). An API update runs no
+   *       interactive callout, so the invoice customizations replay that same rule themselves
+   *       ({@code AbstractInvoiceHeaderHandler#mirrorInvoiceDateOnUpdate}, ETP-5840).</li>
    * </ul>
    *
    * <p>ETP-5273 applies ONLY to sales and purchase invoices, so only
@@ -1025,5 +1031,16 @@ final class NeoHandlerUtils {
       Function<NeoContext, NeoResponse> continuation) {
     NeoResponse posting = delegateToPostingService(context, postingService);
     return posting != null ? posting : continuation.apply(context);
+  }
+
+  /**
+   * Equal as text, or — ETP-5852 — equal as numbers: the caller sends {@code 20} and the callout
+   * answers {@code "20.00"}, which is the same price and was reported as a superseded default
+   * ({@code {"sent":20,"callout":20}}), sending agents to compare two identical values.
+   *
+   * <p>Kept as a thin wrapper: {@code NeoDefaultsCascadeHelperTest} calls it directly.</p>
+   */
+  static boolean sameTextOrNumber(Object kept, Object proposed) {
+    return NeoValueEquivalence.sameTextOrNumber(kept, proposed);
   }
 }

@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -40,6 +41,8 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.usageevents.UsageEvent;
 import com.etendoerp.go.usageevents.UsageEventRecorder;
 import com.etendoerp.go.usageevents.UsageEventTypes;
@@ -63,7 +66,13 @@ import com.etendoerp.go.usageevents.UsageEventTypes;
  * property drops that property, and an unexpected failure after parsing answers {@code 202} with the
  * rest counted as dropped — never a {@code 500}, so an older or newer UI degrades to "not recorded".
  * An unknown {@code eventType} is still forwarded to the recorder, which drops it and logs it at
- * ERROR (D4); it is counted as dropped here and not logged a second time.</p>
+ * ERROR (D4); it is counted as dropped here and not logged a second time. A server-only type
+ * ({@link UsageEventTypes#isServerOnly}, ETP-6057) is dropped and counted here without reaching the
+ * recorder or the rate limiters.</p>
+ *
+ * <p><b>Generated document PDFs (ETP-5993).</b> A {@code document.pdf.generate} event is rebuilt by
+ * {@link DocumentPdfUsage#fromClient} before it is recorded: only the document type, the channel and
+ * the template are kept, and one naming no known type or channel (a preview) is dropped.</p>
  */
 class NeoUsageEventEndpoint {
 
@@ -115,18 +124,27 @@ class NeoUsageEventEndpoint {
   private final RateLimiter sessionRateLimiter;
   private final RateLimiter userRateLimiter;
   private final AtomicLong lastFailureLogAt = new AtomicLong();
+  private final BinaryOperator<String> savedVariant;
 
   NeoUsageEventEndpoint() {
     this(UsageEventRecorder::submit, System::currentTimeMillis);
   }
 
+  NeoUsageEventEndpoint(Consumer<UsageEvent> sink, LongSupplier clock) {
+    this(sink, clock, DocumentPdfUsage::storedVariant);
+  }
+
   /**
    * @param sink  where built events go; {@link UsageEventRecorder#submit} in production
    * @param clock epoch-millis source for clamping and rate limiting; a test seam
+   * @param savedVariant (orgId, docType) → the organization's saved template variant, for a
+   *                     generated-PDF event that names none; a test seam
    */
-  NeoUsageEventEndpoint(Consumer<UsageEvent> sink, LongSupplier clock) {
+  NeoUsageEventEndpoint(Consumer<UsageEvent> sink, LongSupplier clock,
+      BinaryOperator<String> savedVariant) {
     this.sink = sink;
     this.clock = clock;
+    this.savedVariant = savedVariant;
     this.sessionRateLimiter = new RateLimiter(RATE_LIMIT_EVENTS, RATE_WINDOW_MS,
         RATE_LIMIT_MAX_KEYS, clock);
     this.userRateLimiter = new RateLimiter(USER_RATE_LIMIT_EVENTS, RATE_WINDOW_MS,
@@ -148,63 +166,22 @@ class NeoUsageEventEndpoint {
   }
 
   /**
-   * Jettison recurses once per nesting level and, on some truncated inputs (a body that stops inside an array),
-   * forever: both end in a {@link StackOverflowError} on the request thread, which the servlet's
-   * {@code catch (Exception)} does not see. So the depth is bounded before jettison runs, and any
-   * error it still throws is a malformed body, not a 500.
+   * Parsed through {@link BoundedJsonParser}, with this endpoint's tighter depth: jettison 1.3
+   * answers some malformed bodies with an {@code Error} rather than a {@code JSONException}, and
+   * the parser keeps that away from the request thread.
    *
    * @return the events array, or null when the body is malformed
    */
   static JSONArray parseEvents(String body) {
-    if (StringUtils.isBlank(body) || exceedsDepth(body, MAX_JSON_DEPTH)) {
+    if (StringUtils.isBlank(body)) {
       return null;
     }
     try {
-      Object events = new JSONObject(body).opt(KEY_EVENTS);
+      Object events = BoundedJsonParser.parseObject(body, MAX_JSON_DEPTH).opt(KEY_EVENTS);
       return events instanceof JSONArray ? (JSONArray) events : null;
-    } catch (JSONException | RuntimeException | StackOverflowError e) { // NOSONAR — see javadoc.
+    } catch (MalformedJsonException e) {
       return null;
     }
-  }
-
-  /**
-   * Linear scan for array/object nesting deeper than {@code maxDepth}, ignoring brackets
-   * inside JSON strings (escapes honoured). Cheap and total; it does not validate the JSON.
-   */
-  static boolean exceedsDepth(String body, int maxDepth) {
-    int depth = 0;
-    int i = 0;
-    while (i < body.length()) {
-      char c = body.charAt(i);
-      if (c == '"') {
-        i = endOfString(body, i);
-      } else if (c == '[' || c == '{') {
-        if (++depth > maxDepth) {
-          return true;
-        }
-      } else if (c == ']' || c == '}') {
-        depth--;
-      }
-      i++;
-    }
-    return false;
-  }
-
-  /**
-   * @return the index of the quote closing the JSON string opened at {@code open} (escapes
-   *         honoured), or {@code body.length()} when the string is never closed
-   */
-  private static int endOfString(String body, int open) {
-    int i = open + 1;
-    while (i < body.length()) {
-      char c = body.charAt(i);
-      if (c == '"') {
-        return i;
-      }
-      // A backslash escapes the next character, so it is skipped too.
-      i += c == '\\' ? 2 : 1;
-    }
-    return body.length();
   }
 
   private NeoResponse submitBatch(JSONArray events) {
@@ -231,6 +208,17 @@ class NeoUsageEventEndpoint {
     }
     JSONObject json = (JSONObject) candidate;
     UsageEvent event = toEvent(json, now);
+    if (UsageEventTypes.isServerOnly(event.eventType())) {
+      // ETP-6057: a type only the backend records (a login, billed public API requests) is never
+      // taken from a client; dropped and counted, like any other refused event, never a 4xx.
+      return false;
+    }
+    if (UsageEventTypes.DOCUMENT_PDF_GENERATE.equals(event.eventType())) {
+      event = DocumentPdfUsage.fromClient(event, savedVariant);
+      if (event == null) {
+        return false;
+      }
+    }
     if (!withinRateLimits(event)) {
       return false;
     }
@@ -266,6 +254,7 @@ class NeoUsageEventEndpoint {
         .sessionKey(string(json, "sessionKey"))
         .appVersion(string(json, "appVersion"))
         .properties(properties(json.opt("properties")))
+        .costUsd(UsageEvent.costOf(json.opt("costUsd")))
         .build();
   }
 

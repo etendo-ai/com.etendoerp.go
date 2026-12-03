@@ -1164,8 +1164,8 @@ por `CallProcess` en absoluto: son servlets `ad_actionButton` classname-based (`
 procedurename IS NULL`), cuya logica de negocio real vive en un metodo privado
 `processButton(...)`.
 
-`YearCloseHandler` (`com.etendoerp.go.schemaforge.YearCloseHandler`, `JAVA_QUALIFIER =
-'year-close'`, spec `calendar`) es el primer caso de este patron en el modulo: los AD Process
+`YearCloseHandler` (`com.etendoerp.go.schemaforge.YearCloseHandler`, `@NeoExtension(spec =
+"fiscal-calendar", entity = "year")`) es el primer caso de este patron en el modulo: los AD Process
 800036/800038 ("Close Year"/"Undo Close Year", clases `CreateRegFactAcct`/`DropRegFactAcct`)
 no tienen `procedurename`, y `CallProcess.callProcess()` no tiene ninguna rama de codigo para
 processes basados en `classname` — confirmado por spike, no asumido. Ir por el propio

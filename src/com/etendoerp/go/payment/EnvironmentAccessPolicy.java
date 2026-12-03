@@ -15,6 +15,7 @@ package com.etendoerp.go.payment;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.function.Supplier;
 
 /**
  * Provider-neutral access rules for demo and productive environments.
@@ -87,13 +88,22 @@ public final class EnvironmentAccessPolicy {
     private final Instant trialStartedAt;
     private final Instant renewalDueAt;
     private final boolean associatedWithProductive;
+    private final Instant trialEndsAt;
+    private final Instant accessGrantedUntil;
 
     private Environment(EnvironmentType type, Instant trialStartedAt, Instant renewalDueAt,
-        boolean associatedWithProductive) {
+        boolean associatedWithProductive, Instant trialEndsAt) {
+      this(type, trialStartedAt, renewalDueAt, associatedWithProductive, trialEndsAt, null);
+    }
+
+    private Environment(EnvironmentType type, Instant trialStartedAt, Instant renewalDueAt,
+        boolean associatedWithProductive, Instant trialEndsAt, Instant accessGrantedUntil) {
       this.type = type;
       this.trialStartedAt = trialStartedAt;
       this.renewalDueAt = renewalDueAt;
       this.associatedWithProductive = associatedWithProductive;
+      this.trialEndsAt = trialEndsAt;
+      this.accessGrantedUntil = accessGrantedUntil;
     }
 
     /**
@@ -114,10 +124,26 @@ public final class EnvironmentAccessPolicy {
      * @return a demo environment
      */
     public static Environment demo(Instant trialStartedAt, Instant renewalDueAt) {
+      return demo(trialStartedAt, renewalDueAt, null);
+    }
+
+    /**
+     * ETP-6223 — creates a demo whose trial end was edited by hand (the account's
+     * {@code ETGO_ACCOUNT.DEMO_EXPIRES_AT}), without a productive association.
+     *
+     * @param trialStartedAt instant when the demo trial started
+     * @param renewalDueAt instant when the renewal is due
+     * @param trialEndsAt the edited trial end, which replaces the start plus the configured trial
+     *     days; null for the standard trial
+     * @return a demo environment
+     */
+    public static Environment demo(Instant trialStartedAt, Instant renewalDueAt,
+        Instant trialEndsAt) {
       if (trialStartedAt == null) {
         throw new IllegalArgumentException("A demo requires a trial start timestamp");
       }
-      return new Environment(EnvironmentType.DEMO, trialStartedAt, renewalDueAt, false);
+      return new Environment(EnvironmentType.DEMO, trialStartedAt, renewalDueAt, false,
+          trialEndsAt);
     }
 
     /**
@@ -129,7 +155,7 @@ public final class EnvironmentAccessPolicy {
      * @return an associated demo environment
      */
     public static Environment associatedDemo(Instant trialStartedAt, Instant renewalDueAt) {
-      return new Environment(EnvironmentType.DEMO, trialStartedAt, renewalDueAt, true);
+      return new Environment(EnvironmentType.DEMO, trialStartedAt, renewalDueAt, true, null);
     }
 
     /**
@@ -138,7 +164,7 @@ public final class EnvironmentAccessPolicy {
      * @return a productive environment
      */
     public static Environment productive() {
-      return new Environment(EnvironmentType.PRODUCTIVE, null, null, false);
+      return new Environment(EnvironmentType.PRODUCTIVE, null, null, false, null);
     }
 
     /**
@@ -148,7 +174,21 @@ public final class EnvironmentAccessPolicy {
      * @return a productive environment
      */
     public static Environment productive(Instant renewalDueAt) {
-      return new Environment(EnvironmentType.PRODUCTIVE, null, renewalDueAt, false);
+      return productive(renewalDueAt, null);
+    }
+
+    /**
+     * ETP-6515 — creates a productive environment that may hold an extended access
+     * ({@code ETGO_ENV_ACCESS_GRANT}): while it lasts the environment is allowed whatever its
+     * subscription says, so an internal environment that does not pay is not blocked.
+     *
+     * @param renewalDueAt instant when the subscription renewal is due
+     * @param accessGrantedUntil instant the extended access ends; null when it has none
+     * @return a productive environment
+     */
+    public static Environment productive(Instant renewalDueAt, Instant accessGrantedUntil) {
+      return new Environment(EnvironmentType.PRODUCTIVE, null, renewalDueAt, false, null,
+          accessGrantedUntil);
     }
 
     public EnvironmentType getType() {
@@ -166,10 +206,23 @@ public final class EnvironmentAccessPolicy {
     public boolean isAssociatedWithProductive() {
       return associatedWithProductive;
     }
+
+    /** @return the edited trial end, or null when the standard trial applies */
+    public Instant getTrialEndsAt() {
+      return trialEndsAt;
+    }
+
+    /** @return the instant the extended access ends, or null when there is none */
+    public Instant getAccessGrantedUntil() {
+      return accessGrantedUntil;
+    }
   }
 
   /**
-   * Returns the instant at which an environment's configured trial ends.
+   * Returns the instant at which an environment's trial ends: the edited end when the demo has one
+   * (ETP-6223), else its start plus the configured trial days. The access decision, the trial
+   * notices, the trial bar and HubSpot all read the end from here, so an edited end moves all of
+   * them together.
    * @param environment environment facts to evaluate
    * @param configuration configured trial duration
    * @return trial expiration instant, or null for productive environments
@@ -180,6 +233,9 @@ public final class EnvironmentAccessPolicy {
     }
     if (environment.trialStartedAt == null) {
       return null;
+    }
+    if (environment.trialEndsAt != null) {
+      return environment.trialEndsAt;
     }
     return environment.trialStartedAt.plus(configuration.trialDays, ChronoUnit.DAYS);
   }
@@ -207,6 +263,33 @@ public final class EnvironmentAccessPolicy {
   }
 
   /**
+   * Returns the instant a past-due subscription's payment grace ends: the renewal due date plus the
+   * configured renewal grace days.
+   *
+   * <p>The one definition of the grace window. {@link #evaluate} decides access on it, and every
+   * response that reports it ({@code GET /sws/go/billing/subscription} and the per-environment
+   * {@code graceEndsAt} of {@code GET /sws/go/environments}) reads it from here, so the instant a
+   * client shows and the instant access is actually cut cannot drift apart.
+   *
+   * <p>The configuration is a supplier and is read only when there is a grace window to compute:
+   * a tenant that is not past due never depends on the grace setting being readable.
+   *
+   * @param subscriptionStatus current subscription state, may be null
+   * @param renewalDueAt the stored renewal due date (the grace anchor), may be null
+   * @param configuration supplies the configured grace period; consulted only for a past-due
+   *     subscription with a renewal due date
+   * @return the grace end, or null unless the subscription is {@link SubscriptionStatus#PAST_DUE}
+   *     and has a renewal due date
+   */
+  public static Instant graceEndsAt(SubscriptionStatus subscriptionStatus, Instant renewalDueAt,
+      Supplier<Configuration> configuration) {
+    if (subscriptionStatus != SubscriptionStatus.PAST_DUE || renewalDueAt == null) {
+      return null;
+    }
+    return renewalDueAt.plus(configuration.get().renewalGraceDays, ChronoUnit.DAYS);
+  }
+
+  /**
    * Evaluates access for a member of the destination company. Membership is intentionally an
    * input independent of subscription ownership, which preserves invited-user access semantics.
    * @param environment environment facts to evaluate
@@ -228,25 +311,37 @@ public final class EnvironmentAccessPolicy {
       if (subscriptionStatus == SubscriptionStatus.CURRENT) {
         return Decision.ALLOWED;
       }
-      if (subscriptionStatus == SubscriptionStatus.PAST_DUE
-          && environment.renewalDueAt != null
-          && now.isBefore(environment.renewalDueAt.plus(configuration.renewalGraceDays,
-              ChronoUnit.DAYS))) {
+      if (isWithinGrace(subscriptionStatus, environment, now, configuration)) {
         return Decision.ALLOWED;
       }
-      Instant expiresAt = environment.trialStartedAt.plus(configuration.trialDays, ChronoUnit.DAYS);
+      Instant expiresAt = trialExpiresAt(environment, configuration);
       return now.isBefore(expiresAt) ? Decision.ALLOWED : Decision.DEMO_TRIAL_EXPIRED;
     }
     if (subscriptionStatus == SubscriptionStatus.CURRENT
         || subscriptionStatus == SubscriptionStatus.LEGACY_ENTITLEMENT) {
       return Decision.ALLOWED;
     }
-    if (subscriptionStatus == SubscriptionStatus.PAST_DUE
-        && environment.renewalDueAt != null
-        && now.isBefore(environment.renewalDueAt.plus(configuration.renewalGraceDays,
-            ChronoUnit.DAYS))) {
+    if (isWithinAccessGrant(environment, now)) {
+      return Decision.ALLOWED;
+    }
+    if (isWithinGrace(subscriptionStatus, environment, now, configuration)) {
       return Decision.ALLOWED;
     }
     return Decision.SUBSCRIPTION_REQUIRED;
+  }
+
+  /**
+   * ETP-6515 — whether an extended access still covers the environment. It only ever allows:
+   * a lapsed grant leaves the decision to the subscription, exactly as if there had been none.
+   */
+  private static boolean isWithinAccessGrant(Environment environment, Instant now) {
+    return environment.accessGrantedUntil != null && now.isBefore(environment.accessGrantedUntil);
+  }
+
+  private static boolean isWithinGrace(SubscriptionStatus subscriptionStatus,
+      Environment environment, Instant now, Configuration configuration) {
+    Instant graceEndsAt = graceEndsAt(subscriptionStatus, environment.renewalDueAt,
+        () -> configuration);
+    return graceEndsAt != null && now.isBefore(graceEndsAt);
   }
 }

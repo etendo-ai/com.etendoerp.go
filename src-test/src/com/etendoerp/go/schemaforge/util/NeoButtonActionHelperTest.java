@@ -20,15 +20,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -64,6 +68,7 @@ import org.openbravo.model.ad.ui.Tab;
 import com.etendoerp.go.schemaforge.NeoProcessService;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoServlet;
@@ -73,6 +78,8 @@ import com.etendoerp.go.schemaforge.data.SFField;
 
 /**
  * Unit tests for {@link NeoButtonActionHelper}.
+ *
+ * @covers com.etendoerp.go.schemaforge.util.NeoButtonActionHelper
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -683,6 +690,55 @@ class NeoButtonActionHelperTest {
     }
 
     @Test
+    @DisplayName("ETP-5684: refusalForButtonProcess answers 403 when the role cannot run the button process")
+    void refusalForButtonProcessDeniesWithoutProcessAccess() throws Exception {
+      SFEntity entity = mock(SFEntity.class);
+      doReturn("entity1").when(entity).getId();
+      Process classicProc = mock(Process.class);
+      doReturn("cproc1").when(classicProc).getId();
+      Column btnColumn = createButtonColumn("DocAction", classicProc, null);
+      setupFieldCriteria(new ArrayList<>(List.of(createMockField(btnColumn, "documentAction"))));
+      accessHelperMock.when(() -> NeoAccessHelper.hasProcessAccess("cproc1")).thenReturn(false);
+
+      NeoResponse response = NeoButtonActionHelper.refusalForButtonProcess(entity, "DocAction");
+
+      assertEquals(HttpServletResponse.SC_FORBIDDEN, response.getHttpStatus());
+    }
+
+    @Test
+    @DisplayName("ETP-5684: refusalForButtonProcess lets the role through with access, and fails closed without a button")
+    void refusalForButtonProcessAllowsWithAccessFailsClosedWithoutButton() throws Exception {
+      SFEntity entity = mock(SFEntity.class);
+      doReturn("entity1").when(entity).getId();
+      org.openbravo.client.application.Process obuiProc = mock(
+          org.openbravo.client.application.Process.class);
+      doReturn("proc1").when(obuiProc).getId();
+      Column btnColumn = createButtonColumn("Processed", null, obuiProc);
+      setupFieldCriteria(new ArrayList<>(List.of(createMockField(btnColumn, "processed"))));
+      accessHelperMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess("proc1")).thenReturn(true);
+
+      assertNull(NeoButtonActionHelper.refusalForButtonProcess(entity, "Processed"));
+      assertEquals(HttpServletResponse.SC_NOT_FOUND,
+          NeoButtonActionHelper.refusalForButtonProcess(entity, "NoSuchButton").getHttpStatus());
+      assertEquals(HttpServletResponse.SC_NOT_FOUND,
+          NeoButtonActionHelper.refusalForButtonProcess(null, "Processed").getHttpStatus());
+    }
+
+    @Test
+    @DisplayName("ETP-5684: refusalForButtonProcess fails closed on a button with no process")
+    void refusalForButtonProcessFailsClosedWithoutProcess() throws Exception {
+      SFEntity entity = mock(SFEntity.class);
+      doReturn("entity1").when(entity).getId();
+      Column btnColumn = createButtonColumn("DocAction", null, null);
+      setupFieldCriteria(new ArrayList<>(List.of(createMockField(btnColumn, "documentAction"))));
+      accessHelperMock.when(() -> NeoAccessHelper.resolveFallbackObuiappProcess(btnColumn))
+          .thenReturn(null);
+
+      assertEquals(HttpServletResponse.SC_BAD_REQUEST,
+          NeoButtonActionHelper.refusalForButtonProcess(entity, "DocAction").getHttpStatus());
+    }
+
+    @Test
     @DisplayName("should return 403 when Classic process access denied")
     void shouldReturn403WhenClassicAccessDenied() throws Exception {
       SFEntity entity = mock(SFEntity.class);
@@ -821,6 +877,19 @@ class NeoButtonActionHelperTest {
     }
 
     @Test
+    @DisplayName("ETP-5812: findButtonField answers the field whose column findButtonColumn returns")
+    void findButtonFieldReturnsTheMatchedField() {
+      Column column = mock(Column.class);
+      when(column.getDBColumnName()).thenReturn("Processing");
+      SFField field = createMockField(column, "processNow");
+      setupFieldCriteria(new ArrayList<>(List.of(createMockField(null, "nullField"), field)));
+
+      assertSame(field, NeoButtonActionHelper.findButtonField("entity1", "processNow"));
+      assertSame(field, NeoButtonActionHelper.findButtonField("entity1", "Processing"));
+      assertNull(NeoButtonActionHelper.findButtonField("entity1", "nonExistent"));
+    }
+
+    @Test
     @DisplayName("should return null when no match found")
     void shouldReturnNullWhenNotFound() {
       Column column = mock(Column.class);
@@ -864,6 +933,45 @@ class NeoButtonActionHelperTest {
 
       assertNotNull(result);
       assertEquals("Processing", result.getDBColumnName());
+    }
+
+    /** A button column of C_Order whose DAL property differs from its pushed qualifier. */
+    private Column orderButton(String dbName, String property) {
+      Column column = mock(Column.class);
+      when(column.getDBColumnName()).thenReturn(dbName);
+      org.openbravo.model.ad.domain.Reference button = mock(org.openbravo.model.ad.domain.Reference.class);
+      when(button.getId()).thenReturn("28");
+      when(column.getReference()).thenReturn(button);
+      Table orderTable = mock(Table.class);
+      when(orderTable.getDBTableName()).thenReturn("C_Order");
+      when(column.getTable()).thenReturn(orderTable);
+      Entity orderEntity = mock(Entity.class);
+      org.openbravo.base.model.Property prop = mock(org.openbravo.base.model.Property.class);
+      when(prop.getName()).thenReturn(property);
+      when(orderEntity.getPropertyByColumnName(dbName)).thenReturn(prop);
+      when(ModelProvider.getInstance().getEntityByTableName("C_Order")).thenReturn(orderEntity);
+      return column;
+    }
+
+    @Test
+    @DisplayName("ETP-5669: should match a button by its DAL property when the qualifier differs")
+    void shouldMatchButtonByDalProperty() {
+      Column column = orderButton("RM_CreateInvoice", "createInvoice");
+      setupFieldCriteria(new ArrayList<>(List.of(createMockField(column, "rMCreateInvoice"))));
+
+      assertEquals(column, NeoButtonActionHelper.findButtonColumn("entity1", "createInvoice"));
+    }
+
+    @Test
+    @DisplayName("ETP-5669: a DAL property match never shadows an exact DB column match")
+    void exactMatchWinsOverDalProperty() {
+      Column byProperty = orderButton("RM_CreateInvoice", "Processing");
+      Column exact = mock(Column.class);
+      when(exact.getDBColumnName()).thenReturn("Processing");
+      setupFieldCriteria(new ArrayList<>(List.of(createMockField(byProperty, "rMCreateInvoice"),
+          createMockField(exact, "processNow"))));
+
+      assertEquals(exact, NeoButtonActionHelper.findButtonColumn("entity1", "Processing"));
     }
   }
 
@@ -917,6 +1025,7 @@ class NeoButtonActionHelperTest {
     private static final String BANK_STATEMENT_TABLE = "FIN_BankStatement";
     private static final String DERIVED_KEY = "FIN_BankStatement_ID";
     private static final String REAL_KEY = "FIN_Bankstatement_ID";
+    private static final String TABLE_ID = "table-1";
 
     private JSONObject invoke() throws Exception {
       Method method = NeoButtonActionHelper.class.getDeclaredMethod("addTabParamsCore",
@@ -932,6 +1041,8 @@ class NeoButtonActionHelperTest {
       doReturn(TAB_ID).when(tab).getId();
       when(tab.getTable()).thenReturn(table);
       when(table.getDBTableName()).thenReturn(dbTableName);
+      doReturn(TABLE_ID).when(table).getId();
+      when(dal.get(Table.class, TABLE_ID)).thenReturn(table);
       when(table.getADColumnList()).thenReturn(columns);
     }
 
@@ -993,6 +1104,21 @@ class NeoButtonActionHelperTest {
     }
 
     @Test
+    @DisplayName("ETP-5684: reads the key from the table re-read by id, not the detached one")
+    void testReadsTheKeyColumnFromTheReloadedTable() throws Exception {
+      givenKeyColumn(REAL_KEY);
+      givenTable(BANK_STATEMENT_TABLE, null);
+      Table reloaded = mock(Table.class);
+      when(reloaded.getADColumnList()).thenReturn(List.of(keyColumn));
+      when(dal.get(Table.class, TABLE_ID)).thenReturn(reloaded);
+
+      JSONObject params = invoke();
+
+      assertEquals(RECORD_ID, params.getString(REAL_KEY));
+      verify(table, never()).getADColumnList();
+    }
+
+    @Test
     void testTreatsANullKeyFlagAsNotKey() throws Exception {
       when(keyColumn.isKeyColumn()).thenReturn(null);
       when(keyColumn.getDBColumnName()).thenReturn(REAL_KEY);
@@ -1021,6 +1147,63 @@ class NeoButtonActionHelperTest {
       when(tabEntity.getADTab()).thenReturn(null);
 
       assertEquals(0, invoke().length());
+    }
+  }
+
+  /**
+   * ETP-5811 contract: the same case table that pins schema_forge_core's toPropertyName
+   * (cli/test/fixtures/property-name-contract.json there; vendored here) is run through
+   * propertyNameOf. The expected names are real DAL property names. This harness has no
+   * booted DAL model, so the Entity/Property are mocked and the test only pins the lookup
+   * path (DBTableName + DBColumnName -> Property#getName, never derived from the AD Name);
+   * the DAL-derived expected values are what the JS test enforces on the other half.
+   */
+  @Nested
+  @DisplayName("propertyNameOf contract (ETP-5811)")
+  class PropertyNameContract {
+
+    private static final String FIXTURE = "property-name-contract.json";
+
+    private JSONObject fixture() throws Exception {
+      try (InputStream in = NeoButtonActionHelperTest.class.getResourceAsStream(FIXTURE)) {
+        assertNotNull(in, "vendored fixture missing: " + FIXTURE);
+        return new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+      }
+    }
+
+    @Test
+    void testFixtureNamesItsSource() throws Exception {
+      JSONObject source = fixture().getJSONObject("_source");
+
+      assertEquals("schema_forge_core/cli/test/fixtures/property-name-contract.json",
+          source.getString("file"));
+      assertTrue(source.getString("vendoredFrom").startsWith("schema_forge_core @ "));
+    }
+
+    @Test
+    void testPropertyNameOfReturnsTheDalNameForEveryCase() throws Exception {
+      JSONArray cases = fixture().getJSONArray("cases");
+      assertTrue(cases.length() > 0);
+      for (int i = 0; i < cases.length(); i++) {
+        JSONObject c = cases.getJSONObject(i);
+        String tableName = c.getString("table");
+        String columnName = c.getString("columnName");
+
+        Entity dalEntity = mock(Entity.class);
+        Property property = mock(Property.class);
+        when(property.getName()).thenReturn(c.getString("expected"));
+        when(ModelProvider.getInstance().getEntityByTableName(tableName)).thenReturn(dalEntity);
+        when(dalEntity.getPropertyByColumnName(columnName)).thenReturn(property);
+        Table adTable = mock(Table.class);
+        when(adTable.getDBTableName()).thenReturn(tableName);
+        Column column = mock(Column.class);
+        when(column.getTable()).thenReturn(adTable);
+        when(column.getDBColumnName()).thenReturn(columnName);
+
+        // ModelProvider is already statically mocked by the outer setUp.
+        assertEquals(c.getString("expected"), NeoButtonActionHelper.propertyNameOf(column),
+            tableName + "." + columnName);
+      }
     }
   }
 }

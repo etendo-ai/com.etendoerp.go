@@ -66,15 +66,20 @@ public class CloneInvoiceLinePriceHookTest {
     assertTrue(!hook.shouldCopyChildren(false));
   }
 
+  /**
+   * preCopy() (shared by the invoice and order line hooks through CloneLinePriceHook) must hand
+   * back what the core hook prepared, not the untouched original.
+   */
   @Test
-  public void testPreCopyDelegatesToCoreHook() throws Exception {
+  public void testPreCopyReturnsWhatTheCoreHookPrepared() throws Exception {
     CloneRecordHook delegate = mock(CloneRecordHook.class);
     BaseOBObject original = mock(BaseOBObject.class);
-    when(delegate.preCopy(original)).thenReturn(original);
+    BaseOBObject prepared = mock(BaseOBObject.class);
+    when(delegate.preCopy(original)).thenReturn(prepared);
 
     CloneInvoiceLinePriceHook hook = new CloneInvoiceLinePriceHook(delegate);
 
-    assertSame(original, hook.preCopy(original));
+    assertSame(prepared, hook.preCopy(original));
   }
 
   // ── postCopy() — single line ────────────────────────────────────────────────
@@ -152,5 +157,31 @@ public class CloneInvoiceLinePriceHookTest {
 
     verify(clonedLine1).setListPrice(new BigDecimal("30.00"));
     verify(clonedLine2).setListPrice(new BigDecimal("15.50"));
+  }
+
+  /**
+   * The copy is a fresh record: it must not point at the invoice it corrects (SII) nor at the
+   * source invoice line a credit/rectification line was derived from.
+   */
+  @Test
+  public void testPostCopyClearsLinksToOtherDocuments() throws Exception {
+    CloneRecordHook delegate = mock(CloneRecordHook.class);
+    Invoice original = mock(Invoice.class);
+    Invoice placeholder = mock(Invoice.class);
+    Invoice clone = mock(Invoice.class);
+    when(original.getInvoiceLineList()).thenReturn(new ArrayList<InvoiceLine>());
+    InvoiceLine clonedLine = mock(InvoiceLine.class);
+    List<InvoiceLine> cloneLines = new ArrayList<>();
+    cloneLines.add(clonedLine);
+    when(clone.getInvoiceLineList()).thenReturn(cloneLines);
+    when(delegate.postCopy(original, placeholder)).thenReturn(clone);
+
+    new CloneInvoiceLinePriceHook(delegate).postCopy(original, placeholder);
+
+    verify(clone).setAeatsiiInvoice(null);
+    verify(clone).setSalesOrder(null);
+    verify(clonedLine).setETGOSourceInvoiceLine(null);
+    verify(clonedLine).setSalesOrderLine(null);
+    verify(clonedLine).setGoodsShipmentLine(null);
   }
 }

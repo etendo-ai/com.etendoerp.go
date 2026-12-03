@@ -19,7 +19,9 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
@@ -42,6 +44,7 @@ import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.smf.jobs.hooks.CloneRecordHook;
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 /**
  * Unit tests for {@link NeoCloneRecordHandler}.
@@ -54,6 +57,9 @@ import com.smf.jobs.hooks.CloneRecordHook;
  *   <li>Happy path: DalUtil copy fallback when no hook registered → 201.</li>
  *   <li>Error handling: OBException → 400, RuntimeException → 500.</li>
  * </ul>
+ *
+ * @covers com.etendoerp.go.schemaforge.NeoCloneRecordHandler
+ * @covers com.etendoerp.go.schemaforge.NeoQuotaCreateCheck
  */
 public class NeoCloneRecordHandlerTest {
 
@@ -252,8 +258,79 @@ public class NeoCloneRecordHandlerTest {
     }
   }
 
+  /**
+   * ETP-5051 — the clone (and whatever a hook copied with it) is checked against the plan quotas
+   * before the answer: at a {@code block} limit the action answers 403 {@code QUOTA_EXCEEDED} and
+   * the clone is rolled back.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void handle_cloneOverABlockQuota_answers403AndRollsBack() throws Exception {
+    Tab tab = mock(Tab.class);
+    Table table = mock(Table.class);
+    when(tab.getTable()).thenReturn(table);
+    when(table.getDBTableName()).thenReturn("M_InOut");
+    Instance<CloneRecordHook> cloneHooks = mock(Instance.class);
+    Instance<CloneRecordHook> emptyHooks = mock(Instance.class);
+    when(cloneHooks.select(any(ComponentProvider.Selector.class))).thenReturn(emptyHooks);
+    when(emptyHooks.iterator()).thenReturn(java.util.Collections.emptyIterator());
+    NeoCloneRecordHandler handler = handlerWithMockedHooks(cloneHooks);
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION)
+        .fieldName(ACTION)
+        .recordId("src-id")
+        .adTab(tab)
+        .build();
+
+    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<ModelProvider> mpMock = Mockito.mockStatic(ModelProvider.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<DalUtil> dalUtilMock = Mockito.mockStatic(DalUtil.class);
+         MockedStatic<NeoQuotaCreateCheck> quota = QuotaRefusalTestSupport.everyCreateRefused()) {
+      ctxMock.when(() -> OBContext.setAdminMode(anyBoolean())).thenAnswer(i -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+      Entity entity = mock(Entity.class);
+      when(entity.getMappingClass()).thenReturn((Class) BaseOBObject.class);
+      when(entity.getName()).thenReturn("ShipmentInOut");
+      ModelProvider mp = mock(ModelProvider.class);
+      mpMock.when(ModelProvider::getInstance).thenReturn(mp);
+      when(mp.getEntityByTableName("M_InOut")).thenReturn(entity);
+      BaseOBObject source = mock(BaseOBObject.class);
+      BaseOBObject clone = mock(BaseOBObject.class);
+      when(clone.getId()).thenReturn("clone-id");
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(BaseOBObject.class, "src-id")).thenReturn(source);
+      dalUtilMock.when(() -> DalUtil.copy(source, false)).thenReturn(clone);
+
+      NeoResponse r = handler.handle(ctx);
+
+      QuotaRefusalTestSupport.assertQuotaExceeded(r);
+      quota.verify(() -> NeoQuotaCreateCheck.requireAllowedDocument(clone));
+      Mockito.verify(dal).rollbackAndClose();
+      Mockito.verify(dal, Mockito.never()).commitAndClose();
+    }
+  }
+
   @Test
   public void afterHandle_alwaysReturnsNull() {
     assertNull(new NeoCloneRecordHandler().afterHandle(NeoContext.builder().httpMethod("GET").build()));
+  }
+
+  @Test
+  public void contract_isGenericPostWithoutParameters() {
+    NeoActionContract c = NeoCloneRecordHandler.CONTRACT;
+
+    assertEquals(ACTION, c.getName());
+    assertEquals("POST", c.getHttpMethod());
+    assertTrue(c.getParams().isEmpty());
+    assertTrue(c.getDescription().contains("NEW DRAFT"));
+    assertTrue(c.getDescription().contains("new document number"));
+    // Shared by every spec that routes to the handler: it must name none of them.
+    for (String spec : new String[] {"purchase-order", "sales-order", "goods-receipt",
+        "purchase-invoice", "sales-invoice", "shipment"}) {
+      assertFalse(spec, c.getDescription().contains(spec));
+    }
   }
 }

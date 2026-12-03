@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -24,8 +25,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
-import javax.inject.Named;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
@@ -41,7 +42,6 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.geography.Country;
-import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 import org.openbravo.model.financialmgmt.payment.FIN_FinaccTransaction;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
@@ -54,9 +54,8 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * (ETP-4239, converting the former report-style spec from ETP-4096).
  *
  * <p>It is registered against the {@code account} header entity of the
- * {@code financial-account} spec via {@code ETGO_SF_ENTITY.Java_Qualifier =
- * "financialAccountHeaderHandler"}, so it runs as a pre/post hook around the
- * generic CRUD persistence — the same way {@code SalesInvoiceHeaderHandler}
+ * {@code financial-account} spec (see the binding paragraph below), so it runs as a pre/post hook
+ * around the generic CRUD persistence — the same way {@code SalesInvoiceHeaderHandler}
  * does. Both the HTTP CRUD path ({@code NeoCrudHandler.handleWithHooks}) and the
  * MCP write path ({@code McpToolRouter}) invoke {@link #handle(NeoContext)}.
  *
@@ -87,13 +86,18 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * semantics still exist but moved onto the update path: a {@code PATCH
  * {"active": false}} runs the same open-reconciliations guard the old DELETE-based
  * archive used to run (see {@link #validateAndEnrichUpdate}).
+ *
+ * <p><b>Binding.</b> {@link NeoExtension} only (ETP-5588): the ETGO_SF_ENTITY row carries no
+ * {@code Java_Qualifier} and the class no {@code @Named}. Every surface — REST single and batch,
+ * MCP, callout, actions, field filter — reaches it through the annotation. See
+ * {@code neo-headless.md} §5.3.a.
  */
-@Named("financialAccountHeaderHandler")
+@NeoExtension(spec = "financial-account", entity = "account")
 public class FinancialAccountHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(FinancialAccountHandler.class);
 
-  private static final String SPEC = "financial-account";
+  static final String SPEC = "financial-account";
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
   private static final String METHOD_PUT = "PUT";
@@ -101,19 +105,27 @@ public class FinancialAccountHandler implements NeoHandler {
   private static final String METHOD_DELETE = "DELETE";
 
   private static final String FIELD_NAME = "name";
-  private static final String FIELD_CURRENCY = "currency";
+  static final String FIELD_CURRENCY = "currency";
   /** Package-private (not private) so {@link FinancialAccountCountrySupport}'s
    *  {@code rawEffectiveType}/{@code effectiveIban} resolvers read the same body keys this class
    *  writes, instead of re-declaring the literals on their side. */
   static final String FIELD_TYPE = "type";
   static final String FIELD_IBAN = "iBAN";
   private static final String FIELD_SWIFT_CODE = "swiftCode";
-  private static final String FIELD_COUNTRY = "country";
-  /** ETP-5473. Fixed English literals on purpose: the SPA translates them by exact match through
-   *  {@code tools/app-shell/src/lib/backendErrors.js} ({@code BACKEND_ERROR_MAP}), so the wording
-   *  is a wire contract — rewording any of them silently un-translates the toast. */
-  private static final String MSG_COUNTRY_REQUIRED = "Country is required";
-  private static final String MSG_INVALID_COUNTRY = "Invalid country";
+  static final String FIELD_COUNTRY = "country";
+  /** ETP-5473 country refusals: {@code AD_MESSAGE} values of this module, answered in the request
+   *  language through {@link NeoMessageText} (English base text {@code "Country is required"} /
+   *  {@code "Invalid country"}, Spanish in {@code messages/neo_hints_es.properties}) and published
+   *  in {@code error.messageKeys}. REST and MCP callers read the translated text; the SPA maps the
+   *  key ({@code backendErrors.js BACKEND_ERROR_KEY_MAP}), so the prose is no longer a wire
+   *  contract. Package-private for the tests.
+   *  <p>{@link #MSG_INVALID_COUNTRY} is a defensive fallback only: an unresolvable country id is
+   *  refused first by the ETP-5785 write preflight ({@code NeoWritePreflight} /
+   *  {@code NeoReferenceOwnership}, {@code unknown_reference}) or, for a non-id value on MCP, by
+   *  {@code McpFkResolver} ({@code not_found}); it reaches this handler only when that preflight
+   *  fails open (no session, no AD tab). Those shared refusals stay in English for now. */
+  static final String MSG_COUNTRY_REQUIRED = "ETGO_FinAccCountryRequired";
+  static final String MSG_INVALID_COUNTRY = "ETGO_FinAccInvalidCountry";
   private static final String FIELD_MATCHING_ALGORITHM = "matchingAlgorithm";
   /** Computed flag (ETP-4530): {@code true} when the account has at least one active
    *  {@link FIN_FinaccTransaction}. Injected into every GET row so the frontend can lock the
@@ -153,6 +165,9 @@ public class FinancialAccountHandler implements NeoHandler {
   private static final String FIELD_LAST_SYNC_DATE = "lastSyncDate";
   /** Soft-disconnected but still linked to Salt Edge — drives the "Reconectar" action. */
   private static final String FIELD_BANK_RECONNECTABLE = "bankReconnectable";
+  /** Still connected, but the active connection stopped refreshing (ETP-5089) — drives the stale
+   *  warning and the "Reconectar" action on a connected account. Not the same as reconnectable. */
+  private static final String FIELD_BANK_CONNECTION_STALE = "bankConnectionStale";
   /** {@code PSD2_Provider.Logo_Url} of the connected provider; blank when there is none. Also the
    *  transient create-body key (ETP-5521) carrying the logo of the Salt Edge provider picked in the
    *  offline bank picker — see {@link FinancialAccountProviderEnricher}. */
@@ -193,11 +208,15 @@ public class FinancialAccountHandler implements NeoHandler {
    *  the new defaults keys, since {@code afterHandle}'s DEFAULTS branch has no entity guard). */
   private static final String ENTITY_ACCOUNT = "account";
   private static final String KEY_DEFAULTS = "defaults";
-  private static final String SUFFIX_IDENTIFIER = "$_identifier";
+  static final String SUFFIX_IDENTIFIER = "$_identifier";
   /** The &le;45-country IBAN-metadata catalog (ETP-4896), attached as a sibling of {@code
    *  defaults} on the {@code account} entity's defaults response — see
    *  {@link FinancialAccountCountrySupport#buildIbanRules}. */
   private static final String FIELD_COUNTRY_IBAN_RULES = "countryIbanRules";
+
+  /** Context attribute set by the update pre-hook when the update takes a Bank account away
+   *  from Bank (ETP-6148); read by the post-hook. */
+  static final String ATTR_LEAVING_BANK = "financialAccount.leavingBank";
 
   static final String TYPE_BANK = "B";
   private static final String TYPE_CASH = "C";
@@ -227,15 +246,43 @@ public class FinancialAccountHandler implements NeoHandler {
   FinancialAccountTransferActions transferActions = new FinancialAccountTransferActions();
 
   /**
-   * The movement and funds-transfer actions of the account, declared for agents (ETP-5558): the
-   * SPA runs them through {@code financial-account-transactions}, a spec the MCP does not serve.
+   * The account's bank connection (disconnect, ETP-5804; sync and sync status, ETP-6154) as
+   * declared actions. Swappable like the above, so unit tests can run it over a stubbed bank
+   * connection endpoint.
+   */
+  FinancialAccountBankConnectionActions bankConnectionActions =
+      new FinancialAccountBankConnectionActions();
+
+  /**
+   * The SEPA remittance provisioning of a new Bank account (ETP-6148). Package-visible and
+   * non-final so unit tests can swap in one with its DAL and flag seams stubbed.
+   */
+  FinancialAccountRemittanceSupport remittanceSupport = new FinancialAccountRemittanceSupport();
+
+  /**
+   * The movement, funds-transfer and bank connection actions of the account, declared for
+   * agents (ETP-5558, ETP-5804, ETP-6154): the SPA runs them through
+   * {@code financial-account-transactions} and {@code financial-account-bank-connection}, specs
+   * the MCP does not serve.
    */
   @Override
   public Map<String, NeoActionContract> actionContracts() {
     Map<String, NeoActionContract> contracts =
         new LinkedHashMap<>(FinancialAccountMovementActions.actionContracts());
     contracts.putAll(FinancialAccountTransferActions.actionContracts());
+    contracts.putAll(FinancialAccountBankConnectionActions.actionContracts());
     return contracts;
+  }
+
+  /**
+   * ETP-5473: {@code country} is refused when missing on create ({@link #validateBodyCountry}),
+   * although AD does not mark the column mandatory and the DEFAULTS post-hook suggests the
+   * organization's country. Declared so {@code etendo_schema} advertises it as required instead of
+   * {@code serverDefaulted}.
+   */
+  @Override
+  public Set<String> callerRequiredCreateFields() {
+    return Set.of(FIELD_COUNTRY);
   }
 
   @Override
@@ -243,15 +290,9 @@ public class FinancialAccountHandler implements NeoHandler {
     if (!SPEC.equals(context.getSpecName())) {
       return null;
     }
-    if (ENTITY_ACCOUNT.equals(context.getEntityName())) {
-      NeoResponse movement = movementActions.handle(context);
-      if (movement != null) {
-        return movement;
-      }
-      NeoResponse transfer = transferActions.handle(context);
-      if (transfer != null) {
-        return transfer;
-      }
+    NeoResponse accountAction = accountAction(context);
+    if (accountAction != null) {
+      return accountAction;
     }
     if (!NeoEndpointTypes.isCrud(context)) {
       // Button actions, callouts, display logic and selectors are not account writes: let the
@@ -265,7 +306,12 @@ public class FinancialAccountHandler implements NeoHandler {
         return validateAndEnrichCreate(context.getRequestBody());
       }
       if (METHOD_PUT.equals(method) || METHOD_PATCH.equals(method)) {
-        return validateAndEnrichUpdate(context.getRecordId(), context.getRequestBody());
+        NeoResponse refusal =
+            validateAndEnrichUpdate(context.getRecordId(), context.getRequestBody());
+        if (refusal == null) {
+          remittanceSupport.markLeavingBank(this, context);
+        }
+        return refusal;
       }
       if (METHOD_DELETE.equals(method)) {
         return deleteAccount(context.getRecordId());
@@ -293,6 +339,71 @@ public class FinancialAccountHandler implements NeoHandler {
   // ---------------------------------------------------------------------------
 
   /**
+   * The account's own declared actions (movements, funds transfers, bank connection), tried in
+   * that order; {@code null} when the request is none of them or is not on the {@code account}
+   * entity.
+   */
+  private NeoResponse accountAction(NeoContext context) {
+    if (!ENTITY_ACCOUNT.equals(context.getEntityName())) {
+      return null;
+    }
+    List<Function<NeoContext, NeoResponse>> chain = List.of(movementActions::handle,
+        transferActions::handle, bankConnectionActions::handle);
+    for (Function<NeoContext, NeoResponse> actions : chain) {
+      NeoResponse answer = actions.apply(context);
+      if (answer != null) {
+        return answer;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ETP-5805. When a PUT/PATCH sets {@code pSD2ImportFromDate} beyond the bank's history, the save
+   * stands and the response gains a non-blocking warning in the {@code messages} envelope
+   * (ETP-5703). Gated on the field being in the request, so the SPA's generic form (which never
+   * sends it) is untouched. Best-effort: never breaks the save.
+   */
+  private void addImportFromAdvisory(NeoContext context) {
+    // Cheap gating first, so the normal SPA save (no such field) never touches the admin-mode stack.
+    JSONObject request = context.getRequestBody();
+    NeoResponse prev = context.getPreviousResult();
+    if (request == null || !request.has("pSD2ImportFromDate") || prev == null
+        || prev.getBody() == null || StringUtils.isBlank(context.getRecordId())) {
+      return;
+    }
+    // The post-hook also runs on a failed write (previousResult is then the error response): a
+    // save that did not happen gets no advisory.
+    if (prev.getHttpStatus() < 200 || prev.getHttpStatus() >= 300) {
+      return;
+    }
+    LocalDate importFromDay = FinancialAccountSupport.requestedCalendarDay(
+        request.optString("pSD2ImportFromDate", null));
+    if (importFromDay == null) {
+      return;
+    }
+    enterAdminMode();
+    try {
+      FIN_FinancialAccount account = loadAccount(context.getRecordId());
+      if (account == null) {
+        return;
+      }
+      FinancialAccountBankConnectionSupport.FetchIntervalExceeded exceeded =
+          FinancialAccountBankConnectionSupport.findImportFromBeyondFetchInterval(account,
+              importFromDay, LocalDate.now());
+      if (exceeded != null) {
+        NeoHints.addMessage(prev.getBody(), context.isMcpOrigin(), NeoHints.TYPE_WARNING,
+            FinancialAccountBankConnectionSupport.fetchIntervalExceededText(exceeded,
+                com.etendoerp.go.schemaforge.util.NeoLanguage.currentCode()));
+      }
+    } catch (Exception e) {
+      log.error("financial-account afterHandle: failed to evaluate the import-from advisory", e);
+    } finally {
+      exitAdminMode();
+    }
+  }
+
+  /**
    * After the generic CRUD persists a new financial account, link the default
    * payment methods that correspond to its type via
    * {@link FinancialAccountSupport#assignDefaultPaymentMethods}, so a Cash/Bank/Card
@@ -310,6 +421,15 @@ public class FinancialAccountHandler implements NeoHandler {
     }
     if (METHOD_GET.equals(context.getHttpMethod()) && NeoEndpointType.CRUD.equals(context.getEndpointType())) {
       return injectHasTransactions(context);
+    }
+    if (FinancialAccountSupport.isUpdateMethod(context.getHttpMethod())
+        && NeoEndpointType.CRUD.equals(context.getEndpointType())) {
+      if (!ENTITY_ACCOUNT.equals(context.getEntityName())) {
+        return null;
+      }
+      addImportFromAdvisory(context);
+      remittanceSupport.deactivateLinksAfterUpdate(this, context);
+      return null;
     }
     if (!METHOD_POST.equals(context.getHttpMethod()) || !NeoEndpointTypes.isCrud(context)) {
       // ETP-5468: a POST to a sub-endpoint (button action, callout) did not create an account,
@@ -334,6 +454,11 @@ public class FinancialAccountHandler implements NeoHandler {
     } finally {
       exitAdminMode();
     }
+    // Inline, NOT in provisionNewAccount: that seam holds what EVERY new account receives (default
+    // payment methods, accounting defaults), best-effort. The remittance links apply to Bank
+    // accounts only, while the sepa-remittances flag is on, and their client setup already ran in
+    // the pre-hook (validateAndEnrichCreate), in the account's own transaction.
+    remittanceSupport.linkAfterCreate(this, context, extractCreatedId(context));
     // Keep the original CRUD response untouched.
     return null;
   }
@@ -363,9 +488,9 @@ public class FinancialAccountHandler implements NeoHandler {
         defaults = new JSONObject();
         body.put(KEY_DEFAULTS, defaults);
       }
-      applyClientCurrencyDefault(defaults);
+      FinancialAccountSupport.applyClientCurrencyDefault(defaults);
       if (ENTITY_ACCOUNT.equals(context.getEntityName())) {
-        applyOrgCountryDefault(defaults);
+        FinancialAccountSupport.applyOrgCountryDefault(defaults, resolveOrgCountry());
         body.put(FIELD_COUNTRY_IBAN_RULES, FinancialAccountCountrySupport.buildIbanRules());
       }
       return NeoResponse.ok(body);
@@ -375,54 +500,6 @@ public class FinancialAccountHandler implements NeoHandler {
     } finally {
       exitAdminMode();
     }
-  }
-
-  /**
-   * Overwrites {@code defaults.currency} with the client's accounting-schema currency (e.g. EUR
-   * for GOClient). Verbatim behavior moved out of the former {@code injectClientCurrencyDefault}.
-   *
-   * <p>The {@code C_Currency_ID} column has no AD default-value expression, so
-   * {@code NeoDefaultsService}'s generic fallback ({@code resolveFirstComboOption}) picks
-   * whichever active currency sorts first alphabetically (AED) — a real, non-null value, so it
-   * is never left blank for the New Account Wizard to fill in itself. That column is shared by
-   * many core windows, so fixing this dictionary-wide would risk unrelated side effects; scoping
-   * the fix to this handler's post-hook only affects the financial-account spec's own defaults.
-   */
-  private void applyClientCurrencyDefault(JSONObject defaults) throws JSONException {
-    OBCriteria<AcctSchema> crit = OBDal.getInstance().createCriteria(AcctSchema.class);
-    crit.add(Restrictions.eq(AcctSchema.PROPERTY_CLIENT + ".id",
-        OBContext.getOBContext().getCurrentClient().getId()));
-    crit.add(Restrictions.eq(AcctSchema.PROPERTY_ACTIVE, true));
-    crit.setMaxResults(1);
-    AcctSchema schema = (AcctSchema) crit.uniqueResult();
-    Currency clientCurrency = schema != null ? schema.getCurrency() : null;
-    if (clientCurrency == null) {
-      return;
-    }
-    defaults.put(FIELD_CURRENCY, clientCurrency.getId());
-    defaults.put(FIELD_CURRENCY + SUFFIX_IDENTIFIER, clientCurrency.getISOCode());
-  }
-
-  /**
-   * Sets {@code defaults.country} to the active organization's country (ETP-4896 requirement 1),
-   * mirroring the {@code currency} / {@code currency$_identifier} pair above so the frontend's
-   * defaults consumer needs no new shape. Never emits the AD-seeded {@code ISDEFAULT='Y'} country
-   * (United States, no IBAN metadata): {@link #resolveOrgCountry} only returns a usable value or
-   * {@code null}, and {@code null} here means the key is simply omitted rather than written as a
-   * plausible-but-wrong default.
-   */
-  private void applyOrgCountryDefault(JSONObject defaults) throws JSONException {
-    Country orgCountry = resolveOrgCountry();
-    if (orgCountry == null) {
-      return;
-    }
-    defaults.put(FIELD_COUNTRY, orgCountry.getId());
-    // ETP-5579: getIdentifier(), NOT getName() — same reason as ETP-5022 in
-    // ContactsLocationAddressHandler. getName() is the plain Hibernate getter and never consults
-    // C_Country_Trl ("Spain" for an es_ES user); getIdentifier() resolves the translation in the
-    // OBContext language. Country's identifier is the single Name column, so only the language
-    // of the text changes.
-    defaults.put(FIELD_COUNTRY + SUFFIX_IDENTIFIER, orgCountry.getIdentifier());
   }
 
   /**
@@ -542,6 +619,7 @@ public class FinancialAccountHandler implements NeoHandler {
         ? FinancialAccountBankConnectionSupport.formatInstant(row.lastSyncDate)
         : JSONObject.NULL);
     rec.put(FIELD_BANK_RECONNECTABLE, row.bankReconnectable);
+    rec.put(FIELD_BANK_CONNECTION_STALE, row.bankConnectionStale);
     rec.put(FIELD_PROVIDER_LOGO_URL, row.providerLogoUrl);
     rec.put(FIELD_BANK_CONNECTION_PENDING, row.bankConnectionPending);
     rec.put(FIELD_CURRENCY_ISO, row.currency.iso);
@@ -655,6 +733,14 @@ public class FinancialAccountHandler implements NeoHandler {
     // so reconciliation has an algorithm to work with.
     injectDefaultMatchingAlgorithm(body);
 
+    // ETP-6148: a Bank account created with sepa-remittances on gets the remittance payment
+    // methods; ETP-6247: only when it is in euros (currencyId was validated above). The client
+    // setup runs here, last, once every validation passed, so it shares the account insert's
+    // transaction: a failure refuses the create (409 on a provisioning conflict) and leaves
+    // nothing behind. The links follow in afterHandle, which has the account's id.
+    if (remittanceSupport.appliesTo(type, currencyId)) {
+      return remittanceSupport.prepareClient();
+    }
     return null;
   }
 
@@ -662,6 +748,20 @@ public class FinancialAccountHandler implements NeoHandler {
   // Update (pre-hook: validate; country clearable unless Bank+IBAN, IBAN pair stays consistent)
   // ---------------------------------------------------------------------------
 
+  /**
+   * Pre-hook of a {@code PUT}/{@code PATCH} on an account: strips the create-only provider keys,
+   * validates the PSD2 import keys when the body touches them
+   * ({@link BankImportSettingsRules#validateImportSettingsUpdate}, ETP-6151, only with the {@code psd2-statement-import-settings} flag on), guards
+   * an archive, then checks the name, the IBAN/SWIFT lengths, the amount tolerance and the
+   * country/IBAN pair.
+   *
+   * @param id   the id of the account being updated
+   * @param body the update body, possibly {@code null} (nothing to validate)
+   * @return {@code null} to let the generic CRUD persist the body, or the 400 that rejects it
+   * @throws JSONException when the body cannot be read or rewritten
+   * @throws org.openbravo.base.exception.OBException with a business message (mapped to 400 by
+   *     {@link #handle}) when a PSD2 import key breaks the rule
+   */
   NeoResponse validateAndEnrichUpdate(String id, JSONObject body) throws JSONException {
     if (body == null) {
       return null;
@@ -669,6 +769,15 @@ public class FinancialAccountHandler implements NeoHandler {
     // The provider keys are create-only (see FinancialAccountProviderEnricher); an update never
     // re-links or re-logos the provider, so strip them before the generic CRUD sees them.
     FinancialAccountProviderEnricher.stripTransientProviderKeys(body);
+    // ETP-6151: the PSD2 import keys follow the same rule as the bank-connection actions
+    // (grouping one of 1BD/1BW/1BM/1BE; no clearing the import-from date of a connected account).
+    // Throws OBException, which handle() turns into a 400; a body without those keys is untouched.
+    // The keys are checked first: an unrelated update (a rename...) never evaluates the flag.
+    if ((body.has(FIN_FinancialAccount.PROPERTY_PSD2STATEMENTFREQUENCY)
+        || body.has(FIN_FinancialAccount.PROPERTY_PSD2IMPORTFROMDATE))
+        && Psd2ImportSettingsFlag.isEnabled()) {
+      BankImportSettingsRules.validateImportSettingsUpdate(body, () -> loadAccount(id));
+    }
     // Archive guard moved here from the old DELETE-based archive() (ETP-4871): the frontend now
     // archives via PATCH {"active": false} instead of DELETE, so the open-reconciliations check
     // that used to gate the soft-archive must gate this instead, before the generic CRUD persists
@@ -697,7 +806,11 @@ public class FinancialAccountHandler implements NeoHandler {
     if (toleranceError != null) {
       return toleranceError;
     }
-    return validateCountryAndIban(body, id);
+    NeoResponse countryError = validateCountryAndIban(body, id);
+    if (countryError != null) {
+      return countryError;
+    }
+    return remittanceSupport.validateTypeChange(this, body, id);
   }
 
   // ---------------------------------------------------------------------------
@@ -714,9 +827,12 @@ public class FinancialAccountHandler implements NeoHandler {
    * {@code EditAccountModal} on update.
    * <ul>
    *   <li><b>Create</b>, any type (Bank, Cash, Card): {@code country} is mandatory — missing,
-   *       {@code null} or blank is {@value #MSG_COUNTRY_REQUIRED}; an id that does not resolve is
-   *       {@value #MSG_INVALID_COUNTRY}.</li>
-   *   <li><b>Update</b>: a new value must resolve ({@value #MSG_INVALID_COUNTRY} otherwise). An
+   *       {@code null} or blank is {@link #MSG_COUNTRY_REQUIRED} ("Country is required"). An id
+   *       that does not resolve is normally refused before this handler runs, by the ETP-5785
+   *       write preflight ({@code unknown_reference}) or MCP's {@code McpFkResolver}
+   *       ({@code not_found}); {@link #MSG_INVALID_COUNTRY} ("Invalid country") is the defensive
+   *       fallback for when that preflight fails open.</li>
+   *   <li><b>Update</b>: a new value must resolve (same preflight, same fallback). An
    *       explicit clear ({@code null} / blank) is allowed — and normalized to JSON {@code null}
    *       so it persists as {@code NULL}, never {@code ''} — EXCEPT on a Bank account whose
    *       effective IBAN is non-blank, which the pair check below rejects. A body that does not
@@ -729,7 +845,7 @@ public class FinancialAccountHandler implements NeoHandler {
    *
    * <p>IBAN pair rule (Bank accounts only): when the effective IBAN is non-blank, the effective
    * country — the body's (including an explicit clear), else the stored account's — must exist
-   * ({@value FinancialAccountCountrySupport#MSG_IBAN_REQUIRES_COUNTRY} otherwise: clearing the country of a bank account that
+   * ({@link FinancialAccountCountrySupport#MSG_IBAN_REQUIRES_COUNTRY} otherwise: clearing the country of a bank account that
    * keeps an IBAN, or a PATCH adding an IBAN to a legacy country-less bank account) and match the
    * IBAN's prefix, length and checksum. On create the body country was already required above, so
    * that message is only reachable on update.
@@ -785,7 +901,7 @@ public class FinancialAccountHandler implements NeoHandler {
       // Update only: the country was explicitly cleared, or left untouched on a legacy row that
       // has none, while the account keeps/gets an IBAN. No derivation from the IBAN prefix
       // (ETP-5473) — the caller must send the country, as the UI does.
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
+      return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST,
           FinancialAccountCountrySupport.MSG_IBAN_REQUIRES_COUNTRY);
     }
 
@@ -801,7 +917,9 @@ public class FinancialAccountHandler implements NeoHandler {
 
   /**
    * The body-level half of the ETP-5473 country rule. Create: {@code country} must be present and
-   * non-blank. Both: a non-blank id must resolve, and is written back trimmed. Update: an explicit
+   * non-blank. Both: a non-blank id must resolve, and is written back trimmed — normally already
+   * guaranteed by the ETP-5785 write preflight, so {@link #MSG_INVALID_COUNTRY} here is a defensive
+   * fallback for when that preflight fails open. Update: an explicit
    * clear ({@code null} / blank) is normalized to JSON {@code null} so it persists as a real
    * {@code NULL} rather than {@code ''}; whether that clear is allowed at all (not on a Bank
    * account that keeps an IBAN) is decided by the pair check in {@link #validateCountryAndIban}.
@@ -811,7 +929,7 @@ public class FinancialAccountHandler implements NeoHandler {
     boolean bodyHasCountry = body.has(FIELD_COUNTRY);
     boolean cleared = FinancialAccountCountrySupport.isExplicitClear(body, FIELD_COUNTRY);
     if (isCreate && (!bodyHasCountry || cleared)) {
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, MSG_COUNTRY_REQUIRED);
+      return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_COUNTRY_REQUIRED);
     }
     if (cleared) {
       body.put(FIELD_COUNTRY, JSONObject.NULL);
@@ -822,7 +940,7 @@ public class FinancialAccountHandler implements NeoHandler {
     }
     String countryId = FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY).trim();
     if (loadCountry(countryId) == null) {
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, MSG_INVALID_COUNTRY);
+      return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_INVALID_COUNTRY);
     }
     body.put(FIELD_COUNTRY, countryId);
     return null;
@@ -960,6 +1078,11 @@ public class FinancialAccountHandler implements NeoHandler {
   Currency loadCurrency(String currencyId) {
     // tenant-ok: C_Currency is system reference data (client 0), it carries no tenant
     return OBDal.getInstance().get(Currency.class, currencyId);
+  }
+
+  /** Re-reads the account from the database, so the post-hook sees the type the update stored. */
+  void refreshAccount(FIN_FinancialAccount account) {
+    OBDal.getInstance().refresh(account);
   }
 
   FIN_FinancialAccount loadAccount(String accountId) {

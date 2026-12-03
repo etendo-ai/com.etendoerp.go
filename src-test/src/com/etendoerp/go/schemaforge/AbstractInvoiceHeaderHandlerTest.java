@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -35,6 +36,7 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.Collections;
 
 import javax.servlet.http.HttpServletResponse;
@@ -43,11 +45,14 @@ import javax.enterprise.inject.Vetoed;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.base.weld.WeldUtils;
@@ -58,6 +63,7 @@ import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.erpCommon.utility.OBError;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.ui.Process;
+import org.openbravo.model.common.businesspartner.Location;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
@@ -78,9 +84,14 @@ import org.openbravo.model.common.invoice.ReversedInvoice;
  *   <li>{@code enrichDocTypeLocked}</li>
  *   <li>{@code completeInvoiceIfNeeded} (ETP-4388 — Verifactu/ProcessInvoiceHook dispatch fix)</li>
  *   <li>{@code isStandardInvoiceDocType} (ETP-5576 — follow-up eligibility, fails closed)</li>
+ *   <li>{@code enrichLinkedOrders} (ETP-5828 — every order reached through the invoice lines)</li>
+ *   <li>{@code mirrorInvoiceDateOnUpdate} (ETP-5840 — the invoice-date callout on an API update)</li>
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.AbstractInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.InvoiceRectificationLinkSupport
+ * @covers com.etendoerp.go.schemaforge.DocumentRateGuards
+ * @covers com.etendoerp.go.schemaforge.InvoiceDetailEnrichment
  */
 public class AbstractInvoiceHeaderHandlerTest {
 
@@ -119,21 +130,25 @@ public class AbstractInvoiceHeaderHandlerTest {
     }
 
     public void callCaptureOriginInvoice(NeoContext ctx) {
-      captureOriginInvoice(ctx);
+      rectificationLinks.captureOriginInvoice(ctx);
     }
 
     public void callPersistOriginInvoice(NeoContext ctx) {
-      persistOriginInvoice(ctx);
+      rectificationLinks.persistOriginInvoice(ctx);
     }
 
     /** Exposes both capture + persist as a single roundtrip, mirroring real handle()→afterHandle(). */
     public void callCaptureThenPersistOriginInvoice(NeoContext captureCtx, NeoContext persistCtx) {
-      captureOriginInvoice(captureCtx);
-      persistOriginInvoice(persistCtx);
+      rectificationLinks.captureOriginInvoice(captureCtx);
+      rectificationLinks.persistOriginInvoice(persistCtx);
     }
 
     public void callEnrichOriginInvoice(JSONObject rec, String id) throws Exception {
-      enrichOriginInvoice(rec, id);
+      rectificationLinks.enrichOriginInvoice(rec, id);
+    }
+
+    public void callEnrichRectifyingInvoices(JSONObject rec, String id) throws Exception {
+      rectificationLinks.enrichRectifyingInvoices(rec, id);
     }
 
     public void callEnrichInvoiceSubtype(JSONObject rec, String key) throws Exception {
@@ -145,7 +160,8 @@ public class AbstractInvoiceHeaderHandlerTest {
     }
 
     public NeoResponse callHandleInvoiceAfterCallout(NeoContext ctx) {
-      return handleInvoiceAfterCallout(ctx);
+      return handleInvoiceAfterCallout(ctx,
+          new DocumentCurrencyRate(SalesInvoiceHeaderHandler.RATE_TYPE));
     }
 
     public void callEnrichIsRectificative(JSONObject rec) throws Exception {
@@ -154,6 +170,10 @@ public class AbstractInvoiceHeaderHandlerTest {
 
     public void callEnrichHasExemptTaxes(JSONObject rec, String id) throws Exception {
       InvoiceExemptTaxes.enrich(rec, id);
+    }
+
+    public void callEnrichHasRectifications(JSONObject rec, String id) throws Exception {
+      rectificationLinks.enrichHasRectifications(rec, id);
     }
   }
 
@@ -429,12 +449,20 @@ public class AbstractInvoiceHeaderHandlerTest {
   // in isolation. The fix reads+strips it here, in handle() (the pre-hook), before the filter runs.
 
   @Test
-  public void captureOriginInvoice_readOnly_doesNotCapture() {
-    NeoContext ctx = NeoContext.builder().httpMethod("GET").build();
+  public void captureOriginInvoice_readOnly_doesNotCapture() throws Exception {
+    JSONObject body = new JSONObject().put("originInvoice", "inv-origin");
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").requestBody(body).build();
     handler.callCaptureOriginInvoice(ctx);
-    // Nothing to assert directly (no getter) — proven indirectly: persistOriginInvoice must be a
-    // no-op afterwards since capture never ran (originInvoiceCaptured stays false).
-    handler.callPersistOriginInvoice(NeoContext.builder().httpMethod("GET").recordId("inv-x").build());
+    // A read neither strips the field...
+    assertTrue(body.has("originInvoice"));
+    // ...nor leaves anything for persistOriginInvoice to write afterwards.
+    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      handler.callPersistOriginInvoice(
+          NeoContext.builder().httpMethod("GET").recordId("inv-x").build());
+      ctxMock.verifyNoInteractions();
+      dalMock.verifyNoInteractions();
+    }
   }
 
   @Test
@@ -936,6 +964,315 @@ public class AbstractInvoiceHeaderHandlerTest {
     }
   }
 
+  // ── enrichRectifyingInvoices (ETP-5745 CP-12) ───────────────────────────────
+
+  /**
+   * Mirror of {@code enrichOriginInvoice}, reading {@code C_Invoice_Reverse} in the opposite
+   * direction: the rectificativa(s) that rectify THIS invoice, not what this invoice rectifies.
+   * Before this method existed, the ORIGINAL invoice's detail GET carried no field a frontend
+   * source could read to show its own rectifications (CP-12: the "Rectificaciones" tab and the
+   * "Documentos relacionados" card both showed empty for the original).
+   */
+  @Test
+  public void enrichRectifyingInvoices_rowsFound_setsArray() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(any())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true, true, false);
+      when(rs.getString(1)).thenReturn("rect-a", "rect-b");
+      when(rs.getString(2)).thenReturn("FVR-A", "FVR-B");
+      // ETP-6002: the chip fields every invoice chip renders.
+      when(rs.getString(3)).thenReturn("CO", "DR");
+      when(rs.getBigDecimal(4)).thenReturn(new java.math.BigDecimal("-12.10"), null);
+      when(rs.getString(5)).thenReturn("EUR", "EUR");
+
+      handler.callEnrichRectifyingInvoices(rec, "inv-original");
+
+      JSONArray rectifying = rec.getJSONArray("rectifyingInvoices");
+      assertEquals(2, rectifying.length());
+      assertEquals("rect-a", rectifying.getJSONObject(0).getString("id"));
+      assertEquals("FVR-A", rectifying.getJSONObject(0).getString("documentNo"));
+      assertEquals("rect-b", rectifying.getJSONObject(1).getString("id"));
+      assertEquals("FVR-B", rectifying.getJSONObject(1).getString("documentNo"));
+      // ETP-6002: amount, currency and status reach the chip, as for every other invoice chip.
+      assertEquals("CO", rectifying.getJSONObject(0).getString("documentStatus"));
+      assertEquals(-12.10, rectifying.getJSONObject(0).getDouble("grandTotalAmount"), 0.001);
+      assertEquals("EUR", rectifying.getJSONObject(0).getString("currency$_identifier"));
+      assertTrue(rectifying.getJSONObject(1).isNull("grandTotalAmount"));
+    }
+  }
+
+  @Test
+  public void enrichRectifyingInvoices_noRowFound_setsEmptyArray() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(any())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+
+      handler.callEnrichRectifyingInvoices(rec, "inv-no-rectifications");
+
+      assertEquals(0, rec.getJSONArray("rectifyingInvoices").length());
+    }
+  }
+
+  @Test
+  public void enrichRectifyingInvoices_sqlException_silentlyIgnored() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(any())).thenThrow(new RuntimeException("SQL error"));
+
+      handler.callEnrichRectifyingInvoices(rec, "inv-sql-err");
+      // no exception thrown, rec unchanged (no partial/garbage field written)
+      assertEquals(0, rec.length());
+    }
+  }
+
+  /**
+   * QA finding (ETP-5745): {@code enrichOriginInvoice} and {@code enrichRectifyingInvoices} are
+   * each tested in isolation only elsewhere in this file. The two queries read
+   * {@code C_Invoice_Reverse} in opposite directions with no shared state, so this is very likely
+   * a non-issue — but it had zero direct coverage of the "chain" case: invoice A rectifies origin
+   * B ({@code originInvoices} non-empty) AND is itself rectified by invoice C
+   * ({@code rectifyingInvoices} non-empty) at the same time. Asserted explicitly rather than
+   * assumed safe.
+   */
+  @Test
+  public void enrichOriginInvoiceAndEnrichRectifyingInvoices_bothNonEmpty_areIndependentlyPopulated()
+      throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      when(dal.getConnection()).thenReturn(conn);
+
+      // enrichOriginInvoice: invoice A (inv-a) rectifies origin B.
+      PreparedStatement originPs = mock(PreparedStatement.class);
+      ResultSet originRs = mock(ResultSet.class);
+      when(originPs.executeQuery()).thenReturn(originRs);
+      when(originRs.next()).thenReturn(true, false);
+      when(originRs.getString(1)).thenReturn("origin-b");
+      when(originRs.getString(2)).thenReturn("ORIG-B");
+
+      // enrichRectifyingInvoices: invoice A (inv-a) is itself rectified by invoice C.
+      PreparedStatement rectifyingPs = mock(PreparedStatement.class);
+      ResultSet rectifyingRs = mock(ResultSet.class);
+      when(rectifyingPs.executeQuery()).thenReturn(rectifyingRs);
+      when(rectifyingRs.next()).thenReturn(true, false);
+      when(rectifyingRs.getString(1)).thenReturn("rect-c");
+      when(rectifyingRs.getString(2)).thenReturn("FVR-C");
+
+      // Each call opens its own PreparedStatement via conn.prepareStatement(sql); returned in
+      // the same order the two enrichments are invoked below.
+      when(conn.prepareStatement(any())).thenReturn(originPs, rectifyingPs);
+
+      handler.callEnrichOriginInvoice(rec, "inv-a");
+      handler.callEnrichRectifyingInvoices(rec, "inv-a");
+
+      assertEquals("origin-b", rec.getString("originInvoice"));
+      assertEquals("ORIG-B", rec.getString("originInvoice$_identifier"));
+      JSONArray origins = rec.getJSONArray("originInvoices");
+      assertEquals(1, origins.length());
+      assertEquals("origin-b", origins.getJSONObject(0).getString("id"));
+
+      JSONArray rectifying = rec.getJSONArray("rectifyingInvoices");
+      assertEquals(1, rectifying.length());
+      assertEquals("rect-c", rectifying.getJSONObject(0).getString("id"));
+      assertEquals("FVR-C", rectifying.getJSONObject(0).getString("documentNo"));
+    }
+  }
+
+  // ── captureOriginInvoice — plural originInvoices array (ETP-5745 direct coverage) ───
+  //
+  // The multi-origin shape (originInvoices array) was only ever exercised indirectly, through
+  // persistOriginInvoice_pluralOriginInvoices_createsOneLinkPerId above — that test never asserts
+  // what capture itself does to the body. Asserted directly here.
+
+  @Test
+  public void captureOriginInvoice_postWithOriginInvoicesArray_capturesAndStripsFromBody()
+      throws Exception {
+    JSONObject body = new JSONObject()
+        .put("originInvoices", new JSONArray().put("origin-x").put("origin-y"));
+    NeoContext ctx = NeoContext.builder().httpMethod("POST").requestBody(body).build();
+
+    handler.callCaptureOriginInvoice(ctx);
+
+    assertFalse(body.has("originInvoices"));
+  }
+
+  /**
+   * Both the legacy singular {@code originInvoice} and the plural {@code originInvoices} may be
+   * present on the same request body (ETP-4919 javadoc on {@code captureOriginInvoice}) — a
+   * duplicate id shared between the two keys must be folded into one, not persisted twice.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void captureOriginInvoice_bothKeysWithOverlappingId_dedupesAcrossKeys() throws Exception {
+    JSONObject body = new JSONObject()
+        .put("originInvoices", new JSONArray().put("origin-shared").put("origin-only-in-array"))
+        .put("originInvoice", "origin-shared");
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("POST").recordId("inv-dedupe").requestBody(body).build();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      Invoice invoice = mock(Invoice.class);
+      when(dal.get(Invoice.class, "inv-dedupe")).thenReturn(invoice);
+      when(dal.get(Invoice.class, "origin-shared")).thenReturn(mock(Invoice.class));
+      when(dal.get(Invoice.class, "origin-only-in-array")).thenReturn(mock(Invoice.class));
+      when(invoice.getClient()).thenReturn(mock(Client.class));
+      when(invoice.getOrganization()).thenReturn(mock(Organization.class));
+
+      OBCriteria<ReversedInvoice> criteria = mock(OBCriteria.class);
+      when(dal.createCriteria(ReversedInvoice.class)).thenReturn(criteria);
+      when(criteria.add(any())).thenReturn(criteria);
+      when(criteria.list()).thenReturn(Collections.emptyList());
+
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      when(provider.get(ReversedInvoice.class))
+          .thenReturn(mock(ReversedInvoice.class), mock(ReversedInvoice.class));
+
+      handler.callCaptureOriginInvoice(ctx);
+
+      assertFalse(body.has("originInvoices"));
+      assertFalse(body.has("originInvoice"));
+
+      handler.callPersistOriginInvoice(ctx);
+
+      // Exactly 2 distinct ids (origin-shared once, origin-only-in-array once), not 3.
+      verify(dal, times(2)).save(any(ReversedInvoice.class));
+      verify(dal).flush();
+    }
+  }
+
+  // ── enrichHasRectifications (ETP-5745 — zero prior coverage) ─────────────────
+
+  @Test
+  public void enrichHasRectifications_blankInvoiceId_setsFalseWithoutDbCall() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+
+      handler.callEnrichHasRectifications(rec, "");
+
+      assertFalse(rec.getBoolean("hasRectifications"));
+      Mockito.verifyNoInteractions(dal);
+    }
+  }
+
+  @Test
+  public void enrichHasRectifications_nullInvoiceId_setsFalseWithoutDbCall() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+
+      handler.callEnrichHasRectifications(rec, null);
+
+      assertFalse(rec.getBoolean("hasRectifications"));
+      Mockito.verifyNoInteractions(dal);
+    }
+  }
+
+  @Test
+  public void enrichHasRectifications_noRowFound_setsFalse() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(any())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+
+      handler.callEnrichHasRectifications(rec, "inv-no-rect");
+
+      assertFalse(rec.getBoolean("hasRectifications"));
+    }
+  }
+
+  @Test
+  public void enrichHasRectifications_rowFound_setsTrue() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(any())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true);
+
+      handler.callEnrichHasRectifications(rec, "inv-has-rect");
+
+      assertTrue(rec.getBoolean("hasRectifications"));
+    }
+  }
+
+  @Test
+  public void enrichHasRectifications_sqlException_failsSafeToFalse() throws Exception {
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+
+      Connection conn = mock(Connection.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(any())).thenThrow(new RuntimeException("SQL error"));
+
+      handler.callEnrichHasRectifications(rec, "inv-sql-err");
+
+      // No exception propagates, and the field still fails safe to false rather than being left
+      // absent.
+      assertFalse(rec.getBoolean("hasRectifications"));
+    }
+  }
+
   // ── enrichInvoiceSubtype ─────────────────────────────────────────────────────
 
   @Test
@@ -952,6 +1289,10 @@ public class AbstractInvoiceHeaderHandlerTest {
     }
   }
 
+  /**
+   * The total is not read at all: an invoice record that carries no {@code grandTotalAmount}
+   * resolves its subtype from the document type alone, without a JSON lookup failure.
+   */
   @Test
   public void enrichInvoiceSubtype_arcDocTypeId_setsRectificativaSubtype() throws Exception {
     JSONObject rec = new JSONObject().put("transactionDocument", "dt-arc");
@@ -1007,26 +1348,6 @@ public class AbstractInvoiceHeaderHandlerTest {
     JSONObject rec = new JSONObject()
         .put("transactionDocument", "dt-arc")
         .put("grandTotalAmount", 27.83);
-    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
-      DocumentType dt = mock(DocumentType.class);
-      when(dt.getDocumentCategory()).thenReturn("ARC");
-      when(dal.get(DocumentType.class, "dt-arc")).thenReturn(dt);
-
-      handler.callEnrichInvoiceSubtype(rec, "arInvoiceSubtype");
-
-      assertEquals("RECTIFICATIVA", rec.getString("arInvoiceSubtype"));
-    }
-  }
-
-  /**
-   * The total is not read at all: an invoice record that carries no {@code grandTotalAmount}
-   * resolves its subtype from the document type alone, without a JSON lookup failure.
-   */
-  @Test
-  public void enrichInvoiceSubtype_noGrandTotal_resolvesFromDocTypeAlone() throws Exception {
-    JSONObject rec = new JSONObject().put("transactionDocument", "dt-arc");
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
@@ -1337,6 +1658,8 @@ public class AbstractInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       Process process = mock(Process.class);
       when(dal.get(Process.class, "111")).thenReturn(process);
 
@@ -1386,6 +1709,8 @@ public class AbstractInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       when(dal.get(Process.class, "111")).thenReturn(mock(Process.class));
 
       NeoResponse result = AbstractInvoiceHeaderHandler.completeInvoiceIfNeeded(ctx);
@@ -1458,6 +1783,8 @@ public class AbstractInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       when(dal.get(Process.class, "111")).thenReturn(mock(Process.class));
 
       NeoResponse result = AbstractInvoiceHeaderHandler.completeInvoiceIfNeeded(ctx);
@@ -1802,278 +2129,6 @@ public class AbstractInvoiceHeaderHandlerTest {
     assertEquals("dt-user-chosen", updates.getString("transactionDocument"));
   }
 
-  // ── ETP-4029: checkExchangeRateWarning ───────────────────────────────────────
-
-  @Test
-  public void checkExchangeRateWarning_nullFormState_noop() throws Exception {
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "usd-id");
-
-    AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, null, "currency");
-
-    assertTrue(!body.has("messages"));
-  }
-
-  @Test
-  public void checkExchangeRateWarning_triggerFieldNotCurrency_noop() throws Exception {
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "usd-id");
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "usd-id").put("invoiceDate", "2026-07-01");
-
-    AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "businessPartner");
-
-    assertTrue(!body.has("messages"));
-  }
-
-  @Test
-  public void checkExchangeRateWarning_currencyChangeNoRateAvailable_appendsWarning() throws Exception {
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "usd-id");
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "usd-id").put("invoiceDate", "2026-07-01");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class);
-         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      Client client = mock(Client.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(obContext.getCurrentClient()).thenReturn(client);
-      when(org.getId()).thenReturn("org-1");
-      when(client.getId()).thenReturn("client-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      // hasConversionRate queries via OBDal.getInstance().getConnection() — return no rows.
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
-      Connection conn = mock(Connection.class);
-      PreparedStatement ps = mock(PreparedStatement.class);
-      ResultSet rs = mock(ResultSet.class);
-      when(dal.getConnection()).thenReturn(conn);
-      when(conn.prepareStatement(anyString())).thenReturn(ps);
-      when(ps.executeQuery()).thenReturn(rs);
-      when(rs.next()).thenReturn(false); // no conversion rate found
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currency");
-
-      assertTrue(body.has("messages"));
-      org.codehaus.jettison.json.JSONArray messages = body.getJSONArray("messages");
-      assertEquals(1, messages.length());
-      assertEquals("WARNING", messages.getJSONObject(0).getString("type"));
-      assertEquals("noExchangeRateAvailable", messages.getJSONObject(0).getString("text"));
-    }
-  }
-
-  @Test
-  public void checkExchangeRateWarning_currencyChangeRateExists_noWarning() throws Exception {
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "usd-id");
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "usd-id").put("invoiceDate", "2026-07-01");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class);
-         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      Client client = mock(Client.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(obContext.getCurrentClient()).thenReturn(client);
-      when(org.getId()).thenReturn("org-1");
-      when(client.getId()).thenReturn("client-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
-      Connection conn = mock(Connection.class);
-      PreparedStatement ps = mock(PreparedStatement.class);
-      ResultSet rs = mock(ResultSet.class);
-      when(dal.getConnection()).thenReturn(conn);
-      when(conn.prepareStatement(anyString())).thenReturn(ps);
-      when(ps.executeQuery()).thenReturn(rs);
-      when(rs.next()).thenReturn(true); // conversion rate exists
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currency");
-
-      assertTrue(!body.has("messages"));
-    }
-  }
-
-  @Test
-  public void checkExchangeRateWarning_sameCurrencyAsOrg_noWarning() throws Exception {
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "eur-id");
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "eur-id").put("invoiceDate", "2026-07-01");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(org.getId()).thenReturn("org-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currency");
-
-      assertTrue(!body.has("messages"));
-    }
-  }
-
-  @Test
-  public void checkExchangeRateWarning_blankInvoiceDate_noWarning() throws Exception {
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "usd-id");
-    JSONObject formState = new JSONObject().put("currencyid", "usd-id").put("invoiceDate", "");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(org.getId()).thenReturn("org-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currency");
-
-      assertTrue(!body.has("messages"));
-    }
-  }
-
-  @Test
-  public void checkExchangeRateWarning_valueFallsBackToFormStateCurrencyId() throws Exception {
-    // requestBody carries no "value" — must fall back to formState.currencyid.
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject();
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "usd-id").put("invoiceDate", "2026-07-01");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class);
-         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      Client client = mock(Client.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(obContext.getCurrentClient()).thenReturn(client);
-      when(org.getId()).thenReturn("org-1");
-      when(client.getId()).thenReturn("client-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
-      Connection conn = mock(Connection.class);
-      PreparedStatement ps = mock(PreparedStatement.class);
-      ResultSet rs = mock(ResultSet.class);
-      when(dal.getConnection()).thenReturn(conn);
-      when(conn.prepareStatement(anyString())).thenReturn(ps);
-      when(ps.executeQuery()).thenReturn(rs);
-      when(rs.next()).thenReturn(false);
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currencyid");
-
-      assertTrue(body.has("messages"));
-    }
-  }
-
-  @Test
-  public void checkExchangeRateWarning_rateLookupThrows_failsOpenNoWarning() throws Exception {
-    // NeoExchangeRateService.hasRate returns true (fail-open) on any exception —
-    // so an unexpected DB failure must NOT produce a false warning.
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "usd-id");
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "usd-id").put("invoiceDate", "2026-07-01");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class);
-         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      Client client = mock(Client.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(obContext.getCurrentClient()).thenReturn(client);
-      when(org.getId()).thenReturn("org-1");
-      when(client.getId()).thenReturn("client-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
-      when(dal.getConnection()).thenThrow(new RuntimeException("connection lost"));
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currency");
-
-      assertTrue(!body.has("messages"));
-    }
-  }
-
-  @Test
-  public void checkExchangeRateWarning_ratesLookupIsClientOrSystemScoped() throws Exception {
-    // ETP-4838 regression: this path used to run a private query filtered by `ad_client_id = ?`
-    // alone, so it stopped finding the shared system ('0') rates once ETP-4474 centralised the
-    // currencyLayer sync there — warning "noExchangeRateAvailable" while the frontend's own
-    // /validate-exchange-rate call, on the very same pair and date, answered hasRate: true.
-    // The delegation to NeoExchangeRateService is what keeps the two answers in sync.
-    JSONObject body = new JSONObject();
-    JSONObject requestBody = new JSONObject().put("value", "gbp-id");
-    JSONObject formState = new JSONObject()
-        .put("currencyid", "gbp-id").put("invoiceDate", "2026-08-07");
-
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class);
-         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
-
-      OBContext obContext = mock(OBContext.class);
-      Organization org = mock(Organization.class);
-      Client client = mock(Client.class);
-      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
-      when(obContext.getCurrentOrganization()).thenReturn(org);
-      when(obContext.getCurrentClient()).thenReturn(client);
-      when(org.getId()).thenReturn("org-1");
-      when(client.getId()).thenReturn("client-1");
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
-      Connection conn = mock(Connection.class);
-      PreparedStatement ps = mock(PreparedStatement.class);
-      ResultSet rs = mock(ResultSet.class);
-      when(dal.getConnection()).thenReturn(conn);
-      when(conn.prepareStatement(anyString())).thenReturn(ps);
-      when(ps.executeQuery()).thenReturn(rs);
-      when(rs.next()).thenReturn(true); // a system-level rate exists for the pair
-      when(rs.getDouble("multiplyrate")).thenReturn(0.87);
-
-      AbstractInvoiceHeaderHandler.checkExchangeRateWarning(body, requestBody, formState, "currency");
-
-      ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
-      Mockito.verify(conn).prepareStatement(sqlCaptor.capture());
-      assertTrue(sqlCaptor.getValue().contains("ad_client_id IN ('0', ?)"));
-      assertTrue(!body.has("messages"));
-    }
-  }
-
   // ── ETP-4029: autoCreateOrUpdateConversionRateDocument(String) ───────────────
 
   @Test
@@ -2258,36 +2313,78 @@ public class AbstractInvoiceHeaderHandlerTest {
     }
   }
 
+  /**
+   * Table-driven (ETP-5840): an empty header rate (null or zero) never writes a rate row; it deletes
+   * the invoice's rows only when the caller itself left the rate empty ({@code rateCleared}) — a
+   * line save or a write that did not touch the rate keeps them ("no override set yet").
+   */
   @Test
-  public void autoCreateOrUpdate_nullRateOverride_noop() {
-    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
-         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
-         MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class)) {
-      ctxMock.when(() -> OBContext.setAdminMode(anyBoolean())).thenAnswer(i -> null);
-      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+  public void autoCreateOrUpdate_emptyRate_deletesRowsOnlyWhenCleared() {
+    Object[][] cases = {
+        { "null rate, not cleared", null, false, false },
+        { "null rate, cleared", null, true, true },
+        { "zero rate, cleared", BigDecimal.ZERO, true, true },
+    };
+    for (Object[] c : cases) {
+      String name = (String) c[0];
+      try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<OBCurrencyUtils> curMock = Mockito.mockStatic(OBCurrencyUtils.class);
+           MockedStatic<ConversionRateDocumentSync> syncMock =
+               Mockito.mockStatic(ConversionRateDocumentSync.class)) {
+        OBDal dal = mock(OBDal.class);
+        dalMock.when(OBDal::getInstance).thenReturn(dal);
+        Invoice invoice = mock(Invoice.class);
+        Currency currency = mock(Currency.class);
+        Organization org = mock(Organization.class);
+        when(dal.get(Invoice.class, "inv-no-rate")).thenReturn(invoice);
+        when(invoice.getId()).thenReturn("inv-no-rate");
+        when(invoice.getCurrency()).thenReturn(currency);
+        when(currency.getId()).thenReturn("usd-id");
+        when(invoice.getOrganization()).thenReturn(org);
+        when(org.getId()).thenReturn("org-1");
+        when(invoice.getETGOCurrencyRate()).thenReturn((BigDecimal) c[1]);
+        curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
+        when(dal.getSession()).thenReturn(mock(org.hibernate.Session.class));
 
-      OBDal dal = mock(OBDal.class);
-      dalMock.when(OBDal::getInstance).thenReturn(dal);
+        AbstractInvoiceHeaderHandler.autoCreateOrUpdateConversionRateDocument("inv-no-rate",
+            (Boolean) c[2]);
 
-      Invoice invoice = mock(Invoice.class);
-      Currency currency = mock(Currency.class);
-      Organization org = mock(Organization.class);
-      when(dal.get(Invoice.class, "inv-no-rate")).thenReturn(invoice);
-      when(invoice.getCurrency()).thenReturn(currency);
-      when(currency.getId()).thenReturn("usd-id");
-      when(invoice.getOrganization()).thenReturn(org);
-      when(org.getId()).thenReturn("org-1");
-      when(invoice.getETGOCurrencyRate()).thenReturn(null);
-
-      curMock.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("eur-id");
-
-      org.hibernate.Session session = mock(org.hibernate.Session.class);
-      when(dal.getSession()).thenReturn(session);
-
-      callAutoCreateOrUpdate("inv-no-rate");
-
-      Mockito.verify(dal, Mockito.never()).getConnection();
+        try {
+          syncMock.verify(() -> ConversionRateDocumentSync.deleteAllForInvoice("inv-no-rate",
+              "eur-id"), Mockito.times((Boolean) c[3] ? 1 : 0));
+          Mockito.verify(dal, Mockito.never()).getConnection();
+        } catch (AssertionError e) {
+          throw new AssertionError(name, e);
+        }
+      }
     }
+  }
+
+  /**
+   * Table-driven (ETP-5840): a header CRUD write "left the rate empty" only when its body carries
+   * {@code eTGOCurrencyRate} without a positive value (null, zero, blank — sent by the caller or
+   * written by the pre-hook's recalculation). A body without the key, a positive rate, a non-CRUD
+   * request or no body never counts.
+   */
+  @Test
+  public void headerWriteClearedRate_onlyWhenTheBodyCarriesAnEmptyRate() throws Exception {
+    Object[][] cases = {
+        { "null rate", NeoEndpointType.CRUD, new JSONObject().put("eTGOCurrencyRate", JSONObject.NULL), true },
+        { "zero rate", NeoEndpointType.CRUD, new JSONObject().put("eTGOCurrencyRate", "0"), true },
+        { "blank rate", NeoEndpointType.CRUD, new JSONObject().put("eTGOCurrencyRate", ""), true },
+        { "positive rate", NeoEndpointType.CRUD, new JSONObject().put("eTGOCurrencyRate", "1.16"), false },
+        { "rate not in body", NeoEndpointType.CRUD, new JSONObject().put("description", "x"), false },
+        { "no body", NeoEndpointType.CRUD, null, false },
+        { "action request", NeoEndpointType.ACTION, new JSONObject().put("eTGOCurrencyRate", JSONObject.NULL), false },
+    };
+    for (Object[] c : cases) {
+      NeoContext ctx = NeoContext.builder().httpMethod("PATCH")
+          .endpointType((NeoEndpointType) c[1]).recordId("inv-1")
+          .requestBody((JSONObject) c[2]).build();
+      assertEquals((String) c[0], c[3], DocumentRateGuards.invoiceHeaderWriteClearedRate(ctx));
+    }
+    assertFalse("null context", DocumentRateGuards.invoiceHeaderWriteClearedRate(null));
   }
 
   /**
@@ -2822,8 +2919,10 @@ public class AbstractInvoiceHeaderHandlerTest {
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Invoice.class, "inv-boom")).thenThrow(new RuntimeException("DB down"));
 
-      // Must not throw.
+      // Must not throw, must not reach the rate table, and must leave admin mode.
       callAutoCreateOrUpdate("inv-boom");
+      verify(dal, never()).getConnection();
+      ctxMock.verify(OBContext::restorePreviousMode);
     }
   }
 
@@ -3295,7 +3394,8 @@ public class AbstractInvoiceHeaderHandlerTest {
   // record (or the user's own edit) already carries untouched, even if invoiceDate also
   // changed in the same request. That forward sync on update is instead the job of the
   // classic Etendo callout executed server-side by NeoCalloutService (see
-  // AbstractInvoiceHeaderHandler#handleInvoiceAfterCallout).
+  // AbstractInvoiceHeaderHandler#handleInvoiceAfterCallout) and, for an API update that runs no
+  // callout, of AbstractInvoiceHeaderHandler#mirrorInvoiceDateOnUpdate (ETP-5840, tested below).
 
   @Test
   public void mirrorAccountingDateOnCreate_postCrudNoExplicitValue_copiesInvoiceDate()
@@ -3440,6 +3540,77 @@ public class AbstractInvoiceHeaderHandlerTest {
     assertTrue(!body.has("accountingDate"));
   }
 
+  // ── ETP-5840 (QA CP-12b): mirrorInvoiceDateOnUpdate replays the invoice-date callout ─
+
+  /**
+   * Table-driven, stored invoice dated 2026-10-15. In the UI, changing the invoice date fires
+   * {@code SifInvoiceOperationDateCallout} (extends {@code SE_Invoice_AccountingDate}), which
+   * overwrites the accounting and operation dates; an API update runs no callout, so the pre-hook
+   * copies the new invoice date into each of them the body does not send itself. An update that does
+   * not change the invoice date mirrors nothing (ETP-5273: the accounting date stays independent);
+   * the operation date is only mirrored when the {@code Invoice} entity declares it; a create is left
+   * to {@code mirrorAccountingDateOnCreate}.
+   */
+  @Test
+  public void mirrorInvoiceDateOnUpdate_replaysTheInvoiceDateCallout() throws Exception {
+    final String absent = "<absent>";
+    Object[][] cases = {
+        // name, method, body, entity declares etsgDateOperation, expected accountingDate,
+        // expected etsgDateOperation
+        { "new invoice date copied into both dates", "PATCH",
+            "{\"invoiceDate\":\"2026-10-08\"}", true, "2026-10-08", "2026-10-08" },
+        { "PUT behaves as PATCH", "PUT",
+            "{\"invoiceDate\":\"2026-10-08\"}", true, "2026-10-08", "2026-10-08" },
+        { "an accounting date sent by the caller is kept", "PATCH",
+            "{\"invoiceDate\":\"2026-10-08\",\"accountingDate\":\"2026-10-20\"}", true,
+            "2026-10-20", "2026-10-08" },
+        { "an operation date sent by the caller is kept", "PATCH",
+            "{\"invoiceDate\":\"2026-10-08\",\"etsgDateOperation\":\"2026-10-01\"}", true,
+            "2026-10-08", "2026-10-01" },
+        { "an accounting date sent null is filled", "PATCH",
+            "{\"invoiceDate\":\"2026-10-08\",\"accountingDate\":null}", true,
+            "2026-10-08", "2026-10-08" },
+        { "unchanged invoice date mirrors nothing", "PATCH",
+            "{\"invoiceDate\":\"2026-10-15\"}", true, absent, absent },
+        { "no invoice date mirrors nothing", "PATCH",
+            "{\"description\":\"x\"}", true, absent, absent },
+        { "operation date skipped when the entity lacks it", "PATCH",
+            "{\"invoiceDate\":\"2026-10-08\"}", false, "2026-10-08", absent },
+        { "a create is not this hook's job", "POST",
+            "{\"invoiceDate\":\"2026-10-08\"}", true, absent, absent },
+    };
+    Invoice stored = mock(Invoice.class);
+    when(stored.getInvoiceDate()).thenReturn(java.sql.Date.valueOf("2026-10-15"));
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Invoice.class, "inv-1")).thenReturn(stored);
+    Entity entity = mock(Entity.class);
+    ModelProvider modelProvider =
+        mock(ModelProvider.class);
+    when(modelProvider.getEntity(Invoice.ENTITY_NAME)).thenReturn(entity);
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<ModelProvider> mpMock =
+             Mockito.mockStatic(ModelProvider.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      mpMock.when(ModelProvider::getInstance).thenReturn(modelProvider);
+      for (Object[] c : cases) {
+        String name = (String) c[0];
+        when(entity.hasProperty("etsgDateOperation")).thenReturn((Boolean) c[3]);
+        JSONObject body = new JSONObject((String) c[2]);
+        NeoContext ctx = NeoContext.builder().endpointType(NeoEndpointType.CRUD)
+            .httpMethod((String) c[1]).recordId("POST".equals(c[1]) ? null : "inv-1")
+            .requestBody(body).build();
+
+        handler.mirrorInvoiceDateOnUpdate(ctx);
+
+        assertEquals(name, c[4], body.has("accountingDate") ? body.optString("accountingDate")
+            : absent);
+        assertEquals(name, c[5], body.has("etsgDateOperation")
+            ? body.optString("etsgDateOperation") : absent);
+      }
+    }
+  }
+
   // ── isStandardInvoiceDocType (ETP-5576): gates a WRITE, so it fails CLOSED ──
 
   @Test
@@ -3486,4 +3657,326 @@ public class AbstractInvoiceHeaderHandlerTest {
       assertTrue(docTypeHandler.isStandardInvoiceDocType("dt-ari"));
     }
   }
+
+  // ── ETP-5703: server-side defaults for a write that leaves them out ───────────
+
+  /** A criteria over Location whose list() answers {@code locations}. */
+  @SuppressWarnings("unchecked")
+  private static OBCriteria<Location> locationCriteria(OBDal dal,
+      java.util.List<Location> locations) {
+    OBCriteria<Location> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(Location.class)).thenReturn(criteria);
+    when(criteria.add(any())).thenReturn(criteria);
+    when(criteria.list()).thenReturn(locations);
+    return criteria;
+  }
+
+  private static NeoContext createContext(JSONObject body) {
+    return NeoContext.builder()
+        .httpMethod("POST")
+        .endpointType(NeoEndpointType.CRUD)
+        .requestBody(body)
+        .build();
+  }
+
+  /**
+   * The caller's own address is kept, and a partner still a batch {@code $ref:} placeholder is
+   * never looked up — neither case reaches the DAL.
+   */
+  @Test
+  public void injectPartnerAddress_addressSentOrPartnerStillRef_untouchedNoLookup()
+      throws Exception {
+    JSONObject withAddress = new JSONObject().put("businessPartner", "bp-1")
+        .put("partnerAddress", "loc-caller");
+    JSONObject withRef = new JSONObject().put("businessPartner", BatchService.REF_PREFIX + "op1");
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      handler.resolveServerCreateFields(createContext(withAddress));
+      handler.resolveServerCreateFields(createContext(withRef));
+
+      assertEquals("loc-caller", withAddress.getString("partnerAddress"));
+      assertFalse(withRef.has("partnerAddress"));
+      dalMock.verifyNoInteractions();
+    }
+  }
+
+  /**
+   * ETP-5703 repro (A): an invoice header created with only {@code businessPartner} was refused
+   * with a 422 naming {@code partnerAddress}, although the partner has exactly one bill-to
+   * location. The create pre-hook must fill it from that location.
+   *
+   * <p>ETP-5710 repro: MCP etendo_create runs the mandatory pre-check before the pre-hook, so the
+   * partner-address default has to be reachable through the generic hook the MCP path calls.
+   */
+  @Test
+  public void resolveServerCreateFields_singleBillToLocation_fillsPartnerAddress() throws Exception {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Location only = mock(Location.class);
+      when(only.getId()).thenReturn("loc-1");
+      locationCriteria(dal, Collections.singletonList(only));
+      JSONObject body = new JSONObject().put("businessPartner", "bp-1");
+
+      handler.resolveServerCreateFields(createContext(body));
+
+      assertEquals("loc-1", body.getString("partnerAddress"));
+    }
+  }
+
+  /**
+   * Several bill-to locations: the choice is the caller's, so the hook abstains and the pre-check
+   * still reports the field.
+   */
+  @Test
+  public void resolveServerCreateFields_twoBillToLocations_leavesFieldMissing() throws Exception {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Location first = mock(Location.class);
+      Location second = mock(Location.class);
+      locationCriteria(dal, java.util.Arrays.asList(first, second));
+      JSONObject body = new JSONObject().put("businessPartner", "bp-1");
+
+      handler.resolveServerCreateFields(createContext(body));
+
+      assertFalse(body.has("partnerAddress"));
+    }
+  }
+
+  /** A caller-sent address wins and the hook is idempotent (second run changes nothing). */
+  @Test
+  public void resolveServerCreateFields_callerAddress_keptAndIdempotent() throws Exception {
+    JSONObject body = new JSONObject().put("businessPartner", "bp-1")
+        .put("partnerAddress", "loc-caller");
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      handler.resolveServerCreateFields(createContext(body));
+      handler.resolveServerCreateFields(createContext(body));
+
+      assertEquals("loc-caller", body.getString("partnerAddress"));
+      dalMock.verifyNoInteractions();
+    }
+  }
+
+  /**
+   * partnerAddress must NOT be declared server-resolved: etendo_schema would demote it to optional
+   * while the default abstains with several addresses and the field is still required.
+   */
+  @Test
+  public void serverResolvedCreateFields_doesNotDeclarePartnerAddress() {
+    assertFalse(new SalesInvoiceHeaderHandler().serverResolvedCreateFields()
+        .contains("partnerAddress"));
+    assertFalse(new PurchaseInvoiceHeaderHandler().serverResolvedCreateFields()
+        .contains("partnerAddress"));
+  }
+
+  /** A partner with no active bill-to location: nothing to pick, the address stays absent. */
+  @Test
+  public void injectPartnerAddress_noBillToLocation_abstains() throws Exception {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      locationCriteria(dal, Collections.emptyList());
+      JSONObject body = new JSONObject().put("businessPartner", "bp-1");
+
+      handler.resolveServerCreateFields(createContext(body));
+
+      assertFalse(body.has("partnerAddress"));
+    }
+  }
+
+  /**
+   * Only a CRUD create is defaulted: a PATCH, a POST on an existing record and a non-CRUD request
+   * (callout) are left untouched without any lookup.
+   */
+  @Test
+  public void injectPartnerAddress_notACrudCreate_untouchedNoLookup() throws Exception {
+    NeoContext[] contexts = {
+        NeoContext.builder().httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+            .recordId("inv-1").requestBody(new JSONObject().put("businessPartner", "bp-1"))
+            .build(),
+        NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CRUD)
+            .recordId("inv-1").requestBody(new JSONObject().put("businessPartner", "bp-1"))
+            .build(),
+        NeoContext.builder().httpMethod("POST").endpointType(NeoEndpointType.CALLOUT)
+            .requestBody(new JSONObject().put("businessPartner", "bp-1")).build(),
+    };
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      for (NeoContext ctx : contexts) {
+        handler.resolveServerCreateFields(ctx);
+
+        assertFalse(ctx.getHttpMethod() + " " + ctx.getEndpointType(),
+            ctx.getRequestBody().has("partnerAddress"));
+      }
+      dalMock.verifyNoInteractions();
+    }
+  }
+
+  // ── ETP-5828: enrichLinkedOrders — orders resolved from the invoice lines ────
+
+  /**
+   * Stubs the read-only connection so that {@link AbstractInvoiceHeaderHandler#LINKED_ORDERS_SQL}
+   * is answered by {@code ps}. Returns the connection so a test can verify on it.
+   */
+  private static Connection stubLinkedOrdersConnection(MockedStatic<OBDal> dalMock,
+      PreparedStatement ps) throws Exception {
+    OBDal roInst = mock(OBDal.class);
+    dalMock.when(OBDal::getReadOnlyInstance).thenReturn(roInst);
+    Connection conn = mock(Connection.class);
+    when(roInst.getConnection()).thenReturn(conn);
+    when(conn.prepareStatement(AbstractInvoiceHeaderHandler.LINKED_ORDERS_SQL)).thenReturn(ps);
+    return conn;
+  }
+
+  /**
+   * Two order rows — a quotation ('OB') and a standard order ('SO') — become two
+   * {@code linkedOrders} entries carrying every key the related-documents chip renders.
+   */
+  @Test
+  public void enrichLinkedOrders_twoRows_buildsEveryEntryWithAllKeys() throws Exception {
+    JSONObject rec = new JSONObject();
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      stubLinkedOrdersConnection(dalMock, ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true, true, false);
+      when(rs.getString(1)).thenReturn("ord-a", "ord-b");
+      when(rs.getString(2)).thenReturn("SQ-001", "SO-002");
+      when(rs.getString(3)).thenReturn("CO", "DR");
+      when(rs.getBigDecimal(4)).thenReturn(new BigDecimal("121.00"), new BigDecimal("50.50"));
+      when(rs.getString(5)).thenReturn("EUR", "USD");
+      when(rs.getDate(6)).thenReturn(java.sql.Date.valueOf("2026-03-01"),
+          java.sql.Date.valueOf("2026-03-15"));
+      when(rs.getString(7)).thenReturn("OB", "SO");
+
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, "inv-multi");
+    }
+
+    JSONArray orders = rec.getJSONArray("linkedOrders");
+    assertEquals(2, orders.length());
+
+    JSONObject first = orders.getJSONObject(0);
+    assertEquals("ord-a", first.getString("id"));
+    assertEquals("SQ-001", first.getString("documentNo"));
+    assertEquals("CO", first.getString("documentStatus"));
+    assertEquals(0, new BigDecimal("121.00").compareTo(
+        new BigDecimal(first.get("grandTotalAmount").toString())));
+    assertEquals("EUR", first.getString("currency$_identifier"));
+    assertEquals("2026-03-01", first.getString("orderDate"));
+    assertTrue("'OB' doc subtype is a quotation", first.getBoolean("isQuotation"));
+
+    JSONObject second = orders.getJSONObject(1);
+    assertEquals("ord-b", second.getString("id"));
+    assertEquals("SO-002", second.getString("documentNo"));
+    assertEquals("DR", second.getString("documentStatus"));
+    assertEquals(0, new BigDecimal("50.50").compareTo(
+        new BigDecimal(second.get("grandTotalAmount").toString())));
+    assertEquals("USD", second.getString("currency$_identifier"));
+    assertEquals("2026-03-15", second.getString("orderDate"));
+    assertFalse("'SO' doc subtype is a plain order", second.getBoolean("isQuotation"));
+  }
+
+  /**
+   * Null columns degrade without dropping the entry: no {@code orderDate} key, a zero
+   * {@code grandTotalAmount}, a JSON-null {@code currency$_identifier}, and a null doc subtype
+   * is not a quotation.
+   */
+  @Test
+  public void enrichLinkedOrders_nullColumns_omitDateZeroTotalAndNullCurrency() throws Exception {
+    JSONObject rec = new JSONObject();
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      stubLinkedOrdersConnection(dalMock, ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true, false);
+      when(rs.getString(1)).thenReturn("ord-null");
+      when(rs.getString(2)).thenReturn("SO-NULL");
+      when(rs.getString(3)).thenReturn("DR");
+      when(rs.getBigDecimal(4)).thenReturn(null);
+      when(rs.getString(5)).thenReturn(null);
+      when(rs.getDate(6)).thenReturn(null);
+      when(rs.getString(7)).thenReturn(null);
+
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, "inv-nulls");
+    }
+
+    JSONArray orders = rec.getJSONArray("linkedOrders");
+    assertEquals(1, orders.length());
+    JSONObject entry = orders.getJSONObject(0);
+    assertEquals("ord-null", entry.getString("id"));
+    assertFalse("a null DateOrdered must not emit orderDate", entry.has("orderDate"));
+    assertEquals(0, BigDecimal.ZERO.compareTo(
+        new BigDecimal(entry.get("grandTotalAmount").toString())));
+    assertTrue("currency key is present", entry.has("currency$_identifier"));
+    assertTrue("a missing ISO code is a JSON null", entry.isNull("currency$_identifier"));
+    assertFalse(entry.getBoolean("isQuotation"));
+  }
+
+  /** The query binds the invoice id first and the ETGO_DTO total-discount product second. */
+  @Test
+  public void enrichLinkedOrders_bindsInvoiceIdThenDiscountProduct() throws Exception {
+    JSONObject rec = new JSONObject();
+    PreparedStatement ps = mock(PreparedStatement.class);
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      ResultSet rs = mock(ResultSet.class);
+      stubLinkedOrdersConnection(dalMock, ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, "inv-binds");
+    }
+
+    verify(ps).setString(1, "inv-binds");
+    verify(ps).setString(2, TotalDiscountService.DISCOUNT_PRODUCT_ID);
+    verify(ps, times(2)).setString(Mockito.anyInt(), anyString());
+  }
+
+  /** An invoice with no order-linked line answers an empty array, not an absent key. */
+  @Test
+  public void enrichLinkedOrders_noRows_setsEmptyArray() throws Exception {
+    JSONObject rec = new JSONObject();
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      stubLinkedOrdersConnection(dalMock, ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, "inv-no-orders");
+    }
+
+    assertTrue(rec.has("linkedOrders"));
+    assertEquals(0, rec.getJSONArray("linkedOrders").length());
+  }
+
+  /** Best-effort: a SQL failure leaves the key absent and does not propagate. */
+  @Test
+  public void enrichLinkedOrders_sqlException_leavesKeyAbsent() throws Exception {
+    JSONObject rec = new JSONObject().put("id", "inv-sql-fail");
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ps = mock(PreparedStatement.class);
+      stubLinkedOrdersConnection(dalMock, ps);
+      when(ps.executeQuery()).thenThrow(new SQLException("relation does not exist"));
+
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, "inv-sql-fail");
+    }
+
+    assertFalse(rec.has("linkedOrders"));
+    assertEquals("inv-sql-fail", rec.getString("id"));
+  }
+
+  /** A blank invoice id short-circuits before touching the database. */
+  @Test
+  public void enrichLinkedOrders_blankInvoiceId_skipsQueryAndKey() throws Exception {
+    JSONObject rec = new JSONObject();
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, " ");
+      InvoiceDetailEnrichment.enrichLinkedOrders(rec, null);
+      dalMock.verifyNoInteractions();
+    }
+
+    assertFalse(rec.has("linkedOrders"));
+  }
+
 }

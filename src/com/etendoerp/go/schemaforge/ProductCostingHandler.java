@@ -22,8 +22,6 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 
-import javax.inject.Named;
-
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -81,7 +79,10 @@ import com.etendoerp.go.schemaforge.util.NeoDateFormat;
  * ({@code CostingUtils#getStandardCostDefinition}). Overlapping ranges therefore make the applied
  * cost depend on the database's execution plan. Rather than reject an overlap, this handler
  * closes the neighbouring ranges around the new row — the same thing the engine itself does in
- * {@code StandardAlgorithm#insertCost} — so the history stays contiguous and unambiguous.
+ * {@code StandardAlgorithm#insertCost} — so the history stays contiguous and unambiguous. An
+ * update of a manual row is re-validated against the dates it keeps and closes the ranges the
+ * same way (ETP-6504). Ranges are only ever shortened, never extended: moving a row's start later
+ * leaves the previous range ending where it ended, exactly as a create would.
  *
  * <h2>Known, accepted divergence</h2>
  * {@code AD_TAB} 800057 ships {@code EM_OBUIAPP_CAN_ADD='N'} and
@@ -91,11 +92,11 @@ import com.etendoerp.go.schemaforge.util.NeoDateFormat;
  * {@code DocMatchInv}), and {@code CostingUtils#getDefaultCost} consults it even when the
  * organisation's costing rule is Average. Both were reviewed and accepted for ETP-5245.
  *
- * <p>Registered via {@code ETGO_SF_ENTITY.Java_Qualifier = "productCostingHandler"}.
- * {@code @Named} only, never a normal scope — {@code lookupHandler} reads {@code @Named} off the
- * concrete class and a client proxy would not carry it.
+ * <p><b>Binding (ETP-6504).</b> Bound by {@link NeoExtension} on every channel. The row's
+ * {@code Java_Qualifier} ({@code productCostingHandler}) and the class's {@code @Named} were
+ * removed in the same change (neo-extension-migration).
  */
-@Named("productCostingHandler")
+@NeoExtension(spec = "product", entity = "costing")
 public class ProductCostingHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(ProductCostingHandler.class);
@@ -104,6 +105,8 @@ public class ProductCostingHandler implements NeoHandler {
   private static final String METHOD_POST = "POST";
   private static final String METHOD_DELETE = "DELETE";
   private static final String METHOD_GET = "GET";
+  private static final String METHOD_PATCH = "PATCH";
+  private static final String METHOD_PUT = "PUT";
 
   /** SmartClient sort parameter the DAL datasource turns into the query's ORDER BY. */
   private static final String PARAM_SORT_BY = "_sortBy";
@@ -163,6 +166,10 @@ public class ProductCostingHandler implements NeoHandler {
       return prepareCreate(context);
     }
     applyDefaultSort(context);
+    if (METHOD_GET.equals(context.getHttpMethod())) {
+      // A read never modifies the row: the engine-row guard is for PATCH/PUT/DELETE only.
+      return null;
+    }
     return guardEngineRow(context);
   }
 
@@ -203,9 +210,14 @@ public class ProductCostingHandler implements NeoHandler {
     if (NeoEndpointType.DEFAULTS.equals(context.getEndpointType())) {
       return injectCostingDefaults(context);
     }
-    if (NeoEndpointType.CRUD.equals(context.getEndpointType())
-        && METHOD_POST.equals(context.getHttpMethod())) {
-      closeAdjacentRanges(context);
+    if (!NeoEndpointType.CRUD.equals(context.getEndpointType())) {
+      return null;
+    }
+    String method = context.getHttpMethod();
+    if (METHOD_POST.equals(method)) {
+      closeAdjacentRanges(extractCreatedRecordId(context));
+    } else if (METHOD_PATCH.equals(method) || METHOD_PUT.equals(method)) {
+      closeAdjacentRanges(StringUtils.trimToNull(context.getRecordId()));
     }
     return null;
   }
@@ -344,7 +356,23 @@ public class ProductCostingHandler implements NeoHandler {
    * @return an error response, or {@code null} when the line is acceptable
    */
   private NeoResponse validate(JSONObject body) {
-    String rawCost = StringUtils.trimToNull(body.optString(FIELD_COST, null));
+    NeoResponse costError = validateCost(body);
+    if (costError != null) {
+      return costError;
+    }
+    return validateRange(parseDate(body.optString(FIELD_STARTING_DATE, null)),
+        parseDate(body.optString(FIELD_ENDING_DATE, null)));
+  }
+
+  /**
+   * Rejects a missing, unparseable or negative cost.
+   *
+   * @param body the request body
+   * @return an error response, or {@code null} when the cost is acceptable
+   */
+  private NeoResponse validateCost(JSONObject body) {
+    String rawCost = body.isNull(FIELD_COST) ? null
+        : StringUtils.trimToNull(body.optString(FIELD_COST, null));
     if (rawCost == null) {
       return NeoResponse.error(400, ERR_COST_REQUIRED);
     }
@@ -355,9 +383,17 @@ public class ProductCostingHandler implements NeoHandler {
     } catch (NumberFormatException e) {
       return NeoResponse.error(400, ERR_COST_REQUIRED);
     }
+    return null;
+  }
 
-    LocalDate from = parseDate(body.optString(FIELD_STARTING_DATE, null));
-    LocalDate to = parseDate(body.optString(FIELD_ENDING_DATE, null));
+  /**
+   * Rejects a range whose expiry date is not after its start date.
+   *
+   * @param from the start date, or {@code null} when unknown
+   * @param to the expiry date, or {@code null} when unknown
+   * @return an error response, or {@code null} when the range is acceptable
+   */
+  private NeoResponse validateRange(LocalDate from, LocalDate to) {
     if (from != null && to != null && !to.isAfter(from)) {
       return NeoResponse.error(400, ERR_INVALID_RANGE);
     }
@@ -381,10 +417,13 @@ public class ProductCostingHandler implements NeoHandler {
    * <p>Best-effort: the cost line is already created and valid on its own; failing to tidy the
    * neighbours must not turn a successful save into an error.
    *
-   * @param context the POST context whose previous result carries the created row
+   * <p>Also runs after an update of a manual row (ETP-6504), so a changed start or expiry date
+   * closes its neighbours exactly as a create would. Never after a refused write:
+   * {@code NeoServletSupport#handleWithHooks} skips {@code afterHandle} on any 4xx/5xx.
+   *
+   * @param costingId the row just created or updated, or {@code null} to do nothing
    */
-  private void closeAdjacentRanges(NeoContext context) {
-    String costingId = extractCreatedRecordId(context);
+  private void closeAdjacentRanges(String costingId) {
     if (StringUtils.isBlank(costingId)) {
       return;
     }
@@ -486,6 +525,7 @@ public class ProductCostingHandler implements NeoHandler {
     if (StringUtils.isBlank(recordId)) {
       return null;
     }
+    Costing existing;
     try {
       OBContext.setAdminMode();
       try {
@@ -496,6 +536,7 @@ public class ProductCostingHandler implements NeoHandler {
         if (!Boolean.TRUE.equals(costing.isManual())) {
           return NeoResponse.error(403, ERR_ENGINE_ROW);
         }
+        existing = costing;
       } finally {
         OBContext.restorePreviousMode();
       }
@@ -503,7 +544,60 @@ public class ProductCostingHandler implements NeoHandler {
       log.error("Could not check whether cost line {} is manual", recordId, e);
       return null;
     }
-    return stripImmutableFields(context);
+    stripImmutableFields(context);
+    try {
+      return prepareUpdate(context, existing);
+    } catch (Exception e) {
+      // Fail CLOSED, like prepareCreate: an update that skipped its validation could leave an
+      // inverted range. Only the read-only lookup above may fail open.
+      log.error("Could not prepare the update of cost line {}", recordId, e);
+      return NeoResponse.error(500, ERR_PREPARE_FAILED);
+    }
+  }
+
+  /**
+   * Re-validates an update of a manual row against the values it keeps (ETP-6504).
+   *
+   * <p>A PATCH carries only what changes, so each date the body omits is read from the stored
+   * row before checking the range. An expiry date sent empty means "in force indefinitely", as on
+   * create. A cost sent in the body gets the same checks as on create.
+   *
+   * @param context the PATCH/PUT context
+   * @param existing the stored row
+   * @return an error response, or {@code null} to let the update proceed
+   */
+  private NeoResponse prepareUpdate(NeoContext context, Costing existing) throws Exception {
+    JSONObject body = context.getRequestBody();
+    if (body == null || METHOD_DELETE.equals(context.getHttpMethod())) {
+      return null;
+    }
+    if (body.has(FIELD_ENDING_DATE) && (body.isNull(FIELD_ENDING_DATE)
+        || StringUtils.isBlank(body.optString(FIELD_ENDING_DATE, null)))) {
+      body.put(FIELD_ENDING_DATE, NeoDateFormat.toWireDate(CostingUtils.getLastDate()));
+    }
+    if (body.has(FIELD_COST)) {
+      NeoResponse costError = validateCost(body);
+      if (costError != null) {
+        return costError;
+      }
+    }
+    LocalDate from = body.has(FIELD_STARTING_DATE)
+        ? parseDate(body.optString(FIELD_STARTING_DATE, null))
+        : toLocalDate(existing.getStartingDate());
+    LocalDate to = body.has(FIELD_ENDING_DATE)
+        ? parseDate(body.optString(FIELD_ENDING_DATE, null))
+        : toLocalDate(existing.getEndingDate());
+    return validateRange(from, to);
+  }
+
+  /**
+   * Converts a stored DAL date to a calendar day.
+   *
+   * @param date the stored date, possibly a {@code java.sql.Date} (whose {@code toInstant} throws)
+   * @return the calendar day, or {@code null}
+   */
+  private static LocalDate toLocalDate(java.util.Date date) {
+    return date == null ? null : new java.sql.Date(date.getTime()).toLocalDate();
   }
 
   /**
@@ -511,11 +605,10 @@ public class ProductCostingHandler implements NeoHandler {
    * cost or made permanent after the fact.
    *
    * @param context the update context
-   * @return always {@code null} — the update itself is allowed to proceed
    */
-  private NeoResponse stripImmutableFields(NeoContext context) {
+  private void stripImmutableFields(NeoContext context) {
     if (METHOD_DELETE.equals(context.getHttpMethod())) {
-      return null;
+      return;
     }
     JSONObject body = context.getRequestBody();
     if (body != null) {
@@ -525,7 +618,6 @@ public class ProductCostingHandler implements NeoHandler {
       body.remove(FIELD_PRODUCTION);
       body.remove(FIELD_CURRENCY);
     }
-    return null;
   }
 
   // ── Defaults ────────────────────────────────────────────────────────────────
@@ -557,7 +649,8 @@ public class ProductCostingHandler implements NeoHandler {
       }
       OBContext.setAdminMode();
       try {
-        Product product = OBDal.getInstance().get(Product.class, productId);
+        // ETP-5819: productId comes from the request.
+        Product product = TenantOwnership.loadOwned(Product.class, productId);
         if (product != null && product.getCreationDate() != null) {
           defaults.put(FIELD_STARTING_DATE, NeoDateFormat.toWireDate(product.getCreationDate()));
         }
@@ -621,12 +714,12 @@ public class ProductCostingHandler implements NeoHandler {
   /**
    * Resolves the owning product for a {@code /defaults} request.
    *
-   * <p>Two transports, two places to look. {@code NeoHookDispatcher#buildHookContext} does not
-   * copy query parameters onto the context it builds for a REST {@code /defaults} hook, so there
-   * the product has to come from the servlet request (the approach
-   * {@code InvoiceExchangeRateHandler#readParentIdFromRequest} takes). {@code McpHookExecutor},
-   * on the other hand, does populate {@code queryParams} and has no servlet request behind it —
-   * so checking the context first and the request second is the only form that works on both.
+   * <p>Two transports, two places to look. {@code NeoSubEndpointDispatcher} now copies the query
+   * string onto the context it builds for a REST {@code /defaults} hook (ETP-5680), and
+   * {@code McpHookExecutor} has always populated {@code queryParams}; so the context is checked
+   * first. The servlet request ({@code InvoiceExchangeRateHandler#readParentIdFromRequest} takes
+   * the same approach) stays as the second look, for any path that still builds a hook context
+   * without the query map.
    *
    * @param context the {@code /defaults} context
    * @return the parent product id, or {@code null} when neither transport carries one

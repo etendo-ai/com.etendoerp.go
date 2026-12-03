@@ -2,6 +2,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
 import javax.servlet.http.HttpServletRequest;
@@ -14,6 +15,9 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.schemaforge.NeoAttachmentAuthorizer.Access;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoImageHelper;
@@ -53,6 +57,7 @@ class NeoBuiltInEndpointHandler {
   private final NeoDiscoveryHandler discoveryHandler;
   private final Fiscal303BoxesHandler fiscal303Handler;
   private final Fiscal349BoxesHandler fiscal349Handler;
+  private final Fiscal390BoxesHandler fiscal390Handler;
   private final TransactionalEmailService transactionalEmailService;
 
   NeoBuiltInEndpointHandler(NeoServlet servlet, NeoDiscoveryHandler discoveryHandler) {
@@ -65,10 +70,23 @@ class NeoBuiltInEndpointHandler {
     this.discoveryHandler = discoveryHandler;
     this.fiscal303Handler = new Fiscal303BoxesHandler(servlet);
     this.fiscal349Handler = new Fiscal349BoxesHandler(servlet);
+    this.fiscal390Handler = new Fiscal390BoxesHandler(servlet);
     // ETP-5438 — every declaration PUT arrives through /fiscal303/declarations whatever its
-    // model, so each handler's CRUD delegate must reach both models' snapshot compute.
-    AbstractFiscalHandler.linkSubmittedSnapshotProviders(fiscal303Handler, fiscal349Handler);
+    // model, so each handler's CRUD delegate must reach every model's snapshot compute.
+    AbstractFiscalHandler.linkSubmittedSnapshotProviders(fiscal303Handler, fiscal349Handler,
+        fiscal390Handler);
     this.transactionalEmailService = transactionalEmailService;
+  }
+
+  /** The fiscal-model handler of {@code /fiscal303}, {@code /fiscal349} or {@code /fiscal390}. */
+  private AbstractFiscalHandler fiscalHandlerFor(String specName) {
+    if ("fiscal303".equals(specName)) {
+      return fiscal303Handler;
+    }
+    if ("fiscal349".equals(specName)) {
+      return fiscal349Handler;
+    }
+    return "fiscal390".equals(specName) ? fiscal390Handler : null;
   }
 
   boolean handle(NeoServlet.NeoPathInfo pathInfo, String method,
@@ -91,8 +109,37 @@ class NeoBuiltInEndpointHandler {
     if ("session".equals(pathInfo.specName)) {
       return handleSessionEndpoint(method, response);
     }
+    if (handleStoredResourceEndpoint(pathInfo, method, request, response)) {
+      return true;
+    }
+    // ETP-6047: the invoice inbox bulk upload. The branch only delegates; the flag, the access
+    // check and the entity work live in InvoiceInboxUploadEndpoint. Any other verb or path of this
+    // spec falls through to the regular spec router.
+    if (InvoiceInboxUploadEndpoint.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxUploadEndpoint.handle(request));
+      return true;
+    }
+    AbstractFiscalHandler fiscalHandler = fiscalHandlerFor(pathInfo.specName);
+    if (fiscalHandler != null) {
+      fiscalHandler.handle(pathInfo.entityName, method, request, response);
+      return true;
+    }
+    return handleConfigurationAndUtilityEndpoint(pathInfo, method, request, response);
+  }
+
+  /**
+   * The per-user / per-tenant stored resources: saved filters, grid views, the fiscal certificate
+   * and attachments. Each branch only delegates; returns {@code false} when the spec is none of
+   * them.
+   */
+  private boolean handleStoredResourceEndpoint(NeoServlet.NeoPathInfo pathInfo, String method,
+      HttpServletRequest request, HttpServletResponse response) throws IOException {
     if ("filters".equals(pathInfo.specName)) {
       handleFiltersEndpoint(pathInfo, method, request, response);
+      return true;
+    }
+    if ("grid-views".equals(pathInfo.specName)) {
+      handleGridViewsEndpoint(pathInfo, method, request, response);
       return true;
     }
     if ("certificate".equals(pathInfo.specName)) {
@@ -103,14 +150,16 @@ class NeoBuiltInEndpointHandler {
       handleAttachmentsEndpoint(method, request, response);
       return true;
     }
-    if ("fiscal303".equals(pathInfo.specName)) {
-      fiscal303Handler.handle(pathInfo.entityName, method, request, response);
-      return true;
-    }
-    if ("fiscal349".equals(pathInfo.specName)) {
-      fiscal349Handler.handle(pathInfo.entityName, method, request, response);
-      return true;
-    }
+    return false;
+  }
+
+  /**
+   * The configuration and utility built-ins checked last: the fiscal-models catalog, the email
+   * contracts, the amortization plan generator and the exchange-rate validator. Returns
+   * {@code false} when the request is none of them, so it falls through to the spec router.
+   */
+  private boolean handleConfigurationAndUtilityEndpoint(NeoServlet.NeoPathInfo pathInfo,
+      String method, HttpServletRequest request, HttpServletResponse response) throws IOException {
     if ("fiscal-models-catalog".equals(pathInfo.specName)) {
       handleFiscalModelsCatalogEndpoint(method, request, response);
       return true;
@@ -215,8 +264,13 @@ class NeoBuiltInEndpointHandler {
   private void handleFilterPresetMutation(NeoServlet.NeoPathInfo pathInfo, String method,
       HttpServletRequest request, HttpServletResponse response) throws IOException {
     if ("PUT".equals(method)) {
-      NeoFiltersService.savePreset(pathInfo.entityName, pathInfo.recordId,
-          NeoRequestBodyParser.readRequestBody(request));
+      try {
+        NeoFiltersService.savePreset(pathInfo.entityName, pathInfo.recordId,
+            NeoRequestBodyParser.readRequestBody(request));
+      } catch (IllegalArgumentException e) {
+        servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+        return;
+      }
       OBDal.getInstance().flush();
       servlet.writeResponse(response, null);
       return;
@@ -229,6 +283,78 @@ class NeoBuiltInEndpointHandler {
     }
     servlet.sendError(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
         "Filters endpoint only supports GET, PUT and DELETE");
+  }
+
+  /** Handles a personal list view at {@code /sws/neo/grid-views/{spec}/{entity}}. */
+  private void handleGridViewsEndpoint(NeoServlet.NeoPathInfo pathInfo, String method,
+      HttpServletRequest request, HttpServletResponse response) throws IOException {
+    String specName = pathInfo.entityName;
+    String entityName = pathInfo.recordId;
+    if (StringUtils.isBlank(specName) || StringUtils.isBlank(entityName)
+        || !isStrictGridViewPath(request.getPathInfo())) {
+      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
+          "Spec and entity required: /sws/neo/grid-views/{spec}/{entity}");
+      return;
+    }
+    SFSpec spec = NeoServletSupport.findSpec(specName);
+    if (spec == null || !"W".equals(spec.getSpecType())) {
+      servlet.sendError(response, HttpServletResponse.SC_NOT_FOUND, "Window spec not found");
+      return;
+    }
+    if (!servlet.authenticator.hasWindowAccessForSpec(spec, method)) {
+      servlet.sendError(response, HttpServletResponse.SC_FORBIDDEN, "Access denied to spec for current role");
+      return;
+    }
+    if (servlet.findEntity(spec.getId(), entityName) == null) {
+      servlet.sendError(response, HttpServletResponse.SC_NOT_FOUND, "Entity not found");
+      return;
+    }
+    if (METHOD_GET.equals(method)) {
+      JSONObject view = NeoGridViewsService.getView(specName, entityName);
+      servlet.writeResponse(response, view == null ? null : NeoResponse.ok(view));
+      return;
+    }
+    if ("PUT".equals(method)) {
+      try {
+        JSONObject view = NeoGridViewsService.saveView(specName, entityName,
+            readGridViewBody(request));
+        OBDal.getInstance().flush();
+        servlet.writeResponse(response, NeoResponse.ok(view));
+      } catch (IllegalArgumentException e) {
+        servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+      }
+      return;
+    }
+    if (METHOD_DELETE.equals(method)) {
+      NeoGridViewsService.deleteView(specName, entityName);
+      OBDal.getInstance().flush();
+      servlet.writeResponse(response, null);
+      return;
+    }
+    servlet.sendError(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+        "Grid views endpoint only supports GET, PUT and DELETE");
+  }
+
+  private String readGridViewBody(HttpServletRequest request) throws IOException {
+    final int maxBytes = 65536;
+    if (request.getContentLengthLong() > maxBytes) {
+      throw new IllegalArgumentException("Grid view body is too large");
+    }
+    byte[] body = request.getInputStream().readNBytes(maxBytes + 1);
+    if (body.length > maxBytes) {
+      throw new IllegalArgumentException("Grid view body is too large");
+    }
+    return new String(body, StandardCharsets.UTF_8);
+  }
+
+  private boolean isStrictGridViewPath(String pathInfo) {
+    if (pathInfo == null) {
+      return false;
+    }
+    String normalized = pathInfo.startsWith("/") ? pathInfo.substring(1) : pathInfo;
+    String[] parts = normalized.split("/", -1);
+    return parts.length == 3 && "grid-views".equals(parts[0])
+        && StringUtils.isNotBlank(parts[1]) && StringUtils.isNotBlank(parts[2]);
   }
 
   private void handleEmailContractsEndpoint(NeoServlet.NeoPathInfo pathInfo, String method,
@@ -361,11 +487,18 @@ class NeoBuiltInEndpointHandler {
     }
 
     if ("GET".equals(method)) {
+      if (isParentDenied(tableName, recordId, Access.READ, response)) {
+        return;
+      }
       servlet.writeResponse(response, NeoAttachmentsHelper.handleList(tableName, recordId));
       return;
     }
     if ("POST".equals(method)) {
-      // ETP-5205 — write-tier check before the multipart is touched.
+      // ETP-4570 — the parent record is authorized (and its existence hidden) before the multipart
+      // is touched; ETP-5205 — then the write tier.
+      if (isParentDenied(tableName, recordId, Access.WRITE, response)) {
+        return;
+      }
       NeoResponse denied = NeoAttachmentAuthorizer.checkWriteOnTable(tableName);
       if (denied != null) {
         servlet.writeResponse(response, denied);
@@ -410,6 +543,9 @@ class NeoBuiltInEndpointHandler {
           "Attachments " + subresource + " endpoint only supports GET");
       return;
     }
+    if (isParentDenied(tableName, recordId, Access.READ, response)) {
+      return;
+    }
     if (ATTACHMENTS_SEGMENT_ZIP.equals(subresource)) {
       NeoAttachmentsDownloader.handleDownloadAll(tableName, recordId,
           request.getParameter(ATTACHMENT_IDS_PARAM), response);
@@ -441,6 +577,10 @@ class NeoBuiltInEndpointHandler {
     }
 
     if ("GET".equals(method)) {
+      if (NeoAttachmentAuthorizer.authorizeById(attachmentId, Access.READ) == null) {
+        servlet.writeResponse(response, NeoAttachmentAuthorizer.notFound());
+        return;
+      }
       NeoAttachmentsDownloader.handleDownload(attachmentId, response);
       return;
     }
@@ -492,6 +632,20 @@ class NeoBuiltInEndpointHandler {
   }
 
   /**
+   * ETP-4570 — parent-record authorization for an operation addressed by table and record.
+   *
+   * @return {@code true} when the uniform 404 was already written and the caller must stop
+   */
+  private boolean isParentDenied(String tableName, String recordId, Access access,
+      HttpServletResponse response) throws IOException {
+    if (NeoAttachmentAuthorizer.authorizeByRecord(tableName, recordId, access)) {
+      return false;
+    }
+    servlet.writeResponse(response, NeoAttachmentAuthorizer.notFound());
+    return true;
+  }
+
+  /**
    * ETP-5205 — write-tier check for an attachment addressed by id ({@link NeoAttachmentAuthorizer}).
    * Only DELETE and PATCH are checked; any other verb falls through to the caller's own 405.
    *
@@ -501,6 +655,12 @@ class NeoBuiltInEndpointHandler {
       HttpServletResponse response) throws IOException {
     if (!METHOD_DELETE.equals(method) && !METHOD_PATCH.equals(method)) {
       return false;
+    }
+    // ETP-4570 — parent-record authorization first, so a foreign id answers the same 404 as a
+    // missing one; the 403 write tier is only ever revealed for an attachment the caller can reach.
+    if (NeoAttachmentAuthorizer.authorizeById(attachmentId, Access.WRITE) == null) {
+      servlet.writeResponse(response, NeoAttachmentAuthorizer.notFound());
+      return true;
     }
     NeoResponse denied = NeoAttachmentAuthorizer.checkWriteOnAttachment(attachmentId);
     if (denied == null) {
@@ -524,7 +684,7 @@ class NeoBuiltInEndpointHandler {
       return Optional.empty();
     }
     try {
-      JSONObject json = new JSONObject(body);
+      JSONObject json = BoundedJsonParser.parseObject(body);
       if (!json.has(IS_MAIN_FIELD) || json.isNull(IS_MAIN_FIELD)) {
         servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
             "Required field: isMain");
@@ -574,7 +734,7 @@ class NeoBuiltInEndpointHandler {
       return null;
     }
     try {
-      JSONObject json = new JSONObject(body);
+      JSONObject json = BoundedJsonParser.parseObject(body);
       if (!json.has(DESCRIPTION_FIELD) || json.isNull(DESCRIPTION_FIELD)) {
         return null;
       }
@@ -619,7 +779,7 @@ class NeoBuiltInEndpointHandler {
     String assetId;
     try {
       String body = readBody(request);
-      JSONObject json = new JSONObject(body);
+      JSONObject json = BoundedJsonParser.parseObject(body);
       assetId = json.optString("assetId", null);
     } catch (Exception e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,

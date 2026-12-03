@@ -21,7 +21,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -57,6 +56,7 @@ import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.enterprise.OrganizationInformation;
@@ -70,6 +70,7 @@ import org.openbravo.model.common.enterprise.Locator;
 import org.openbravo.model.common.enterprise.Warehouse;
 import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.invoice.ReversedInvoice;
+import org.openbravo.model.common.uom.UOM;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 
@@ -80,8 +81,8 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *
  * <p>Covers:
  * <ul>
- *   <li>{@code handle()} — non-ACTION exit, clone delegation, unknown action, wrong method,
- *       documentAction with null/real receiptId (fillMissingStorageBins paths), and
+ *   <li>{@code handle()} — wrong method,
+ *       documentAction with a real receiptId (fillMissingStorageBins paths), and
  *       missing required params for each action.</li>
  *   <li>{@code handleImportShipmentLines()} — missing recordId, receipt not found, no lines.</li>
  *   <li>{@code handleAvailableShipments()} — missing businessPartner, SQL empty, SQL with rows.</li>
@@ -95,7 +96,13 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       contract refuses malformed agent calls while accepting the bodies the flow sends.</li>
  * </ul>
  *
+ * <p>What it shares with the return to vendor (posting/unpost/sifDefaults wiring, the generic
+ * action routing) is covered by {@code AbstractReturnDocumentHeaderHandlerTest}.
+ *
  * @covers com.etendoerp.go.schemaforge.ReturnMaterialReceiptHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.NeoQuotaCreateCheck
+ * @covers com.etendoerp.go.schemaforge.InvoiceSifPreset
+ * @covers com.etendoerp.go.schemaforge.ReturnInvoiceSupport
  */
 public class ReturnMaterialReceiptHeaderHandlerTest {
 
@@ -113,36 +120,7 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
     when(handler.cloneRecordHandler.handle(any())).thenReturn(null);
   }
 
-  // ── handle() — non-ACTION early exit ──────────────────────────────────────
-
-  @Test
-  public void testHandleReturnsNullForNonActionEndpoint() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("GET").endpointType(NeoEndpointType.CRUD).build();
-    assertNull(handler.handle(ctx));
-  }
-
-  // ── handle() — clone handler delegation ───────────────────────────────────
-
-  @Test
-  public void testHandleDelegatesToCloneHandlerAndReturnsItsResponse() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("clone").build();
-    NeoResponse cloneResp = new NeoResponse(200, new JSONObject());
-    when(handler.cloneRecordHandler.handle(ctx)).thenReturn(cloneResp);
-    assertSame(cloneResp, handler.handle(ctx));
-  }
-
   // ── handle() — action routing ─────────────────────────────────────────────
-
-  @Test
-  public void testHandleReturnsNullForUnknownAction() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("unknownAction").build();
-    assertNull(handler.handle(ctx));
-  }
 
   @Test
   public void testHandleReturnsNullForKnownActionWithWrongMethod() {
@@ -153,15 +131,6 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
   }
 
   // ── handle() — documentAction / fillMissingStorageBins ────────────────────
-
-  @Test
-  public void testHandleDocumentActionWithNullReceiptIdReturnsNull() {
-    // fillMissingStorageBins early-returns when receiptId is null
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("documentAction").recordId(null).build();
-    assertNull(handler.handle(ctx));
-  }
 
   @Test
   public void testHandleDocumentActionReceiptNotFoundSkipsFillAndReturnsNull() {
@@ -228,16 +197,6 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
     assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
   }
 
-  @Test
-  public void testHandleCreateReturnInvoiceMissingRecordIdReturnsBadRequest() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("createReturnInvoice").recordId(null).build();
-    NeoResponse result = handler.handle(ctx);
-    assertNotNull(result);
-    assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
-  }
-
   // ── actionContracts() — published to agents, served by handle() ───────────
 
   /**
@@ -254,9 +213,27 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
           .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
           .fieldName(action).recordId(null).build();
       NeoResponse result = handler.handle(ctx);
+      if ("documentAction".equals(action)) {
+        assertNull("completion is the native process", result);
+        continue;
+      }
+      if ("post".equals(action) || "unpost".equals(action)) {
+        // ETP-5714: served by DocumentPostingService, which handle() consults first; it is not
+        // injected here, so handle() falls through exactly as for any action the entity leaves out.
+        continue;
+      }
       assertNotNull(action + " is dispatched by handle()", result);
       assertEquals(action, HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
     }
+  }
+
+  /** The return flow ends with the completion button, published for agents (ETP-5711). */
+  @Test
+  public void testActionContractsPublishCompletionLast() {
+    java.util.List<String> names = java.util.List.copyOf(handler.actionContracts().keySet());
+
+    assertEquals("documentAction", names.get(names.size() - 1));
+    assertTrue(handler.actionContracts().get("documentAction").getDescription().contains("DRAFT"));
   }
 
   /**
@@ -278,6 +255,8 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
         { "rectifiableInvoices", "{\"startRow\":0,\"pageSize\":20,\"search\":\"\"}", null,
             null },
         { "createReturnInvoice", "{\"originInvoices\":[\"X\"]}", null, null },
+        { "documentAction", "{\"docAction\":\"CO\"}", null, null },
+        { "documentAction", "{\"docAction\":\"VO\"}", "field", "docAction" },
     };
     Map<String, NeoActionContract> contracts = handler.actionContracts();
     for (Object[] c : cases) {
@@ -473,6 +452,48 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
     }
   }
 
+  /**
+   * ETP-5051 — the rectificative invoice created from the return receipt is refused by a plan quota
+   * ({@code ReturnInvoiceSupport} checks it before the completion commits): the handler answers
+   * 403 {@code QUOTA_EXCEEDED}, not its generic 500, and the creation is rolled back.
+   */
+  @Test
+  public void testHandleCreateReturnInvoiceOverABlockQuotaAnswers403AndRollsBack()
+      throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<ReturnShipmentUtils> utils = Mockito.mockStatic(ReturnShipmentUtils.class);
+         MockedStatic<ReturnInvoiceSupport> support =
+             Mockito.mockStatic(ReturnInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      ShipmentInOut receipt = mock(ShipmentInOut.class);
+      when(dal.get(ShipmentInOut.class, "rec-1")).thenReturn(receipt);
+      when(receipt.getDocumentStatus()).thenReturn("CO");
+      ShipmentInOutLine line = mock(ShipmentInOutLine.class);
+      when(line.getProduct()).thenReturn(mock(Product.class));
+      when(receipt.getMaterialMgmtShipmentInOutLineList())
+          .thenReturn(Collections.singletonList(line));
+      Organization org = mock(Organization.class);
+      when(org.getId()).thenReturn("org-1");
+      when(receipt.getOrganization()).thenReturn(org);
+      DocumentType docType = mock(DocumentType.class);
+      // ETP-6179: the handler resolves it through the lookup the sifDefaults preview shares.
+      utils.when(() -> ReturnShipmentUtils.findReturnInvoiceDocType(receipt)).thenReturn(docType);
+      support.when(() -> ReturnInvoiceSupport.createReturnInvoice(any(), anyString(), any(),
+          any(), any(ReturnInvoiceSupport.ReturnInvoiceKind.class), any(), any()))
+          .thenThrow(QuotaRefusalTestSupport.refusal());
+
+      NeoResponse result = handler.handle(NeoContext.builder()
+          .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+          .fieldName("createReturnInvoice").recordId("rec-1").build());
+
+      QuotaRefusalTestSupport.assertQuotaExceeded(result);
+      Mockito.verify(dal).rollbackAndClose();
+      Mockito.verify(dal, Mockito.never()).commitAndClose();
+    }
+  }
+
   @Test
   public void testHandleCreateReturnInvoiceReceiptNotCompletedReturnsBadRequest() {
     try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
@@ -490,6 +511,250 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
       assertNotNull(result);
       assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
     }
+  }
+
+  /**
+   * ETP-6179 CP-12: the SPA asks a validateOnly dry run BEFORE confirming the draft return. A
+   * customer without payment terms/method is refused right there (same 400 and message as the
+   * real call), so the return is never confirmed without its rectificativa. Nothing is saved.
+   */
+  @Test
+  public void testValidateOnlyOnADraftRefusesACustomerWithoutPaymentTermsAndSavesNothing()
+      throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      when(provider.get(Invoice.class)).thenReturn(mock(Invoice.class));
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      ShipmentInOut receipt = draftReceiptWithOneLine(dal);
+      stubRectificativeDocType(dal);
+      BusinessPartner bp = mock(BusinessPartner.class);
+      when(receipt.getBusinessPartner()).thenReturn(bp);
+      when(bp.getPaymentTerms()).thenReturn(null);
+
+      NeoResponse result = handler.handle(NeoContext.builder()
+          .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+          .fieldName("createReturnInvoice").recordId("rec-1")
+          .requestBody(new JSONObject().put("validateOnly", true)).build());
+
+      assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
+      assertEquals(BP_FINANCIALS_MISSING, errorMessage(result));
+      Mockito.verify(dal, Mockito.never()).save(any());
+    }
+  }
+
+  /**
+   * ETP-6179 CP-12: a dry run that passes every check answers 200 {validateOnly:true} on the
+   * draft, saving no invoice and completing nothing.
+   */
+  @Test
+  public void testValidateOnlyOnADraftThatPassesAnswersOkAndSavesNothing() throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class);
+         MockedStatic<NeoBackgroundDefaultsService> defaults =
+             Mockito.mockStatic(NeoBackgroundDefaultsService.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      Invoice invoice = mock(Invoice.class);
+      when(provider.get(Invoice.class)).thenReturn(invoice);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      ShipmentInOut receipt = draftReceiptWithOneLine(dal);
+      stubRectificativeDocType(dal);
+      BusinessPartner bp = mock(BusinessPartner.class);
+      when(receipt.getBusinessPartner()).thenReturn(bp);
+      when(invoice.getCurrency()).thenReturn(mock(org.openbravo.model.common.currency.Currency.class));
+      InvoiceLine il = mock(InvoiceLine.class);
+      when(handler.createDraftInvoiceHandler.createShipmentInvoiceLine(
+          any(), any(), any(), anyLong())).thenReturn(il);
+      when(il.getUnitPrice()).thenReturn(new BigDecimal("10.00"));
+      Invoice source = mock(Invoice.class);
+      Session session = mock(Session.class);
+      when(dal.getSession()).thenReturn(session);
+      Query invoiceQuery = mock(Query.class);
+      when(session.createQuery(anyString(), eq(Invoice.class))).thenReturn(invoiceQuery);
+      when(invoiceQuery.setParameter(anyString(), any())).thenReturn(invoiceQuery);
+      when(invoiceQuery.setMaxResults(anyInt())).thenReturn(invoiceQuery);
+      when(invoiceQuery.list()).thenReturn(Collections.singletonList(source));
+      ShipmentInOutLine line = receipt.getMaterialMgmtShipmentInOutLineList().get(0);
+      when(line.getCanceledInoutLine()).thenReturn(mock(ShipmentInOutLine.class));
+
+      NeoResponse result = handler.handle(NeoContext.builder()
+          .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+          .fieldName("createReturnInvoice").recordId("rec-1")
+          .requestBody(new JSONObject().put("validateOnly", true)).build());
+
+      assertEquals(200, result.getHttpStatus());
+      JSONObject data = result.getBody().getJSONObject("response").getJSONObject("data");
+      assertTrue(data.getBoolean("validateOnly"));
+      assertEquals("inv-src-1", data.getJSONArray("rectifiedInvoices").getString(0));
+      Mockito.verify(dal, Mockito.never()).save(any());
+      Mockito.verify(dal, Mockito.never()).flush();
+    }
+  }
+
+  /**
+   * ETP-6179 CP-12: only the JSON boolean {@code true} is a dry run; anything else reads as no.
+   */
+  @Test
+  public void testIsValidateOnlyAcceptsOnlyTheJsonBooleanTrue() throws Exception {
+    assertTrue(ReturnInvoiceSupport.isValidateOnly(new JSONObject().put("validateOnly", true)));
+    assertFalse(ReturnInvoiceSupport.isValidateOnly(null));
+    assertFalse(ReturnInvoiceSupport.isValidateOnly(new JSONObject()));
+    for (Object value : new Object[] {false, "true", 1, "1", JSONObject.NULL}) {
+      assertFalse(String.valueOf(value),
+          ReturnInvoiceSupport.isValidateOnly(new JSONObject().put("validateOnly", value)));
+    }
+  }
+
+  /**
+   * ETP-6179 CP-12: a draft return without a real dry run (no flag, false, or a non-boolean such
+   * as the string "true" or 1) is still refused 400 before anything is read or saved; so is a
+   * dry run on a status other than draft or completed.
+   */
+  @Test
+  public void testCreateReturnInvoiceOnANonCompletedReturnWithoutARealDryRunIsStill400()
+      throws Exception {
+    Object[][] cases = {
+        {"DR", new JSONObject()},
+        {"DR", new JSONObject().put("validateOnly", false)},
+        {"DR", new JSONObject().put("validateOnly", "true")},
+        {"DR", new JSONObject().put("validateOnly", 1)},
+        {"VO", new JSONObject().put("validateOnly", true)},
+    };
+    for (Object[] c : cases) {
+      try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+        OBDal dal = mock(OBDal.class);
+        dalMock.when(OBDal::getInstance).thenReturn(dal);
+        ShipmentInOut receipt = mock(ShipmentInOut.class);
+        when(dal.get(ShipmentInOut.class, "rec-1")).thenReturn(receipt);
+        when(receipt.getDocumentStatus()).thenReturn((String) c[0]);
+
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("rec-1")
+            .requestBody((JSONObject) c[1]).build());
+
+        String label = c[0] + " " + c[1];
+        assertEquals(label, HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
+        assertEquals(label, "Receipt must be completed before creating a return invoice",
+            errorMessage(result));
+        Mockito.verify(receipt, Mockito.never()).getMaterialMgmtShipmentInOutLineList();
+        Mockito.verify(dal, Mockito.never()).save(any());
+      }
+    }
+  }
+
+  /**
+   * ETP-6179 CP-12: a dry run is not limited to drafts. On a completed return it answers 200
+   * {validateOnly:true, rectifiedInvoices} and creates nothing: no save, no flush, no link, no
+   * completion.
+   */
+  @Test
+  public void testValidateOnlyOnACompletedReturnAnswersOkAndCreatesNothing() throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-dry");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("rec-1")
+            .requestBody(new JSONObject().put("validateOnly", true)).build());
+
+        assertEquals(200, result.getHttpStatus());
+        JSONObject data = result.getBody().getJSONObject("response").getJSONObject("data");
+        assertTrue(data.getBoolean("validateOnly"));
+        assertEquals(1, data.getJSONArray("rectifiedInvoices").length());
+        assertEquals("inv-src-1", data.getJSONArray("rectifiedInvoices").getString(0));
+        assertFalse("a dry run reports no created invoice", data.has("id"));
+        Mockito.verify(dal, Mockito.never()).save(any());
+        Mockito.verify(dal, Mockito.never()).flush();
+        Mockito.verify(provider, Mockito.never()).get(ReversedInvoice.class);
+        Mockito.verify(completion.processInvoiceUtil, Mockito.never())
+            .process(anyString(), anyString(), anyString(), anyString(), anyString(), any(), any());
+      }
+    }
+  }
+
+  /**
+   * ETP-6179 CP-12: validateOnly given as a non-boolean (the string "true", the number 1) is not
+   * a dry run: on a completed return it runs the real creation and completes the invoice.
+   */
+  @Test
+  public void testNonBooleanValidateOnlyRunsTheRealCreation() throws Exception {
+    for (Object flag : new Object[] {"true", 1}) {
+      try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+        OBDal dal = mock(OBDal.class);
+        dalMock.when(OBDal::getInstance).thenReturn(dal);
+        OBProvider provider = mock(OBProvider.class);
+        providerMock.when(OBProvider::getInstance).thenReturn(provider);
+        stubReturnInvoiceQueries(dal, "inv-src-1");
+        Invoice invoice = mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-real");
+
+        try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+          mockCompletedInvoice(dal, "ret-inv-real", "REC-REAL", "CO");
+
+          NeoResponse result = handler.handle(NeoContext.builder()
+              .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+              .fieldName("createReturnInvoice").recordId("rec-1")
+              .requestBody(new JSONObject().put("validateOnly", flag)).build());
+
+          String label = String.valueOf(flag);
+          assertEquals(label, 200, result.getHttpStatus());
+          JSONObject data = result.getBody().getJSONObject("response").getJSONObject("data");
+          assertEquals(label, "ret-inv-real", data.getString("id"));
+          assertFalse(label, data.has("validateOnly"));
+          Mockito.verify(dal).save(invoice);
+          Mockito.verify(completion.processInvoiceUtil)
+              .process(eq("ret-inv-real"), eq("CO"), anyString(), anyString(), anyString(), any(),
+                  any());
+        }
+      }
+    }
+  }
+
+  private static ShipmentInOut draftReceiptWithOneLine(OBDal dal) {
+    ShipmentInOut receipt = mock(ShipmentInOut.class);
+    when(dal.get(ShipmentInOut.class, "rec-1")).thenReturn(receipt);
+    when(receipt.getDocumentStatus()).thenReturn("DR");
+    ShipmentInOutLine line = mock(ShipmentInOutLine.class);
+    when(line.getProduct()).thenReturn(mock(Product.class));
+    when(line.getMovementQuantity()).thenReturn(new BigDecimal("5.00"));
+    when(receipt.getMaterialMgmtShipmentInOutLineList())
+        .thenReturn(Collections.singletonList(line));
+    Organization org = mock(Organization.class);
+    when(receipt.getOrganization()).thenReturn(org);
+    when(org.getId()).thenReturn("org-1");
+    return receipt;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void stubRectificativeDocType(OBDal dal) {
+    DocumentType docType = mock(DocumentType.class);
+    Organization docOrg = mock(Organization.class);
+    when(docType.getOrganization()).thenReturn(docOrg);
+    when(docOrg.getId()).thenReturn("org-1");
+    OBCriteria<DocumentType> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(DocumentType.class)).thenReturn(criteria);
+    when(criteria.add(any())).thenReturn(criteria);
+    when(criteria.addOrderBy(anyString(), anyBoolean())).thenReturn(criteria);
+    when(criteria.list()).thenReturn(Collections.singletonList(docType));
   }
 
   @Test
@@ -736,8 +1001,10 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
       InvoiceLine il = mock(InvoiceLine.class);
       when(handler.createDraftInvoiceHandler.createShipmentInvoiceLine(
           any(), any(), any(), anyLong())).thenReturn(il);
-      // il.getUnitPrice()=null → unitPrice=0; invoice.getPriceList()=null → skip resolvePriceFromPriceList
-      // il.getTax()=null → resolveApplicableTax (NPE caught internally → null); unitPrice=0 → no throw
+      // ETP-5712: a line the price chain leaves at 0 is now refused (422) before anything is
+      // saved, so the success path prices it (il.getUnitPrice()=10) and gives it its tax.
+      when(il.getUnitPrice()).thenReturn(new BigDecimal("10.00"));
+      when(il.getTax()).thenReturn(mock(org.openbravo.model.financialmgmt.tax.TaxRate.class));
 
       // ensureDocumentNo, getSupport().ensureLineGrossAmounts
       InvoiceFromOrderSupport support = mock(InvoiceFromOrderSupport.class);
@@ -793,6 +1060,41 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
         Mockito.verify(completion.processInvoiceUtil, Mockito.times(1))
             .process(eq("ret-inv-2"), eq("CO"), anyString(), anyString(), anyString(), any(), any());
         assertNotNull(invoice);
+        Mockito.verify(dal, Mockito.never()).rollbackAndClose();
+      }
+    }
+  }
+
+  /**
+   * ETP-5712: the sales-side return shares {@code createReturnInvoice}; a completion that throws at
+   * runtime is answered 500 and the draft is discarded explicitly, never committed.
+   */
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void handleCreateReturnInvoice_completionThrowsAtRuntime_answers500AndRollsBack()
+      throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-6");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        Mockito.when(completion.processInvoiceUtil.process(
+            anyString(), eq("CO"), anyString(), anyString(), anyString(), any(), any()))
+            .thenThrow(new IllegalStateException("hook boom"));
+
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("rec-1").build());
+
+        assertEquals(500, result.getHttpStatus());
+        Mockito.verify(dal, Mockito.times(1)).rollbackAndClose();
+        Mockito.verify(dal, Mockito.never()).commitAndClose();
       }
     }
   }
@@ -834,6 +1136,9 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
       assertNotNull(result);
       assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
       assertEquals(ReturnShipmentUtils.ERR_RECTIFIED_INVOICE_REQUIRED, errorMessage(result));
+      // ETP-5712: the agent must read WHY (nothing was invoiced) and WHAT to do, not a UI hint.
+      assertTrue(errorMessage(result), errorMessage(result).contains("no invoice to rectify"));
+      assertTrue(errorMessage(result), errorMessage(result).contains("originInvoices"));
       Mockito.verify(provider, Mockito.never()).get(Invoice.class);
       Mockito.verify(dal, Mockito.never()).save(any());
     }
@@ -983,13 +1288,203 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
     }
   }
 
+  // ── ETP-5712: discoverability, response shape, duplicates, zero-amount guard ──────
+
+  /** ETP-5712: the createReturnInvoice description warns about duplicates and lists the response. */
   @Test
-  public void handleRectifiableInvoices_missingRecordIdReturnsBadRequest() {
-    NeoResponse result = handler.handle(NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-        .fieldName("rectifiableInvoices").build());
-    assertNotNull(result);
-    assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
+  public void testCreateReturnInvoiceDescriptionWarnsAboutDuplicatesAndListsTheResponse() {
+    String text = handler.actionContracts().get("createReturnInvoice").getDescription();
+
+    assertTrue(text, text.contains("hasReturnInvoice"));
+    assertTrue(text, text.contains("previousReturnInvoices"));
+    assertTrue(text, text.contains("returnInvoiceWithoutAmount"));
+    assertTrue(text, text.contains("grandTotalAmount"));
+    assertTrue(text, text.contains("factura rectificativa"));
+    String flow = handler.actionContracts().get("availableShipments").getDescription();
+    assertTrue("the FLOW text says the confirmation does not create it: " + flow,
+        flow.contains("does NOT create the factura rectificativa"));
+  }
+
+  /**
+   * ETP-5712: the answer says what was created: document type, direction, amounts READ AFTER the
+   * completion (the DB triggers compute the totals there, so the invoice is refreshed first), the
+   * return it is linked to, the invoices it rectifies, and the rectificativas the return already
+   * had before this call.
+   */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  @Test
+  public void handleCreateReturnInvoice_responseCarriesTypeAmountsAndLinkage() throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-1");
+      ShipmentInOut receipt = dal.get(ShipmentInOut.class, "rec-1");
+      when(receipt.getId()).thenReturn("rec-1");
+      when(receipt.getDocumentNo()).thenReturn("RMR-0001");
+      Invoice origin = mock(Invoice.class);
+      when(origin.getDocumentNo()).thenReturn("FV-0042");
+      when(dal.get(eq(Invoice.class), eq("inv-src-1"))).thenReturn(origin);
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        Invoice completed = mockCompletedInvoice(dal, "ret-inv-1", "REC-1000001", "CO");
+        DocumentType type = mock(DocumentType.class);
+        when(type.getName()).thenReturn("Factura rectificativa de venta");
+        when(completed.getDocumentType()).thenReturn(type);
+        when(completed.isSalesTransaction()).thenReturn(true);
+        when(completed.getGrandTotalAmount()).thenReturn(new BigDecimal("-60.50"));
+        when(completed.getSummedLineAmount()).thenReturn(new BigDecimal("-50.00"));
+
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("rec-1").build());
+
+        assertEquals(200, result.getHttpStatus());
+        JSONObject data = result.getBody().getJSONObject("response").getJSONObject("data");
+        assertEquals("ret-inv-1", data.getString("id"));
+        assertEquals("REC-1000001", data.getString("documentNo"));
+        assertEquals("CO", data.getString("documentStatus"));
+        assertEquals("Factura rectificativa de venta", data.getString("documentType"));
+        assertTrue(data.getBoolean("isSalesTransaction"));
+        assertEquals(-60.50, data.getDouble("grandTotalAmount"), 0.001);
+        assertEquals(-50.00, data.getDouble("totalLines"), 0.001);
+        assertEquals("rec-1", data.getString("linkedReturnId"));
+        assertEquals("RMR-0001", data.getString("returnDocumentNo"));
+        JSONArray rectified = data.getJSONArray("rectifiedInvoices");
+        assertEquals(1, rectified.length());
+        assertEquals("inv-src-1", rectified.getJSONObject(0).getString("id"));
+        assertEquals("FV-0042", rectified.getJSONObject(0).getString("documentNo"));
+        assertEquals(0, data.getJSONArray("previousReturnInvoices").length());
+
+        org.mockito.InOrder order = Mockito.inOrder(completion.processInvoiceUtil, dal);
+        order.verify(completion.processInvoiceUtil)
+            .process(eq("ret-inv-1"), eq("CO"), anyString(), anyString(), anyString(), any(), any());
+        order.verify(dal).refresh(completed);
+      }
+    }
+  }
+
+  /**
+   * ETP-5712 / ETP-6026: a second call is refused 409 with the sentence the SPA localizes, lists
+   * the existing ones, and creates NOTHING (no save, no flush, no completion) — whatever
+   * {@code allowDuplicate} says: the customer return does not read it (one per return, as on the
+   * screen), so {@code true} no longer creates a second one and a malformed value is not a 422.
+   */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  @Test
+  public void handleCreateReturnInvoice_secondCallIsAlways409AndCreatesNothing()
+      throws Exception {
+    for (JSONObject body : new JSONObject[] {null, new JSONObject().put("allowDuplicate", false),
+        new JSONObject().put("allowDuplicate", true),
+        new JSONObject().put("allowDuplicate", "true"), new JSONObject().put("allowDuplicate", 1),
+        // ETP-6179 CP-12: a dry run judges the one-per-return rule exactly as the real call.
+        new JSONObject().put("validateOnly", true)}) {
+      try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+        OBDal dal = mock(OBDal.class);
+        dalMock.when(OBDal::getInstance).thenReturn(dal);
+        OBProvider provider = mock(OBProvider.class);
+        providerMock.when(OBProvider::getInstance).thenReturn(provider);
+        stubReturnInvoiceQueries(dal, true, java.util.Arrays.asList("inv-src-1"),
+            java.util.Arrays.asList("inv-src-1"),
+            Collections.singletonList(new String[] {"prev-inv-1", "REC-OLD", "CO", "rec-1"}));
+        mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-2");
+
+        try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+          NeoContext.Builder ctx = NeoContext.builder()
+              .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+              .fieldName("createReturnInvoice").recordId("rec-1");
+          NeoResponse result = handler.handle(body != null ? ctx.requestBody(body).build()
+              : ctx.build());
+
+          assertEquals(String.valueOf(body), 409, result.getHttpStatus());
+          JSONObject error = result.getBody().getJSONObject("error");
+          assertEquals("A rectificative invoice already exists for this return document.",
+              error.getString("message"));
+          assertEquals("returnInvoiceAlreadyExists", error.getString("code"));
+          assertFalse(error.getString("hint"), error.getString("hint").contains("allowDuplicate"));
+          assertEquals("prev-inv-1", error.getJSONArray("previousReturnInvoices")
+              .getJSONObject(0).getString("id"));
+          Mockito.verify(dal, Mockito.never()).save(any());
+          Mockito.verify(dal, Mockito.never()).flush();
+          Mockito.verify(provider, Mockito.never()).get(ReversedInvoice.class);
+          Mockito.verify(completion.processInvoiceUtil, Mockito.never())
+              .process(anyString(), anyString(), anyString(), anyString(), anyString(), any(), any());
+        }
+      }
+    }
+  }
+
+  /**
+   * ETP-6026: the customer return's contract does not declare allowDuplicate (agents must not see
+   * it), so the MCP refuses it as an unknown parameter; nor does its description mention it.
+   */
+  @Test
+  public void testCreateReturnInvoiceContractDoesNotDeclareAllowDuplicate() throws Exception {
+    NeoActionContract contract = handler.actionContracts().get("createReturnInvoice");
+    for (NeoActionContract.Param param : contract.getParams()) {
+      assertFalse("allowDuplicate must not be declared", "allowDuplicate".equals(param.getName()));
+    }
+    assertNull("omitting it validates", NeoActionContract.validate(
+        handler.actionContracts(), "createReturnInvoice", new JSONObject()));
+    NeoResponse unknown = NeoActionContract.validate(handler.actionContracts(),
+        "createReturnInvoice", new JSONObject().put("allowDuplicate", true));
+    assertNotNull("allowDuplicate is an unknown parameter", unknown);
+    assertEquals(422, unknown.getHttpStatus());
+    assertTrue(contract.getDescription(), contract.getDescription().contains("409"));
+    assertFalse(contract.getDescription(), contract.getDescription().contains("allowDuplicate"));
+    assertFalse(contract.getDescription().contains("is NOT refused"));
+  }
+
+  /**
+   * ETP-5712: a product whose price cannot be resolved (no order/invoice line price, no source
+   * invoice line, no price-list entry) must not become a confirmed rectificativa of 0: 422, and
+   * NOTHING is persisted or completed.
+   */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  @Test
+  public void handleCreateReturnInvoice_productWithoutPriceIsRefusedWith422AndPersistsNothing()
+      throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-3");
+      ShipmentInOut receipt = dal.get(ShipmentInOut.class, "rec-1");
+      Product agua = receipt.getMaterialMgmtShipmentInOutLineList().get(0).getProduct();
+      when(agua.getName()).thenReturn("Agua");
+      InvoiceLine unpriced = mock(InvoiceLine.class);
+      when(unpriced.getUnitPrice()).thenReturn(BigDecimal.ZERO);
+      when(handler.createDraftInvoiceHandler.createShipmentInvoiceLine(
+          any(), any(), any(), anyLong())).thenReturn(unpriced);
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("rec-1").build());
+
+        assertEquals(422, result.getHttpStatus());
+        JSONObject error = result.getBody().getJSONObject("error");
+        assertEquals("returnInvoiceWithoutAmount", error.getString("code"));
+        assertEquals(422, error.getInt("status"));
+        assertTrue(error.getString("message"), error.getString("message").contains("Agua"));
+        assertEquals("Agua", error.getJSONArray("products").getString(0));
+        Mockito.verify(dal, Mockito.never()).save(any());
+        Mockito.verify(dal, Mockito.never()).flush();
+        Mockito.verify(provider, Mockito.never()).get(ReversedInvoice.class);
+        Mockito.verify(completion.processInvoiceUtil, Mockito.never())
+            .process(anyString(), anyString(), anyString(), anyString(), anyString(), any(), any());
+      }
+    }
   }
 
   // ── shared stubs for the createReturnInvoice happy path ───────────────────
@@ -1039,6 +1534,9 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
     when(provider.get(eq(Invoice.class))).thenReturn(invoice);
 
     InvoiceLine il = mock(InvoiceLine.class);
+    // ETP-5712: a line the price chain cannot price is refused, so the happy path has a price.
+    when(il.getUnitPrice()).thenReturn(new BigDecimal("10.00"));
+    when(il.getTax()).thenReturn(mock(org.openbravo.model.financialmgmt.tax.TaxRate.class));
     when(handler.createDraftInvoiceHandler.createShipmentInvoiceLine(
         any(), any(), any(), anyLong())).thenReturn(il);
     InvoiceFromOrderSupport support = mock(InvoiceFromOrderSupport.class);
@@ -1080,13 +1578,6 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
   }
 
   // ── afterHandle() — guard conditions ──────────────────────────────────────
-
-  @Test
-  public void testAfterHandleReturnsNullForNonGetMethod() {
-    NeoContext ctx = NeoContext.builder()
-        .httpMethod("POST").endpointType(NeoEndpointType.ACTION).build();
-    assertNull(handler.afterHandle(ctx));
-  }
 
   @Test
   public void testAfterHandleReturnsNullWhenNoPreviousResult() {
@@ -1376,8 +1867,13 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
 
   // ── handleImportShipmentLines — import loop path ──────────────────────────
 
-  @Test
-  public void testHandleImportShipmentLinesImportsOneLine() throws Exception {
+  /**
+   * Runs importShipmentLines against a shipment line of {@code shipped} units, {@code returned} of
+   * them already on other (non-voided) returns, and answers the response; the return lines built
+   * are reported through {@code saved}.
+   */
+  private NeoResponse importShipmentLines(String shipped, String returned, JSONArray lines,
+      java.util.List<ShipmentInOutLine> saved) throws Exception {
     try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
          MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
@@ -1388,36 +1884,87 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
 
       ShipmentInOut receipt = mock(ShipmentInOut.class);
       when(dal.get(ShipmentInOut.class, "rec-1")).thenReturn(receipt);
+      ReturnedQuantityTestSupport.stubReturnedQuantities(dal, 10L,
+          (src, excl) -> new BigDecimal(returned));
 
-      Connection conn = mock(Connection.class);
-      when(dal.getConnection()).thenReturn(conn);
-      PreparedStatement ps = mock(PreparedStatement.class);
-      when(conn.prepareStatement(anyString())).thenReturn(ps);
-      ResultSet rs = mock(ResultSet.class);
-      when(ps.executeQuery()).thenReturn(rs);
-      when(rs.next()).thenReturn(true);
-      when(rs.getLong(1)).thenReturn(10L); // fetchMaxLineNo → nextLineNo = 20
-
-      ShipmentInOutLine sourceLine = mock(ShipmentInOutLine.class);
+      ShipmentInOutLine sourceLine =
+          ReturnedQuantityTestSupport.sourceLine("src-1", "Agua", shipped);
       when(dal.get(ShipmentInOutLine.class, "src-1")).thenReturn(sourceLine);
-      when(sourceLine.getProduct()).thenReturn(mock(Product.class));
       when(sourceLine.getStorageBin()).thenReturn(null);
 
-      ShipmentInOutLine newLine = mock(ShipmentInOutLine.class);
-      when(provider.get(ShipmentInOutLine.class)).thenReturn(newLine);
+      when(provider.get(ShipmentInOutLine.class)).thenAnswer(inv -> {
+        ShipmentInOutLine newLine = mock(ShipmentInOutLine.class);
+        saved.add(newLine);
+        return newLine;
+      });
 
-      JSONObject lineReq = new JSONObject().put("sourceLineId", "src-1").put("returnQuantity", 2.0);
-      JSONObject reqBody = new JSONObject().put("lines", new JSONArray().put(lineReq));
       NeoContext ctx = NeoContext.builder()
           .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
-          .fieldName("importShipmentLines").recordId("rec-1").requestBody(reqBody).build();
-      NeoResponse result = handler.handle(ctx);
-
-      assertNotNull(result);
-      assertEquals(200, result.getHttpStatus());
-      assertEquals(1, result.getBody()
-          .getJSONObject("response").getJSONObject("data").getInt("importedCount"));
+          .fieldName("importShipmentLines").recordId("rec-1")
+          .requestBody(new JSONObject().put("lines", lines)).build();
+      return handler.handle(ctx);
     }
+  }
+
+  private static JSONObject shipmentEntry(String quantity) throws Exception {
+    return new JSONObject().put("sourceLineId", "src-1").put("returnQuantity", quantity);
+  }
+
+  @Test
+  public void testHandleImportShipmentLinesImportsOneLine() throws Exception {
+    java.util.List<ShipmentInOutLine> saved = new java.util.ArrayList<>();
+
+    NeoResponse result = importShipmentLines("5", "0",
+        new JSONArray().put(shipmentEntry("2.0")), saved);
+
+    assertNotNull(result);
+    assertEquals(200, result.getHttpStatus());
+    assertEquals(1, result.getBody()
+        .getJSONObject("response").getJSONObject("data").getInt("importedCount"));
+    assertEquals(1, saved.size());
+  }
+
+  /** Over-return on import: a 422 naming product, requested and available; nothing is created. */
+  @Test
+  public void testHandleImportShipmentLinesOverReturnIsRefusedAndNothingCreated() throws Exception {
+    java.util.List<ShipmentInOutLine> saved = new java.util.ArrayList<>();
+
+    NeoResponse result = importShipmentLines("10", "6",
+        new JSONArray().put(shipmentEntry("5")), saved);
+
+    assertEquals(422, result.getHttpStatus());
+    JSONObject error = result.getBody().getJSONObject("error");
+    assertEquals("returnQuantityExceedsAvailable", error.getString("code"));
+    assertTrue(error.getString("message"), error.getString("message").contains("Agua"));
+    assertEquals(5, error.getDouble("requested"), 0.0001);
+    assertEquals(4, error.getDouble("available"), 0.0001);
+    assertTrue("a refused import creates no line", saved.isEmpty());
+  }
+
+  /** A second partial return with what is left of the line works. */
+  @Test
+  public void testHandleImportShipmentLinesSecondPartialWithinRemainingIsAccepted()
+      throws Exception {
+    java.util.List<ShipmentInOutLine> saved = new java.util.ArrayList<>();
+
+    NeoResponse result = importShipmentLines("10", "6",
+        new JSONArray().put(shipmentEntry("4")), saved);
+
+    assertEquals(200, result.getHttpStatus());
+    assertEquals(1, saved.size());
+  }
+
+  /** The same source line twice in one request accumulates: 3 + 3 against 5 is refused. */
+  @Test
+  public void testHandleImportShipmentLinesDuplicateSourceLinesAccumulate() throws Exception {
+    java.util.List<ShipmentInOutLine> saved = new java.util.ArrayList<>();
+
+    NeoResponse result = importShipmentLines("5", "0",
+        new JSONArray().put(shipmentEntry("3")).put(shipmentEntry("3")), saved);
+
+    assertEquals(422, result.getHttpStatus());
+    assertEquals(6, result.getBody().getJSONObject("error").getDouble("requested"), 0.0001);
+    assertTrue(saved.isEmpty());
   }
 
   // ── fillMissingStorageBins — loop body paths ──────────────────────────────
@@ -1576,6 +2123,153 @@ public class ReturnMaterialReceiptHeaderHandlerTest {
       NeoResponse result = handler.afterHandle(ctx);
 
       assertNull(result);
+    }
+  }
+
+  /**
+   * ETP-5714: the keys ReturnMaterialReceiptHeaderHandler's afterHandle adds to a GET record are declared, so an MCP
+   * {@code fields:[…]} projection does not report them in {@code unknownFields} while the same
+   * response carries them.
+   */
+  @org.junit.jupiter.api.Test
+  @org.junit.jupiter.api.DisplayName("customer return: enriched response keys are declared")
+  void enrichedKeysAreDeclaredReturnMaterialReceiptHeaderHandler() {
+    java.util.Set<String> declared = new ReturnMaterialReceiptHeaderHandler().responseEnrichedFields();
+    for (String key : java.util.List.of("sourceShipments", "sourceShipmentDocNo", "returnInvoices", "hasReturnInvoice", "linesCount", "invoiceStatus")) {
+      org.junit.jupiter.api.Assertions.assertTrue(declared.contains(key), key + " in " + declared);
+    }
+  }
+
+  /**
+   * ETP-5051 — the return lines importShipmentLines adds are quota-checked before the answer: refused, the
+   * import answers 403 {@code QUOTA_EXCEEDED} and is rolled back.
+   */
+  @Test
+  public void testHandleImportShipmentLinesOverAQuotaIsRefusedAndRolledBack() throws Exception {
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class);
+         MockedStatic<NeoQuotaCreateCheck> quota = QuotaRefusalTestSupport.everyCreateRefused()) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      ReturnedQuantityTestSupport.stubReturnedQuantities(dal, 10L, (src, excl) -> BigDecimal.ZERO);
+
+      ShipmentInOut returnDoc = mock(ShipmentInOut.class);
+      when(dal.get(ShipmentInOut.class, "rec-1")).thenReturn(returnDoc);
+      when(returnDoc.getClient()).thenReturn(mock(Client.class));
+      when(returnDoc.getOrganization()).thenReturn(mock(Organization.class));
+      ShipmentInOutLine sourceLine =
+          ReturnedQuantityTestSupport.sourceLine("src-1", "Agua", "5");
+      when(dal.get(ShipmentInOutLine.class, "src-1")).thenReturn(sourceLine);
+      when(sourceLine.getUOM()).thenReturn(mock(UOM.class));
+
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      ShipmentInOutLine retLine = mock(ShipmentInOutLine.class);
+      when(retLine.getId()).thenReturn("ret-line-1");
+      when(provider.get(ShipmentInOutLine.class)).thenReturn(retLine);
+
+      JSONObject body = new JSONObject().put("lines", new JSONArray().put(
+          new JSONObject().put("sourceLineId", "src-1").put("returnQuantity", "3")));
+      NeoResponse result = handler.handle(NeoContext.builder()
+          .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+          .fieldName("importShipmentLines").recordId("rec-1").requestBody(body).build());
+
+      QuotaRefusalTestSupport.assertQuotaExceeded(result);
+      Mockito.verify(dal).rollbackAndClose();
+      quota.verify(() -> NeoQuotaCreateCheck.requireAllowed(ShipmentInOutLine.ENTITY_NAME,
+          List.of("ret-line-1")));
+    }
+  }
+
+  // ── sifDefaults: the SIF fields of its factura rectificativa (ETP-6179) ──
+
+  /**
+   * sifDefaults on a customer return previews the factura rectificativa createReturnInvoice would
+   * create: every active system, with R1 preselected (editable) as SII's motive, TicketBAI's code
+   * and VERI*FACTU's type.
+   */
+  @Test
+  public void handle_sifDefaultsPreselectsR1InEveryActiveSystem() throws Exception {
+    try (InvoiceSifPreviewTestSupport.PreviewMocks mocks =
+        new InvoiceSifPreviewTestSupport.PreviewMocks(true)) {
+      ShipmentInOut returnDoc = mock(ShipmentInOut.class);
+      Organization sourceOrg = InvoiceSifPreviewTestSupport.org();
+      when(returnDoc.getOrganization()).thenReturn(sourceOrg);
+      when(returnDoc.isSalesTransaction()).thenReturn(true);
+      when(mocks.dal.get(ShipmentInOut.class, "rec-1")).thenReturn(returnDoc);
+      stubDocTypeLookup(mocks.dal, InvoiceSifPreviewTestSupport.ORG_ID);
+
+      NeoResponse response =
+
+          handler.handle(InvoiceSifPreviewTestSupport.sifDefaults(
+              "return-material-receipt", "rec-1"));
+
+      JSONObject data = InvoiceSifPreviewTestSupport.assertPreview(response);
+      assertEquals(List.of("SII", "TicketBAI", "Verifactu"),
+          InvoiceSifPreviewTestSupport.systems(data));
+      assertTrue(data.getBoolean("sales"));
+      assertTrue(data.getBoolean("rectificative"));
+      JSONObject fields = data.getJSONObject("fields");
+      // ETP-6179 (decided by the user): a return's rectificative preselects R1 in every system.
+      assertEquals("R1", fields.getString(Invoice.PROPERTY_AEATSIIMOTIVORECTIF));
+      assertEquals("R1", fields.getString(Invoice.PROPERTY_TBAIREVERSEINVOICECODE));
+      assertEquals("R1", fields.getString(Invoice.PROPERTY_ETVFACINVTYPE));
+      Mockito.verify(mocks.dal, Mockito.never()).save(any());
+    }
+  }
+
+  // ── createReturnInvoice: the sifFields are applied after the first save (ETP-6179) ──
+
+  /** The body every createReturnInvoice test below sends: one SIF field. */
+  private static JSONObject sifBody() throws Exception {
+    return new JSONObject().put(InvoiceSifPreset.PARAM_SIF_FIELDS,
+        new JSONObject().put(Invoice.PROPERTY_AEATSIIMOTIVORECTIF, "R1"));
+  }
+
+  /**
+   * The caller's sifFields reach InvoiceSifPreset.applyBeforeCompletion with the invoice once it
+   * is saved and flushed — so its header row exists — and before it is completed.
+   */
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void handleCreateReturnInvoice_appliesTheSifFieldsAfterTheFirstSave() throws Exception {
+    JSONObject body = sifBody();
+    try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBProvider> providerMock = Mockito.mockStatic(OBProvider.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBProvider provider = mock(OBProvider.class);
+      providerMock.when(OBProvider::getInstance).thenReturn(provider);
+      stubReturnInvoiceQueries(dal, "inv-src-1");
+      Invoice invoice = mockCreateReturnInvoiceFlow(dal, provider, "ret-inv-sif");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess());
+           MockedStatic<InvoiceSifPreset> sifMock = Mockito.mockStatic(InvoiceSifPreset.class,
+               invocation -> {
+                 if (!"applyBeforeCompletion".equals(invocation.getMethod().getName())) {
+                   return invocation.callRealMethod();
+                 }
+                 // the header row is saved and flushed, and not yet completed
+                 Mockito.verify(dal).save(invoice);
+                 Mockito.verify(dal, Mockito.atLeastOnce()).flush();
+                 Mockito.verifyNoInteractions(completion.processInvoiceUtil);
+                 return null;
+               })) {
+        mockCompletedInvoice(dal, "ret-inv-sif", "REC-SIF", "CO");
+
+        NeoResponse result = handler.handle(NeoContext.builder()
+            .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+            .fieldName("createReturnInvoice").recordId("rec-1").requestBody(body).build());
+
+        assertEquals(200, result.getHttpStatus());
+        sifMock.verify(() -> InvoiceSifPreset.applyBeforeCompletion(invoice, body,
+            InvoiceSifPreset.RETURN_RECTIFICATION_DEFAULT));
+        Mockito.verify(completion.processInvoiceUtil, Mockito.times(1))
+            .process(eq("ret-inv-sif"), eq("CO"), anyString(), anyString(), anyString(), any(),
+                any());
+      }
     }
   }
 }

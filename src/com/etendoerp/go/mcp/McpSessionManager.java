@@ -21,11 +21,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.concurrent.Callable;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.auth.EffectiveClientResolver;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.smf.securewebservices.utils.SecureWebServicesUtils;
 
 /**
@@ -34,7 +37,9 @@ import com.smf.securewebservices.utils.SecureWebServicesUtils;
  * MCP uses long-lived SSE connections where multiple tool calls happen over time.
  * Each tool call MUST have its own OBContext and Hibernate session to prevent
  * cross-contamination between calls. This class wraps tool execution with proper
- * setup/teardown following the same pattern as NeoServlet's authenticateJwt.
+ * setup/teardown, building the context the same way NEO's shared authentication pipeline does
+ * ({@code EnvironmentRequestAuthenticator}'s bind step, through
+ * {@link SecureWebServicesUtils#createContext}).
  */
 public class McpSessionManager {
 
@@ -74,8 +79,36 @@ public class McpSessionManager {
   public static <T> T executeInContext(String userId, String roleId,
       String clientId, String orgId, String warehouseId,
       Callable<T> callable) throws Exception {
+    return executeInContext(userId, roleId, clientId, orgId, warehouseId, null, callable);
+  }
+
+  /**
+   * Same as the overload without a language, answering in {@code requestLanguage} (the
+   * {@code Accept-Language} of the call) when it is a valid active language; otherwise in the
+   * user's default language. Applied before the request language is captured, so validation
+   * messages remapped from Classic use it too.
+   *
+   * @param userId          Etendo AD_User_ID (from OAuth2 token)
+   * @param roleId          Etendo AD_Role_ID (from OAuth2 token)
+   * @param clientId        Etendo AD_Client_ID (from OAuth2 token)
+   * @param orgId           Etendo AD_Org_ID (defaults to "0" if null)
+   * @param warehouseId     Etendo M_Warehouse_ID (can be null)
+   * @param requestLanguage Etendo language code such as {@code en_US}; null or blank keeps the
+   *                        user's default language
+   * @param callable        the work to execute
+   * @param <T>             return type
+   * @return the result of the callable
+   * @throws Exception if the callable throws
+   */
+  public static <T> T executeInContext(String userId, String roleId,
+      String clientId, String orgId, String warehouseId, String requestLanguage,
+      Callable<T> callable) throws Exception {
 
     OBContext previousContext = OBContext.getOBContext();
+    String previousLanguage = null;
+    boolean languageCaptured = false;
+    String telemetryClient = null;
+    boolean contextEntered = false;
     try {
       // Resolve org: if "0" (wildcard), find the first transactional org for this role
       String effectiveOrg = orgId != null ? orgId : DEFAULT_ORG;
@@ -87,17 +120,29 @@ public class McpSessionManager {
         }
       }
 
-      String effectiveClient = resolveEffectiveClientId(clientId, roleId);
+      // Resolve client: if "0" (System), get the client from the role
+      // Tables with access level "Organization" reject clientId=0
+      // (ETP-5047: the shared resolver, the same one McpServlet judges the call with; a failed
+      // lookup throws instead of falling back to "0")
+      String effectiveClient = EffectiveClientResolver.effectiveClientId(clientId, roleId);
 
       // Telemetry only (ETP-5594): the usage row must carry the tenant the call runs under, not
       // the token's "0" wildcard. Bound before createContext so a call that fails there is still
       // attributed; cleared by McpServlet.doPost once the row has been recorded.
       McpUsageTelemetry.setCurrentTenant(effectiveClient, effectiveOrg);
 
-      // Set OBContext using the same method as NeoServlet.authenticateJwt
+      // Set OBContext the way EnvironmentRequestAuthenticator's bind step does for NEO
       OBContext context = SecureWebServicesUtils.createContext(
           userId, roleId, effectiveOrg, warehouseId, effectiveClient);
       OBContext.setOBContext(context);
+      telemetryClient = effectiveClient;
+      contextEntered = true;
+      if (StringUtils.isNotBlank(requestLanguage)) {
+        NeoLanguage.applyToContext(requestLanguage);
+      }
+      // ETP-6158: the language the Classic message remap answers in, fixed before any Classic call.
+      previousLanguage = NeoLanguage.captureRequestCode();
+      languageCaptured = true;
 
       T result = callable.call();
 
@@ -114,8 +159,17 @@ public class McpSessionManager {
       }
       throw e;
     } finally {
+      // ETP-6228: the usage row's Mixpanel identity is resolved here, while this call's context and
+      // DAL session are still live (DalRequestFilter owns and closes the session), and not on the
+      // writer thread. Never throws; a cache miss costs a lookup on this thread.
+      if (contextEntered) {
+        McpUsageTelemetry.setCurrentIdentity(McpUsageLogger.captureIdentity(telemetryClient, userId));
+      }
       // Always restore previous context (even if null) to prevent cross-call leakage
       OBContext.setOBContext(previousContext);
+      if (languageCaptured) {
+        NeoLanguage.restoreRequestCode(previousLanguage);
+      }
     }
   }
 
@@ -167,56 +221,6 @@ public class McpSessionManager {
   public static void runInContext(String userId, String roleId,
       String clientId, Runnable action) throws Exception {
     runInContext(userId, roleId, clientId, DEFAULT_ORG, null, action);
-  }
-
-  /**
-   * Returns the client an MCP call actually runs under. A credential carrying the System wildcard
-   * ({@code "0"}, e.g. an OAuth2 token) runs under its role's client, because tables with access
-   * level "Organization" reject client 0. Any other value is returned unchanged.
-   *
-   * <p>Shared by the context setup and by {@code McpServlet}'s commercial-access check, so the
-   * check evaluates exactly the tenant the call will touch (ETP-5642).
-   *
-   * @param clientId client carried by the credential
-   * @param roleId   role carried by the credential
-   * @return the effective client id; the given one when the role cannot resolve another
-   */
-  static String resolveEffectiveClientId(String clientId, String roleId) {
-    if (!"0".equals(clientId)) {
-      return clientId;
-    }
-    String resolvedClient = resolveClientFromRole(roleId);
-    if (resolvedClient == null) {
-      return clientId;
-    }
-    log.debug("Resolved client from role {}: {}", roleId, resolvedClient);
-    return resolvedClient;
-  }
-
-  /**
-   * Resolve the AD_Client_ID from the role record.
-   * When the OAuth2 token stores clientId="0" (System), we need the role's actual client
-   * because tables with access level "Organization" reject client 0.
-   */
-  private static String resolveClientFromRole(String roleId) {
-    try {
-      return OBDal.getInstance().getSession().doReturningWork(connection -> {
-        String sql = "SELECT ad_client_id FROM ad_role WHERE ad_role_id = ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-          ps.setString(1, roleId);
-          try (ResultSet rs = ps.executeQuery()) {
-            if (rs.next()) {
-              String cid = rs.getString(1);
-              return "0".equals(cid) ? null : cid;
-            }
-          }
-        }
-        return null;
-      });
-    } catch (Exception e) {
-      log.warn("Failed to resolve client from role {}: {}", roleId, e.getMessage());
-      return null;
-    }
   }
 
   /**

@@ -75,7 +75,11 @@ public final class NeoActionContract {
   public static final String TYPE_DATE = "date";
   /** JSON Schema type for a list parameter; the item type is declared separately. */
   public static final String TYPE_ARRAY = "array";
-  /** JSON Schema type for a nested object item. */
+  /**
+   * A JSON object: as an array item type, or as a parameter of its own ({@code {field: value}}).
+   * A parameter of this type also accepts a string holding a JSON object, because some MCP clients
+   * serialize nested objects; the handler reads it with {@link #asObject(Object)} (ETP-6179).
+   */
   public static final String TYPE_OBJECT = "object";
 
   /** HTTP 422: the call does not match the declared contract. */
@@ -95,18 +99,20 @@ public final class NeoActionContract {
   private final String idDescription;
   private final String httpMethod;
   private final boolean fieldValuesBody;
+  private final NeoActionAvailability availability;
 
   /** The method an action is called with unless it declares another — what the MCP always used. */
   public static final String DEFAULT_HTTP_METHOD = "POST";
 
   private NeoActionContract(String name, String description, boolean mutating,
       List<Param> params) {
-    this(name, description, mutating, params, null, DEFAULT_HTTP_METHOD, false);
+    this(name, description, mutating, params, null, DEFAULT_HTTP_METHOD, false, null);
   }
 
-  @SuppressWarnings("java:S107") // one value object: the seven fields are the contract itself
+  @SuppressWarnings("java:S107") // one value object: the eight fields are the contract itself
   private NeoActionContract(String name, String description, boolean mutating,
-      List<Param> params, String idDescription, String httpMethod, boolean fieldValuesBody) {
+      List<Param> params, String idDescription, String httpMethod, boolean fieldValuesBody,
+      NeoActionAvailability availability) {
     this.name = name;
     this.description = description;
     this.mutating = mutating;
@@ -114,6 +120,30 @@ public final class NeoActionContract {
     this.idDescription = idDescription;
     this.httpMethod = httpMethod;
     this.fieldValuesBody = fieldValuesBody;
+    this.availability = availability;
+  }
+
+  /**
+   * The same contract, declaring in which record states it applies (ETP-5714).
+   *
+   * <p>Advisory: {@code etendo_schema(view:"actions")} renders it and, given a record id, reports
+   * {@code availableNow}; it never refuses a call (see {@link NeoActionAvailability}).</p>
+   *
+   * @param declared the availability declaration
+   * @return a copy carrying it
+   */
+  public NeoActionContract availableWhen(NeoActionAvailability declared) {
+    return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
+        fieldValuesBody, declared);
+  }
+
+  /**
+   * The availability this action declares.
+   *
+   * @return the declaration, or {@code null} when the action applies in every state
+   */
+  public NeoActionAvailability getAvailability() {
+    return availability;
   }
 
   /**
@@ -129,7 +159,7 @@ public final class NeoActionContract {
    */
   public NeoActionContract withHttpMethod(String method) {
     return new NeoActionContract(name, description, mutating, params, idDescription, method,
-        fieldValuesBody);
+        fieldValuesBody, availability);
   }
 
   /** @return the HTTP method the action is called with; {@link #DEFAULT_HTTP_METHOD} unless declared */
@@ -147,7 +177,7 @@ public final class NeoActionContract {
    */
   public NeoActionContract withIdDescription(String idDescription) {
     return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
-        fieldValuesBody);
+        fieldValuesBody, availability);
   }
 
   /** @return what the {@code id} argument identifies, or {@code null} when not declared */
@@ -169,7 +199,7 @@ public final class NeoActionContract {
    */
   public NeoActionContract withFieldValuesBody() {
     return new NeoActionContract(name, description, mutating, params, idDescription, httpMethod,
-        true);
+        true, availability);
   }
 
   /** @return {@code true} when the parameters travel under {@code fieldValues} in the body */
@@ -253,6 +283,9 @@ public final class NeoActionContract {
       out.put("idDescription", idDescription);
     }
     out.put("parameters", schema);
+    if (availability != null) {
+      availability.writeTo(out);
+    }
     return out;
   }
 
@@ -315,10 +348,20 @@ public final class NeoActionContract {
     Collections.sort(unknown);
     JSONArray accepted = new JSONArray();
     params.forEach(p -> accepted.put(p.name));
-    JSONObject err = errorBody("Action '" + name + "' does not accept parameter(s) "
-        + String.join(", ", unknown) + ".");
+    String message = "Action '" + name + "' does not accept parameter(s) "
+        + String.join(", ", unknown) + ".";
+    boolean describesId = StringUtils.isNotBlank(idDescription);
+    if (describesId) {
+      // Neutral lead-in: declared descriptions are sometimes a noun phrase, sometimes a sentence.
+      message += " Record id ('id' argument, not a parameter): "
+          + StringUtils.stripEnd(idDescription.trim(), ". \t\r\n") + ".";
+    }
+    JSONObject err = errorBody(message);
     err.put("unknownParameters", new JSONArray(unknown));
     err.put("acceptedParameters", accepted);
+    if (describesId) {
+      err.put("idDescription", idDescription);
+    }
     return wrap(err);
   }
 
@@ -345,6 +388,31 @@ public final class NeoActionContract {
     Object v = body.opt(key);
     return (v instanceof String && StringUtils.isBlank((String) v))
         || (v instanceof JSONArray && ((JSONArray) v).length() == 0);
+  }
+
+  /**
+   * The value of a {@link #TYPE_OBJECT} parameter as an object: the object itself, or the object a
+   * string holds when it parses as one.
+   *
+   * @param value the parameter's value as sent
+   * @return the object, or {@code null} when the value is neither
+   */
+  public static JSONObject asObject(Object value) {
+    if (value instanceof JSONObject) {
+      return (JSONObject) value;
+    }
+    if (value instanceof String s) {
+      String trimmed = s.trim();
+      if (!trimmed.startsWith("{")) {
+        return null;
+      }
+      try {
+        return new JSONObject(trimmed);
+      } catch (JSONException e) {
+        return null;
+      }
+    }
+    return null;
   }
 
   private static JSONObject errorBody(String message) throws JSONException {
@@ -379,7 +447,7 @@ public final class NeoActionContract {
       criteria.add(Restrictions.eq(SFEntity.PROPERTY_ISACTIVE, true));
       criteria.addOrder(Order.asc(SFEntity.PROPERTY_NAME));
       for (SFEntity entity : criteria.list()) {
-        NeoHandler handler = NeoHandlerLookup.byQualifierQuietly(entity.getJavaQualifier());
+        NeoHandler handler = NeoHandlerLookup.forEntityQuietly(entity);
         Map<String, NeoActionContract> contracts = handler != null
             ? handler.actionContracts() : Collections.emptyMap();
         if (contracts != null && !contracts.isEmpty()) {
@@ -422,9 +490,17 @@ public final class NeoActionContract {
     private final boolean required;
     private final String description;
     private final List<String> allowedValues;
+    private final String refusalHint;
 
     private Param(String name, String type, String itemType, boolean required, String description,
         List<String> allowedValues) {
+      this(name, type, itemType, required, description, allowedValues, null);
+    }
+
+    @SuppressWarnings("java:S107") // one value object: the seven fields are the parameter itself
+    private Param(String name, String type, String itemType, boolean required, String description,
+        List<String> allowedValues, String refusalHint) {
+      this.refusalHint = refusalHint;
       this.name = name;
       this.type = type;
       this.itemType = itemType;
@@ -501,6 +577,19 @@ public final class NeoActionContract {
       return new Param(name, TYPE_ARRAY, itemType, required, description, null);
     }
 
+    /**
+     * The same parameter, saying what to do instead when a value outside {@code allowedValues} is
+     * sent (ETP-5714). The sentence is appended to the 422 message and returned as {@code hint}:
+     * an enum alone says which values are accepted, not why the value an agent reached for (RE,
+     * RC) is not among them.
+     *
+     * @param hint what to do instead
+     * @return a copy carrying the hint
+     */
+    public Param withRefusalHint(String hint) {
+      return new Param(name, type, itemType, required, description, allowedValues, hint);
+    }
+
     /** @return the body key */
     public String getName() {
       return name;
@@ -543,10 +632,14 @@ public final class NeoActionContract {
         return wrap(err);
       }
       if (!allowedValues.isEmpty() && !allowedValues.contains(String.valueOf(value))) {
-        JSONObject err = errorBody("Parameter '" + name + "' must be one of "
-            + String.join(", ", new TreeSet<>(allowedValues)) + ".");
+        String message = "Parameter '" + name + "' must be one of "
+            + String.join(", ", new TreeSet<>(allowedValues)) + ".";
+        JSONObject err = errorBody(refusalHint == null ? message : message + " " + refusalHint);
         err.put("field", name);
         err.put("allowedValues", new JSONArray(allowedValues));
+        if (refusalHint != null) {
+          err.put("hint", refusalHint);
+        }
         return wrap(err);
       }
       return null;
@@ -564,6 +657,8 @@ public final class NeoActionContract {
               : "a date in yyyy-MM-dd format";
         case TYPE_ARRAY:
           return isArrayOf(value) ? null : "an array of " + itemType + "s";
+        case TYPE_OBJECT:
+          return asObject(value) != null ? null : "a JSON object";
         default:
           return value instanceof String ? null : "a string";
       }

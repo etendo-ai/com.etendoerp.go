@@ -16,13 +16,6 @@
  */
 package com.etendoerp.go.schemaforge;
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +35,7 @@ import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.module.aeat303.es.presentation.AEAT303DeclarationData;
 import org.openbravo.module.aeat303.es.presentation.AEAT303DeclarationDataExtractor;
+import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionRequestBuilder;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionResult;
 import org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService;
 import org.openbravo.module.taxreportlauncher.TaxReport;
@@ -81,6 +75,8 @@ class Fiscal303SubmissionSupport {
    * {@code FiscalDeclCrudHandler#PROPERTY_SUBMISSION_METHOD}.
    */
   private static final String SUBMISSION_METHOD_AEAT_TELEMATIC = "aeat_telematic";
+  /** {@code Model} of this handler's rows in the AEAT attempt log. */
+  private static final String MODEL_303 = "303";
   private static final String ERR_NO_CERTIFICATE = "NO_CERTIFICATE";
   private static final String ERR_MISSING_PRESENTER = "MISSING_PRESENTER";
   private static final String ERR_SUBMISSION_FAILED = "SUBMISSION_FAILED";
@@ -259,6 +255,7 @@ class Fiscal303SubmissionSupport {
     }
 
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
+    // tenant-ok: request declId, but belongsTo() below 404s another client/org's declaration
     FiscalDecl decl = OBDal.getInstance().get(FiscalDecl.class, declId);
     if (!owner.belongsTo(decl, clientId, orgId)) {
       owner.servlet.sendError(response, HttpServletResponse.SC_NOT_FOUND,
@@ -278,27 +275,42 @@ class Fiscal303SubmissionSupport {
       return;
     }
 
+    // ETP-5725 (reopened QA review, Blocker B1) — this is the REAL AEAT telematic filing
+    // (production and test-mode validation alike), distinct from the manual "Registrar/
+    // Presentar" PUT-present flow (FiscalDeclCorrectiveConsistencySupport#rejectCorrectiveConsistencyViolation)
+    // and from the "Generar fichero" preview (Fiscal303BoxesHandler#dispatch's GENERATE branch,
+    // just above). Before this fix neither of those guards ever ran on this endpoint: a direct
+    // call to /fiscal303/submit with a valid declId (or any future frontend path that reaches
+    // AeatSubmitFlow without going through FmModel303Page#handlePresent's own pre-flight check)
+    // could file a corrective declaration with AEAT with no presented ordinaria, or file a
+    // duplicate ordinaria, with the server accepting it — exactly the invalid-AEAT-filing class
+    // of bug this ticket exists to close. Same `Rectificativa=Y` dedicated, unambiguous param
+    // the GENERATE branch reads (AeatSubmitFlow.jsx forwards it too, via the same shared
+    // `applyIdentParams` helper generate303File uses) — never the overloaded `IsComplementary`,
+    // which this same request also carries for the UNRELATED legacy "complementaria" checkbox.
+    // Thrown as `AlreadySubmittedException` (reused, not a new type — see
+    // AbstractFiscalHandler#guardCorrectiveConsistency's own javadoc) and caught by
+    // `Fiscal303BoxesHandler#dispatch`'s shared `runDispatch`, which wraps this SUBMIT branch
+    // exactly like every other one.
+    boolean effectivelyCorrective = "Y".equalsIgnoreCase(request.getParameter("Rectificativa"));
+    owner.guardCorrectiveConsistency(orgId, year, period, "303", effectivelyCorrective);
+
+    // tenant-ok: orgId is dispatch's resolveEffectiveOrg() (session org), never the request
     Organization org = OBDal.getInstance().get(Organization.class, orgId);
     AEAT303SubmissionService service = new AEAT303SubmissionService();
 
     if (!testMode && !service.hasOrgCertificate(org)) {
       writeJson(response, HttpServletResponse.SC_CONFLICT,
           owner.buildFailureJson(false, ERR_NO_CERTIFICATE,
-              "No certificate configured for this organization. Upload one via Fiscal "
-                  + "Configuration before submitting in production mode."));
+              NeoMessageText.text("ETGO_FiscalSubmitNoCertificate")));
       return;
     }
 
     String filename = "303_" + period + "_" + year;
     String fileContent;
     try {
-      HashMap<String, Object> generated =
-          generateElectronicFile(orgId, year, period, tipo, filename, request);
-      Object fileObj = generated.get("file");
-      if (fileObj == null) {
-        throw new OBException("generateElectronicFile returned no file content");
-      }
-      fileContent = fileObj.toString();
+      fileContent = fileContentOf(
+          generateElectronicFile(orgId, year, period, tipo, filename, request));
     } catch (IllegalArgumentException e) {
       // ETP-5187 — resolveDeclType rejects a missing/blank/unrecognized declaration type
       // instead of silently defaulting it to "N"; a clean 400 here, not the generic 500 below,
@@ -348,37 +360,104 @@ class Fiscal303SubmissionSupport {
     String nrcToSubmit =
         Fiscal303BoxesHandler.resolveNrcForSubmission(data.getDeclarationType(), nrc);
 
+    // From here on the AEAT is called: whatever comes back — an answer or a failure — is an
+    // attempt and leaves its row in the attempt log (own connection, ETP-5716).
+    FiscalAeatAttemptLog.Declaration attempted = new FiscalAeatAttemptLog.Declaration(
+        MODEL_303, year, period, declId, orgId);
+    FiscalAeatValidationOutcome.Path path = FiscalAeatValidationOutcome.Path.ofSubmission(testMode);
+    // A real presentation is validated first, with the very file it is about to send: the
+    // validator's errors stop it (nothing presented, the declaration stays a draft).
+    // Null in test mode; it tells the presentation's answer whether the file went unvalidated.
+    FiscalAeatSubmissionSupport.PreSubmissionValidation validation = testMode ? null
+        : validateOrAnswer(service, attempted, new FiscalAeatSubmissionSupport.FileToPresent(
+            AEAT303SubmissionRequestBuilder.MODELO_303, fileContent, data.getFiscalYear(),
+            data.getPeriod(), idi), decl, data, response);
+    if (FiscalAeatSubmissionSupport.stopsPresentation(validation)) {
+      return;
+    }
+    String endpoint = FiscalAeatAttemptLog.endpointOf(service, testMode);
+    FiscalAeatSubmissionSupport.AeatCall call = testMode
+        ? () -> service.submitValidation(fileContent, data.getFiscalYear(), data.getPeriod(), idi)
+        : () -> service.submitProduction(
+            AEAT303SubmissionService.ProductionSubmissionRequest.builder()
+                .org(org)
+                .fileContent(fileContent)
+                .fiscalYear(data.getFiscalYear())
+                .period(data.getPeriod())
+                .presenterNif(presenterNif)
+                .presenterName(presenterName)
+                .nrc(nrcToSubmit)
+                .language(idi)
+                .build());
     AEAT303SubmissionResult result;
     try {
-      if (testMode) {
-        result = service.submitValidation(fileContent, data.getFiscalYear(), data.getPeriod(), idi);
-      } else {
-        result = service.submitProduction(AEAT303SubmissionService.ProductionSubmissionRequest.builder()
-            .org(org)
-            .fileContent(fileContent)
-            .fiscalYear(data.getFiscalYear())
-            .period(data.getPeriod())
-            .presenterNif(presenterNif)
-            .presenterName(presenterName)
-            .nrc(nrcToSubmit)
-            .language(idi)
-            .build());
-      }
+      // Any failure around the AEAT call is an attempt (e.g. AEAT303ResponseParseException, a
+      // RuntimeException that is not an OBException): recorded, then handled as before.
+      result = FiscalAeatSubmissionSupport.callRecordingAttempt(owner.attemptLog, attempted,
+          path, testMode, endpoint, call);
     } catch (OBException e) {
       AbstractFiscalHandler.log.error("AEAT 303 submission failed (decl=" + declId + ")", e);
       writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
-          owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
-              NeoMessageTranslator.safeParseTranslation(e.getMessage())));
+          FiscalAeatSubmissionSupport.withPreValidation(
+              owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
+                  NeoMessageTranslator.safeParseTranslation(e.getMessage())), validation));
       return;
     }
 
+    if (FiscalAeatSubmissionSupport.isNotValidatedTestAnswer(testMode, result)) {
+      // The validator has not loaded this model/exercise yet: no verdict, no AEAT incident.
+      writeJson(response, HttpServletResponse.SC_OK,
+          FiscalAeatSubmissionSupport.notValidatedJson(result));
+      return;
+    }
     persistIncidentsBestEffort(decl, declId, result);
 
     persistSuccessfulOutcome(testMode, decl, org, data, result, submittedSnapshot);
 
     commitSubmissionBestEffort(declId);
 
-    writeJson(response, HttpServletResponse.SC_OK, owner.buildSubmissionResultJson(result, data));
+    writeJson(response, HttpServletResponse.SC_OK, FiscalAeatSubmissionSupport.withPreValidation(
+        owner.buildSubmissionResultJson(result, data), validation));
+  }
+
+  /** The content of a generated 303 file; fails when the report returned none. */
+  private static String fileContentOf(Map<String, Object> generated) {
+    Object fileObj = generated.get("file");
+    if (fileObj == null) {
+      throw new OBException("generateElectronicFile returned no file content");
+    }
+    return fileObj.toString();
+  }
+
+  /**
+   * Runs the validation that precedes a real presentation and, when it stops the presentation,
+   * answers the request: the validator's errors (stored as the declaration's AEAT incidents, a
+   * 200 marked {@code stage: validation}) or, only when the policy says so, the unavailable
+   * validator (502). Returns the validation: the presentation goes ahead only when it
+   * {@code proceed()}s, and its answer reports a validation with no verdict
+   * ({@link FiscalAeatSubmissionSupport#withPreValidation}).
+   */
+  private FiscalAeatSubmissionSupport.PreSubmissionValidation validateOrAnswer(AEAT303SubmissionService service,
+      FiscalAeatAttemptLog.Declaration attempted, FiscalAeatSubmissionSupport.FileToPresent file,
+      FiscalDecl decl, AEAT303DeclarationData data, HttpServletResponse response)
+      throws Exception {
+    FiscalAeatSubmissionSupport.PreSubmissionValidation validation =
+        FiscalAeatSubmissionSupport.validateBeforeSubmission(service, owner.attemptLog, attempted,
+            file);
+    if (validation.proceed()) {
+      return validation;
+    }
+    if (validation.rejected == null) {
+      writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
+          FiscalAeatSubmissionSupport.validationUnavailableJson());
+      return validation;
+    }
+    persistIncidentsBestEffort(decl, attempted.declId(), validation.rejected);
+    commitSubmissionBestEffort(attempted.declId());
+    writeJson(response, HttpServletResponse.SC_OK,
+        FiscalAeatSubmissionSupport.validationRejectedJson(validation.rejected,
+            owner.declarationDataJson(data)));
+    return validation;
   }
 
   /**
@@ -605,79 +684,21 @@ class Fiscal303SubmissionSupport {
    * method now relies on {@link #commitSubmissionBestEffort} to commit once, together with the
    * incidents write and (for production) the declaration status write, instead of its own
    * independent transaction (ETP-4456 atomicity fix).</p>
+   *
+   * <p>The attachment itself is the model-agnostic {@link FiscalAeatSubmissionSupport#attachPdf}
+   * (ETP-5716), shared with the Modelo 390 submission.</p>
    */
   private void attachJustificante(FiscalDecl decl, Organization org, String fileName,
       byte[] pdfContent) {
-    String tabId;
-    try {
-      String tableId = NeoAttachmentsHelper.resolveTableId(FiscalDecl.TABLE_NAME);
-      tabId = NeoAttachmentsHelper.resolveTabId(tableId, null);
-    } catch (Exception e) {
-      AbstractFiscalHandler.log.warn("Could not resolve an AD_Tab for " + FiscalDecl.TABLE_NAME + " attachments", e);
-      tabId = null;
-    }
-    if (tabId == null) {
-      AbstractFiscalHandler.log.warn("No AD_Tab configured for " + FiscalDecl.TABLE_NAME + " attachments yet — the "
-          + "AEAT 303 justificante PDF for declaration " + decl.getId() + " was not persisted as "
-          + "an attachment (it is still returned inline in the API response).");
-      return;
-    }
-
-    Path tempDir = null;
-    try {
-      // SonarQube java:S5443 (ETP-4456): the rule's own "Sensitive Code Example" is exactly
-      // Files.createTempDirectory(prefix) with no explicit FileAttribute — even though the JDK's
-      // implicit default happens to be 0700 on POSIX today, that default is not declared in this
-      // code, so the rule's documented "Compliant Solution" is to pass the permissions explicitly.
-      // Etendo GO's production runtime is Linux-only and every CI workflow for this module runs on
-      // ubuntu-latest, so PosixFilePermissions is safe to use unconditionally here (no non-POSIX
-      // execution path exists for this module).
-      FileAttribute<Set<PosixFilePermission>> ownerOnly =
-          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
-      tempDir = Files.createTempDirectory("aeat303go", ownerOnly);
-      Path pdfPath = tempDir.resolve(fileName);
-      Files.write(pdfPath, pdfContent);
-      NeoAttachmentsHelper.getAttachManager()
-          .upload(new HashMap<>(), tabId, decl.getId(), org.getId(), pdfPath.toFile());
-    } catch (Exception e) {
-      AbstractFiscalHandler.log.error("Could not attach the AEAT 303 justificante PDF to declaration "
-          + decl.getId(), e);
-    } finally {
-      cleanupTempDir(tempDir);
-    }
-  }
-
-  private void cleanupTempDir(Path tempDir) {
-    if (tempDir == null) {
-      return;
-    }
-    try {
-      File[] children = tempDir.toFile().listFiles();
-      if (children != null) {
-        for (File child : children) {
-          Files.deleteIfExists(child.toPath());
-        }
-      }
-      Files.deleteIfExists(tempDir);
-    } catch (Exception e) {
-      AbstractFiscalHandler.log.warn("Could not clean up temporary directory " + tempDir, e);
-    }
+    FiscalAeatSubmissionSupport.attachPdf(decl, org, fileName, pdfContent, "aeat303go", "303");
   }
 
   private JSONObject readJsonBody(HttpServletRequest request) throws Exception {
-    StringBuilder sb = new StringBuilder();
-    try (BufferedReader reader = request.getReader()) {
-      String line;
-      while ((line = reader.readLine()) != null) sb.append(line);
-    }
-    String raw = sb.toString();
-    return raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+    return FiscalAeatSubmissionSupport.readJsonBody(request);
   }
 
   private void writeJson(HttpServletResponse response, int status, JSONObject body)
       throws Exception {
-    response.setContentType(AbstractFiscalHandler.JSON_CT);
-    response.setStatus(status);
-    response.getWriter().write(body.toString());
+    FiscalAeatSubmissionSupport.writeJson(response, status, body);
   }
 }

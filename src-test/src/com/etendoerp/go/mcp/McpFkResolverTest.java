@@ -36,6 +36,7 @@ import java.util.Map;
 
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -45,11 +46,15 @@ import org.mockito.MockedStatic;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Column;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.ui.Tab;
+import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.NeoCustomizedSelectorCheck;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
 
 /**
@@ -63,6 +68,7 @@ import com.etendoerp.go.schemaforge.NeoSelectorService;
  * <b>what context each selector call is given</b>.
  *
  * @covers com.etendoerp.go.mcp.McpFkResolver
+ * @covers com.etendoerp.go.schemaforge.NeoReferenceOwnership
  */
 // Test methods live in the @Nested inner classes below; S2187 only inspects
 // the outer class for @Test methods, hence the suppression.
@@ -129,11 +135,18 @@ class McpFkResolverTest {
     private static final String KEY = "currency";
     private static final String UUID_ID = "95E2A8B50A254B2AAE6774B8C2F28120";
     private static final String LEGACY_ID = "102";
+    private static final String OTHER_ID = "A2A2A8B50A254B2AAE6774B8C2F28120";
     private static final String TARGET_ENTITY = "Currency";
 
     private Entity dalEntity;
     private Tab adTab;
     private Logger log;
+
+    /** resolveFkNames without an SF entity and without skipped values. */
+    private JSONObject resolvePlain(JSONObject body) throws JSONException {
+      return McpFkResolver.resolveFkNames(body, new McpFkResolver.Target(dalEntity, adTab, null),
+          Map.of(), log, value -> false);
+    }
     private OBDal obDalInstance;
 
     @BeforeEach
@@ -187,7 +200,7 @@ class McpFkResolverTest {
       JSONObject body = bodyWith(UUID_ID);
       try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
           MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log));
+        assertNull(resolvePlain(body));
         assertEquals(UUID_ID, body.getString(KEY));
         obDal.verifyNoInteractions();
         selector.verifyNoInteractions();
@@ -203,10 +216,46 @@ class McpFkResolverTest {
       try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
           MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
         obDal.when(OBDal::getInstance).thenReturn(obDalInstance);
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log));
+        assertNull(resolvePlain(body));
         // Untouched: it was already the id, which is exactly what etendo_defaults hands back.
         assertEquals(LEGACY_ID, body.getString(KEY));
         selector.verifyNoInteractions();
+      }
+    }
+
+    /**
+     * ETP-5785: the id probe only counts the caller's own (or System) rows. A legacy id of another
+     * tenant used to report "exists" and skip the name path, while a missing id reached it and
+     * answered not_found — an existence oracle. Both now end in the same not_found.
+     */
+    @Test
+    @DisplayName("a legacy id of another tenant is answered exactly like a missing one")
+    void foreignLegacyIdIsIndistinguishableFromAMissingOne() throws Exception {
+      String foreignId = "201";
+      String missingId = "202";
+      FIN_FinancialAccount foreignRow = mock(FIN_FinancialAccount.class);
+      Client otherClient = mock(Client.class);
+      when(otherClient.getId()).thenReturn("client-other");
+      when(foreignRow.getClient()).thenReturn(otherClient);
+      when(obDalInstance.<BaseOBObject>get(TARGET_ENTITY, foreignId)).thenReturn(foreignRow);
+      OBContext context = mock(OBContext.class);
+      when(context.getReadableClients()).thenReturn(new String[] {"client-own", "0"});
+      Column column = mock(Column.class);
+      try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+          MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+          MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class);
+          MockedStatic<McpSchemaFieldBuilder> fields = mockStatic(McpSchemaFieldBuilder.class)) {
+        obDal.when(OBDal::getInstance).thenReturn(obDalInstance);
+        obContext.when(OBContext::getOBContext).thenReturn(context);
+        fields.when(() -> McpSchemaFieldBuilder.findColumn(adTab, KEY, dalEntity)).thenReturn(column);
+        selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), anyString(),
+            anyInt(), anyInt(), any())).thenReturn(selectorHits());
+
+        JSONObject foreign = resolvePlain(bodyWith(foreignId));
+        JSONObject missing = resolvePlain(bodyWith(missingId));
+
+        assertNotNull(foreign);
+        assertEquals(missing.toString(), foreign.toString().replace(foreignId, missingId));
       }
     }
 
@@ -223,7 +272,7 @@ class McpFkResolverTest {
         selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column), eq(KEY), eq("EUR"),
             anyInt(), anyInt(), any())).thenReturn(selectorHits(UUID_ID));
 
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log));
+        assertNull(resolvePlain(body));
         assertEquals(UUID_ID, body.getString(KEY));
       }
     }
@@ -241,7 +290,7 @@ class McpFkResolverTest {
         selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), anyString(),
             anyInt(), anyInt(), any())).thenReturn(selectorHits());
 
-        JSONObject error = McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log);
+        JSONObject error = resolvePlain(body);
         assertNotNull(error);
         assertEquals(McpConstants.STATUS_UNPROCESSABLE, error.getInt(McpConstants.KEY_STATUS));
         assertEquals(McpConstants.ERROR_NOT_FOUND, error.getString(McpConstants.KEY_ERROR));
@@ -249,6 +298,71 @@ class McpFkResolverTest {
         // The id path already ran, so this advice would send the agent back to what it just did.
         assertFalse(error.getString(McpConstants.KEY_DETAIL).contains("exact record id"));
         assertTrue(error.getString(McpConstants.KEY_DETAIL).contains("etendo_selectors"));
+      }
+    }
+
+    /**
+     * ETP-6365: a value the generic selector does not find is looked up in the list the entity's
+     * own SELECTOR customization serves for the field (a header currency picked from
+     * currencyOptions, e.g. "CHF"). One candidate, or the one whose label equals the value ignoring
+     * case, resolves; no customization, no match or several unlabelled matches stay not_found, as
+     * does a write with no SF entity (the customization is then never asked).
+     */
+    @Test
+    @DisplayName("a value only the entity's own selector lists resolves through it (ETP-6365)")
+    void ownSelectorFallbackResolvesWhatTheFieldsPickerLists() throws Exception {
+      com.etendoerp.go.schemaforge.data.SFEntity sfEntity =
+          mock(com.etendoerp.go.schemaforge.data.SFEntity.class);
+      Column column = mock(Column.class);
+      NeoResponse single = labelledHits(UUID_ID, "CHF");
+      NeoResponse twoWithExactLabel = labelledHits(OTHER_ID, "CHFX", UUID_ID, "chf");
+      NeoResponse twoWithoutExactLabel = labelledHits(OTHER_ID, "CHFX", UUID_ID, "CHFY");
+      NeoResponse empty = selectorHits();
+      NeoResponse none = selectorHits();
+      // name, SF entity passed, own selector answer, expected id (null = not_found)
+      Object[][] cases = {
+          { "single own match", sfEntity, single, UUID_ID },
+          { "exact label among several", sfEntity, twoWithExactLabel, UUID_ID },
+          { "several, no exact label", sfEntity, twoWithoutExactLabel, null },
+          { "own selector lists nothing", sfEntity, empty, null },
+          { "no customization serves the field", sfEntity, null, null },
+          { "no SF entity", null, single, null },
+      };
+      for (Object[] c : cases) {
+        String name = (String) c[0];
+        JSONObject body = bodyWith("CHF");
+        try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+            MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class);
+            MockedStatic<NeoCustomizedSelectorCheck> custom =
+                mockStatic(NeoCustomizedSelectorCheck.class);
+            MockedStatic<McpSchemaFieldBuilder> fields = mockStatic(McpSchemaFieldBuilder.class)) {
+          obDal.when(OBDal::getInstance).thenReturn(obDalInstance);
+          fields.when(() -> McpSchemaFieldBuilder.findColumn(adTab, KEY, dalEntity))
+              .thenReturn(column);
+          selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(),
+              anyString(), anyInt(), anyInt(), any())).thenReturn(none);
+          custom.when(() -> NeoCustomizedSelectorCheck.query(eq(sfEntity), eq(KEY),
+              eq("CHF"), anyInt(), any())).thenReturn((NeoResponse) c[2]);
+
+          JSONObject error = McpFkResolver.resolveFkNames(body,
+              new McpFkResolver.Target(dalEntity, adTab,
+                  (com.etendoerp.go.schemaforge.data.SFEntity) c[1]),
+              Map.of(), log, value -> false);
+
+          if (c[3] != null) {
+            assertNull(error, name);
+            assertEquals(c[3], body.getString(KEY), name);
+          } else {
+            assertNotNull(error, name);
+            assertEquals(McpConstants.ERROR_NOT_FOUND, error.getString(McpConstants.KEY_ERROR),
+                name);
+            assertEquals("CHF", body.getString(KEY), name);
+          }
+          if (c[1] == null) {
+            custom.verify(() -> NeoCustomizedSelectorCheck.query(any(), any(), any(),
+                anyInt(), any()), org.mockito.Mockito.never());
+          }
+        }
       }
     }
 
@@ -272,7 +386,7 @@ class McpFkResolverTest {
         selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column), eq(KEY),
             eq("Entregas IVA 21%"), anyInt(), anyInt(), any())).thenReturn(byLabel);
 
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log));
+        assertNull(resolvePlain(body));
         assertEquals(UUID_ID, body.getString(KEY));
       }
     }
@@ -298,7 +412,7 @@ class McpFkResolverTest {
           selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column), eq(KEY), eq("Foo"),
               anyInt(), anyInt(), any())).thenReturn(prefixHits);
 
-          JSONObject error = McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log);
+          JSONObject error = resolvePlain(body);
           assertNotNull(error);
           assertEquals(McpConstants.ERROR_NOT_FOUND, error.getString(McpConstants.KEY_ERROR));
           assertEquals(label, body.getString(KEY));
@@ -321,7 +435,7 @@ class McpFkResolverTest {
         selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), anyString(),
             anyInt(), anyInt(), any())).thenReturn(selectorHits());
 
-        JSONObject error = McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log);
+        JSONObject error = resolvePlain(body);
 
         assertNotNull(error);
         assertEquals(McpConstants.ERROR_NOT_FOUND, error.getString(McpConstants.KEY_ERROR));
@@ -344,9 +458,81 @@ class McpFkResolverTest {
         selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), anyString(),
             anyInt(), anyInt(), any())).thenReturn(selectorHits(UUID_ID, LEGACY_ID));
 
-        JSONObject error = McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log);
+        JSONObject error = resolvePlain(body);
         assertEquals(McpConstants.ERROR_AMBIGUOUS_FK, error.getString(McpConstants.KEY_ERROR));
         assertTrue(error.getString(McpConstants.KEY_DETAIL).contains("id or its exact label"));
+      }
+    }
+
+    /**
+     * ETP-5703 repro: a custom-HQL selector (the product selector) returns one row per joined child,
+     * so a single product came back twice and was reported ambiguous against itself.
+     */
+    @Test
+    @DisplayName("one record returned as several rows resolves to it instead of ambiguous_fk")
+    void duplicateRowsOfOneRecordResolve() throws Exception {
+      JSONObject body = bodyWith("Agua");
+      Column column = mock(Column.class);
+      NeoResponse twoRowsOneRecord = labelledHits(UUID_ID, "Agua", UUID_ID, "Agua");
+      try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+          MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class);
+          MockedStatic<McpSchemaFieldBuilder> fields = mockStatic(McpSchemaFieldBuilder.class)) {
+        obDal.when(OBDal::getInstance).thenReturn(obDalInstance);
+        fields.when(() -> McpSchemaFieldBuilder.findColumn(adTab, KEY, dalEntity)).thenReturn(column);
+        selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column), eq(KEY), eq("Agua"),
+            anyInt(), anyInt(), any())).thenReturn(twoRowsOneRecord);
+
+        assertNull(resolvePlain(body));
+        assertEquals(UUID_ID, body.getString(KEY));
+      }
+    }
+
+    /**
+     * ETP-5703: "agua" against "Agua" and "Agua con gas" names one record exactly (ignoring case),
+     * so the AMBIGUOUS outcome resolves to it instead of answering ambiguous_fk.
+     */
+    @Test
+    @DisplayName("a case-insensitive exact label among several hits resolves to that record")
+    void caseInsensitiveExactLabelResolvesAmbiguousHits() throws Exception {
+      JSONObject body = bodyWith("agua");
+      Column column = mock(Column.class);
+      NeoResponse hits = labelledHits(UUID_ID, "Agua", OTHER_ID, "Agua con gas");
+      try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+          MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class);
+          MockedStatic<McpSchemaFieldBuilder> fields = mockStatic(McpSchemaFieldBuilder.class)) {
+        obDal.when(OBDal::getInstance).thenReturn(obDalInstance);
+        fields.when(() -> McpSchemaFieldBuilder.findColumn(adTab, KEY, dalEntity)).thenReturn(column);
+        selector.when(() -> NeoSelectorService.querySelectorByColumn(eq(column), eq(KEY), eq("agua"),
+            anyInt(), anyInt(), any())).thenReturn(hits);
+
+        assertNull(resolvePlain(body));
+        assertEquals(UUID_ID, body.getString(KEY));
+      }
+    }
+
+    /**
+     * The case-insensitive preference only picks a record when exactly one DISTINCT record is shown
+     * by that name, and only through its display keys (label, _identifier, searchKey, value) —
+     * another string column that happens to equal the value never decides.
+     */
+    @Test
+    @DisplayName("ignore-case label match: distinct records sharing it stay ambiguous; display keys only")
+    void ignoreCaseLabelMatchNeedsOneRecordAndADisplayKey() throws Exception {
+      JSONArray twoRecordsOneLabel = new JSONArray()
+          .put(new JSONObject().put("id", UUID_ID).put("label", "Agua"))
+          .put(new JSONObject().put("id", OTHER_ID).put("label", "AGUA"));
+      JSONArray onlyInOtherColumn = new JSONArray()
+          .put(new JSONObject().put("id", UUID_ID).put("label", "Agua mineral")
+              .put("description", "agua"))
+          .put(new JSONObject().put("id", OTHER_ID).put("label", "Agua con gas"));
+
+      assertNull(McpFkResolver.uniqueLabelMatchIgnoreCase(twoRecordsOneLabel, "agua"));
+      assertNull(McpFkResolver.uniqueLabelMatchIgnoreCase(onlyInOtherColumn, "agua"));
+      for (String displayKey : new String[] {"_identifier", "searchKey", "value"}) {
+        JSONArray items = new JSONArray()
+            .put(new JSONObject().put("id", UUID_ID).put(displayKey, "AGUA"))
+            .put(new JSONObject().put("id", OTHER_ID).put(displayKey, "Agua con gas"));
+        assertEquals(UUID_ID, McpFkResolver.uniqueLabelMatchIgnoreCase(items, "agua"), displayKey);
       }
     }
 
@@ -356,7 +542,8 @@ class McpFkResolverTest {
       JSONObject body = bodyWith("$ref:h1");
       try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
           MockedStatic<NeoSelectorService> selector = mockStatic(NeoSelectorService.class)) {
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log,
+        assertNull(McpFkResolver.resolveFkNames(body,
+            new McpFkResolver.Target(dalEntity, adTab, null), Map.of(), log,
             value -> value.startsWith("$ref:")));
         assertEquals("$ref:h1", body.getString(KEY));
         obDal.verifyNoInteractions();
@@ -389,6 +576,12 @@ class McpFkResolverTest {
     private Entity dalEntity;
     private Tab adTab;
     private Logger log;
+
+    /** resolveFkNames without an SF entity and without skipped values. */
+    private JSONObject resolvePlain(JSONObject body) throws JSONException {
+      return McpFkResolver.resolveFkNames(body, new McpFkResolver.Target(dalEntity, adTab, null),
+          Map.of(), log, value -> false);
+    }
     private OBDal obDalInstance;
     private Column column;
 
@@ -448,7 +641,7 @@ class McpFkResolverTest {
               return hits(ADDR_ID);
             });
 
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log));
+        assertNull(resolvePlain(body));
         assertEquals(ADDR_ID, body.getString(ADDR_KEY));
         assertEquals(BP_ID, body.getString(BP_KEY));
         // The point of the item: the parent id reached the selector as context.
@@ -484,7 +677,7 @@ class McpFkResolverTest {
               return BP_ID.equals(context.get(BP_PARAM)) ? hits(ADDR_ID) : hits();
             });
 
-        assertNull(McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log));
+        assertNull(resolvePlain(body));
         assertEquals(BP_ID, body.getString(BP_KEY));
         assertEquals(ADDR_ID, body.getString(ADDR_KEY));
         // Whichever order the body happened to iterate in, no attempt was ever made with the raw
@@ -511,7 +704,7 @@ class McpFkResolverTest {
         selector.when(() -> NeoSelectorService.querySelectorByColumn(any(), anyString(), anyString(),
             anyInt(), anyInt(), any())).thenAnswer(invocation -> hits());
 
-        JSONObject error = McpFkResolver.resolveFkNames(body, dalEntity, adTab, Map.of(), log);
+        JSONObject error = resolvePlain(body);
         assertNotNull(error);
         assertEquals(McpConstants.ERROR_NOT_FOUND, error.getString(McpConstants.KEY_ERROR));
         // Deferring failures must not cost termination: a pass that resolves nothing ends the loop.

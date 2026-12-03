@@ -59,6 +59,9 @@ import org.openbravo.test.base.OBBaseTest;
  * invoked from {@code handle()}/{@code afterHandle()} in the real request lifecycle — against a
  * live Hibernate session and a live {@code C_Invoice_Reverse} table (no mocks), then asserts the
  * GET-response enrichment ({@code enrichOriginInvoice}) surfaces BOTH origins.
+ *
+ * @covers com.etendoerp.go.schemaforge.AbstractInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.InvoiceRectificationLinkSupport
  */
 public class AbstractInvoiceHeaderHandlerOriginInvoiceIntegrationTest extends OBBaseTest {
 
@@ -86,15 +89,15 @@ public class AbstractInvoiceHeaderHandlerOriginInvoiceIntegrationTest extends OB
     }
 
     public void callCapture(NeoContext ctx) {
-      captureOriginInvoice(ctx);
+      rectificationLinks.captureOriginInvoice(ctx);
     }
 
     public void callPersist(NeoContext ctx) {
-      persistOriginInvoice(ctx);
+      rectificationLinks.persistOriginInvoice(ctx);
     }
 
     public void callEnrich(JSONObject rec, String id) throws Exception {
-      enrichOriginInvoice(rec, id);
+      rectificationLinks.enrichOriginInvoice(rec, id);
     }
   }
 
