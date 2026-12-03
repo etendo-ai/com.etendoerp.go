@@ -59,6 +59,7 @@ import org.apache.logging.log4j.Level;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.MockedConstruction;
 import org.openbravo.dal.core.OBContext;
@@ -68,6 +69,7 @@ import com.etendoerp.go.common.BoundedJsonParserTest;
 import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.etendoerp.go.common.PublicUrlResolver;
+import com.etendoerp.go.common.RequestTimingFilter;
 import com.etendoerp.go.oauth2.OAuth2Filter;
 import com.etendoerp.go.payment.EnvironmentAccessGuard;
 import com.etendoerp.go.payment.EnvironmentAccessPolicy;
@@ -2411,5 +2413,38 @@ public class McpServletTest {
     }
 
     assertFalse(getResponseBody().contains("\"status\":403"));
+  }
+
+  // ── Slow-request detail (ETP-6560) ──────────────────────────────────────
+
+  @Test
+  public void doPostPublishesTheSlowRequestDetailBeforeRouting() throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    setRequestBody(new JSONObject().put("jsonrpc", "2.0").put("id", 7).put("method", "tools/call")
+        .put("params", new JSONObject().put("name", "etendo_unknown")).toString());
+
+    servlet.doPost(request, response);
+
+    ArgumentCaptor<Object> detail = ArgumentCaptor.forClass(Object.class);
+    verify(request).setAttribute(
+        eq(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE),
+        detail.capture());
+    assertTrue(String.valueOf(detail.getValue()).startsWith(
+        "mcp method=tools/call tool=etendo_unknown"));
+  }
+
+  @Test
+  public void aFailingDetailDoesNotChangeTheAnswer() throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    setRequestBody(new JSONObject().put("jsonrpc", "2.0").put("id", 7).put("method", "ping")
+        .toString());
+    doThrow(new IllegalStateException("boom")).when(request).setAttribute(
+        eq(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE),
+        any());
+
+    servlet.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_OK);
+    assertEquals(7, new JSONObject(getResponseBody()).getInt("id"));
   }
 }
