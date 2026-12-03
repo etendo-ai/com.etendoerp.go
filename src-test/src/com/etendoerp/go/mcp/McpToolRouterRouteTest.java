@@ -2632,7 +2632,6 @@ class McpToolRouterRouteTest {
     @DisplayName("etendo_report refuses a spec that is not a report, listing the reports the role can run")
     void reportToolRefusesASpecThatIsNotAReport() throws Exception {
       SFSpec window = mockSpec();
-      setupSpecLookup(window);
       NeoHandler handler = contractHandler(List.of());
       SFEntity reportEntity = setupContractSpec();
       setupSpecLookup(window);

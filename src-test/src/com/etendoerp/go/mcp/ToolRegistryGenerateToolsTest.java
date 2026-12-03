@@ -804,6 +804,17 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(description.contains("etendo_discover"), description);
     }
 
+    @Test
+    @DisplayName("a report with a title shows it in its catalog line: spec - title [required]")
+    void catalogLineCarriesTheTitle() {
+      assertEquals("aging-receivable - Aged receivables [dateFrom, dateTo]",
+          McpReportTool.catalogLine(
+              new McpReportTool.Entry("aging-receivable", "Aged receivables", RICH_CONTRACT)));
+      assertEquals("aging-receivable [dateFrom, dateTo]",
+          McpReportTool.catalogLine(
+              new McpReportTool.Entry("aging-receivable", "aging-receivable", RICH_CONTRACT)));
+    }
+
     /**
      * A non-callable report spec (no NEO-native handler) emits NO generate_* tool even with
      * neo:report scope — Jasper/AD_Process reports are never executed by Etendo Go (ETP-4255).

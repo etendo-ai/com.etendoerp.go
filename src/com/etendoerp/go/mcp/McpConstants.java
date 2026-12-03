@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.mcp;
 
+import java.util.Map;
 import java.util.Set;
 
 final class McpConstants {
@@ -121,7 +122,7 @@ final class McpConstants {
    * not listed here. Unlike the {@code neo_*} names of ETP-5602 they are not refused, because
    * prompts and test suites outside this module still call them.
    */
-  static final java.util.Map<String, String> SUPERSEDED_TOOLS = java.util.Map.of(
+  static final Map<String, String> SUPERSEDED_TOOLS = Map.of(
       TOOL_NEO_REQUEST_IMAGE_UPLOAD, TOOL_NEO_REQUEST_UPLOAD,
       TOOL_NEO_UPLOAD_IMAGE, TOOL_NEO_REQUEST_UPLOAD,
       TOOL_NEO_GET_IMAGE_UPLOAD, TOOL_NEO_GET_UPLOAD,
