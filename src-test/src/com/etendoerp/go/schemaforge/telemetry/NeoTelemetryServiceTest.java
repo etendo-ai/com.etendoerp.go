@@ -554,6 +554,8 @@ class NeoTelemetryServiceTest {
     assertEquals("success", emitted.get("status"));
     assertEquals(125L, emitted.get("durationMs"));
     assertEquals(201, emitted.get("httpStatus"));
+    // ETP-6557: the write channel of the thread; an unmarked single write is REST.
+    assertEquals("rest", emitted.get("channel"));
     assertFalse(emitted.containsKey("recordId"));
   }
 

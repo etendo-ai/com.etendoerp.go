@@ -80,10 +80,12 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  * {@link NeoInternalTenant}. The address is read on the sender thread, reduced to a boolean, and
  * never leaves the server.</p>
  *
- * <p>No personal data: only the tenant id as {@code account_id}.</p>
+ * <p>No personal data: only internal ids, never a name or an e-mail.</p>
  *
- * <p>Follow-up ETP-6072: add {@code tenant_type} when it lands. Follow-up ETP-6228: add
- * {@code ad_client_id} when the common identity lands.</p>
+ * <p>The common identity ({@code ad_client_id}, {@code etgo_account_id}, {@code tenant_type}, and
+ * the session's {@code ad_user_id} when the event happens under the session's client) is added by
+ * {@link NeoTelemetryIdentity} (ETP-6228, ETP-6072); {@code account_id} is still sent during the
+ * transition. These KPIs aggregate by environment, not by user.</p>
  */
 public final class AccountingKpiTelemetry {
 

@@ -8078,6 +8078,28 @@ behaviour is unchanged. Channels as noted per field:
   flattened record has it at top level); REST puts it at the root of the body. `import-settings` builds
   its body with `okData` (`{"response":{"data":{"saved":true}}}`), so over REST `messages` sits at the
   root next to `response`, not inside it.
+  **`GET accounts` lists already-linked accounts, and `link` / `createAndLink` refuse them (ETP-6517).** Every row of `accounts` is
+  `{saltEdgeAccountId, name, currency, nature, iban, linked}` (boolean `linked`); `linkedAccountName` is present only when
+  `linked` is `true` (it may be `""` when that financial account has no name). The former `unlinked` filter stage and the
+  `emptyReason: allLinked` are removed: `accounts` is empty only when nothing is offered (`emptyReason`: `noAccounts` |
+  `typeMismatch` | `currencyMismatch`); the type filter runs first, then the currency filter (when a financial account is given).
+  "Already linked" means the same Salt Edge account id on another financial account (any organization), or the same IBAN
+  (normalized on both sides: trimmed, spaces removed, upper-case) on another **active** financial account of the **same
+  organization** that is actually linked to the bank (has a Salt Edge account id; a soft-disconnected account, the default
+  disconnect with `permanentDeletion=false`, keeps its id so it can be reconnected and STILL blocks, by id and by IBAN; only a
+  permanent disconnect, which clears the PSD2 fields, or an account that never was linked, e.g. created by hand with that IBAN,
+  does not block). The financial account being linked is excluded. The organization is the financial
+  account's own for `link` and the current organization for `createAndLink`. The lookup fails closed: a lookup error refuses
+  the link. `link` and `createAndLink` answer an already-linked account with **HTTP 400** and the message key
+  `psd2BankAccountAlreadyLinked` (`{0}` = name of the financial account that holds it; the text tells the user to remove the connection of that account, it no longer says "disconnect first"); `createAndLink` checks BEFORE creating
+  the account, so a refusal creates no financial account. The classic `AisConnectionCallback` selection page also hides IBAN
+  duplicates.
+  **Known limitations (ETP-6517).** The IBAN check compares the IBAN stored on the financial account
+  (`FIN_FinancialAccount.iban`), filled at link time only when the bank IBAN passes MOD-97 and its country matches the
+  account's. An account linked without a stored IBAN (validation failed, or the IBAN was edited by hand afterwards), a
+  Card-type account (no IBAN), or one whose bank returns no `extra.iban` is protected only by the Salt Edge account id; if
+  the bank is reconnected (new Salt Edge ids) such an account is not detected as a duplicate. There is no database
+  uniqueness constraint, so two simultaneous links can both pass the check.
   **`link` and `createAndLink` carry the same advisory (ETP-6151, flag `psd2-statement-import-settings` on).** All three write actions go through
   `FinancialAccountBankConnectionSupport#addFetchIntervalAdvisory`, so the top-level `messages` entry
   appears on the link / create response too (the SPA toasts it after the link). To let the SPA warn
@@ -9297,7 +9319,7 @@ counted server-side, not reported to the caller).
 |--------|------|
 | Who | Client, organization, user and role come from the token's `OBContext`. The body cannot set them; any such key is ignored. |
 | `source` | `ui` or `ai-bff`; anything else (including `backend`/`mcp`) or missing → `ui`. A label, not a trust boundary: the AI BFF uses the user's own token. |
-| `eventType` | Must be in `UsageEventTypes`. Unknown → dropped and counted; the recorder logs it at ERROR (throttled). A **server-only** type (`UsageEventTypes.isServerOnly`: `session.login`, `publicapi.request` — ETP-6057) → dropped and counted here, before the rate limits and without reaching the recorder: a client cannot record a login or billed public API requests. Never an HTTP error. |
+| `eventType` | Must be in `UsageEventTypes`. Unknown → dropped and counted; the recorder logs it at ERROR (throttled). A **server-only** type (`UsageEventTypes.isServerOnly`: `session.login`, `publicapi.request` — ETP-6057; `neo.write.completed`, `batch.job.finished`, `ai.agent.feedback` — ETP-6557; see the table below for the rest) → dropped and counted here, before the rate limits and without reaching the recorder: a client cannot record a login, billed public API requests, a business write, a batch outcome or a chat rating. Never an HTTP error. |
 | Batch size | At most 50 events per request; the rest are dropped and counted. |
 | `occurredAt` | ISO-8601 with `Z` or an offset, clamped to `[now − 24h, now + 5min]`. Missing or unparseable → now. |
 | `durationMs` | A non-negative number; anything else → null. |
@@ -9327,6 +9349,9 @@ this endpoint — some are recorded by the backend itself through `UsageEventRec
 | `session.login` | Backend (`SessionLoginUsage`) | One successful entry into an environment, after the credential is issued: `GET /sws/go/login?userId=` (`action = login`) and `POST /sws/go/session/environment` (`action = cookie-login`, the path the SPA uses). Never on a 4xx/5xx. | client/org/user/role of the environment entered — set explicitly, not from `OBContext`, which is the system context on both paths; `target = environment`, `outcome = ok`, `durationMs` = login handling; `properties.authMethod` = `password`/`sso` on the cookie path only |
 | `publicapi.request` | Backend (`PublicApiUsageCounter`, fed by `NeoPublicApiUsage` and the OAuth2 token exchange) — ETP-6057 | Every request a public API key's token makes to NEO, answered with any status (refusals included), plus the wrong-secret 401 of a public key at `/oauth2/token`; never per request: one row per tenant, key, spec, entity, method, status and minute. The re-read the gateway makes after an action is not counted | tenant/org/user/role of the key; `target` = spec (`/oauth2/token` for the exchange), `action` = HTTP method, `outcome`/`errorCode` from the status; `properties`: `count` (requests in the row), `status`, `keyId` (public `client_identifier`), `entity`, `actionName`, `kind` (`request`, `batchOperation` — each operation of a batch counts as one request — or `tokenExchange`, recorded but not billed). Written synchronously by the counter's own thread, kept and retried on a failed insert. Full reference: [`public-api-usage.md`](public-api-usage.md) |
 | `document.pdf.generate` | App, through this endpoint (`download`, `print`, `email`); backend (`NeoPrintAfterComplete`, `server_render`) — ETP-5993 | One effective PDF of a document; a preview never | `target` = document type, `action` = channel, `outcome = ok`, `properties.variant` = template. Rebuilt by `DocumentPdfUsage`: anything else the body carries is discarded, an unknown type or channel (`preview`) is dropped. Full reference: [`document-pdf-telemetry.md`](document-pdf-telemetry.md) |
+| `neo.write.completed` | Backend (`NeoWriteUsage`) — ETP-6557 | One business write, every channel, UI included: a single REST CRUD write (`NeoCrudHandler`), a REST action run (`POST …/action/…`, `NeoSubEndpointDispatcher`), every operation of a REST or MCP batch, sync or job row (`BatchService.executeBatch`: all `ok` once committed; on a refusal only the refused operation, `error`; when the commit itself fails every operation that ran, `error`), and an MCP `etendo_create`/`etendo_update`/`etendo_delete`/`etendo_action` plus each document of `etendo_action_batch` (`McpWriteUsage`, in `McpToolRouter`, so routine steps count too). A write inside a server process (e.g. the fiscal setup's internal batch) counts on its own channel; `BatchService.executeInCallerTransaction` (invoice inbox confirm) is not recorded | `source` = write channel (`rest`, `mcp`, `rest_batch`, `mcp_batch`, from `NeoWriteChannel`), `target` = `spec/entity`, `action` = `create`/`update`/`delete`/`action`, `outcome` `ok`/`error`, `errorCode` (body `error.code` or `http_<status>`, `server_error` when it threw), `durationMs`; `properties`: `recordId`, `clientName` (MCP channels: `etendo-copilot` for the in-app chat), `conversationKey` (when the copilot sent `X-Etendo-Conversation`) |
+| `batch.job.finished` | Backend (`BatchJobService.recordFinished`) — ETP-6557 | An `ETGO_BATCH_JOB` reached a final state, once, only when its conditional update applied: `SUCCEEDED`/`PARTIAL`/`FAILED`/`CANCELLED` by the worker, `CANCELLED` of a queued job by the owner, `FAILED` on a worker failure, `INTERRUPTED` by the stale-heartbeat sweep. Kept because the job rows are purged after 24 h | client/org/user/role of the job owner (from the job row, never the thread); `source` = job channel (`rest`/`mcp`), `outcome` = final state lower-cased; `properties`: `totalRows`, `processedRows`, `committedRows`, `failedRows` |
+| `ai.agent.feedback` | Backend (`AgentChatMessageRatings`, `POST /sws/agent-chat/conversations/{id}/messages/{messageId}/rating`) — ETP-6557 | The user rated an assistant reply with a thumb up or down, after the rating was committed to `ETCOP_MESSAGE.METADATA` | `target` = `agent-chat`/`page-help`, `action = rate`, `outcome` = `up`/`down`, `sessionKey` = the conversation id; `properties.messageId`. The comment of a thumbs down stays in the message metadata and is **never** in the event |
 
 `COST_USD` (`NUMERIC`, nullable) is the money the LiteLLM proxy (`llm.etendo.software`) charged
 for the call, in USD, as it reports it (`usage.cost` when streaming, header
@@ -9335,6 +9360,11 @@ sum it: the `aiSpend` strategy (`AiSpendCounter`, [`plan-quotas.md`](plan-quotas
 it into a Billing Resource. The ingest body carries it as the top-level number `costUsd`; anything
 but a finite, non-negative number is stored as null, because a negative cost would lower a
 tenant's spend. Null means "not priced", never "free".
+
+`SOURCE` accepts `backend`, `ui`, `ai-bff`, `mcp` and, since ETP-6557, the write channels `rest`,
+`rest_batch` and `mcp_batch` (`ETGO_USAGE_EVENT_SOURCE_CHK`, `UsageEvent.isValidSource`). Every
+business write adds a row: measure table growth and the writer queue (5,000 rows, drops when full)
+in a staging load before enabling it in production.
 
 Recording is the last statement of the success path, after the response is written, and never
 throws; the INSERT happens on the recorder's writer thread, so a slow or locked

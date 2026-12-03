@@ -59,8 +59,10 @@ import com.etendoerp.go.supportaccess.SupportAccessGuard;
  * @param userId     {@code AD_User_ID} of the actor; also used for the audit columns
  * @param roleId     {@code AD_Role_ID} in use, or null
  * @param eventType  one of {@link UsageEventTypes}; any other value is dropped by the recorder
- * @param source     {@link #SOURCE_BACKEND}, {@link #SOURCE_UI}, {@link #SOURCE_AI_BFF} or
- *                   {@link #SOURCE_MCP} — the table's check constraint rejects anything else
+ * @param source     {@link #SOURCE_BACKEND}, {@link #SOURCE_UI}, {@link #SOURCE_AI_BFF},
+ *                   {@link #SOURCE_MCP}, or a write channel ({@link #SOURCE_REST},
+ *                   {@link #SOURCE_REST_BATCH}, {@link #SOURCE_MCP_BATCH}) — the table's check
+ *                   constraint rejects anything else
  * @param sessionKey groups one session's events, or null
  * @param target     spec, report or process the event is about. Named {@code target} and not
  *                   {@code entity}/{@code entityName} because both generate accessors that
@@ -99,6 +101,14 @@ public record UsageEvent(
   public static final String SOURCE_UI = "ui";
   public static final String SOURCE_AI_BFF = "ai-bff";
   public static final String SOURCE_MCP = "mcp";
+  /**
+   * ETP-6557 — the write channels of {@code com.etendoerp.go.schemaforge.NeoWriteChannel}, spelled
+   * identically, used as the source of the business write and batch job events. {@link #SOURCE_MCP}
+   * doubles as the single MCP write channel.
+   */
+  public static final String SOURCE_REST = "rest";
+  public static final String SOURCE_REST_BATCH = "rest_batch";
+  public static final String SOURCE_MCP_BATCH = "mcp_batch";
 
   public static final String OUTCOME_OK = "ok";
   public static final String OUTCOME_ERROR = "error";
@@ -145,7 +155,9 @@ public record UsageEvent(
    */
   public static boolean isValidSource(String source) {
     return SOURCE_BACKEND.equals(source) || SOURCE_UI.equals(source)
-        || SOURCE_AI_BFF.equals(source) || SOURCE_MCP.equals(source);
+        || SOURCE_AI_BFF.equals(source) || SOURCE_MCP.equals(source)
+        || SOURCE_REST.equals(source) || SOURCE_REST_BATCH.equals(source)
+        || SOURCE_MCP_BATCH.equals(source);
   }
 
   /**
