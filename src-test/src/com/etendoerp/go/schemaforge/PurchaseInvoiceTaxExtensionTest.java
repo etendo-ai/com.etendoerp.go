@@ -835,15 +835,13 @@ public class PurchaseInvoiceTaxExtensionTest {
   private static org.openbravo.dal.service.OBQuery<InvoiceTax> mockLastTaxLine(Long... lineNos) {
     org.openbravo.dal.service.OBQuery<InvoiceTax> query =
         mock(org.openbravo.dal.service.OBQuery.class);
-    InvoiceTax[] rows = java.util.Arrays.stream(lineNos)
-        .map(PurchaseInvoiceTaxExtensionTest::mockTaxLine)
-        .toArray(InvoiceTax[]::new);
-    if (rows.length == 1) {
-      when(query.uniqueResult()).thenReturn(rows[0]);
-    } else {
-      when(query.uniqueResult()).thenReturn(rows[0],
-          java.util.Arrays.copyOfRange(rows, 1, rows.length));
-    }
+    // doAnswer, not when(...).thenAnswer: the tax-line mocks are stubbed while the argument is
+    // built, which must finish before this stubbing starts. returnsElementsOf repeats the last.
+    org.mockito.Mockito.doAnswer(org.mockito.AdditionalAnswers.returnsElementsOf(
+        java.util.Arrays.stream(lineNos)
+            .map(PurchaseInvoiceTaxExtensionTest::mockTaxLine)
+            .collect(java.util.stream.Collectors.toList())))
+        .when(query).uniqueResult();
     when(OBDal.getInstance().createQuery(eq(InvoiceTax.class), anyString())).thenReturn(query);
     return query;
   }
