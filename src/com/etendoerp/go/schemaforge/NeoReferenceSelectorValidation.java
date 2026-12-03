@@ -466,7 +466,7 @@ public final class NeoReferenceSelectorValidation {
    * entity narrows (the import taxes of a purchase invoice's tax lines) is where a caller is most
    * likely to have picked from the wider generic list; naming what is on offer ends the retry.
    * Structural: any customized selector, no entity named. Never throws — a refusal stays a refusal.
-   * Public for the MCP required-field refusals ({@code McpWriteRequestSupport#attachCustomizedOptions}).
+   * Public for the MCP required-field refusals ({@code McpRefusalOptions#attachCustomizedOptions}).
    *
    * @param sfEntity the entity whose SELECTOR customization serves the field
    * @param key the field whose options are listed

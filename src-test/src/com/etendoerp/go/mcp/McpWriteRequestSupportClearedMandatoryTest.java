@@ -59,6 +59,7 @@ import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
  *
  * @covers com.etendoerp.go.mcp.McpWriteRequestSupport
  * @covers com.etendoerp.go.mcp.McpToolRouter
+ * @covers com.etendoerp.go.mcp.McpRefusalOptions
  */
 @DisplayName("etendo_update rejects clearing a required field")
 class McpWriteRequestSupportClearedMandatoryTest {
@@ -345,7 +346,7 @@ class McpWriteRequestSupportClearedMandatoryTest {
           .customizedOptions(any(), org.mockito.ArgumentMatchers.eq("tax"), any()))
           .thenReturn(options);
 
-      McpWriteRequestSupport.attachCustomizedOptions(error, sfEntity,
+      McpRefusalOptions.attachCustomizedOptions(error, sfEntity,
           new JSONObject().put("tax", JSONObject.NULL).put("invoice", "INV-1"), "INV-1");
 
       assertEquals("tax", error.getString("field"));
@@ -365,9 +366,9 @@ class McpWriteRequestSupportClearedMandatoryTest {
     JSONObject several = new JSONObject().put("missingFields", new JSONArray()
         .put(new JSONObject().put("name", "a")).put(new JSONObject().put("name", "b")));
 
-    McpWriteRequestSupport.attachCustomizedOptions(single, sfEntity, new JSONObject(), null);
-    McpWriteRequestSupport.attachCustomizedOptions(several, sfEntity, new JSONObject(), null);
-    McpWriteRequestSupport.attachCustomizedOptions(null, sfEntity, null, null);
+    McpRefusalOptions.attachCustomizedOptions(single, sfEntity, new JSONObject(), null);
+    McpRefusalOptions.attachCustomizedOptions(several, sfEntity, new JSONObject(), null);
+    McpRefusalOptions.attachCustomizedOptions(null, sfEntity, null, null);
 
     assertNull(single.opt("options"));
     assertNull(single.opt("field"));
@@ -402,11 +403,11 @@ class McpWriteRequestSupportClearedMandatoryTest {
       language.when(com.etendoerp.go.schemaforge.util.NeoLanguage::requestCode).thenReturn("en_US");
       JSONObject create = missingTax("Provide these fields in the request, or use etendo_selectors "
           + "to find valid values for foreignKey fields");
-      McpWriteRequestSupport.attachCustomizedOptions(create, sfEntity, new JSONObject(), null);
+      McpRefusalOptions.attachCustomizedOptions(create, sfEntity, new JSONObject(), null);
 
       language.when(com.etendoerp.go.schemaforge.util.NeoLanguage::requestCode).thenReturn("es_ES");
       JSONObject update = missingTax("Envía un valor.");
-      McpWriteRequestSupport.attachCustomizedOptions(update, sfEntity, new JSONObject(), null);
+      McpRefusalOptions.attachCustomizedOptions(update, sfEntity, new JSONObject(), null);
 
       assertEquals("Provide these fields in the request, or use etendo_selectors to find valid "
           + "values for foreignKey fields. 'options' lists the first values the selector of 'tax' "

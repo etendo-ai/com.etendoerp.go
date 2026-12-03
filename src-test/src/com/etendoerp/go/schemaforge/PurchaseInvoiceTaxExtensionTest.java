@@ -71,6 +71,7 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceTaxExtension
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceImportTaxSelector
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceImportTaxes
  */
 public class PurchaseInvoiceTaxExtensionTest {
 
@@ -438,10 +439,10 @@ public class PurchaseInvoiceTaxExtensionTest {
 
   @Test
   public void importTaxNamesAreRecognisedWithoutCaseOrAccents() {
-    assertTrue(PurchaseInvoiceTaxExtension.isImportTaxName("Compras IGIC IMPORTACIÓN 7%"));
-    assertFalse(PurchaseInvoiceTaxExtension.isImportTaxName("Arrendamientos 21% -19%R"));
-    assertTrue(PurchaseInvoiceTaxExtension.isCompensatoryTaxName("Importaciones 21% = 0% ISP"));
-    assertFalse(PurchaseInvoiceTaxExtension.isCompensatoryTaxName("Importaciones 21%"));
+    assertTrue(PurchaseInvoiceImportTaxes.isImportTaxName("Compras IGIC IMPORTACIÓN 7%"));
+    assertFalse(PurchaseInvoiceImportTaxes.isImportTaxName("Arrendamientos 21% -19%R"));
+    assertTrue(PurchaseInvoiceImportTaxes.isCompensatoryTaxName("Importaciones 21% = 0% ISP"));
+    assertFalse(PurchaseInvoiceImportTaxes.isCompensatoryTaxName("Importaciones 21%"));
   }
 
   // ── QA CP-21a: the tax amount is base x rate ─────────────────────────────────────────────

@@ -175,7 +175,7 @@ final class PurchaseInvoiceImportTaxSelector {
       criteria.add(Restrictions.in(TaxRate.PROPERTY_ID, ids));
       criteria.setFilterOnActive(false);
       for (TaxRate tax : criteria.list()) {
-        if (PurchaseInvoiceTaxExtension.isImportTaxName(tax.getName())) {
+        if (PurchaseInvoiceImportTaxes.isImportTaxName(tax.getName())) {
           importIds.add(tax.getId());
         }
       }

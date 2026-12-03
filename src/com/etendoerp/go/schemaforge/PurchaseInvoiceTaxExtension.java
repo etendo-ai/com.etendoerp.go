@@ -17,13 +17,10 @@
 
 package com.etendoerp.go.schemaforge;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -40,7 +37,6 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.common.invoice.Invoice;
-import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.invoice.InvoiceTax;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 
@@ -129,16 +125,14 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   private static final int HTTP_UNPROCESSABLE = 422;
   private static final String METHOD_POST = "POST";
   private static final String METHOD_DELETE = "DELETE";
-  private static final BigDecimal HUNDRED = new BigDecimal("100");
-  private static final int DIVISION_SCALE = 12;
-  private static final int DEFAULT_PRECISION = 2;
 
   /**
    * The tax picker of an import-tax row offers import taxes only (QA CP-21a): a tax whose name
    * does not read as an import tax is not offered, whatever the generic purchase-tax selector
    * would say. An import tax is left to the field's selector, which this customization serves
    * itself ({@link PurchaseInvoiceImportTaxSelector}: the generic one narrowed by the same
-   * {@link #isImportTaxName}), so the write check and {@code etendo_selectors} agree.
+   * {@link PurchaseInvoiceImportTaxes#isImportTaxName}), so the write check and
+   * {@code etendo_selectors} agree.
    */
   @Override
   public Optional<Boolean> offersReference(String propertyName, String candidateId,
@@ -149,8 +143,8 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     OBContext.setAdminMode(true);
     try {
       TaxRate tax = OBDal.getInstance().get(TaxRate.class, candidateId);
-      return tax == null || isImportTaxName(tax.getName()) ? Optional.empty()
-          : Optional.of(Boolean.FALSE);
+      return tax == null || PurchaseInvoiceImportTaxes.isImportTaxName(tax.getName())
+          ? Optional.empty() : Optional.of(Boolean.FALSE);
     } finally {
       OBContext.restorePreviousMode();
     }
@@ -158,11 +152,12 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
 
   /**
    * {@code taxAmount} and {@code taxableAmount} are decided here on a create that names the tax,
-   * the base and an amount ({@link #applyComputedTaxAmount}): the base stands as sent and the
-   * amount derives from it, never the reverse. So neither create-callout proposal is a superseded
-   * default — not the amount (the callout's base x rate is the rule itself), and not the base,
-   * which {@code SL_InvoiceTax_Amt} back-computes from the sent amount (base 1000 with amount 999
-   * proposed a base of 4757.14). A caller amount that differed is reported as an adjusted field.
+   * the base and an amount ({@link PurchaseInvoiceImportTaxes#applyComputedTaxAmount}): the base
+   * stands as sent and the amount derives from it, never the reverse. So neither create-callout
+   * proposal is a superseded default — not the amount (the callout's base x rate is the rule
+   * itself), and not the base, which {@code SL_InvoiceTax_Amt} back-computes from the sent amount
+   * (base 1000 with amount 999 proposed a base of 4757.14). A caller amount that differed is
+   * reported as an adjusted field.
    */
   @Override
   public Set<String> governedCreateFields(NeoContext context) {
@@ -178,10 +173,11 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
 
   /**
    * {@code taxAmount} is mandatory in AD but derived from the base: the create callout cascade
-   * ({@code SL_InvoiceTax_Amt}) fills it as base x rate and {@link #applyComputedTaxAmount} fixes
-   * it to that same value, so {@code etendo_schema(view:"create")} lists it as optional
-   * ({@code serverDefaulted}). A compensatory "=0%" row is the exception the agentPrompt states:
-   * its amount is not base x rate, the caller sends it.
+   * ({@code SL_InvoiceTax_Amt}) fills it as base x rate and
+   * {@link PurchaseInvoiceImportTaxes#applyComputedTaxAmount} fixes it to that same value, so
+   * {@code etendo_schema(view:"create")} lists it as optional ({@code serverDefaulted}). A
+   * compensatory "=0%" row is the exception the agentPrompt states: its amount is not base x rate,
+   * the caller sends it.
    */
   @Override
   public Set<String> serverResolvedCreateFields() {
@@ -335,7 +331,7 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     if (requiresLineDua(invoice) && !hasDuaAndDate(body, existing)) {
       return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_DUA_REQUIRED);
     }
-    applyComputedTaxAmount(invoice, existing, body);
+    PurchaseInvoiceImportTaxes.applyComputedTaxAmount(invoice, existing, body);
     if (create) {
       assignNextLineNo(context, body, invoice.getId());
     }
@@ -361,26 +357,6 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     } catch (JSONException | RuntimeException e) {
       // the generic default stands
     }
-  }
-
-  /**
-   * Sets {@code taxAmount} to base x rate (Classic's {@code SL_InvoiceTax_Amt}) when the write
-   * sets the tax, the base or the amount of a row whose tax is not a compensatory "=0%" one. The
-   * tax and the base are the body's when it names them, else the stored row's. Leaves the body
-   * alone when either is unknown (the default CRUD path validates a missing base or tax).
-   */
-  static void applyComputedTaxAmount(Invoice invoice, InvoiceTax existing, JSONObject body)
-      throws JSONException {
-    if (body == null || !(body.has(FIELD_TAX) || body.has(FIELD_TAXABLE_AMOUNT)
-        || body.has(FIELD_TAX_AMOUNT))) {
-      return;
-    }
-    TaxRate tax = taxOf(body, existing);
-    BigDecimal base = baseOf(body, existing);
-    if (tax == null || base == null || isCompensatoryTaxName(tax.getName())) {
-      return;
-    }
-    body.put(FIELD_TAX_AMOUNT, taxAmountOf(base, tax.getRate(), pricePrecisionOf(invoice)));
   }
 
   /**
@@ -551,63 +527,6 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
       context.put("organization", invoice.getOrganization().getId());
     }
     return context;
-  }
-
-  /** base x rate / 100 at {@code scale}, HALF_UP — {@code SL_InvoiceTax_Amt}'s own arithmetic. */
-  static BigDecimal taxAmountOf(BigDecimal base, BigDecimal rate, int scale) {
-    BigDecimal effectiveRate = rate == null ? BigDecimal.ONE : rate;
-    return base.multiply(effectiveRate).divide(HUNDRED, DIVISION_SCALE, RoundingMode.HALF_EVEN)
-        .setScale(scale, RoundingMode.HALF_UP);
-  }
-
-  /** The invoice currency's price precision, as {@code SL_InvoiceTax_Amt} reads it. */
-  private static int pricePrecisionOf(Invoice invoice) {
-    Currency currency = invoice.getCurrency();
-    Long precision = currency == null ? null : currency.getPricePrecision();
-    return precision == null ? DEFAULT_PRECISION : precision.intValue();
-  }
-
-  private static TaxRate taxOf(JSONObject body, InvoiceTax existing) {
-    if (!body.has(FIELD_TAX)) {
-      return existing == null ? null : existing.getTax();
-    }
-    JSONObject asObject = body.optJSONObject(FIELD_TAX);
-    String id = StringUtils.trimToNull(asObject != null ? asObject.optString("id", null)
-        : body.optString(FIELD_TAX, null));
-    return id == null ? null : OBDal.getInstance().get(TaxRate.class, id);
-  }
-
-  private static BigDecimal baseOf(JSONObject body, InvoiceTax existing) {
-    if (!body.has(FIELD_TAXABLE_AMOUNT)) {
-      return existing == null ? null : existing.getTaxableAmount();
-    }
-    Object raw = body.opt(FIELD_TAXABLE_AMOUNT);
-    if (!isPresent(raw)) {
-      return null;
-    }
-    try {
-      return new BigDecimal(String.valueOf(raw).trim());
-    } catch (NumberFormatException e) {
-      return null; // not a number: the default CRUD path refuses it
-    }
-  }
-
-  /**
-   * Classic's import-tax heuristic (the SPA's {@code isImportTaxName} family): "import" in the
-   * name, case- and accent-insensitive. There is no import flag on {@code C_Tax}.
-   */
-  static boolean isImportTaxName(String name) {
-    return normalizeTaxName(name).contains("import");
-  }
-
-  /** A compensatory import tax of deferred VAT: an import tax with a "=0%" suffix. */
-  static boolean isCompensatoryTaxName(String name) {
-    String normalized = normalizeTaxName(name);
-    return normalized.contains("import") && StringUtils.deleteWhitespace(normalized).contains("=0%");
-  }
-
-  private static String normalizeTaxName(String name) {
-    return name == null ? "" : StringUtils.stripAccents(name).toLowerCase(Locale.ROOT);
   }
 
   /** A write body may come wrapped in {@code data} (as {@code NeoFieldFilter} also accepts). */
