@@ -76,7 +76,7 @@ public class RequestTimingFilter implements Filter {
    * 14-30 s; this is the single knob for what counts as an abnormal one.
    */
   static final long ONBOARDING_THRESHOLD_SECONDS = 120L;
-  static final String ONBOARDING_STREAM_PATH = "/sws/go/onboarding";
+  static final String ONBOARDING_STREAM_PATH = "/sws/go/onboarding"; // NOSONAR java:S1075 - fixed path of the servlet mapping, not a configurable URL
 
   static final String REQUEST_ID_HEADER = "X-Request-Id";
   static final String MDC_KEY = "rid";
