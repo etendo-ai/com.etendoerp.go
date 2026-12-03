@@ -89,6 +89,11 @@ public class TenantEnvironmentLifecycleService {
    * Package-visible so a test replaces it.
    */
   SubscriptionPlanRollover planRollover;
+  /**
+   * ETP-6515 — reads the extended access of a productive environment. Package-visible so a test
+   * replaces it.
+   */
+  EnvironmentAccessGrants accessGrants = new EnvironmentAccessGrants();
 
   /** Creates a lifecycle service backed by the default plan resolver. */
   public TenantEnvironmentLifecycleService() {
@@ -142,6 +147,19 @@ public class TenantEnvironmentLifecycleService {
    * @return true when lifecycle metadata was stored
    */
   public boolean markProductive(String clientId) {
+    return markProductive(clientId, EnvironmentAccessPolicy.SubscriptionStatus.CURRENT);
+  }
+
+  /**
+   * ETP-6515 — records a productive environment with a given starting status. A purchase paid with
+   * an access pass starts {@code EXPIRED}: it does not pay, so its extended access is what lets it
+   * in, and it is blocked like any unpaid environment once that ends.
+   *
+   * @param clientId environment client id
+   * @param status the starting subscription status
+   * @return true when lifecycle metadata was stored
+   */
+  public boolean markProductive(String clientId, EnvironmentAccessPolicy.SubscriptionStatus status) {
     if (isNotATenant(clientId)) {
       return false;
     }
@@ -151,8 +169,7 @@ public class TenantEnvironmentLifecycleService {
         return false;
       }
       setPreference(ENVIRONMENT_TYPE_ATTRIBUTE, TYPE_PRODUCTIVE, client);
-      setPreference(SUBSCRIPTION_STATUS_ATTRIBUTE,
-          EnvironmentAccessPolicy.SubscriptionStatus.CURRENT.name(), client);
+      setPreference(SUBSCRIPTION_STATUS_ATTRIBUTE, status.name(), client);
       return true;
     } catch (RuntimeException e) {
       log.error("Could not initialize productive lifecycle for client {}", clientId, e);
@@ -191,10 +208,14 @@ public class TenantEnvironmentLifecycleService {
         Subscription row = subscription.get();
         return new EnvironmentSnapshot(EnvironmentAccessPolicy.EnvironmentType.PRODUCTIVE, null,
             subscriptionStatusOf(SubscriptionService.effectiveStatusOf(row)),
-            SubscriptionService.graceAnchorOf(row), false);
+            SubscriptionService.graceAnchorOf(row), false)
+                .withAccessGrantedUntil(accessGrants.findGrantedUntil(clientId));
       }
       if (isProductiveWithoutRow(clientId)) {
-        return preferenceSnapshot(clientId);
+        // ETP-6515: the extended access is read here too, so an environment that predates the
+        // subscription rows (no R37 run yet) can be unblocked exactly like one that has a row.
+        return preferenceSnapshot(clientId)
+            .withAccessGrantedUntil(accessGrants.findGrantedUntil(clientId));
       }
       // Reaching here, the plan is known to be free (the branch above returned otherwise), so the
       // second plan lookup the pre-ETP-5047 code made here is gone.
@@ -955,6 +976,7 @@ public class TenantEnvironmentLifecycleService {
     private final Instant renewalDueAt;
     private final boolean associatedWithProductive;
     private final Instant trialEndsAt;
+    private final Instant accessGrantedUntil;
 
     EnvironmentSnapshot(EnvironmentAccessPolicy.EnvironmentType type, Instant trialStartedAt,
         EnvironmentAccessPolicy.SubscriptionStatus subscriptionStatus, Instant renewalDueAt,
@@ -965,12 +987,32 @@ public class TenantEnvironmentLifecycleService {
     EnvironmentSnapshot(EnvironmentAccessPolicy.EnvironmentType type, Instant trialStartedAt,
         EnvironmentAccessPolicy.SubscriptionStatus subscriptionStatus, Instant renewalDueAt,
         boolean associatedWithProductive, Instant trialEndsAt) {
+      this(type, trialStartedAt, subscriptionStatus, renewalDueAt, associatedWithProductive,
+          trialEndsAt, null);
+    }
+
+    private EnvironmentSnapshot(EnvironmentAccessPolicy.EnvironmentType type,
+        Instant trialStartedAt, EnvironmentAccessPolicy.SubscriptionStatus subscriptionStatus,
+        Instant renewalDueAt, boolean associatedWithProductive, Instant trialEndsAt,
+        Instant accessGrantedUntil) {
       this.type = type;
       this.trialStartedAt = trialStartedAt;
       this.subscriptionStatus = subscriptionStatus;
       this.renewalDueAt = renewalDueAt;
       this.associatedWithProductive = associatedWithProductive;
       this.trialEndsAt = trialEndsAt;
+      this.accessGrantedUntil = accessGrantedUntil;
+    }
+
+    /**
+     * ETP-6515 — the same snapshot carrying the environment's extended access.
+     *
+     * @param grantedUntil the instant the extended access ends, or null when there is none
+     * @return a copy with that grant
+     */
+    EnvironmentSnapshot withAccessGrantedUntil(Instant grantedUntil) {
+      return new EnvironmentSnapshot(type, trialStartedAt, subscriptionStatus, renewalDueAt,
+          associatedWithProductive, trialEndsAt, grantedUntil);
     }
 
     public EnvironmentAccessPolicy.EnvironmentType getType() {
@@ -1003,13 +1045,22 @@ public class TenantEnvironmentLifecycleService {
     }
 
     /**
+     * ETP-6515 — the extended access of a productive environment ({@link EnvironmentAccessGrants}).
+     *
+     * @return the instant it ends, or null when the environment has none
+     */
+    public Instant getAccessGrantedUntil() {
+      return accessGrantedUntil;
+    }
+
+    /**
      * Converts the stored projection to the provider-neutral policy input.
      *
      * @return the provider-neutral policy environment
      */
     public EnvironmentAccessPolicy.Environment toPolicyEnvironment() {
       if (type == EnvironmentAccessPolicy.EnvironmentType.PRODUCTIVE) {
-        return EnvironmentAccessPolicy.Environment.productive(renewalDueAt);
+        return EnvironmentAccessPolicy.Environment.productive(renewalDueAt, accessGrantedUntil);
       }
       return associatedWithProductive
           ? EnvironmentAccessPolicy.Environment.associatedDemo(trialStartedAt, renewalDueAt)
