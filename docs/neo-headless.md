@@ -8535,6 +8535,26 @@ period close or the accounting entries these two actions created or dropped. The
 refused; a failing Classic close restores the periods it closed, but nothing restores them after
 a later batch failure.
 
+**Declared divergence: Stock report, SQL contract vs `InventoryStockReportHandler` / MCP (ETP-6417).**
+The interactive Stock report (`inventory-stock-report` on the dynamic report engine, `dynamic-reports`
+flag) is answered by the Node engine from the `sql` block of its contract, not by this module. The MCP
+report tool and the classic report viewer keep using `InventoryStockReportHandler`, unchanged. The two
+answer the same question differently, on purpose, and nothing in an MCP response says so:
+
+| Aspect | SQL contract (SPA, dynamic exports) | `InventoryStockReportHandler` (MCP, classic viewer) |
+|---|---|---|
+| Date | Stock **at a date** (`dateTo`): `SUM(m_transaction.movementqty)` up to the end of that day; optional comparison date | **Current** stock from `m_storage_detail`, no date parameter |
+| Cost | `ETGO_PRODUCT_COST_AT(product, date)`, computed once per product and date (§4.18, *Cost at a date*); the compared date uses the cost at that date | `ETGO_PRODUCT_COST` (latest cost) |
+| Valuation | quantity at the date x cost at the date | `m_storage_detail` quantity x `ETGO_PRODUCT_COST` |
+| Org scope | Natural tree of `orgId` (its descendants and its parents, org `0` included), warehouses limited to the role's orgs | Natural tree of the org (`getNaturalTree`) |
+| Zero stock | Counts a product with no stock in the KPIs ("without stock", "of N") even when the table leaves it out (`includeZeroStock` off); negative stock counts as stock | Lists zero-stock products only with `includeZeroStock` |
+
+For **today** the two agree to the cent (units and value): `ETGO_PRODUCT_COST_AT` with today's date reads
+the same cutoff as `ETGO_PRODUCT_COST`. For any other date only the SQL contract can answer, and an agent
+that asks the MCP for stock "at a date" gets today's stock. Closing this means giving the MCP tool a
+`stockDate` parameter that calls the same SQL (not planned in ETP-6417). The same debt is registered in
+`flags-registry.json` under `dynamic-reports`.
+
 #### 4.12.10 An excluded field does not exist, on every verb (ETP-5335, IMP-39)
 
 **A field the spec excludes is absent from `etendo_schema`, refused by `etendo_list` as a filter, and
@@ -9277,7 +9297,7 @@ counted server-side, not reported to the caller).
 |--------|------|
 | Who | Client, organization, user and role come from the token's `OBContext`. The body cannot set them; any such key is ignored. |
 | `source` | `ui` or `ai-bff`; anything else (including `backend`/`mcp`) or missing → `ui`. A label, not a trust boundary: the AI BFF uses the user's own token. |
-| `eventType` | Must be in `UsageEventTypes`. Unknown → dropped and counted; the recorder logs it at ERROR (throttled). A **server-only** type (`UsageEventTypes.isServerOnly`: `session.login`, `publicapi.request` — ETP-6057) → dropped and counted here, before the rate limits and without reaching the recorder: a client cannot record a login or billed public API requests. Never an HTTP error. |
+| `eventType` | Must be in `UsageEventTypes`. Unknown → dropped and counted; the recorder logs it at ERROR (throttled). A **server-only** type (`UsageEventTypes.isServerOnly`: `session.login`, `publicapi.request` — ETP-6057; `neo.write.completed`, `batch.job.finished`, `ai.agent.feedback` — ETP-6557; see the table below for the rest) → dropped and counted here, before the rate limits and without reaching the recorder: a client cannot record a login, billed public API requests, a business write, a batch outcome or a chat rating. Never an HTTP error. |
 | Batch size | At most 50 events per request; the rest are dropped and counted. |
 | `occurredAt` | ISO-8601 with `Z` or an offset, clamped to `[now − 24h, now + 5min]`. Missing or unparseable → now. |
 | `durationMs` | A non-negative number; anything else → null. |
@@ -9307,6 +9327,9 @@ this endpoint — some are recorded by the backend itself through `UsageEventRec
 | `session.login` | Backend (`SessionLoginUsage`) | One successful entry into an environment, after the credential is issued: `GET /sws/go/login?userId=` (`action = login`) and `POST /sws/go/session/environment` (`action = cookie-login`, the path the SPA uses). Never on a 4xx/5xx. | client/org/user/role of the environment entered — set explicitly, not from `OBContext`, which is the system context on both paths; `target = environment`, `outcome = ok`, `durationMs` = login handling; `properties.authMethod` = `password`/`sso` on the cookie path only |
 | `publicapi.request` | Backend (`PublicApiUsageCounter`, fed by `NeoPublicApiUsage` and the OAuth2 token exchange) — ETP-6057 | Every request a public API key's token makes to NEO, answered with any status (refusals included), plus the wrong-secret 401 of a public key at `/oauth2/token`; never per request: one row per tenant, key, spec, entity, method, status and minute. The re-read the gateway makes after an action is not counted | tenant/org/user/role of the key; `target` = spec (`/oauth2/token` for the exchange), `action` = HTTP method, `outcome`/`errorCode` from the status; `properties`: `count` (requests in the row), `status`, `keyId` (public `client_identifier`), `entity`, `actionName`, `kind` (`request`, `batchOperation` — each operation of a batch counts as one request — or `tokenExchange`, recorded but not billed). Written synchronously by the counter's own thread, kept and retried on a failed insert. Full reference: [`public-api-usage.md`](public-api-usage.md) |
 | `document.pdf.generate` | App, through this endpoint (`download`, `print`, `email`); backend (`NeoPrintAfterComplete`, `server_render`) — ETP-5993 | One effective PDF of a document; a preview never | `target` = document type, `action` = channel, `outcome = ok`, `properties.variant` = template. Rebuilt by `DocumentPdfUsage`: anything else the body carries is discarded, an unknown type or channel (`preview`) is dropped. Full reference: [`document-pdf-telemetry.md`](document-pdf-telemetry.md) |
+| `neo.write.completed` | Backend (`NeoWriteUsage`) — ETP-6557 | One business write, every channel, UI included: a single REST CRUD write (`NeoCrudHandler`), a REST action run (`POST …/action/…`, `NeoSubEndpointDispatcher`), every operation of a REST or MCP batch, sync or job row (`BatchService.executeBatch`: all `ok` once committed; on a refusal only the refused operation, `error`; when the commit itself fails every operation that ran, `error`), and an MCP `etendo_create`/`etendo_update`/`etendo_delete`/`etendo_action` plus each document of `etendo_action_batch` (`McpWriteUsage`, in `McpToolRouter`, so routine steps count too). A write inside a server process (e.g. the fiscal setup's internal batch) counts on its own channel; `BatchService.executeInCallerTransaction` (invoice inbox confirm) is not recorded | `source` = write channel (`rest`, `mcp`, `rest_batch`, `mcp_batch`, from `NeoWriteChannel`), `target` = `spec/entity`, `action` = `create`/`update`/`delete`/`action`, `outcome` `ok`/`error`, `errorCode` (body `error.code` or `http_<status>`, `server_error` when it threw), `durationMs`; `properties`: `recordId`, `clientName` (MCP channels: `etendo-copilot` for the in-app chat), `conversationKey` (when the copilot sent `X-Etendo-Conversation`) |
+| `batch.job.finished` | Backend (`BatchJobService.recordFinished`) — ETP-6557 | An `ETGO_BATCH_JOB` reached a final state, once, only when its conditional update applied: `SUCCEEDED`/`PARTIAL`/`FAILED`/`CANCELLED` by the worker, `CANCELLED` of a queued job by the owner, `FAILED` on a worker failure, `INTERRUPTED` by the stale-heartbeat sweep. Kept because the job rows are purged after 24 h | client/org/user/role of the job owner (from the job row, never the thread); `source` = job channel (`rest`/`mcp`), `outcome` = final state lower-cased; `properties`: `totalRows`, `processedRows`, `committedRows`, `failedRows` |
+| `ai.agent.feedback` | Backend (`AgentChatMessageRatings`, `POST /sws/agent-chat/conversations/{id}/messages/{messageId}/rating`) — ETP-6557 | The user rated an assistant reply with a thumb up or down, after the rating was committed to `ETCOP_MESSAGE.METADATA` | `target` = `agent-chat`/`page-help`, `action = rate`, `outcome` = `up`/`down`, `sessionKey` = the conversation id; `properties.messageId`. The comment of a thumbs down stays in the message metadata and is **never** in the event |
 
 `COST_USD` (`NUMERIC`, nullable) is the money the LiteLLM proxy (`llm.etendo.software`) charged
 for the call, in USD, as it reports it (`usage.cost` when streaming, header
@@ -9315,6 +9338,11 @@ sum it: the `aiSpend` strategy (`AiSpendCounter`, [`plan-quotas.md`](plan-quotas
 it into a Billing Resource. The ingest body carries it as the top-level number `costUsd`; anything
 but a finite, non-negative number is stored as null, because a negative cost would lower a
 tenant's spend. Null means "not priced", never "free".
+
+`SOURCE` accepts `backend`, `ui`, `ai-bff`, `mcp` and, since ETP-6557, the write channels `rest`,
+`rest_batch` and `mcp_batch` (`ETGO_USAGE_EVENT_SOURCE_CHK`, `UsageEvent.isValidSource`). Every
+business write adds a row: measure table growth and the writer queue (5,000 rows, drops when full)
+in a staging load before enabling it in production.
 
 Recording is the last statement of the success path, after the response is written, and never
 throws; the INSERT happens on the recorder's writer thread, so a slow or locked
@@ -9652,7 +9680,7 @@ condition here: the catalog is keyed by message only.
 searchable pickers of report parameters (`currency`, `bpartner`, `product`, `warehouse`, `org`, `account`,
 `acctschema`, `year`, `tax`, `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
-`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc).
+`selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
 
 **`ids` - resolve exactly these records.** A report restored from a link (the SPA keeps its selections in
 the URL, `docs/dynamic-reports.md` in the functional repo) carries ids only. To label the chips it asks for
@@ -9665,7 +9693,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `product` | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |
@@ -9676,6 +9704,46 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 An id that comes back absent (deleted, other client, out of the role's reach) is the caller's signal that it
 is stale. The ids are bound with `setParameterList`, never concatenated. Tests: `ReportSelectorsServletTest`.
 The SPA dev server mirrors the rule in `tools/app-shell/vite-plugins/report-api.js`; keep both in sync.
+
+**Stock report selectors (ETP-6417).** The dynamic Stock report's scope pickers rely on four rules of this
+servlet. The dev twin (`vite-plugins/report-api.js`) implements the same four; a change to one without the
+other shows up only on one environment, so keep both in sync (the source-reading test
+`report-api-selector-ids.test.js` pins the twin):
+
+- **`?ids=` for `warehouse` and `product-category`**, besides `bpartner` / `product` / `product-all`, so a link
+  restored with warehouse and category ids can label its chips. An inactive warehouse or category still
+  resolves (`ids` ignores `isactive`, as for the other types), instead of vanishing from a saved link. The
+  product-category picker still excludes system categories (`em_etgo_issystemcategory`).
+- **`categoryIds` on `product` / `product-all`**: comma-separated category ids, bound as a list
+  (`m_product.m_product_category_id IN (:categoryIds)`), invalid ids dropped one by one. The Stock panel
+  narrows its product picker to the categories chosen in Alcance.
+- **Natural-tree org scope for locators.** When `selectedOrgId` is sent, stock is scoped by the org's natural
+  tree: its descendants **and** its parents, org `0` included, never its siblings
+  (`ad_isorgincluded(l.ad_org_id, :selectedOrgId, ...) <> -1 OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, ...) <> -1`).
+  Onboarding warehouses and their locators live in org `0`, so descendants alone matched nothing. This is the
+  scope the report itself uses.
+- **Role orgs come from the session.** The organizations the role may see are read from the session
+  (`AD_Role_OrgAccess`, expanded to their natural tree), never from a request parameter; a client-supplied
+  `roleOrgIds` is ignored in the dev twin as well.
+
+**Cost at a date: `ETGO_PRODUCT_COST_AT` (ETP-6417).** `ETGO_PRODUCT_COST_AT(p_m_product_id, p_date)`
+(`src-db/database/model/functions/ETGO_PRODUCT_COST_AT.xml`) is the "as of a date" twin of
+`ETGO_PRODUCT_COST`. It returns the `M_Costing` cost of the product in force at the **end of the calendar day**
+`p_date`, and feeds the Stock report's value (quantity at the date x cost at the date, the compared date using
+the cost at its own date). It is `STABLE`, a total function (NULL product or NULL date answer NULL, no cost row
+answers NULL, never an error) and is not a stored computed column, so any past date is valid.
+
+| Input | Cutoff the cost is read at |
+|---|---|
+| `p_date` in the past | the last instant of that day |
+| `p_date` today or later | `now()`. Etendo's database build translates `now()` in a function body to `TO_DATE(NOW())`, the **start of today**; `ETGO_PRODUCT_COST` is translated the same way, so a cost that starts later today is not yet in force in either, and a stock report at today's date equals the old report to the cent |
+
+Selection rule (**identical to `ETGO_PRODUCT_COST`, same `ORDER BY`**): cost types `STA` and `AVA` only;
+non-null cost, `datefrom` and `dateto`; rows already started at the cutoff before later-dated ones, then the
+latest `datefrom`, then the longest-lived `dateto`, then an organization-wide row (no warehouse) before a
+warehouse-specific one, then the newest row. A cost scheduled after the date is picked only when the product
+had no row started by then. Changing the rule means changing both functions together.
+Tests: the `costAt*` cases of `StorageDetailCostColumnsIntegrationTest` (null inputs, a cost change across a past day, today's cutoff, the tie-break).
 
 ## 5. Configuration
 

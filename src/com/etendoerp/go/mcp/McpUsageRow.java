@@ -66,6 +66,8 @@ import org.openbravo.erpCommon.utility.SequenceIdData;
  * @param clientVersion client version, from the same source as {@code clientName}
  * @param rowType       {@link #ROW_TYPE_TOOL_CALL} or {@link #ROW_TYPE_FEEDBACK}
  * @param payload       reserved for feedback rows (Track B3); null on every tool-call row
+ * @param conversationKey the agent chat conversation the Etendo copilot named in the
+ *                      {@code X-Etendo-Conversation} header (ETP-6557), else null
  */
 record McpUsageRow(
     String id,
@@ -85,7 +87,8 @@ record McpUsageRow(
     String clientName,
     String clientVersion,
     String rowType,
-    String payload) {
+    String payload,
+    String conversationKey) {
 
   /** Discriminator for a row describing a single MCP tool call. */
   static final String ROW_TYPE_TOOL_CALL = "tool_call";
@@ -123,6 +126,7 @@ record McpUsageRow(
     private String clientVersion;
     private String rowType = ROW_TYPE_TOOL_CALL;
     private String payload;
+    private String conversationKey;
 
     /**
      * The {@code ETGO_MCP_USAGE} primary key. Minted here when not set, so the row id exists
@@ -225,10 +229,16 @@ record McpUsageRow(
       return this;
     }
 
+    /** The validated {@code X-Etendo-Conversation} value (ETP-6557), or null. */
+    Builder conversationKey(String v) {
+      this.conversationKey = v;
+      return this;
+    }
+
     McpUsageRow build() {
       return new McpUsageRow(id != null ? id : SequenceIdData.getUUID(), clientId, orgId, userId, sessionKey, toolName, verb, targetEntity,
           fieldsTouched, outcome, errorCode, durationMs, reqBytes, respBytes, clientName,
-          clientVersion, rowType, payload);
+          clientVersion, rowType, payload, conversationKey);
     }
   }
 }

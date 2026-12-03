@@ -295,8 +295,18 @@ class NeoCrudHandler {
   private NeoResponse dispatchCrudRequest(SFEntity entity, NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) {
     if (NeoTelemetryService.isWriteMethod(neoContext.getHttpMethod())) {
-      return telemetryService.measureBackendOperation(neoContext,
-          () -> dispatchCrudRequestInternal(entity, neoContext, request, response));
+      long startedAt = System.nanoTime();
+      NeoResponse result = null;
+      try {
+        result = telemetryService.measureBackendOperation(neoContext,
+            () -> dispatchCrudRequestInternal(entity, neoContext, request, response));
+        return result;
+      } finally {
+        // ETP-6557: one business write event per REST write; a thrown write records an error.
+        NeoWriteUsage.recordResponse(neoContext.getSpecName(), neoContext.getEntityName(),
+            NeoWriteUsage.actionForMethod(neoContext.getHttpMethod()), result,
+            neoContext.getRecordId(), startedAt);
+      }
     }
     return dispatchCrudRequestInternal(entity, neoContext, request, response);
   }

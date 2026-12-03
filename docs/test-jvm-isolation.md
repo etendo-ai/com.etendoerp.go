@@ -242,6 +242,25 @@ The single-JVM run that motivated this listed `EtendoGoJwtServletOnboardingDatas
 as admin-mode leakers. The `McpWriteRequestSupportClearedMandatoryTest` leak (the flag-after-call
 shape above) was fixed in ETP-6069. `StaticStateLeakListenerTest` reproduces leaks 1, 2 and 4 on purpose.
 
+### Usage events never stored by mocked tests (ETP-6557)
+
+Every usage-event producer calls `UsageEventRecorder.submit`, which starts the production JDBC writer
+on first use. A mocked test that drives a real write path (`BatchService`, `NeoCrudHandler`,
+`NeoSubEndpointDispatcher`, `McpToolRouter`, `BatchJobService`, a login) in a JVM that has the
+environment's `Openbravo.properties` therefore stored its fake events in `ETGO_USAGE_EVENT`: a
+`goCellTest -Pcell=plataforma -Pkind=mock` run against a live environment left about a hundred
+`neo.write.completed` rows with ids such as `rec-1` or `R0`.
+
+`com.etendoerp.go.testsupport.UsageEventPersistenceGuard`, a second `TestExecutionListener` in the
+same services file, prevents it for every test class at once. When a mocked class (not a
+`*IntegrationTest`, not an `OBBaseTest` subclass), or one of its tests, starts, it replaces the
+recorder's writer through its existing seam (`UsageEventTestSupport.discardEvents`) with one whose
+sink stores nothing. It installs it again before each test, because a test may reset the seam in its
+teardown, and it runs before `@Before`/`@BeforeEach`, so a test that installs its own capturing writer
+still does. When the class finishes, the recorder goes back to its default, so DAL tests record as
+before. Production code is unchanged. `UsageEventPersistenceGuardTest` fails if the listener did not
+run in the JVM.
+
 ### Parallel forks in `goTestUnit`
 
 `goTestUnit` runs one fork by default (a new JVM every 100 classes); `-PgoTestUnitForks=N` runs N

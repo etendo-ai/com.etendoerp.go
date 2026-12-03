@@ -62,7 +62,9 @@ import org.openbravo.test.base.OBBaseTest;
  *
  * <p>The SQL function {@code etgo_product_cost} (the shared "current cost" rule: cost types,
  * date ordering, warehouse tie-break) has no test of its own; it is exercised here through the
- * columns it feeds, and directly where the rule itself is the subject.</p>
+ * columns it feeds, and directly where the rule itself is the subject. Its "as of a date" twin
+ * {@code etgo_product_cost_at} (same rule, cutoff at the end of the given day) is covered in the
+ * {@code costAt*} cases.</p>
  *
  * <p>{@code @covers} names {@link NeoCrudHandler}: the only Java class on the read path of these
  * columns now that the read-time injector is retired - the list/get requests are served by the
@@ -443,6 +445,92 @@ public class StorageDetailCostColumnsIntegrationTest extends OBBaseTest {
   public void etgoProductCostAnswersNullForNullAndUnknownProducts() throws Exception {
     assertNull(decimal("SELECT etgo_product_cost(NULL)"));
     assertNull(decimal("SELECT etgo_product_cost(?)", "NO-SUCH-PRODUCT"));
+  }
+
+  // ---------------------------------------------------------------- etgo_product_cost_at (cost as of a date)
+
+  private BigDecimal costAt(String productId, String dateSql) throws SQLException {
+    return decimal("SELECT etgo_product_cost_at(?, " + dateSql + ")", productId);
+  }
+
+  private void assertCost(String message, String expected, BigDecimal actual) {
+    assertNotNull(message + " (got NULL)", actual);
+    assertEquals(message, 0, new BigDecimal(expected).compareTo(actual));
+  }
+
+  @Test
+  public void costAtAnswersNullForANullProductOrANullDateWithoutRaising() throws Exception {
+    insertCostRow(noCostProduct, "5", "STA", -30, 3650, null);
+
+    assertNull(decimal("SELECT etgo_product_cost_at(CAST(NULL AS varchar), current_date)"));
+    assertNull(decimal("SELECT etgo_product_cost_at(?, CAST(NULL AS timestamp))", noCostProduct));
+    assertNull(decimal("SELECT etgo_product_cost_at(CAST(NULL AS varchar), CAST(NULL AS timestamp))"));
+  }
+
+  @Test
+  public void costAtReturnsTheCostValidAtTheEndOfAPastDayAcrossACostChange() throws Exception {
+    // cost 10 until D (= today - 5), cost 20 from D on.
+    insertCostRow(noCostProduct, "10", "STA", -30, -5, null);
+    insertCostRow(noCostProduct, "20", "STA", -5, 3650, null);
+
+    assertCost("the day before the change still reads the old cost",
+        "10", costAt(noCostProduct, "current_date - 6"));
+    assertCost("the day of the change reads the new cost (end-of-day cutoff)",
+        "20", costAt(noCostProduct, "current_date - 5"));
+    assertCost("midday of the change day reads the new cost too",
+        "20", costAt(noCostProduct, "(current_date - 5) + interval '12 hours'"));
+    assertCost("the days after the change keep the new cost",
+        "20", costAt(noCostProduct, "current_date - 4"));
+    assertCost("an older day reads the old cost",
+        "10", costAt(noCostProduct, "current_date - 20"));
+  }
+
+  @Test
+  public void costAtTodayAndFutureEqualTheCurrentCostRule() throws Exception {
+    insertCostRow(noCostProduct, "10", "STA", -30, -5, null);
+    insertCostRow(noCostProduct, "20", "STA", -5, 3650, null);
+    insertCostRow(noCostProduct, "30", "STA", 10, 3650, null);
+
+    assertCost("sanity: the current cost ignores the scheduled one", "20",
+        decimal("SELECT etgo_product_cost(?)", noCostProduct));
+    assertCost("today is the current cost", "20", costAt(noCostProduct, "current_date"));
+    assertCost("a future date still reads now(), exactly like etgo_product_cost", "20",
+        costAt(noCostProduct, "current_date + 60"));
+    assertEquals("today's cost_at is exactly the current cost", 0,
+        decimal("SELECT etgo_product_cost(?)", noCostProduct)
+            .compareTo(costAt(noCostProduct, "now()::timestamp")));
+  }
+
+  @Test
+  public void costAtOfAProductWithoutCostRowsIsNullLikeTheCurrentCost() throws Exception {
+    assertNull(decimal("SELECT etgo_product_cost(?)", noCostProduct));
+    assertNull(costAt(noCostProduct, "current_date"));
+    assertNull(costAt(noCostProduct, "current_date - 30"));
+  }
+
+  @Test
+  public void costAtBeforeAnyCostStartedFallsBackToTheScheduledCost() throws Exception {
+    insertCostRow(noCostProduct, "7", "STA", -30, 3650, null);
+
+    assertCost("a scheduled cost beats an empty cell, as in etgo_product_cost", "7",
+        costAt(noCostProduct, "current_date - 60"));
+  }
+
+  @Test
+  public void costAtKeepsTheCostTypeAndTieBreakOrderOfTheCurrentCost() throws Exception {
+    insertCostRow(noCostProduct, "99", "ST", -30, 3650, null);
+    insertCostRow(noCostProduct, "8", "STA", -30, 3650, null);
+    insertCostRow(noCostProduct, "3", "STA", -30, 3650, warehouseId(0));
+
+    assertCost("legacy ST is ignored and the organization-wide row wins the tie", "8",
+        costAt(noCostProduct, "current_date - 2"));
+    assertCost("the same rows answer the same at today's date", "8",
+        costAt(noCostProduct, "current_date"));
+
+    insertCostRow(noCostProduct, "12", "AVA", -10, 3650, null);
+    assertCost("a later AVA cost wins over the older STA at a date after it started", "12",
+        costAt(noCostProduct, "current_date - 2"));
+    assertCost("but not before it started", "8", costAt(noCostProduct, "current_date - 15"));
   }
 
   // ---------------------------------------------------------------- transactions

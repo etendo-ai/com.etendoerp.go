@@ -131,6 +131,7 @@ com.etendoerp.go.mcp.McpUsageTenantQaTest
 com.etendoerp.go.mcp.McpVectorTextFallbackTest
 com.etendoerp.go.mcp.McpVerbsSectionTest
 com.etendoerp.go.mcp.McpWhoamiToolTest
+com.etendoerp.go.mcp.McpWriteUsageTest
 com.etendoerp.go.mcp.McpWindowDeclaredActionsTest
 com.etendoerp.go.mcp.McpWriteGateTest
 com.etendoerp.go.mcp.McpWriteRequestSupportClearedMandatoryTest
@@ -468,6 +469,7 @@ com.etendoerp.go.schemaforge.NeoUsageEventEndpointTest
 com.etendoerp.go.schemaforge.NeoVectorSearchEndpointTest
 com.etendoerp.go.schemaforge.NeoWriteChannelTest
 com.etendoerp.go.schemaforge.NeoWritePreflightTest
+com.etendoerp.go.schemaforge.NeoWriteUsageTest
 com.etendoerp.go.schemaforge.PopulateSpecProcessTest
 com.etendoerp.go.schemaforge.PrintableDataTest
 com.etendoerp.go.schemaforge.ReactivationSupportTest
@@ -650,6 +652,7 @@ com.etendoerp.go.supportaccess.classic.SupportDurationDefaultExpressionTest
 com.etendoerp.go.terms.TermsAndConditionsServiceTest
 com.etendoerp.go.testsupport.OpenbravoPropertiesPreloadListenerTest
 com.etendoerp.go.testsupport.StaticStateLeakListenerTest
+com.etendoerp.go.testsupport.UsageEventPersistenceGuardTest
 com.etendoerp.go.usage.AiSpendCounterTest
 com.etendoerp.go.usage.BillingResourceEventHandlerTest
 com.etendoerp.go.usage.IsolatedDalReadTest
