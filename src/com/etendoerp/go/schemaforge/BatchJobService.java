@@ -116,6 +116,7 @@ public final class BatchJobService {
   private static final String KEY_COMMITTED = BatchService.FIELD_COMMITTED;
   private static final String KEY_JOB_ID = "jobId";
   private static final String KEY_STATE = "state";
+  private static final String KEY_TOTAL_ROWS = "totalRows";
   private static final String KEY_ERROR = "error";
   private static final String KEY_STATUS = "status";
   private static final String KEY_MESSAGE = "message";
@@ -321,7 +322,7 @@ public final class BatchJobService {
     JSONObject accepted = new JSONObject();
     accepted.put(KEY_JOB_ID, job.id);
     accepted.put(KEY_STATE, BatchJobState.QUEUED.name());
-    accepted.put("totalRows", job.totalRows);
+    accepted.put(KEY_TOTAL_ROWS, job.totalRows);
     accepted.put("totalOps", job.totalOps);
     return accepted;
   }
@@ -610,7 +611,7 @@ public final class BatchJobService {
         .eventType(UsageEventTypes.BATCH_JOB_FINISHED)
         .source(job.channel)
         .outcome(state.name().toLowerCase(java.util.Locale.ROOT))
-        .property("totalRows", job.totalRows)
+        .property(KEY_TOTAL_ROWS, job.totalRows)
         .property("processedRows", processedRows)
         .property("committedRows", committedRows)
         .property("failedRows", Math.max(0, processedRows - committedRows))
@@ -725,7 +726,7 @@ public final class BatchJobService {
     out.put(KEY_STATE, job.state.name());
     out.put("done", job.state.isTerminal());
     out.put("channel", job.channel);
-    out.put("totalRows", job.totalRows);
+    out.put(KEY_TOTAL_ROWS, job.totalRows);
     out.put("totalOps", job.totalOps);
     out.put("processedRows", rows.length());
     out.put("committedRows", committed);

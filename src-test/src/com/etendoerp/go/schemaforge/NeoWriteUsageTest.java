@@ -189,9 +189,10 @@ class NeoWriteUsageTest {
         .put("error", new JSONObject().put("status", 404));
 
     List<UsageEvent> committed = recorded(() ->
-        BatchService.recordBatchWrites(operations, results, null));
+        BatchWriteUsage.recordBatchWrites(operations, results, null));
     List<UsageEvent> failed = recorded(() ->
-        BatchService.recordBatchWrites(operations, new JSONArray().put(results.opt(0)), refused));
+        BatchWriteUsage.recordBatchWrites(operations, new JSONArray().put(results.opt(0)),
+            refused));
 
     assertEquals(2, committed.size());
     assertEquals("create", committed.get(0).action());
