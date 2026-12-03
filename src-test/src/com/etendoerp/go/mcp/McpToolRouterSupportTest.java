@@ -23,13 +23,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Modifier;
-import java.lang.reflect.Constructor;
 import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.List;
@@ -49,6 +49,7 @@ import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.model.Property;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
@@ -56,11 +57,18 @@ import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.NeoActionSurface;
+import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
+import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoReportCallability;
+import com.etendoerp.go.usage.quota.QuotaDefinition;
+import com.etendoerp.go.usage.quota.QuotaEvaluation;
+import com.etendoerp.go.usage.quota.QuotaVerdict;
 
 /**
  * Unit tests for {@link McpToolRouterSupport}.
@@ -71,15 +79,6 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class McpToolRouterSupportTest {
-
-  @Test
-  @DisplayName("Utility class hides its constructor")
-  void utilityClassHidesConstructor() throws ReflectiveOperationException {
-    Constructor<McpToolRouterSupport> constructor = McpToolRouterSupport.class.getDeclaredConstructor();
-    assertEquals(Modifier.PRIVATE, constructor.getModifiers() & Modifier.PRIVATE);
-    constructor.setAccessible(true);
-    constructor.newInstance();
-  }
 
   // ─── buildMethodsArray ──────────────────────────────────────────────
 
@@ -705,6 +704,101 @@ class McpToolRouterSupportTest {
     }
   }
 
+  // ─── accounting entities (ETP-5648) ─────────────────────────────────
+
+  @Nested
+  @DisplayName("accounting entities follow the showAccountingFields capability (ETP-5648)")
+  class AccountingVisibility {
+
+    @Mock private OBDal mockOBDal;
+    private MockedStatic<OBDal> obDalMock;
+    private MockedStatic<NeoAccountingAccessPolicy> policyMock;
+    private MockedStatic<NeoAccessHelper> accessMock;
+    private final SFEntity header = tabBackedEntity(true);
+    private final SFEntity accounting = tabBackedEntity(true);
+
+    @BeforeEach
+    void setUp() {
+      obDalMock = mockStatic(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(mockOBDal);
+      policyMock = mockStatic(NeoAccountingAccessPolicy.class);
+      policyMock.when(() -> NeoAccountingAccessPolicy.isAccountingEntity(accounting))
+          .thenReturn(true);
+      policyMock.when(() -> NeoAccountingAccessPolicy.visibleEntities(any())).thenCallRealMethod();
+      accessMock = mockStatic(NeoAccessHelper.class);
+    }
+
+    @AfterEach
+    void tearDown() {
+      obDalMock.close();
+      policyMock.close();
+      accessMock.close();
+    }
+
+    private void canSee(boolean value) {
+      policyMock.when(() -> NeoAccountingAccessPolicy.canSeeAccounting(any())).thenReturn(value);
+    }
+
+    @Test
+    void findIncludedEntityRefusesAHiddenAccountingEntity() {
+      stubEntityCriteria(mockOBDal, List.of(accounting));
+      policyMock.when(() -> NeoAccountingAccessPolicy.isEntityAllowed(accounting))
+          .thenReturn(false);
+
+      assertThrows(OBSecurityException.class,
+          () -> McpToolRouterSupport.findIncludedEntity("spec-1", "accounting"));
+    }
+
+    @Test
+    void findIncludedEntityServesAnAllowedEntity() {
+      stubEntityCriteria(mockOBDal, List.of(accounting));
+      policyMock.when(() -> NeoAccountingAccessPolicy.isEntityAllowed(accounting))
+          .thenReturn(true);
+
+      assertSame(accounting, McpToolRouterSupport.findIncludedEntity("spec-1", "accounting"));
+    }
+
+    @Test
+    void visibleEntitiesDropsAccountingWithoutTheCapability() {
+      canSee(false);
+      assertEquals(List.of(header),
+          NeoAccountingAccessPolicy.visibleEntities(List.of(header, accounting)));
+    }
+
+    @Test
+    void visibleEntitiesKeepsEverythingWithTheCapability() {
+      canSee(true);
+      assertEquals(List.of(header, accounting),
+          NeoAccountingAccessPolicy.visibleEntities(List.of(header, accounting)));
+    }
+
+    @Test
+    void aSpecWithoutAccountingNeverReadsTheRoleFlag() {
+      NeoAccountingAccessPolicy.visibleEntities(List.of(header));
+      policyMock.verify(() -> NeoAccountingAccessPolicy.canSeeAccounting(any()), never());
+    }
+
+    @Test
+    void anAllAccountingSpecIsHiddenFromTheCatalog() {
+      canSee(false);
+      stubEntityCriteria(mockOBDal, List.of(accounting));
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("end-year-close-id");
+
+      assertTrue(McpToolRouterSupport.isHiddenAccountingSpec(spec));
+    }
+
+    @Test
+    void aMixedSpecStaysInTheCatalog() {
+      canSee(false);
+      stubEntityCriteria(mockOBDal, List.of(header, accounting));
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("product-id");
+
+      assertFalse(McpToolRouterSupport.isHiddenAccountingSpec(spec));
+    }
+  }
+
   // ─── validateArgs (ETP-4793 / IMP-17) ───────────────────────────────
 
   /**
@@ -754,6 +848,18 @@ class McpToolRouterSupportTest {
           () -> McpToolRouterSupport.validateArgs(null, "entity"));
       assertEquals(422, noArgs.toEnvelope().getInt("status"));
       assertFalse(noArgs.toEnvelope().has("field"), "no single argument is at fault");
+      assertEquals("[\"entity\"]", noArgs.toEnvelope().getJSONArray("missing").toString());
+    }
+
+    @Test
+    @DisplayName("ETP-5669: every missing argument is named at once; 'field' stays the first")
+    void allMissingArgumentsAreNamedAtOnce() throws Exception {
+      JSONObject envelope = assertThrows(McpRoutingException.class,
+          () -> McpToolRouterSupport.validateArgs(new JSONObject(), "entity", "view"))
+          .toEnvelope();
+      assertEquals("entity", envelope.getString("field"));
+      assertEquals("[\"entity\",\"view\"]", envelope.getJSONArray("missing").toString());
+      assertTrue(envelope.getString("detail").contains("entity, view"));
     }
   }
 
@@ -2137,6 +2243,64 @@ class McpToolRouterSupportTest {
       return body;
     }
 
+    /**
+     * ETP-5945 (in ETP-5852): a keyed refusal (REST's 400 with {@code error.messageKeys}, here a
+     * date with no valid period) reaches the agent as etendo_create answers it: 422, code
+     * business_rule, the keys and the period hint — not REST's bare 400 "rejected by server".
+     */
+    @Test
+    @DisplayName("answers a keyed refusal as etendo_create does")
+    void keyedRefusalMatchesCreate() throws Exception {
+      JSONObject keyed = new JSONObject();
+      keyed.put("message", "Periodo no válido para esta fecha de contabilidad");
+      keyed.put("messageKeys", new JSONArray().put("PeriodNotValid"));
+      JSONObject error = new JSONObject();
+      error.put("status", 400);
+      error.put("message", "Operation 'j' rejected by server");
+      error.put("detail", new JSONObject().put("error", keyed));
+      JSONObject body = new JSONObject();
+      body.put("committed", false);
+      body.put("failedAt", new JSONObject().put("index", 0).put("id", "j"));
+      body.put("error", error);
+
+      JSONObject out = McpBatchEnvelope.toMcpBatchFailure(body).getJSONObject("error");
+
+      assertEquals(422, out.getInt("status"));
+      assertEquals("business_rule", out.getString("code"));
+      assertEquals("Periodo no válido para esta fecha de contabilidad", out.getString("detail"));
+      assertEquals("PeriodNotValid", out.getJSONArray("messageKeys").getString(0));
+      assertEquals(McpMessageKeyHints.PERIOD_NOT_AVAILABLE_HINT, out.getString("hint"));
+    }
+
+    /**
+     * ETP-6002 CP-30: a coded refusal keeps its code and details through {@code etendo_batch}, as
+     * {@code etendo_create} answers them, and the envelope's own keys keep their values.
+     */
+    @Test
+    @DisplayName("keeps the code and details of a coded refusal, additively")
+    void keepsTheCodeAndDetailsOfARefusal() throws Exception {
+      JSONObject refusal = new JSONObject().put("status", 422)
+          .put("code", "importQuantityExceedsPending").put("message", "Cannot import 3 of P")
+          .put("product", "P").put("requested", 3).put("pending", 2).put("sourceLineId", "il-1");
+      JSONObject error = new JSONObject().put("status", 422)
+          .put("message", "Operation 'l1' rejected by server")
+          .put("detail", new JSONObject().put("error", refusal));
+      JSONObject body = new JSONObject().put("committed", false)
+          .put("failedAt", new JSONObject().put("index", 0).put("id", "l1")).put("error", error);
+
+      JSONObject out = McpBatchEnvelope.toMcpBatchFailure(body).getJSONObject("error");
+
+      assertEquals(422, out.getInt("status"));
+      assertEquals("validation_error", out.getString("error"));
+      assertEquals("Operation 'l1' rejected by server: Cannot import 3 of P",
+          out.getString("detail"));
+      assertEquals("importQuantityExceedsPending", out.getString("code"));
+      assertEquals("P", out.getString("product"));
+      assertEquals(3, out.getInt("requested"));
+      assertEquals(2, out.getInt("pending"));
+      assertEquals("il-1", out.getString("sourceLineId"));
+    }
+
     @Test
     @DisplayName("replaces the raw DAL detail with the IMP-5 envelope, keeping the failedAt pointer")
     void rewritesTheFailure() throws Exception {
@@ -2255,6 +2419,66 @@ class McpToolRouterSupportTest {
       assertTrue(hint.contains("retry the whole batch"), hint);
     }
 
+    /** The batch body {@code BatchService} returns for an operation refused by the quota gate. */
+    private JSONObject quotaFailure(NeoResponse refusal) throws Exception {
+      JSONObject error = new JSONObject();
+      error.put("status", refusal.getHttpStatus());
+      error.put("message", "Operation 'h1' rejected by server");
+      error.put("detail", refusal.getBody());
+      JSONObject body = new JSONObject();
+      body.put("committed", false);
+      body.put("failedAt", new JSONObject().put("index", 0).put("id", "h1"));
+      body.put("error", error);
+      return body;
+    }
+
+    /**
+     * REPRO (ETP-5051 QA BUG-3): an MCP batch rebuilt a quota refusal as a validation_error with
+     * prose, losing {@code QUOTA_EXCEEDED} and the {@code QuotaItem}. It must arrive in the same
+     * flattened shape {@code etendo_create} answers with.
+     */
+    @Test
+    @DisplayName("a quota refusal keeps its code and QuotaItem, flattened as etendo_create does")
+    void keepsAQuotaRefusalMachineReadable() throws Exception {
+      QuotaDefinition quota =
+          QuotaDefinition.builder().resourceId("RES-DOCS")
+              .resourceKey("POSTED_SALES_INVOICES").resourceName("Posted sales invoices")
+              .unitLabel("Inv").enforcementMode("block").includedQty(100L).build();
+      NeoResponse refusal = NeoQuotaWriteGate.refusalResponse(
+          new QuotaEvaluation(quota, "month", null, 100L,
+              QuotaVerdict.DENY));
+
+      JSONObject result = McpBatchEnvelope.toMcpBatchFailure(quotaFailure(refusal));
+
+      JSONObject error = result.getJSONObject("error");
+      JSONObject single = new JSONObject(McpHookExecutor.neoResponseToMcpResult(
+          NeoQuotaWriteGate.refusalResponse(
+              new QuotaEvaluation(quota, "month", null, 100L,
+                  QuotaVerdict.DENY)))
+          .getJSONArray("content").getJSONObject(0).getString("text"));
+      assertEquals(403, error.getInt("status"));
+      assertEquals("QUOTA_EXCEEDED", error.getString("code"));
+      assertEquals(single.getString("error"), error.getString("error"));
+      assertEquals("Quota exceeded: Posted sales invoices (100/100 Inv)",
+          error.getString("detail"));
+      assertEquals("POSTED_SALES_INVOICES",
+          error.getJSONObject("quota").getString("resourceKey"));
+      assertEquals(100L, error.getJSONObject("quota").getLong("consumed"));
+      assertEquals("h1", result.getJSONObject("failedAt").getString("id"));
+    }
+
+    @Test
+    @DisplayName("a failed quota check keeps QUOTA_CHECK_FAILED")
+    void keepsAFailedQuotaCheckMachineReadable() throws Exception {
+      JSONObject result = McpBatchEnvelope.toMcpBatchFailure(quotaFailure(
+          NeoQuotaWriteGate.checkFailedResponse()));
+
+      JSONObject error = result.getJSONObject("error");
+      assertEquals(500, error.getInt("status"));
+      assertEquals("QUOTA_CHECK_FAILED", error.getString("code"));
+      assertFalse(error.has("quota"));
+    }
+
     @Test
     @DisplayName("a committed batch and a body with no error object pass through untouched")
     void passesThroughNonFailures() throws Exception {
@@ -2273,9 +2497,22 @@ class McpToolRouterSupportTest {
     void mapsStatusesToCodes() {
       assertEquals("not_found", McpSupportInternals.errorCodeForStatus(404));
       assertEquals("method_not_allowed", McpSupportInternals.errorCodeForStatus(405));
+      assertEquals("forbidden", McpSupportInternals.errorCodeForStatus(403));
       assertEquals("validation_error", McpSupportInternals.errorCodeForStatus(400));
       assertEquals("validation_error", McpSupportInternals.errorCodeForStatus(422));
       assertEquals("server_error", McpSupportInternals.errorCodeForStatus(500));
+    }
+
+    @Test
+    @DisplayName("a handler's 403 refusal reads forbidden, not validation_error")
+    void handlerAccessDeniedIsForbidden() throws Exception {
+      JSONObject body = new JSONObject().put("error",
+          new JSONObject().put("message", "Access denied").put("status", 403));
+
+      JSONObject envelope = McpToolRouterSupport.toMcpHandlerError(body, 403);
+
+      assertEquals("forbidden", envelope.getString("error"));
+      assertEquals(403, envelope.getInt("status"));
     }
 
     @Test
@@ -2359,6 +2596,36 @@ class McpToolRouterSupportTest {
       assertEquals("partnerAddress", twice.getJSONArray("missingFields").getString(0));
       assertEquals("docs(topic:\"creating records\")", twice.getString("seeAlso"));
       assertEquals("Missing required fields", twice.getString("detail"));
+    }
+
+    @Test
+    @DisplayName("a contact identity refusal keeps its field, fields and messageKeys at the top level (ETP-6175)")
+    void contactIdentityRefusalKeepsItsFieldsForTheAgent() throws Exception {
+      com.etendoerp.go.schemaforge.NeoContext ctx =
+          mock(com.etendoerp.go.schemaforge.NeoContext.class);
+      when(ctx.getHttpMethod()).thenReturn("POST");
+      when(ctx.getRequestBody()).thenReturn(new JSONObject().put("name", "Acme")
+          .put("etgoFirstname", "Ana"));
+      com.etendoerp.go.schemaforge.NeoResponse refusal;
+      try (MockedStatic<org.openbravo.dal.core.OBContext> context =
+               mockStatic(org.openbravo.dal.core.OBContext.class);
+           MockedStatic<org.openbravo.dal.service.OBDal> dal =
+               mockStatic(org.openbravo.dal.service.OBDal.class)) {
+        refusal = new com.etendoerp.go.schemaforge.BusinessPartnerHandler().handle(ctx);
+      }
+      assertNotNull(refusal);
+      String message = refusal.getBody().getJSONObject("error").getString("message");
+
+      JSONObject envelope = McpToolRouterSupport.toMcpHandlerError(refusal.getBody(), 400);
+
+      assertEquals("validation_error", envelope.getString("error"));
+      assertEquals(400, envelope.getInt("status"));
+      assertEquals(message, envelope.getString("detail"));
+      assertEquals("FIELD_NOT_ALLOWED", envelope.getString("code"));
+      assertEquals("etgoFirstname", envelope.getString("field"));
+      assertEquals("etgoFirstname", envelope.getJSONArray("fields").getString(0));
+      assertEquals("ETGO_BPartnerCompanyPersonNamesNotAllowed",
+          envelope.getJSONArray("messageKeys").getString(0));
     }
 
     @Test

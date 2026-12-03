@@ -24,10 +24,10 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import javax.inject.Inject;
-import javax.inject.Named;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.logging.log4j.LogManager;
@@ -38,7 +38,6 @@ import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.enterprise.DocumentType;
-import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 
@@ -57,8 +56,12 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *
  * <p>Extends {@link AbstractReturnDocumentHeaderHandler}, which owns the {@code postingService}
  * injection point and the {@code handle()} wiring shared with {@link ReturnToVendorShipmentHeaderHandler}.
+ *
+ * <p><b>Binding (ETP-6026).</b> Bound by {@link NeoExtension} on every channel. The row's
+ * {@code Java_Qualifier} ({@code returnMaterialReceiptHeaderHandler}) and the class's
+ * {@code @Named} were removed in the same change (neo-extension-migration).
  */
-@Named("returnMaterialReceiptHeaderHandler")
+@NeoExtension(spec = "return-material-receipt", entity = "returnMaterialReceipt")
 public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHeaderHandler {
 
   private static final Logger log = LogManager.getLogger(ReturnMaterialReceiptHeaderHandler.class);
@@ -91,9 +94,13 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
   private static final String FLOW = " Flow to create a customer return (the UI's): create the "
       + "returnMaterialReceipt header with etendo_create (businessPartner and partnerAddress; the "
       + "rest is defaulted — etendo_schema view:\"create\" is the authority on what it needs); "
-      + "availableShipments -> availableShipmentLines -> importShipmentLines on the new header; "
-      + "confirm it with the DocAction button (docAction CO); then rectifiableInvoices -> "
-      + "createReturnInvoice to refund it with a rectificative invoice.";
+      + "availableShipments -> availableShipmentLines -> importShipmentLines on the new header (it "
+      + "may take lines from several shipments of the same customer); "
+      + "confirm it with the DocAction button (docAction CO) — this does NOT create the factura "
+      + "rectificativa; then, as a SEPARATE step, rectifiableInvoices -> createReturnInvoice to "
+      + "refund it with the factura rectificativa. To return from ONE shipment "
+      + "without this flow, call createReturn on that goods shipment: it creates the draft "
+      + "return with its lines linked in one step.";
 
   /**
    * The handler-served actions published to agents (ETP-5704), in flow order. The SPA reaches the
@@ -107,6 +114,16 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
     return ACTION_CONTRACTS;
   }
 
+  /**
+   * {@inheritDoc} The source shipments, the return invoices and the counters {@link #afterHandle}
+   * adds to every GET record (ETP-5714).
+   */
+  @Override
+  public Set<String> responseEnrichedFields() {
+    return ReturnDocumentAvailability.enrichedFields(FIELD_SOURCE_SHIPMENTS,
+        FIELD_SOURCE_SHIPMENT_DOC_NO);
+  }
+
   private static Map<String, NeoActionContract> buildActionContracts() {
     Map<String, NeoActionContract> contracts = new LinkedHashMap<>();
     contracts.put(ACTION_AVAILABLE_SHIPMENTS, NeoActionContract.read(ACTION_AVAILABLE_SHIPMENTS,
@@ -117,21 +134,25 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
         .withIdDescription(ID_NOT_USED));
     contracts.put(ACTION_AVAILABLE_LINES, NeoActionContract.read(ACTION_AVAILABLE_LINES,
         "Lists the lines of a shipment that can still be returned: {data:[{id, product, uOM, "
-            + "movementQuantity}]}, where movementQuantity is the quantity still returnable. "
-            + "Step 2." + FLOW,
+            + "movementQuantity}]}, where movementQuantity is the quantity still returnable (what "
+            + "other non-voided returns, drafts included, already hold is subtracted). Step 2."
+            + FLOW,
         NeoActionContract.Param.required("shipmentId", NeoActionContract.TYPE_STRING,
             "Id of a shipment returned by availableShipments."))
         .withIdDescription(ID_NOT_USED));
     contracts.put(ACTION_IMPORT_LINES, NeoActionContract.write(ACTION_IMPORT_LINES,
         "Adds return lines to a draft return receipt, each copied from a shipment line (product, "
             + "UOM, the link to the line it returns). Lines without a sourceLineId or with a "
-            + "returnQuantity of 0 or less are skipped. Returns {data:{importedCount}}. Step 3."
-            + FLOW,
+            + "returnQuantity of 0 or less are skipped. More than what is still returnable of a "
+            + "source line (the same line listed twice counts both) answers 422 "
+            + "returnQuantityExceedsAvailable naming the product, the requested and the available "
+            + "quantity, and adds nothing. Returns {data:{importedCount}}. Step 3." + FLOW,
         NeoActionContract.Param.array("lines", NeoActionContract.TYPE_OBJECT, true,
             "Each {sourceLineId, returnQuantity}: sourceLineId is the id of a line from "
                 + "availableShipmentLines, returnQuantity a positive number not above its "
                 + "movementQuantity."))
-        .withIdDescription("The id of the draft return receipt the lines are added to."));
+        .withIdDescription("The id of the draft return receipt the lines are added to.")
+        .availableWhen(DocumentAvailability.WHEN_DRAFT));
     contracts.put(ACTION_RECTIFIABLE_INVOICES, NeoActionContract.read(ACTION_RECTIFIABLE_INVOICES,
         "Lists the confirmed sales invoices a completed return receipt can rectify, a page at a "
             + "time: {data:{invoices:[{id, documentNo, invoiceDate, grandTotalAmount, currency, "
@@ -143,17 +164,51 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
             "Invoices per page. Default 80; the server clamps it to 1..500."),
         NeoActionContract.Param.optional("search", NeoActionContract.TYPE_STRING,
             "Case-insensitive fragment of the invoice document number or customer name."))
-        .withIdDescription("The id of the completed return receipt."));
+        .withIdDescription("The id of the completed return receipt.")
+        .availableWhen(DocumentAvailability.WHEN_COMPLETED));
     contracts.put(ACTION_CREATE_RETURN_INVOICE, NeoActionContract.write(
         ACTION_CREATE_RETURN_INVOICE,
-        "Creates the rectificative sales invoice of a completed return receipt, links it to the "
-            + "invoices it rectifies and confirms it. Refused when the receipt is not completed; "
-            + "check hasReturnInvoice in rectifiableInvoices first, as the UI does. Step 6." + FLOW,
+        "Creates the factura rectificativa (corrective sales invoice, ARI rectificative) of a "
+            + "completed return receipt, links it to the invoices it rectifies and confirms it: "
+            + "the invoice is left COMPLETED. Confirming the return does NOT do this; it is this "
+            + "separate call. Refused with 400 when the receipt is not completed (except a "
+            + "validateOnly dry run on a draft). A second call "
+            + "is always refused with 409 returnInvoiceAlreadyExists, creating nothing, "
+            + "when the return already has a non-voided factura rectificativa (one per return, "
+            + "as on the screen; see hasReturnInvoice in rectifiableInvoices or returnInvoices on "
+            + "the return header); the refusal lists the existing ones in "
+            + "previousReturnInvoices. To create another, void the existing one first. "
+            + "Refused with 422 "
+            + "returnInvoiceWithoutAmount, creating nothing, when a product has no price to refund. Returns {id, documentNo, "
+            + "documentStatus, documentType, isSalesTransaction, grandTotalAmount, totalLines, "
+            + "linkedReturnId, returnDocumentNo, rectifiedInvoices:[{id, documentNo}], "
+            + "previousReturnInvoices:[{id, documentNo, documentStatus}]}; the amounts are "
+            + "negative, it refunds. Step 6." + FLOW,
         NeoActionContract.Param.array("originInvoices", NeoActionContract.TYPE_STRING, false,
             "Ids of the invoices it rectifies, from rectifiableInvoices. Default: the invoice "
-                + "auto-detected from the returned shipment lines; refused when none is found."))
-        .withIdDescription("The id of the completed return receipt."));
+                + "auto-detected from the returned shipment lines; refused when none is found."),
+        InvoiceSifPreset.sifFieldsParam(true),
+        ReturnInvoiceSupport.validateOnlyParam())
+        .withIdDescription("The id of the completed return receipt.")
+        .availableWhen(DocumentAvailability.WHEN_COMPLETED));
+    // ETP-6179: the SIF fields the factura rectificativa would get (R1 preselected as the
+    // rectification code of every active system, editable).
+    contracts.put(InvoiceSifPreset.ACTION_SIF_DEFAULTS, InvoiceSifPreset.defaultsContract(
+        ACTION_CREATE_RETURN_INVOICE, "The id of the return receipt."));
+    contracts.putAll(GoodsPostingContracts.CONTRACTS);
+    contracts.put(ReturnCompletionContract.CONTRACT.getName(), ReturnCompletionContract.CONTRACT);
     return Collections.unmodifiableMap(contracts);
+  }
+
+  /**
+   * {@inheritDoc} The customer return does not (ETP-6026): one non-voided factura rectificativa
+   * per return, on every channel, exactly as the screen (which never sends the flag). The flag is
+   * not declared in the contract, so MCP refuses it as an unknown parameter; on REST it is not
+   * read.
+   */
+  @Override
+  protected boolean acceptsAllowDuplicate() {
+    return false;
   }
 
   @Override
@@ -244,31 +299,13 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
           return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, "No lines specified");
         }
 
-        long nextLineNo = ReturnShipmentUtils.fetchMaxLineNo(receiptId) + 10;
-        int imported = 0;
-
-        for (int i = 0; i < requestedLines.length(); i++) {
-          JSONObject req = requestedLines.getJSONObject(i);
-          String sourceLineId = req.optString("sourceLineId", null);
-          BigDecimal qty = BigDecimal.valueOf(req.optDouble("returnQuantity", 0));
-          ShipmentInOutLine sourceLine = sourceLineId != null
-              ? OBDal.getInstance().get(ShipmentInOutLine.class, sourceLineId) : null;
-          if (sourceLineId == null || qty.compareTo(BigDecimal.ZERO) <= 0 || sourceLine == null) continue;
-
-          ReturnShipmentUtils.buildAndSaveReturnLine(receipt, sourceLine, nextLineNo, qty);
-          nextLineNo += 10;
-          imported++;
-        }
-
-        OBDal.getInstance().flush();
-
-        JSONObject data = new JSONObject();
-        data.put("importedCount", imported);
-        return ReturnShipmentUtils.wrapOkData(data);
+        return ReturnShipmentUtils.importReturnLines(receipt, receiptId, requestedLines);
 
       } finally {
         OBContext.restorePreviousMode();
       }
+    } catch (NeoQuotaCreateCheck.Refused e) {
+      return e.toResponse();
     } catch (Exception e) {
       log.error("Error importing shipment lines into return receipt {}: {}", receiptId, e.getMessage(), e);
       return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
@@ -406,7 +443,11 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
         if (receipt == null) {
           return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND, "Receipt not found");
         }
-        if (!"CO".equals(receipt.getDocumentStatus())) {
+        // ETP-6179 CP-12: a dry run (validateOnly) is asked BEFORE confirming the return, so the
+        // SPA never confirms one whose rectificativa would then be refused.
+        boolean dryRunOnDraft = ReturnInvoiceSupport.isValidateOnly(context.getRequestBody())
+            && "DR".equals(receipt.getDocumentStatus());
+        if (!"CO".equals(receipt.getDocumentStatus()) && !dryRunOnDraft) {
           return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
               "Receipt must be completed before creating a return invoice");
         }
@@ -419,30 +460,26 @@ public class ReturnMaterialReceiptHeaderHandler extends AbstractReturnDocumentHe
 
         // ETP-4737: resolves the unified "Factura Rectificativa" (ARI + isRectificative) doc
         // type, replacing the legacy ARI_RM ("Return Material Sales Invoice") lookup.
-        DocumentType docType = ReturnShipmentUtils.findReturnDocTypeForOrg(
-            receipt.getOrganization().getId(), "ARI", true, false, true);
+        // ETP-6179: the same lookup the sifDefaults preview uses, so the two cannot drift.
+        DocumentType docType = ReturnShipmentUtils.findReturnInvoiceDocType(receipt);
         if (docType == null) {
           return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
               "No rectificative invoice document type found for this organization");
         }
 
-        // ETP-5381: resolve WHICH invoices are being rectified before creating anything. Without
-        // the C_Invoice_Reverse link the rectificative invoice cannot be confirmed, so failing
-        // here leaves no stuck draft behind.
-        List<String> rectifiedIds = ReturnShipmentUtils.resolveRectifiedInvoiceIds(
-            context.getRequestBody(), receiptId);
-
-        Invoice sourceInvoice = ReturnShipmentUtils.findSourceInvoice(lines);
-        Invoice invoice = ReturnShipmentUtils.buildReturnInvoiceHeader(receipt, docType, sourceInvoice, true);
-        OBDal.getInstance().save(invoice);
-        OBDal.getInstance().flush();
-        return ReturnShipmentUtils.finalizeReturnInvoice(invoice, lines, createDraftInvoiceHandler,
-            rectifiedIds, context.getObContext());
+        // ETP-5381 / ETP-5712: which invoices are rectified, the rectificativas the return already
+        // had, the zero-amount refusal, then create, link and confirm — in that order, see the
+        // shared body.
+        return ReturnInvoiceSupport.createReturnInvoice(receipt, receiptId, lines, docType,
+            new ReturnInvoiceSupport.ReturnInvoiceKind(true, acceptsAllowDuplicate(), true), context,
+            createDraftInvoiceHandler);
 
       } finally {
         OBContext.restorePreviousMode();
       }
-        } catch (OBException e) {
+    } catch (NeoQuotaCreateCheck.Refused e) {
+      return e.toResponse();
+    } catch (OBException e) {
       log.warn("Return invoice creation rejected for receipt {}: {}", receiptId, e.getMessage());
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
     } catch (Exception e) {

@@ -32,12 +32,14 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.Property;
-import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Tab;
 
+import com.etendoerp.go.schemaforge.NeoCustomizedSelectorCheck;
+import com.etendoerp.go.schemaforge.NeoReferenceOwnership;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
+import com.etendoerp.go.schemaforge.data.SFEntity;
 
 /**
  * Resolves FK-by-name values in a {@code etendo_create}/{@code etendo_update} body (IMP-4).
@@ -87,6 +89,9 @@ final class McpFkResolver {
   private static final String KEY_ID = "id";
   private static final String KEY_CANDIDATES = "candidates";
   private static final String KEY_FIELD = "field";
+  /** The item keys a record is shown by: selector label, DAL identifier, search key. */
+  private static final Set<String> DISPLAY_KEYS =
+      Set.of("label", "_identifier", "searchKey", "value");
   private static final int SELECTOR_LIMIT = 10;
   private static final String LABEL_SEPARATOR = " - ";
   /** Caps how many label separators are probed, so one failed resolution stays cheap. */
@@ -111,38 +116,40 @@ final class McpFkResolver {
   }
 
   /**
-   * Resolves every FK-by-name value in {@code body}, replacing it in place with the matched
-   * record id. Values that are not FK fields, not strings, empty, or already an id are left
-   * untouched.
-   *
-   * @param body          the create/update body, keyed by canonical DAL property name (already
-   *                      passed through {@code mapFieldsToDalProperties})
-   * @param dalEntity     the DAL entity backing the tab's table
-   * @param adTab         the tab, used to resolve each FK's {@code AD_Column}
-   * @param contextParams selector context params (see the class-level limitation note)
-   * @param log           caller's logger, for warn/debug tracing
-   * @return {@code null} on success (body updated in place, possibly unchanged), or a structured
-   *         {@code not_found}/{@code ambiguous_fk} error object the caller must return as-is
+   * The entity written, as the lookups need it: its DAL entity and tab, and its Schema Forge
+   * entity, whose own SELECTOR customization may serve a field (ETP-6365); {@code null} when the
+   * caller has none.
    */
-  static JSONObject resolveFkNames(JSONObject body, Entity dalEntity, Tab adTab,
-      Map<String, String> contextParams, Logger log) throws JSONException {
-    return resolveFkNames(body, dalEntity, adTab, contextParams, log, value -> false);
+  record Target(Entity dalEntity, Tab adTab, SFEntity sfEntity) {
   }
 
   /**
-   * Same as {@link #resolveFkNames(JSONObject, Entity, Tab, Map, Logger)}, but skips values the
-   * caller knows are not resolvable yet.
+   * Resolves every FK-by-name value in {@code body}, replacing it in place with the matched
+   * record id. Values that are not FK fields, not strings, empty, or already an id are left
+   * untouched. A value the generic selector does not find is also looked up in the list the
+   * entity's own SELECTOR customization serves for the field — the list the app's picker and
+   * {@code etendo_selectors} show (ETP-6365: a header currency picked from {@code currencyOptions},
+   * e.g. {@code "CHF"}); a value the generic selector resolves is resolved as before.
    * <p>
-   * Added for {@code etendo_batch} (IMP-15): a batch body may carry {@code "$ref:<opId>"} placeholders
-   * that {@code BatchService} substitutes with a real recordId only once the referenced op has run.
-   * Sending those to the selector would report a spurious {@code not_found} for a value that is
-   * about to become a valid id.
+   * {@code skipValue} was added for {@code etendo_batch} (IMP-15): a batch body may carry
+   * {@code "$ref:<opId>"} placeholders that {@code BatchService} substitutes with a real recordId
+   * only once the referenced op has run; sending those to the selector would report a spurious
+   * {@code not_found}. Other callers pass {@code value -> false}.
    *
-   * @param skipValue predicate over the raw string value; {@code true} leaves it untouched
+   * @param body          the create/update body, keyed by canonical DAL property name (already
+   *                      passed through {@code mapFieldsToDalProperties})
+   * @param target        the DAL entity, the tab (to resolve each FK's {@code AD_Column}) and the
+   *                      SF entity ({@code null} disables the customization lookup)
+   * @param contextParams selector context params (see the class-level limitation note)
+   * @param log           caller's logger, for warn/debug tracing
+   * @param skipValue     predicate over the raw string value; {@code true} leaves it untouched
+   * @return {@code null} on success (body updated in place, possibly unchanged), or a structured
+   *         {@code not_found}/{@code ambiguous_fk} error object the caller must return as-is
    */
-  static JSONObject resolveFkNames(JSONObject body, Entity dalEntity, Tab adTab,
+  static JSONObject resolveFkNames(JSONObject body, Target target,
       Map<String, String> contextParams, Logger log, Predicate<String> skipValue)
       throws JSONException {
+    Entity dalEntity = target.dalEntity();
     if (body == null || dalEntity == null) {
       return null;
     }
@@ -159,8 +166,7 @@ final class McpFkResolver {
     for (String key : keys) {
       classify(body, dalEntity, log, key, skipValue, pending, unusableAsContext);
     }
-    return resolveByDependencyOrder(body, dalEntity, adTab, contextParams, log, pending,
-        unusableAsContext);
+    return resolveByDependencyOrder(body, target, contextParams, log, pending, unusableAsContext);
   }
 
   /**
@@ -207,7 +213,7 @@ final class McpFkResolver {
    * of resolution order. Reporting it on the first pass — the pre-IMP-22 behaviour — is what turned a
    * resolvable {@code partnerAddress} into a 422.
    */
-  private static JSONObject resolveByDependencyOrder(JSONObject body, Entity dalEntity, Tab adTab,
+  private static JSONObject resolveByDependencyOrder(JSONObject body, Target target,
       Map<String, String> contextParams, Logger log, Set<String> pending,
       Set<String> unusableAsContext) throws JSONException {
     while (!pending.isEmpty()) {
@@ -219,8 +225,7 @@ final class McpFkResolver {
       boolean progressed = false;
       JSONObject firstError = null;
       for (String key : new ArrayList<>(pending)) {
-        JSONObject error = lookupOneField(body, dalEntity, adTab, passContext, log, key,
-            unusableAsContext);
+        JSONObject error = lookupOneField(body, target, passContext, log, key, unusableAsContext);
         if (error == null) {
           pending.remove(key);
           progressed = true;
@@ -242,11 +247,11 @@ final class McpFkResolver {
    *         nothing can be done with it (no {@code AD_Column}, selector unavailable), in which case
    *         it is recorded as unusable context since its value is still a search string
    */
-  private static JSONObject lookupOneField(JSONObject body, Entity dalEntity, Tab adTab,
+  private static JSONObject lookupOneField(JSONObject body, Target target,
       Map<String, String> contextParams, Logger log, String key, Set<String> unusableAsContext)
       throws JSONException {
     String search = body.optString(key);
-    Column column = McpSchemaFieldBuilder.findColumn(adTab, key, dalEntity);
+    Column column = McpSchemaFieldBuilder.findColumn(target.adTab(), key, target.dalEntity());
     if (column == null) {
       log.debug("FK-by-name: no AD_Column resolved for '{}', leaving value as-is", key);
       unusableAsContext.add(key);
@@ -262,17 +267,30 @@ final class McpFkResolver {
       return null;
     }
 
-    JSONArray items = selectorResponse.getBody().optJSONArray(KEY_ITEMS);
-    int matchCount = items == null ? 0 : items.length();
+    // ETP-5703: count RECORDS, not rows. A custom-HQL selector can return one row per joined
+    // child (the product selector, one per price-list version), so a single product came back as
+    // two rows and was reported ambiguous against itself.
+    JSONArray items = distinctById(selectorResponse.getBody().optJSONArray(KEY_ITEMS));
+    int matchCount = items.length();
     switch (decideOutcome(matchCount)) {
       case NOT_FOUND:
         String labelMatchId = resolveByExactLabel(column, key, search, contextParams);
+        if (labelMatchId == null) {
+          labelMatchId = resolveByOwnSelector(target.sfEntity(), key, search, contextParams);
+        }
         if (labelMatchId != null) {
           body.put(key, labelMatchId);
           return null;
         }
         return buildNotFoundError(key, search);
       case AMBIGUOUS:
+        // ETP-5703: "Agua" against "Agua" and "Agua con gas" names one record exactly; only a
+        // value that equals no candidate's label, or several, is truly ambiguous.
+        String exactId = uniqueLabelMatchIgnoreCase(items, search);
+        if (exactId != null) {
+          body.put(key, exactId);
+          return null;
+        }
         return buildAmbiguousError(key, search, items);
       case RESOLVED:
       default:
@@ -315,27 +333,75 @@ final class McpFkResolver {
     return null;
   }
 
+  /**
+   * Resolves a value against the list the entity's own SELECTOR customization serves for the
+   * field (ETP-6365), when the generic selector found nothing: the field's picker in the app is
+   * the customization's, so a value it lists — {@code "CHF"} for a header currency picked from
+   * {@code currencyOptions} — is one the caller may name. One match, or the one whose label equals
+   * the value ignoring case; anything else stays not found.
+   *
+   * @return the record id, or {@code null}
+   */
+  private static String resolveByOwnSelector(SFEntity sfEntity, String key, String search,
+      Map<String, String> contextParams) {
+    if (sfEntity == null) {
+      return null;
+    }
+    NeoResponse response = NeoCustomizedSelectorCheck.query(sfEntity, key, search,
+        SELECTOR_LIMIT, contextParams);
+    if (response == null || response.getHttpStatus() >= 400 || response.getBody() == null) {
+      return null;
+    }
+    JSONArray items = distinctById(response.getBody().optJSONArray(KEY_ITEMS));
+    if (items.length() == 1) {
+      return items.optJSONObject(0).optString(KEY_ID, null);
+    }
+    return uniqueLabelMatchIgnoreCase(items, search);
+  }
+
   /** @return the id of the only item having a string property equal to {@code label}, else null. */
   static String uniqueLabelMatch(JSONArray items, String label) {
+    return uniqueMatch(items, label, false);
+  }
+
+  /**
+   * Case-insensitive {@link #uniqueLabelMatch} (ETP-5703), restricted to the display keys
+   * ({@code label}, {@code _identifier}, {@code searchKey}, {@code value}): the id of the only
+   * record shown as {@code label} ignoring case, else {@code null}. Rows of the same record count
+   * once.
+   */
+  static String uniqueLabelMatchIgnoreCase(JSONArray items, String label) {
+    return uniqueMatch(items, label, true);
+  }
+
+  private static String uniqueMatch(JSONArray items, String label, boolean ignoreCase) {
     String found = null;
     for (int i = 0; items != null && i < items.length(); i++) {
       JSONObject item = items.optJSONObject(i);
-      if (item == null || !hasStringValue(item, label)) {
+      if (item == null || !hasStringValue(item, label, ignoreCase)) {
         continue;
       }
-      if (found != null) {
+      String id = item.optString(KEY_ID, null);
+      if (found != null && !found.equals(id)) {
         return null;
       }
-      found = item.optString(KEY_ID, null);
+      found = id;
     }
     return found;
   }
 
-  private static boolean hasStringValue(JSONObject item, String expected) {
+  private static boolean hasStringValue(JSONObject item, String expected, boolean ignoreCase) {
     Iterator<?> names = item.keys();
     while (names.hasNext()) {
       String name = (String) names.next();
-      if (!KEY_ID.equals(name) && expected.equals(item.opt(name))) {
+      // The case-insensitive preference (ETP-5703) only looks at what the agent is shown as the
+      // record's name — label, identifier, search key — never at any other column of the row.
+      if (KEY_ID.equals(name) || (ignoreCase && !DISPLAY_KEYS.contains(name))) {
+        continue;
+      }
+      Object value = item.opt(name);
+      if (value instanceof String && (ignoreCase ? expected.equalsIgnoreCase((String) value)
+          : expected.equals(value))) {
         return true;
       }
     }
@@ -343,25 +409,44 @@ final class McpFkResolver {
   }
 
   /**
+   * {@code items} with one entry per distinct {@code id}, first occurrence kept, order preserved
+   * (ETP-5703). Items without an id are kept as they are. Never {@code null}.
+   */
+  static JSONArray distinctById(JSONArray items) {
+    JSONArray distinct = new JSONArray();
+    Set<String> seen = new LinkedHashSet<>();
+    for (int i = 0; items != null && i < items.length(); i++) {
+      Object item = items.opt(i);
+      String id = item instanceof JSONObject ? ((JSONObject) item).optString(KEY_ID, null) : null;
+      if (id == null || seen.add(id)) {
+        distinct.put(item);
+      }
+    }
+    return distinct;
+  }
+
+  /**
    * Probe {@code value} as a record id of the FK's target entity (IMP-15).
    * <p>
-   * Uses {@code OBDal#get(String, Object)} rather than {@code exists}, so the tenant's read-access
-   * rules still apply: an id in a table this role cannot read reports {@code false} and falls
-   * through to the name path, exactly as before this probe existed. Any exception (unreadable
-   * entity, id type the target's PK cannot hold) is deliberately swallowed to the same effect —
-   * the worst case of this method is the pre-IMP-15 behaviour, never a new failure mode.
+   * Only a row of the caller's client or of System counts (ETP-5785, through
+   * {@link NeoReferenceOwnership#isOwnedByCallerClient}). The probe runs in admin mode with a bare
+   * id lookup, which applies no client filter of its own, so before that a legacy id of another
+   * tenant reported {@code true} here and {@code false} for a missing one — two different answers
+   * further on, an existence oracle. Now both fall through to the name path and end in the same
+   * {@code not_found}. A lookup failure (an id type the target's key cannot hold) also reports
+   * {@code false}: the worst case is the pre-IMP-15 behaviour, never a new failure mode.
    *
-   * @return {@code true} when a record with that id exists and is readable
+   * @return {@code true} when a record with that id exists and belongs to the caller's client or
+   *         to System
    */
   private static boolean existsAsRecordId(Property prop, String value, Logger log) {
     String targetEntity = prop.getTargetEntity().getName();
-    try {
-      return OBDal.getInstance().get(targetEntity, value) != null;
-    } catch (Exception e) {
-      log.debug("FK id probe for '{}' on {} failed, falling back to the name path: {}", value,
-          targetEntity, e.getMessage());
-      return false;
+    boolean owned = NeoReferenceOwnership.isOwnedByCallerClient(targetEntity, value);
+    if (!owned) {
+      log.debug("FK id probe for '{}' on {} found no row of the caller; trying it as a name",
+          value, targetEntity);
     }
+    return owned;
   }
 
   private static JSONObject buildNotFoundError(String field, String search) throws JSONException {

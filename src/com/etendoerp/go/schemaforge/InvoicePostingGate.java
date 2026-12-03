@@ -86,7 +86,8 @@ public final class InvoicePostingGate {
             + "already posted invoice 422 with ['PostedDocument']; an incomplete accounting setup "
             + "or a closed period also answers 422 with the reason. Nothing changes on a refusal. "
             + "Takes no parameters; read documentStatus and posted with etendo_get first.")
-        .withIdDescription(ID_DESCRIPTION));
+        .withIdDescription(ID_DESCRIPTION)
+        .availableWhen(DocumentAvailability.WHEN_POSTABLE));
     contracts.put(ACTION_UNPOST, NeoActionContract.write(ACTION_UNPOST,
         "Removes the invoice's accounting entries (posted becomes 'N') and leaves it Completed, "
             + "so its accounting date, accounting dimensions (project, costcenter) and exchange "
@@ -96,7 +97,8 @@ public final class InvoicePostingGate {
             + "not posted 422 with ['ETGO_InvoiceUnpostNotPosted'], and a period closed for "
             + "unposting 422 — nothing changes on a refusal. To reopen the invoice for any other "
             + "change use documentAction RE instead. Takes no parameters.")
-        .withIdDescription(ID_DESCRIPTION));
+        .withIdDescription(ID_DESCRIPTION)
+        .availableWhen(DocumentAvailability.WHEN_UNPOSTABLE));
     CONTRACTS = Collections.unmodifiableMap(contracts);
   }
 
@@ -135,17 +137,7 @@ public final class InvoicePostingGate {
         || StringUtils.isBlank(context.getRecordId())) {
       return null;
     }
-    Invoice invoice;
-    OBContext.setAdminMode(true);
-    try {
-      invoice = OBDal.getInstance().get(Invoice.class, context.getRecordId());
-    } catch (RuntimeException e) {
-      log.warn("Could not read invoice {} to gate its unpost: {}", context.getRecordId(),
-          e.getMessage());
-      return null;
-    } finally {
-      OBContext.restorePreviousMode();
-    }
+    Invoice invoice = readForGate(context, Invoice.class);
     if (invoice == null) {
       return null;
     }
@@ -169,7 +161,30 @@ public final class InvoicePostingGate {
     }
   }
 
-  private static NeoResponse refusal(String message, String messageKey,
+  /**
+   * Reads the record an unpost gate judges, in admin mode (the caller already passed the role's
+   * access to the action). Shared by the invoice and goods gates.
+   *
+   * @param context the request; its record id is read
+   * @param type    the entity class
+   * @return the record, or {@code null} when it does not exist or cannot be read (the gate then
+   *     fails open and the posting service answers as before)
+   */
+  static <T> T readForGate(NeoContext context, Class<T> type) {
+    OBContext.setAdminMode(true);
+    try {
+      return OBDal.getInstance().get(type, context.getRecordId());
+    } catch (RuntimeException e) {
+      log.warn("Could not read {} {} to gate its unpost: {}", type.getSimpleName(),
+          context.getRecordId(), e.getMessage());
+      return null;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /** The flat 422 both posting gates answer ({@link GoodsPostingContracts#checkUnpost} too). */
+  static NeoResponse refusal(String message, String messageKey,
       Map<String, Object> params) throws JSONException {
     JSONObject body = new JSONObject();
     body.put("success", false);

@@ -105,14 +105,22 @@ import java.util.Map;
  * against. "Informes financieros" / Financial Reports ({@code
  * D647D118F5014D00AF47A636B2CD0DD3}) is granted FULL to Financiero ONLY, matching the rest of
  * that role's finance-only tooling; Ventas/Compras/Almacén get nothing. "Escaneo inteligente" /
- * Smart Scan ({@code 33705E0F52874D91B0BB2FF8BB648B8E}) is granted FULL to ALL FOUR non-Admin
- * templates — a deliberate product decision that this page stays open to everyone once real
+ * Smart Scan ({@code 33705E0F52874D91B0BB2FF8BB648B8E}) was granted FULL to ALL FOUR non-Admin
+ * templates (removed again by ETP-5830, see below) — a deliberate product decision that this page stays open to everyone once real
  * access control exists, replacing what was previously just a cosmetic {@code hidden: true} in
  * the frontend menu with zero real enforcement behind it. Admin needs no explicit row for either
  * window: {@code NeoAccessHelper#isAdminOrClientAdmin} already bypasses window-access checks
  * entirely for the System Administrator role ({@code "0"}) and any per-client {@code
  * is_client_admin='Y'} role, confirmed by reading that method directly rather than assumed —
  * consistent with this class staying "Admin stays client-level, out of scope" throughout.</p>
+ *
+ * <p><b>ETP-5830 removed the Smart Scan grant again from all four templates.</b> The page is still
+ * mock data with no backend, so it must not be offered to tenants yet. The pseudo-window stays
+ * as the permission anchor: with no grant, {@code useWindowAccess} resolves {@code 'none'} and the
+ * page guard blocks every role, Admin included: {@code SFWindowAccessMap} builds the admin map
+ * from windows with at least one active grant on any role, so an anchor no role holds is absent
+ * from it too. Inherited rows on existing tenants are swept by
+ * {@code EnsureSystemRoleTemplatesScript#removeStaleWindowAccess} and the startup sweep.</p>
  *
  * <p><b>"Informes de inventario" was also in that windowless-gap list — a raw-SQL report handler
  * ({@code InventoryStockReportHandler}, {@code spec_type='R'}) with no linked {@code AD_Process}
@@ -136,18 +144,27 @@ public final class TemplateRoleWindowAccess {
   }
 
   /**
-   * {@code AD_Window_ID} for the "Escaneo inteligente" / Smart Scan pseudo-window permission
-   * anchor (ETP-5116) — granted to all four non-Admin templates. See class javadoc ("Informes
-   * financieros" and "Escaneo inteligente" paragraph) for why this window exists.
-   */
-  private static final String SMART_SCAN_WINDOW_ID = "33705E0F52874D91B0BB2FF8BB648B8E";
-
-  /**
    * {@code AD_Window_ID} for the "Informes de inventario" / Inventory Stock Report pseudo-window
    * permission anchor (ETP-5116) — granted to Compras/Financiero/Almacén, NOT Ventas. See class
    * javadoc ("Informes de inventario" paragraph) for why this window exists.
    */
   private static final String INVENTORY_STOCK_REPORT_WINDOW_ID = "6346B88619F948F9A42224BDB0B239FA";
+
+  /**
+   * {@code AD_Window_ID} of the Invoice Inbox window (ETP-6047), granted FULL to Compras and
+   * Financiero. Public so the upload endpoint checks access against this same id; the module script
+   * {@code EnsureSystemRoleTemplatesScript} keeps its own literal copy by design.
+   */
+  public static final String INVOICE_INBOX_WINDOW_ID = "81AC659E93504927B459E0CAE80CE923";
+
+  /**
+   * {@code AD_Window_ID} of the Classic "Remittance" window (module
+   * {@code org.openbravo.module.remittance}), served as the {@code remittance} spec (ETP-6148),
+   * granted FULL to Financiero only: creating and editing a remittance header is a write gated by
+   * {@code NeoAccessHelper#hasWindowAccess}. The module script
+   * {@code EnsureSystemRoleTemplatesScript} keeps its own literal copy by design.
+   */
+  public static final String REMITTANCE_WINDOW_ID = "FF8080812E71F7C7012E71FD0499001B";
 
   /** One window grant: the window id and whether it is read-only ("R") vs. full ("✓") access. */
   public static final class WindowGrant {
@@ -183,11 +200,12 @@ public final class TemplateRoleWindowAccess {
   }
 
   /**
-   * Sales ("Ventas") column of the ETP-4878 matrix — 13 grants (13 in the original ticket matrix,
+   * Sales ("Ventas") column of the ETP-4878 matrix — 12 grants (13 in the original ticket matrix,
    * minus the {@code full("168")} over-grant on Inventario físico / Physical Inventory removed by
-   * ETP-5116, plus {@code full("33705E0F52874D91B0BB2FF8BB648B8E")} — Smart Scan, granted to all
-   * four non-Admin templates per this later ETP-5116 pass, see class javadoc). Comments name the
-   * matrix row in Spanish (matching the ticket) followed by the AD_Window's own English name.
+   * ETP-5116; the {@code full("33705E0F52874D91B0BB2FF8BB648B8E")} Smart Scan grant a later
+   * ETP-5116 pass added to all four non-Admin templates was removed again by ETP-5830, see class
+   * javadoc). Comments name the matrix row in Spanish (matching the ticket) followed by the
+   * AD_Window's own English name.
    */
   private static List<WindowGrant> salesGrants() {
     return list(
@@ -202,15 +220,14 @@ public final class TemplateRoleWindowAccess {
         full("E547CE89D4C04429B6340FFA44E70716"),              // Cobro — Payment In
         full("146"),                                           // Tarifa — Price List
         readOnly("141"),                                       // Condiciones de pago — Payment Term
-        readOnly("192"),                                       // Categoría de contacto — Business Partner Category
-        full(SMART_SCAN_WINDOW_ID));             // Escaneo inteligente — Smart Scan (ETP-5116)
+        readOnly("192"));                                       // Categoría de contacto — Business Partner Category
   }
 
   /**
    * Purchasing ("Compras") column of the ETP-4878 matrix — 14 grants: 11 from the original
    * matrix, plus {@code 107} (Receipt-Invoice Link, added after the original matrix by
-   * ETP-5075), plus {@code full("33705E0F52874D91B0BB2FF8BB648B8E")} — Smart Scan, granted to
-   * all four non-Admin templates per a later ETP-5116 pass, plus {@code
+   * ETP-5075), plus {@code 81AC659E93504927B459E0CAE80CE923} (Invoice Inbox, ETP-6047, shared with
+   * Financiero), plus {@code
    * full("6346B88619F948F9A42224BDB0B239FA")} — Informes de inventario / Inventory Stock Report,
    * granted to Compras/Financiero/Almacén (NOT Ventas) per a still-later ETP-5116 pass, see class
    * javadoc.
@@ -238,12 +255,12 @@ public final class TemplateRoleWindowAccess {
         full("146"),                                          // Tarifa — Price List
         readOnly("141"),                                       // Condiciones de pago — Payment Term
         readOnly("192"),                                       // Categoría de contacto — Business Partner Category
-        full(SMART_SCAN_WINDOW_ID),              // Escaneo inteligente — Smart Scan (ETP-5116)
-        full(INVENTORY_STOCK_REPORT_WINDOW_ID));             // Informes de inventario — Inventory Stock Report (ETP-5116)
+        full(INVENTORY_STOCK_REPORT_WINDOW_ID),              // Informes de inventario — Inventory Stock Report (ETP-5116)
+        full(INVOICE_INBOX_WINDOW_ID));                      // Bandeja de facturas — Invoice Inbox (ETP-6047)
   }
 
   /**
-   * Finance ("Financiero") column of the ETP-4878 matrix — 34 grants: 25 from the original ticket
+   * Finance ("Financiero") column of the ETP-4878 matrix — 35 grants: 25 from the original ticket
    * matrix (27 minus the two ETP-5116 over-grants removed below — Categoría del producto /
    * Product Category and Inventario físico / Physical Inventory, neither of which Financiero
    * should have access to), plus {@code 107} (Receipt-Invoice Link, ETP-5075 — see {@link
@@ -254,12 +271,15 @@ public final class TemplateRoleWindowAccess {
    * access control — SII Configuration ({@code C1D3A2A017AC4B82B9FEE6F4D2A0C55A}), TBAI
    * Configuration ({@code C327DE215AC945F69363905840118177}), and Verifactu Configuration
    * ({@code 27A453FA86974745977672F1A8DCCEFF}) — so all three are granted directly, unlike the
-   * proxy pattern above — 2 more ETP-5116 grants from a later pass: "Informes financieros" /
-   * Financial Reports ({@code D647D118F5014D00AF47A636B2CD0DD3}, Financiero-only) and "Escaneo
-   * inteligente" / Smart Scan ({@code 33705E0F52874D91B0BB2FF8BB648B8E}, shared with every other
-   * non-Admin template), and 1 more grant from a still-later ETP-5116 pass: "Informes de
+   * proxy pattern above — 1 more ETP-5116 grant from a later pass: "Informes financieros" /
+   * Financial Reports ({@code D647D118F5014D00AF47A636B2CD0DD3}, Financiero-only; the Smart Scan
+   * grant that pass also added was removed again by ETP-5830), and 1 more grant from a still-later ETP-5116 pass: "Informes de
    * inventario" / Inventory Stock Report ({@code 6346B88619F948F9A42224BDB0B239FA}, shared with
-   * Compras/Almacén, NOT Ventas — see class javadoc).
+   * Compras/Almacén, NOT Ventas — see class javadoc), and 1 more grant from ETP-6047: "Invoice Inbox"
+   * ({@code 81AC659E93504927B459E0CAE80CE923}, shared with Compras), granted FULL because the
+   * inbox upload is a {@code POST} gated by {@code NeoAccessHelper#hasWindowAccess}, and 1 more
+   * from ETP-6148: the Classic "Remittance" window ({@code FF8080812E71F7C7012E71FD0499001B},
+   * {@link #REMITTANCE_WINDOW_ID}, Financiero-only, FULL).
    */
   private static List<WindowGrant> financeGrants() {
     return list(
@@ -282,7 +302,7 @@ public final class TemplateRoleWindowAccess {
         full("252"),                                          // Grupo de activos — Asset Group
         full("800026"),                                       // Amortización — Amortization
         full("B917E8A7B0864ACEA9D941E3B7494E53"),              // Asientos manuales — Simple G/L Journal (decision 2)
-        full("116"),                                          // Rangos de conversión — Conversion Rates
+        full("116"),                                          // Conversión de divisas — Currency Conversion
         full("146"),                                          // Tarifa — Price List
         full("141"),                                          // Condiciones de pago — Payment Term
         full("137"),                                          // Impuesto — Tax Rate
@@ -295,14 +315,14 @@ public final class TemplateRoleWindowAccess {
         full("C327DE215AC945F69363905840118177"),              // TBAI Configuration — "Configuración fiscal" (ETP-5116)
         full("27A453FA86974745977672F1A8DCCEFF"),              // Verifactu Configuration — "Configuración fiscal" (ETP-5116)
         full("D647D118F5014D00AF47A636B2CD0DD3"),              // Informes financieros — Financial Reports (ETP-5116, Financiero-only)
-        full(SMART_SCAN_WINDOW_ID),              // Escaneo inteligente — Smart Scan (ETP-5116)
-        full(INVENTORY_STOCK_REPORT_WINDOW_ID));             // Informes de inventario — Inventory Stock Report (ETP-5116)
+        full(INVENTORY_STOCK_REPORT_WINDOW_ID),              // Informes de inventario — Inventory Stock Report (ETP-5116)
+        full(INVOICE_INBOX_WINDOW_ID),                       // Bandeja de facturas — Invoice Inbox (ETP-6047)
+        full(REMITTANCE_WINDOW_ID));                         // Remesas — Remittance (ETP-6148, Financiero-only)
   }
 
   /**
-   * Inventory ("Almacén") column of the ETP-4878 matrix — 15 grants: 13 from the original matrix,
-   * plus {@code full("33705E0F52874D91B0BB2FF8BB648B8E")} — Smart Scan, granted to all four
-   * non-Admin templates per a later ETP-5116 pass, plus {@code
+   * Inventory ("Almacén") column of the ETP-4878 matrix — 14 grants: 13 from the original matrix,
+   * plus {@code
    * full("6346B88619F948F9A42224BDB0B239FA")} — Informes de inventario / Inventory Stock Report,
    * granted to Compras/Financiero/Almacén (NOT Ventas) per a still-later ETP-5116 pass, see class
    * javadoc.
@@ -322,7 +342,6 @@ public final class TemplateRoleWindowAccess {
         full("170"),                                          // Movimiento entre almacenes — Goods Movements
         full("800076"),                                       // Consumo interno — Internal Consumption
         full("139"),                                          // Almacén — Warehouse and Storage Bins
-        full(SMART_SCAN_WINDOW_ID),              // Escaneo inteligente — Smart Scan (ETP-5116)
         full(INVENTORY_STOCK_REPORT_WINDOW_ID));             // Informes de inventario — Inventory Stock Report (ETP-5116)
   }
 

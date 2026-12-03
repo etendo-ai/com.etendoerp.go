@@ -33,6 +33,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
@@ -42,6 +44,8 @@ import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
  * Unit tests for {@link TransactionalEmailService}.
+ *
+ * @covers com.etendoerp.go.schemaforge.email.TransactionalEmailService
  */
 public class TransactionalEmailServiceTest {
 
@@ -224,6 +228,53 @@ public class TransactionalEmailServiceTest {
     assertFalse(data.has("to"));
   }
 
+  /**
+   * ETP-6209 (MCP parity): a contract's delivered facts join the SENT answer without ever
+   * overwriting a field of the service's own, and a contract that fails to give them loses only
+   * the facts — the email has left and the answer is still SENT.
+   */
+  @Test
+  public void aSentAnswerCarriesTheContractsDeliveredFactsWithoutOverwritingItsOwn()
+      throws Exception {
+    EmailContract withFacts = new FixtureContract() {
+      @Override
+      public JSONObject deliveredFacts(EmailSendContext context) {
+        try {
+          return new JSONObject().put("portalLink", true).put("status", "FORGED")
+              .put("providerStatus", 999);
+        } catch (JSONException e) {
+          throw new IllegalStateException(e);
+        }
+      }
+    };
+    EmailContract throwing = new FixtureContract() {
+      @Override
+      public JSONObject deliveredFacts(EmailSendContext context) {
+        throw new IllegalStateException("facts unavailable");
+      }
+    };
+    // Columns: label, contract, expected portalLink fact (null: absent).
+    Object[][] cases = { { "facts", withFacts, Boolean.TRUE },
+        { "no facts (default)", new FixtureContract(), null },
+        { "throwing", throwing, null } };
+    for (Object[] c : cases) {
+      FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+          new EmailProviderResponse(202, "{}"));
+      JSONObject command = new JSONObject();
+      command.put(EmailContractCommandSupport.FIELD_RECORD_ID, "ABC123");
+
+      NeoResponse response = service((EmailContract) c[1], adapter)
+          .send("fixture-contract", command);
+
+      JSONObject data = responseData(response);
+      String label = (String) c[0];
+      assertEquals(label, 200, response.getHttpStatus());
+      assertEquals(label, TransactionalEmailService.STATUS_SENT, data.getString("status"));
+      assertEquals(label, 202, data.getInt("providerStatus"));
+      assertEquals(label, c[2], data.opt("portalLink"));
+    }
+  }
+
   @Test
   public void safetyStoreIgnoresNullContextWhenCheckingDuplicateKeys() {
     InMemoryEmailSafetyStore safetyStore = new InMemoryEmailSafetyStore();
@@ -346,6 +397,121 @@ public class TransactionalEmailServiceTest {
         safetyStore.getAuditRecords().get(0).getStatus());
     assertEquals(TransactionalEmailService.STATUS_DUPLICATE,
         safetyStore.getAuditRecords().get(1).getStatus());
+  }
+
+  // ---- ETP-5484: duplicate suppression is bounded by a time window ----
+
+  @Test
+  public void resendWithinWindowIsDuplicateAndNothingIsSent() throws Exception {
+    AtomicLong offset = new AtomicLong();
+    FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+        new EmailProviderResponse(202, "{}"));
+    InMemoryEmailSafetyStore store = new InMemoryEmailSafetyStore(clock(offset));
+    TransactionalEmailService service = windowedService(new FixtureContract(), adapter, store,
+        offset, 60);
+    JSONObject command = duplicateCommand();
+
+    service.send("fixture-contract", command);
+    offset.addAndGet(30_000L);
+    JSONObject second = responseData(service.send("fixture-contract", command));
+
+    assertEquals(TransactionalEmailService.STATUS_DUPLICATE, second.getString("status"));
+    assertEquals(1, adapter.getSendCount());
+  }
+
+  @Test
+  public void resendAfterWindowIsSentAndAuditedAsSent() throws Exception {
+    AtomicLong offset = new AtomicLong();
+    FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+        new EmailProviderResponse(202, "{}"));
+    InMemoryEmailSafetyStore store = new InMemoryEmailSafetyStore(clock(offset));
+    TransactionalEmailService service = windowedService(new FixtureContract(), adapter, store,
+        offset, 60);
+    JSONObject command = duplicateCommand();
+
+    service.send("fixture-contract", command);
+    offset.addAndGet(61_000L);
+    JSONObject second = responseData(service.send("fixture-contract", command));
+
+    assertEquals(TransactionalEmailService.STATUS_SENT, second.getString("status"));
+    assertEquals(2, adapter.getSendCount());
+    assertEquals(TransactionalEmailService.STATUS_SENT,
+        store.getAuditRecords().get(1).getStatus());
+  }
+
+  @Test
+  public void throttleStillAppliesToAResendAfterTheWindow() throws Exception {
+    AtomicLong offset = new AtomicLong();
+    FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+        new EmailProviderResponse(202, "{}"));
+    InMemoryEmailSafetyStore store = new InMemoryEmailSafetyStore(clock(offset));
+    // duplicate window (10 s) is shorter than the contract's 60 s throttle window
+    TransactionalEmailService service = windowedService(new RecipientThrottleContract(), adapter,
+        store, offset, 10);
+    JSONObject command = duplicateCommand();
+
+    service.send("recipient-throttle", command);
+    offset.addAndGet(30_000L);
+    NeoResponse second = service.send("recipient-throttle", command);
+
+    assertEquals(TransactionalEmailService.HTTP_TOO_MANY_REQUESTS, second.getHttpStatus());
+    assertEquals(TransactionalEmailService.STATUS_THROTTLED,
+        responseData(second).getString("status"));
+    assertEquals(1, adapter.getSendCount());
+  }
+
+  @Test
+  public void duplicateWindowConfigurationFallsBackToDefault() {
+    long defaultWindow = EmailDuplicateWindow.DEFAULT_SECONDS;
+    assertEquals(120L, EmailDuplicateWindow.parseSeconds(" 120 "));
+    assertEquals(defaultWindow, EmailDuplicateWindow.parseSeconds(null));
+    assertEquals(defaultWindow, EmailDuplicateWindow.parseSeconds(""));
+    assertEquals(defaultWindow, EmailDuplicateWindow.parseSeconds("abc"));
+    assertEquals(defaultWindow, EmailDuplicateWindow.parseSeconds("-5"));
+    assertEquals(defaultWindow, EmailDuplicateWindow.parseSeconds("0"));
+    long capped = EmailDuplicateWindow.parseSeconds(
+        String.valueOf(Long.MAX_VALUE));
+    assertTrue(capped > 0 && capped * 1000L > 0);
+  }
+
+  private static JSONObject duplicateCommand() throws JSONException {
+    JSONObject command = new JSONObject();
+    command.put(EmailContractCommandSupport.FIELD_RECORD_ID, "ABC123");
+    command.put(EmailContractCommandSupport.FIELD_IDEMPOTENCY_KEY, "fixture:ABC123:v1");
+    return command;
+  }
+
+  /** Real time shifted by a test-controlled offset; audit rows are stamped with real time. */
+  private static LongSupplier clock(AtomicLong offset) {
+    return () -> System.currentTimeMillis() + offset.get();
+  }
+
+  private static TransactionalEmailService windowedService(EmailContract contract,
+      FakeProviderAdapter adapter, InMemoryEmailSafetyStore store, AtomicLong offset,
+      long windowSeconds) {
+    return new TransactionalEmailService(new SingleContractRegistry(contract), adapter, store,
+        new InMemoryEmailSendLogStore(), new LogEmailObservabilitySink(), clock(offset),
+        windowSeconds);
+  }
+
+  @Test
+  public void duplicateAnswerSaysWhenTheEarlierSendHappened() throws Exception {
+    FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+        new EmailProviderResponse(202, "{\"id\":\"provider-id\"}"));
+    TransactionalEmailService service = service(new FixtureContract(), adapter,
+        new InMemoryEmailSafetyStore());
+    JSONObject command = new JSONObject();
+    command.put(EmailContractCommandSupport.FIELD_RECORD_ID, "ABC123");
+    command.put(EmailContractCommandSupport.FIELD_IDEMPOTENCY_KEY, "fixture:ABC123:v1");
+    long before = System.currentTimeMillis();
+
+    JSONObject first = responseData(service.send("fixture-contract", command));
+    JSONObject duplicate = responseData(service.send("fixture-contract", command));
+
+    assertFalse("a first send has no earlier send to report", first.has("previousSentAt"));
+    long previous = java.time.Instant.parse(duplicate.getString("previousSentAt")).toEpochMilli();
+    assertTrue("the earlier send happened during this test", previous >= before - 1000
+        && previous <= System.currentTimeMillis() + 1000);
   }
 
   @Test
@@ -893,6 +1059,89 @@ public class TransactionalEmailServiceTest {
     assertFalse(adapter.wasSendCalled());
   }
 
+  // ── ETP-6209: EmailContract#onDelivered ─────────────────────────────────────
+
+  @Test
+  public void onDeliveredRunsAfterTheHistoryAndAuditRowsAndGetsTheHistoryRowId()
+      throws Exception {
+    List<String> calls = new ArrayList<>();
+    FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+        new EmailProviderResponse(202, "{}")).withMultiRecipientCapabilities();
+    TransactionalEmailService service = serviceWithHistory(new DeliveryContract(calls, false),
+        adapter, new RecordingSafetyStore(calls), new RecordingSendLogStore(calls, "LOG-1"));
+
+    NeoResponse response = service.send("delivery-send", new JSONObject());
+
+    assertEquals(200, response.getHttpStatus());
+    assertEquals(Arrays.asList("history", "audit:" + TransactionalEmailService.STATUS_SENT,
+        "delivered:LOG-1"), calls);
+  }
+
+  @Test
+  public void aThrowingOnDeliveredChangesNeitherTheSentAnswerNorTheRecordedRows()
+      throws Exception {
+    List<String> calls = new ArrayList<>();
+    FakeProviderAdapter adapter = new FakeProviderAdapter(true,
+        new EmailProviderResponse(202, "{}")).withMultiRecipientCapabilities();
+    RecordingSafetyStore safetyStore = new RecordingSafetyStore(calls);
+    InMemoryEmailSendLogStore sendLogStore = new InMemoryEmailSendLogStore();
+    TransactionalEmailService service = serviceWithHistory(new DeliveryContract(calls, true),
+        adapter, safetyStore, sendLogStore);
+
+    NeoResponse response = service.send("delivery-send", new JSONObject());
+
+    assertEquals(200, response.getHttpStatus());
+    assertEquals(TransactionalEmailService.STATUS_SENT, responseData(response).getString("status"));
+    assertEquals(1, safetyStore.getAuditRecords().size());
+    assertEquals(TransactionalEmailService.STATUS_SENT,
+        safetyStore.getAuditRecords().get(0).getStatus());
+    assertEquals(1, sendLogStore.getHistoryRecords().size());
+    assertEquals(TransactionalEmailService.STATUS_SENT,
+        sendLogStore.getHistoryRecords().get(0).getStatus());
+  }
+
+  @Test
+  public void onDeliveredNeverRunsForAnEmailThatDidNotLeave() throws Exception {
+    // The portal link a document email carries is confirmed only from onDelivered, so each of
+    // these outcomes leaves it pending. Throttled and duplicate need a first, successful send.
+    String recordKey = "history:ABC123:v1";
+    Object[][] cases = {
+        { TransactionalEmailService.STATUS_THROTTLED, 1 },
+        { TransactionalEmailService.STATUS_DUPLICATE, 1 },
+        { TransactionalEmailService.STATUS_SUPPRESSED, 0 },
+        { TransactionalEmailService.STATUS_PROVIDER_FAILED, 0 },
+    };
+    for (Object[] c : cases) {
+      String outcome = (String) c[0];
+      List<String> calls = new ArrayList<>();
+      FakeProviderAdapter adapter = new FakeProviderAdapter(true, new EmailProviderResponse(
+          TransactionalEmailService.STATUS_PROVIDER_FAILED.equals(outcome) ? 500 : 202, "{}"))
+          .withMultiRecipientCapabilities();
+      InMemoryEmailSafetyStore safetyStore = new InMemoryEmailSafetyStore();
+      if (TransactionalEmailService.STATUS_SUPPRESSED.equals(outcome)) {
+        safetyStore.suppressAddress("pm@example.com");
+      }
+      DeliveryContract contract = new DeliveryContract(calls, false)
+          .throttled(TransactionalEmailService.STATUS_THROTTLED.equals(outcome));
+      TransactionalEmailService service = serviceWithHistory(contract, adapter, safetyStore,
+          new InMemoryEmailSendLogStore());
+      JSONObject command = new JSONObject();
+      command.put(EmailContractCommandSupport.FIELD_RECORD_ID, "ABC123");
+      if (TransactionalEmailService.STATUS_DUPLICATE.equals(outcome)) {
+        command.put(EmailContractCommandSupport.FIELD_IDEMPOTENCY_KEY, recordKey);
+      }
+
+      NeoResponse last = null;
+      for (int attempt = 0; attempt <= (Integer) c[1]; attempt++) {
+        last = service.send("delivery-send", new JSONObject(command.toString()));
+      }
+
+      assertEquals(outcome, responseData(last).getString("status"));
+      assertEquals(outcome + ": only the sends that left are delivered", (int) (Integer) c[1],
+          calls.stream().filter(call -> call.startsWith("delivered:")).count());
+    }
+  }
+
   private static JSONObject responseData(NeoResponse response) throws JSONException {
     assertNotNull("Response body should not be null", response.getBody());
     return response.getBody().getJSONObject("response").getJSONObject("data");
@@ -1341,6 +1590,81 @@ public class TransactionalEmailServiceTest {
     EmailObservabilityEvent single() {
       assertEquals(1, events.size());
       return events.get(0);
+    }
+  }
+
+  /** A history-logging contract that records when it is told an email left. */
+  private static class DeliveryContract extends HistoryDocumentContract {
+    private final List<String> calls;
+    private final boolean failOnDelivered;
+    private boolean throttled;
+
+    DeliveryContract(List<String> calls, boolean failOnDelivered) {
+      this.calls = calls;
+      this.failOnDelivered = failOnDelivered;
+    }
+
+    DeliveryContract throttled(boolean perRecordOncePerMinute) {
+      this.throttled = perRecordOncePerMinute;
+      return this;
+    }
+
+    @Override
+    public String getName() {
+      return "delivery-send";
+    }
+
+    @Override
+    public EmailDeliveryPolicy deliveryPolicy(EmailContractCommand command,
+        EmailRecipientResolution recipient, EmailProviderRequest providerRequest) {
+      return throttled
+          ? EmailDeliveryPolicy.of(null, Arrays.asList(EmailThrottleRule.perRecord(1, 60)))
+          : super.deliveryPolicy(command, recipient, providerRequest);
+    }
+
+    @Override
+    public void onDelivered(EmailSendContext context, String sendLogId) {
+      calls.add("delivered:" + sendLogId);
+      if (failOnDelivered) {
+        throw new IllegalStateException("portal link could not be confirmed");
+      }
+    }
+  }
+
+  /** Records the order in which audit rows are written. */
+  private static class RecordingSafetyStore extends InMemoryEmailSafetyStore {
+    private final List<String> calls;
+
+    RecordingSafetyStore(List<String> calls) {
+      this.calls = calls;
+    }
+
+    @Override
+    public synchronized void recordAudit(EmailAuditRecord auditRecord) {
+      calls.add("audit:" + auditRecord.getStatus());
+      super.recordAudit(auditRecord);
+    }
+  }
+
+  /** A history store that, like the DAL one, answers the id of the row it wrote. */
+  private static class RecordingSendLogStore implements EmailSendLogStore {
+    private final List<String> calls;
+    private final String rowId;
+
+    RecordingSendLogStore(List<String> calls, String rowId) {
+      this.calls = calls;
+      this.rowId = rowId;
+    }
+
+    @Override
+    public void recordSend(EmailSendHistoryRecord historyRecord) {
+      recordSendReturningId(historyRecord);
+    }
+
+    @Override
+    public Optional<String> recordSendReturningId(EmailSendHistoryRecord historyRecord) {
+      calls.add("history");
+      return Optional.of(rowId);
     }
   }
 }

@@ -35,6 +35,7 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.criterion.Restrictions;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
@@ -53,6 +54,8 @@ import org.openbravo.model.common.plm.ProductAccounts;
 import org.openbravo.model.financialmgmt.accounting.coa.AccountingCombination;
 import org.openbravo.model.materialmgmt.transaction.InternalConsumption;
 import org.openbravo.model.materialmgmt.transaction.InternalConsumptionLine;
+import org.openbravo.model.materialmgmt.transaction.InternalMovement;
+import org.openbravo.model.materialmgmt.transaction.InternalMovementLine;
 import org.openbravo.model.materialmgmt.transaction.InventoryCount;
 import org.openbravo.model.materialmgmt.transaction.InventoryCountLine;
 import org.openbravo.model.materialmgmt.transaction.MaterialTransaction;
@@ -113,6 +116,9 @@ public class DocumentPostingService {
    * pre-check applies to (ETP-5445). Same resolution rule as {@link #TABLE_M_INVENTORY}.
    */
   private static final String TABLE_M_INTERNAL_CONSUMPTION = "M_Internal_Consumption";
+  /** Header properties the costing-stall probe reads off the pre-checked document (ETP-6406). */
+  private static final String PROPERTY_CLIENT = "client";
+  private static final String PROPERTY_ORGANIZATION = "organization";
 
   /**
    * {@code AD_MESSAGE.VALUE} for the plain, no-params "cost not yet calculated" text (ETP-5360) —
@@ -130,7 +136,21 @@ public class DocumentPostingService {
    * cost yet. Reusing a real, already-translated core {@code AD_MESSAGE} beats a hardcoded EN/ES
    * pair maintained only in Java.</p>
    */
-  private static final String MSG_NOT_CALCULATED_COST = "NotCalculatedCost";
+  static final String MSG_NOT_CALCULATED_COST = "NotCalculatedCost";
+
+  /**
+   * How long a caller should wait before posting again when cost is still being calculated
+   * (ETP-5714). Etendo calculates cost in a background process that runs about every 30 seconds,
+   * so a post made right after completing a goods document usually fails once and succeeds a
+   * moment later; the answer says so instead of leaving the caller to guess.
+   */
+  static final int COST_RETRY_AFTER_SECONDS = 30;
+  /** {@code messageParams} entry (and body key) carrying {@link #COST_RETRY_AFTER_SECONDS}. */
+  static final String MESSAGE_PARAMS_RETRY_AFTER_SECONDS = "retryAfterSeconds";
+  /** The error code of a post refused only because cost is not calculated yet (ETP-5714). */
+  static final String ERROR_COST_NOT_CALCULATED = "costNotCalculated";
+  /** HTTP 409: nothing is wrong with the request, retry once cost has been calculated. */
+  static final int STATUS_RETRY_LATER = 409;
 
   /**
    * The {@code C_BP_Group_Acct} columns relevant to this app's document types (ETP-5175) — a
@@ -213,7 +233,8 @@ public class DocumentPostingService {
    * by identity; never {@code null}, empty when there are none. {@code messageParams} (ETP-5175)
    * are the values those keys interpolate, so a client can render the whole sentence in its own
    * locale instead of trusting the backend prose; never {@code null}, empty when there are none.
-   * Values are {@code String} or {@code List<String>}.
+   * Values are {@code String}, {@code List<String>} or, for {@code retryAfterSeconds}, an
+   * {@code Integer}.
    */
   public record PostResult(boolean ok, String message, List<String> messageKeys,
       Map<String, Object> messageParams) {
@@ -322,9 +343,9 @@ public class DocumentPostingService {
    * commit / rollback logic can be exercised with a mocked {@link ConnectionProvider} (no live DB).
    */
   PostResult post(String adTableId, String recordId, ConnectionProvider conn) {
-    if (isUncalculatedCost(adTableId, recordId)) {
-      return new PostResult(false, OBMessageUtils.messageBD(MSG_NOT_CALCULATED_COST),
-          List.of(MSG_NOT_CALCULATED_COST));
+    BaseOBObject uncosted = uncalculatedCostDocument(adTableId, recordId);
+    if (uncosted != null) {
+      return uncalculatedCostResult(uncosted);
     }
     OBContext ctx = OBContext.getOBContext();
     String clientId = ctx.getCurrentClient().getId();
@@ -345,7 +366,7 @@ public class DocumentPostingService {
         PostResult notPostable = AcctServer.STATUS_DocumentLocked.equals(acct.getStatus())
             ? notPostableFailure(acct.tableName, recordId, conn)
             : null;
-        return notPostable != null ? notPostable : failureOf(acct);
+        return notPostable != null ? notPostable : failureOf(acct, recordId, conn);
       }
       conn.releaseCommitConnection(con);
       return new PostResult(true, "Document posted");
@@ -357,8 +378,9 @@ public class DocumentPostingService {
   }
 
   /**
-   * Cost-calculated pre-check scoped to Physical Inventory ({@code M_Inventory}, ETP-5360) and
-   * Internal Consumption ({@code M_Internal_Consumption}, ETP-5445) ONLY — do not generalize to
+   * Cost-calculated pre-check scoped to Physical Inventory ({@code M_Inventory}, ETP-5360),
+   * Internal Consumption ({@code M_Internal_Consumption}, ETP-5445) and Goods Movement
+   * ({@code M_Movement}, ETP-6406) ONLY — do not generalize to
    * other document types without confirming they share this exact per-transaction cost-calculation
    * shape (one {@code M_Transaction} per document line, validated line by line in
    * {@code createFact}).
@@ -382,8 +404,8 @@ public class DocumentPostingService {
    * lines 223-228) has the identical shape — it sets {@code STATUS_NotCalculatedCost} and then
    * throws a bare {@code IllegalStateException()}, which {@code AcctServer.createFacts} swallows
    * the same way. The table-specific part (header → lines) is resolved in
-   * {@link #hasUncalculatedInventoryCost(String)} and
-   * {@link #hasUncalculatedInternalConsumptionCost(String)}; the per-line transaction scan is
+   * {@link #uncalculatedInventory(String)} and
+   * {@link #uncalculatedInternalConsumption(String)}; the per-line transaction scan is
    * shared in {@link #hasUncalculatedTransaction(List)}. Both helpers are called inside this
    * method's {@code try}, so any exception they throw still fails open here.</p>
    *
@@ -392,78 +414,132 @@ public class DocumentPostingService {
    * @param recordId
    *     primary key of the record being posted ({@code M_Inventory_ID} or
    *     {@code M_Internal_Consumption_ID} when applicable).
-   * @return {@code true} when this is an {@code M_Inventory} or {@code M_Internal_Consumption}
-   *     document with at least one line transaction whose cost is not yet calculated (including a
-   *     null/unset flag, treated as not calculated); {@code false} otherwise, including when the
-   *     table is neither of those two, the record cannot be resolved, or the lookup itself fails.
+   * @return the {@code M_Inventory}, {@code M_Internal_Consumption} or {@code M_Movement} document
+   *     when at least one of its line transactions has no calculated cost (including a null/unset
+   *     flag, treated as not calculated); {@code null} otherwise, including when the table is none of those three,
+   *     the record cannot be resolved, or the lookup itself fails.
    *     Unlike {@link #resolveMissingBpGroupAccounts} and {@link #resolveMissingProductAccounts}
    *     — enrichment helpers called AFTER {@code acct.post()} has already failed, where a failure
    *     here just omits extra detail text and the post stays blocked either way — this method is
-   *     a GATE called BEFORE {@code acct.post()}. On a lookup error it returns {@code false},
+   *     a GATE called BEFORE {@code acct.post()}. On a lookup error it returns {@code null},
    *     which lets the post PROCEED normally: this pre-check fails OPEN (permissive), not closed.
    *     That is deliberate: the alternative (blocking on lookup failure) would risk breaking the
    *     ~15 existing non-Inventory unit tests that exercise this path with an unmocked
    *     {@code OBDal}, for a pre-check that is a purely additive improvement over the generic
    *     error path in the first place.
    */
-  private boolean isUncalculatedCost(String adTableId, String recordId) {
+  private BaseOBObject uncalculatedCostDocument(String adTableId, String recordId) {
     try {
       Table table = OBDal.getInstance().get(Table.class, adTableId);
       if (table == null) {
-        return false;
+        return null;
       }
       String dbTableName = table.getDBTableName();
       if (TABLE_M_INVENTORY.equals(dbTableName)) {
-        return hasUncalculatedInventoryCost(recordId);
+        return uncalculatedInventory(recordId);
       }
       if (TABLE_M_INTERNAL_CONSUMPTION.equals(dbTableName)) {
-        return hasUncalculatedInternalConsumptionCost(recordId);
+        return uncalculatedInternalConsumption(recordId);
       }
-      return false;
+      if (TABLE_M_MOVEMENT.equals(dbTableName)) {
+        return uncalculatedMovement(recordId);
+      }
+      return null;
     } catch (Exception e) {
       log.warn("Could not evaluate cost-calculated pre-check for table {} record {}", adTableId, recordId, e);
-      return false;
+      return null;
     }
   }
 
   /**
-   * {@code M_Inventory} branch of {@link #isUncalculatedCost}: resolves the Physical Inventory
+   * The refusal of a post the cost pre-check stopped (ETP-6406): the same answers a goods document
+   * gets from {@link #failureOf} when core reports {@code STATUS_NotCalculatedCost} (ETP-5714), so
+   * an agent posting an Internal Consumption or a Physical Inventory is told to wait and repeat
+   * (409 {@code costNotCalculated}, {@code retryAfterSeconds}) or, when costing is stuck, not to
+   * retry automatically (the same 409 flagged {@code stalled:true}, {@code retryable:false}). Before, this pre-check answered a plain 422 with
+   * no retry guidance, so the agent fell back to the AD {@code Posted} button and core's broken
+   * message.
+   *
+   * @param document the Physical Inventory or Internal Consumption whose cost is not calculated
+   * @return the stalled refusal when the organisation's costing queue is stuck, else the retryable one
+   */
+  private static PostResult uncalculatedCostResult(BaseOBObject document) {
+    String clientId = idOf(document.get(PROPERTY_CLIENT));
+    String orgId = idOf(document.get(PROPERTY_ORGANIZATION));
+    if (CostingStall.isQueueStalled(clientId, orgId)) {
+      return CostingStall.failure(localizedMessage(CostingStall.MSG_COSTING_STALLED));
+    }
+    return new PostResult(false, OBMessageUtils.messageBD(MSG_NOT_CALCULATED_COST),
+        List.of(MSG_NOT_CALCULATED_COST),
+        Map.of(MESSAGE_PARAMS_RETRY_AFTER_SECONDS, COST_RETRY_AFTER_SECONDS));
+  }
+
+  private static String idOf(Object reference) {
+    return reference instanceof BaseOBObject ? (String) ((BaseOBObject) reference).getId() : null;
+  }
+
+  /**
+   * {@code M_Inventory} branch of {@link #uncalculatedCostDocument}: resolves the Physical Inventory
    * header and scans each line's transactions. {@code false} when the record does not exist.
    * Exceptions propagate to the caller's fail-open {@code catch}.
    */
-  private static boolean hasUncalculatedInventoryCost(String recordId) {
+  private static InventoryCount uncalculatedInventory(String recordId) {
     InventoryCount inventoryCount = OBDal.getInstance().get(InventoryCount.class, recordId);
     if (inventoryCount == null) {
-      return false;
+      return null;
     }
     for (InventoryCountLine line : inventoryCount.getMaterialMgmtInventoryCountLineList()) {
       if (hasUncalculatedTransaction(line.getMaterialMgmtMaterialTransactionList())) {
-        return true;
+        return inventoryCount;
       }
     }
-    return false;
+    return null;
   }
 
   /**
-   * {@code M_Internal_Consumption} branch of {@link #isUncalculatedCost} (ETP-5445): resolves the
+   * {@code M_Internal_Consumption} branch of {@link #uncalculatedCostDocument} (ETP-5445): resolves the
    * Internal Consumption header and scans each line's transactions. {@code false} when the record
    * does not exist. Exceptions propagate to the caller's fail-open {@code catch}.
    */
-  private static boolean hasUncalculatedInternalConsumptionCost(String recordId) {
+  private static InternalConsumption uncalculatedInternalConsumption(String recordId) {
     InternalConsumption consumption = OBDal.getInstance().get(InternalConsumption.class, recordId);
     if (consumption == null) {
-      return false;
+      return null;
     }
     for (InternalConsumptionLine line : consumption.getMaterialMgmtInternalConsumptionLineList()) {
       if (hasUncalculatedTransaction(line.getMaterialMgmtMaterialTransactionList())) {
-        return true;
+        return consumption;
       }
     }
-    return false;
+    return null;
   }
 
   /**
-   * Shared per-line scan for {@link #isUncalculatedCost}: {@code true} when any of the line's
+   * {@code M_Movement} branch of {@link #uncalculatedCostDocument} (ETP-6406): resolves the Goods
+   * Movement header and scans each line's transactions. Core's {@code DocMovement#createFact}
+   * ({@code DocMovement.java}, line 180) has the same shape as Internal Consumption: it sets
+   * {@code STATUS_NotCalculatedCost} with a {@code @product@} parameter core never substitutes,
+   * then throws a bare {@code IllegalStateException()} that {@code AcctServer.createFacts}
+   * swallows, so the caller got a 422 {@code validation_error} reading "The cost of the product
+   * product has not been calculated." with no retry guidance, in the app and through MCP alike.
+   * {@code null} when the record does not exist. Exceptions propagate to the caller's fail-open
+   * {@code catch}.
+   */
+  private static InternalMovement uncalculatedMovement(String recordId) {
+    InternalMovement movement = OBDal.getInstance().get(InternalMovement.class, recordId);
+    if (movement == null) {
+      return null;
+    }
+    for (InternalMovementLine line : movement.getMaterialMgmtInternalMovementLineList()) {
+      if (hasUncalculatedTransaction(line.getMaterialMgmtMaterialTransactionList())) {
+        return movement;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Shared per-line scan for {@link #uncalculatedCostDocument}: {@code true} when any of the line's
    * material transactions has {@code IsCostCalculated} not set to {@code 'Y'} (a null flag counts
    * as not calculated).
    */
@@ -522,18 +598,36 @@ public class DocumentPostingService {
     String recordId = context.getRecordId();
     PostResult result =
         "post".equals(action) ? post(adTableId, recordId) : unpost(adTableId, recordId);
+    return toResponse(result, recordId);
+  }
+
+  /**
+   * The action-endpoint answer for a post/unpost result: 200 on success, 422 (or the costing
+   * 409 answers) on failure, always the flat {@code success/message[/messageKeys]} body.
+   *
+   * @param result   the post/unpost outcome
+   * @param recordId the record, for the log only
+   * @return the response to send
+   */
+  public NeoResponse toResponse(PostResult result, String recordId) {
     try {
       JSONObject body = new JSONObject();
       body.put("success", result.ok());
       body.put("message", result.message());
       putMessageIdentity(body, result);
+      if (CostingStall.isRetryable(result)) {
+        return CostingStall.retryLater(body, result);
+      }
+      if (CostingStall.isStalled(result)) {
+        return CostingStall.answer(body, result);
+      }
       // NOTE: pass the JSONObject itself, NOT body.toString() — that String would bind to the
       // NeoResponse.error(int, String) overload, which wraps it as a nested error.message
       // string instead of sending this flat body, silently discarding the real message from
       // every NEO client that only reads a top-level `message` field (ETP-4706).
       return result.ok() ? NeoResponse.ok(body) : NeoResponse.error(422, body);
     } catch (Exception e) {
-      log.error("Posting action error for record {}", context.getRecordId(), e);
+      log.error("Posting action error for record {}", recordId, e);
       return NeoResponse.error(500, "Posting action error");
     }
   }
@@ -560,6 +654,13 @@ public class DocumentPostingService {
    * renders it in its own locale.
    */
   private static final String MSG_OTHER_POSTING_PROCESS_ACTIVE = "OtherPostingProcessActive";
+
+  /**
+   * {@code AD_MESSAGE.VALUE} core resolves for {@code STATUS_PeriodClosed}: the accounting date
+   * falls in a period that is not open. ETP-5577: a productive tenant starts with every period
+   * never-opened, so the SPA keys its "go open the period" guidance on this identity.
+   */
+  private static final String MSG_PERIOD_NOT_AVAILABLE = "PeriodNotAvailable";
 
   /**
    * Stable identity sent as the failure's {@code messageKeys} when {@code AcctServer} refused a
@@ -670,6 +771,33 @@ public class DocumentPostingService {
     return OBMessageUtils.messageBD(messageKey);
   }
 
+  /**
+   * The AD message the failure's text is re-resolved from in the GO locale, or {@code null} to keep
+   * core's text. {@code InvalidAccount} (ETP-5175), {@code OtherPostingProcessActive} for a document
+   * another process holds (ETP-5529), {@code PeriodNotAvailable} (ETP-5577) and
+   * {@code NotCalculatedCost} (ETP-5714: core resolves {@code NC} to the per-product
+   * "NotCalculatedCostWithTransaction" text in the classic session's language, while the answer
+   * carries the generic, GO-locale one). ETP-5436: {@code D} on a Goods Movement means the same "cost
+   * not yet calculated" condition, so it reuses {@code NotCalculatedCost} instead of a second
+   * hardcoded message.
+   */
+  private static String relocalizedKeyOf(AcctServer acct) {
+    String status = acct.getStatus();
+    if (AcctServer.STATUS_InvalidAccount.equals(status)) {
+      return MSG_INVALID_ACCOUNT_BASE;
+    }
+    if (AcctServer.STATUS_DocumentLocked.equals(status)) {
+      return MSG_OTHER_POSTING_PROCESS_ACTIVE;
+    }
+    if (AcctServer.STATUS_PeriodClosed.equals(status)) {
+      return MSG_PERIOD_NOT_AVAILABLE;
+    }
+    boolean goodsMovementDisabled = AcctServer.STATUS_DocumentDisabled.equals(status)
+        && TABLE_M_MOVEMENT.equals(acct.tableName);
+    return AcctServer.STATUS_NotCalculatedCost.equals(status) || goodsMovementDisabled
+        ? MSG_NOT_CALCULATED_COST : null;
+  }
+
   private static String errorMessageOf(AcctServer acct) {
     OBError result = acct.getMessageResult();
     String message = (result != null && result.getMessage() != null && !result.getMessage().isEmpty())
@@ -685,28 +813,11 @@ public class DocumentPostingService {
     // GO locale for the statuses we know — OBMessageUtils.messageBD already follows OBContext's
     // language like the rest of this file's own enrichment messages. Any other status keeps
     // core's text as-is.
-    if (AcctServer.STATUS_InvalidAccount.equals(acct.getStatus())) {
-      String localizedBase = localizedMessage(MSG_INVALID_ACCOUNT_BASE);
-      if (StringUtils.isNotBlank(localizedBase)) {
-        message = localizedBase;
-      }
-    }
-    // ETP-5529: a document another posting process holds (or whose Processing lock AcctServer
-    // could not take) — "This record is being posted by another process".
-    if (AcctServer.STATUS_DocumentLocked.equals(acct.getStatus())) {
-      String localizedLocked = localizedMessage(MSG_OTHER_POSTING_PROCESS_ACTIVE);
-      if (StringUtils.isNotBlank(localizedLocked)) {
-        message = localizedLocked;
-      }
-    }
-    // ETP-5436: 'D' on a Goods Movement means the same "cost not yet calculated" condition
-    // MSG_NOT_CALCULATED_COST already describes (see its javadoc) — reuse it rather than a
-    // second hardcoded message.
-    if (AcctServer.STATUS_DocumentDisabled.equals(acct.getStatus())
-        && TABLE_M_MOVEMENT.equals(acct.tableName)) {
-      String localizedNotCalculated = localizedMessage(MSG_NOT_CALCULATED_COST);
-      if (StringUtils.isNotBlank(localizedNotCalculated)) {
-        message = localizedNotCalculated;
+    String key = relocalizedKeyOf(acct);
+    if (key != null) {
+      String localized = localizedMessage(key);
+      if (StringUtils.isNotBlank(localized)) {
+        message = localized;
       }
     }
     return message;
@@ -715,7 +826,8 @@ public class DocumentPostingService {
   /**
    * Failure result for a failed {@code acct.post()}. Every status keeps core's (re-localized, see
    * {@link #errorMessageOf}) message and no identity, except {@code STATUS_DocumentLocked}, which
-   * names {@code OtherPostingProcessActive} (ETP-5529), and {@code STATUS_InvalidAccount}: core's
+   * names {@code OtherPostingProcessActive} (ETP-5529), {@code STATUS_PeriodClosed}, which names
+   * {@code PeriodNotAvailable} (ETP-5577), and {@code STATUS_InvalidAccount}: core's
    * accounting engine does not always say which entity caused that failure — {@code
    * DocInOut#createFact} (and other {@code Doc*} subclasses) can leave an account null and fall
    * through to {@code AcctServer#post}'s generic {@code setMessageResult(conn, vars, getStatus(),
@@ -733,11 +845,38 @@ public class DocumentPostingService {
    *
    * <p>When the Business Partner cannot be resolved the keys are just {@code ["InvalidAccount"]}
    * with no params, and the message is the bare base text, as before.</p>
+   *
+   * <p>{@code STATUS_DocumentDisabled} (outside Goods Movements) names the reason
+   * {@link DocumentDisabledReason} can confirm, or the generic {@code DocumentDisabled} (ETP-5591).</p>
    */
-  private static PostResult failureOf(AcctServer acct) {
+  private static PostResult failureOf(AcctServer acct, String recordId, ConnectionProvider conn) {
     String message = errorMessageOf(acct);
+    if (AcctServer.STATUS_NotCalculatedCost.equals(acct.getStatus())) {
+      if (CostingStall.isQueueStalled(acct)) {
+        return CostingStall.failure(localizedMessage(CostingStall.MSG_COSTING_STALLED));
+      }
+      // ETP-5714: retryable, with its own identity. Goods documents (receipts, shipments, returns)
+      // post as soon as their cost has been calculated, which a background process does shortly
+      // after completion — the caller should wait and repeat, not conclude the document is broken.
+      return new PostResult(false, message, List.of(MSG_NOT_CALCULATED_COST),
+          Map.of(MESSAGE_PARAMS_RETRY_AFTER_SECONDS, COST_RETRY_AFTER_SECONDS));
+    }
     if (AcctServer.STATUS_DocumentLocked.equals(acct.getStatus())) {
       return new PostResult(false, message, List.of(MSG_OTHER_POSTING_PROCESS_ACTIVE));
+    }
+    if (AcctServer.STATUS_PeriodClosed.equals(acct.getStatus())) {
+      return new PostResult(false, message, List.of(MSG_PERIOD_NOT_AVAILABLE));
+    }
+    if (AcctServer.STATUS_DocumentDisabled.equals(acct.getStatus())
+        && !TABLE_M_MOVEMENT.equals(acct.tableName)) {
+      // ETP-5591: core's text comes in the classic session language; name the reason in the GO one.
+      DocumentDisabledReason.Reason reason = DocumentDisabledReason.of(acct);
+      if (reason.accountMissing()) {
+        DocumentDisabledReason.markInvalidAccount(recordId, conn);
+      }
+      String text = localizedMessage(reason.messageKey());
+      return new PostResult(false, StringUtils.isNotBlank(text) ? reason.render(text) : message,
+          List.of(reason.messageKey()), reason.messageParams());
     }
     if (!AcctServer.STATUS_InvalidAccount.equals(acct.getStatus())) {
       return new PostResult(false, message);

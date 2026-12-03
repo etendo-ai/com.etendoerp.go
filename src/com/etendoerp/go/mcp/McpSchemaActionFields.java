@@ -17,15 +17,23 @@
 
 package com.etendoerp.go.mcp;
 
+import java.util.Comparator;
 import java.util.Map;
 import java.util.TreeSet;
+
+import org.apache.commons.lang3.StringUtils;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.model.ad.datamodel.Column;
+import org.openbravo.model.ad.ui.Process;
+import org.openbravo.model.ad.ui.ProcessParameter;
+import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.schemaforge.NeoSelectorService;
+import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 
 /**
  * What {@code etendo_schema} says about a button column: whether it is one, whether the current
@@ -70,21 +78,76 @@ final class McpSchemaActionFields {
    */
   static void addInvokability(JSONObject fieldObj, String visibility, boolean hasProcess,
       boolean hiddenInTab) throws JSONException {
-    String blocker = null;
-    if (McpSchemaFieldBuilder.VISIBILITY_DISCARDED.equals(visibility)) {
-      blocker = "discarded: this action is not part of the curated agent surface for this window";
-    } else if (hiddenInTab) {
-      blocker = "hidden: AD does not display this button in the tab, so it is an internal flag "
-          + "rather than a user-facing action";
-    } else if (!hasProcess) {
-      blocker = "no process: the AD button column has no process wired behind it";
-    }
+    String blocker = notInvokableReason(visibility, hasProcess, hiddenInTab);
     if (blocker == null) {
       fieldObj.put(McpSchemaFieldBuilder.KEY_INVOKE_VIA, "etendo_action");
       return;
     }
     fieldObj.put(McpSchemaFieldBuilder.KEY_INVOKABLE, false);
     fieldObj.put(McpSchemaFieldBuilder.KEY_NOT_INVOKABLE_REASON, blocker);
+  }
+
+  /**
+   * Why the catalogue reports an AD button {@code invokable:false}, or {@code null} when it is
+   * invokable — the one rule {@link #addInvokability} publishes and {@code etendo_action}'s precheck
+   * enforces ({@link McpDeclaredActions#precheck}), so the two cannot disagree. The curated decision
+   * wins the reason over AD's display flag: it tells the agent a person decided this.
+   *
+   * @param visibility  the curated visibility, {@code null} when uncurated
+   * @param hasProcess  whether a process is wired behind the column ({@link #processOf})
+   * @param hiddenInTab whether AD hides the button in the tab
+   *                    ({@link McpSchemaFieldBuilder#isHiddenButtonField})
+   * @return the machine-readable reason, starting with {@code discarded}, {@code hidden} or
+   *         {@code no process}; {@code null} when nothing blocks the button
+   */
+  static String notInvokableReason(String visibility, boolean hasProcess, boolean hiddenInTab) {
+    if (McpSchemaFieldBuilder.VISIBILITY_DISCARDED.equals(visibility)) {
+      return "discarded: this action is not part of the curated agent surface for this window";
+    }
+    if (hiddenInTab) {
+      return "hidden: AD does not display this button in the tab, so it is an internal flag "
+          + "rather than a user-facing action";
+    }
+    if (!hasProcess) {
+      return "no process: the AD button column has no process wired behind it";
+    }
+    return null;
+  }
+
+  /**
+   * The same verdict for a button column of a tab, with its inputs resolved the way
+   * {@code etendo_schema} resolves them for the catalogue: the process through {@link #processOf}
+   * and the tab's display flag through {@link McpSchemaFieldBuilder#isHiddenButtonField}.
+   *
+   * @param col        the button column
+   * @param adTab      the tab the entity is built on; {@code null} hides nothing
+   * @param visibility the curated visibility, {@code null} when uncurated
+   * @return the reason, or {@code null} when the catalogue reports the button invokable
+   */
+  static String notInvokableReason(Column col, Tab adTab, String visibility) {
+    return notInvokableReason(visibility, processOf(col) != null,
+        McpSchemaFieldBuilder.isHiddenButtonField(adTab, col));
+  }
+
+  /**
+   * The process a button fires, resolved as {@code NeoButtonActionHelper} / {@code
+   * NeoProcessService} do: the column's OBUIAPP process (or the shared fallback for {@code Posted})
+   * over its Classic one.
+   *
+   * @param col the button column
+   * @return an {@code org.openbravo.client.application.Process}, a Classic {@link Process}, or
+   *         {@code null} when nothing is wired behind the column
+   */
+  static BaseOBObject processOf(Column col) {
+    org.openbravo.client.application.Process obuiapp = col.getOBUIAPPProcess();
+    if (obuiapp != null) {
+      return obuiapp;
+    }
+    Process classic = col.getProcess();
+    if (classic != null) {
+      return classic;
+    }
+    return NeoAccessHelper.resolveFallbackObuiappProcess(col);
   }
 
   /**
@@ -107,22 +170,105 @@ final class McpSchemaActionFields {
    * @throws JSONException if the values cannot be written
    */
   static void addActionValues(JSONObject fieldObj, Column col) throws JSONException {
-    org.openbravo.model.ad.domain.Reference listRef = col.getReferenceSearchKey();
-    if (listRef == null) {
+    JSONArray values = listOptions(col.getReferenceSearchKey());
+    if (values == null) {
       return;
-    }
-    Map<String, String> labels = NeoSelectorService.getListLabels((String) listRef.getId());
-    if (labels == null || labels.isEmpty()) {
-      return;
-    }
-    JSONArray values = new JSONArray();
-    for (String value : new TreeSet<>(labels.keySet())) {
-      JSONObject entry = new JSONObject();
-      entry.put("value", value);
-      entry.put("label", labels.get(value));
-      values.put(entry);
     }
     fieldObj.put(McpConstants.KEY_ACTION_VALUES, values);
     fieldObj.put(McpConstants.KEY_ACTION_PARAMETER, McpConstants.PARAM_DOC_ACTION);
+  }
+
+  /**
+   * The values of an AD list reference as {@code [{value, label}]}, sorted by value, with the
+   * session-language labels; {@code null} for no reference or an empty list. One builder for the
+   * three places that publish a list: button values, list-field options and process parameters.
+   */
+  private static JSONArray listOptions(org.openbravo.model.ad.domain.Reference listRef)
+      throws JSONException {
+    if (listRef == null) {
+      return null;
+    }
+    Map<String, String> labels = NeoSelectorService.getListLabels((String) listRef.getId());
+    if (labels == null || labels.isEmpty()) {
+      return null;
+    }
+    JSONArray options = new JSONArray();
+    for (String value : new TreeSet<>(labels.keySet())) {
+      options.put(new JSONObject().put("value", value).put(McpConstants.KEY_LABEL, labels.get(value)));
+    }
+    return options;
+  }
+
+  /** Key of the values a {@code list} field can hold (ETP-5852). */
+  static final String KEY_OPTIONS = "options";
+
+  /**
+   * ETP-5852: attach {@code options:[{value, label}]} to a {@code list} field, from the column's AD
+   * reference list with the session-language labels — the same source {@link #addActionValues}
+   * reads for buttons. A list field used to publish only {@code type:"list"}, so an agent read
+   * {@code status:"N"} or {@code documentStatus:"DR"} with no way to know what the code meant;
+   * production agents took the period control's {@code openClose} button value for the period's
+   * state and inverted open and closed. A column without a reference list, or an empty one, gets
+   * no key.
+   *
+   * @param fieldObj the field being described, modified in place
+   * @param col      the AD column
+   * @throws JSONException if the values cannot be written
+   */
+  static void addListOptions(JSONObject fieldObj, Column col) throws JSONException {
+    JSONArray options = listOptions(col.getReferenceSearchKey());
+    if (options != null) {
+      fieldObj.put(KEY_OPTIONS, options);
+    }
+  }
+
+  /** Key of the parameters a Classic process button reads (ETP-5848). */
+  static final String KEY_PROCESS_PARAMETERS = "processParameters";
+
+  /**
+   * ETP-5848: attach {@code processParameters:[{name, label, type, required, default?, options?}]}
+   * to a button whose Classic process reads parameters of its own ({@code AD_Process_Para}). The
+   * button listed only its process name, so an agent pressing Internal Consumption's
+   * {@code processNow} learnt of its mandatory {@code action} (CO / VO) from a 400 and guessed the
+   * value. {@code name} is the key {@code etendo_action} takes in {@code parameters};
+   * {@code required} is what {@code NeoProcessService} enforces: mandatory with no default. A
+   * process with no active parameter gets no key.
+   *
+   * @param fieldObj the button being described, modified in place
+   * @param process  the Classic process behind it
+   * @throws JSONException if the parameters cannot be written
+   */
+  static void addProcessParameters(JSONObject fieldObj, Process process) throws JSONException {
+    JSONArray out = new JSONArray();
+    process.getADProcessParameterList().stream()
+        .filter(p -> Boolean.TRUE.equals(p.isActive()) && p.getDBColumnName() != null)
+        .sorted(Comparator.comparing(ProcessParameter::getSequenceNumber,
+            Comparator.nullsLast(Comparator.naturalOrder())))
+        .forEach(p -> out.put(describe(p)));
+    if (out.length() > 0) {
+      fieldObj.put(KEY_PROCESS_PARAMETERS, out);
+    }
+  }
+
+  private static JSONObject describe(ProcessParameter param) {
+    try {
+      String refId = param.getReference() != null ? (String) param.getReference().getId() : null;
+      boolean hasDefault = StringUtils.isNotBlank(param.getDefaultValue());
+      JSONObject entry = new JSONObject()
+          .put("name", param.getDBColumnName())
+          .put(McpConstants.KEY_LABEL, StringUtils.defaultString(param.getName()))
+          .put("type", McpSchemaFieldBuilder.mapColumnType(refId))
+          .put("required", Boolean.TRUE.equals(param.isMandatory()) && !hasDefault);
+      if (hasDefault) {
+        entry.put("default", param.getDefaultValue());
+      }
+      JSONArray options = listOptions(param.getReferenceSearchKey());
+      if (options != null) {
+        entry.put(KEY_OPTIONS, options);
+      }
+      return entry;
+    } catch (JSONException e) {
+      throw new IllegalStateException(e);
+    }
   }
 }

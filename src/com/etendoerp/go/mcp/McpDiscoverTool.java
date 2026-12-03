@@ -32,6 +32,7 @@ import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 
 /**
  * The {@code etendo_discover} tool handler and its spec selection (IMP-53), split out of
@@ -74,17 +75,15 @@ final class McpDiscoverTool {
       // ETP-4254: load the included entities ONCE per W spec — the entity summary, the
       // caller-derived primaryEntity (IMP-9/ETP-4601) and the spec-level readOnly marker are
       // all derived from this same list, so none of them costs an extra query.
+      // ETP-5648: only the entities this role may see; a spec left with none (all accounting)
+      // is not advertised at all.
       List<SFEntity> includedEntities = "W".equals(specType)
           ? McpToolRouterSupport.listIncludedEntities(spec.getId()) : null;
-      JSONArray entities = "W".equals(specType)
-          ? McpToolRouterSupport.buildEntitySummaryArray(includedEntities) : null;
-      // IMP-9: derived here (not inside buildDiscoverSpec) so that method stays DAL-free —
-      // handle() already runs in the live/admin OBContext resolving tab levels needs.
-      String primaryEntity = "W".equals(specType)
-          ? McpToolRouterSupport.resolvePrimaryEntityName(includedEntities)
-          : null;
-      specsArray.put(McpToolRouterSupport.buildDiscoverSpec(
-          spec, specType, entities, primaryEntity, includedEntities));
+      List<SFEntity> visibleEntities = NeoAccountingAccessPolicy.visibleEntities(includedEntities);
+      if (includedEntities != null && !includedEntities.isEmpty() && visibleEntities.isEmpty()) {
+        continue;
+      }
+      specsArray.put(describeSpec(spec, specType, visibleEntities));
     }
 
     JSONObject result = new JSONObject();
@@ -98,6 +97,70 @@ final class McpDiscoverTool {
       result.put(McpRecordUrls.KEY_APP, app);
     }
     return McpToolRouter.wrapAsTextContent(result);
+  }
+
+  /**
+   * One spec row of the answer: the entity summary, the primary entity and, for a window spec,
+   * where the user finds it.
+   *
+   * @param includedEntities the entities this role may see ({@code null} for a non-W spec)
+   */
+  private static JSONObject describeSpec(SFSpec spec, String specType,
+      List<SFEntity> includedEntities) throws Exception {
+    boolean window = "W".equals(specType);
+    JSONArray entities = window
+        ? McpToolRouterSupport.buildEntitySummaryArray(includedEntities) : null;
+    // IMP-9: derived here (not inside buildDiscoverSpec) so that method stays DAL-free —
+    // handle() already runs in the live/admin OBContext resolving tab levels needs.
+    SFEntity primary = window ? primaryEntity(includedEntities) : null;
+    JSONObject specJson = McpToolRouterSupport.buildDiscoverSpec(spec, specType, entities,
+        primary != null ? primary.getName() : null, includedEntities);
+    addWindowLinks(specJson, spec, specType, primary);
+    return specJson;
+  }
+
+  /**
+   * The root ("header") entity of a window spec, by the criterion of
+   * {@link McpToolRouterSupport#resolvePrimaryEntityName(List)}: the first entity on a level-0
+   * tab, else the first one.
+   *
+   * @param entities the spec's included entities, ordered by {@code seqNo}
+   * @return the primary entity, or {@code null} when there are none
+   */
+  static SFEntity primaryEntity(List<SFEntity> entities) {
+    if (entities == null || entities.isEmpty()) {
+      return null;
+    }
+    for (SFEntity entity : entities) {
+      if (McpToolRouterSupport.isPrimaryTab(entity.getADTab())) {
+        return entity;
+      }
+    }
+    return entities.get(0);
+  }
+
+  /**
+   * ETP-6421: adds where the user finds a window spec — its name in the user's language and its app
+   * link — so the agent does not guess a menu path. Each key is omitted when it cannot be resolved,
+   * and process and report specs ({@code specType} other than {@code W}) are left untouched.
+   * ETP-6365: the name is the header entity's customization one when it declares one
+   * ({@code NeoHandler#windowDisplayName}), as the SPA names the window.
+   *
+   * @param header the spec's header entity, or {@code null}
+   */
+  static void addWindowLinks(JSONObject specJson, SFSpec spec, String specType, SFEntity header)
+      throws JSONException {
+    if (!"W".equals(specType)) {
+      return;
+    }
+    String windowName = McpToolTitles.windowNameForSpec(spec, header);
+    if (windowName != null) {
+      specJson.put(McpToolTitles.KEY_WINDOW_NAME, windowName);
+    }
+    String windowUrl = McpRecordUrls.buildWindowUrl(spec.getName());
+    if (windowUrl != null) {
+      specJson.put(McpRecordUrls.KEY_WINDOW_URL, windowUrl);
+    }
   }
 
   /**

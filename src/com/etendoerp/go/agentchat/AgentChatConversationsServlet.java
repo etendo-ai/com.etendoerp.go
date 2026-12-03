@@ -34,11 +34,15 @@ import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.copilot.data.Conversation;
 import com.etendoerp.copilot.util.ConversationUtils;
 import com.etendoerp.copilot.util.ConversationWriteUtils;
+import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.common.CorsUtils;
 import com.etendoerp.go.common.JwtAuthUtils;
 import com.etendoerp.go.common.ServletResponseUtils;
+import com.etendoerp.go.usageevents.UsageEvent;
+import com.etendoerp.go.usageevents.UsageEventRecorder;
 
 /**
  * History of the Etendo agent chat, stored in the Copilot conversation tables
@@ -59,13 +63,17 @@ import com.etendoerp.go.common.ServletResponseUtils;
  * <pre>
  * GET  /sws/agent-chat/conversations                       active conversations with no app
  * GET  /sws/agent-chat/conversations/archived              archived ones
- * GET  /sws/agent-chat/conversations/{id}/messages         messages, oldest first
+ * GET  /sws/agent-chat/conversations/{id}/messages         messages, oldest first, each with
+ *                                                          external_id and rating (ETP-6557)
  * POST /sws/agent-chat/conversations                       {title?, external_id?, app_id?}
  * POST /sws/agent-chat/conversations/{id}/messages         {messages:[{role,text,external_id?,metadata?}]}
  * POST /sws/agent-chat/conversations/{id}/rename           {title}
  * POST /sws/agent-chat/conversations/{id}/archive
  * POST /sws/agent-chat/conversations/{id}/restore
  * POST /sws/agent-chat/conversations/{id}/permanent-delete
+ * POST /sws/agent-chat/conversations/{id}/messages/{messageId}/rating
+ *                                                          {rating, comment?, target} (ETP-6557,
+ *                                                          see {@link AgentChatMessageRatings})
  * </pre>
  *
  * <p>Contract details: {@code docs/conversation-write-api.md} in the Copilot module and
@@ -95,8 +103,12 @@ public class AgentChatConversationsServlet extends HttpBaseServlet {
         return new JSONObject().put(CONVERSATIONS, ConversationUtils.getArchivedConversations(null));
       }
       if (parts.length == 3 && CONVERSATIONS.equals(parts[0]) && MESSAGES.equals(parts[2])) {
-        JSONArray messages = ConversationWriteUtils.getOwnedConversationMessages(parts[1]);
-        return new JSONObject().put(MESSAGES, messages);
+        // Ownership first (404 for a foreign one), then the messages with their external id and
+        // stored rating (ETP-6557), so a reloaded conversation keeps its thumbs.
+        Conversation conversation = ConversationWriteUtils.requireOwnedConversation(parts[1]);
+        JSONArray messages = ConversationUtils.getConversationMessages(conversation.getId());
+        return new JSONObject().put(MESSAGES,
+            AgentChatMessageRatings.withRatings(messages, conversation.getETCOPMessageList()));
       }
       return null;
     });
@@ -107,6 +119,20 @@ public class AgentChatConversationsServlet extends HttpBaseServlet {
     CorsUtils.apply(request, response, ALLOWED_METHODS, ALLOWED_HEADERS, null, false);
     if (!JwtAuthUtils.authenticateOrFail(request, response, log, "agent-chat POST")) return;
     String[] parts = pathParts(request);
+    if (AgentChatMessageRatings.isRatingPath(parts)) {
+      // ETP-6557: the usage event is submitted only once the rating is committed.
+      UsageEvent[] feedback = new UsageEvent[1];
+      boolean committed = execute(response, true, () -> {
+        AgentChatMessageRatings.Outcome outcome =
+            AgentChatMessageRatings.rate(parts[1], parts[3], readBody(request));
+        feedback[0] = outcome.event();
+        return outcome.response();
+      });
+      if (committed && feedback[0] != null) {
+        UsageEventRecorder.submit(feedback[0]);
+      }
+      return;
+    }
     execute(response, true, () -> route(parts, readBody(request)));
   }
 
@@ -172,25 +198,28 @@ public class AgentChatConversationsServlet extends HttpBaseServlet {
   /**
    * Runs an action in admin mode as the session user (already the {@code OBContext} user after
    * authentication) and maps the outcome to HTTP: 200 with the JSON, 404 for an unknown path or a
-   * missing/foreign conversation, 400 for invalid input, 500 for anything else. Writes are
-   * committed only on success.
+   * missing/foreign conversation or message, 400 for invalid input, 500 for anything else. Writes
+   * are committed only on success.
+   *
+   * @return true when the action succeeded (and, for a write, was committed)
    */
-  private void execute(HttpServletResponse response, boolean write, Action action) throws IOException {
+  private boolean execute(HttpServletResponse response, boolean write, Action action) throws IOException {
     try {
       OBContext.setAdminMode(true);
       JSONObject result = action.run();
       if (result == null) {
         OBDal.getInstance().rollbackAndClose();
         ServletResponseUtils.sendError(response, HttpServletResponse.SC_NOT_FOUND, "Unknown endpoint");
-        return;
+        return false;
       }
       if (write) {
         OBDal.getInstance().commitAndClose();
       }
       ServletResponseUtils.writeJson(response, HttpServletResponse.SC_OK, result);
+      return true;
     } catch (OBException e) {
       OBDal.getInstance().rollbackAndClose();
-      int status = ConversationUtils.CONVERSATION_NOT_FOUND.equals(e.getMessage())
+      int status = isNotFound(e.getMessage())
           ? HttpServletResponse.SC_NOT_FOUND : HttpServletResponse.SC_BAD_REQUEST;
       ServletResponseUtils.sendError(response, status, e.getMessage());
     } catch (JSONException e) {
@@ -203,6 +232,12 @@ public class AgentChatConversationsServlet extends HttpBaseServlet {
     } finally {
       OBContext.restorePreviousMode();
     }
+    return false;
+  }
+
+  private static boolean isNotFound(String message) {
+    return ConversationUtils.CONVERSATION_NOT_FOUND.equals(message)
+        || AgentChatMessageRatings.MESSAGE_NOT_FOUND.equals(message);
   }
 
   private static String[] pathParts(HttpServletRequest request) {
@@ -212,6 +247,6 @@ public class AgentChatConversationsServlet extends HttpBaseServlet {
 
   private static JSONObject readBody(HttpServletRequest request) throws IOException, JSONException {
     String raw = new String(request.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-    return StringUtils.isBlank(raw) ? new JSONObject() : new JSONObject(raw);
+    return StringUtils.isBlank(raw) ? new JSONObject() : BoundedJsonParser.parseObject(raw);
   }
 }

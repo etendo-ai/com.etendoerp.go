@@ -20,6 +20,9 @@ package com.etendoerp.go.featureflags;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -28,6 +31,7 @@ import org.apache.logging.log4j.Logger;
 import com.configcat.PollingModes;
 import com.etendoerp.go.common.GoRuntimeProperties;
 
+import datadog.trace.api.openfeature.Provider;
 import dev.openfeature.contrib.providers.configcat.ConfigCatProvider;
 import dev.openfeature.contrib.providers.configcat.ConfigCatProviderConfig;
 import dev.openfeature.sdk.Client;
@@ -35,6 +39,7 @@ import dev.openfeature.sdk.FeatureProvider;
 import dev.openfeature.sdk.FlagEvaluationDetails;
 import dev.openfeature.sdk.MutableContext;
 import dev.openfeature.sdk.OpenFeatureAPI;
+import dev.openfeature.sdk.exceptions.ProviderNotReadyError;
 
 /**
  * Backend feature-flag entry point for Etendo Go.
@@ -43,18 +48,28 @@ import dev.openfeature.sdk.OpenFeatureAPI;
  * calls {@link #isEnabled(String, FeatureFlagContext)} and never sees an OpenFeature type, so the
  * control plane behind it can change without touching a single caller.
  *
- * <p><strong>Control plane: ConfigCat when configured, local properties otherwise.</strong> With
- * {@value #CONFIGCAT_SDK_KEY_PROPERTY} set, {@link ConfigCatProvider} serves flags from ConfigCat,
- * so a flag can be flipped and per-account targeting rules changed <em>without a restart</em>. With
- * it unset, {@link PropertiesFeatureProvider} resolves flags from local configuration
- * ({@code etendo.go.flags.<flag-key>}) in-process with no network call — a plain boolean per
- * environment, with no per-account targeting. Keeping both is deliberate: dev, CI and e2e stay
- * deterministic and independent of a shared remote project.
+ * <p><strong>Control plane: Datadog, then ConfigCat, then local properties (ETP-5751).</strong>
+ * {@link #createProvider()} picks the first arm that is both configured and usable:
+ * <ol>
+ *   <li><b>Datadog Feature Flags</b> ({@link Provider}, {@code com.datadoghq:dd-openfeature}) when
+ *       {@value #DATADOG_FLAGS_ENABLED_ENV} / {@value #DATADOG_FLAGS_ENABLED_PROPERTY} is true
+ *       <em>and</em> {@code dd-java-agent} is loaded in this JVM. The provider is only a thin
+ *       bridge; the agent fetches the configuration, so without the agent it can never become
+ *       ready. The Datadog environment a flag answers from is chosen by {@code DD_ENV}.</li>
+ *   <li><b>ConfigCat</b> ({@link ConfigCatProvider}) when {@value #CONFIGCAT_SDK_KEY_PROPERTY} /
+ *       {@value #CONFIGCAT_SDK_KEY_ENV} is set.</li>
+ *   <li><b>Local properties</b> ({@link PropertiesFeatureProvider}, {@code etendo.go.flags.<flag-key>})
+ *       otherwise — in-process, no network call, a plain boolean per environment with no
+ *       per-account targeting.</li>
+ * </ol>
+ * Both hosted arms let a flag be flipped and per-account targeting rules changed <em>without a
+ * restart</em>. Keeping the local arm is deliberate: dev, CI and e2e have no agent and no SDK key,
+ * so they stay deterministic and independent of any shared remote project.
  *
- * <p><b>Per-account targeting therefore requires ConfigCat.</b> There is deliberately no
+ * <p><b>Per-account targeting therefore requires a hosted arm.</b> There is deliberately no
  * local mechanism for it: a second way to express the same decision is a second thing to keep in
- * sync, and — worse — it would silently do nothing wherever an SDK key is set, since only one
- * provider is ever installed. A configuration knob that silently does nothing is the same family of
+ * sync, and — worse — it would silently do nothing wherever a hosted arm is selected, since only
+ * one provider is ever installed. A configuration knob that silently does nothing is the same family of
  * trap as ETP-4966. Locally the plain boolean is enough, because a dev box has one user.
  *
  * <p><strong>Swap point.</strong> {@link #createProvider()} is the <em>only</em> place that decides
@@ -103,8 +118,9 @@ public final class GoFeatureFlags {
    * decision is "does the account sending this invoice have the portal link switched on", answered
    * against the {@code ETGO_ACCOUNT} email this module publishes in the evaluation context (both as
    * the targeting key and as {@link FeatureFlagContext#ATTRIBUTE_EMAIL}). Per-account enablement is
-   * a ConfigCat targeting rule; with no SDK key configured the flag is a plain per-environment
-   * boolean, so a shared environment must have ConfigCat set up before this is switched on for
+   * a targeting rule on a hosted arm (Datadog or ConfigCat); with neither configured the flag is a
+   * plain per-environment boolean, so a shared environment must have a hosted arm before this is
+   * switched on for
    * anyone. See {@code PortalLinkPolicy}, which resolves the sending account and owns this flag's
    * only call site.
    *
@@ -121,13 +137,14 @@ public final class GoFeatureFlags {
    * backend targets the account email. This flag targets the account email — the key the backend
    * targets on — and has no frontend end at all.
    *
-   * <p><b>It gates the link, not the portal.</b> The {@code /portal/:token} route, the three
-   * {@code /sws/portal/*} endpoints, the {@code etgo_portal_access} table and the revoke action all
-   * ship unconditionally — the same pattern {@code docs/feature-flags.md} already documents as
-   * correct for {@code /upgrade}, where the route is registered unconditionally and only the menu
-   * entry is gated, "because hiding the route would imply the flag was protecting something, which
-   * it is not". What protects the endpoints is the token. Revocation in particular must keep working
-   * whatever this flag says: it is the only kill switch for a link already out.
+   * <p><b>It gates the link, not the portal.</b> The {@code /portal/:token} route, the
+   * {@code /sws/portal/*} endpoints and the {@code etgo_portal_link} table ship unconditionally —
+   * the same pattern {@code docs/feature-flags.md} already documents as correct for
+   * {@code /upgrade}, where the route is registered unconditionally and only the menu entry is
+   * gated, "because hiding the route would imply the flag was protecting something, which it is
+   * not". What protects the endpoints is the token. Since ETP-6209 it gates the link of every
+   * sales document email (quotation, order, shipment, invoice), each link lives 48 hours, and the
+   * renewal of an expired link is not gated: it only replaces a link this flag already let out.
    */
   public static final String FLAG_BP_PORTAL_LINK = "bp-portal-link";
 
@@ -142,28 +159,462 @@ public final class GoFeatureFlags {
   public static final String FLAG_ONBOARDING_TENANT_POOL = "onboarding-tenant-pool";
 
   /**
-   * ETP-5640 — kill switch for the stateless MCP era (spec 2026-07-28). <b>Inverted on
-   * purpose:</b> {@code true} turns the modern era <em>off</em> and {@code /sws/mcp} answers
-   * exactly as before it existed — {@code server/discover} gets {@code -32601}, per-request
-   * {@code _meta} is ignored and every request is served under the {@code initialize}-based era.
-   * Unset or {@code false} is the normal state: the server is dual-era.
+   * ETP-5047 — the kill switch of commercial environment-access enforcement: the HTTP 402 that
+   * NEO (every scheme), the {@code NEO_DATA} surfaces (favorites, fiscal test mode, report
+   * selectors, OAuth2 API keys), MCP, the {@code /sws/go} tenant-session endpoints and the legacy
+   * {@code GET /sws/go/login?userId=} answer once a demo trial has expired or a subscription's
+   * payment grace has elapsed. The survey configuration ({@code NEO_AUXILIARY}) is not gated, and
+   * {@code POST /sws/go/session/environment} reports the decision without refusing; the complete
+   * list lives on {@code EnvironmentAccessGuard}.
    *
-   * <p>The inversion follows from this class's failure behaviour: every flag resolves to
-   * {@code false} when it is missing, when ConfigCat is unreachable or when evaluation fails. A
-   * flag that <em>enabled</em> the modern era would switch it off on any control-plane hiccup;
-   * this one leaves the default in place and only a deliberate {@code true} rolls back — live
-   * within one ConfigCat poll where {@value #CONFIGCAT_SDK_KEY_PROPERTY} is set; without an SDK
-   * key the value comes from {@code etendo.go.flags.mcp-modern-era-disabled} and needs a restart.
+   * <p><b>Phrased as an OFF switch on purpose, because every failure of this class resolves to
+   * {@code false}.</b> Enforcement is live from deploy and stays live when the flag is not
+   * configured, when ConfigCat is unreachable, when the SDK key is wrong or when evaluation
+   * throws: all of those read "not switched off". Only a value that resolves to {@code true}
+   * disables the refusal: on ConfigCat the boolean setting served as {@code true}; locally
+   * ({@link PropertiesFeatureProvider}) {@code true}, {@code Y}, {@code yes} or {@code 1}, case
+   * insensitive and trimmed. {@code false}/{@code N}/{@code no}/{@code 0} keep enforcing, and any
+   * other value is a {@code PARSE_ERROR} that keeps enforcing too. A positively phrased
+   * "enforcement enabled" flag would do the opposite — a missing key would silently open every
+   * blocked tenant — so do not "fix" the polarity.
    *
-   * <p><b>Environment level only — never target it per account.</b> MCP clients cache the era per
-   * origin, and one origin serves every tenant, so a per-account answer would hand one cached
-   * decision to callers the flag treats differently. It is evaluated with an empty context.
+   * <p><b>What {@code true} does.</b> The access decision is still computed and logged at INFO
+   * (entry point, tenant, decision) instead of being refused, so an operator can see who would
+   * have been blocked. It is meant for an incident — a wrong status after a Stripe outage, a bad
+   * deploy — not as a way to grant a tenant free access.
    *
-   * <p><b>Backend-only.</b> Nothing in the browser reads it; never add it to the web client's
-   * {@code flag-keys.js}. Its only caller is {@code McpRequestEra}. Retire it (keeping the modern
-   * path) once the modern era is stable in production.
+   * <p><b>Targeting.</b> Evaluated with an account-less context carrying the tenant as
+   * {@link FeatureFlagContext#ATTRIBUTE_CLIENT_ID}, so a ConfigCat rule can switch enforcement off
+   * for one tenant ({@code clientId}) or for everyone. Locally it is a plain boolean,
+   * {@code etendo.go.flags.environment-access-enforcement-off} /
+   * {@code ETGO_FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF}.
+   *
+   * <p><b>Backend-only.</b> The browser follows the 402 it is given and needs no key of its own —
+   * same reasoning as {@link #FLAG_BP_PORTAL_LINK}; never add it to {@code flag-keys.js}. Its only
+   * caller is {@code EnvironmentAccessEnforcementFlag}.
    */
-  public static final String FLAG_MCP_MODERN_ERA_DISABLED = "mcp-modern-era-disabled";
+  public static final String FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF =
+      "environment-access-enforcement-off";
+
+  /**
+   * ETP-5676 — kill switch for the per-batch redundant-callout skip. <b>Inverted on purpose:</b>
+   * every flag resolves to {@code false} when it is missing or evaluation fails, so unset or
+   * {@code false} must be the normal state, in which a batch sent with
+   * {@code _skipRedundantCallouts: true} may skip a
+   * create-cascade callout whose outputs an earlier operation of the same batch proved discarded.
+   * {@code true} turns the skip off for every batch, whatever the request asks, so each callout
+   * runs as on a batch without the option. Live within one ConfigCat poll where
+   * {@value #CONFIGCAT_SDK_KEY_PROPERTY} is set; otherwise read from
+   * {@code etendo.go.flags.batch-callout-skip-disabled} and needs a restart.
+   *
+   * <p><b>Environment level and backend-only.</b> Evaluated with an empty context, once per batch,
+   * by {@code NeoBatchScope}, its only caller; nothing in the browser reads it. Retire it (keeping
+   * the skip) once the skip has run in production without a wrong default.
+   */
+  public static final String FLAG_BATCH_CALLOUT_SKIP_DISABLED = "batch-callout-skip-disabled";
+
+  /**
+   * ETP-5791 — contact types driven by the contact category. On, a contact category
+   * ({@code C_BP_Group}) must declare Customer and/or Vendor/Creditor, a new contact inherits
+   * those types from its category unless the request sends them explicitly, a contact cannot be
+   * saved with no type, moving a contact to another category re-inherits both types, and a new
+   * tenant gets "Cliente/Proveedor" as its default contact category (decided when the tenant is
+   * handed to the user, pool tenants included). Off (the default), the customizations skip those
+   * rules, every write behaves as before the ticket and new tenants keep "Cliente" as default.
+   *
+   * <p><b>It gates behaviour, not schema.</b> The {@code EM_Etgo_Iscustomer} /
+   * {@code EM_Etgo_Isvendor} columns, their AD metadata, the {@code ETGO_SF_FIELD} rows and the
+   * reference/sample data ship unconditionally; with the flag off nothing enforces or reads them.
+   *
+   * <p><b>Per account, read on both ends.</b> The backend evaluates it only through
+   * {@code ContactTypeRules#isEnabled()} — targeted at the {@code ETGO_ACCOUNT} email of the user
+   * making the request, plus {@value FeatureFlagContext#ATTRIBUTE_CLIENT_ID} — and the onboarding's
+   * {@code OnboardingDefaultContactCategoryService} through {@code ContactTypeRules#isEnabled(String,
+   * String)}, targeted at the account the tenant is handed to (the hand-over runs as System). The
+   * web client reads it too ({@code CONTACT_CATEGORY_TYPE} in {@code flag-keys.js}) and publishes
+   * the same account email as its {@code email} attribute, so a targeting rule must be written on
+   * the email for both ends to agree. Per-account targeting needs a hosted arm (Datadog, or
+   * ConfigCat while it is the fallback); locally {@code etendo.go.flags.contact-category-type} /
+   * {@code ETGO_FLAG_CONTACT_CATEGORY_TYPE} stays a plain per-environment boolean.
+   */
+  public static final String FLAG_CONTACT_CATEGORY_TYPE = "contact-category-type";
+
+  /**
+   * ETP-5048 — whether the billing reconciliation is scheduled. Strictly off by default (and off
+   * on every failure of this class): while it is off {@code BillingReconciliationScheduleStartup}
+   * plants no process request, so turning it on takes effect at the next restart. The process also
+   * checks it on every scheduled run (a process request with timing {@code S}), whoever created
+   * the request, so turning it off stops all scheduled work without a restart: a scheduled run
+   * with the flag off does nothing, ends as ERROR in Process Monitor and raises one internal alert
+   * per UTC day. A run an operator starts from the Classic menu, and a run fired as part of a
+   * Process Group (it has no process-request id of its own), is not gated. Environment level,
+   * evaluated with an empty context;
+   * locally {@code etendo.go.flags.billing-reconciliation-schedule} /
+   * {@code ETGO_FLAG_BILLING_RECONCILIATION_SCHEDULE}. Backend-only. Its callers are
+   * {@code BillingReconciliationScheduleStartup} and
+   * {@code BillingReconciliationProcess}.
+   */
+  public static final String FLAG_BILLING_RECONCILIATION_SCHEDULE =
+      "billing-reconciliation-schedule";
+
+  /**
+   * ETP-5051 — whether the usage aggregation is scheduled ({@code open-and-notable-topics.md}
+   * §5.15). The same shape as {@link #FLAG_BILLING_RECONCILIATION_SCHEDULE}: strictly off by
+   * default (and off on every failure of this class); while it is off
+   * {@code UsageAggregationScheduleStartup} plants no process request, so turning it on takes effect
+   * at the next restart. The process checks it on every scheduled run (a process request with
+   * timing {@code S}), whoever created the request, so turning it off stops all scheduled work
+   * without a restart: a scheduled run with the flag off does nothing and ends as ERROR in Process
+   * Monitor. A run started from the Classic menu or once from a Process Request is not gated.
+   * Environment level, evaluated with an empty context; locally
+   * {@code etendo.go.flags.usage-aggregation-schedule} /
+   * {@code ETGO_FLAG_USAGE_AGGREGATION_SCHEDULE}. Backend-only. Its callers are
+   * {@code UsageAggregationScheduleStartup} and {@code UsageAggregationProcess}.
+   */
+  public static final String FLAG_USAGE_AGGREGATION_SCHEDULE = "usage-aggregation-schedule";
+
+  /**
+   * ETP-5806 — whether the structured address fields (Street/Number/Building Name) are visible,
+   * writable and validated across the 4 address popups (Contacts, Warehouse, Business Partner
+   * location, onboarding's Company step), MCP, and the onboarding mandatory-address check.
+   * Relaunch flag for a feature built, reviewed and QA'd once already, then reverted at product's
+   * request before it shipped (TTL 2026-11-15 — by then the feature must be live, or this flag is
+   * reclassified as a permanent toggle).
+   *
+   * <p><b>Positive polarity, not inverted</b> — unlike
+   * {@link #FLAG_BATCH_CALLOUT_SKIP_DISABLED}. {@code true} = feature visible/active; the default
+   * ({@code false}, every failure of this class) is "hidden", which is the required pre-launch
+   * state.
+   *
+   * <p><b>Both ends evaluate it, deliberately against the ETP-4966 "one flag, one evaluator"
+   * default</b> — because it must also hide <em>data</em> (3 fields), not just a UI entry point,
+   * the backend's answer is the single source of truth and the frontend never evaluates the flag
+   * itself: it reads {@code capabilities.structuredAddressForSepa} off {@code SFWindowAccessMap}'s
+   * response (populated here via {@code isEnabled(FLAG_STRUCTURED_ADDRESS_FOR_SEPA, ...)}) and the
+   * onboarding session bootstrap, and never imports a flag key of its own. See
+   * {@code docs/neo-headless.md} §8c and the ETP-5806 plan for the full architecture.
+   *
+   * <p><b>Per-account targeting, staged rollout (ETP-5806 follow-up).</b> <b>Every</b> call site
+   * evaluates it against {@link FeatureFlagContext#forAccount(String)} with a real
+   * {@code ETGO_ACCOUNT} email, never {@code null}, mirroring {@link #FLAG_BP_PORTAL_LINK}'s
+   * pattern. This lets a Datadog targeting rule (e.g. "email is one of [...]") stage the rollout —
+   * localization team first, then the rest of Etendo, then everyone — instead of switching on for
+   * every tenant at once. With no targeting rule configured the answer is still the plain
+   * per-environment boolean default, so the TTL remains a hard global deadline regardless of how
+   * the rollout is staged.
+   * Locally {@code etendo.go.flags.structured-address-for-sepa} / {@code ETGO_FLAG_STRUCTURED_ADDRESS_FOR_SEPA}.
+   * Must also be created as a boolean setting in the ConfigCat dashboard before it can be toggled
+   * in any environment with an SDK key configured — an undeclared ConfigCat setting resolves to
+   * this class's code default ({@code false}) regardless of local configuration.
+   *
+   * <p><b>Where each call site gets the email.</b> Two shapes, because the account is knowable in
+   * two different ways and resolving it implicitly would be wrong for the second:
+   * <ul>
+   *   <li><b>Authenticated request</b> — {@code GoAccountResolver#currentAccountEmail()} at
+   *       the call site: {@code SFWindowAccessMap} (capability),
+   *       {@code ContactsLocationAddressHandler}/{@code WarehouseLocationHandler}/
+   *       {@code BpLocationHandler} (NEO read/write gating),
+   *       {@code AddressVirtualSelectorPolicy}/{@code McpSchemaFieldBuilder} (MCP schema gating).
+   *       Resolved once per request and threaded through the handler's own helpers, never
+   *       re-resolved per check. Where the call site later switches to admin mode, the email is
+   *       resolved <em>before</em> that switch (the {@code SFWindowAccessMap} ordering trap).</li>
+   *   <li><b>Onboarding</b> — the account is already in hand and provisioning runs under an admin
+   *       execution context with no caller identity to recover, so it is passed down explicitly:
+   *       {@code EtendoGoJwtServlet#buildSessionCapabilities} and the two
+   *       {@code validateStructuredAddress*} checks take it as a parameter, and it rides
+   *       {@code OrgInfoInput} to
+   *       {@code OnboardingOrgInfoService#createLocation}, which persists the fields.</li>
+   * </ul>
+   * {@code StructuredAddressComposer#isEnabled(String)} is the one evaluator they all share and
+   * it has <b>no account-less overload</b>, by design: validation, persistence and MCP-schema
+   * exposure therefore resolve for the same account the capability signal did, so a targeted
+   * account can never see the fields in the UI and have the backend silently drop what it fills
+   * in (the gap this follow-up closed).
+   */
+  public static final String FLAG_STRUCTURED_ADDRESS_FOR_SEPA = "structured-address-for-sepa";
+
+  /**
+   * ETP-5716 — whether Modelo 390 (the annual VAT summary) is available in the Fiscal Models
+   * catalog. Positive polarity: {@code true} = available; the default ({@code false}, and every
+   * failure of this class) hides it. TTL 2027-01-01.
+   *
+   * <p><b>Backend-only, read through one gate.</b> Only {@code FiscalModel390Flag} evaluates it,
+   * and only {@code NeoFiscalModelsCatalogService} calls that gate: off, the catalog answer drops
+   * model {@code 390} and lists it under {@code _unavailable}, and a catalog save can neither
+   * switch it on nor erase the value stored before the flag was turned off. Every SPA surface
+   * (catalog drawer, declarations list, new declaration, the Organization window's Modelo 390
+   * section) reacts to that answer; nothing in the browser reads this key, so never add it to
+   * the web client's {@code flag-keys.js}.
+   *
+   * <p><b>A visual gate, not authorization.</b> The {@code /fiscal390/*} and
+   * legal-representative endpoints keep answering whatever the flag says; they stay protected
+   * by the role's window access.
+   *
+   * <p><b>Targeted per user and per tenant</b> on the hosted arms: the context carries the
+   * authenticated account email (targeting key, {@code Email} and lowercase {@code email}) and
+   * {@code clientId}; with no resolvable account, {@code clientId} only. A Datadog rule matches the
+   * lowercase {@code email} attribute against a lowercase value. The local arm is a plain
+   * per-environment boolean: {@code etendo.go.flags.fiscal-model-390} /
+   * {@code ETGO_FLAG_FISCAL_MODEL_390}.
+   */
+  public static final String FLAG_FISCAL_MODEL_390 = "fiscal-model-390";
+
+  /**
+   * ETP-6047 (epic ETP-6046, "Invoice Inbox") — gates the <b>behaviour</b> of the incoming-invoice
+   * inbox, never its schema. Positive polarity: {@code true} = the inbox is enabled. Strictly off
+   * by default: an unconfigured flag, an unreachable control plane and any evaluation error all
+   * read as {@code false}.
+   *
+   * <p><b>What it gates.</b> The upload endpoint of the inbox must refuse the request when the flag
+   * is off, <em>before</em> any OCR work is enqueued. The {@code ETGO_INCOMING_DOCUMENT} table and
+   * the {@code Invoice Inbox} window ship unconditionally: the flag gates behaviour, not schema.
+   *
+   * <p><b>One reader.</b> Only {@code InvoiceInboxFlag} reads this key. It is evaluated at
+   * <b>request entry</b>, where the request user is the account owner. The asynchronous OCR worker
+   * has no {@code OBContext} user, so it must never re-evaluate the flag: a targeted user would
+   * look "off" there. Off-request callers use {@code InvoiceInboxFlag.isEnabled(email, clientId)}
+   * with the values captured at request entry.
+   *
+   * <p><b>Targeted per account</b> on the hosted arms: the context carries the authenticated
+   * account email (targeting key, {@code Email} and lowercase {@code email}) and {@code clientId};
+   * with no resolvable account, {@code clientId} only. A Datadog rule must be written on the
+   * lowercase {@code email} attribute alone, matched against a lowercase value. The local arm is a
+   * plain per-environment boolean: {@code etendo.go.flags.invoice-inbox} /
+   * {@code ETGO_FLAG_INVOICE_INBOX}.
+   *
+   * <p><b>Backend-only for now.</b> The web client has no key for it; story ETP-6049 adds one when
+   * the inbox gets a UI. TTL 2027-01-31, provisional until confirmed with product.
+   */
+  public static final String FLAG_INVOICE_INBOX = "invoice-inbox";
+
+  /**
+   * ETP-5889 — whether the Product window's "Movements" tab (the history of stock movements of a
+   * product) is switched on for an account. Gates behaviour only: the two stored computed columns of
+   * {@code M_Transaction} ({@code EM_Etgo_Warehouse_ID}, {@code EM_Etgo_Doc_Kind}), their triggers, the
+   * AD metadata and the NEO configuration ship unconditionally, like the columns of
+   * {@link #FLAG_CONTACT_CATEGORY_TYPE}.
+   *
+   * <p>Backend-only; never add it to {@code flag-keys.js}. The frontend reads
+   * {@code capabilities.productMovements} off {@code SFWindowAccessMap}'s response and never evaluates the
+   * flag itself: the tab hides, requests nothing and emits no telemetry while it is false. Off, the
+   * {@code ProductTransactionsHandler} also skips the extra work it does for that tab (the resulting
+   * stock of each movement and the exact total), which would otherwise run on every request the side
+   * panel already makes.
+   *
+   * <p><b>Evaluated per account</b>, with the account email of the session user as targeting key (same
+   * resolution as {@link #FLAG_BP_PORTAL_LINK}, in {@code ProductMovementsPolicy}): a targeting rule on the
+   * hosted control plane (Datadog Feature Flags, ConfigCat as the fallback) names the accounts. Positive
+   * polarity: {@code true} = the tab is on; the default ({@code false}, and every failure to resolve the
+   * account) is "hidden", which is the required pre-launch state. Locally
+   * {@code etendo.go.flags.product-movements-tab} / {@code ETGO_FLAG_PRODUCT_MOVEMENTS_TAB}, a plain boolean
+   * for everyone. Must also be created as a boolean setting on the hosted control plane before an account
+   * can be targeted: an undeclared setting resolves to this class's code default.
+   *
+   * <p>Callers: {@code ProductMovementsPolicy} (the only evaluator), used by {@code SFWindowAccessMap}
+   * (capability) and {@code ProductTransactionsHandler} (data).
+   */
+  public static final String FLAG_PRODUCT_MOVEMENTS_TAB = "product-movements-tab";
+
+  /**
+   * Epic ETP-3504 (11-26) — <b>unified help and support</b>: the Copilot (AI BFF) is the one help and
+   * support window. It answers support questions through ValerIA (the BFF's {@code consult_support}
+   * tool, one support case per Copilot chat, handed to the person once one takes it), "Ayuda y
+   * soporte" opens it, the floating support and page-help bubbles go away, and a closed case shows
+   * its satisfaction survey inside the chat. It also turns on the app context sent with each support
+   * message (screen, last actions, failed calls with their request id) and, through the ADK session
+   * state, ValerIA's own diagnostics (server log, GitHub, known errors).
+   *
+   * <p><b>Backend-only.</b> Evaluated per account here and published as
+   * {@code capabilities.unifiedSupportCopilot} by {@code SFWindowAccessMap} (the browser reads it,
+   * never evaluates the flag) and by {@code GET /sws/support/capabilities} (read by the AI BFF with
+   * the user's own credential, so the BFF never trusts the browser either). Off (the default and
+   * every failure), everything behaves as before. Locally {@code etendo.go.flags.unified-support-copilot}
+   * / {@code ETGO_FLAG_UNIFIED_SUPPORT_COPILOT}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_UNIFIED_SUPPORT_COPILOT = "unified-support-copilot";
+  /**
+   * Epic ETP-3504 (11-30) — <b>native support in the Copilot</b>: the Copilot (AI BFF) answers
+   * support itself, without ValerIA — the manual, the escalation to a person (the case lives in the
+   * core) and the diagnostics. Only meaningful when {@link #FLAG_UNIFIED_SUPPORT_COPILOT} is on: it
+   * is the second step of the same unified help, so with the unified flag off this one reads off
+   * too. Off (the default and every failure), the Copilot keeps consulting ValerIA as before.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code capabilities.copilotNativeSupport} by {@code GET /sws/support/capabilities} (read by the
+   * AI BFF with the user's own credential, so the BFF never trusts the browser). Locally
+   * {@code etendo.go.flags.copilot-native-support} / {@code ETGO_FLAG_COPILOT_NATIVE_SUPPORT}.
+   * TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_COPILOT_NATIVE_SUPPORT = "copilot-native-support";
+  /**
+   * Epic ETP-3504 (11-26) — ValerIA opens the EGS ticket <b>only when a person is needed</b>
+   * (the user asks for one, accepts the offer, or a system failure escalates directly); what she
+   * answers on her own stays a conversation without ticket. Off: a ticket on the first answered
+   * turn of every conversation, as before.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account when the support conversation is created and
+   * handed to ValerIA in the ADK session state ({@code flags}); ValerIA has no flag client of her
+   * own. Locally {@code etendo.go.flags.support-ticket-on-escalation-only}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY = "support-ticket-on-escalation-only";
+  /**
+   * Epic ETP-3504 (11-26) — on a <b>system failure</b> (an error the user cannot fix, not one of
+   * Etendo's own {@code @Code@} validations nor a known error) ValerIA escalates directly without
+   * asking and answers discreetly (no technical detail, cause or severity). Off: she offers to
+   * escalate, as before.
+   *
+   * <p><b>Backend-only.</b> Same channel as {@link #FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY}.
+   * Locally {@code etendo.go.flags.support-direct-escalation}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_DIRECT_ESCALATION = "support-direct-escalation";
+  /**
+   * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
+   * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
+   * reverses it (same amount, opposite sign). Positive polarity: {@code true} = suggestions on;
+   * the default and every failure read {@code false}.
+   *
+   * <p><b>What it gates.</b> The bounce pairs in the {@code autoMatch} answer (and the {@code bounce}
+   * state and pair annotations of {@code pendingLines}), the {@code discardPair} and
+   * {@code restorePair} actions, the {@code bouncePair} groups of {@code applySuggestions}, and
+   * whether discarded lines are honoured at all (their exclusion, the {@code LINE_DISCARDED}
+   * refusal, {@code counts.discarded}, {@code status=discarded}, the {@code discarded} marker and
+   * {@code discardedCount}). With the flag off Etendo behaves as before ETP-5581 and the undo path
+   * of a discarded line is Classic's PSD2 Restore button. <b>Not gated:</b> the stored counters
+   * computed in SQL or in persistence events ({@code EM_ETGO_Pending_Count},
+   * {@code EM_ETGO_Discarded_Count}, {@code EM_ETGO_Status}).
+   *
+   * <p><b>One reader.</b> Only {@code BankBounceSuggestionsFlag} reads this key, evaluated per
+   * request and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the
+   * request user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed
+   * lookup reads off. Locally {@code etendo.go.flags.bank-bounce-suggestions} /
+   * {@code ETGO_FLAG_BANK_BOUNCE_SUGGESTIONS}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the web client renders only what
+   * the answers carry. TTL 2026-12-31 (placeholder).
+   */
+  public static final String FLAG_BANK_BOUNCE_SUGGESTIONS = "bank-bounce-suggestions";
+
+  /**
+   * ETP-6148 (epic ETP-3504, "SEPA remittances") — gates the <b>behaviour</b> of SEPA remittances,
+   * never their schema. Positive polarity: {@code true} = remittances are enabled. Strictly off by
+   * default: an unconfigured flag, an unreachable control plane and any evaluation error all read
+   * as {@code false}.
+   *
+   * <p><b>What it gates.</b> The remittance provisioning of a new Bank financial account — on,
+   * a Bank account created through NEO (REST, batch, MCP), the bank-connection flow or the
+   * onboarding sample data gets the two SEPA remittance payment methods, provisioning the client
+   * on first use; off, it is created as before; existing accounts are never revisited — the default
+   * SEPA mandate of a customer — off, its keys are dropped from the write body; and the
+   * {@code remittance} spec (header and lines) — off, 403 {@code feature_disabled}. <b>Not
+   * gated:</b> the messages, and the DAL observer that keeps remittance methods on Bank accounts —
+   * an observer cannot read a per-account flag, and remittance data only exists where the flag was
+   * on. The
+   * remittance status is not this module's: it is {@code REM_REMITTANCE.REMITTANCE_STATUS}, owned
+   * and maintained by {@code org.openbravo.module.remittance} (added by ETP-6148).
+   *
+   * <p><b>One reader.</b> Only {@code SepaRemittancesFlag} reads this key, evaluated per request
+   * and never cached. <b>Targeted per account</b>: the context carries the {@code ETGO_ACCOUNT}
+   * email of the request user (targeting key, {@code Email} and lowercase {@code email}) and
+   * {@code clientId}; a Datadog rule must be written on the lowercase {@code email} attribute alone.
+   * Locally {@code etendo.go.flags.sepa-remittances} / {@code ETGO_FLAG_SEPA_REMITTANCES}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.sepaRemittances} off {@code SFWindowAccessMap} and never evaluates the flag.
+   * TTL 2027-03-31 (provisional, to confirm with product).
+   */
+  public static final String FLAG_SEPA_REMITTANCES = "sepa-remittances";
+
+  /**
+   * ETP-6284 — purchase invoice <b>imports with DUA</b> for SII. Positive polarity: {@code true} =
+   * enabled. Strictly off by default: an unconfigured flag, an unreachable control plane and any
+   * evaluation error all read as {@code false}.
+   *
+   * <p><b>What it gates.</b> The writes (POST/PUT/PATCH/DELETE) on the purchase-invoice {@code tax}
+   * entity and the {@code siiDeferredVat} header action — off, 403 {@code feature_disabled} on
+   * every channel (REST single, batch, MCP). <b>Not gated:</b> the reads of the tax entity, the
+   * header DUA fields (Classic columns), {@code hasManualTaxLines} and {@code aeatsiiFacturaIds}.
+   *
+   * <p><b>One reader.</b> Only {@code SiiImportDuaFlag} reads this key, evaluated per request and
+   * never cached. <b>Targeted per account</b>: the context carries the {@code ETGO_ACCOUNT} email
+   * of the request user (targeting key, {@code Email} and lowercase {@code email}) and
+   * {@code clientId}; a Datadog rule must be written on the lowercase {@code email} attribute alone.
+   * Locally {@code etendo.go.flags.sii-import-dua} / {@code ETGO_FLAG_SII_IMPORT_DUA}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.siiImportDua} off {@code SFWindowAccessMap} and never evaluates the flag.
+   * TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_SII_IMPORT_DUA = "sii-import-dua";
+
+  /**
+   * ETP-6151 — the <b>PSD2 statement import settings</b> of bank-connected financial accounts.
+   * Positive polarity: {@code true} = the new behaviour; the default and every failure read
+   * {@code false}, which is the behaviour before ETP-6151.
+   *
+   * <p><b>What it gates.</b> {@code link} / {@code createAndLink} requiring, validating and storing
+   * {@code importFromDate} and {@code statementGrouping} (and clearing a stale import-to date);
+   * {@code import-settings} requiring an import-from date and a valid grouping and answering a
+   * malformed date with 400; the {@code PUT}/{@code PATCH} of a financial account validating the
+   * PSD2 import keys; {@code accounts} answering {@code maxFetchInterval}; and deleting a statement
+   * of a bank-connected account (processed ones are reactivated and deleted instead of answering
+   * the 409 {@code Statements from a bank-connected account cannot be deleted.}). With the flag
+   * off every one of them answers as before ETP-6151.
+   *
+   * <p><b>One reader.</b> Only {@code Psd2ImportSettingsFlag} reads this key, evaluated per request
+   * and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the request
+   * user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed lookup
+   * reads off. Locally {@code etendo.go.flags.psd2-statement-import-settings} /
+   * {@code ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS}.
+   *
+   * <p><b>Also evaluated by the SPA</b> (same key, same account email as targeting key), which
+   * shows the import-settings fields and the delete affordance only when it reads on. TTL
+   * 2026-12-31 (placeholder).
+   */
+  public static final String FLAG_PSD2_STATEMENT_IMPORT_SETTINGS =
+      "psd2-statement-import-settings";
+
+  /**
+   * ETP-6236 — whether the MCP offers {@code etendo_routine}: several tool calls in one call, and
+   * personal, versioned routines saved to run them again. <b>Positive polarity, off by default</b>:
+   * unset, unreachable or not a boolean reads {@code false}, and the tool is neither listed in
+   * {@code tools/list} nor routed (a call by name answers {@code tool_disabled}). Saved routines
+   * and executions stay in their tables while it is off.
+   *
+   * <p><b>Per account</b> on a hosted arm (Datadog or ConfigCat), evaluated for the
+   * {@code ETGO_ACCOUNT} email of the request user; locally {@code etendo.go.flags.mcp-routines} /
+   * {@code ETGO_FLAG_MCP_ROUTINES} is a plain per-environment boolean. Its only evaluator is
+   * {@code McpRoutinesFlag}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. TTL 2026-12-01.
+   */
+  public static final String FLAG_MCP_ROUTINES = "mcp-routines";
+
+  /**
+   * ETP-6365 — the redesigned <b>Currency Conversion</b> window: manual conversion rates written
+   * through the {@code conversion-rates} actions. Positive polarity: {@code true} = the new
+   * behaviour; the default and every failure read {@code false}, which is the window as it was
+   * before ETP-6365 (read-only).
+   *
+   * <p><b>What it gates.</b> On the {@code conversion-rates/conversionRate} customization
+   * ({@code ConversionRateHandler}): the write actions {@code createManualCurrency},
+   * {@code createManualRate} and {@code updateManualRate} (each writes the rate and its inverse),
+   * their dry run {@code previewManualRate}, the {@code DELETE} of a rate and any generic create or
+   * update — off, 403 {@code feature_disabled} ({@code ETGO_CurrencyConversionV2Disabled}) on
+   * every channel (REST single, batch, MCP), and the customization stops declaring those actions
+   * to the MCP. <b>Not gated:</b> the reads, {@code serverClock}, {@code currentRates},
+   * {@code manualCurrencyOptions} and the {@code etgoRateStatus} column.
+   *
+   * <p><b>One reader.</b> Only {@code CurrencyConversionV2Flag} reads this key, evaluated per
+   * request and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the
+   * request user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed
+   * lookup reads off. Locally {@code etendo.go.flags.currency-conversion-v2} /
+   * {@code ETGO_FLAG_CURRENCY_CONVERSION_V2}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.currencyConversionV2} off {@code SFWindowAccessMap} and never evaluates
+   * the flag. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_CURRENCY_CONVERSION_V2 = "currency-conversion-v2";
 
   /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset
@@ -173,6 +624,39 @@ public final class GoFeatureFlags {
 
   /** Environment-variable spelling of {@value #CONFIGCAT_SDK_KEY_PROPERTY}. */
   static final String CONFIGCAT_SDK_KEY_ENV = "ETGO_CONFIGCAT_SDK_KEY";
+
+  /**
+   * Turns the Datadog arm on (ETP-5751). Deliberately the <em>same</em> switch {@code dd-java-agent}
+   * reads to start its feature-flag subsystem, so there is one knob to set, not two that can
+   * disagree: with it on and no agent loaded, the arm is skipped and the next one is tried.
+   */
+  static final String DATADOG_FLAGS_ENABLED_PROPERTY = "dd.feature.flags.enabled";
+
+  /** Environment-variable spelling of {@value #DATADOG_FLAGS_ENABLED_PROPERTY}. */
+  static final String DATADOG_FLAGS_ENABLED_ENV = "DD_FEATURE_FLAGS_ENABLED";
+
+  /**
+   * A class that only {@code dd-java-agent} puts on the bootstrap class path. {@code dd-openfeature}
+   * resolves it lazily inside {@link Provider#initialize}, so it is the exact dependency whose
+   * absence would make the Datadog arm fail — probing it first lets an agent-less JVM (dev, CI, e2e)
+   * fall through to the next arm instead of resolving every flag false. It is not shipped by any
+   * public jar ({@code dd-trace-api} included), so its presence means the agent is loaded.
+   */
+  static final String DATADOG_AGENT_PROBE_CLASS =
+      "datadog.trace.api.featureflag.FeatureFlaggingGateway";
+
+  /**
+   * Upper bound on how long installing the Datadog provider waits for its first configuration (its
+   * own default is 30 s). Same reasoning as {@link #CONFIGCAT_MAX_INIT_WAIT_SECONDS}; past it the
+   * provider stays installed and turns ready by itself when the configuration arrives — see
+   * {@link #install()}.
+   */
+  private static final int DATADOG_MAX_INIT_WAIT_SECONDS = 5;
+
+  /** The control planes {@link #createProvider()} can select, in priority order. */
+  enum ProviderKind {
+    DATADOG, CONFIGCAT, PROPERTIES
+  }
 
   /** How often ConfigCat re-polls its configuration in the background. */
   private static final int CONFIGCAT_POLL_SECONDS = 60;
@@ -196,6 +680,19 @@ public final class GoFeatureFlags {
 
   private static volatile Client openFeatureClient;
   private static volatile boolean initializationAttempted;
+
+  /**
+   * Builds the provider {@link #install()} binds. Always {@link #createProvider()} in production;
+   * a test seam only, so the install failure paths can be driven with a provider that fails on
+   * purpose.
+   */
+  static Supplier<FeatureProvider> providerFactory = GoFeatureFlags::createProvider;
+
+  /**
+   * Answers whether {@code dd-java-agent} is loaded. Always {@link #isDatadogAgentLoaded()} in
+   * production; a test seam only, since no test JVM runs with the agent.
+   */
+  static BooleanSupplier datadogAgentProbe = GoFeatureFlags::isDatadogAgentLoaded;
 
   private GoFeatureFlags() {
   }
@@ -247,44 +744,96 @@ public final class GoFeatureFlags {
   /**
    * Builds the provider backing flag evaluation.
    *
-   * <p><strong>This is the swap point for the control plane, and it now has two arms.</strong>
-   * With {@value #CONFIGCAT_SDK_KEY_PROPERTY} set, flags come from ConfigCat — hosted, so a flag
-   * can be flipped without a restart, with per-account targeting rules evaluated remotely. With it
-   * unset, {@link PropertiesFeatureProvider} resolves flags from local configuration. That fallback
-   * is deliberate, not a leftover: dev boxes, CI and e2e stay deterministic and independent of any
-   * shared remote project. It is a plain per-environment boolean — per-account targeting exists
-   * only on the ConfigCat arm, on purpose (see this class's javadoc).
+   * <p><strong>This is the swap point for the control plane, and it has three arms</strong>, chosen
+   * by {@link #selectProvider(boolean, boolean, String)}: Datadog when it is switched on and the
+   * agent is loaded, else ConfigCat when an SDK key is set, else {@link PropertiesFeatureProvider}.
+   * The local fallback is deliberate, not a leftover: dev boxes, CI and e2e stay deterministic and
+   * independent of any shared remote project. It is a plain per-environment boolean — per-account
+   * targeting exists only on the hosted arms, on purpose (see this class's javadoc).
    *
-   * <p><strong>An absent, blank or wrong SDK key must mean "flag off", never "flag on".</strong> A
-   * blank key takes the local arm, where an unconfigured flag is {@code false}. A wrong key makes
-   * ConfigCat's initialization fail, {@link #install()} catch it, and every flag resolve to its
-   * {@code false} code default. Both roads lead to off. This is the ETP-4966 shape and it is the
-   * one behaviour here that must never be "improved" into a fallback that allows.
+   * <p><strong>A missing prerequisite skips an arm; a broken arm turns every flag off.</strong>
+   * Datadog switched on without the agent, or a blank SDK key, simply moves on to the next arm —
+   * that is configuration absent, not configuration wrong. But once a hosted arm is selected, a
+   * failure to initialize it (a wrong ConfigCat key, a Datadog provider that cannot start) makes
+   * {@link #install()} catch it and every flag resolve to its {@code false} code default; it never
+   * falls through to a lower arm whose local value might say {@code true}. This is the ETP-4966
+   * shape and it is the one behaviour here that must never be "improved" into a fallback that
+   * allows.
    *
-   * <p>Initialization is bounded: {@link PollingModes#autoPoll(int, int)} caps how long the first
-   * evaluation may wait on the network at {@value #CONFIGCAT_MAX_INIT_WAIT_SECONDS} seconds, after
-   * which the client answers from its own in-memory snapshot while background polling continues.
-   * Nothing here caches by hand — that is the SDK's job, and duplicating it would add a second
-   * staleness window nobody is watching.
+   * <p>Initialization is bounded on both hosted arms: {@link PollingModes#autoPoll(int, int)} caps
+   * ConfigCat's first fetch at {@value #CONFIGCAT_MAX_INIT_WAIT_SECONDS} seconds and
+   * {@link Provider.Options#initTimeout(long, TimeUnit)} caps Datadog's at
+   * {@value #DATADOG_MAX_INIT_WAIT_SECONDS}. Nothing here caches by hand — that is the SDK's job,
+   * and duplicating it would add a second staleness window nobody is watching.
    *
    * @return the provider to bind to the {@value #OPENFEATURE_DOMAIN} domain
    */
-  private static FeatureProvider createProvider() {
+  static FeatureProvider createProvider() {
+    boolean datadogRequested = GoRuntimeProperties.readBoolean(
+        DATADOG_FLAGS_ENABLED_PROPERTY, DATADOG_FLAGS_ENABLED_ENV, false);
+    boolean datadogAgentLoaded = datadogRequested && datadogAgentProbe.getAsBoolean();
     String sdkKey = StringUtils.trimToNull(GoRuntimeProperties.readValue(
         CONFIGCAT_SDK_KEY_PROPERTY, CONFIGCAT_SDK_KEY_ENV, null));
-    if (sdkKey == null) {
-      log.info("{} is not configured; selecting the local properties feature-flag provider",
-          CONFIGCAT_SDK_KEY_PROPERTY);
-      return new PropertiesFeatureProvider();
+    if (datadogRequested && !datadogAgentLoaded) {
+      // Visible on purpose: in a deployed environment this means the image lost its -javaagent and
+      // flags are being served from a different control plane than the one the team is editing.
+      log.warn("{} is on but dd-java-agent is not loaded; skipping the Datadog feature-flag "
+          + "provider", DATADOG_FLAGS_ENABLED_ENV);
     }
-    log.info("{} is configured; selecting the ConfigCat feature-flag provider (SDK key omitted)",
-        CONFIGCAT_SDK_KEY_PROPERTY);
-    ConfigCatProviderConfig config = ConfigCatProviderConfig.builder()
-        .sdkKey(sdkKey)
-        .options(options -> options.pollingMode(
-            PollingModes.autoPoll(CONFIGCAT_POLL_SECONDS, CONFIGCAT_MAX_INIT_WAIT_SECONDS)))
-        .build();
-    return new ConfigCatProvider(config);
+    switch (selectProvider(datadogRequested, datadogAgentLoaded, sdkKey)) {
+      case DATADOG:
+        log.info("Selecting the Datadog feature-flag provider (environment from DD_ENV)");
+        return new Provider(new Provider.Options()
+            .initTimeout(DATADOG_MAX_INIT_WAIT_SECONDS, TimeUnit.SECONDS));
+      case CONFIGCAT:
+        log.info("{} is configured; selecting the ConfigCat feature-flag provider (SDK key "
+            + "omitted)", CONFIGCAT_SDK_KEY_PROPERTY);
+        ConfigCatProviderConfig config = ConfigCatProviderConfig.builder()
+            .sdkKey(sdkKey)
+            .options(options -> options.pollingMode(
+                PollingModes.autoPoll(CONFIGCAT_POLL_SECONDS, CONFIGCAT_MAX_INIT_WAIT_SECONDS)))
+            .build();
+        return new ConfigCatProvider(config);
+      default:
+        log.info("No hosted feature-flag control plane is configured; selecting the local "
+            + "properties feature-flag provider");
+        return new PropertiesFeatureProvider();
+    }
+  }
+
+  /**
+   * Pure selection rule behind {@link #createProvider()}: the first arm whose prerequisites are all
+   * met wins, in the order Datadog → ConfigCat → local properties.
+   *
+   * @param datadogRequested whether {@value #DATADOG_FLAGS_ENABLED_ENV} is on
+   * @param datadogAgentLoaded whether {@code dd-java-agent} is loaded in this JVM
+   * @param configCatSdkKey the trimmed ConfigCat SDK key, or {@code null} when unset or blank
+   * @return the arm to install
+   */
+  static ProviderKind selectProvider(boolean datadogRequested, boolean datadogAgentLoaded,
+      String configCatSdkKey) {
+    if (datadogRequested && datadogAgentLoaded) {
+      return ProviderKind.DATADOG;
+    }
+    if (configCatSdkKey != null) {
+      return ProviderKind.CONFIGCAT;
+    }
+    return ProviderKind.PROPERTIES;
+  }
+
+  /**
+   * Whether {@code dd-java-agent} is loaded in this JVM, probed through
+   * {@value #DATADOG_AGENT_PROBE_CLASS} without initializing it.
+   *
+   * @return {@code true} when the agent's feature-flag bootstrap classes are visible
+   */
+  static boolean isDatadogAgentLoaded() {
+    try {
+      Class.forName(DATADOG_AGENT_PROBE_CLASS, false, GoFeatureFlags.class.getClassLoader());
+      return true;
+    } catch (ClassNotFoundException | LinkageError e) {
+      return false;
+    }
   }
 
   /**
@@ -313,18 +862,14 @@ public final class GoFeatureFlags {
     }
   }
 
-  private static Client install() {
+  static Client install() {
     try {
       OpenFeatureAPI api = OpenFeatureAPI.getInstance();
-      FeatureProvider provider = createProvider();
-      // Blocking install: setProvider() alone returns before the provider is
-      // ready to evaluate, so the first read after installing can still hit the
-      // previous provider and silently answer with the code default. For a flag
-      // that gates authorisation, "not ready yet" and "disabled" must never be
-      // the same observable outcome.
-      api.setProviderAndWait(OPENFEATURE_DOMAIN, provider);
-      log.info("Etendo Go feature-flag provider '{}' initialized for domain '{}'",
-          provider.getMetadata().getName(), OPENFEATURE_DOMAIN);
+      FeatureProvider provider = providerFactory.get();
+      if (bindProvider(api, provider)) {
+        log.info("Etendo Go feature-flag provider '{}' initialized for domain '{}'",
+            provider.getMetadata().getName(), OPENFEATURE_DOMAIN);
+      }
       return api.getClient(OPENFEATURE_DOMAIN);
     } catch (Exception e) {
       // Provider exceptions can contain request URLs or configuration material; keep the
@@ -332,6 +877,36 @@ public final class GoFeatureFlags {
       log.error("Could not initialize the feature-flag provider ({}); all flags resolve to their "
           + "code defaults", e.getClass().getSimpleName());
       return null;
+    }
+  }
+
+  /**
+   * Binds the provider to the {@value #OPENFEATURE_DOMAIN} domain, waiting (bounded) until it is
+   * ready.
+   *
+   * <p>Blocking install: setProvider() alone returns before the provider is ready to evaluate, so
+   * the first read after installing can still hit the previous provider and silently answer with
+   * the code default. For a flag that gates authorisation, "not ready yet" and "disabled" must
+   * never be the same observable outcome.
+   *
+   * @return {@code true} when the provider is ready; {@code false} when it is bound but still
+   *     waiting for its first configuration
+   * @throws dev.openfeature.sdk.exceptions.OpenFeatureError any other initialization failure (e.g. {@code FatalError}), which
+   *     {@link #install()} turns into "every flag off"
+   */
+  private static boolean bindProvider(OpenFeatureAPI api, FeatureProvider provider) {
+    try {
+      api.setProviderAndWait(OPENFEATURE_DOMAIN, provider);
+      return true;
+    } catch (ProviderNotReadyError e) {
+      // The bounded wait ran out before the first configuration arrived (Datadog's agent fetches
+      // it asynchronously). The provider stays bound in the ERROR state, every flag resolves to
+      // its false default meanwhile, and it turns READY by itself when the configuration lands.
+      // Dropping the client here instead would pin every flag false until the next restart.
+      log.warn("Feature-flag provider '{}' is not ready yet for domain '{}'; flags resolve to "
+          + "their code defaults until its first configuration arrives",
+          provider.getMetadata().getName(), OPENFEATURE_DOMAIN);
+      return false;
     }
   }
 

@@ -24,10 +24,15 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
 
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
 import com.etendoerp.go.schemaforge.data.SFSpec;
-import com.etendoerp.go.schemaforge.util.NeoErrorSanitizer;
 import com.etendoerp.go.schemaforge.util.NeoImageHelper;
+import com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
+import com.etendoerp.go.usage.IsolatedDalRead;
+import com.etendoerp.go.usageevents.PublicApiUsageCounter;
 import com.etendoerp.go.usageevents.UsageEventRecorder;
 import com.smf.securewebservices.SWSConfig;
 
@@ -45,7 +50,13 @@ import com.smf.securewebservices.SWSConfig;
  * which point directly to AD_Window, AD_Tab, and AD_Column.
  * Hooks are discovered via CDI using the Java_Qualifier on ETGO_SF_Entity.
  */
-@MultipartConfig(maxFileSize = 10L * 1024 * 1024, maxRequestSize = 12L * 1024 * 1024, fileSizeThreshold = 1024 * 1024)
+// maxFileSize is the per-file guard: NeoAttachmentPolicy.MAX_SIZE_MB (10 MB) in bytes.
+// maxRequestSize bounds the whole multipart request: the invoice inbox bulk upload (ETP-6047)
+// carries up to NeoAttachmentPolicy.BULK_MAX_FILES files, so it is that many files plus a 10 MB
+// margin for the multipart framing = 210 MB. It is container-wide, so it applies to ALL multipart
+// NEO endpoints (decided trade-off, see NeoAttachmentPolicy.MAX_REQUEST_BYTES).
+@MultipartConfig(maxFileSize = NeoAttachmentPolicy.MAX_SIZE_MB * 1024L * 1024L,
+    maxRequestSize = NeoAttachmentPolicy.MAX_REQUEST_BYTES, fileSizeThreshold = 1024 * 1024)
 public class NeoServlet extends HttpBaseServlet {
 
   private static final Logger log = LogManager.getLogger(NeoServlet.class);
@@ -53,7 +64,8 @@ public class NeoServlet extends HttpBaseServlet {
   private static final String METHOD_DELETE = "DELETE";
   private static final String METHOD_PATCH = "PATCH";
   private static final String METHOD_PUT = "PUT";
-  private static final String DOCUMENT_DOWNLOAD_PREFIX = "/document-download/";
+  private static final String DOCUMENT_DOWNLOAD_PREFIX =
+      DocumentDownloadTokenService.DOWNLOAD_PATH;
   /** Unauthenticated one-shot MCP image-upload endpoint (ETP-5184); the token is the credential. */
   private static final String IMAGE_UPLOAD_PREFIX = NeoImageHelper.UPLOAD_TICKET_PATH;
   static final String ERR_ENTITY_NOT_FOUND = "Entity not found: ";
@@ -98,9 +110,27 @@ public class NeoServlet extends HttpBaseServlet {
   @Override
   public void destroy() {
     try {
+      // ETP-6057: first, so the last minute of public API counts is written before anything stops.
+      PublicApiUsageCounter.getDefault().shutdown();
+    } catch (RuntimeException e) {
+      log.debug("Could not flush the public API usage counter on servlet destroy.", e);
+    }
+    try {
       UsageEventRecorder.shutdown();
     } catch (Exception e) {
       log.debug("Could not stop the usage event writer on servlet destroy.", e);
+    }
+    try {
+      // ETP-5677: the batch job workers and their heartbeat are daemon threads of this webapp.
+      BatchJobService.shutdownInstance();
+    } catch (RuntimeException e) {
+      log.debug("Could not stop the batch job threads on servlet destroy.", e);
+    }
+    try {
+      // ETP-5051: the isolated quota-report readers are daemon threads of this webapp too.
+      IsolatedDalRead.shutdown();
+    } catch (RuntimeException e) {
+      log.debug("Could not stop the isolated read threads on servlet destroy.", e);
     }
     super.destroy();
   }
@@ -133,25 +163,114 @@ public class NeoServlet extends HttpBaseServlet {
       try {
         super.service(request, response);
       } catch (Exception e) {
-        log.error("Error in NeoServlet.service", e);
-        sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, NeoErrorSanitizer.sanitize(e));
+        writeResponse(response, NeoErrorResponses.fromException(e, request.getMethod(),
+            "NeoServlet.service", null));
       }
     }
   }
 
   private void processRequest(HttpServletRequest request, HttpServletResponse response,
       String method) throws IOException {
+    try {
+      dispatchRequest(request, response, method);
+    } finally {
+      // ETP-6057: counts the answer of a public API request, whichever path wrote it.
+      NeoPublicApiUsage.getDefault().recordRequest(request, response, method);
+    }
+  }
+
+  private void dispatchRequest(HttpServletRequest request,
+      HttpServletResponse response, String method) throws IOException {
+    if (handleUnauthenticatedRoute(request, response, method)) {
+      return;
+    }
+
+    if (!authenticator.authenticateRequest(request, response)) {
+      return;
+    }
+    // ETP-6158: the language the Classic message remap answers in, fixed before any Classic call.
+    String previousLanguage = NeoLanguage.captureRequestCode();
+    // ETP-6456: tell the caller which language the answer (success or error) uses; the public
+    // API gateway relays it to its clients as BCP 47. It names the language captured above: a
+    // handler that switches the OBContext language mid-request (SiiSendHandler) does not change it.
+    String requestLanguage = NeoLanguage.requestCode();
+    if (requestLanguage != null) {
+      response.setHeader("Content-Language", requestLanguage);
+    }
+    // The answer depends on Accept-Language: keep a shared cache from mixing languages.
+    response.addHeader("Vary", "Accept-Language");
+    try {
+      dispatchAuthenticated(request, response, method);
+    } finally {
+      NeoLanguage.restoreRequestCode(previousLanguage);
+    }
+  }
+
+  private void dispatchAuthenticated(HttpServletRequest request, HttpServletResponse response,
+      String method) throws IOException {
+    NeoPathInfo pathInfo = requestRouter.parseRequestPath(request, response);
+    if (pathInfo == null) {
+      return;
+    }
+
+    AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
+        pathInfo.actionName);
+    try {
+      OBContext.setAdminMode();
+      // ETP-5819: admin mode skips the DAL's tenant check on writes; the guard restores it.
+      NeoTenantWriteGuard.call(() -> {
+        dispatch(pathInfo, method, request, response);
+        return null;
+      });
+    } catch (MalformedJsonException e) {
+      // A body or JSON parameter the client sent could not be parsed: its error, not ours.
+      sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body: " + e.getMessage());
+    } catch (Exception e) {
+      // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
+      // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
+      // stays a sanitized 500.
+      writeResponse(response, NeoErrorResponses.fromException(e, method,
+          "NEO " + method + " request", null));
+    } finally {
+      OBContext.restorePreviousMode();
+      AccountingKpiTelemetry.endRestRequest();
+    }
+  }
+
+  private void dispatch(NeoPathInfo pathInfo, String method, HttpServletRequest request,
+      HttpServletResponse response) throws Exception {
+    if (builtInEndpointHandler.handle(pathInfo, method, request, response)) {
+      return;
+    }
+    if (pseudoSpecDispatcher.handle(pathInfo, method, request, response)) {
+      return;
+    }
+    requestRouter.handleSpecRequest(pathInfo, method, request, response);
+    // ETP-6230: enqueue only (own thread, own connection); branches on nothing about the entity.
+    AccountingKpiTelemetry.restWriteSucceeded(response.getStatus());
+  }
+
+  /**
+   * The routes that are answered BEFORE authentication, each credentialed by something other than a
+   * session: the readiness probe (none), the signed download link and the two upload links (the
+   * token in the path). Extracted from {@code processRequest} (ETP-5715, when the attachment link
+   * became the fourth) so that method stays readable; the order and the answers are unchanged.
+   *
+   * @return {@code true} when the request was one of them and has been answered
+   */
+  private boolean handleUnauthenticatedRoute(HttpServletRequest request,
+      HttpServletResponse response, String method) throws IOException {
     // Readiness probe: no auth required, used by ALB health check
     if ("GET".equals(method) && "/health/ready".equals(request.getPathInfo())) {
       handleReadinessCheck(response);
-      return;
+      return true;
     }
 
     // Download links are intentionally unauthenticated: the signed, expiring token carries the
     // record/client scope and NeoDocumentDownloadService validates it before serving any file.
     if ("GET".equals(method) && isDocumentDownloadPath(request.getPathInfo())) {
       handleDocumentDownload(request, response);
-      return;
+      return true;
     }
 
     // ETP-5184: the MCP image-upload ticket is intentionally unauthenticated, on the same basis as
@@ -162,34 +281,17 @@ public class NeoServlet extends HttpBaseServlet {
     // validates the token, the size and the magic bytes before anything is stored.
     if (METHOD_PUT.equals(method) && isImageUploadTicketPath(request.getPathInfo())) {
       handleImageUploadTicket(request, response, method);
-      return;
+      return true;
     }
 
-    if (!authenticator.authenticateRequest(request, response)) {
-      return;
+    // ETP-5715: the MCP attachment-upload link, unauthenticated on the same basis as the image one
+    // above. The token is the credential; the upload then runs as the MCP session that issued it
+    // (NeoAttachmentUploadEndpoint re-authorizes the document), not as an administrator.
+    if (METHOD_PUT.equals(method) && NeoAttachmentUploadEndpoint.matches(request.getPathInfo())) {
+      NeoAttachmentUploadEndpoint.handle(request, response);
+      return true;
     }
-
-    NeoPathInfo pathInfo = requestRouter.parseRequestPath(request, response);
-    if (pathInfo == null) {
-      return;
-    }
-
-    try {
-      OBContext.setAdminMode();
-      if (builtInEndpointHandler.handle(pathInfo, method, request, response)) {
-        return;
-      }
-
-      if (pseudoSpecDispatcher.handle(pathInfo, method, request, response)) {
-        return;
-      }
-      requestRouter.handleSpecRequest(pathInfo, method, request, response);
-    } catch (Exception e) {
-      log.error("Error processing NEO request: {}", e.getMessage(), e);
-      sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, NeoErrorSanitizer.sanitize(e));
-    } finally {
-      OBContext.restorePreviousMode();
-    }
+    return false;
   }
 
   private boolean isImageUploadTicketPath(String pathInfo) {
@@ -226,7 +328,7 @@ public class NeoServlet extends HttpBaseServlet {
     }
     try {
       OBContext.setAdminMode(true);
-      NeoDocumentDownloadService.handle(token, response);
+      NeoDocumentDownloadService.handle(token, request.getHeader("User-Agent"), response);
     } catch (Exception e) {
       log.error("Error processing document download request", e);
       if (!response.isCommitted()) {
@@ -286,6 +388,9 @@ public class NeoServlet extends HttpBaseServlet {
 
   void writeResponse(HttpServletResponse response, NeoResponse neoResponse)
       throws IOException {
+    NeoResponse.identifyPeriodRefusal(neoResponse);
+    // ETP-6158: Classic fiscal messages that name Classic-only UI, reworded for GO.
+    ClassicMessageRemap.apply(neoResponse);
     if (neoResponse == null) {
       response.setStatus(HttpServletResponse.SC_NO_CONTENT);
       return;
@@ -295,7 +400,16 @@ public class NeoServlet extends HttpBaseServlet {
       response.setHeader(header.getKey(), header.getValue());
     }
 
+    // ETP-4571 (SEC-12): NEO JSON is private to the caller; never cached, never sniffed. A
+    // handler that set its own Cache-Control on purpose keeps it.
+    if (!neoResponse.getHeaders().containsKey("Cache-Control")) {
+      NeoDownloadHeaders.markPrivateJson(response);
+    } else {
+      response.setHeader("X-Content-Type-Options", "nosniff");
+    }
     response.setStatus(neoResponse.getHttpStatus());
+    // ETP-6230: period refusals, enqueue only.
+    AccountingKpiTelemetry.observeRestResponse(neoResponse.getHttpStatus(), neoResponse.getBody());
 
     if (neoResponse.getBody() != null) {
       response.setContentType(ContentType.APPLICATION_JSON.getMimeType());

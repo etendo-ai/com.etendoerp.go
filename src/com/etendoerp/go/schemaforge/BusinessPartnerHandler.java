@@ -27,15 +27,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Savepoint;
 import java.util.regex.Pattern;
-
-import javax.inject.Named;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
@@ -44,26 +42,32 @@ import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 
 import com.etendoerp.go.common.SpanishTaxIdValidator;
+import com.etendoerp.go.portal.PortalContactShare;
+import com.etendoerp.go.schemaforge.handlers.ContactSepaMandateDefaults;
+import com.etendoerp.go.schemaforge.handlers.ContactTypeRules;
+import com.etendoerp.go.schemaforge.handlers.ContactTypeTelemetry;
 import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 /**
  * Pre/post-save hook for the businessPartner entity in the contacts spec.
  *
+ * <p>On POST/PATCH/PUT, {@code handle()} enforces the person/company identity shape (ETP-6175,
+ * see {@link ContactIdentityRules}): a person ({@code etgoIsperson = Y}) needs both
+ * {@code etgoFirstname} and {@code etgoLastname}, may not be sent a name of its own, and gets
+ * {@code name} derived from them; a company needs {@code name} and may not be sent a first or last
+ * name. An update is only judged when it touches one of those keys, against the persisted values
+ * for the keys it does not carry. (Before ETP-6175 the name was derived through
+ * {@link AbstractPersonNameHandler#deriveName}, on update only when the stored name was blank; that
+ * call is gone from this class, and {@link ContactNameSyncHandler} still re-derives on a DAL
+ * update of a person's name parts.)
+ *
  * <p>On POST (new record):
  * <ul>
- *   <li>{@code handle()} derives {@code name} from {@code etgoFirstname} + {@code etgoLastname}
- *       when {@code name} is blank and at least one of the name parts is present (person mode).</li>
- *   <li>{@code handle()} then injects {@code searchKey = name} as a temporary placeholder so the
+ *   <li>{@code handle()} injects {@code searchKey = name} as a temporary placeholder so the
  *       mandatory field passes validation before the record is saved.</li>
  *   <li>{@code afterHandle()} overwrites {@code searchKey} with the auto-generated
  *       {@code em_etgo_identifier} value once Etendo has assigned it during save.</li>
- * </ul>
- *
- * <p>On PATCH/PUT (update):
- * <ul>
- *   <li>{@code handle()} derives {@code name} from the incoming firstname/lastname values
- *       (merging with the persisted values for whichever part is absent from the body)
- *       only when the record's current {@code name} is blank in the database.</li>
  * </ul>
  *
  * <p>On POST/PATCH/PUT, {@code handle()} also rejects a malformed {@code TaxID} (ETP-5031)
@@ -75,9 +79,21 @@ import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
  * unvalidated. Unlike the Organization window, this is deliberately NOT gated on country: a
  * Business Partner carries no country of its own (only its addresses do), and
  * {@code oBTIKTaxIDKey} is already the semantic discriminator for the foreign case (value
- * {@code "4"}). To keep dirty legacy data editable, the check only runs on create or when the
- * incoming {@code TaxID} differs from what is already persisted — see
+ * {@code "4"}). A create that omits the key is validated as NIF, the column's AD default it will
+ * be saved with (ETP-6175: the defaults pass runs after this hook, so the check used to be
+ * skipped and an invalid NIF got in through the API). To keep dirty legacy data editable, the
+ * check only runs on create or when the incoming {@code TaxID} differs from what is already
+ * persisted — see
  * {@link #validateTaxId(NeoContext, JSONObject, String)}.
+ *
+ * <p>On POST/PATCH/PUT, {@code handle()} also applies the contact-type rules (ETP-5791, see
+ * {@link ContactTypeRules}): on create, {@code customer}/{@code vendor} not sent explicitly are
+ * inherited from the contact's category; on an update that changes the category and carries neither
+ * flag, both are re-inherited from the new category; on create and update, a contact left with
+ * neither type is rejected with {@code ETGO_BPartnerContactTypeRequired}. After a create, {@code afterHandle()}
+ * makes sure each type the contact ended up with has its posting-account row. All of this is
+ * behind the {@code contact-category-type} feature flag (off by default: the pre-ETP-5791
+ * behaviour).
  *
  * <p>On GET (single record, i.e. {@code /contacts/businessPartner/{id}}):
  * <ul>
@@ -115,20 +131,26 @@ import com.etendoerp.go.schemaforge.handlers.PaymentMethodSelectorSupport;
  * searchKey sync, VIES toast), which never applied to a callout. {@code handle()} needs no branch:
  * the callout hook context carries no request body, so it already falls through. The
  * {@code customer} and {@code vendorCreditor} entities get the same strip from
- * {@link ContactsCustomerHandler} and {@link ContactsVendorCreditorHandler}.
+ * {@code ContactCustomerTabHandler} and {@code ContactVendorTabHandler}.
  *
- * <p>Registered via {@code JAVA_QUALIFIER = 'businessPartnerHandler'} on the
- * ETGO_SF_ENTITY record for the contacts spec's businessPartner entity.
+ * <p>On POST/PATCH/PUT, {@code handle()} also applies the customer's SEPA mandate rules (ETP-6148,
+ * see {@link ContactSepaMandateDefaults}): behind the {@code sepa-remittances} flag, a customer
+ * created with a blank mandate stores its tax ID as identifier and today as signature date, and
+ * any later save of a customer fills each mandate field that is empty in the database and not sent;
+ * a value the caller sends always wins and a stored one is never overwritten. With the flag off the
+ * two mandate keys are dropped from the body (never persisted, never rejected). DEFAULTS prefill
+ * the signature date ({@code afterHandle}).
+ *
+ * <p>Bound to the contacts spec's businessPartner entity by {@link NeoExtension} (ETP-6206; it was
+ * {@code JAVA_QUALIFIER = 'businessPartnerHandler'} before). Every hook it answers ({@code handle},
+ * {@code afterHandle}, {@code serverResolvedCreateFields}, {@code createUnsetFields},
+ * {@code resolveServerCreateFields}) is resolved annotation-first on REST single, batch and MCP.
  */
-@Named("businessPartnerHandler")
+@NeoExtension(spec = "contacts", entity = "businessPartner")
 public class BusinessPartnerHandler extends AbstractPersonNameHandler {
 
   private static final Logger log = LogManager.getLogger(BusinessPartnerHandler.class);
   private static final String RESPONSE_KEY = "response";
-  private static final String FIELD_SEARCH_KEY = "searchKey";
-  private static final String SQLSTATE_UNIQUE_VIOLATION = "23505";
-  /** {@code C_BPartner.Value} is {@code VARCHAR(40)}. */
-  private static final int SEARCH_KEY_MAX_LENGTH = 40;
 
   private static final Set<String> PRECREATE_BILLING_FIELDS = Set.of("priceList", "paymentMethod", "paymentTerms",
       "account", "customerBlocking", "purchasePricelist", "pOPaymentMethod", "pOPaymentTerms", "pOFinancialAccount",
@@ -158,6 +180,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   private static final String FIELD_TAX_ID_KEY = "oBTIKTaxIDKey";
   /** {@code EM_OBTIK_Tax_ID_Key} enum value for "NIF" (see the window's decisions.json). */
   private static final String TAX_ID_KEY_NIF = "1";
+  /**
+   * ETP-6175 — the AD default of {@code C_BPartner.EM_OBTIK_Tax_ID_Key} ({@code '1'}, NIF): what
+   * a create that omits the key is saved with. Keep in sync with the column's {@code DefaultValue}.
+   */
+  private static final String TAX_ID_KEY_DEFAULT = TAX_ID_KEY_NIF;
   /** {@code EM_OBTIK_Tax_ID_Key} enum value for "Pasaporte". */
   private static final String TAX_ID_KEY_PASSPORT = "3";
   /** ICAO Doc 9303 passport number shape: up to 9 letters/digits, no check digit. */
@@ -189,7 +216,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   // incoming value identical to what is already persisted is never re-validated either — so a
   // dirty legacy value does not block unrelated edits to the same record.
   private static final String FIELD_WEB = "etgoWeb";
-  private static final String FIELD_PHONE = "etgoPhone";
+  private static final String FIELD_PHONE = ContactPhoneText.FIELD_PHONE;
   private static final Pattern EMAIL_PATTERN =
       Pattern.compile("^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$", Pattern.CASE_INSENSITIVE);
   private static final Pattern DOMAIN_LABEL_PATTERN =
@@ -271,6 +298,47 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   }
 
   /**
+   * ETP-5852 (M-107): the contact's searchKey is numbered by the server, as in the app, whose form
+   * does not show it. Declared so {@code etendo_schema(view:"create")} lists it as server-defaulted
+   * instead of required.
+   */
+  @Override
+  public Set<String> serverResolvedCreateFields() {
+    return Set.of(ContactSearchKey.FIELD_SEARCH_KEY);
+  }
+
+  /**
+   * ETP-5852 (M-106): the billing preferences a new contact is saved without (see
+   * {@link #stripPreCreateBillingDefaults}), so the MCP does not call them server-defaulted.
+   */
+  @Override
+  public Set<String> createUnsetFields() {
+    return PRECREATE_BILLING_FIELDS;
+  }
+
+  /**
+   * ETP-5852 (M-107): puts the same temporary searchKey {@code handle()} puts, before MCP's
+   * mandatory pre-check, which runs ahead of {@code handle()} and refused a create without one.
+   * The name is derived first for a person body only
+   * ({@link ContactIdentityRules#deriveNameForCreate}, ETP-6175), as {@code handle()} does; a
+   * company body keeps its own name or none, so the pre-check reports a missing one. Never overwrites a value the caller sent; abstains without a
+   * name.
+   */
+  @Override
+  public void resolveServerCreateFields(NeoContext context) {
+    JSONObject body = context == null ? null : context.getRequestBody();
+    if (body == null || body.has(ContactSearchKey.FIELD_SEARCH_KEY)) {
+      return;
+    }
+    try {
+      ContactIdentityRules.deriveNameForCreate(body);
+      ContactSearchKey.putPlaceholder(body);
+    } catch (Exception e) {
+      log.warn("BusinessPartnerHandler: could not resolve the create searchKey", e);
+    }
+  }
+
+  /**
    * Returns the first record under {@code response.data} (or top-level {@code data}),
    * or {@code null} when the body has no record array.
    */
@@ -319,74 +387,22 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     return null;
   }
 
-  private static String queryIdentifier(String recordId) throws Exception {
-    Connection conn = OBDal.getInstance().getConnection();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT em_etgo_identifier FROM c_bpartner WHERE c_bpartner_id = ?")) {
-      ps.setString(1, recordId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          return rs.getString(1);
-        }
-      }
-    }
-    return null;
-  }
-
-  private static void updateSearchKey(String recordId, String identifier) throws Exception {
-    Connection conn = OBDal.getInstance().getConnection();
-    try (PreparedStatement ps = conn.prepareStatement("UPDATE c_bpartner SET value = ? WHERE c_bpartner_id = ?")) {
-      ps.setString(1, identifier);
-      ps.setString(2, recordId);
-      ps.executeUpdate();
-    }
-  }
-
   /**
-   * Runs {@link #updateSearchKey(String, String)} under a savepoint so a duplicate-key
-   * hit (two concurrent rows racing on the same not-yet-committed sequence value) only
-   * rolls back the failed UPDATE instead of poisoning the whole shared {@code /batch}
-   * transaction for every other operation that follows on the same connection.
-   *
-   * @return {@code true} when the identifier was applied, {@code false} when it was
-   *         skipped due to a duplicate-key race (the placeholder {@code searchKey} is
-   *         kept in that case).
+   * ETP-5850: the {@code portalLink} action ({@link ContactPortalLinkAction}). Declaring it lists
+   * {@code contacts} in {@code etendo_action}.
    */
-  private static boolean applySearchKeyUpdate(String recordId, String identifier) throws Exception {
-    Connection conn = OBDal.getInstance().getConnection();
-    Savepoint savepoint = conn.setSavepoint();
-    try {
-      updateSearchKey(recordId, identifier);
-      return true;
-    } catch (SQLException e) {
-      if (!SQLSTATE_UNIQUE_VIOLATION.equals(e.getSQLState())) {
-        throw e;
-      }
-      log.warn("BusinessPartnerHandler: searchKey race on bp={} (duplicate identifier {}), "
-          + "keeping placeholder searchKey", recordId, identifier, e);
-      conn.rollback(savepoint);
-      return false;
-    }
-  }
-
-  private static void patchSearchKeyInResponse(JSONObject body, String identifier) {
-    try {
-      JSONObject response = body.optJSONObject(RESPONSE_KEY);
-      if (response == null) {
-        return;
-      }
-      JSONArray data = response.optJSONArray("data");
-      if (data == null || data.length() == 0) {
-        return;
-      }
-      data.getJSONObject(0).put(FIELD_SEARCH_KEY, identifier);
-    } catch (Exception e) {
-      log.warn("BusinessPartnerHandler: could not patch searchKey in response", e);
-    }
+  @Override
+  public Map<String, NeoActionContract> actionContracts() {
+    return ContactPortalLinkAction.CONTRACTS;
   }
 
   @Override
   public NeoResponse handle(NeoContext ctx) {
+    NeoResponse portalLink = ContactPortalLinkAction.handle(ctx,
+        contactId -> new PortalContactShare().share(contactId));
+    if (portalLink != null) {
+      return portalLink;
+    }
     if (ctx != null && ctx.getEndpointType() == NeoEndpointType.SELECTOR) {
       // A SELECTOR request is never a write, so falling through to the isWrite check below
       // (when this isn't a Payment Method field) already returns null for it — no separate
@@ -411,24 +427,31 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       if (taxIdError != null) {
         return taxIdError;
       }
-      NeoResponse formatError = validateContactFormats(ctx, body, method);
+      // The contact format and type rules read the persisted columns, so they see the inner
+      // section of a {"data": {...}} envelope, not the envelope itself.
+      JSONObject section = ContactIdentityRules.persistedSection(body);
+      NeoResponse formatError = validateContactFormats(ctx, section, method);
       if (formatError != null) {
         return formatError;
       }
-
-      deriveName(ctx, body);
+      // ETP-6175: person/company identity. Before the contact-type rules, whose telemetry
+      // snapshot must only see writes that are going to be attempted; it also owns the name
+      // derivation of this entity (the base class's deriveName is no longer called here).
+      NeoResponse identityError = ContactIdentityRules.apply(ctx, body, method);
+      if (identityError != null) {
+        return identityError;
+      }
+      NeoResponse contactTypeError = applyContactTypeRules(ctx, section, method);
+      if (contactTypeError != null) {
+        return contactTypeError;
+      }
+      // After the contact-type rules: a type re-inherited from the category decides whether the
+      // contact is a customer, and so whether its SEPA mandate is defaulted (ETP-6148).
+      ContactSepaMandateDefaults.apply(ctx, body);
 
       if ("POST".equals(method)) {
-        stripPreCreateBillingDefaults(body);
-        String name = body.optString(FIELD_NAME, null);
-        if (StringUtils.isNotBlank(name) && !body.has(FIELD_SEARCH_KEY)) {
-          // C_BPartner.Value is VARCHAR(40) while Name has 60, so a long commercial name
-          // cannot be used verbatim as the placeholder ("Value too long. Length 48,
-          // maximum allowed 40"). afterHandle() replaces it with em_etgo_identifier
-          // anyway, so truncating here is lossless. ETP-4156: the app-shell used to
-          // pre-truncate this client-side, which masked the missing guard.
-          body.put(FIELD_SEARCH_KEY, StringUtils.substring(name, 0, SEARCH_KEY_MAX_LENGTH));
-        }
+        stripPreCreateBillingDefaults(ctx, body);
+        ContactSearchKey.putPlaceholder(body);
         injectOrgCurrency(ctx, body);
       }
     } catch (Exception e) {
@@ -439,13 +462,53 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   }
 
   /**
+   * ETP-5791 — contact type (customer / vendor-creditor) rules, see {@link ContactTypeRules}.
+   *
+   * <p>On create, every type flag the request did not carry explicitly is taken from the contact's
+   * category ({@code C_BP_Group.EM_Etgo_Iscustomer/Isvendor}); on an update that moves the contact
+   * to a different category and carries neither flag, both flags are re-inherited from the new
+   * category (MCP / API parity with the Contacts form, which overwrites its checkboxes on a
+   * category change); on create and on every update the write is rejected when the contact would
+   * end up with neither type. Only CRUD writes are
+   * judged — a selector or action request that happens to carry a body is not a save of the
+   * contact. The rules are a no-op while the {@code contact-category-type} feature flag is off;
+   * the KPI snapshot of {@link ContactTypeTelemetry} is taken either way.</p>
+   *
+   * @return the rejection, or {@code null} to continue with the (possibly enriched) body
+   */
+  private static NeoResponse applyContactTypeRules(NeoContext ctx, JSONObject body, String method)
+      throws Exception {
+    if (!ContactTypeRules.isCrudWrite(ctx)) {
+      return null;
+    }
+    boolean enabled = ContactTypeRules.isEnabled();
+    if ("POST".equals(method)) {
+      // KPI snapshot before the rules: it must see what the caller sent, not what was inherited.
+      ContactTypeTelemetry.beforeCreate(ctx, body, enabled);
+      return enabled ? ContactTypeRules.inheritAndValidateOnCreate(ctx, body) : null;
+    }
+    NeoResponse rejection = enabled
+        ? ContactTypeRules.inheritOnCategoryChangeAndValidateUpdate(ctx, body)
+        : null;
+    if (rejection == null) {
+      // After the rules (a re-inherited type is part of the write), before the write.
+      ContactTypeTelemetry.beforeUpdate(ctx, body, enabled, true);
+    }
+    return rejection;
+  }
+
+  /**
    * Pre-hook guard: rejects a malformed {@code TaxID} before it is stored (ETP-5031). See the
    * class javadoc for the full dispatch and legacy-data rules.
    *
    * @return an error {@link NeoResponse} when the value is rejected, {@code null} to continue
    *     with the default CRUD
    */
-  private NeoResponse validateTaxId(NeoContext ctx, JSONObject body, String method) throws Exception {
+  private NeoResponse validateTaxId(NeoContext ctx, JSONObject requestBody, String method)
+      throws Exception {
+    // ETP-6175: judged on the {"data": {...}} envelope when there is one — the object generic
+    // CRUD persists — so an envelope create cannot store a TaxID no rule has looked at.
+    JSONObject body = ContactIdentityRules.persistedSection(requestBody);
     if (!body.has(FIELD_TAX_ID)) {
       // A write that does not touch TaxID must not be re-validated against an already-stored
       // value it is not sending — otherwise a dirty legacy value would block every later edit,
@@ -473,20 +536,26 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     }
 
     String taxIdKey = resolveTaxIdKey(body, persisted);
+    if (taxIdKey == null && "POST".equals(method)) {
+      // ETP-6175: a create that omits the key gets the column's AD default (NIF) from the
+      // mandatory-defaults pass, which runs AFTER this pre-hook. Validate against the value the
+      // record will actually be saved with, or an invalid NIF is stored unchecked on any channel.
+      taxIdKey = TAX_ID_KEY_DEFAULT;
+    }
 
     if (TAX_ID_KEY_NIF.equals(taxIdKey)) {
       switch (SpanishTaxIdValidator.validate(taxId)) {
         case BAD_FORMAT:
-          return NeoResponse.error(400, SpanishTaxIdValidator.ERR_FORMAT);
+          return fieldError(FIELD_TAX_ID, SpanishTaxIdValidator.ERR_FORMAT);
         case BAD_CHECK_DIGIT:
-          return NeoResponse.error(400, SpanishTaxIdValidator.ERR_CHECK_DIGIT);
+          return fieldError(FIELD_TAX_ID, SpanishTaxIdValidator.ERR_CHECK_DIGIT);
         default:
           return null;
       }
     }
     if (TAX_ID_KEY_PASSPORT.equals(taxIdKey)) {
       String normalized = taxId.toUpperCase();
-      return PASSPORT_PATTERN.matcher(normalized).matches() ? null : NeoResponse.error(400, ERR_PASSPORT_FORMAT);
+      return PASSPORT_PATTERN.matcher(normalized).matches() ? null : fieldError(FIELD_TAX_ID, ERR_PASSPORT_FORMAT);
     }
     return null;
   }
@@ -509,9 +578,8 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    */
   private static String[] queryPersistedTaxIdParts(String recordId) throws Exception {
     Connection conn = OBDal.getInstance().getConnection();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT taxid, em_obtik_tax_id_key FROM c_bpartner WHERE c_bpartner_id = ?")) {
-      ps.setString(1, recordId);
+    try (PreparedStatement ps = TenantOwnership.prepareByIdForReadableClients(conn,
+        "SELECT taxid, em_obtik_tax_id_key FROM c_bpartner WHERE c_bpartner_id = ?", recordId)) {
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
           return new String[]{ rs.getString(1), rs.getString(2) };
@@ -534,6 +602,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (!touchesAny) {
       return null;
     }
+    ContactPhoneText.stripWhitespace(body);
     String[] persisted = null;
     if (!"POST".equals(method)) {
       String recordId = ctx.getRecordId();
@@ -551,8 +620,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (webError != null) {
       return webError;
     }
-    return validateFormatField(body, FIELD_PHONE, persisted != null ? persisted[2] : null,
-        BusinessPartnerHandler::isPlausiblePhone, ERR_PHONE_FORMAT);
+    // The persisted phone is compared without whitespace too, so a legacy "+34 910 565 400"
+    // re-sent unchanged by an edit form still counts as unchanged once the incoming copy is stripped.
+    String persistedPhone = persisted != null ? ContactPhoneText.withoutWhitespace(persisted[2]) : null;
+    return validateFormatField(body, FIELD_PHONE, persistedPhone, BusinessPartnerHandler::isPlausiblePhone,
+        ERR_PHONE_FORMAT);
   }
 
   /**
@@ -573,7 +645,25 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (value.equals(StringUtils.trimToNull(persistedValue))) {
       return null;
     }
-    return isValid.test(value) ? null : NeoResponse.error(400, errorMessage);
+    return isValid.test(value) ? null : fieldError(field, errorMessage);
+  }
+
+  /**
+   * A 400 keyed by field (ETP-6225): the standard {@code response.errors} map the client maps onto
+   * the field's column, next to the usual {@code error.message} so anything reading the plain
+   * message still works.
+   */
+  static NeoResponse fieldError(String field, String message) {
+    try {
+      JSONObject body = new JSONObject()
+          .put("error", new JSONObject().put("message", message).put("status", 400))
+          .put(RESPONSE_KEY, new JSONObject()
+              .put("status", -4)
+              .put("errors", new JSONObject().put(field, message)));
+      return NeoResponse.error(400, body);
+    } catch (JSONException e) {
+      return NeoResponse.error(400, message);
+    }
   }
 
   /**
@@ -617,9 +707,9 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    */
   private static String[] queryPersistedContactFormatParts(String recordId) throws Exception {
     Connection conn = OBDal.getInstance().getConnection();
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT em_etgo_email, em_etgo_web, em_etgo_phone FROM c_bpartner WHERE c_bpartner_id = ?")) {
-      ps.setString(1, recordId);
+    try (PreparedStatement ps = TenantOwnership.prepareByIdForReadableClients(conn,
+        "SELECT em_etgo_email, em_etgo_web, em_etgo_phone FROM c_bpartner WHERE c_bpartner_id = ?",
+        recordId)) {
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
           return new String[]{ rs.getString(1), rs.getString(2), rs.getString(3) };
@@ -666,35 +756,24 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     }
   }
 
-  private void stripPreCreateBillingDefaults(JSONObject body) {
+  /**
+   * Clears the billing preferences from a create body: the app fills them in after the contact
+   * exists, and its form clears the prefilled ones before saving. ETP-5852 (M-106): over MCP, a
+   * value the agent itself sent ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) is kept — it was
+   * dropped without a word — while a value the defaults pass put in is still cleared, as in the
+   * app.
+   */
+  private static void stripPreCreateBillingDefaults(NeoContext ctx, JSONObject body) {
+    Object provided = ctx.isMcpOrigin()
+        ? ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS) : null;
     for (String key : PRECREATE_BILLING_FIELDS) {
+      if (provided instanceof java.util.Collection
+          && ((java.util.Collection<?>) provided).contains(key)) {
+        continue;
+      }
       body.remove(key);
       body.remove(key + "$_identifier");
     }
-  }
-
-  /**
-   * POST only: replaces the placeholder {@code searchKey} the create had to invent with the
-   * identifier the database computed, both in C_BPartner and in the response being returned.
-   *
-   * <p>Extracted from {@link #afterHandle} (ETP-4997) when the list GET's child-data branch took
-   * that method past its cognitive-complexity budget. Behaviour is unchanged, including the
-   * short-circuit: {@code applySearchKeyUpdate} is still never called for a blank identifier.
-   *
-   * @return whether {@code body} was patched, which is what tells the caller to return a new
-   *     response instead of {@code null}.
-   */
-  private boolean applyPostCreateSearchKey(JSONObject body) throws Exception {
-    String recordId = extractRecordId(body);
-    if (recordId == null) {
-      return false;
-    }
-    String identifier = queryIdentifier(recordId);
-    if (StringUtils.isBlank(identifier) || !applySearchKeyUpdate(recordId, identifier)) {
-      return false;
-    }
-    patchSearchKeyInResponse(body, identifier);
-    return true;
   }
 
   @Override
@@ -703,6 +782,9 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       // A callout is a POST but never a save: the write-path post-processing below must not run on
       // it. The only callout post-processing is the non-column key strip (ETP-5673).
       return ContactsCalloutSupport.stripNonColumnCalloutKeys(ctx);
+    }
+    if (ctx.getEndpointType() == NeoEndpointType.DEFAULTS) {
+      return prefillSepaMandateDefaults(ctx);
     }
     String method = ctx.getHttpMethod();
     if ("GET".equals(method)) {
@@ -725,18 +807,47 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       boolean modified = false;
 
       if ("POST".equals(method)) {
-        modified = applyPostCreateSearchKey(body);
+        modified = ContactSearchKey.applyNumber(extractRecordId(body), body);
+        // ETP-5791: the type flags may have been inherited from the category in handle(). The
+        // INSERT trigger already provisions both posting-account rows, so this is a safety net
+        // that only writes a row that is still missing for a type the contact now has.
+        String createdId = extractRecordId(body);
+        provisionBpAcctRowsAfterCreate(createdId);
+        ContactTypeTelemetry.afterWrite(ctx, createdId);
+        modified |= ContactSearchKey.noteReplaced(ctx, firstRecord(body), body);
       } else {
         // PUT/PATCH: flipping vendor/customer to Y on an already-persisted BP never runs through
         // c_bpartner_trg (it only fires on TG_OP='INSERT'), so backfill whichever posting-account
         // row is now missing. See provisionMissingBpAcctRows() for the full rationale (ETP-4565).
         provisionMissingBpAcctRows(ctx);
+        ContactTypeTelemetry.afterWrite(ctx, ctx.getRecordId());
       }
 
       modified |= injectViesMessage(body);
       return modified ? NeoResponse.ok(body) : null;
     } catch (Exception e) {
       log.error("BusinessPartnerHandler: error in afterHandle()", e);
+      return null;
+    }
+  }
+
+  /**
+   * ETP-6148 — DEFAULTS of a new contact: prefills the SEPA mandate signature date
+   * ({@link ContactSepaMandateDefaults#applyDefaults}) behind {@code sepa-remittances}. Best effort:
+   * a failure keeps the generic defaults.
+   */
+  private static NeoResponse prefillSepaMandateDefaults(NeoContext ctx) {
+    NeoResponse previous = ctx.getPreviousResult();
+    JSONObject defaults = previous != null && previous.getBody() != null
+        ? previous.getBody().optJSONObject("defaults") : null;
+    if (defaults == null) {
+      return null;
+    }
+    try {
+      return ContactSepaMandateDefaults.applyDefaults(defaults, SepaRemittancesFlag.isEnabled(),
+          java.time.LocalDate.now()) ? NeoResponse.ok(previous.getBody()) : null;
+    } catch (Exception e) {
+      log.error("BusinessPartnerHandler: could not prefill the SEPA mandate defaults", e);
       return null;
     }
   }
@@ -773,6 +884,26 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
       }
     } catch (Exception e) {
       log.warn("BusinessPartnerHandler: could not backfill customer/vendor posting accounts for bp={}",
+          recordId, e);
+    }
+  }
+
+  /**
+   * ETP-5791 — after a create, makes sure each type the new contact has (explicit or inherited
+   * from its category) has its posting-account row. Both statements are guarded by the BP's own
+   * {@code IsCustomer}/{@code IsVendor} and by {@code NOT EXISTS}, so they are a no-op for a type
+   * the contact does not have and for a row {@code c_bpartner_trg} already created on INSERT.
+   * Skipped while the {@code contact-category-type} feature flag is off, as nothing is inherited.
+   */
+  private static void provisionBpAcctRowsAfterCreate(String recordId) {
+    if (StringUtils.isBlank(recordId) || !ContactTypeRules.isEnabled()) {
+      return;
+    }
+    try {
+      runBpAcctBackfill(BP_CUSTOMER_ACCT_FOR_BP_SQL, recordId);
+      runBpAcctBackfill(BP_VENDOR_ACCT_FOR_BP_SQL, recordId);
+    } catch (Exception e) {
+      log.warn("BusinessPartnerHandler: could not provision customer/vendor posting accounts for new bp={}",
           recordId, e);
     }
   }
@@ -841,16 +972,36 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    *
    * <p>The postal column is {@code C_Location.postal}. It is NOT {@code postcode}: that name shipped
    * once (ETP-4997) and, because a failed enrichment is deliberately non-fatal, the SQLException
-   * surfaced only as silently empty columns in the exported file. {@code BusinessPartnerHandlerDbTest}
-   * now executes both statements against a real schema so a wrong column name fails a test instead.
+   * surfaced only as silently empty columns in the exported file.
+   * {@code BusinessPartnerHandlerChildDataSqlIntegrationTest} now executes both statements against a
+   * real schema so a wrong column name fails a test instead.
    *
    * <p>One statement for the whole page (a window function, not a per-row query): a 5000-row
    * export must not turn into 5000 round trips.
+   *
+   * <p>ETP-6206 — the Contacts import's Calle / Número columns round-trip as two values instead of
+   * re-importing "Calle, Número" as a street. Built from the structured Street / Number
+   * ({@code EM_OBSEPA_StrtNm} / {@code EM_OBSEPA_BldgNb}, added to {@code C_Location} by
+   * {@code org.openbravo.sepa.iso20022}, which this module always brings in transitively — see
+   * {@code NeoAddressHelper}):
+   * <ul>
+   *   <li>{@code street} — the structured street, or the whole {@code address1} for an address never
+   *       broken down (street NULL or blank). Derived, so it is NOT the raw structured field.</li>
+   *   <li>{@code buildingnumber} — the structured number, but only when the structured street is
+   *       present: an address exported with {@code address1} as its street must not carry a number
+   *       too, or a re-import would write it twice.</li>
+   * </ul>
+   * Not gated by {@code structured-address-for-sepa}: where the flag was never on, the structured
+   * columns are NULL and {@code street} is exactly the {@code address1} this export always had.
    */
   static final String PRIMARY_LOCATIONS_SQL =
-      "SELECT c_bpartner_id, address1, city, postal, country, region FROM ("
+      "SELECT c_bpartner_id, address1, street, buildingnumber, city, postal, country, region FROM ("
           + "  SELECT bploc.c_bpartner_id,"
-          + "         loc.address1, loc.city, loc.postal,"
+          + "         loc.address1,"
+          + "         COALESCE(NULLIF(TRIM(loc.em_obsepa_strtnm), ''), loc.address1) AS street,"
+          + "         CASE WHEN NULLIF(TRIM(loc.em_obsepa_strtnm), '') IS NOT NULL"
+          + "              THEN loc.em_obsepa_bldgnb END AS buildingnumber,"
+          + "         loc.city, loc.postal,"
           + "         cty.name AS country, COALESCE(reg.name, loc.regionname) AS region,"
           + "         row_number() OVER ("
           + "           PARTITION BY bploc.c_bpartner_id"
@@ -882,15 +1033,22 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
           + ") ranked WHERE rn = 1";
 
   // PRIMARY_LOCATIONS_SQL / PRIMARY_CONTACTS_SQL and the four arrays below are package-visible
-  // ONLY so BusinessPartnerHandlerDbTest can execute each statement against a live schema and
-  // assert its result set really exposes the columns queryChildData() reads by name; nothing else
-  // reads them. They are constants rather than literals inlined at the call site precisely so the
-  // test cannot drift from the code it guards: a column renamed here is renamed for both.
+  // ONLY so BusinessPartnerHandlerChildDataSqlIntegrationTest can execute each statement against a
+  // live schema and assert its result set really exposes the columns queryChildData() reads by
+  // name; nothing else reads them. They are constants rather than literals inlined at the call
+  // site precisely so the test cannot drift from the code it guards: a column renamed here is
+  // renamed for both.
 
   /** Result-set columns {@link #PRIMARY_LOCATIONS_SQL} exposes, positionally paired with {@link #LOCATION_KEYS}. */
-  static final String[] LOCATION_COLUMNS = { "address1", "city", "postal", "country", "region" };
-  /** Response keys the address columns are attached under (see {@code importExportColumns.js}). */
-  static final String[] LOCATION_KEYS = { "address", "city", "postal", "country", "region" };
+  static final String[] LOCATION_COLUMNS = { "address1", "street", "buildingnumber",
+      "city", "postal", "country", "region" };
+  /**
+   * Response keys the address columns are attached under (see {@code importExportColumns.js} and
+   * the Contacts export hints in {@code contactsImportDescriptor.js}). A NULL or blank column
+   * leaves its key out ({@link #queryChildData}), never a {@code "null"} string.
+   */
+  static final String[] LOCATION_KEYS = { "address", "street", "buildingNumber",
+      "city", "postal", "country", "region" };
   /** Result-set columns {@link #PRIMARY_CONTACTS_SQL} exposes, positionally paired with {@link #CONTACT_KEYS}. */
   static final String[] CONTACT_COLUMNS = { "firstname", "lastname", "email", "phone", "title" };
   /** Response keys the contact-person columns are attached under (see {@code importExportColumns.js}). */
@@ -956,6 +1114,13 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
    * {@code C_BPartner_Location}/{@code C_Location}, which a {@code C_BPartner} row does not
    * carry — the only address-shaped property on it is {@code eTGOLocation}, one concatenated
    * display string that cannot be split back into columns).
+   *
+   * <p>Address keys: {@code address} (composed {@code Address1}), {@code street} (the structured
+   * street, or the whole address line for an address never broken down), {@code buildingNumber}
+   * (only alongside a structured street), {@code city}, {@code postal}, {@code country}, {@code region}. Contact
+   * keys: {@code firstName}, {@code lastName}, {@code email}, {@code phone}, {@code position}. A key
+   * whose column is NULL or blank is absent. Only reached with {@code includeChildData=1}, which
+   * only the list CSV export sends: no UI screen and no MCP tool reads {@code etgoChildData}.
    *
    * <p>Nested rather than flattened onto the row: the export's {@code columns} spec already
    * understands dotted paths ({@code etgoChildData.city}), and a nested object cannot collide

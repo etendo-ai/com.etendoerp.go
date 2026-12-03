@@ -15,6 +15,31 @@ transactional email best-effort. Email delivery failure is audited by the
 transactional email safety store and does not roll back the already committed
 environment.
 
+### Pre-tenant capability bootstrap (ETP-5806)
+
+`GET /sws/go/session`'s response includes a `capabilities` object (`EtendoGoJwtServlet#buildSessionCapabilities`)
+alongside the environment/role-list payload, for backend-only flags that must be known before any
+tenant or role exists — the signup wizard runs ahead of both, so it cannot use the role-scoped
+`capabilities` map `SFWindowAccessMap` serves elsewhere (§8c of `docs/neo-headless.md`). Today it
+carries a single key, `structuredAddressForSepa` (`GoFeatureFlags.isEnabled(FLAG_STRUCTURED_ADDRESS_FOR_SEPA, ...)`,
+per-account targeted, see the ETP-5806 follow-up in `docs/feature-flags-and-tenant-upgrade.md`), which
+the wizard's Company step reads to decide whether to render the structured Street/Number/Building
+Name/City block or the legacy single address field. Add future onboarding-time backend-only flags to
+this same object rather than inventing a second capabilities endpoint.
+
+**`buildSessionCapabilities` is called from every session-creation path, not only session restore
+(ETP-5806 follow-up).** `EtendoGoJwtServlet#writeSessionResponse` — the shared tail of register,
+login and SSO — populates `capabilities` exactly the same way `handleSessionRestore` does. Before
+this fix, only session restore (`GET /sws/go/session`) carried the key: register/login/SSO responses
+omitted it entirely, so `capabilities.structuredAddressForSepa` stayed stuck at its frontend "unknown"
+default (`{}`) for the **entire** onboarding session of a brand-new account — the mount-time
+session-restore call 401s for a not-yet-authenticated visitor, and nothing ever refreshed it after the
+account actually signed up or logged in. Every fresh sign-up therefore saw the legacy single-line
+address field in the Company step regardless of the flag's real value. The frontend
+(`OnboardingFlow.jsx`, `postAuth.js`, `LoginStep.jsx`, `RegisterStep.jsx`) now forwards the
+`capabilities` object from both register (password + SSO) and login (password + SSO) responses into
+`setCapabilities`, matching what session-restore already did.
+
 Client resolution never uses the company name (ETP-5548). The classic path
 creates the client under a **provisioning name** (`ProvisioningClientName`,
 `PEND-<32 hex>`: the checkout `requestId` without hyphens for a paid attempt,
@@ -62,15 +87,17 @@ removed, or reordered — and bump `OnboardingProvisioningChain.CHAIN_REVISION` 
 ```
  1. dataset             — import sampledata XML into the new client/org
  2. accounting          — wire the accounting schema (OnboardingAccountingWiringService#wire)
- 3. periodControl       — open the initial fiscal calendar / period control
+ 3. periodControl       — enable period control on the org; every period never-opened (ETP-5577)
  4. sequences           — generate document-number sequences (AD_SEQUENCE)
  5. orgReady            — mark the org as ready (AD_ORG.isready = Y)
- 6. fiscal              — seed SII descriptions (AEATSII_DESCRIPTION)
- 7. orgInfo             — wire org fiscal/address info from the signup form
- 8. costingSchedule     — schedule the 5-minute Costing Background process (non-fatal, ETP-5190)
- 9. bpGroupAcctPatch    — patch C_BP_Group_Acct columns the core trigger never populates (ETP-4720)
-10. acctdimVisibility   — force flat accounting-dimension visibility (gap K1, ETP-4854)
-11. baseline            — stamp the tenant's data-fix baseline (registerBaseline; always LAST)
+ 6. periodNormalize     — one control row per period/org/doc type, flags recomputed (ETP-5577;
+                          reports progress under periodControl)
+ 7. fiscal              — seed SII descriptions (AEATSII_DESCRIPTION)
+ 8. orgInfo             — wire org fiscal/address info from the signup form
+ 9. costingSchedule     — schedule the 5-minute Costing Background process (non-fatal, ETP-5190)
+10. bpGroupAcctPatch    — patch C_BP_Group_Acct columns the core trigger never populates (ETP-4720)
+11. acctdimVisibility   — force flat accounting-dimension visibility (gap K1, ETP-4854)
+12. baseline            — stamp the tenant's data-fix baseline (registerBaseline; always LAST)
 ```
 
 The `orgReady` and `fiscal` steps were added to fix the "environment not ready
@@ -211,35 +238,104 @@ for the full design rationale, and
 for the original ticket analysis.
 
 ### `OnboardingPeriodControlService`
-Step 3. Opens the initial fiscal calendar / period control for the new
-client/org so documents can be posted from day one. The chain opens every period
-through the month the tenant is **built** and leaves later periods never-opened.
+Step 3 (`wire`) enables period control on the new organization and wires it to the imported
+calendar, writing **every** control row as never-opened (`N`). The chain does not decide which
+periods start open, because it also builds pooled tenants before anyone knows whether a demo or a
+productive signup will claim them (ETP-5577). Step 6 (`normalize`, right after `orgReady`, the
+last step that can add control rows) leaves exactly one control row per (period, ready
+organization, document base type) and recomputes `C_Period.OpenClose`; it is idempotent.
 
-**Demo trial window (ETP-5575).** A demo needs more: its trial lasts
-`etendo.go.demo.trial.days` / `ETGO_DEMO_TRIAL_DAYS` (default 15), so a signup at
-the end of a month could not post the next month, and a pooled tenant kept the
-window of its build month. `openDemoTrialWindow` widens it to the whole trial:
-every never-opened period whose start is on or before `ETGO_DemoTrialStartedAt` +
-trial days is opened.
+**Initial period state, after the commit (ETP-5577).** Which periods start open is decided per
+tenant type by `OnboardingInitialPeriodStateService`, after the onboarding commit:
 
-- **Where.** `EtendoGoJwtServlet.openDemoTrialPeriodsBestEffort`, right after the
-  onboarding commit and before `completeCommittedOnboarding`, for every non-paid
-  onboarding — pooled and classic alike. Paid (productive) onboardings are not
-  affected.
-- **Best effort.** It runs in its own transaction with the commit inside the try:
-  any failure rolls back only this step, the tenant keeps the chain's window, and
-  the onboarding still succeeds. Log markers: `ETP-5575 demo period window
-  started|done|failed for client <id>` — a `started` without `done`/`failed`
-  means the step never finished.
-- **Open-only.** Only `N` (never opened) control rows are flipped to open; rows a
-  user closed (`C`) or closed permanently (`P`) are never touched. Every control
-  row of the period is considered, including the duplicated copy `AD_ORG_READY`
-  inserts, because posting needs any open row but costing reads any non-open row
-  as closed. `C_Period.OpenClose` is then recomputed from the controls.
-- **No year creation.** If the trial end falls beyond the calendar's last period,
-  what exists is opened and a WARN is logged (follow-up: ETP-5586).
+| Tenant | Initial state |
+|---|---|
+| demo | every period through the end of the trial (`openDemoTrialWindow`, below) |
+| productive | none. The calendar is made to cover the signup year (every calendar year in [now − 1 day, now + 1 day], since the tenant's timezone is unknown); every other year is deleted with its periods and control rows (ETP-5744) unless one of its periods was ever opened (a non-`N` control row, core's `@PeriodAlreadyUsed@` rule), so a tenant created in 2027 does not keep the dataset's 2026; controls are normalized, and every period stays never-opened. The owner reviews the calendar in "Primeros pasos" and opens the periods they want (`applyProductiveInitialState`) |
+
+- **Markers.** Two client preferences, written by `markPending` inside the onboarding
+  transaction: `ETGO_InitialPeriodStatePending` (value: org, admin user and admin role the step
+  runs as; deleted on success) and, for a productive signup only, `ETGO_CalendarReviewRequired`
+  (`Y`). Tenants created before ETP-5577 have neither, so nothing here ever touches them and they
+  never see the calendar review. Like every `Preferences.setPreferenceValue` row, both are owned
+  by client `0` and point at the tenant through `VISIBLEAT_CLIENT_ID`. The step runs with the
+  tenant as the current client, and the DAL write check refuses deleting a client-0 row from
+  there, so the pending marker is removed as system (`SystemContext`, the same as
+  `TenantPlanService.retireProductivePreference`). Until ETP-6212 it was removed in admin mode
+  with the client check on, and the step failed on every onboarding.
+- **Where.** `EtendoGoJwtServlet.applyInitialPeriodStateBestEffort`, right after the onboarding
+  commit and before `completeCommittedOnboarding`, for pooled and classic onboardings alike.
+- **Best effort, retried on environment entry.** Own transaction, commit inside the try: a
+  failure rolls back only this step, the onboarding still succeeds, and the pending marker
+  survives. `retryInitialPeriodStateOnLogin` re-runs it while the marker exists, but only when
+  someone enters the environment: `handleSessionEnvironment` (cookie session) or the legacy
+  environment login (`writeEnvironmentLoginResponse`). Two cases never retry it: a support
+  session (`SupportHandoffService` creates the session already inside the tenant) and a session
+  that already carries the environment. Log markers:
+  `ETP-5577 initial period state started|done|failed for client <id>`.
+- **Runbook — tenants whose initial state never applied:**
+
+  ```sql
+  SELECT c.ad_client_id, c.name, p.value AS pending_args, p.updated
+  FROM ad_preference p JOIN ad_client c ON c.ad_client_id = p.visibleat_client_id
+  WHERE p.attribute = 'ETGO_InitialPeriodStatePending';
+  ```
+
+  Join on `visibleat_client_id`: the row's own `ad_client_id` is always `0`. A row older than a
+  few minutes means the post-commit step failed and nobody has entered the environment since
+  (search the logs for `ETP-5577 initial period state failed`). The next environment entry by
+  any user retries it.
+
+**Default contact category, after the commit (ETP-5791).** The GOClient dataset
+(`referencedata/sampledata/GOClient/C_BP_GROUP.xml`) ships four contact categories with their
+contact types (`EM_ETGO_ISCUSTOMER`/`EM_ETGO_ISVENDOR`): Proveedor (vendor), Cliente (customer,
+**the dataset default**), Acreedor (vendor) and Cliente/Proveedor (both). With the
+`contact-category-type` feature flag on, `OnboardingDefaultContactCategoryService` makes
+Cliente/Proveedor the tenant's only default category; with it off nothing runs and the tenant keeps
+Cliente, as before ETP-5791.
+
+- **Where.** `EtendoGoJwtServlet.applyDefaultContactCategoryBestEffort`, right after the initial
+  period state, for pooled and classic onboardings alike. The flag is per account, and it is
+  evaluated for the **account the tenant is handed to** (`ContactTypeRules.isEnabled(accountEmail,
+  clientId)` — the hand-over runs as System, so the current user would target nobody), **at hand-over**, never when
+  the pool fills: a pool tenant built with the flag off and claimed with it on gets the new default.
+- **How the category is found.** GOClient id `E075D97EFB264D028E8652E5CA057518` through the
+  import's `AD_REF_DATA_LOADED` mapping, falling back to `Value = 'Cliente/Proveedor'` within the
+  tenant; never by display name. Every other default category of the tenant is un-defaulted (the
+  contact's AD default takes `MAX(c_bp_group_id)` among defaults, so two would be arbitrary).
+- **Idempotent and best effort.** Only rows whose `IsDefault` changes are written. A tenant
+  without the category (a pool tenant built from an older dataset, a renamed or deleted category)
+  logs `ETP-5791 client <id> has no 'Cliente/Proveedor' contact category` and is skipped. Own
+  transaction; any failure rolls back only this step and never fails the onboarding.
+- **Existing tenants.** Tenants created while the flag was off keep Cliente as default when the
+  flag is later turned on — the same "existing data is not re-derived" rule the ticket applies to
+  contacts. No data-fix exists or is needed.
+
+**Demo trial window (ETP-5575).** A demo's trial lasts `etendo.go.demo.trial.days` /
+`ETGO_DEMO_TRIAL_DAYS` (default 14, `TenantEnvironmentLifecycleService.DEFAULT_TRIAL_DAYS`), so a signup at the end of a month must be able to post the
+next month. `openDemoTrialWindow` opens every never-opened period whose start is on or before
+`ETGO_DemoTrialStartedAt` + trial days. It runs as the demo branch of the initial period state
+above (so a pooled demo built in an earlier month is evaluated at claim time).
+
+- **Open-only.** Only `N` (never opened) control rows are flipped to open; rows a user closed
+  (`C`) or closed permanently (`P`) are never touched. `C_Period.OpenClose` is then recomputed
+  from the controls.
+- **Creates the years the trial needs (ETP-5744).** Before opening, it ensures every calendar year
+  in [min(trial start, now) − 1 day, max(trial end, now + 1 day)] through
+  `FiscalCalendarSupport.ensureYear` (server time zone; the day of margin covers a 31 December /
+  1 January signup, as on the productive branch). So a trial crossing into January opens January,
+  and a demo created or claimed after the dataset's last year (2026) still gets an open period.
+  The core `C_PERIOD_TRG` trigger adds one never-opened control row per new period, so no
+  normalization runs. An existing year is left alone.
+- **Demos keep the dataset's 2026.** Unlike productive tenants, demos are not pruned: the sample
+  data (loaded only when not a paid upgrade, `OnboardingSampleDataDefinition.isEligible`) posts on
+  fixed 2026 dates, so deleting 2026 would break it. Follow-up: move the sample-data dates to the
+  signup year, then demos can drop it too.
 - **Existing demos** were widened through October 2026 by the corrective data-fix
   `R44-demo-periods-open-through-oct-2026` (etendo_schema_forge).
+
+**Calendar review (ETP-5577).** See "Accounting calendar review (First Steps step)" below for the
+endpoints a productive owner uses to confirm or regenerate the calendar.
 
 ### `OnboardingSequenceGeneratorService`
 Generates `AD_SEQUENCE` records for all document types that require a number
@@ -270,6 +366,29 @@ invoice. Runs under the admin user's execution context.
 Step 7. Wires the org's fiscal/address information collected on the signup
 form (country, fiscal ID, address) onto the newly created `AD_Org`/legal
 entity.
+
+**Structured address block (ETP-5806), gated behind `structured-address-for-sepa`.** This
+backend-only flag (TTL 2026-11-15, see "Pre-tenant capability bootstrap" in the Overview above and
+`docs/feature-flags-and-tenant-upgrade.md` §1) controls
+whether the signup wizard's Company step collects Street/Number/Building Name/City instead of a
+single free-text address line. **While off** (default pre-launch), `address` is the only field
+read and `createLocation` populates `Address1` from it exactly as before this ticket — the 3
+structured fields are never read even if a stale client still sends them. **While on**, the wizard
+also sends `streetName`/`buildingNumber`/`buildingName`/`city`; `streetName`/`city` are mandatory
+together **only once the user has started filling the block in**
+(`EtendoGoJwtServlet#validateStructuredAddressBlock`) — a blank block is still accepted, matching
+the step's minimalist, fully-optional-address design. `buildingNumber` is **not** independently
+mandatory (ETP-5806 follow-up, same rule as the 3 NEO handlers — see `neo-headless.md`
+§4.12.9 "`buildingNumber` fallback, now consistent across every channel"): a blank/omitted value
+with a present `streetName` resolves to the literal `"s/n"` via
+`StructuredAddressComposer#effectiveBuildingNumber`, both at this validator (so a direct caller that
+omits it is no longer rejected with a 400) and again at `OnboardingOrgInfoService#applyAddressFields`
+(so it is what actually gets persisted). `OnboardingOrgInfoService#applyAddressFields` then
+prioritizes the structured fields over the legacy `address` when both are present, computing
+`addressLine1`/`addressLine2` via `StructuredAddressComposer` (the same algorithm every other
+address popup uses) and persisting the 3 raw columns alongside them. `OnboardingWarehouseAddressService`
+copies the 3 structured columns too, when it mirrors the org's fiscal address onto the default
+warehouse — see `OnboardingWarehouseAddressService`'s `copyLocationFields`.
 
 ### `OnboardingCostingScheduleService`
 Step 8 (ETP-5190; cadence lowered to 30 s by ETP-5370). **Non-fatal**, like
@@ -390,8 +509,6 @@ names that the import step processes. Key entries and their rationale:
 
 | Table | Reason |
 |-------|--------|
-| `C_BP_TAXCATEGORY` | Referenced by `C_TAX`; must be imported before tax records |
-| `C_TAX` / `C_TAXCATEGORY` | VAT rates required for invoicing |
 | `C_DOCTYPE` | Document types (invoice, order, etc.) — base names are always **English** |
 | `C_DOCTYPE_TRL` | Document-type translations. Added in ETP-5079: without it a tenant got 49 doc types and **zero** translations, so every document type rendered with its English base name whatever the user's language |
 | `C_PAYMENTTERM` | Payment terms required for invoicing |
@@ -403,11 +520,24 @@ file contains — `C_BPARTNER`, for instance, is absent, so onboarding creates n
 sample business partners at all. Editing an XML for a non-listed table changes
 nothing for a new tenant.
 
+**Tax tables are System data, not tenant data.** `C_TAX`, `C_TAXCATEGORY` and
+`C_BP_TAXCATEGORY` (the supplier/customer tax categories that select the
+withholding variants) are NOT on the list: they ship at `ad_client_id = '0'` in
+the `Spanish_Fiscal_Taxes_Go` dataset of `com.etendoerp.go.localization.es.data`
+and every tenant shares them. `C_BP_TAXCATEGORY` was imported per client until
+ETP-4177 moved the taxes to System; a System tax cannot reference a per-client
+category, so the link was lost and `C_GETTAX` proposed a `-24%R` withholding
+variant to every vendor without a category. ETP-6428 moved the 23 categories to
+System (which needs `C_BP_TaxCategory` at access level System/Client, set by the
+`com.etendoerp.go.template` config script), stopped the per-client import, and
+ships the corrective twin `R59-bp-taxcategory-*` in `etendo_schema_forge` for
+tenants created before it.
+
 **Dataset content corrected by ETP-5079.** The bundled data now ships: price
 lists named "Tarifa de venta/compra principal", both shipping `ISDEFAULT='Y'`
 so each is the default for its direction (ETP-5190 — the Product window's Price
 tab resolves the tariff through that flag); a **single** warehouse
-"Almacen Principal" (value `AG`) with one locator; **no** sample products —
+"Almacén Principal" (value `AG`) with one locator; **no** sample products —
 only the internal `ETGO_DTO` "Discount" product the inline-discount feature
 resolves at runtime, which is not sample data and must never be removed; **no**
 default financial accounts (a consequence a tenant must accept: it cannot
@@ -502,6 +632,34 @@ References from sample rows to base rows carry GOClient ids and resolve through 
 | Organization | 4 partners, 3 products, the warehouse and its locator at org `0` | Every row at the tenant's business org. A partner at `0` fails the import: `EM_Etgo_Identifier` is generated from a transactional sequence onboarding only creates for the business org |
 | Per-entity posting accounts | GOClient's `*_ACCT` rows | Provisioned by `OnboardingAccountingWiringService#provisionSampleDataPostingAccounts` from the tenant's defaults (`A_ASSET_ACCT` is imported: the wiring has no asset statement) |
 | Document sequences | Still at 1000000 / 10000000 despite documents up to 1000010 | Moved past the highest imported number, so the first real document never repeats a sample number |
+| Dates (ETP-6495) | Fixed, up to `DATE_ANCHOR` (2026-04-16) | Every date moved by the same number of days so `DATE_ANCHOR` lands on the import date; spacing and time of day are kept, `9999-*` sentinels are not moved. The dashboard widgets measure windows ending now, so fixed dates would leave them empty once they age out |
+| Calendar (ETP-6495) | Has the years its documents fall in | Before the import, `OnboardingPeriodControlService#openPeriodsCovering` ensures every year from `EARLIEST_DATE` (shifted) to the import date and opens its never-opened periods. Needed because the demo trial window runs before the sample-data import and only ensures the trial's years |
+
+**What the dashboard shows (ETP-6495).** The sample data is built so a new demo opens on a green
+dashboard in every range of the period selector (month, 30 / 90 days, year, 12 months): positive
+net result, revenue above the previous period, positive "Caja" balance and more pending collections
+than payments. Its pieces: a large collected sale on the anchor day (it covers the 207 k€ purchase
+of the same day, which a "this month" window opened on the 1st sees alone), small collected sales
+at anchor − 28/30/31/120/365/370 days so every comparison window has a smaller previous period,
+and one draft of each document (sales/purchase order, sales/purchase invoice, goods
+shipment/receipt). `OnboardingSampleDataDefinitionTest#testTheShiftedSampleDataKeepsTheDashboardGreenOnEverySignupDay`
+replays the widget windows over five years of signup days and fails if a dataset change turns any
+of them red.
+
+**Changing the sample data.** Author the documents in GOClient on a throwaway local environment
+(through the NEO API, with explicit dates no later than `DATE_ANCHOR`; the price lists start on
+2026-01-01, so an earlier sale needs explicit line prices), then `./gradlew export.sample.data
+-Dclient=GOClient -Dmodule=com.etendoerp.go`. **Never commit that export as is**: it serializes the
+whole environment, so it also carries drift unrelated to the change (extension columns of other
+modules, role access rows, scheduler state, rows the environment lacks shown as deletions). Keep
+`HEAD` and add only the new rows (minus columns the file does not have) plus the derived totals the
+new documents move (`FIN_FINANCIAL_ACCOUNT.CURRENTBALANCE`, `M_STORAGE_DETAIL.QTYONHAND` /
+`PREQTYONHAND`, `C_BPARTNER.SO_CREDITUSED`). Never take `AD_SEQUENCE.CURRENTNEXT`: sequences must
+ship unused (`OnboardingDatasetCorrectionsSampleDataTest`); the sample-data service moves them past
+the imported numbers after the import. Leave `FACT_ACCT` out and
+the new documents `POSTED='N'`, and move load-day technical dates (`CREATED`, `UPDATED`, SII /
+TicketBAI registration) to the anchor day so the shift never puts them after the import date.
+Update `DATE_ANCHOR` / `EARLIEST_DATE` if the new documents fall outside them (a test enforces it).
 
 **Idempotent.** A tenant whose `AD_REF_DATA_LOADED` already maps any GOClient business partner is
 left untouched (`Outcome.ALREADY_PRESENT`).
@@ -523,7 +681,7 @@ one. **Off by default** — with flag `onboarding-tenant-pool` off (see
 
 | Setting | Property / env | Default |
 |---|---|---|
-| switch | flag `onboarding-tenant-pool` (`etendo.go.flags.onboarding-tenant-pool` / `ETGO_FLAG_ONBOARDING_TENANT_POOL`, or ConfigCat) | off |
+| switch | flag `onboarding-tenant-pool` (`etendo.go.flags.onboarding-tenant-pool` / `ETGO_FLAG_ONBOARDING_TENANT_POOL`, or the hosted control plane — Datadog / ConfigCat) | off |
 | pool size (READY tenants kept) | `etendo.go.onboarding.pool.size` / `ETGO_ONBOARDING_POOL_SIZE` | 3 (clamped 0–20) |
 | max age of a READY tenant | `etendo.go.onboarding.pool.maxAgeHours` / `ETGO_ONBOARDING_POOL_MAX_AGE_HOURS` | 168 |
 | provisioning lease | `etendo.go.onboarding.pool.leaseMinutes` / `ETGO_ONBOARDING_POOL_LEASE_MINUTES` | 60 |
@@ -606,15 +764,22 @@ skipped, not waited for), and a failure anywhere later rolls the claim back and 
   (ETP-5638). The other derived names fit the 40-character company name whole;
 - admin `AD_User`: username (`buildClientUsername`), name (full name, else username),
   description, email, password hash, **active**;
-- the signup address onto the pooled fiscal location's street line.
+- **not** the address (ETP-5806 follow-up). It used to be written here, from the legacy free-text
+  `address` alone, because `OnboardingOrgInfoService` refused to touch a location that already
+  existed — and a pooled tenant always has one, created empty by its pool build. That made the
+  claim the only address writer on the pooled path, and it knew nothing about the structured SEPA
+  fields or the city, so a signup that filled them lost the whole address silently.
+  `ensureOrgInfoLocation` now completes an *existing but still blank* location instead (it never
+  overwrites a populated one), so classic and pooled persist the address through the same code.
 
 After it, the servlet runs its existing calls: owner marking (`resolveAdminContextData`), the paid
-upgrade side effects (mark productive, revert forced test mode), `orgInfo` (tax id) and
-`warehouseAddress` (re-copies the fiscal address) — the only chain steps that consume signup
-data — then data transfer, `markDemoReady` (the trial clock starts at the claim, not at pool time),
-commit, the demo trial window (ETP-5575: re-evaluates the periods of a pooled demo built in an
-earlier month, see `OnboardingPeriodControlService`), the `environment-ready` email and costing
-activation. The stream skips the `organization`
+upgrade side effects (mark productive, revert forced test mode), `orgInfo` (tax id **and the whole
+address**, see above) and `warehouseAddress` (re-copies the fiscal address) — the only chain steps
+that consume signup data — then data transfer, `markDemoReady` (the trial clock starts at the claim, not at pool time),
+commit, the initial period state (ETP-5577: a demo's trial window, re-evaluated for a pooled demo
+built in an earlier month, or a productive tenant's never-opened signup year; see
+`OnboardingPeriodControlService`), the default contact category (ETP-5791, flag
+`contact-category-type`, evaluated at claim time), the `environment-ready` email and costing activation. The stream skips the `organization`
 and `dataset`…`baseline` steps.
 
 ### Performance observability (ETP-5500)
@@ -649,7 +814,8 @@ tenant.
 The onboarding flow participates in the local-account transactional auth email
 model:
 
-- `/sws/go/register` sends `new-account` after the account commit.
+- `/sws/go/register` sends `new-account` after the account commit; since ETP-6081 it carries
+  the one-time login link (see *Sign-up without a password* below).
 - `/sws/go/onboarding` sends `environment-ready` only after onboarding commits.
 - Both emails use server-generated links based on `etendo.go.app.baseUrl` or
   `ETGO_APP_BASE_URL`.
@@ -692,6 +858,49 @@ that email as authoritative. The Google implementation does this for any email
 verified by Google (where the `email_verified` claim is `true`). No email
 verification fields or login gates are added.
 
+## Terms and conditions and phone at sign-up (ETP-6081)
+
+- **Terms.** The register screen states that creating the account accepts the terms and
+  conditions, under both the form and the SSO button, and opens them in a popup from
+  `GET /sws/go/terms`. Every account created at sign-up (form, SSO, company invitation, signup
+  API) stores `TERMS_ACCEPTED_AT` and `TERMS_VERSION`. Full reference:
+  [terms-and-conditions.md](terms-and-conditions.md).
+- **Phone.** The register form asks for an optional phone: a prefix selector (two-letter country
+  code and dialling code, `ES +34`) plus the number. `POST /sws/go/session/register` receives one
+  `phone` value, `+34 600123456`, and stores it in `ETGO_ACCOUNT.PHONE` with the account. A value
+  that is not a phone is dropped, never refused. An SSO sign-up skips the form, so it has no phone,
+  and a company invitation does not ask for it. It reaches the HubSpot contact
+  ([hubspot-sync.md](hubspot-sync.md)).
+
+## Sign-up without a password (ETP-6081)
+
+The register form asks for name, email and, optionally, a phone. No password.
+
+- **The account.** `POST /sws/go/session/register` (and legacy `/register`) treats `password` as
+  optional. Without one the account is created with no local password, like a signup API account;
+  a password that is sent is still checked against the policy and stored, so a client that asks
+  for one keeps working. The session opened by the register call carries the onboarding on in that
+  browser (`AUTH_METHOD = 'link'` for a passwordless account).
+- **The welcome mail.** `new-account` carries the **one-time login link**
+  (`/onboarding?loginToken=`), valid 7 days, instead of the confirmation-only link.
+  `AccountRegistrationService.issueEmailVerification` stores one token as both the confirmation
+  token and the login link (`EmailVerificationDalHelper.storeEmailVerifyToken`), so:
+  - the account stays gated from creating its environment exactly as before
+    (`isEmailVerificationPending`, ETP-4798);
+  - following the link (`POST /sws/go/session/link`) spends it, confirms the address and opens a
+    session in any browser;
+  - an old `?verifyToken=` link keeps working, because the confirmation columns are unchanged.
+- **Resend.** "Send the link again" (`/verify-email/resend`) mails a fresh login link in the
+  `verify-email` message; a send that fails puts back the previous token and link, so the one
+  already in the inbox keeps working.
+- **Coming back later.** The link works once. Afterwards the account signs in through "Forgot
+  password?", which for an account with no password mails `set-password` and lets it create one.
+  The login screen says so under that action ("Created your account without a password?"). A
+  password sign-in of a passwordless account still answers `INVALID_CREDENTIALS`, the same as a
+  wrong password, so the screen does not reveal which addresses have an account.
+- **Company invitations are unchanged.** The invitation's register screen still asks for a password
+  (`RegisterStep askPassword`), because `register-and-accept` requires one.
+
 ## Onboarding Draft (resume support)
 
 The create-environment wizard can be resumed after a re-login. The in-progress
@@ -713,7 +922,10 @@ Endpoints (session-token auth, same Bearer model as `/me`):
 
 The draft is cleared automatically (best-effort, non-blocking) by
 `POST /sws/go/onboarding` right after the environment commit succeeds, so a
-completed onboarding never resurrects a stale wizard.
+completed onboarding never resurrects a stale wizard. The clear is written as
+system (`SystemContext`, ETP-5047) because `ETGO_ACCOUNT` is a client-0 row the
+new tenant's context may not write, and a failed clear is rolled back without
+blocking the onboarding.
 
 The frontend (`OnboardingPage.jsx`) fetches the draft when an authenticated
 account has zero environments, restores step + form, shows a one-time
@@ -753,6 +965,10 @@ the tenant is on the free plan:
 |---|---|---|
 | free / trial | create-account, company-data, products, contacts, team | `x/5` |
 | productive | the five above plus fiscal-config and invoice-sequence | `x/7` |
+
+Two server-owned productive rows come on top when their server says so: the demo data transfer
+and, since ETP-5577, "Revisar calendario contable" (see "Accounting calendar review" below).
+Neither is a checklist id.
 
 The reason is functional, not cosmetic: a document series a tenant abandons after the trial
 numbers nothing, and the fiscal setup is what the productive environment gets created with.
@@ -890,6 +1106,69 @@ self-healed existing tenants converge on the same access set.
 - **Idempotent.** Re-running on the next restart grants nothing new.
 - **No SQL migration.** Existing databases self-heal on the next Tomcat restart.
 
+## Accounting calendar review (First Steps step)
+
+A productive tenant starts with every accounting period never-opened (ETP-5577, see
+`OnboardingPeriodControlService`), so its first completion, payment or posting is refused with
+`PeriodNotAvailable` until a period is opened. The "Revisar calendario contable" First Steps row
+lets the owner settle the calendar first: keep it, or replace it with one fiscal year that starts
+in another quarter (a company whose fiscal year is not January–December). It is not a checklist
+id: the server derives its state. It ships unflagged by decision (2026-10-14): the initial period state, this
+step and the refusal recovery land in one release, so a flag would guard nothing.
+
+- **`required`** — the tenant carries `ETGO_CalendarReviewRequired` (productive signups since
+  ETP-5577). Only then is the row shown.
+- **`reviewed`** — the owner confirmed or regenerated (`ETGO_CalendarReviewed` client preference),
+  **or** any period was ever opened (a non-`N` control, or an open in `C_PeriodControl_Log` from
+  the Calendar window or the MCP), **or** anything was posted. So opening a period from Calendar
+  completes the row too.
+
+Endpoints (`CalendarReviewService`, session auth, scoped to the session's tenant):
+
+- `GET  /sws/go/onboarding/calendar-review` — any user of the tenant. Returns `required`,
+  `reviewed`, `pending` (= required and not reviewed), `reviewedAt`, `anyPeriodOpened`,
+  `anyPostedFact`, `canRegenerate`, the current year (`year`, `startDate`, `endDate`,
+  `periodCount`), `fiscalYearStart` (`JANUARY|APRIL|JULY|OCTOBER` or `null`) and `isOwner`.
+- `POST /sws/go/onboarding/calendar-review/confirm` — marks the calendar reviewed.
+- `POST /sws/go/onboarding/calendar-review/regenerate` — body
+  `{ "fiscalYearStart": "JANUARY|APRIL|JULY|OCTOBER" }`. Deletes the calendar's years and periods
+  and creates one fiscal year containing today that starts on that month, then marks it reviewed.
+  The calendar's `C_PeriodControl_Log` rows go first (core `C_PERIOD_TRG2` only removes those
+  keyed by `periodno`; a classic year-level close log would otherwise block the delete).
+  `400` for another value; `409` when there is no calendar, a period was ever opened, anything was
+  posted, any other table references a period or year of the calendar (FK scan over the
+  catalog), or a user other than the owner created or changed a year or period of it (e.g. a
+  Finance user who created next year's periods: regenerating would silently delete them). The
+  onboarding rows belong to the system users `0`/`100` and the owner may regenerate over their
+  own changes, so neither counts (`CALENDAR_EDITORS_SQL`, `firstNonOwnerEditor`). `canRegenerate`
+  in the state applies the same rule.
+
+Both `POST`s answer `403` unless the caller is the owner (`EM_ETGO_Is_Owner`) of **this** tenant:
+regenerate deletes the calendar, so owning another environment of the account is not enough. Both
+answer the new state.
+
+**When a refusal still happens.** `PeriodNotAvailable` is published in `messageKeys` by document
+completions (core procedures, via `NeoProcessService`; classic processes that hand their error over already translated — `ProcessInvoiceUtil`, `FIN_AddPaymentFromJournal`, the latter in English whatever the user's language — are recognised from the message text in any language by `NeoMessageTranslator.recognizeMessageKeys`, in `translateClassicResult`), by a refused save (`NeoCrudHandler` answers 400 with `PeriodNotValid`, which `GL_JOURNAL_CHK_RESTRICT_TRG` raises for the same condition, instead of a 500), by posting (`DocumentPostingService`,
+`STATUS_PeriodClosed`) and by payment registration (`MessageKeyedException` →
+`NeoResponse.error(int, OBException)` → `error.messageKeys`). Any other handler that turns a core
+refusal into `error(400, e.getMessage())` loses the key; `NeoServlet.writeResponse` restores it
+with `NeoResponse.identifyPeriodRefusal`, which recognises the text of `PeriodNotAvailable` /
+`PeriodNotValid` in any language on an error body that names no keys (4xx business refusals only: 401/403/404 and 5xx are skipped; the AD_Message texts are cached per key). Core `Utilities.checkPeriod`
+refuses with a raw, untranslated `@ETPR_PeriodClosedForUnRemovePayment@` worded for removing
+payments: the cash close confirm and the reconciliation reactivate / remove-operation guards
+answer `NeoResponse.periodNotAvailable(409, <the refused action>)` instead (the keyed refusal, its text prefixed with what could not be done, for a caller that reads it), and `identifyPeriodRefusal` rewrites that
+token as the keyed `PeriodNotAvailable` refusal on any other path (e.g. reactivating a reconciled
+movement). The cash close's second check — a marked movement whose own accounting date is in a
+closed period — keeps its sentence naming the movement and adds `error.messageKeys`
+(`PeriodNotAvailable`) plus `error.periodDate` (the movement's date), so the SPA opens the fiscal
+year that holds the movement, not the close's. The SPA turns it into a toast that
+points the owner to this row while the review is pending (an owner whose account dismissed First
+Steps, which is per account, goes to Calendar) and everyone else, and everyone afterwards, to
+Calendar: opening a period completes the review, and the Calendar window's own access decides who
+may open one, so an admin or Finance user invited by the owner can open the first period — to the fiscal year whose period contains the document's date, so a July–June
+calendar sends a January date to the year that started the previous July; the MCP adds a `hint` telling the agent to ask the user before opening the
+period with the `openClose` action of `open-close-period-control`.
+
 ## Invoice numbering (First Steps step)
 
 Invoice numbering is configured in the **Document Sequence** window (`document-sequence`,
@@ -906,9 +1185,10 @@ meant two ways to write the same rows.
 
 ### Prefix validation
 
-`DocumentSequenceHandler` (a `NeoHandler` bound to the spec's `Java_Qualifier`) rejects a prefix
+`DocumentSequenceHandler` (a `NeoHandler` bound by `@NeoExtension(spec = "document-sequence",
+entity = "sequence")` since ETP-5837) rejects a prefix
 the Spanish fiscal localizations would refuse, **before** it is stored — see
-`docs/neo-headless-extensibility.md` for the handler pattern. Classic validates the same rules,
+`docs/neo-headless.md` §5.3.a for the binding. Classic validates the same rules,
 but only inside `ProcessInvoiceTbaiHook.preProcess`, which runs when a *rectificative* invoice is
 completed in a TicketBAI-configured organization. A prefix chosen during onboarding therefore
 went unchecked for as long as it took to issue that first corrective invoice.
@@ -942,7 +1222,7 @@ A tenant sets its own fiscal identifier at exactly two moments, and both are gua
 The browser runs the same three rules in `tools/app-shell/src/lib/taxIdValidation.js` so the user
 is told before the round trip; the two Java call sites are what make it binding.
 
-The wizard's own step lives in the published `@etendosoftware/etendo-go-core` package, whose
+The wizard's own step lives in the published `@etendo-ai/etendo-go-core` package, whose
 `CompanyStep` takes no validator from `config` — so it is guarded from the consuming repo instead:
 `coreSteps` is a plain `{ id, component }` array and `onNext` is a prop, so
 `pages/onboarding/onboardingSteps.jsx` swaps in a wrapper that validates before delegating.

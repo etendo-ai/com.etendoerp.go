@@ -40,6 +40,10 @@ final class McpConstants {
   /** Requested output format of a {@code generate_*} report tool (ETP-4793 / IMP-19). */
   static final String PARAM_FORMAT = "format";
   static final String PARAM_PARENT_ID = "parentId";
+  /** ETP-5852: etendo_list across every parent, asked for on purpose. */
+  static final String PARAM_ALL_PARENTS = "allParents";
+  /** The record id a tool acts on or, for {@code etendo_schema(view:"actions")}, judges. */
+  static final String PARAM_ID = "id";
   static final String PARAM_ASSET_ID = "assetId";
   /** Widget enum key for the {@code etendo_widget} tool. */
   static final String PARAM_WIDGET = "widget";
@@ -77,6 +81,33 @@ final class McpConstants {
   static final String TOOL_NEO_REQUEST_IMAGE_UPLOAD = "etendo_request_image_upload";
   /** Tool name of the read-only ticket-status lookup (ETP-5184). */
   static final String TOOL_NEO_GET_IMAGE_UPLOAD = "etendo_get_image_upload";
+  /** Tool name of the single-use attachment upload link request (ETP-5715). */
+  static final String TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD = "etendo_request_attachment_upload";
+  /** Tool name of the read-only listing of a document's attachments, download links included (ETP-5715). */
+  static final String TOOL_NEO_LIST_ATTACHMENTS = "etendo_list_attachments";
+  /** Tool name of the removal of one attachment of a document (ETP-5715). */
+  static final String TOOL_NEO_DELETE_ATTACHMENT = "etendo_delete_attachment";
+  /** Tool name of the read-only fetch of the PDF the application stored for a document (ETP-5715). */
+  static final String TOOL_NEO_GET_DOCUMENT_PDF = "etendo_get_document_pdf";
+  /** Tool name of the document email send, the application's "Enviar" (ETP-5715). */
+  static final String TOOL_NEO_SEND_DOCUMENT_EMAIL = "etendo_send_document_email";
+  /** Tool name of the single-use link that stages a document (PDF or image) for data extraction (ETP-5715). */
+  static final String TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD =
+      "etendo_request_document_extraction_upload";
+  /** Tool name of the data extraction of a staged supplier-invoice document, read-only (ETP-5715). */
+  static final String TOOL_NEO_EXTRACT_INVOICE_DOCUMENT = "etendo_extract_invoice_document";
+  /** Error code: the extraction service could not be used (503, ETP-5715). */
+  static final String ERROR_OCR_UNAVAILABLE = "ocr_unavailable";
+  /** Error code: the staged document exists but its file has not been uploaded yet (409, ETP-5715). */
+  static final String ERROR_NOT_UPLOADED = "not_uploaded";
+  /** HTTP-style status for a request the service rejected before running (ETP-5715). */
+  static final int STATUS_BAD_REQUEST = 400;
+  /** HTTP-style status for a dependency that cannot be reached (ETP-5715). */
+  static final int STATUS_SERVICE_UNAVAILABLE = 503;
+  /** Error code: the document has no stored PDF yet (409, ETP-5715). */
+  static final String ERROR_NO_PDF = "no_pdf";
+  /** Error code: the stored PDF predates the document's last change and is not current (409, ETP-5715). */
+  static final String ERROR_PDF_STALE = "pdf_stale";
   /**
    * Hard cap on the DECODED size of {@link #TOOL_NEO_UPLOAD_IMAGE}'s {@code data_base64}.
    *
@@ -240,12 +271,12 @@ final class McpConstants {
    * own step — a create path that silently persists a zero gross amount is a data bug worth
    * landing on its own evidence rather than inside a re-enablement. ETP-5528 left this shared path
    * as it is: sales order and sales quotation lines get the amounts from their own customizations
-   * ({@code OrderLineDiscountSupport}) on every create, and so do sales invoice lines
-   * ({@code SalesInvoiceLineHandler} → {@code InvoiceLineAmountSupport}: {@code lineNetAmount} and
-   * {@code grossAmount}). Every other entity still does not on {@code etendo_create}, as on
-   * {@code develop} — purchase invoice lines and purchase order lines included (a purchase invoice
-   * line still persists {@code lineNetAmount 0} / {@code grossAmount 0}) — see
-   * {@code neo-headless.md} §4.12.9 and §4.12.20.
+   * ({@code OrderLineDiscountSupport}) on every create, and so do sales and purchase invoice lines
+   * ({@code SalesInvoiceLineHandler} / {@code PurchaseInvoiceLineHandler} →
+   * {@code InvoiceLineAmountSupport}: the discounted price, {@code lineNetAmount} and
+   * {@code grossAmount}, recalculated on an update too — ETP-5710). Every other entity still does
+   * not on {@code etendo_create}, as on {@code develop} — purchase order lines included (ETP-5727)
+   * — see {@code neo-headless.md} §4.12.9 and §4.12.20.
    *
    * <p>The guard against this drifting again is {@code NeoExtensionParityTest} (E4), which asserts
    * over the execution trace that one customization is reached by every channel. It cannot see a
@@ -297,12 +328,14 @@ final class McpConstants {
   /** HTTP-style status for a validation failure on a write (IMP-5). */
   static final int STATUS_UNPROCESSABLE = 422;
   /**
-   * Machine-detectable error code for a write the current data refuses — a duplicate business key
-   * (ETP-4793 / IMP-17). Distinct from {@link #ERROR_VALIDATION}: the request is well-formed, so
-   * re-sending corrected values is not necessarily the remedy; the agent may need a different record.
+   * Machine-detectable error code for an operation the current data refuses: a duplicate business
+   * key (ETP-4793 / IMP-17), or a record whose current state refuses the operation — e.g. emailing a
+   * document that is not in a sendable status (ETP-6013). Distinct from {@link #ERROR_VALIDATION}:
+   * the request is well-formed, so re-sending corrected values is not necessarily the remedy; the
+   * agent may need a different record, or the record must change state first.
    */
   static final String ERROR_CONFLICT = "conflict";
-  /** HTTP-style status for a duplicate-key conflict (ETP-4793 / IMP-17). */
+  /** HTTP-style status for a {@link #ERROR_CONFLICT} answer (ETP-4793 / IMP-17, ETP-6013). */
   static final int STATUS_CONFLICT = 409;
   /**
    * Machine-detectable error code for a write refused because the record changed underneath the
@@ -361,6 +394,12 @@ final class McpConstants {
           + "who build this API find out what it is like to use.";
   /** Tool an agent calls to report friction in its own words (B3). */
   static final String TOOL_NEO_FEEDBACK = "etendo_feedback";
+  /** Tool that tells the agent the user, role, client and organization of its connection (G17). */
+  static final String TOOL_NEO_WHOAMI = "etendo_whoami";
+  /** Tool that tells the agent which Etendo this is, not Etendo Classic, and how to guide (ETP-6421). */
+  static final String TOOL_NEO_HOW_TO = "etendo_how_to";
+  /** Tool that runs several calls of the other tools in one call, in order (ETP-6236). */
+  static final String TOOL_NEO_ROUTINE = "etendo_routine";
   /**
    * Told to the agent by etendo_get and etendo_create so it knows a ready-made link is in the response
    * and never has to invent one (ETP-5200). Emitted only for header records, and only when the
@@ -409,9 +448,15 @@ final class McpConstants {
   static final String KEY_FIELD_VALUES = "fieldValues";
 
   static final String LABEL_SPEC_NAME = "Spec name";
-  static final String LABEL_ENTITY_NAME = "Entity name within the spec";
-  static final String LABEL_ENTITY_NAME_WITH_EXAMPLE =
-      "Entity name within the spec (e.g. 'header', 'lines')";
+  /**
+   * ETP-5848: an omitted entity is the spec's primary entity, and the old example ('header') named
+   * the primary entity of some specs only — agents copied it onto specs whose main record is called
+   * otherwise (contacts → businessPartner) and missed.
+   */
+  static final String LABEL_ENTITY_NAME = "Optional. Omit it to work on the spec's main record "
+      + "(its primaryEntity in etendo_discover: an invoice, an order, a contact, a product). Name "
+      + "an entity only for a child record such as the lines, with the exact name etendo_discover "
+      + "lists.";
 
   /** Tool name for the amortization plan generation tool. */
   static final String TOOL_GENERATE_AMORTIZATION_PLAN = "etendo_generate_amortization_plan";
@@ -441,8 +486,14 @@ final class McpConstants {
   static final String TOOL_NEO_DISCOVER = "etendo_discover";
   /** Tool name for the multi-operation write tool. */
   static final String TOOL_NEO_BATCH = "etendo_batch";
+  /** Tool name for reading the status of an asynchronous batch job (ETP-5677). */
+  static final String TOOL_NEO_JOB_STATUS = "etendo_job_status";
+  /** Tool name for cancelling an asynchronous batch job (ETP-5677). */
+  static final String TOOL_NEO_JOB_CANCEL = "etendo_job_cancel";
   /** Tool name for the document action / process tool. */
   static final String TOOL_NEO_ACTION = "etendo_action";
+  /** Tool name for one document action over several documents, one result each (ETP-5715). */
+  static final String TOOL_NEO_ACTION_BATCH = "etendo_action_batch";
 
   /** Tool name for the business-widget enum tool (gap G4, ETP-4284). */
   static final String TOOL_NEO_WIDGET = "etendo_widget";
@@ -456,9 +507,9 @@ final class McpConstants {
    * executed under the old name.
    */
   static final Set<String> TOOLS_RENAMED_FROM_NEO = Set.of(
-      "etendo_discover", TOOL_NEO_LIST, TOOL_NEO_GET, TOOL_NEO_CREATE, TOOL_NEO_UPDATE,
-      TOOL_NEO_DELETE, TOOL_NEO_SELECTORS, TOOL_NEO_DEFAULTS, TOOL_NEO_SCHEMA, "etendo_batch",
-      "etendo_action", TOOL_NEO_WIDGET, TOOL_NEO_VECTOR_SEARCH, TOOL_NEO_FEEDBACK,
+      TOOL_NEO_DISCOVER, TOOL_NEO_LIST, TOOL_NEO_GET, TOOL_NEO_CREATE, TOOL_NEO_UPDATE,
+      TOOL_NEO_DELETE, TOOL_NEO_SELECTORS, TOOL_NEO_DEFAULTS, TOOL_NEO_SCHEMA, TOOL_NEO_BATCH,
+      TOOL_NEO_ACTION, TOOL_NEO_WIDGET, TOOL_NEO_VECTOR_SEARCH, TOOL_NEO_FEEDBACK,
       TOOL_NEO_UPLOAD_IMAGE, TOOL_NEO_REQUEST_IMAGE_UPLOAD, TOOL_NEO_GET_IMAGE_UPLOAD,
       TOOL_GENERATE_AMORTIZATION_PLAN);
 

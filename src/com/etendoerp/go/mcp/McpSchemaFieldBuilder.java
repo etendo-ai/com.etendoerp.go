@@ -31,12 +31,11 @@ import org.hibernate.criterion.Restrictions;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
-import org.openbravo.dal.core.OBContext;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Field;
-import org.openbravo.model.ad.ui.FieldTrl;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Tab;
 
@@ -45,6 +44,7 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 
 /**
  * Schema/field-metadata building for MCP discovery (etendo_schema and related tools).
@@ -68,9 +68,11 @@ final class McpSchemaFieldBuilder {
    */
   private static final Map<String, String> VIRTUAL_FIELD_PROMPTS = Map.of(
       "C_COUNTRY_ID",
-      "The country of the address. Also the argument the region selector needs: call etendo_selectors "
-          + "for 'region' with recordContext {\"country\": \"<this id>\"}, since province names "
-          + "exist only relative to a country.",
+      "The country of the address, as an ID ONLY (e.g. '106' for Spain) — resolve it with "
+          + "etendo_selectors for 'country'; a country NAME sent here is refused, not resolved. "
+          + "Also the argument the region selector needs: call etendo_selectors for "
+          + "'region' with recordContext {\"country\": \"<this id>\"}, since province names exist "
+          + "only relative to a country.",
       "C_REGION_ID",
       "The province, as an ID ONLY — resolve it with etendo_selectors, passing the country in "
           + "recordContext. A province NAME sent here is refused, not resolved; send it in "
@@ -96,6 +98,8 @@ final class McpSchemaFieldBuilder {
   static final String VISIBILITY_DISCARDED = "discarded";
   static final String TYPE_BUTTON = McpActionsView.TYPE_BUTTON;
   static final String KEY_INVOKE_VIA = "invokeVia";
+  /** The only value of {@code invokeVia}: the tool that runs an action. */
+  static final String INVOKE_VIA_ETENDO_ACTION = "etendo_action";
   static final String KEY_INVOKABLE = "invokable";
   static final String KEY_NOT_INVOKABLE_REASON = "notInvokableReason";
   /** AD column of the accounting trigger, present on every accountable document. */
@@ -197,6 +201,7 @@ final class McpSchemaFieldBuilder {
     Map<String, Boolean> businessCriticalByColumnId = new HashMap<>();
     Map<String, Boolean> readOnlyByColumnId = new HashMap<>();
     java.util.Set<String> excludedColumnIds = new java.util.HashSet<>();
+    Map<String, Boolean> userRequiredByColumnId = new HashMap<>();
     OBCriteria<SFField> fieldCrit = OBDal.getInstance().createCriteria(SFField.class);
     fieldCrit.add(Restrictions.eq(
         SFField.PROPERTY_ETGOSFENTITY + ".id", sfEntity.getId()));
@@ -223,9 +228,12 @@ final class McpSchemaFieldBuilder {
       if (!view.isIncluded()) {
         excludedColumnIds.add(colId);
       }
+      // ETP-5791: only an override that states the flag lands here; an absent entry keeps the
+      // derived userRequired (see McpUserRequiredOverride).
+      view.getUserRequiredOverride().ifPresent(flag -> userRequiredByColumnId.put(colId, flag));
     }
     return new FieldMetadata(visibilityByColumnId, businessCriticalByColumnId, readOnlyByColumnId,
-        excludedColumnIds);
+        excludedColumnIds, userRequiredByColumnId);
   }
 
   static final class FieldMetadata {
@@ -247,15 +255,31 @@ final class McpSchemaFieldBuilder {
      * excluded, so nothing changes for them.</p>
      */
     final java.util.Set<String> excludedColumnIds;
+    /**
+     * AD_Column ids whose {@code userRequired} an {@code MCP_CONFIG.fields.userRequired} override
+     * states (ETP-5791), with the stated value. A column absent from the map keeps the flag
+     * {@link #addVisibility} derives.
+     */
+    final Map<String, Boolean> userRequiredByColumnId;
 
     FieldMetadata(Map<String, String> visibilityByColumnId,
         Map<String, Boolean> businessCriticalByColumnId,
         Map<String, Boolean> readOnlyByColumnId,
         java.util.Set<String> excludedColumnIds) {
+      this(visibilityByColumnId, businessCriticalByColumnId, readOnlyByColumnId, excludedColumnIds,
+          Map.of());
+    }
+
+    FieldMetadata(Map<String, String> visibilityByColumnId,
+        Map<String, Boolean> businessCriticalByColumnId,
+        Map<String, Boolean> readOnlyByColumnId,
+        java.util.Set<String> excludedColumnIds,
+        Map<String, Boolean> userRequiredByColumnId) {
       this.visibilityByColumnId = visibilityByColumnId;
       this.businessCriticalByColumnId = businessCriticalByColumnId;
       this.readOnlyByColumnId = readOnlyByColumnId;
       this.excludedColumnIds = excludedColumnIds;
+      this.userRequiredByColumnId = userRequiredByColumnId;
     }
 
     /**
@@ -353,7 +377,7 @@ final class McpSchemaFieldBuilder {
     if (propName == null || !requiredWhenByField.containsKey(propName)) {
       return;
     }
-    fieldObj.put("userRequired", true);
+    fieldObj.put(KEY_USER_REQUIRED, true);
     String requiredWhen = requiredWhenByField.get(propName);
     if (requiredWhen != null && !requiredWhen.trim().isEmpty()) {
       fieldObj.put("requiredWhen", requiredWhen.trim());
@@ -387,6 +411,13 @@ final class McpSchemaFieldBuilder {
    * functional label the Etendo UI shows instead of the raw {@code AD_Column} name
    * (e.g. "SII Description" rather than "EM_Aeatsii_Descripcion_Sii"). (IMP-1, ref §7.1)
    *
+   * <p><b>Label precedence</b> (ETP-5840): (1) the {@link McpFieldLabels} catalog entry
+   * {@code <TableName>.<ColumnName>} for {@code langCode}; (2) the {@code AD_FIELD_TRL} name;
+   * (3) {@code AD_FIELD.name}. The catalog exists because this module's {@code AD_FIELD_TRL} rows
+   * are never exported. The description follows the same order: the catalog's
+   * {@code <TableName>.<ColumnName>.description}, then {@code AD_FIELD_TRL}, then
+   * {@code AD_FIELD.description}.</p>
+   *
    * <p>A column may back more than one field in the tab; the first active field wins (the tab's
    * field list is sequence-ordered). Never throws — on any failure the base-language label is used,
    * and columns with no field fall back to the {@code AD_Column} name kept by the array builder.</p>
@@ -396,61 +427,18 @@ final class McpSchemaFieldBuilder {
     if (adTab == null) {
       return byColumn;
     }
-    Map<String, Field> fieldByColumnName = new HashMap<>();
     List<String> fieldIds = new ArrayList<>();
-    for (Field field : adTab.getADFieldList()) {
-      if (!Boolean.TRUE.equals(field.isActive()) || field.getColumn() == null) {
-        continue;
-      }
-      String colName = field.getColumn().getDBColumnName().toUpperCase();
-      if (fieldByColumnName.putIfAbsent(colName, field) == null) {
-        fieldIds.add((String) field.getId());
-      }
-    }
-    Map<String, String[]> trlById = loadFieldTranslations(fieldIds, langCode);
+    Map<String, Field> fieldByColumnName =
+        McpFieldLabels.indexActiveFieldsByColumn(adTab, fieldIds);
+    Map<String, String[]> trlById = McpFieldLabels.loadFieldTranslations(fieldIds, langCode);
+    String tableName = adTab.getTable() != null ? adTab.getTable().getDBTableName() : null;
     for (Map.Entry<String, Field> entry : fieldByColumnName.entrySet()) {
       Field field = entry.getValue();
       String[] trl = trlById.get((String) field.getId());
-      String label = trl != null && StringUtils.isNotBlank(trl[0]) ? trl[0] : field.getName();
-      String description = trl != null && StringUtils.isNotBlank(trl[1])
-          ? trl[1] : field.getDescription();
-      byColumn.put(entry.getKey(), new String[] { label, description });
+      byColumn.put(entry.getKey(),
+          McpFieldLabels.resolveFieldLabel(field, trl, tableName, langCode));
     }
     return byColumn;
-  }
-
-  /**
-   * Resolves the {@code {name, description}} translation of the given AD_Field ids into
-   * {@code langCode} from {@code ADFieldTrl}. Runs in admin mode ({@code ADFieldTrl} is not
-   * readable under a restricted NEO role) and never throws — an empty map means callers use the
-   * base-language field text. Mirrors the {@code *_Trl} lookup convention in {@code NeoTrl}.
-   */
-  private static Map<String, String[]> loadFieldTranslations(List<String> fieldIds,
-      String langCode) {
-    Map<String, String[]> byId = new HashMap<>();
-    if (fieldIds.isEmpty() || StringUtils.isBlank(langCode)) {
-      return byId;
-    }
-    boolean adminMode = false;
-    try {
-      OBContext.setAdminMode(true);
-      adminMode = true;
-      OBCriteria<FieldTrl> crit = OBDal.getInstance().createCriteria(FieldTrl.class);
-      crit.add(Restrictions.in(FieldTrl.PROPERTY_FIELD + ".id", fieldIds));
-      crit.add(Restrictions.eq(FieldTrl.PROPERTY_LANGUAGE + ".language", langCode));
-      for (FieldTrl trl : crit.list()) {
-        byId.put((String) trl.getField().getId(),
-            new String[] { trl.getName(), trl.getDescription() });
-      }
-    } catch (Exception e) {
-      // Translation table not readable / language missing → fall back to base-language labels.
-      return new HashMap<>();
-    } finally {
-      if (adminMode) {
-        OBContext.restorePreviousMode();
-      }
-    }
-    return byId;
   }
 
   /**
@@ -466,33 +454,7 @@ final class McpSchemaFieldBuilder {
       return;
     }
     for (int i = 0; i < fieldsArray.length(); i++) {
-      overlayCuratedLabel(fieldsArray.optJSONObject(i), labelsByColumn);
-    }
-  }
-
-  /**
-   * Overlay a single field's curated label/description (helper for {@link #applyCuratedLabels}).
-   * Returns early — leaving the field untouched — when the field, its {@code column}, or a matching
-   * curated entry is absent, or when the curated value is blank.
-   */
-  private static void overlayCuratedLabel(JSONObject field, Map<String, String[]> labelsByColumn)
-      throws JSONException {
-    if (field == null) {
-      return;
-    }
-    String column = field.optString("column", null);
-    if (column == null) {
-      return;
-    }
-    String[] labelDesc = labelsByColumn.get(column.toUpperCase());
-    if (labelDesc == null) {
-      return;
-    }
-    if (StringUtils.isNotBlank(labelDesc[0])) {
-      field.put(McpConstants.KEY_LABEL, labelDesc[0]);
-    }
-    if (StringUtils.isNotBlank(labelDesc[1])) {
-      field.put(McpConstants.KEY_DESCRIPTION, labelDesc[1]);
+      McpFieldLabels.overlayCurated(fieldsArray.optJSONObject(i), labelsByColumn);
     }
   }
 
@@ -500,10 +462,12 @@ final class McpSchemaFieldBuilder {
       Map<String, String> visibilityByColumnId, Map<String, Boolean> businessCriticalByColumnId,
       Map<String, Boolean> readOnlyByColumnId, Map<String, String> promptByColumnId,
       java.util.Set<String> systemColumns, java.util.Set<String> selectorRefs) throws JSONException {
+    // CP-10b: no langCode in scope for this legacy (test-only) overload — callers that need the
+    // translated structured-address label use the langCode-carrying overload below.
     return buildSchemaFieldsArray(adTab, dalEntity,
         new FieldMetadata(visibilityByColumnId, businessCriticalByColumnId, readOnlyByColumnId,
             java.util.Set.of()),
-        promptByColumnId, systemColumns, selectorRefs);
+        promptByColumnId, systemColumns, selectorRefs, null);
   }
 
   /**
@@ -532,19 +496,40 @@ final class McpSchemaFieldBuilder {
    * @param promptByColumnId  agent prompts keyed by AD_Column id
    * @param systemColumns system/audit columns never published
    * @param selectorRefs  AD_Reference ids treated as selectors
+   * @param langCode      the request's target language (CP-10b), for the structured-address
+   *                      label translation; may be {@code null}
    * @return the field array
    * @throws JSONException if the array cannot be assembled
    */
   static JSONArray buildSchemaFieldsArray(Tab adTab, Entity dalEntity,
       FieldMetadata fieldMetadata, Map<String, String> promptByColumnId,
-      java.util.Set<String> systemColumns, java.util.Set<String> selectorRefs)
+      java.util.Set<String> systemColumns, java.util.Set<String> selectorRefs, String langCode)
       throws JSONException {
     JSONArray fieldsArray = new JSONArray();
+    // ETP-5684: without showAccountingFields the accounting status and the posting buttons are
+    // absent, not listed as invokable:false (IMP-21) — the role is not told accounting exists,
+    // as ETP-5648 does for accounting entities. The role flag is read once, and only if needed.
+    Boolean hideAccounting = null;
+    // ETP-5806 — resolved at most once for the whole walk (and only if a structured column is
+    // actually met), never once per column: the documented invariant is that the account is
+    // resolved once per request and never re-checked.
+    StructuredAddressGate structuredAddressGate = new StructuredAddressGate();
     for (Column col : adTab.getTable().getADColumnList()) {
-      if (shouldIncludeSchemaColumn(col, systemColumns, fieldMetadata)) {
-        fieldsArray.put(buildSchemaField(col, adTab, dalEntity,
+      if (NeoAccountingAccessPolicy.isAccountingColumn(col)) {
+        if (hideAccounting == null) {
+          hideAccounting = !NeoAccountingAccessPolicy.currentRoleSeesAccounting();
+        }
+        if (hideAccounting) {
+          continue;
+        }
+      }
+      if (shouldIncludeSchemaColumn(col, systemColumns, fieldMetadata, structuredAddressGate)) {
+        JSONObject fieldObj = buildSchemaField(col, adTab, dalEntity,
             fieldMetadata.visibilityByColumnId, fieldMetadata.businessCriticalByColumnId,
-            fieldMetadata.readOnlyByColumnId, promptByColumnId, selectorRefs));
+            fieldMetadata.readOnlyByColumnId, promptByColumnId, selectorRefs, langCode);
+        McpUserRequiredOverride.apply(fieldObj,
+            fieldMetadata.userRequiredByColumnId.get((String) col.getId()));
+        fieldsArray.put(fieldObj);
       }
     }
     return fieldsArray;
@@ -590,7 +575,7 @@ final class McpSchemaFieldBuilder {
   }
 
   static JSONArray buildVirtualFieldsArray(SFEntity sfEntity, Tab adTab,
-      java.util.Set<String> selectorRefs) throws JSONException {
+      java.util.Set<String> selectorRefs, String langCode) throws JSONException {
     JSONArray virtualFields = new JSONArray();
     List<Column> columns = NeoSelectorPolicy.resolveVirtualColumns(sfEntity);
     if (columns.isEmpty()) {
@@ -610,7 +595,7 @@ final class McpSchemaFieldBuilder {
         .getEntityByTableName(columns.get(0).getTable().getDBTableName());
     for (Column col : columns) {
       JSONObject field = buildSchemaField(col, adTab, backingEntity, editable,
-          new HashMap<>(), new HashMap<>(), promptByColumnId, selectorRefs);
+          new HashMap<>(), new HashMap<>(), promptByColumnId, selectorRefs, langCode);
       // Says where the value really lands, so a reader who checks the entity's table against this
       // list does not conclude the schema is lying to them.
       field.put("backingTable", col.getTable().getDBTableName());
@@ -619,18 +604,92 @@ final class McpSchemaFieldBuilder {
     return virtualFields;
   }
 
+  /**
+   * ETP-5806 — the 3 structured SEPA address columns, gated behind the backend-only
+   * {@code structured-address-for-sepa} flag (TTL 2026-11-15). Structural (checked by DB column
+   * name, same set {@link com.etendoerp.go.schemaforge.selector.policy.AddressVirtualSelectorPolicy}
+   * already special-cases for the published-name override), applying identically to any entity
+   * that happens to carry one of these 3 columns directly — e.g. {@code bpLocation}'s own table
+   * walk, the one case {@code resolveVirtualColumns} above does not cover since that entity reads
+   * {@code C_Location} as its own table rather than as a wrapper.
+   */
+  private static final java.util.Set<String> STRUCTURED_ADDRESS_COLUMNS = java.util.Set.of(
+      "EM_OBSEPA_STRTNM", "EM_OBSEPA_BLDGNB", "EM_OBSEPA_BLDGNM");
+
+  /**
+   * ETP-5806 — the {@code structured-address-for-sepa} answer for the account making this request,
+   * resolved lazily and then remembered for the rest of the schema walk.
+   *
+   * <p>Two properties at once. <b>Once per walk</b>: the account resolution is a DB lookup
+   * ({@code GoAccountResolver.currentAccountEmail} — up to 2 queries), and a table carrying
+   * all 3 structured columns used to pay for it 3 times, contradicting the "resolved once per
+   * request, never re-resolved per check" invariant the flag's own javadoc and
+   * {@code docs/feature-flags-and-tenant-upgrade.md} assert. <b>Only if needed</b>: it is still
+   * never resolved at all on a table with none of the 3 columns, which is almost every table —
+   * which is why this is lazy rather than computed up front.
+   */
+  static final class StructuredAddressGate {
+
+    private Boolean enabled;
+
+    boolean isEnabled() {
+      if (enabled == null) {
+        enabled = com.etendoerp.go.schemaforge.util.StructuredAddressComposer.isEnabled(
+            com.etendoerp.go.common.GoAccountResolver.currentAccountEmail());
+      }
+      return enabled;
+    }
+  }
+
   private static boolean shouldIncludeSchemaColumn(Column col, java.util.Set<String> systemColumns,
-      FieldMetadata fieldMetadata) {
+      FieldMetadata fieldMetadata, StructuredAddressGate structuredAddressGate) {
     if (!col.isActive() || systemColumns.contains(col.getDBColumnName().toUpperCase())) {
+      return false;
+    }
+    // ETP-5806 — per-account (staged rollout), same account the capability signal resolves for.
+    // The gate sits AFTER the column-name test on purpose: && short-circuits, so a schema walk
+    // only consults it on the at most 3 columns this set can match, and never at all on a table
+    // that has none of them. The gate itself then resolves the account only once for the walk.
+    if (STRUCTURED_ADDRESS_COLUMNS.contains(col.getDBColumnName().toUpperCase())
+        && !structuredAddressGate.isEnabled()) {
       return false;
     }
     return McpSchemaActionFields.isButtonColumn(col) || fieldMetadata.exposes(col);
   }
 
+  /**
+   * ETP-5806 / CP-10b — {@code AD_Column.Name} is a static, never-translated copy taken at
+   * column-creation time; the 3 structured SEPA address columns have no {@code AD_Field} anywhere
+   * (by design — Classic only ever surfaces them inside the Location/Address selector popup), so
+   * there is no field label to fall back to either. Their {@code AD_Element} already carries the
+   * correct Spanish translation, so for exactly these 3 columns the label comes from there instead.
+   *
+   * <p><b>CP-10b correction.</b> {@code Element.getName()} resolves through Hibernate's ambient
+   * {@code OBContext} session language, not through {@code langCode} — the language this specific
+   * request actually wants — so a Spanish request behind an English/base session still got the
+   * English name. {@link McpFieldLabels#elementTranslation} queries {@code AD_ELEMENT_TRL}
+   * directly by element id + {@code langCode}, the same explicit-language pattern
+   * {@link McpFieldLabels#loadFieldTranslations} already uses for {@code AD_Field}. Falls back to
+   * {@code getApplicationElement().getName()} (today's base-language name) when no translation row
+   * matches, and to {@code col.getName()} when the column has no {@code AD_Element} at all.
+   *
+   * @param langCode the request's target language, e.g. {@code es_ES}; may be {@code null}
+   */
+  private static String resolveSchemaFieldLabel(Column col, String langCode) {
+    String dbColName = col.getDBColumnName();
+    if (STRUCTURED_ADDRESS_COLUMNS.contains(dbColName.toUpperCase())
+        && col.getApplicationElement() != null) {
+      String translated = McpFieldLabels.elementTranslation(
+          (String) col.getApplicationElement().getId(), langCode);
+      return translated != null ? translated : col.getApplicationElement().getName();
+    }
+    return col.getName();
+  }
+
   private static JSONObject buildSchemaField(Column col, Tab adTab, Entity dalEntity,
       Map<String, String> visibilityByColumnId, Map<String, Boolean> businessCriticalByColumnId,
       Map<String, Boolean> readOnlyByColumnId, Map<String, String> promptByColumnId,
-      java.util.Set<String> selectorRefs) throws JSONException {
+      java.util.Set<String> selectorRefs, String langCode) throws JSONException {
     String dbColName = col.getDBColumnName();
     String refId = col.getReference() != null ? (String) col.getReference().getId() : null;
     String type = mapColumnType(refId);
@@ -638,7 +697,7 @@ final class McpSchemaFieldBuilder {
     JSONObject fieldObj = new JSONObject();
     fieldObj.put("name", resolvePropertyName(dalEntity, dbColName));
     fieldObj.put("column", dbColName);
-    fieldObj.put(McpConstants.KEY_LABEL, col.getName());
+    fieldObj.put(McpConstants.KEY_LABEL, resolveSchemaFieldLabel(col, langCode));
     fieldObj.put("type", type);
     if (!isButton) {
       // IMP-21: a button carries no payload value, so AD's NOT NULL flag says nothing about what
@@ -667,12 +726,16 @@ final class McpSchemaFieldBuilder {
     if (McpConstants.TYPE_IMAGE.equals(type)) {
       McpImageFieldSupport.decorateImageField(fieldObj);
     }
+    addMaxLength(fieldObj, col, type);
     addDefaultExpression(fieldObj, col, dalEntity);
     addVisibility(fieldObj, visibility, !isButton && col.isMandatory());
     boolean isBusinessCritical = Boolean.TRUE.equals(
         businessCriticalByColumnId.get((String) col.getId()));
     addAgentPrompt(fieldObj, promptByColumnId.get((String) col.getId()));
     addSelectorInfo(fieldObj, refId, selectorRefs);
+    if ("list".equals(type)) {
+      McpSchemaActionFields.addListOptions(fieldObj, col);
+    }
     addWritableVia(fieldObj, dalEntity, dbColName);
     if (isButton) {
       addButtonInfo(fieldObj, col, visibility, isHiddenButtonField(adTab, col));
@@ -686,6 +749,48 @@ final class McpSchemaFieldBuilder {
     if (agentPrompt != null && !agentPrompt.trim().isEmpty()) {
       fieldObj.put("agentPrompt", agentPrompt.trim());
     }
+  }
+
+  /** Key of the most characters a text field takes (ETP-5848). */
+  static final String KEY_MAX_LENGTH = "maxLength";
+
+  /**
+   * ETP-5848: the column's length on a text field, so an agent does not learn it from a
+   * "Value too long … maximum allowed 40" refusal after the create. Text only: on any other type
+   * the AD length is the storage of an id, a number or a date, not something the caller types.
+   *
+   * <p><b>ETP-5806 CP-6b — the AD column is not always the enforced cap.</b> A column whose write
+   * path validates against a narrower limit than {@code AD_Column.FIELDLENGTH} must publish the
+   * narrower one, or the schema promises a width the create then refuses: {@code EM_OBSEPA_StrtNm}
+   * is {@code VARCHAR(70)} on purpose, while {@code StructuredAddressComposer} rejects a street
+   * over 60 because that is what fits the composed {@code C_Location.Address1} line, and a
+   * 61-character street therefore came back {@code 400 validation_error} after {@code
+   * etendo_schema} had advertised {@code maxLength: 70}. The override is resolved per column
+   * through {@link NeoSelectorPolicy#maxLengthOverride} — structural, naming no spec and no
+   * entity, so it applies identically on the wrapper path ({@code buildVirtualAddressFields}) and
+   * on the direct table walk ({@code buildSchemaFieldsArray}), for every view.
+   *
+   * <p>The published value is the <b>narrower</b> of the two, never the override alone: the
+   * override says what the write path enforces today, and the column says what the row can hold.
+   * If the column were ever narrowed below its override (shrinking {@code EM_OBSEPA_StrtNm} to 40
+   * would do it), publishing 60 would reintroduce exactly the bug above with the roles reversed —
+   * a schema promising a width the insert refuses.
+   */
+  static void addMaxLength(JSONObject fieldObj, Column col, String type) throws JSONException {
+    if (!McpConstants.TYPE_STRING.equals(type)) {
+      return;
+    }
+    Integer enforced = NeoSelectorPolicy.maxLengthOverride(col.getDBColumnName());
+    Long length = col.getLength();
+    boolean hasLength = length != null && length > 0;
+    if (enforced == null) {
+      if (hasLength) {
+        fieldObj.put(KEY_MAX_LENGTH, length.longValue());
+      }
+      return;
+    }
+    fieldObj.put(KEY_MAX_LENGTH,
+        hasLength ? Math.min(length, enforced.longValue()) : enforced.longValue());
   }
 
   /**
@@ -711,28 +816,27 @@ final class McpSchemaFieldBuilder {
   private static void addButtonInfo(JSONObject fieldObj, Column col, String visibility,
       boolean hiddenInTab) throws JSONException {
     fieldObj.put("triggerValue", "Y");
-    fieldObj.put("action", col.getDBColumnName());
+    // ETP-5669: the field (DAL property) name, which customizations see; "column" keeps the DB name.
+    fieldObj.put("action", fieldObj.optString("name", col.getDBColumnName()));
     McpSchemaActionFields.addActionValues(fieldObj, col);
-    // Resolve process info — mirror NeoButtonActionHelper / NeoProcessService logic
-    Process classicProcess = col.getProcess();
-    org.openbravo.client.application.Process obuiappProcess = col.getOBUIAPPProcess();
-    if (classicProcess == null && obuiappProcess == null) {
-      obuiappProcess = NeoAccessHelper.resolveFallbackObuiappProcess(col);
-    }
+    // Resolve process info — the same resolution the invokability verdict reads
+    // (McpSchemaActionFields.processOf), mirroring NeoButtonActionHelper / NeoProcessService.
+    BaseOBObject process = McpSchemaActionFields.processOf(col);
     String processName = null;
-    if (obuiappProcess != null) {
+    if (process instanceof org.openbravo.client.application.Process obuiappProcess) {
       fieldObj.put("processType", "OBUIAPP");
       processName = obuiappProcess.getName();
       fieldObj.put("processName", processName != null ? processName : "");
       fieldObj.put("processId", obuiappProcess.getId());
-    } else if (classicProcess != null) {
+    } else if (process instanceof Process classicProcess) {
       fieldObj.put("processType", "Classic");
       processName = classicProcess.getName();
       fieldObj.put("processName", processName != null ? processName : "");
       fieldObj.put("processId", classicProcess.getId());
+      McpSchemaActionFields.addProcessParameters(fieldObj, classicProcess);
     }
     applyActionLabelFallback(fieldObj, col, processName);
-    McpSchemaActionFields.addInvokability(fieldObj, visibility, processName != null, hiddenInTab);
+    McpSchemaActionFields.addInvokability(fieldObj, visibility, process != null, hiddenInTab);
   }
 
   /**
@@ -760,7 +864,7 @@ final class McpSchemaFieldBuilder {
    * silently retire those actions. Only an explicit {@code isDisplayed = 'N'} blocks. Mirrors
    * {@link #loadFieldLabels}: first active field for the column wins.</p>
    */
-  private static boolean isHiddenButtonField(Tab adTab, Column col) {
+  static boolean isHiddenButtonField(Tab adTab, Column col) {
     if (adTab == null) {
       return false;
     }
@@ -826,6 +930,15 @@ final class McpSchemaFieldBuilder {
   }
 
   private static String resolvePropertyName(Entity dalEntity, String dbColName) {
+    // ETP-5806 naming unification: a handful of columns are published under a name chosen by the
+    // handler that actually reads/writes them, not the raw DAL property name codegen produced for
+    // the column (e.g. EM_OBSEPA_StrtNm -> oBSEPAStreetName). Checked before the DAL lookup, since
+    // it applies the same way whether dbColName belongs to the entity's own table or to a wrapper's
+    // backing table (buildVirtualFieldsArray's callers).
+    String override = NeoSelectorPolicy.publishedNameOverride(dbColName);
+    if (override != null) {
+      return override;
+    }
     if (dalEntity == null) {
       return dbColName;
     }

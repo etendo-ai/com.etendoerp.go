@@ -34,6 +34,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Tab;
@@ -41,10 +42,11 @@ import org.openbravo.model.ad.ui.Tab;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
-import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 
 /**
@@ -65,6 +67,7 @@ final class McpDeclaredActions {
   private static final Logger log = LogManager.getLogger(McpDeclaredActions.class);
 
   private static final String SPEC_TYPE_REPORT = "R";
+  private static final String LOG_BUTTON_LOOKUP_FAILED = "Button lookup failed for {} on {}: {}";
 
   private McpDeclaredActions() {
   }
@@ -77,7 +80,7 @@ final class McpDeclaredActions {
    *         customization declares none or cannot be resolved
    */
   static Map<String, NeoActionContract> of(SFEntity entity) {
-    NeoHandler customization = customizationOf(entity);
+    NeoHandler customization = NeoHandlerLookup.forEntityQuietly(entity);
     Map<String, NeoActionContract> declared = declaredBy(customization);
     if (declared.isEmpty()) {
       return declared;
@@ -90,7 +93,34 @@ final class McpDeclaredActions {
         offered.put(e.getKey(), e.getValue());
       }
     }
-    return offered;
+    // ETP-5684: a role without showAccountingFields is not offered post/unpost at all.
+    return NeoAccountingAccessPolicy.withoutPostingActions(offered);
+  }
+
+  /**
+   * The actions the entity's customization says do not apply to one record, for a reason a column
+   * value cannot express (ETP-5714, {@link NeoHandler#unavailableActions}).
+   *
+   * <p>Advisory and quiet: a customization that throws must not break the catalogue, so a failure
+   * is logged and answered as "nothing derived".</p>
+   *
+   * @param entity the SchemaForge entity
+   * @param subject the record the agent asked about
+   * @return {@code action → reason}; empty when none or when the customization cannot be resolved
+   */
+  static Map<String, String> unavailableFor(SFEntity entity, BaseOBObject subject) {
+    NeoHandler handler = NeoHandlerLookup.forEntityQuietly(entity);
+    if (handler == null) {
+      return Collections.emptyMap();
+    }
+    try {
+      Map<String, String> derived = handler.unavailableActions(subject);
+      return derived != null ? derived : Collections.emptyMap();
+    } catch (RuntimeException e) {
+      log.warn("Could not derive the unavailable actions of {}: {}", handler.getClass().getName(),
+          e.getMessage());
+      return Collections.emptyMap();
+    }
   }
 
   /**
@@ -111,7 +141,8 @@ final class McpDeclaredActions {
    * {@code action} (what classic processes read); sending neither keeps the button's default.
    */
   private static void requireAllowedValue(String specName, String entityName, String action,
-      Set<String> allowed, JSONObject parameters) throws JSONException {
+      McpActionsSection.View config, String button, JSONObject parameters) throws JSONException {
+    Set<String> allowed = config.allowedValuesOf(button);
     if (allowed == null || parameters == null) {
       return;
     }
@@ -119,8 +150,12 @@ final class McpDeclaredActions {
       String value = parameters.isNull(key) ? null : parameters.optString(key, null);
       if (StringUtils.isNotBlank(value) && !allowed.contains(value)) {
         JSONObject error = new JSONObject();
+        // ETP-5848: a refused value may have another route; the bare list of allowed values led an
+        // agent asked to void an invoice to reactivate it instead.
+        String route = config.valueReasonOf(button, value);
         error.put("message", "Value '" + value + "' of '" + key + "' is not offered for action '"
-            + action + "' through MCP; send one of " + allowed + ", or none for the default.");
+            + action + "' through MCP; send one of " + allowed + ", or none for the default."
+            + (route == null ? "" : " " + route));
         error.put("allowedValues", new JSONArray(allowed));
         throw McpRoutingException.actionParametersInvalid(specName, entityName, action, error);
       }
@@ -142,8 +177,12 @@ final class McpDeclaredActions {
    *   <li>An action the customization excludes from agents
    *       ({@code NeoHandler#agentExcludedActions()}) is refused (405) in code, whatever the
    *       configuration says; {@code MCP_CONFIG.actions} is a second guard.</li>
-   *   <li>Anything else — an AD button, or an action the customization serves without declaring
-   *       it — is not judged here: it stays callable, as the UI offers it.</li>
+   *   <li>An AD button that no declared contract describes is refused (405) when the catalogue
+   *       reports it {@code invokable:false} — curated {@code discarded}, hidden by AD in the tab,
+   *       or with no process (ETP-5812, {@link McpSchemaActionFields#notInvokableReason}). The
+   *       verdict and its reason are the ones {@code etendo_schema(view:"actions")} publishes.</li>
+   *   <li>Anything else — an invokable AD button, or an action the customization serves without
+   *       declaring it — is not judged here: it stays callable, as the UI offers it.</li>
    * </ol>
    *
    * @param entity     the SchemaForge entity
@@ -164,11 +203,22 @@ final class McpDeclaredActions {
     if (config.isUnusable()) {
       throw McpRoutingException.actionHidden(specName, entityName, action, config.getReason());
     }
-    NeoHandler customization = customizationOf(entity);
+    NeoHandler customization = NeoHandlerLookup.forEntityQuietly(entity);
     Map<String, NeoActionContract> declared = declaredBy(customization);
     Set<String> excluded = excludedBy(customization, entity);
-    Column button = declared.containsKey(action) ? null : buttonOf(entity, action);
+    boolean isDeclared = declared.containsKey(action);
+    // The included field etendo_action fires the button through; only that one is judged by the
+    // catalogue's verdict below. A table button curation left out still meets the hidden/redirect
+    // check under its alias, but it is not fired, so it is not judged as a button.
+    SFField fired = isDeclared ? null : firedField(entity, action);
+    Column button = buttonOf(entity, action, isDeclared, fired);
     Set<String> names = namesOf(action, button);
+    // ETP-5714: another spelling of a name the configuration hides or redirects is that name.
+    // Never for a name the customization declares as an action: that one is judged by its contract.
+    String configured = isDeclared ? null : config.configuredNameLike(action);
+    if (configured != null) {
+      names.add(configured);
+    }
     for (String name : names) {
       refuseUnlessRunnable(specName, entityName, action, name, excluded, config, parameters);
     }
@@ -177,7 +227,68 @@ final class McpDeclaredActions {
       requireValidParameters(specName, entityName, action, declared, contract, parameters);
       return contract;
     }
+    refuseUnlessInvokable(specName, entityName, action, entity, fired);
     return null;
+  }
+
+  /**
+   * Refuses (405) an AD button the catalogue reports {@code invokable:false} (ETP-5812).
+   *
+   * <p>{@code etendo_schema(view:"actions")} told the agent the button cannot be invoked, yet a call
+   * by name still fired it: a button the Classic tab hides (an internal flag such as
+   * {@code Processing}), a curated {@code discarded} one or one with no process. The verdict is the
+   * catalogue's own ({@link McpSchemaActionFields#notInvokableReason(Column, Tab, String)}) over the
+   * same inputs — the tab the entity is built on and the field's effective curation
+   * ({@link McpFieldView}) — so the precheck cannot refuse what the catalogue offers, or run what it
+   * withholds. {@code MCP_CONFIG.actions.hidden} and {@code redirect} are judged first and keep
+   * their better reasons; this is the safety net for the buttons nobody configured.</p>
+   */
+  private static void refuseUnlessInvokable(String specName, String entityName, String action,
+      SFEntity entity, SFField fired) throws JSONException {
+    if (fired == null) {
+      return;
+    }
+    String blocker = McpSchemaActionFields.notInvokableReason(fired.getADColumn(),
+        entity.getADTab(), McpFieldView.of(fired).getVisibility());
+    if (blocker != null) {
+      throw McpRoutingException.actionHidden(specName, entityName, action,
+          "etendo_schema(view:'actions') reports it not invokable (" + blocker + ")");
+    }
+  }
+
+  /**
+   * The name a customization sees an AD button under (ETP-5710): the field name
+   * {@code etendo_schema} publishes (the DAL property name), whichever spelling the agent typed.
+   *
+   * <p>{@code etendo_schema} advertises a button under its DB column name ({@code action}) and the
+   * REST action route reaches the customization under the name in its URL — for the document-action
+   * button the SPA posts the field name. A customization discriminates on that name, so a call
+   * typed by column name used to skip it: the header handler never saw a completion, and the
+   * total-discount lines and the line-amount guard were bypassed. Resolving the button the way
+   * {@link NeoButtonActionHelper#findButtonColumn} does and answering its property name makes both
+   * spellings reach the customization alike. Structure only: it names no entity.</p>
+   *
+   * <p>Only the name the customization is dispatched under changes. {@code MCP_CONFIG} and the
+   * declared-contract precedence are judged on the typed name before this runs
+   * ({@link #precheck}), and the button is still fired under the typed name.</p>
+   *
+   * @param entity the SchemaForge entity
+   * @param action the action as typed
+   * @return the button's property name, or {@code action} itself when it names no button the
+   *         entity fires
+   */
+  static String customizationNameOf(SFEntity entity, String action) {
+    if (entity == null || action == null) {
+      return action;
+    }
+    try {
+      Column fired = NeoButtonActionHelper.findButtonColumn(entity.getId(), action);
+      String property = fired == null ? null : NeoButtonActionHelper.propertyNameOf(fired);
+      return property == null ? action : property;
+    } catch (RuntimeException e) {
+      log.debug(LOG_BUTTON_LOOKUP_FAILED, action, entity.getName(), e.getMessage());
+      return action;
+    }
   }
 
   /**
@@ -200,7 +311,7 @@ final class McpDeclaredActions {
       throw McpRoutingException.actionRedirected(specName, entityName, action, redirect,
           config.redirectReasonOf(name));
     }
-    requireAllowedValue(specName, entityName, action, config.allowedValuesOf(name), parameters);
+    requireAllowedValue(specName, entityName, action, config, name, parameters);
   }
 
   /** Refuses the call (422) when its parameters do not satisfy the declared contract. */
@@ -242,7 +353,7 @@ final class McpDeclaredActions {
    *         the customization could not say (fails closed)
    */
   static Set<String> excludedOf(SFEntity entity) {
-    return excludedBy(customizationOf(entity), entity);
+    return excludedBy(NeoHandlerLookup.forEntityQuietly(entity), entity);
   }
 
   /**
@@ -290,22 +401,41 @@ final class McpDeclaredActions {
   }
 
   /**
-   * The AD button {@code action} names on the entity, or {@code null}: the one {@code etendo_action}
-   * would fire ({@link NeoButtonActionHelper#findButtonColumn} — included fields, by DB column or
-   * field name), else a button column of the entity's table under either name. The second lookup
-   * matters for a button whose field curation left out: it cannot fire, but its alias must still
-   * meet the hidden/redirect check, so the agent gets the reason and the replacement rather than a
-   * bare "Action not found".
+   * The included field {@code etendo_action} fires {@code action} through
+   * ({@link NeoButtonActionHelper#findButtonField} — by DB column, field or property name), or
+   * {@code null}.
    */
-  private static Column buttonOf(SFEntity entity, String action) {
+  private static SFField firedField(SFEntity entity, String action) {
     if (entity == null || action == null) {
       return null;
     }
     try {
-      Column fired = NeoButtonActionHelper.findButtonColumn(entity.getId(), action);
-      return fired != null ? fired : tableButton(entity, action);
+      return NeoButtonActionHelper.findButtonField(entity.getId(), action);
     } catch (RuntimeException e) {
-      log.debug("Button lookup failed for {} on {}: {}", action, entity.getName(), e.getMessage());
+      log.debug(LOG_BUTTON_LOOKUP_FAILED, action, entity.getName(), e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * The AD button {@code action} names on the entity, or {@code null} for a declared name: the
+   * column of the field {@code etendo_action} fires ({@link #firedField}), else a button column of
+   * the entity's table under either name. The second lookup matters for a button whose field
+   * curation left out: it cannot fire, but its alias must still meet the hidden/redirect check, so
+   * the agent gets the reason and the replacement rather than a bare "Action not found".
+   */
+  private static Column buttonOf(SFEntity entity, String action, boolean isDeclared,
+      SFField fired) {
+    if (isDeclared || entity == null || action == null) {
+      return null;
+    }
+    if (fired != null) {
+      return fired.getADColumn();
+    }
+    try {
+      return tableButton(entity, action);
+    } catch (RuntimeException e) {
+      log.debug(LOG_BUTTON_LOOKUP_FAILED, action, entity.getName(), e.getMessage());
       return null;
     }
   }
@@ -319,7 +449,7 @@ final class McpDeclaredActions {
     }
     for (Column column : columns) {
       if (Boolean.TRUE.equals(column.isActive()) && McpSchemaActionFields.isButtonColumn(column)
-          && (action.equals(column.getDBColumnName()) || action.equals(propertyNameOf(column)))) {
+          && (action.equals(column.getDBColumnName()) || action.equals(NeoButtonActionHelper.propertyNameOf(column)))) {
         return column;
       }
     }
@@ -336,41 +466,12 @@ final class McpDeclaredActions {
     names.add(action);
     if (button != null) {
       names.add(button.getDBColumnName());
-      String property = propertyNameOf(button);
+      String property = NeoButtonActionHelper.propertyNameOf(button);
       if (property != null) {
         names.add(property);
       }
     }
     return names;
-  }
-
-  private static String propertyNameOf(Column column) {
-    try {
-      Entity dal = ModelProvider.getInstance()
-          .getEntityByTableName(column.getTable().getDBTableName());
-      Property property = dal == null ? null : dal.getPropertyByColumnName(column.getDBColumnName());
-      return property == null ? null : property.getName();
-    } catch (RuntimeException e) {
-      return null;
-    }
-  }
-
-  /** Annotation first, qualifier second — the order {@code NeoExtensionDispatcher} resolves in. */
-  private static NeoHandler customizationOf(SFEntity entity) {
-    if (entity == null) {
-      return null;
-    }
-    SFSpec spec = entity.getETGOSFSpec();
-    try {
-      NeoHandler annotated = NeoExtensionIndex.resolve(spec == null ? null : spec.getName(),
-          entity.getName(), entity.getJavaQualifier());
-      if (annotated != null) {
-        return annotated;
-      }
-    } catch (RuntimeException e) {
-      log.debug("@NeoExtension lookup failed for {}: {}", entity.getName(), e.getMessage());
-    }
-    return NeoHandlerLookup.byQualifierQuietly(entity.getJavaQualifier());
   }
 
   /** Looked up quietly: a failing customization must not break discovery for the entity. */

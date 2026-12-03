@@ -21,11 +21,21 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import java.sql.Array;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 
 import org.junit.After;
 import org.junit.Test;
@@ -33,6 +43,8 @@ import org.junit.runner.RunWith;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Client;
@@ -41,7 +53,10 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
 /**
  * Unit tests for {@link TenantOwnership} — the guard that stops an id supplied by a request from
- * resolving to another tenant's row (ETP-4950).
+ * resolving to another tenant's row (ETP-4950), including the client-only variant the NEO write
+ * paths use for the references a request sets (ETP-5785).
+ *
+ * @covers com.etendoerp.go.schemaforge.TenantOwnership
  *
  * <p>These matter more than most: every other test in the module runs with no {@code OBContext} on
  * the thread, where the guard deliberately fails open, so this is the only place the isolating
@@ -55,6 +70,8 @@ public class TenantOwnershipTest {
   private static final String OTHER_CLIENT = "client-other";
   private static final String OWN_ORG = "org-own";
   private static final String OTHER_ORG = "org-other";
+  private static final String SYSTEM_CLIENT = "0";
+  private static final String ACCOUNT_ENTITY = "FIN_Financial_Account";
 
   /**
    * Releases the inline mock-maker references created during the test. Without this they
@@ -227,6 +244,223 @@ public class TenantOwnershipTest {
       stubContext(obContext, new String[] {OWN_CLIENT}, new String[] {OWN_ORG});
 
       assertTrue(TenantOwnership.isVisibleToCurrentTenant(account));
+    }
+  }
+
+  // ── loadOwnedByClient / belongsToReadableClient (ETP-5785) ────────────────
+
+  /** Stubs {@code OBDal.get(entityName, id)} to return {@code row}. */
+  private static void stubDalGet(MockedStatic<OBDal> obDal, BaseOBObject row) {
+    OBDal dal = mock(OBDal.class);
+    obDal.when(OBDal::getInstance).thenReturn(dal);
+    when(dal.get(ACCOUNT_ENTITY, ACCOUNT_ID)).thenReturn(row);
+  }
+
+  /** A row of the caller's own client is returned. */
+  @Test
+  public void testLoadOwnedByClientReturnsARowOfTheCurrentClient() {
+    FIN_FinancialAccount account = accountOf(OWN_CLIENT, OWN_ORG);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubDalGet(obDal, account);
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertNotNull(TenantOwnership.loadOwnedByClient(ACCOUNT_ENTITY, ACCOUNT_ID));
+    }
+  }
+
+  /** A System row (client {@code 0}) is shared by every tenant and therefore accepted. */
+  @Test
+  public void testLoadOwnedByClientAcceptsASystemRow() {
+    FIN_FinancialAccount system = accountOf(SYSTEM_CLIENT, "0");
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubDalGet(obDal, system);
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertNotNull(TenantOwnership.loadOwnedByClient(ACCOUNT_ENTITY, ACCOUNT_ID));
+    }
+  }
+
+  /** The point of ETP-5785: a row of another client is reported as missing. */
+  @Test
+  public void testLoadOwnedByClientHidesARowOfAnotherClient() {
+    FIN_FinancialAccount foreign = accountOf(OTHER_CLIENT, OTHER_ORG);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubDalGet(obDal, foreign);
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertNull(TenantOwnership.loadOwnedByClient(ACCOUNT_ENTITY, ACCOUNT_ID));
+    }
+  }
+
+  /**
+   * Unlike {@link TenantOwnership#loadOwned}, the organization is not judged: a row of an
+   * unreadable organization of the same client is still the tenant's own.
+   */
+  @Test
+  public void testLoadOwnedByClientIgnoresTheOrganization() {
+    FIN_FinancialAccount sibling = accountOf(OWN_CLIENT, OTHER_ORG);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubDalGet(obDal, sibling);
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertNotNull(TenantOwnership.loadOwnedByClient(ACCOUNT_ENTITY, ACCOUNT_ID));
+    }
+  }
+
+  /** An unknown id and a blank id both come back as {@code null}; a blank one never hits the DAL. */
+  @Test
+  public void testLoadOwnedByClientReturnsNullForUnknownOrBlankIds() {
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertNull(TenantOwnership.loadOwnedByClient(ACCOUNT_ENTITY, ACCOUNT_ID));
+      assertNull(TenantOwnership.loadOwnedByClient(ACCOUNT_ENTITY, " "));
+      assertNull(TenantOwnership.loadOwnedByClient((String) null, ACCOUNT_ID));
+
+      verify(dal, never()).get(ACCOUNT_ENTITY, " ");
+    }
+  }
+
+  /** A client row is the tenant itself: judged by its own id against the readable clients. */
+  @Test
+  public void testBelongsToReadableClientJudgesAClientRowByItsId() {
+    Client own = mock(Client.class);
+    when(own.getId()).thenReturn(OWN_CLIENT);
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn(OTHER_CLIENT);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertTrue(TenantOwnership.belongsToReadableClient(own));
+      assertFalse(TenantOwnership.belongsToReadableClient(other));
+      assertFalse(TenantOwnership.belongsToReadableClient(null));
+    }
+  }
+
+  /** Same rule for the org-aware check: Client is not ClientEnabled, so it is judged by its id. */
+  @Test
+  public void testIsVisibleJudgesAClientRowByItsId() {
+    Client own = mock(Client.class);
+    when(own.getId()).thenReturn(OWN_CLIENT);
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn(OTHER_CLIENT);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubContext(obContext, new String[] {OWN_CLIENT, SYSTEM_CLIENT}, new String[] {OWN_ORG});
+
+      assertTrue(TenantOwnership.isVisibleToCurrentTenant(own));
+      assertFalse(TenantOwnership.isVisibleToCurrentTenant(other));
+    }
+  }
+
+  /** Same fail-open contract as the rest of the class when no session is on the thread. */
+  @Test
+  public void testBelongsToReadableClientFailsOpenWithoutASession() {
+    FIN_FinancialAccount foreign = accountOf(OTHER_CLIENT, OTHER_ORG);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      obContext.when(OBContext::getOBContext).thenReturn(null);
+
+      assertTrue(TenantOwnership.belongsToReadableClient(foreign));
+    }
+  }
+
+  /** Client-enabled entities and the client entity itself are tenant-scoped; nothing else is. */
+  @Test
+  public void testIsTenantScoped() {
+    Entity clientEnabled = mock(Entity.class);
+    when(clientEnabled.isClientEnabled()).thenReturn(true);
+    Entity clientEntity = mock(Entity.class);
+    when(clientEntity.getName()).thenReturn(Client.ENTITY_NAME);
+    Entity shared = mock(Entity.class);
+    when(shared.getName()).thenReturn("Shared");
+
+    assertTrue(TenantOwnership.isTenantScoped(clientEnabled));
+    assertTrue(TenantOwnership.isTenantScoped(clientEntity));
+    assertFalse(TenantOwnership.isTenantScoped(shared));
+    assertFalse(TenantOwnership.isTenantScoped(null));
+  }
+
+  // ── prepareByIdForReadableClients (ETP-6176) ───────────────────────────────
+
+  private static final String SELECT_BY_ID = "SELECT x FROM t WHERE t_id = ?";
+
+  /** The id and the readable clients are bound; the filter is appended, never concatenated. */
+  @Test
+  public void testPrepareByIdAppendsTheReadableClientsFilterAndBindsEverything()
+      throws SQLException {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    Array clientsArray = mock(Array.class);
+    String[] clients = {OWN_CLIENT, SYSTEM_CLIENT};
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    when(conn.createArrayOf(eq("varchar"), any(Object[].class))).thenReturn(clientsArray);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubContext(obContext, clients, new String[] {OWN_ORG});
+
+      PreparedStatement prepared = TenantOwnership.prepareByIdForReadableClients(conn,
+          SELECT_BY_ID, "X'1");
+
+      assertSame(ps, prepared);
+      verify(conn).prepareStatement(SELECT_BY_ID + " AND ad_client_id = ANY(?)");
+      verify(ps).setString(1, "X'1");
+      verify(conn).createArrayOf("varchar", clients);
+      verify(ps).setArray(2, clientsArray);
+    }
+  }
+
+  /** A session that exposes no readable clients reads nothing: the array is empty, not skipped. */
+  @Test
+  public void testPrepareByIdWithNullReadableClientsBindsAnEmptyArray() throws SQLException {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubContext(obContext, null, new String[] {OWN_ORG});
+
+      TenantOwnership.prepareByIdForReadableClients(conn, SELECT_BY_ID, "ID-1");
+
+      verify(conn).prepareStatement(SELECT_BY_ID + " AND ad_client_id = ANY(?)");
+      verify(conn).createArrayOf("varchar", new String[0]);
+    }
+  }
+
+  /** Without a session the read is left unscoped (the fail-open contract of the class). */
+  @Test
+  public void testPrepareByIdWithoutASessionLeavesTheReadUnscoped() throws SQLException {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      obContext.when(OBContext::getOBContext).thenReturn(null);
+
+      TenantOwnership.prepareByIdForReadableClients(conn, SELECT_BY_ID, "ID-1");
+
+      verify(conn).prepareStatement(SELECT_BY_ID);
+      verify(ps).setString(1, "ID-1");
+      verify(ps, never()).setArray(Mockito.anyInt(), any());
+    }
+  }
+
+  /** A bind failure closes the statement before the exception reaches the caller. */
+  @Test
+  public void testPrepareByIdClosesTheStatementWhenBindingFails() throws SQLException {
+    Connection conn = mock(Connection.class);
+    PreparedStatement ps = mock(PreparedStatement.class);
+    when(conn.prepareStatement(anyString())).thenReturn(ps);
+    Mockito.doThrow(new SQLException("bind")).when(ps).setString(Mockito.anyInt(), anyString());
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class)) {
+      stubContext(obContext, new String[] {OWN_CLIENT}, new String[] {OWN_ORG});
+
+      assertThrows(SQLException.class,
+          () -> TenantOwnership.prepareByIdForReadableClients(conn, SELECT_BY_ID, "ID-1"));
+
+      verify(ps).close();
     }
   }
 }

@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -50,8 +51,11 @@ import org.openbravo.dal.service.OBDal;
  * at 0.862, so clients do not need to register both directions.
  *
  * <p>This endpoint allows the frontend to validate the existence of an exchange rate when the
- * user changes the document currency. Since ETP-4027 the backend no longer blocks completion on
- * a missing rate — the validation lives entirely in the frontend at currency-change time.
+ * user changes the document currency. It is not the only guard: since ETP-5840 the backend refuses
+ * to save or to complete a foreign-currency quotation, order or invoice that has no rate, on every
+ * channel (see {@link DocumentCurrencyRate}), and recalculates the document rate from this same
+ * lookup ({@link #rateAsDecimal(String, String, java.time.LocalDate, String, String)}) whenever the
+ * document's reference date or currency changes.
  */
 class NeoExchangeRateService {
 
@@ -128,10 +132,22 @@ class NeoExchangeRateService {
    */
   static Double rate(String fromCurrencyId, String toCurrencyId, java.time.LocalDate date,
       String orgId) throws java.sql.SQLException {
+    return rate(fromCurrencyId, toCurrencyId, date, orgId,
+        OBContext.getOBContext().getCurrentClient().getId());
+  }
+
+  /**
+   * {@link #rate(String, String, java.time.LocalDate, String)} for a given client as well (ETP-5840):
+   * a document's rate is looked up with the DOCUMENT's organization and client, never the session's,
+   * which may differ from the record's (a user working in another organization of the tenant).
+   *
+   * @param clientId the client whose rates are admitted next to the system client {@code 0}
+   */
+  static Double rate(String fromCurrencyId, String toCurrencyId, java.time.LocalDate date,
+      String orgId, String clientId) throws java.sql.SQLException {
     if (fromCurrencyId.equals(toCurrencyId)) {
       return 1.0;
     }
-    String clientId = OBContext.getOBContext().getCurrentClient().getId();
     Connection conn = OBDal.getInstance().getConnection();
     Double directRate = queryRate(conn, fromCurrencyId, toCurrencyId, clientId, orgId, date);
     if (directRate != null) {
@@ -145,6 +161,34 @@ class NeoExchangeRateService {
   }
 
   /**
+   * {@link #rate(String, String, java.time.LocalDate, String)} as a {@link BigDecimal}, the DAL type
+   * of the {@code EM_ETGO_Currency_Rate} columns it is written to (ETP-5703: the invoice header
+   * defaults its rate from it when a write leaves the rate out, as the SPA's currency picker does
+   * from {@code currencyOptions}, which applies the same direct-then-inverse lookup).
+   *
+   * @return the rate, or {@code null} when there is none
+   * @throws java.sql.SQLException if the lookup fails
+   */
+  static BigDecimal rateAsDecimal(String fromCurrencyId, String toCurrencyId,
+      java.time.LocalDate date, String orgId) throws java.sql.SQLException {
+    Double rate = rate(fromCurrencyId, toCurrencyId, date, orgId);
+    return rate != null ? BigDecimal.valueOf(rate) : null;
+  }
+
+  /**
+   * {@link #rateAsDecimal(String, String, java.time.LocalDate, String)} scoped to the document's
+   * client as well (ETP-5840): the lookup every document exchange-rate recalculation goes through.
+   *
+   * @return the rate, or {@code null} when there is none
+   * @throws java.sql.SQLException if the lookup fails
+   */
+  static BigDecimal rateAsDecimal(String fromCurrencyId, String toCurrencyId,
+      java.time.LocalDate date, String orgId, String clientId) throws java.sql.SQLException {
+    Double rate = rate(fromCurrencyId, toCurrencyId, date, orgId, clientId);
+    return rate != null ? BigDecimal.valueOf(rate) : null;
+  }
+
+  /**
    * Returns whether an exchange rate is usable for {@code from → to} on {@code dateStr},
    * applying exactly the same lookup as {@link #handleValidateExchangeRate} — client-or-system
    * scoped, with the inverse-direction fallback.
@@ -154,8 +198,9 @@ class NeoExchangeRateService {
    * this instead of rolling their own query: ETP-4838 was caused by two private copies that
    * filtered {@code ad_client_id = ?} only, so they stopped seeing the shared system ('0') rates
    * once ETP-4474 centralised the currencyLayer sync there. The frontend then got a
-   * {@code hasRate: true} from this service while the callout warned "noExchangeRateAvailable"
-   * for the very same pair and date.
+   * {@code hasRate: true} from this service while the callout warned of a missing rate for the very
+   * same pair and date. (Since ETP-5840 the header callouts no longer warn: they return the
+   * recalculated rate itself, through {@link DocumentCurrencyRate}.)
    *
    * @param fromCurrencyId source currency record id ({@code C_Currency_ID})
    * @param toCurrencyId   target currency record id ({@code C_Currency_ID})
@@ -184,38 +229,20 @@ class NeoExchangeRateService {
   /**
    * Returns the {@code multiplyrate} for the given currency pair on {@code date},
    * or {@code null} when no active rate row is found.
+   *
+   * <p>ETP-6365: the day rule of {@link ConversionRateLookup} — the client's and the System ('0')
+   * rates of organization {@code 0} or {@code orgId}, the client row first, then the latest range
+   * that touches the day. On rows at 00:00 (all data before ETP-6365) it answers what the former
+   * {@code validfrom <= date AND validto >= date} query answered.</p>
    */
   private static Double queryRate(
       Connection conn,
       String fromId, String toId,
       String clientId, String orgId,
       java.time.LocalDate date) throws java.sql.SQLException {
-
-    // Include the client's own rates and the shared system ('0') rates. A client-specific rate
-    // wins over the system rate (ad_client_id DESC picks the tenant row before '0' under LIMIT 1).
-    String sql =
-        "SELECT multiplyrate FROM c_conversion_rate"
-      + " WHERE c_currency_id = ?"
-      + " AND c_currency_id_to = ?"
-      + " AND isactive = 'Y'"
-      + " AND ad_client_id IN ('0', ?)"
-      + " AND (ad_org_id = '0' OR ad_org_id = ?)"
-      + " AND validfrom <= ?"
-      + " AND (validto IS NULL OR validto >= ?)"
-      + " ORDER BY ad_client_id DESC, validfrom DESC"
-      + " LIMIT 1";
-
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, fromId);
-      ps.setString(2, toId);
-      ps.setString(3, clientId);
-      ps.setString(4, orgId);
-      ps.setDate(5, java.sql.Date.valueOf(date));
-      ps.setDate(6, java.sql.Date.valueOf(date));
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getDouble("multiplyrate") : null;
-      }
-    }
+    BigDecimal rate = ConversionRateLookup.multiplyRate(conn, fromId, toId, clientId,
+        orgId != null ? java.util.List.of("0", orgId) : java.util.List.of("0"), date);
+    return rate != null ? rate.doubleValue() : null;
   }
 
   /**

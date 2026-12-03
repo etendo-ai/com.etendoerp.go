@@ -18,15 +18,19 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -46,6 +50,9 @@ import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.common.geography.Location;
+
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.featureflags.GoFeatureFlags;
 
 /**
  * ETP-5234 for {@link ContactsLocationAddressHandler}: the two create modes.
@@ -75,6 +82,7 @@ import org.openbravo.model.common.geography.Location;
  * and {@code ContactsLocationAddressParentAndRegionTest} (parent resolution, region columns).
  *
  * @covers com.etendoerp.go.schemaforge.ContactsLocationAddressHandler
+ * @covers com.etendoerp.go.schemaforge.ContactAddressName
  */
 // Test methods live in the @Nested inner classes below; S2187 only inspects
 // the outer class for @Test methods, hence the suppression.
@@ -235,6 +243,11 @@ class ContactsLocationAddressCreateModesTest {
       when(obDal.get(Country.class, "ghost-country")).thenReturn(null);
 
       JSONObject body = new JSONObject();
+      // ETP-5806 — streetName/buildingNumber/cityName must be present so this body clears the
+      // mandatory-fields check and reaches the country-resolution one being tested here.
+      body.put("streetName", "Juan B. Justo");
+      body.put("buildingNumber", "595");
+      body.put("cityName", "Río Cuarto");
       body.put("country", "ghost-country");
       body.put("addressLine1", "Juan B. Justo 595");
 
@@ -263,6 +276,58 @@ class ContactsLocationAddressCreateModesTest {
           "the refusal has to name the missing field: " + response.getBody());
       // Refused before the parent is even fetched: nothing about the request is servable.
       verify(obDal, never()).get(BusinessPartner.class, BP_ID);
+    }
+
+    /**
+     * ETP-5806 — streetName/cityName are mandatory for Mode B, the same product decision as
+     * country, stricter than Classic (where the SEPA fields are optional). buildingNumber is
+     * never demanded from the caller: a blank number is stored as "s/n", so it is mandatory at
+     * row level but must not appear in the refusal.
+     */
+    @Test
+    @DisplayName("missing streetName/cityName is a 400 naming each one, never buildingNumber")
+    void missingStructuredAddressFieldsIsA400() throws Exception {
+      JSONObject body = new JSONObject();
+      body.put("country", COUNTRY_ID);
+      // streetName, buildingNumber and cityName intentionally omitted
+
+      try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+        NeoResponse response = handler.handle(post(body));
+
+        assertEquals(400, response.getHttpStatus());
+        String message = response.getBody().toString();
+        assertTrue(message.contains("streetName"), message);
+        assertFalse(message.contains("buildingNumber"),
+            "a missing buildingNumber falls back to s/n, never demanded: " + message);
+        assertTrue(message.contains("cityName"), message);
+        verify(obDal, never()).get(BusinessPartner.class, BP_ID);
+      }
+    }
+
+    /**
+     * ETP-5806 follow-up (the production 500 bug): a structured field longer than its DB column
+     * is a clean 400 before the write is attempted, never a raw data-truncation SQL exception.
+     */
+    @Test
+    @DisplayName("a structured field exceeding its DB column length is a 400, not a raw SQL error")
+    void anOversizedStructuredFieldIsA400() throws Exception {
+      stubBusinessPartner();
+
+      JSONObject body = new JSONObject();
+      body.put("streetName", "Juan B. Justo");
+      body.put("buildingNumber", "595");
+      body.put("cityName", "Río Cuarto");
+      body.put("country", COUNTRY_ID);
+      // EM_OBSEPA_BldgNm is VARCHAR(35) — 36 chars overflows it.
+      body.put("buildingName", "A".repeat(36));
+
+      try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+        NeoResponse response = handler.handle(post(body));
+
+        assertEquals(400, response.getHttpStatus());
+        assertTrue(response.getBody().toString().contains("buildingName"), response.getBody().toString());
+        verify(obDal, never()).save(any());
+      }
     }
   }
 
@@ -304,7 +369,58 @@ class ContactsLocationAddressCreateModesTest {
     }
   }
 
+  /**
+   * ETP-5806 follow-up — the create-mode validation resolves {@code structured-address-for-sepa}
+   * for the REQUESTING ACCOUNT. In one environment, a targeted account gets the stricter
+   * Street/Number/City rule (so what it fills in is accepted and persisted) while an untargeted
+   * account keeps the pre-ETP-5806 country-only rule. Before this, the backend evaluated an
+   * account-less context here while the UI already rendered the fields per account.
+   */
+  @Test
+  void createMandatoryRuleIsResolvedPerAccount() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("country", "country-es");
+    // No streetName/buildingNumber/cityName — a 400 for a targeted account, fine for anyone else.
+
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(
+          eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(false);
+      flags.when(() -> GoFeatureFlags.isEnabled(
+          eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA),
+          argThat(ctx -> ctx != null
+              && "localization@etendo.software".equals(ctx.getTargetingKey())))).thenReturn(true);
+
+      accounts.when(GoAccountResolver::currentAccountEmail)
+          .thenReturn("localization@etendo.software");
+      NeoResponse targeted = handler.handle(post(body));
+      assertEquals(400, targeted.getHttpStatus());
+      assertTrue(targeted.getBody().toString().contains("streetName"),
+          targeted.getBody().toString());
+
+      // Same environment, a different account: the structured-field rule never runs, so the
+      // request is never rejected for a missing streetName. (Whatever else the DAL stubs make of
+      // the create past that point is not what this test is pinning.)
+      accounts.when(GoAccountResolver::currentAccountEmail)
+          .thenReturn("someone.else@example.com");
+      stubBusinessPartner();
+      stubNewBpLocation();
+      when(obProvider.get(Location.class)).thenReturn(mock(Location.class));
+      NeoResponse untargeted = handler.handle(post(body));
+      assertFalse(untargeted.getBody().toString().contains("streetName"),
+          untargeted.getBody().toString());
+    }
+  }
+
   // ── helpers ─────────────────────────────────────────────────────────────
+
+  /** Stubs {@link GoFeatureFlags#isEnabled} for the {@code structured-address-for-sepa} flag only. */
+  private MockedStatic<GoFeatureFlags> mockStructuredAddressFlag(boolean enabled) {
+    MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class);
+    flags.when(() -> GoFeatureFlags.isEnabled(
+        eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(enabled);
+    return flags;
+  }
 
   private void stubBusinessPartner() {
     BusinessPartner bp = mock(BusinessPartner.class);
@@ -346,6 +462,51 @@ class ContactsLocationAddressCreateModesTest {
         .queryParams(queryParams)
         .endpointType(NeoEndpointType.CRUD)
         .build();
+  }
+
+  /**
+   * ETP-6206: {@code C_BPartner_Location.Name} is 60 characters. The app's editor and the Contacts
+   * import send "city, address line", so a long street used to push the name past the column and the
+   * create failed at flush with the row rolled back. The stored name is now capped.
+   */
+  @Nested
+  @DisplayName("the stored address name fits C_BPartner_Location.Name (60)")
+  class AddressNameLength {
+
+    @Test
+    @DisplayName("a sent name over 60 characters is cut to 60")
+    void aLongSentNameIsCut() throws Exception {
+      JSONObject body = new JSONObject()
+          .put("name", "Madrid, Calle de la Ribera del Manzanares y Paseo de la Virgen del P");
+      String name = ContactAddressName.of(null, body, null, loc -> null);
+      assertEquals("Madrid, Calle de la Ribera del Manzanares y Paseo de la Virg", name);
+      assertEquals(60, name.length());
+    }
+
+    @Test
+    @DisplayName("a sent name that fits is stored unchanged")
+    void aShortSentNameIsUnchanged() throws Exception {
+      JSONObject body = new JSONObject().put("name", "Madrid, Calle Mayor, 7");
+      assertEquals("Madrid, Calle Mayor, 7", ContactAddressName.of(null, body, null, loc -> null));
+    }
+
+    @Test
+    @DisplayName("a cut that lands on the separator drops the dangling \", \"")
+    void aCutOnTheSeparatorIsTrimmed() throws Exception {
+      JSONObject body = new JSONObject().put("name", "A".repeat(58) + ", Madrid");
+      assertEquals("A".repeat(58), ContactAddressName.of(null, body, null, loc -> null));
+    }
+
+    @Test
+    @DisplayName("over MCP, a display name over 60 characters is cut too")
+    void aLongMcpDisplayNameIsCut() {
+      NeoContext ctx = mock(NeoContext.class);
+      when(ctx.isMcpOrigin()).thenReturn(true);
+      when(ctx.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS)).thenReturn(Collections.emptyList());
+      String name = ContactAddressName.of(ctx, new JSONObject(), mock(Location.class),
+          loc -> "B".repeat(70));
+      assertEquals("B".repeat(60), name);
+    }
   }
 
   private JSONObject recordOf(NeoResponse response) throws Exception {

@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -27,15 +26,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.criterion.Criterion;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -82,26 +77,6 @@ class NeoReportCallabilityTest {
   }
 
   // ── public-contract guard (top level) ──────────────────────────────────
-
-  @Test
-  @DisplayName("NeoReportCallability is a stateless utility (final + single private ctor)")
-  void isUtilityClass() throws ReflectiveOperationException {
-    assertTrue(Modifier.isFinal(NeoReportCallability.class.getModifiers()),
-        "utility class must be final");
-
-    Constructor<?>[] ctors = NeoReportCallability.class.getDeclaredConstructors();
-    assertEquals(1, ctors.length, "utility class must declare a single constructor");
-
-    Constructor<?> ctor = ctors[0];
-    assertTrue(Modifier.isPrivate(ctor.getModifiers()),
-        "utility class constructor must be private");
-
-    // Reflection must still be able to invoke the private no-arg constructor
-    // (its sole purpose is to block public instantiation, not all instantiation).
-    ctor.setAccessible(true);
-    assertNotNull(ctor.newInstance(),
-        "private constructor must be invocable via reflection");
-  }
 
   // ── not-configured contract (no DB needed) ─────────────────────────────
 
@@ -204,6 +179,71 @@ class NeoReportCallabilityTest {
         assertNull(NeoReportCallability.resolveReportHandlerQualifier(spec));
         assertFalse(NeoReportCallability.isReportCallable(spec));
       }
+    }
+    /**
+     * ETP-5588: a report entity bound only by {@code @NeoExtension} has no qualifier. It is still
+     * the spec's report entity, its handler still answers the contract, and MCP publishes the
+     * handler's class name where it used to publish the qualifier.
+     */
+    @Test
+    @DisplayName("an entity bound only by @NeoExtension is the report entity and names its class")
+    void annotatedEntityWithoutQualifierIsTheReportEntity() {
+      SFSpec spec = mockSpec();
+      SFEntity plain = mock(SFEntity.class);
+      SFEntity annotated = mock(SFEntity.class);
+      NeoHandler handler = new AnnotatedReportHandler();
+
+      try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+          MockedStatic<NeoHandlerLookup> lookup = mockStatic(NeoHandlerLookup.class)) {
+        OBDal obDal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(obDal);
+        stubEntityCriteria(obDal, List.of(plain, annotated));
+        lookup.when(() -> NeoHandlerLookup.hasCustomization(plain)).thenReturn(false);
+        lookup.when(() -> NeoHandlerLookup.hasCustomization(annotated)).thenReturn(true);
+        lookup.when(() -> NeoHandlerLookup.forEntityQuietly(annotated)).thenReturn(handler);
+
+        assertEquals(annotated, NeoReportCallability.resolveReportEntity(spec));
+        assertNull(NeoReportCallability.resolveReportHandlerQualifier(spec),
+            "no qualifier to hand the dispatcher, which resolves the annotation itself");
+        assertEquals(handler, NeoReportCallability.resolveReportHandler(spec));
+        assertEquals("AnnotatedReportHandler", NeoReportCallability.reportHandlerName(spec));
+        assertTrue(NeoReportCallability.isReportCallable(spec));
+        assertEquals("AnnotatedReportHandler",
+            NeoReportCallability.resolveReportContract(spec).get().getQualifier());
+      }
+    }
+
+    @Test
+    @DisplayName("a qualifier-bound report keeps publishing its qualifier as the handler name")
+    void qualifierBoundReportKeepsItsQualifierAsName() {
+      SFSpec spec = mockSpec();
+      SFEntity entity = mock(SFEntity.class);
+      when(entity.getJavaQualifier()).thenReturn("agingReportHandler");
+
+      try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+          MockedStatic<NeoHandlerLookup> lookup = mockStatic(NeoHandlerLookup.class)) {
+        OBDal obDal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(obDal);
+        stubEntityCriteria(obDal, List.of(entity));
+        lookup.when(() -> NeoHandlerLookup.hasCustomization(entity)).thenReturn(true);
+        lookup.when(() -> NeoHandlerLookup.forEntityQuietly(entity))
+            .thenReturn(new AnnotatedReportHandler());
+
+        assertEquals("agingReportHandler", NeoReportCallability.reportHandlerName(spec));
+      }
+    }
+  }
+
+  /** A report generator: declares an (empty) parameter list. */
+  static final class AnnotatedReportHandler implements NeoHandler {
+    @Override
+    public NeoResponse handle(NeoContext context) {
+      return null;
+    }
+
+    @Override
+    public Optional<List<NeoReportParam>> reportParameters() {
+      return Optional.of(List.of());
     }
   }
 

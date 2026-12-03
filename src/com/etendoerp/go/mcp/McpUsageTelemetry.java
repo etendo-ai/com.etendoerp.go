@@ -24,12 +24,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+
+import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 
 /**
  * Turns an MCP request/response pair into the <i>shape</i> of a call, for {@link McpUsageLogger}
@@ -84,6 +87,26 @@ final class McpUsageTelemetry {
 
   /** Response/request header carrying the MCP session id (Streamable HTTP transport). */
   static final String HEADER_SESSION_ID = "Mcp-Session-Id";
+
+  /**
+   * ETP-6557 — request header the Etendo copilot (ai-bff) sends on every MCP request of a chat
+   * turn: the agent chat conversation ({@code ETCOP_CONVERSATION.EXTERNAL_ID}) the call belongs
+   * to. Stored in {@code ETGO_MCP_USAGE.CONVERSATION_KEY}.
+   */
+  static final String HEADER_CONVERSATION = "X-Etendo-Conversation";
+
+  /**
+   * The only shape of conversation key that is kept: it is caller-supplied, so anything else (a
+   * prompt pasted by mistake, an oversized value, control characters) is dropped, never stored.
+   */
+  private static final Pattern CONVERSATION_KEY = Pattern.compile("^[A-Za-z0-9_-]{1,60}$");
+
+  /**
+   * The conversation key of the request on this thread (ETP-6557). Cleared by
+   * {@link McpServlet#doPost} in a {@code finally}, for the same pooled-thread reason as
+   * {@link #CURRENT_SESSION}.
+   */
+  private static final ThreadLocal<String> CURRENT_CONVERSATION = new ThreadLocal<>();
 
   /** How many concurrent MCP sessions keep their handshake details. Oldest are evicted first. */
   private static final int MAX_TRACKED_SESSIONS = 1_000;
@@ -153,7 +176,28 @@ final class McpUsageTelemetry {
    */
   private static final ThreadLocal<String> CURRENT_CALLER = new ThreadLocal<>();
 
+  /**
+   * The common Mixpanel identity (ETP-6228) of the call on this thread, captured by
+   * {@link McpSessionManager#executeInContext} while the call's DAL session and context are still
+   * live, and handed to the usage row's projection. Cleared with {@link #CURRENT_TENANT}.
+   */
+  private static final ThreadLocal<NeoTelemetryIdentity> CURRENT_IDENTITY = new ThreadLocal<>();
+
   private McpUsageTelemetry() {
+  }
+
+  /** Bind the identity captured for the current call. */
+  static void setCurrentIdentity(NeoTelemetryIdentity identity) {
+    CURRENT_IDENTITY.set(identity);
+  }
+
+  /**
+   * @return the identity captured for this call, or {@link NeoTelemetryIdentity#NONE} when the
+   *     request never entered {@link McpSessionManager#executeInContext}
+   */
+  static NeoTelemetryIdentity currentIdentity() {
+    NeoTelemetryIdentity identity = CURRENT_IDENTITY.get();
+    return identity == null ? NeoTelemetryIdentity.NONE : identity;
   }
 
   /** Bind the effective client/org the current call runs under. Never throws. */
@@ -164,6 +208,7 @@ final class McpUsageTelemetry {
   /** Unbind the effective tenant. Must run in a {@code finally} — the servlet thread is pooled. */
   static void clearCurrentTenant() {
     CURRENT_TENANT.remove();
+    CURRENT_IDENTITY.remove();
   }
 
   /**
@@ -264,6 +309,36 @@ final class McpUsageTelemetry {
   /** @return the client bound for this request, or null when it is a legacy request */
   static ClientInfo currentClient() {
     return CURRENT_CLIENT.get();
+  }
+
+  /**
+   * The conversation key a request header carries, when it has the accepted shape.
+   *
+   * @param raw the {@value #HEADER_CONVERSATION} header, possibly null
+   * @return the trimmed key when it matches {@code [A-Za-z0-9_-]{1,60}}, else null
+   */
+  static String conversationKeyFrom(String raw) {
+    String trimmed = StringUtils.trimToNull(raw);
+    return trimmed != null && CONVERSATION_KEY.matcher(trimmed).matches() ? trimmed : null;
+  }
+
+  /** Bind the conversation key for the duration of this request; null binds none. */
+  static void setCurrentConversationKey(String conversationKey) {
+    if (conversationKey == null) {
+      CURRENT_CONVERSATION.remove();
+    } else {
+      CURRENT_CONVERSATION.set(conversationKey);
+    }
+  }
+
+  /** Unbind the conversation key. Must run in a {@code finally} — the thread is pooled. */
+  static void clearCurrentConversationKey() {
+    CURRENT_CONVERSATION.remove();
+  }
+
+  /** @return the conversation key of the request on this thread, or null when there is none */
+  static String currentConversationKey() {
+    return CURRENT_CONVERSATION.get();
   }
 
   /** Bind the session key for the duration of this request. */
@@ -430,6 +505,22 @@ final class McpUsageTelemetry {
         return "batch";
       case "etendo_action":
         return "action";
+      case "etendo_action_batch":
+        return "action_batch";
+      case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
+        return "attachment_upload";
+      case McpConstants.TOOL_NEO_LIST_ATTACHMENTS:
+        return "attachment_list";
+      case McpConstants.TOOL_NEO_DELETE_ATTACHMENT:
+        return "attachment_delete";
+      case McpConstants.TOOL_NEO_GET_DOCUMENT_PDF:
+        return "document_pdf";
+      case McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL:
+        return "document_email";
+      case McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD:
+        return "document_extraction_upload";
+      case McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT:
+        return "document_extraction";
       case "etendo_schema":
         return "schema";
       case "etendo_defaults":
@@ -440,6 +531,12 @@ final class McpUsageTelemetry {
         return "discover";
       case "etendo_vector_search":
         return "search";
+      case McpConstants.TOOL_NEO_WHOAMI:
+        return "whoami";
+      case McpConstants.TOOL_NEO_HOW_TO:
+        return "how_to";
+      case McpConstants.TOOL_NEO_ROUTINE:
+        return "routine";
       case "docs":
         return "docs";
       default:

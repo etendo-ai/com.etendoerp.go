@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -31,6 +32,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import org.openbravo.module.bptaxidkey.ViesService;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -51,6 +53,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -59,6 +64,7 @@ import org.mockito.quality.Strictness;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
+import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.ad.system.Client;
@@ -71,6 +77,10 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.service.OBQuery;
 
+import com.etendoerp.go.featureflags.GoFeatureFlags;
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
+import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
+
 /**
  * Unit tests for {@link ContactsLocationAddressHandler}.
  *
@@ -78,6 +88,22 @@ import org.openbravo.dal.service.OBQuery;
  * null BP, successful creation), handleUpdate (null bpLoc, null geoLoc, successful
  * update), afterHandle (non-GET, enrich single record, enrich list display names),
  * and static helper methods (nullIfEmpty, boolField, str, joinNonNull, buildDisplayName).
+ * Also the ETP-5806 structured-address rules on every create/update body passed through this
+ * file's fixtures: mandatory streetName/buildingNumber/cityName/country, and address-line
+ * recomposition over any raw addressLine1 (including one a legacy record already carried).
+ * Also the ETP-5806 {@code structured-address-for-sepa} flag-OFF branch: with
+ * {@link GoFeatureFlags#isEnabled} stubbed to {@code false}, only {@code country} is mandatory,
+ * the 3 structured fields are never read off the body nor written to the record even when the
+ * payload carries them, and a response never carries their keys (absent, not null).
+ * Also the ETP-5806 follow-up wire-format matrix: the 3 structured fields are read by the raw AD
+ * column spelling ({@code EM_OBSEPA_StrtNm}/{@code BldgNb}/{@code BldgNm}) as well as the
+ * published name on both create and update, the published spelling wins when both are sent in
+ * the same body, a raw-column spelling is ignored while the flag is off (same as the published
+ * one already is), and a reuse body ({@code locationAddress}) carrying a raw-column spelling is
+ * just as ambiguous as one carrying the published spelling.
+ *
+ * @covers com.etendoerp.go.schemaforge.ContactsLocationAddressHandler
+ * @covers com.etendoerp.go.schemaforge.ContactAddressName
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -91,6 +117,8 @@ class ContactsLocationAddressHandlerTest {
   private OBProvider obProvider;
   @Mock
   private SessionHandler sessionHandler;
+  @Mock
+  private OBCriteria<Country> countryCriteria;
 
   private MockedStatic<OBDal> obDalMock;
   private MockedStatic<OBContext> obContextMock;
@@ -108,6 +136,8 @@ class ContactsLocationAddressHandlerTest {
     obDalMock.when(OBDal::getInstance).thenReturn(obDal);
     obProviderMock.when(OBProvider::getInstance).thenReturn(obProvider);
     sessionHandlerMock.when(SessionHandler::getInstance).thenReturn(sessionHandler);
+    // No country answers to an ISO code unless a test says so (ETP-6012).
+    when(obDal.createCriteria(Country.class)).thenReturn(countryCriteria);
   }
 
   @AfterEach
@@ -231,7 +261,8 @@ class ContactsLocationAddressHandlerTest {
 
     JSONObject body = new JSONObject();
     body.put("name", "Test Address");
-    body.put("addressLine1", "123 Main St");
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
     body.put("cityName", "Springfield");
     body.put("country", "ES");
 
@@ -250,6 +281,928 @@ class ContactsLocationAddressHandlerTest {
     assertEquals("bp-loc-id", resultRecord.getString("id"));
     assertEquals("geo-loc-id", resultRecord.getString("locationAddress"));
     verify(geoLoc).setCountry(country);
+  }
+
+  /**
+   * The ship-to and invoice-to flags a create writes on the new C_BPartner_Location. A body that
+   * omits them (the contacts CSV import sends neither) gets an address marked for both shipping
+   * and invoicing; an explicit {@code false} is stored as sent. Each flag reads its own key: the
+   * mixed row would fail if one were read from the other's. An empty cell is an omitted key.
+   */
+  @ParameterizedTest(name = "shipToAddress={0}, invoiceToAddress={1} -> ship={2}, invoice={3}")
+  @CsvSource({
+      ",      ,      true,  true",
+      "false, false, false, false",
+      "false, ,      false, true",
+  })
+  void testHandleCreateDefaultsShipToAndInvoiceToWhenOmitted(Boolean sentShipTo,
+      Boolean sentInvoiceTo, boolean expectedShipTo, boolean expectedInvoiceTo) throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    BusinessPartner bp = mock(BusinessPartner.class);
+    Client client = mock(Client.class);
+    Organization org = mock(Organization.class);
+    when(bp.getClient()).thenReturn(client);
+    when(bp.getOrganization()).thenReturn(org);
+    when(obDal.get(BusinessPartner.class, "bp-123")).thenReturn(bp);
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    when(obProvider.get(Location.class)).thenReturn(geoLoc);
+
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    when(obProvider.get(org.openbravo.model.common.businesspartner.Location.class)).thenReturn(bpLoc);
+
+    stubCountry("ES");
+
+    JSONObject body = createBodyWithCountry("ES");
+    body.put("name", "Test Address");
+    if (sentShipTo != null) {
+      body.put("shipToAddress", sentShipTo.booleanValue());
+    }
+    if (sentInvoiceTo != null) {
+      body.put("invoiceToAddress", sentInvoiceTo.booleanValue());
+    }
+
+    NeoResponse response = handler.handle(buildContext("POST", null, body, params));
+
+    assertEquals(201, response.getHttpStatus());
+    verify(bpLoc).setShipToAddress(expectedShipTo);
+    verify(bpLoc).setInvoiceToAddress(expectedInvoiceTo);
+  }
+
+  /**
+   * ETP-5806 — Mode B (building a new C_Location from raw fields) requires streetName,
+   * buildingNumber and cityName alongside the pre-existing country check. A body missing them
+   * is a clean 400, not a downstream NOT NULL violation at flush.
+   */
+  @Test
+  void testHandleCreateMissingStructuredAddressFieldsReturns400() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    // streetName, buildingNumber and cityName intentionally omitted
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(400, response.getHttpStatus());
+      verify(obDal, never()).save(any());
+    }
+  }
+
+  /**
+   * ETP-5806 follow-up (the production 500 bug): a structured-address field longer than its DB
+   * column (EM_OBSEPA_StrtNm/BldgNb/BldgNm) is rejected with a clean 400 before the write is
+   * attempted, instead of reaching {@code OBDal.flush()} as a raw data-truncation SQL exception
+   * surfaced to the caller as an opaque 500.
+   */
+  @Test
+  void testHandleCreateFieldExceedingMaxLengthReturns400NotRawSqlException() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
+    // EM_OBSEPA_BldgNm is VARCHAR(35) — 36 chars overflows it.
+    body.put("buildingName", "A".repeat(36));
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(400, response.getHttpStatus());
+      verify(obDal, never()).save(any());
+      verify(obDal, never()).flush();
+    }
+  }
+
+  // ── ETP-5806: readAlias trims streetName/buildingNumber/buildingName ───────
+
+  /**
+   * A whitespace-padded value is validated and persisted trimmed, not the raw padded string —
+   * covers {@code readAlias}, used by {@code applyGeoLocFields} and the mandatory/max-length
+   * checks alike.
+   */
+  @Test
+  void testHandleCreateTrimsPaddedStructuredFieldsBeforeValidatingAndPersisting() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    BusinessPartner bp = mock(BusinessPartner.class);
+    Client client = mock(Client.class);
+    Organization org = mock(Organization.class);
+    when(bp.getClient()).thenReturn(client);
+    when(bp.getOrganization()).thenReturn(org);
+    when(obDal.get(BusinessPartner.class, "bp-123")).thenReturn(bp);
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-trim-id");
+    when(obProvider.get(Location.class)).thenReturn(geoLoc);
+
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(obProvider.get(org.openbravo.model.common.businesspartner.Location.class)).thenReturn(bpLoc);
+
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "  Gran Via  ");
+    body.put("buildingNumber", " 45 ");
+    body.put("buildingName", " Torre A ");
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc).setOBSEPAStreetName("Gran Via");
+      verify(geoLoc).setOBSEPABuildingNumber("45");
+      verify(geoLoc).setOBSEPABuildingName("Torre A");
+      verify(geoLoc).setAddressLine1("Gran Via, 45 - Torre A");
+    }
+  }
+
+  /**
+   * A {@code streetName} made of only whitespace is visually empty and must be treated as
+   * missing: 400, never persisted — not "" that slips past a {@code nullIfEmpty}-only check.
+   */
+  @Test
+  void testHandleCreateWhitespaceOnlyStreetNameIsTreatedAsMissingReturns400() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "   ");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(400, response.getHttpStatus());
+      verify(obDal, never()).save(any());
+    }
+  }
+
+  // ── ETP-5806 follow-up (QA finding): buildingNumber omitted from the body ──
+
+  /**
+   * A create whose body never carries the {@code buildingNumber} key at all (not {@code ""} —
+   * the key itself is absent) must NOT be rejected as missing a mandatory field: it falls back to
+   * {@code "s/n"} and is persisted. Before the fix, an MCP or direct-API caller that simply never
+   * sent the key got a 400 even though the frontend convention is to accept the omission.
+   */
+  @Test
+  void testHandleCreateOmittedBuildingNumberKeyFallsBackToSlashN() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
+    // buildingNumber key intentionally never put on the body at all.
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc).setOBSEPABuildingNumber("s/n");
+      verify(geoLoc).setAddressLine1("Gran Via, s/n");
+    }
+  }
+
+  /**
+   * Same omission, but {@code streetName} is ALSO absent: streetName remains strictly mandatory,
+   * so this is still a clean 400 — the fallback never masks the real missing-field error.
+   */
+  @Test
+  void testHandleCreateOmittedBuildingNumberWithStreetNameAlsoMissingStillReturns400()
+      throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    JSONObject body = new JSONObject();
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
+    // streetName and buildingNumber both intentionally never put on the body.
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(400, response.getHttpStatus());
+      verify(obDal, never()).save(any());
+    }
+  }
+
+  /** The same omission on update: no 400, and the persisted value is {@code "s/n"}. */
+  @Test
+  void testHandleUpdateOmittedBuildingNumberKeyFallsBackToSlashN() throws Exception {
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-id");
+
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bpl-id");
+    when(bpLoc.getLocationAddress()).thenReturn(geoLoc);
+    when(obDal.get(org.openbravo.model.common.businesspartner.Location.class, "bpl-id"))
+        .thenReturn(bpLoc);
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Calle Mayor");
+    body.put("cityName", "Toledo");
+    body.put("country", "ES");
+    // buildingNumber key intentionally never put on the body at all.
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(200, response.getHttpStatus());
+      verify(geoLoc).setOBSEPABuildingNumber("s/n");
+      verify(geoLoc).setAddressLine1("Calle Mayor, s/n");
+    }
+  }
+
+  // ── ETP-5806 CP-12h: the enriched read keys are declared ───────────────
+
+  /**
+   * ETP-5806 CP-12h (QA finding, repro): {@code etendo_list contacts/locationAddress} with
+   * {@code fields:[streetName, buildingNumber, buildingName, cityName]} returned every value AND
+   * reported all four in {@code unknownFields}. The spec's {@code ETGO_SF_FIELD} rows describe
+   * {@code C_BPartner_Location}; every address field lives in {@code C_Location} and reaches the
+   * response only through {@code afterHandle}, so the MCP projection validator had no way to know
+   * they were emittable. {@code responseEnrichedFields()} is what tells it.
+   */
+  @Test
+  void responseEnrichedFieldsDeclaresEveryInjectedLocationKey() {
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      java.util.Set<String> declared = handler.responseEnrichedFields();
+      assertTrue(declared.containsAll(java.util.List.of("addressLine1", "addressLine2", "cityName",
+          "postalCode", "country", "countryCode", "region", "regionName")), declared.toString());
+      assertTrue(declared.containsAll(
+          java.util.List.of("streetName", "buildingNumber", "buildingName")), declared.toString());
+    }
+  }
+
+  /**
+   * ETP-5806 CP-12h — with the flag off the 3 structured keys are genuinely absent from the
+   * response ({@code putGeoLocFields} omits them), so they must stay reportable as unknown.
+   */
+  @Test
+  void responseEnrichedFieldsOmitsStructuredKeysWhileFlagIsOff() {
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      java.util.Set<String> declared = handler.responseEnrichedFields();
+      assertTrue(declared.contains("cityName"), declared.toString());
+      assertFalse(declared.contains("streetName"), declared.toString());
+      assertFalse(declared.contains("buildingNumber"), declared.toString());
+      assertFalse(declared.contains("buildingName"), declared.toString());
+    }
+  }
+
+  // ── ETP-5806: structured-address-for-sepa flag OFF ─────────────────────
+
+  /** Stubs {@link GoFeatureFlags#isEnabled} for the {@code structured-address-for-sepa} flag only. */
+  private MockedStatic<GoFeatureFlags> mockStructuredAddressFlag(boolean enabled) {
+    MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class);
+    flags.when(() -> GoFeatureFlags.isEnabled(
+        eq(GoFeatureFlags.FLAG_STRUCTURED_ADDRESS_FOR_SEPA), any())).thenReturn(enabled);
+    return flags;
+  }
+
+  private BusinessPartner stubCreatableBusinessPartner(String bpId, Location geoLoc,
+      org.openbravo.model.common.businesspartner.Location bpLoc) {
+    BusinessPartner bp = mock(BusinessPartner.class);
+    Client client = mock(Client.class);
+    Organization org = mock(Organization.class);
+    when(bp.getClient()).thenReturn(client);
+    when(bp.getOrganization()).thenReturn(org);
+    when(obDal.get(BusinessPartner.class, bpId)).thenReturn(bp);
+    when(obProvider.get(Location.class)).thenReturn(geoLoc);
+    when(obProvider.get(org.openbravo.model.common.businesspartner.Location.class)).thenReturn(bpLoc);
+    return bp;
+  }
+
+  /**
+   * Flag off: Mode B only requires {@code country} — the 3 structured fields are not mandatory,
+   * even though the pre-ETP-5806 country-only rule is all that still applies.
+   */
+  @Test
+  void testHandleCreateFlagOffOnlyRequiresCountryNotStructuredFields() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    body.put("addressLine1", "Legacy free-text line");
+    // streetName, buildingNumber, buildingName and cityName intentionally omitted: none of them
+    // is mandatory while the flag is off.
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc).setAddressLine1("Legacy free-text line");
+    }
+  }
+
+  /**
+   * Flag off: a create payload that still carries the 3 structured fields does not persist them
+   * (never read off the body, never written to the record) and does not error on the missing
+   * {@code cityName} that would be mandatory with the flag on.
+   */
+  @Test
+  void testHandleCreateFlagOffNeverPersistsStructuredFieldsEvenWhenPayloadCarriesThem()
+      throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("buildingName", "Local 2");
+    // cityName intentionally omitted — mandatory only when the flag is on.
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc, never()).setOBSEPAStreetName(any());
+      verify(geoLoc, never()).setOBSEPABuildingNumber(any());
+      verify(geoLoc, never()).setOBSEPABuildingName(any());
+    }
+  }
+
+  /**
+   * Flag off: the created record's response omits the 3 structured-address keys entirely
+   * (absent, not {@code JSONObject.NULL}) — {@link ContactsLocationAddressHandler} never calls
+   * the SEPA getters at all while the flag is off.
+   */
+  @Test
+  void testHandleCreateFlagOffResponseOmitsStructuredAddressKeysEntirely() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    body.put("addressLine1", "Legacy free-text line");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      JSONObject resultRecord = response.getBody().getJSONObject("response")
+          .getJSONArray("data").getJSONObject(0);
+      assertFalse(resultRecord.has("streetName"), resultRecord.toString());
+      assertFalse(resultRecord.has("buildingNumber"), resultRecord.toString());
+      assertFalse(resultRecord.has("buildingName"), resultRecord.toString());
+      verify(geoLoc, never()).getOBSEPAStreetName();
+      verify(geoLoc, never()).getOBSEPABuildingNumber();
+      verify(geoLoc, never()).getOBSEPABuildingName();
+    }
+  }
+
+  // ── ETP-6012: PATCH, concurrency and the version token ─────────────────
+
+  private org.openbravo.model.common.businesspartner.Location stubStoredAddress(Location geoLoc) {
+    when(geoLoc.getId()).thenReturn("geo-id");
+    when(geoLoc.getAddressLine1()).thenReturn("Old street 1");
+    when(geoLoc.getCityName()).thenReturn("Madrid");
+    when(geoLoc.getPostalCode()).thenReturn("28001");
+    Country country = stubCountry("106");
+    when(geoLoc.getCountry()).thenReturn(country);
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bpl-id");
+    when(bpLoc.getLocationAddress()).thenReturn(geoLoc);
+    when(obDal.get(org.openbravo.model.common.businesspartner.Location.class, "bpl-id"))
+        .thenReturn(bpLoc);
+    return bpLoc;
+  }
+
+  /**
+   * ETP-6206: an edit that sends "city, long address line" as the name used to fail at flush,
+   * because {@code C_BPartner_Location.Name} is 60 characters. The update path now caps it like the
+   * create path does.
+   */
+  @Test
+  void anUpdateNameOver60IsCappedAt60() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("name", "Madrid, Calle de la Ribera del Manzanares y Paseo de la Virgen del P");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      verify(bpLoc).setName("Madrid, Calle de la Ribera del Manzanares y Paseo de la Virg");
+    }
+  }
+
+  /** ETP-6206: an update name that fits is stored as sent. */
+  @Test
+  void anUpdateNameThatFitsIsStoredUnchanged() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("name", "Madrid, Calle Mayor, 7");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      verify(bpLoc).setName("Madrid, Calle Mayor, 7");
+    }
+  }
+
+  /**
+   * ETP-6206: the update path now runs the sent name through {@code ContactAddressName.capped},
+   * which cannot take a missing name. An empty name, or the literal "null" a cleared field is sent
+   * as, is no name: the stored one is kept and the rest of the edit is still saved.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "", "null" })
+  void aBlankUpdateNameKeepsTheStoredName(String sentName) throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("name", sentName);
+    body.put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoResponse response = handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      assertEquals(200, response.getHttpStatus());
+      verify(bpLoc, never()).setName(any());
+      verify(geoLoc).setPostalCode("28002");
+    }
+  }
+
+  /** A PATCH changes the field it sends and keeps every address field it omits. */
+  @Test
+  void patchKeepsTheStoredAddressFieldsItOmits() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoResponse response = handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      assertEquals(200, response.getHttpStatus());
+      verify(geoLoc).setPostalCode("28002");
+      verify(geoLoc).setAddressLine1("Old street 1");
+      verify(geoLoc).setCityName("Madrid");
+      verify(geoLoc, never()).setRegion(any());
+    }
+  }
+
+  /** A new country does not carry the stored region, which belongs to the old one. */
+  @Test
+  void mergeSkipsTheStoredRegionWhenTheCountryChanges() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    Region region = mockRegion("Madrid", "client-id");
+    when(region.getId()).thenReturn("region-es");
+    when(geoLoc.getRegion()).thenReturn(region);
+    JSONObject newCountry = new JSONObject().put("country", "AR");
+    JSONObject sameCountry = new JSONObject().put("country", "106");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      ContactsLocationAddressHandler.mergeStoredAddress(newCountry, geoLoc);
+      ContactsLocationAddressHandler.mergeStoredAddress(sameCountry, geoLoc);
+    }
+
+    assertFalse(newCountry.has("region"));
+    assertEquals("Madrid", newCountry.getString("cityName"));
+    assertEquals("region-es", sameCountry.getString("region"));
+  }
+
+  /** Address lines the caller sends are not recomposed from the stored structured fields. */
+  @Test
+  void mergeSkipsTheStoredStructuredFieldsWhenAddressLinesAreSent() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    when(geoLoc.getOBSEPAStreetName()).thenReturn("Gran Via");
+    when(geoLoc.getOBSEPABuildingNumber()).thenReturn("45");
+    JSONObject lines = new JSONObject().put("addressLine1", "New street 9");
+    JSONObject other = new JSONObject().put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      ContactsLocationAddressHandler.mergeStoredAddress(lines, geoLoc);
+      ContactsLocationAddressHandler.mergeStoredAddress(other, geoLoc);
+    }
+
+    assertFalse(lines.has("streetName"));
+    assertFalse(lines.has("buildingNumber"));
+    assertEquals("Gran Via", other.getString("streetName"));
+  }
+
+  /** A PUT keeps its full-replace meaning: an omitted field is cleared, not merged. */
+  @Test
+  void putStillReplacesTheWholeAddress() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      handler.handle(buildContext("PUT", "bpl-id", body, null));
+
+      verify(geoLoc).setCityName(null);
+    }
+  }
+
+  /**
+   * ETP-5806 CP-12b (QA finding) — MCP's {@code etendo_update} always maps to HTTP PUT
+   * ({@code McpToolRouter#handleUpdate}), so a single-field edit (e.g. only {@code buildingName})
+   * used to reach {@code validateUpdateMandatoryFields} with streetName/buildingNumber/cityName/
+   * country genuinely absent from the body — a clean 400 — even though the stored record already
+   * had them. A PUT whose body alone cannot satisfy the mandatory fields is now merged into just
+   * like a PATCH, so the edit succeeds and the fields it did not mention are preserved.
+   */
+  @Test
+  void putMissingMandatoryStructuredFieldsMergesStoredAddressBeforeValidating() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    when(geoLoc.getOBSEPAStreetName()).thenReturn("Gran Via");
+    when(geoLoc.getOBSEPABuildingNumber()).thenReturn("45");
+    JSONObject body = new JSONObject();
+    body.put("buildingName", "Edificio Central");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoResponse response = handler.handle(buildContext("PUT", "bpl-id", body, null));
+
+      assertEquals(200, response.getHttpStatus());
+      verify(geoLoc).setOBSEPAStreetName("Gran Via");
+      verify(geoLoc).setOBSEPABuildingNumber("45");
+      verify(geoLoc).setOBSEPABuildingName("Edificio Central");
+    }
+  }
+
+  /**
+   * A genuine full-replace PUT that already carries every mandatory structured field is
+   * untouched by the CP-12b fix: the merge check is false, so nothing not mentioned is merged in
+   * (a non-mandatory field like postalCode is still cleared when omitted).
+   */
+  @Test
+  void putCarryingEveryMandatoryFieldStillReplacesNonMandatoryOnesItOmits() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    when(geoLoc.getOBSEPAStreetName()).thenReturn("Gran Via");
+    when(geoLoc.getOBSEPABuildingNumber()).thenReturn("45");
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
+    body.put("country", "106");
+    // postalCode intentionally omitted
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoResponse response = handler.handle(buildContext("PUT", "bpl-id", body, null));
+
+      assertEquals(200, response.getHttpStatus());
+      verify(geoLoc).setPostalCode(null);
+    }
+  }
+
+  /**
+   * ETP-5806 CP-12c (QA finding) — the UI pop-up always computes and sends a fresh {@code name}
+   * on save; an MCP caller that edits only the structured address fields never sends {@code name}
+   * at all, so it went stale relative to the address it just changed while addressLine1/
+   * addressLine2 updated correctly. {@code name} is now recomputed unconditionally from the
+   * post-write record when the caller does not send one.
+   */
+  @Test
+  void putWithoutNameRecomputesTheDisplayNameFromTheNewAddress() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    when(geoLoc.getCityName()).thenReturn("Valencia");
+    when(geoLoc.getAddressLine1()).thenReturn("Gran Via, 45");
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Valencia");
+    body.put("country", "106");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      handler.handle(buildContext("PUT", "bpl-id", body, null));
+
+      verify(bpLoc).setName("Valencia, Gran Via, 45");
+    }
+  }
+
+  /** With the flag off, the legacy behaviour is unchanged: an omitted name is never recomputed. */
+  @Test
+  void putWithoutNameFlagOffNeverRecomputesTheDisplayName() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      handler.handle(buildContext("PUT", "bpl-id", body, null));
+
+      verify(bpLoc, never()).setName(any());
+    }
+  }
+
+  /** A write whose `updated` no longer matches the stored row is refused before touching it. */
+  @Test
+  void staleUpdatedIsRefusedWithoutWriting() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+    body.put("updated", "2026-10-28T10:00:00.000-03:00");
+
+    try (MockedStatic<NeoRecordVersion> version = mockStatic(NeoRecordVersion.class)) {
+      version.when(() -> NeoRecordVersion.isStale(anyString(), eq("bpl-id"),
+          eq("2026-10-28T10:00:00.000-03:00"), any())).thenReturn(true);
+
+      NeoResponse response = handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      assertEquals(409, response.getHttpStatus());
+      verify(geoLoc, never()).setPostalCode(any());
+      verify(obDal, never()).flush();
+    }
+  }
+
+  /** The response carries the new version token, and an address-only edit still bumps it. */
+  @Test
+  void updateResponseCarriesTheVersionToken() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    java.util.Date stamp = new java.util.Date(1_761_656_400_123L);
+    when(bpLoc.getUpdated()).thenReturn(stamp);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoResponse response = handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      JSONObject rec = response.getBody().getJSONObject("response").getJSONArray("data")
+          .getJSONObject(0);
+      assertEquals(NeoDateFormat.toAuditToken(stamp), rec.getString("updated"));
+      verify(bpLoc).setUpdated(any());
+    }
+  }
+
+  /** The update response carries the two address flags as JSON booleans, false included. */
+  @Test
+  void updateResponseCarriesTheAddressFlagsAsBooleans() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc = stubStoredAddress(geoLoc);
+    when(bpLoc.isShipToAddress()).thenReturn(Boolean.TRUE);
+    when(bpLoc.isInvoiceToAddress()).thenReturn(Boolean.FALSE);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoResponse response = handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      JSONObject rec = response.getBody().getJSONObject("response").getJSONArray("data")
+          .getJSONObject(0);
+      assertTrue(rec.getBoolean("shipToAddress"));
+      assertFalse(rec.getBoolean("invoiceToAddress"));
+    }
+  }
+
+  /** A write whose `updated` still matches the stored row is not refused and writes the field. */
+  @Test
+  void aCurrentUpdatedTokenLetsThePatchProceed() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    JSONObject body = new JSONObject();
+    body.put("postalCode", "28002");
+    body.put("updated", "2026-10-28T10:00:00.000-03:00");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false);
+        MockedStatic<NeoRecordVersion> version = mockStatic(NeoRecordVersion.class)) {
+      version.when(() -> NeoRecordVersion.isStale(anyString(), eq("bpl-id"),
+          eq("2026-10-28T10:00:00.000-03:00"), any())).thenReturn(false);
+
+      NeoResponse response = handler.handle(buildContext("PATCH", "bpl-id", body, null));
+
+      assertEquals(200, response.getHttpStatus());
+      verify(geoLoc).setPostalCode("28002");
+    }
+  }
+
+  /** A region the body sends (by id or by name) is the caller's: the stored one is not merged in. */
+  @Test
+  void mergeKeepsTheStoredRegionOutWhenTheBodySendsOne() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    Region region = mockRegion("Madrid", "client-id");
+    when(region.getId()).thenReturn("region-es");
+    when(geoLoc.getRegion()).thenReturn(region);
+    JSONObject byId = new JSONObject().put("region", "region-other");
+    JSONObject byName = new JSONObject().put("regionName", "Valencia");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      ContactsLocationAddressHandler.mergeStoredAddress(byId, geoLoc);
+      ContactsLocationAddressHandler.mergeStoredAddress(byName, geoLoc);
+    }
+
+    assertEquals("region-other", byId.getString("region"));
+    assertFalse(byId.has("regionName"));
+    assertEquals("Valencia", byName.getString("regionName"));
+    assertFalse(byName.has("region"));
+    assertEquals("Madrid", byId.getString("cityName"));
+  }
+
+  // ── ETP-5806 follow-up: raw AD column / DAL property spellings on create ──
+
+  /**
+   * Flag on: a create body that sends the raw AD column spellings ({@code EM_OBSEPA_StrtNm}/
+   * {@code EM_OBSEPA_BldgNb}) instead of the published {@code streetName}/{@code buildingNumber}
+   * is accepted and persisted — this handler owns its own body parsing end to end and never
+   * falls back to {@code McpWriteRequestSupport#resolveProperty}, which is what tolerates a raw
+   * column name for most entities.
+   */
+  @Test
+  void testHandleCreateAcceptsRawColumnSpellingWhenFlagOn() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    body.put("cityName", "Madrid");
+    body.put("EM_OBSEPA_StrtNm", "Gran Via");
+    body.put("EM_OBSEPA_BldgNb", "45");
+    body.put("EM_OBSEPA_BldgNm", "Local 2");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc).setOBSEPAStreetName("Gran Via");
+      verify(geoLoc).setOBSEPABuildingNumber("45");
+      verify(geoLoc).setOBSEPABuildingName("Local 2");
+    }
+  }
+
+  /**
+   * Flag on: when a create body sends BOTH the published spelling and the raw AD column
+   * spelling for the same field, the published spelling wins — same precedence rule as
+   * {@code BpLocationHandler}.
+   */
+  @Test
+  void testHandleCreatePublishedSpellingWinsOverRawColumnWhenBothPresent() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    body.put("cityName", "Madrid");
+    body.put("streetName", "Published Street");
+    body.put("EM_OBSEPA_StrtNm", "Raw Column Street");
+    body.put("buildingNumber", "10");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc).setOBSEPAStreetName("Published Street");
+      verify(geoLoc, never()).setOBSEPAStreetName("Raw Column Street");
+    }
+  }
+
+  /**
+   * Flag off: the raw AD column spelling is ignored exactly like the published spelling already
+   * is — neither read off the body nor persisted, and no mandatory-field error for the omitted
+   * {@code cityName}.
+   */
+  @Test
+  void testHandleCreateRawColumnSpellingIgnoredWhenFlagOff() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-loc-id");
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bp-loc-id");
+    stubCreatableBusinessPartner("bp-123", geoLoc, bpLoc);
+    stubCountry("ES");
+
+    JSONObject body = new JSONObject();
+    body.put("country", "ES");
+    body.put("EM_OBSEPA_StrtNm", "Gran Via");
+    body.put("EM_OBSEPA_BldgNb", "45");
+    // cityName intentionally omitted — mandatory only when the flag is on.
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(false)) {
+      NeoContext ctx = buildContext("POST", null, body, params);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(201, response.getHttpStatus());
+      verify(geoLoc, never()).setOBSEPAStreetName(any());
+      verify(geoLoc, never()).setOBSEPABuildingNumber(any());
+    }
+  }
+
+  /**
+   * A reuse body ({@code locationAddress}) that also carries a raw-column-spelling structured
+   * field is just as ambiguous as one that carries the published spelling — {@code
+   * hasRawAddressFields} must recognize both.
+   */
+  @Test
+  void testHandleCreateAmbiguousWithRawColumnSpellingReturns400() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("parentId", "bp-123");
+
+    JSONObject body = new JSONObject();
+    body.put("locationAddress", "existing-geo-loc-id");
+    body.put("EM_OBSEPA_StrtNm", "Gran Via");
+
+    NeoContext ctx = buildContext("POST", null, body, params);
+    NeoResponse response = handler.handle(ctx);
+
+    assertNotNull(response);
+    assertEquals(400, response.getHttpStatus());
   }
 
   // ── handleUpdate ────────────────────────────────────────────────────────
@@ -305,19 +1258,64 @@ class ContactsLocationAddressHandlerTest {
 
     JSONObject body = new JSONObject();
     body.put("name", "Updated Name");
+    body.put("streetName", "Calle Mayor");
+    body.put("buildingNumber", "7");
+    body.put("cityName", "Toledo");
+    body.put("country", "ES");
+    // ETP-5806 — a non-blank streetName always recomputes Address1/Address2, so this raw
+    // addressLine1 (as a legacy record might already carry) must be ignored, not stored verbatim.
     body.put("addressLine1", "456 Oak Ave");
     body.put("shipToAddress", "Y");
     body.put("invoiceToAddress", "N");
 
-    NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
-    NeoResponse response = handler.handle(ctx);
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
+      NeoResponse response = handler.handle(ctx);
 
-    assertNotNull(response);
-    assertEquals(200, response.getHttpStatus());
+      assertNotNull(response);
+      assertEquals(200, response.getHttpStatus());
 
-    JSONArray data = response.getBody().getJSONObject("response").getJSONArray("data");
-    assertEquals(1, data.length());
-    assertEquals("bpl-id", data.getJSONObject(0).getString("id"));
+      JSONArray data = response.getBody().getJSONObject("response").getJSONArray("data");
+      assertEquals(1, data.length());
+      assertEquals("bpl-id", data.getJSONObject(0).getString("id"));
+      // ETP-5806 — streetName non-blank always recomputes the lines; the raw "456 Oak Ave" the
+      // caller also sent (as a legacy free-text Address1 might already hold) is never stored as-is.
+      verify(geoLoc).setAddressLine1("Calle Mayor, 7");
+      verify(geoLoc, never()).setAddressLine1("456 Oak Ave");
+    }
+  }
+
+  /**
+   * ETP-5806 follow-up — flag on: an update body sending the raw AD column spelling is accepted
+   * and persisted, the same as on create.
+   */
+  @Test
+  void testHandleUpdateAcceptsRawColumnSpellingWhenFlagOn() throws Exception {
+    Location geoLoc = mock(Location.class);
+    when(geoLoc.getId()).thenReturn("geo-id");
+
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getId()).thenReturn("bpl-id");
+    when(bpLoc.getLocationAddress()).thenReturn(geoLoc);
+    when(obDal.get(org.openbravo.model.common.businesspartner.Location.class, "bpl-id"))
+        .thenReturn(bpLoc);
+
+    JSONObject body = new JSONObject();
+    body.put("EM_OBSEPA_StrtNm", "Calle Mayor");
+    body.put("EM_OBSEPA_BldgNb", "7");
+    body.put("cityName", "Toledo");
+    body.put("country", "ES");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(200, response.getHttpStatus());
+      verify(geoLoc).setOBSEPAStreetName("Calle Mayor");
+      verify(geoLoc).setOBSEPABuildingNumber("7");
+    }
   }
 
   /**
@@ -351,6 +1349,9 @@ class ContactsLocationAddressHandlerTest {
         .thenReturn(bpLoc);
 
     JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
     body.put("country", "country-id");
     body.put("region", "region-id");
 
@@ -382,6 +1383,10 @@ class ContactsLocationAddressHandlerTest {
         .thenReturn(bpLoc);
 
     JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
     body.put("region", "");
 
     NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
@@ -390,6 +1395,61 @@ class ContactsLocationAddressHandlerTest {
     assertNotNull(response);
     assertEquals(200, response.getHttpStatus());
     verify(geoLoc).setRegion(null);
+  }
+
+  /**
+   * ETP-5806 — the update path applies the same mandatory rule as create: an update always
+   * resends the full address, so a body missing streetName/buildingNumber/cityName (with the
+   * record carrying no country of its own to fall back to) is a clean 400.
+   */
+  @Test
+  void testHandleUpdateMissingStructuredAddressFieldsReturns400() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getLocationAddress()).thenReturn(geoLoc);
+    when(obDal.get(org.openbravo.model.common.businesspartner.Location.class, "bpl-id"))
+        .thenReturn(bpLoc);
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    // buildingNumber, cityName and country intentionally omitted, and geoLoc has none either
+
+    NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
+    NeoResponse response = handler.handle(ctx);
+
+    assertNotNull(response);
+    assertEquals(400, response.getHttpStatus());
+    verify(obDal, never()).flush();
+  }
+
+  /**
+   * ETP-5806 follow-up (the production 500 bug) on the update path: an oversized structured
+   * field is rejected with 400 before {@code OBDal.flush()}.
+   */
+  @Test
+  void testHandleUpdateFieldExceedingMaxLengthReturns400() throws Exception {
+    Location geoLoc = mock(Location.class);
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getLocationAddress()).thenReturn(geoLoc);
+    when(obDal.get(org.openbravo.model.common.businesspartner.Location.class, "bpl-id"))
+        .thenReturn(bpLoc);
+
+    JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "A".repeat(17)); // EM_OBSEPA_BldgNb is VARCHAR(16)
+    body.put("cityName", "Madrid");
+    body.put("country", "ES");
+
+    try (MockedStatic<GoFeatureFlags> flags = mockStructuredAddressFlag(true)) {
+      NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
+      NeoResponse response = handler.handle(ctx);
+
+      assertNotNull(response);
+      assertEquals(400, response.getHttpStatus());
+      verify(obDal, never()).flush();
+    }
   }
 
   // ── handle() exception path ─────────────────────────────────────────────
@@ -411,6 +1471,45 @@ class ContactsLocationAddressHandlerTest {
     assertNotNull(response);
     assertEquals(500, response.getHttpStatus());
     verify(sessionHandler).rollback();
+  }
+
+  // ── ISO country code (ETP-6012) ─────────────────────────────────────────
+
+  @Test
+  void isoCountryCodeIsReplacedByTheCountryId() throws Exception {
+    Country spain = mock(Country.class);
+    when(spain.getId()).thenReturn("106");
+    when(countryCriteria.uniqueResult()).thenReturn(spain);
+    JSONObject body = new JSONObject().put("country", "es");
+
+    ContactsLocationAddressHandler.countryIsoCodeToId(body);
+
+    assertEquals("106", body.getString("country"));
+    verify(countryCriteria).add(argThat(criterion -> criterion.toString().contains("ES")));
+  }
+
+  @Test
+  void countryIdIsKeptAndNeverLookedUpAsACode() throws Exception {
+    JSONObject numericId = new JSONObject().put("country", "106");
+    ContactsLocationAddressHandler.countryIsoCodeToId(numericId);
+    assertEquals("106", numericId.getString("country"));
+
+    // A two-letter value that already is a country id wins over the code lookup.
+    when(obDal.get(Country.class, "ES")).thenReturn(mock(Country.class));
+    JSONObject twoLetterId = new JSONObject().put("country", "ES");
+    ContactsLocationAddressHandler.countryIsoCodeToId(twoLetterId);
+    assertEquals("ES", twoLetterId.getString("country"));
+
+    verify(obDal, never()).createCriteria(Country.class);
+  }
+
+  @Test
+  void unknownIsoCountryCodeIsLeftForTheInvalidCountryRefusal() throws Exception {
+    JSONObject body = new JSONObject().put("country", "ZZ");
+
+    ContactsLocationAddressHandler.countryIsoCodeToId(body);
+
+    assertEquals("ZZ", body.getString("country"));
   }
 
   // ── afterHandle() ───────────────────────────────────────────────────────
@@ -451,6 +1550,7 @@ class ContactsLocationAddressHandlerTest {
     // translated value below is what fails if a call site ever slips back to getName().
     when(country.getName()).thenReturn("United States");
     when(country.getIdentifier()).thenReturn("Estados Unidos");
+    when(country.getISOCountryCode()).thenReturn("US");
     when(geoLoc.getCountry()).thenReturn(country);
 
     Region region = mock(Region.class);
@@ -482,8 +1582,31 @@ class ContactsLocationAddressHandlerTest {
     assertEquals("62704", enriched.getString("postalCode"));
     assertEquals("US", enriched.getString("country"));
     assertEquals("Estados Unidos", enriched.getString("country$_identifier"));
+    // ETP-6090: the public API's country_code.
+    assertEquals("US", enriched.getString("countryCode"));
     assertEquals("IL", enriched.getString("region"));
     assertEquals("Illinois", enriched.getString("region$_identifier"));
+  }
+
+  /** ETP-6090: no country, or a country without an ISO code, reads as a null countryCode. */
+  @Test
+  void testAfterHandleGetByIdReturnsNullCountryCodeWhenUnknown() throws Exception {
+    Location noCountry = mock(Location.class);
+    Location noIsoCode = mock(Location.class);
+    when(noIsoCode.getCountry()).thenReturn(mock(Country.class));
+    when(obDal.get(Location.class, "no-country")).thenReturn(noCountry);
+    when(obDal.get(Location.class, "no-iso")).thenReturn(noIsoCode);
+
+    for (String geoLocId : new String[] { "no-country", "no-iso" }) {
+      JSONObject jsonRecord = new JSONObject();
+      jsonRecord.put("id", "bpl-id");
+      jsonRecord.put("locationAddress", geoLocId);
+      NeoContext ctx = buildContextWithPrevious("GET", "bpl-id", buildPreviousResult(jsonRecord));
+
+      JSONObject enriched = handler.afterHandle(ctx).getBody()
+          .getJSONObject("response").getJSONArray("data").getJSONObject(0);
+      assertTrue(enriched.isNull("countryCode"), geoLocId);
+    }
   }
 
   /**
@@ -585,6 +1708,31 @@ class ContactsLocationAddressHandlerTest {
         response.getBody().getJSONObject("response").getJSONArray("data").getJSONObject(0).getString("name"));
     assertEquals("Already Named",
         response.getBody().getJSONObject("response").getJSONArray("data").getJSONObject(1).getString("name"));
+  }
+
+  /** A listed address carries the same address fields a single read returns (ETP-6012). */
+  @Test
+  void listedAddressesCarryTheirAddressFields() throws Exception {
+    Location geoLoc = mock(Location.class);
+    stubStoredAddress(geoLoc);
+    org.openbravo.model.common.businesspartner.Location bpLoc =
+        mock(org.openbravo.model.common.businesspartner.Location.class);
+    when(bpLoc.getLocationAddress()).thenReturn(geoLoc);
+    when(obDal.get(org.openbravo.model.common.businesspartner.Location.class, "bpl-1"))
+        .thenReturn(bpLoc);
+    JSONObject rec = new JSONObject().put("id", "bpl-1").put("name", "Head office");
+    JSONObject wrapper = new JSONObject().put("response",
+        new JSONObject().put("status", 0).put("data", new JSONArray().put(rec)));
+    NeoContext ctx = buildContextWithPrevious("GET", null, NeoResponse.ok(wrapper));
+
+    NeoResponse response = handler.afterHandle(ctx);
+
+    JSONObject listed = response.getBody().getJSONObject("response").getJSONArray("data")
+        .getJSONObject(0);
+    assertEquals("Old street 1", listed.getString("addressLine1"));
+    assertEquals("Madrid", listed.getString("cityName"));
+    assertEquals("106", listed.getString("country"));
+    assertEquals("Head office", listed.getString("name"), "a real name is kept");
   }
 
   /**
@@ -792,47 +1940,6 @@ class ContactsLocationAddressHandlerTest {
     JSONObject body = new JSONObject();
     body.put("flag", "N");
     assertEquals(false, method.invoke(null, body, "flag", true));
-  }
-
-  /**
-   * Verifies that str returns fallback when key is absent.
-   */
-  @Test
-  void testStrReturnsFallbackWhenKeyAbsent() throws Exception {
-    Method method = ContactsLocationAddressHandler.class.getDeclaredMethod(
-        "str", JSONObject.class, String.class, String.class);
-    method.setAccessible(true);
-
-    JSONObject body = new JSONObject();
-    assertEquals("fallback", method.invoke(null, body, "missing", "fallback"));
-  }
-
-  /**
-   * Verifies that str returns the value when key is present.
-   */
-  @Test
-  void testStrReturnsValueWhenKeyPresent() throws Exception {
-    Method method = ContactsLocationAddressHandler.class.getDeclaredMethod(
-        "str", JSONObject.class, String.class, String.class);
-    method.setAccessible(true);
-
-    JSONObject body = new JSONObject();
-    body.put("name", "Hello");
-    assertEquals("Hello", method.invoke(null, body, "name", "fallback"));
-  }
-
-  /**
-   * Verifies that str returns fallback when key has empty value.
-   */
-  @Test
-  void testStrReturnsFallbackWhenValueEmpty() throws Exception {
-    Method method = ContactsLocationAddressHandler.class.getDeclaredMethod(
-        "str", JSONObject.class, String.class, String.class);
-    method.setAccessible(true);
-
-    JSONObject body = new JSONObject();
-    body.put("name", "");
-    assertEquals("fallback", method.invoke(null, body, "name", "fallback"));
   }
 
   /**
@@ -1048,6 +2155,9 @@ class ContactsLocationAddressHandlerTest {
 
     JSONObject body = new JSONObject();
     body.put("name", "Test");
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
     body.put("country", "ES");
 
     NeoContext ctx = buildContext("POST", null, body, params);
@@ -1112,6 +2222,9 @@ class ContactsLocationAddressHandlerTest {
 
     JSONObject body = new JSONObject();
     body.put("name", "Test");
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
     body.put("country", "US-COUNTRY-ID");
 
     NeoContext ctx = buildContext("POST", null, body, params);
@@ -1184,6 +2297,9 @@ class ContactsLocationAddressHandlerTest {
 
     JSONObject body = new JSONObject();
     body.put("name", "Test");
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
     body.put("country", "FR-COUNTRY-ID");
 
     NeoContext ctx = buildContext("POST", null, body, params);
@@ -1286,6 +2402,9 @@ class ContactsLocationAddressHandlerTest {
 
       JSONObject body = new JSONObject();
       body.put("name", "Test");
+      body.put("streetName", "Gran Via");
+      body.put("buildingNumber", "45");
+      body.put("cityName", "Madrid");
       body.put("country", "FR-COUNTRY-ID");
 
       NeoContext ctx = buildContext("POST", null, body, params);
@@ -1332,6 +2451,9 @@ class ContactsLocationAddressHandlerTest {
     when(obDal.getConnection()).thenReturn(connMock);
 
     JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
     body.put("country", "FR-COUNTRY-ID");
 
     NeoContext ctx = buildContext("PUT", "bpl-id", body, null);
@@ -1361,9 +2483,16 @@ class ContactsLocationAddressHandlerTest {
     return country;
   }
 
-  /** A minimal create body: just the country, the one field the create path requires. */
+  /**
+   * A minimal create body carrying every field Mode B now requires (ETP-5806: streetName,
+   * buildingNumber, cityName and country are mandatory together), so any create test using this
+   * helper exercises the path past validation rather than being rejected with 400.
+   */
   private JSONObject createBodyWithCountry(String countryId) throws Exception {
     JSONObject body = new JSONObject();
+    body.put("streetName", "Gran Via");
+    body.put("buildingNumber", "45");
+    body.put("cityName", "Madrid");
     body.put("country", countryId);
     return body;
   }
@@ -1526,10 +2655,13 @@ class ContactsLocationAddressHandlerTest {
 
   private void invokeApplyGeoLocFields(JSONObject body, Location geoLoc) throws Exception {
     Method method = ContactsLocationAddressHandler.class
-        .getDeclaredMethod("applyGeoLocFields", JSONObject.class, Location.class);
+        .getDeclaredMethod("applyGeoLocFields", JSONObject.class, Location.class, boolean.class);
     method.setAccessible(true);
+    // ETP-5806 — the per-account flag is resolved at the handler entry points and threaded in as
+    // the third argument. The region and address cases below are flag-independent, so this helper
+    // always exercises the enabled path, with the structured fields simply absent from the bodies.
     try {
-      method.invoke(null, body, geoLoc);
+      method.invoke(null, body, geoLoc, true);
     } catch (InvocationTargetException e) {
       Throwable cause = e.getCause();
       if (cause instanceof RuntimeException) {

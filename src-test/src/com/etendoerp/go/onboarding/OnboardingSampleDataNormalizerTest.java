@@ -27,6 +27,9 @@ import static org.mockito.Mockito.when;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.LocalDate;
+import java.util.Date;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -43,6 +46,9 @@ import org.openbravo.base.model.Property;
  * gives: child rows carry only ids, so a substring assertion cannot see them. Each count below is
  * the row count the source file ships (or, for the shared master-data tables, the number of demo
  * rows in it), so a change to the dataset shows up here as a deliberate number to update.
+ * ETP-6495 adds the date shift.
+ *
+ * @covers com.etendoerp.go.onboarding.OnboardingDatasetNormalizer
  */
 public class OnboardingSampleDataNormalizerTest {
 
@@ -63,7 +69,7 @@ public class OnboardingSampleDataNormalizerTest {
     assertEquals("the payment methods of the three template accounts", 6,
         countEntities(xml, "finFinaccPaymentmethod"));
     assertEquals("only the secondary warehouse", 1, countEntities(xml, "mWarehouse"));
-    assertFalse("the primary warehouse already reached the tenant", xml.contains("Almacen Principal"));
+    assertFalse("the primary warehouse already reached the tenant", xml.contains("Almacén Principal"));
     assertEquals("only the secondary warehouse's locator", 1, countEntities(xml, "mLocator"));
     assertEquals("only the secondary warehouse's org assignment", 1,
         countEntities(xml, "adOrgWarehouse"));
@@ -78,19 +84,20 @@ public class OnboardingSampleDataNormalizerTest {
 
     assertEquals(5, countEntities(xml, "cBpartner"));
     assertEquals(5, countEntities(xml, "cBpartnerLocation"));
-    assertEquals(9, countEntities(xml, "cOrder"));
-    assertEquals(22, countEntities(xml, "cOrderline"));
-    assertEquals(9, countEntities(xml, "cInvoice"));
-    assertEquals(22, countEntities(xml, "cInvoiceline"));
-    assertEquals(9, countEntities(xml, "mInout"));
-    assertEquals(22, countEntities(xml, "mInoutline"));
-    assertEquals(8, countEntities(xml, "finPayment"));
-    assertEquals(8, countEntities(xml, "finFinaccTransaction"));
-    assertEquals(18, countEntities(xml, "finPaymentSchedule"));
+    // ETP-6495 added 3 orders, 9 invoices, 3 shipments/receipts and 7 collections (drafts included).
+    assertEquals(12, countEntities(xml, "cOrder"));
+    assertEquals(28, countEntities(xml, "cOrderline"));
+    assertEquals(18, countEntities(xml, "cInvoice"));
+    assertEquals(33, countEntities(xml, "cInvoiceline"));
+    assertEquals(12, countEntities(xml, "mInout"));
+    assertEquals(27, countEntities(xml, "mInoutline"));
+    assertEquals(15, countEntities(xml, "finPayment"));
+    assertEquals(15, countEntities(xml, "finFinaccTransaction"));
+    assertEquals(26, countEntities(xml, "finPaymentSchedule"));
     assertEquals(1, countEntities(xml, "mInventory"));
     assertEquals(2, countEntities(xml, "mMovement"));
     assertEquals(8, countEntities(xml, "mStorageDetail"));
-    assertEquals(30, countEntities(xml, "mTransaction"));
+    assertEquals(33, countEntities(xml, "mTransaction"));
     assertEquals(10, countEntities(xml, "mMatchinv"));
     assertEquals(20, countEntities(xml, "mMatchpo"));
     assertEquals(29, countEntities(xml, "mCosting"));
@@ -173,11 +180,61 @@ public class OnboardingSampleDataNormalizerTest {
     assertEquals(0, countEntities(xml, "aAsset"));
   }
 
+  /**
+   * ETP-6495 — every date moves by the same number of days, so the dataset's latest business date
+   * ({@link OnboardingSampleDataDefinition#DATE_ANCHOR}) lands on the import date and nothing stays
+   * on the original one. The time of day is kept.
+   */
+  @Test
+  public void testSamplePassMovesTheAnchorDateToTheImportDate() {
+    // 440 days: no other invoice date (2025-04-11 onward) lands on the original anchor, so the
+    // "nothing stays on the anchor" assertion is not satisfied by accident. A whole-year shift
+    // would put the 2025-04-16 comparison sale exactly on 2026-04-16.
+    long shift = OnboardingSampleDataDefinition.dateShiftDays(LocalDate.of(2027, 6, 30));
+
+    String xml = shiftedSampleDataXml(shift);
+
+    assertTrue("the anchor's invoices land on the import date",
+        xml.contains("<dateinvoiced>2027-06-30T00:00:00.0Z</dateinvoiced>"));
+    assertFalse("no invoice keeps the original anchor date",
+        xml.contains("<dateinvoiced>2026-04-16T"));
+    assertTrue("the earliest invoice moves by the same number of days",
+        xml.contains("<dateinvoiced>2026-06-25T00:00:00.0Z</dateinvoiced>"));
+  }
+
+  /** The "no end" sentinel of the costing rows is not a business date and never moves. */
+  @Test
+  public void testSamplePassKeepsTheSentinelDates() {
+    String xml = shiftedSampleDataXml(365);
+
+    assertTrue(xml.contains("<dateto>9999-12-31T00:00:00.0Z</dateto>"));
+  }
+
+  /** Without a shift (the base pass, and the sample pass on the anchor day) no date moves. */
+  @Test
+  public void testAZeroShiftLeavesTheDatesAsTheyAre() {
+    String xml = shiftedSampleDataXml(0);
+
+    assertTrue(xml.contains("<dateinvoiced>2026-04-16T00:00:00.0Z</dateinvoiced>"));
+  }
+
   // ── internals ──────────────────────────────────────────────────────────────
+
+  /** Date-typed columns in {@link #shiftedSampleDataXml}; the other tests keep every column untyped. */
+  private static final Set<String> DATE_COLUMNS = Set.of("DATEINVOICED", "DATETO");
+
+  private boolean typedDates;
 
   private String sampleDataXml() {
     return new OnboardingDatasetNormalizer(sampleDataDir(), this::mockEntityForTable,
         (entityName, rawValue) -> rawValue, OnboardingDatasetProfile.SAMPLE_DATA)
+        .buildDatasetXml("TARGET_ORG");
+  }
+
+  private String shiftedSampleDataXml(long shiftDays) {
+    typedDates = true;
+    return new OnboardingDatasetNormalizer(sampleDataDir(), this::mockEntityForTable,
+        (entityName, rawValue) -> rawValue, OnboardingDatasetProfile.SAMPLE_DATA, shiftDays)
         .buildDatasetXml("TARGET_ORG");
   }
 
@@ -208,6 +265,10 @@ public class OnboardingSampleDataNormalizerTest {
     when(property.isId()).thenReturn(columnName.equals(tableName + "_ID"));
     when(property.isOneToMany()).thenReturn(false);
     when(property.isPrimitive()).thenReturn(true);
+    if (typedDates && DATE_COLUMNS.contains(columnName)) {
+      // thenAnswer: getPrimitiveType() returns Class<?>, which thenReturn cannot take.
+      when(property.getPrimitiveType()).thenAnswer(invocation -> Date.class);
+    }
     return property;
   }
 

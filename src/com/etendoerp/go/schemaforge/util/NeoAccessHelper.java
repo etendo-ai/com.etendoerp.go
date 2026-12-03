@@ -53,7 +53,8 @@ public final class NeoAccessHelper {
    */
   private static final Set<String> UNANCHORED_SPECS_REPORTED = ConcurrentHashMap.newKeySet();
 
-  private static final String DEFAULT_POST_PROCESS_ID = "57496FB9CF9E4E8F847224017941570E";
+  /** The OBUIAPP "Post" process ({@code com.smf.jobs.defaults.Post}) every posting button runs. */
+  static final String DEFAULT_POST_PROCESS_ID = "57496FB9CF9E4E8F847224017941570E";
 
   private NeoAccessHelper() {
   }
@@ -319,11 +320,7 @@ public final class NeoAccessHelper {
    */
   private static HandlerRule handlerRule(SFSpec spec) {
     try {
-      String qualifier = NeoReportCallability.resolveReportHandlerQualifier(spec);
-      if (qualifier == null || qualifier.isBlank()) {
-        return HandlerRule.NONE;
-      }
-      NeoHandler handler = NeoHandlerLookup.byQualifierQuietly(qualifier);
+      NeoHandler handler = NeoReportCallability.resolveReportHandler(spec);
       if (handler == null) {
         return HandlerRule.NONE;
       }

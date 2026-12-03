@@ -53,7 +53,11 @@ import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoAuditTokenRefresh;
+import com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler;
+import com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler;
+import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
 import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 
 /**
@@ -64,8 +68,9 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  * {@link NeoExtension} annotations; only {@link WeldUtils}'s bean manager is mocked.
  *
  * @covers com.etendoerp.go.schemaforge.NeoHookDispatcher
- * @covers com.etendoerp.go.schemaforge.ContactsCustomerHandler
- * @covers com.etendoerp.go.schemaforge.ContactsVendorCreditorHandler
+ * @covers com.etendoerp.go.schemaforge.NeoSubEndpointDispatcher
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler
  * @covers com.etendoerp.go.schemaforge.util.NeoExtensionIndex
  */
 class NeoHookDispatcherTest {
@@ -81,6 +86,8 @@ class NeoHookDispatcherTest {
   private NeoHookDispatcher dispatcher;
   private MockedStatic<OBContext> obContextStatic;
   private MockedStatic<NeoAuditTokenRefresh> auditTokenRefreshStatic;
+  /** ETP-5684: the accounting gate resolves the action's AD button; no button here by default. */
+  private MockedStatic<NeoButtonActionHelper> buttonHelperStatic;
 
   private SFSpec spec;
   private NeoResponse defaultResponse;
@@ -95,6 +102,7 @@ class NeoHookDispatcherTest {
     obContextStatic = Mockito.mockStatic(OBContext.class);
     auditTokenRefreshStatic = Mockito.mockStatic(NeoAuditTokenRefresh.class);
     servletSupportStatic = Mockito.mockStatic(NeoServletSupport.class);
+    buttonHelperStatic = Mockito.mockStatic(NeoButtonActionHelper.class);
     OBContext mockOBContext = mock(OBContext.class);
     obContextStatic.when(OBContext::getOBContext).thenReturn(mockOBContext);
 
@@ -120,6 +128,9 @@ class NeoHookDispatcherTest {
     }
     if (servletSupportStatic != null) {
       servletSupportStatic.close();
+    }
+    if (buttonHelperStatic != null) {
+      buttonHelperStatic.close();
     }
   }
 
@@ -426,6 +437,29 @@ class NeoHookDispatcherTest {
   }
 
   @Test
+  @DisplayName("ETP-5684: a posting action without the capability is a 403 before the guard and the customization")
+  void postingActionWithoutCapabilityIsRefusedFirst() throws Exception {
+    SFEntity entity = mock(SFEntity.class);
+    NeoHandler handler = customizedHeader(entity);
+    NeoResponse forbidden = NeoResponse.error(403, "Access denied to accounting");
+
+    try (MockedStatic<NeoAccountingAccessPolicy> policy =
+        Mockito.mockStatic(NeoAccountingAccessPolicy.class);
+        MockedStatic<NeoActionRecordGuard> guard = Mockito.mockStatic(NeoActionRecordGuard.class)) {
+      policy.when(() -> NeoAccountingAccessPolicy.refusalForPostingAction(entity, "unpost"))
+          .thenReturn(forbidden);
+
+      NeoResponse result = dispatcher.dispatchWithHooks(spec, "Header", NeoEndpointType.ACTION,
+          "unpost", "POST", paramsFor("own-1"), defaultAction);
+
+      assertSame(forbidden, result);
+      guard.verify(() -> NeoActionRecordGuard.refusalFor(Mockito.any(), Mockito.any()), never());
+      verify(handler, never()).handle(Mockito.any(NeoContext.class));
+      assertEquals(false, defaultActionCalled.get());
+    }
+  }
+
+  @Test
   @DisplayName("ETP-5558: an action on an own record runs as before")
   void ownRecordRunsAsBefore() throws Exception {
     SFEntity entity = mock(SFEntity.class);
@@ -466,14 +500,14 @@ class NeoHookDispatcherTest {
   // ── @NeoExtension contacts customizations: index binding and CALLOUT post-hook ──
 
   /**
-   * Both contacts payment-method customizations are bound by annotation only; the deployment also
-   * holds {@link BusinessPartnerHandler}, which is bound by qualifier and must not claim either
-   * pair. If this binding broke, their {@code afterHandle} would silently never run.
+   * Both contacts payment-method customizations are bound by annotation; the deployment also
+   * holds {@link BusinessPartnerHandler}, bound to {@code contacts/businessPartner}, which must not
+   * claim either pair. If this binding broke, their {@code afterHandle} would silently never run.
    */
   @ParameterizedTest(name = "contacts/{0}")
   @CsvSource({
-      "customer, com.etendoerp.go.schemaforge.ContactsCustomerHandler",
-      "vendorCreditor, com.etendoerp.go.schemaforge.ContactsVendorCreditorHandler"
+      "customer, com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler",
+      "vendorCreditor, com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler"
   })
   @DisplayName("NeoExtensionIndex resolves each contacts entity to its @NeoExtension handler")
   void indexResolvesContactsCustomizations(String entityName, String expectedClass) {
@@ -538,8 +572,8 @@ class NeoHookDispatcherTest {
   private static BeanManager contactsBeanManager() {
     BeanManager bm = mock(BeanManager.class);
     Set<Bean<?>> beans = new LinkedHashSet<>();
-    beans.add(deployedBean(bm, new ContactsCustomerHandler()));
-    beans.add(deployedBean(bm, new ContactsVendorCreditorHandler()));
+    beans.add(deployedBean(bm, new ContactCustomerTabHandler()));
+    beans.add(deployedBean(bm, new ContactVendorTabHandler()));
     beans.add(deployedBean(bm, new BusinessPartnerHandler()));
     when(bm.getBeans(NeoHandler.class, WeldUtils.ANY_LITERAL)).thenReturn(beans);
     return bm;
@@ -552,5 +586,45 @@ class NeoHookDispatcherTest {
     doReturn(instance.getClass()).when(bean).getBeanClass();
     doReturn(instance).when(bm).getReference(same(bean), eq(NeoHandler.class), any());
     return bean;
+  }
+
+  // ── ETP-5680: the hook context of a sub-endpoint carries the request's query string ──
+
+  @Test
+  @DisplayName("Query params passed to the dispatcher reach handle() and afterHandle() contexts")
+  void queryParamsReachTheHookContext() throws Exception {
+    NeoHandler handler = mock(NeoHandler.class);
+    SFEntity entity = mock(SFEntity.class);
+    when(entity.getJavaQualifier()).thenReturn("myQualifier");
+    when(servlet.findEntity(eq("spec-id-1"), eq("Header"))).thenReturn(entity);
+    servletSupportStatic.when(() -> NeoServletSupport.lookupHandler("myQualifier")).thenReturn(handler);
+    java.util.Map<String, String> query = java.util.Map.of("productType", "S");
+
+    dispatcher.dispatchWithHooks(new NeoSubEndpointDispatcher.HookedSubEndpointRequest(spec,
+        "Header", NeoEndpointType.DEFAULTS, null, "GET", null, defaultAction)
+        .withQueryParams(query));
+
+    org.mockito.ArgumentCaptor<NeoContext> pre = org.mockito.ArgumentCaptor.forClass(NeoContext.class);
+    org.mockito.ArgumentCaptor<NeoContext> post = org.mockito.ArgumentCaptor.forClass(NeoContext.class);
+    verify(handler).handle(pre.capture());
+    verify(handler).afterHandle(post.capture());
+    assertEquals("S", pre.getValue().getQueryParams().get("productType"));
+    assertEquals("S", post.getValue().getQueryParams().get("productType"));
+  }
+
+  @Test
+  @DisplayName("Without query params the context keeps no query map (previous behavior)")
+  void noQueryParamsLeavesContextUnset() throws Exception {
+    NeoHandler handler = mock(NeoHandler.class);
+    SFEntity entity = mock(SFEntity.class);
+    when(entity.getJavaQualifier()).thenReturn("myQualifier");
+    when(servlet.findEntity(eq("spec-id-1"), eq("Header"))).thenReturn(entity);
+    servletSupportStatic.when(() -> NeoServletSupport.lookupHandler("myQualifier")).thenReturn(handler);
+
+    dispatcher.dispatchWithHooks(spec, "Header", NeoEndpointType.CRUD, null, "GET", defaultAction);
+
+    org.mockito.ArgumentCaptor<NeoContext> pre = org.mockito.ArgumentCaptor.forClass(NeoContext.class);
+    verify(handler).handle(pre.capture());
+    org.junit.jupiter.api.Assertions.assertNull(pre.getValue().getQueryParams());
   }
 }

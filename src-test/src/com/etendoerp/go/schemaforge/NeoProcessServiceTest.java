@@ -20,21 +20,32 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.junit.After;
 import org.junit.Test;
+import org.mockito.InOrder;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
+import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
@@ -45,6 +56,8 @@ import org.openbravo.model.ad.domain.ModelImplementation;
 import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.ProcessParameter;
 import org.openbravo.model.ad.ui.Tab;
+import org.openbravo.scheduling.ProcessBundle;
+import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.NeoResponse;
 
@@ -52,8 +65,24 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 
-/** Tests for {@link NeoProcessService}. */
+/**
+ * Tests for {@link NeoProcessService}.
+ *
+ * @covers com.etendoerp.go.schemaforge.NeoProcessService
+ */
 public class NeoProcessServiceTest {
+
+  /**
+   * ETP-5953: without a DAL, {@code OBContext.setAdminMode()} pushes onto its thread-local stack
+   * and only then throws (no session factory), so the production {@code try/finally} that would
+   * restore it is never entered. The production code is balanced; the push leaks only here, and a
+   * later DB-backed class in the same worker running as a non-admin user then fails OBBaseTest's
+   * admin-mode check (NeoReferenceOwnershipIntegrationTest in the merge-block cut).
+   */
+  @After
+  public void clearAdminModeLeakedWithoutDal() {
+    OBContext.clearAdminModeStack();
+  }
 
   // ===================== executeProcess =====================
 
@@ -158,6 +187,138 @@ public class NeoProcessServiceTest {
 
       NeoResponse resp = NeoProcessService.executeProcess(process, new JSONObject());
       assertEquals(500, resp.getHttpStatus());
+    }
+  }
+
+  // ===================== DocAction procedure: idempotency and refusal (ETP-5783) =====================
+
+  private static Process docActionProcedure() {
+    Process process = mock(Process.class);
+    when(process.getId()).thenReturn("proc-1");
+    when(process.getName()).thenReturn("Post");
+    when(process.getUIPattern()).thenReturn(null);
+    when(process.getJavaClassName()).thenReturn(null);
+    when(process.getProcedure()).thenReturn("C_Order_Post");
+    when(process.getADProcessParameterList()).thenReturn(Collections.emptyList());
+    when(process.getADModelImplementationList()).thenReturn(Collections.emptyList());
+    return process;
+  }
+
+  private static JSONObject docActionParams(String action) throws Exception {
+    return new JSONObject().put("recordId", "rec-1").put("inpTabId", "tab-1")
+        .put("docAction", action);
+  }
+
+  /** A document already in the requested status answers 200 alreadyApplied; the procedure never runs. */
+  @Test
+  public void executeProcessAnAlreadyAppliedDocActionNeverCallsTheProcedure() throws Exception {
+    NeoResponse applied = NeoResponse.ok(new JSONObject().put("status", "success")
+        .put("alreadyApplied", true));
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<NeoProcessPreconditionService> preconditions =
+             mockStatic(NeoProcessPreconditionService.class);
+         MockedStatic<DocActionIdempotency> idempotency = mockStatic(DocActionIdempotency.class);
+         MockedStatic<org.openbravo.service.db.CallProcess> callProcess =
+             mockStatic(org.openbravo.service.db.CallProcess.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasProcessAccess("proc-1")).thenReturn(true);
+      idempotency.when(() -> DocActionIdempotency.alreadyApplied("tab-1", "rec-1", "CO"))
+          .thenReturn(applied);
+
+      NeoResponse resp = NeoProcessService.executeProcess(docActionProcedure(),
+          docActionParams("CO"));
+
+      assertEquals(200, resp.getHttpStatus());
+      assertTrue(resp.getBody().getBoolean("alreadyApplied"));
+      callProcess.verifyNoInteractions();
+    }
+  }
+
+  /**
+   * ETP-6013 — Reactivate on a draft is refused by {@link DocActionReactivationRule} before anything
+   * is written on the record or the procedure runs; the refusal is returned as is. This is the path
+   * the REST action, MCP etendo_action and each etendo_action_batch document share.
+   */
+  @Test
+  public void executeProcessReactivateOnADraftNeverCallsTheProcedure() throws Exception {
+    NeoResponse refused = DocActionReactivationRule.refusalBody(
+        "PC1000015 is Draft: Reactivate only applies to Completed documents.");
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<NeoProcessPreconditionService> preconditions =
+             mockStatic(NeoProcessPreconditionService.class);
+         MockedStatic<DocActionReactivationRule> rule =
+             mockStatic(DocActionReactivationRule.class);
+         MockedStatic<DocActionIdempotency> idempotency = mockStatic(DocActionIdempotency.class);
+         MockedStatic<org.openbravo.service.db.CallProcess> callProcess =
+             mockStatic(org.openbravo.service.db.CallProcess.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasProcessAccess("proc-1")).thenReturn(true);
+      rule.when(() -> DocActionReactivationRule.refusal("tab-1", "rec-1", "RE"))
+          .thenReturn(refused);
+
+      NeoResponse resp = NeoProcessService.executeProcess(docActionProcedure(),
+          docActionParams("RE"));
+
+      assertEquals(422, resp.getHttpStatus());
+      assertEquals("PC1000015 is Draft: Reactivate only applies to Completed documents.",
+          resp.getBody().getString("message"));
+      callProcess.verifyNoInteractions();
+      idempotency.verifyNoInteractions();
+    }
+  }
+
+  /** Any other status runs the procedure exactly as before, and its refusal is a 422 business_rule. */
+  @Test
+  public void executeProcessARefusedDocActionIs422BusinessRule() throws Exception {
+    org.openbravo.model.ad.process.ProcessInstance pInstance =
+        mock(org.openbravo.model.ad.process.ProcessInstance.class);
+    when(pInstance.getResult()).thenReturn(0L);
+    when(pInstance.getErrorMsg()).thenReturn("@ERROR=Document has no lines");
+    org.hibernate.Session session = mock(org.hibernate.Session.class);
+    OBDal dal = mock(OBDal.class);
+    when(dal.getSession()).thenReturn(session);
+    org.openbravo.service.db.CallProcess cp = mock(org.openbravo.service.db.CallProcess.class);
+    when(cp.call(any(Process.class), anyString(), any())).thenReturn(pInstance);
+
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoProcessPreconditionService> preconditions =
+             mockStatic(NeoProcessPreconditionService.class);
+         MockedStatic<DocActionIdempotency> idempotency = mockStatic(DocActionIdempotency.class);
+         MockedStatic<DocActionResolution> resolution = mockStatic(DocActionResolution.class);
+         MockedStatic<org.openbravo.service.db.CallProcess> callProcess =
+             mockStatic(org.openbravo.service.db.CallProcess.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasProcessAccess("proc-1")).thenReturn(true);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      callProcess.when(org.openbravo.service.db.CallProcess::getInstance).thenReturn(cp);
+      resolution.when(() -> DocActionResolution.requestedDocAction(any())).thenReturn("CO");
+      // The refusal re-read runs for real: no record to re-read, so the 422 stands.
+      idempotency.when(() -> DocActionIdempotency.orAlreadyApplied(any(), any(), any(), any()))
+          .thenCallRealMethod();
+
+      NeoResponse resp = NeoProcessService.executeProcess(docActionProcedure(),
+          docActionParams("CO"));
+
+      assertEquals(422, resp.getHttpStatus());
+      assertEquals("Document has no lines", resp.getBody().getString("message"));
+      assertEquals("business_rule", resp.getBody().getJSONObject("error").getString("code"));
+    }
+  }
+
+  /** A malformed request (no record id) is still a 400, not a business rule. */
+  @Test
+  public void executeProcessADocActionWithoutARecordIdStaysA400() throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+         MockedStatic<NeoProcessPreconditionService> preconditions =
+             mockStatic(NeoProcessPreconditionService.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasProcessAccess("proc-1")).thenReturn(true);
+
+      NeoResponse resp = NeoProcessService.executeProcess(docActionProcedure(),
+          new JSONObject().put("docAction", "CO"));
+
+      assertEquals(400, resp.getHttpStatus());
     }
   }
 
@@ -545,6 +706,54 @@ public class NeoProcessServiceTest {
     assertNull(result);
   }
 
+  // ===================== thrown failures (ETP-5782) =====================
+
+  /** Runs executeObuiappClass with the handler lookup throwing {@code failure}. */
+  private NeoResponse obuiappClassThatThrows(RuntimeException failure, OBDal dal) {
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+            mockStatic(org.openbravo.base.weld.WeldUtils.class);
+        MockedStatic<org.openbravo.erpCommon.utility.OBMessageUtils> msg =
+            mockStatic(org.openbravo.erpCommon.utility.OBMessageUtils.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      weld.when(() -> org.openbravo.base.weld.WeldUtils.getInstanceFromStaticBeanManager(any()))
+          .thenThrow(failure);
+      OBError translated = new OBError();
+      translated.setMessage("Cannot change business partner or price list if there are lines.");
+      msg.when(() -> org.openbravo.erpCommon.utility.OBMessageUtils.translateError(any(), any(),
+          any(), anyString())).thenReturn(translated);
+      return NeoProcessService.executeObuiappClass("java.lang.String", "P1", new JSONObject());
+    }
+  }
+
+  @Test
+  public void aKeyedRefusalThrownByAProcessIsA422AndRollsBack() throws Exception {
+    OBDal dal = mock(OBDal.class);
+
+    NeoResponse resp = obuiappClassThatThrows(
+        new org.openbravo.base.exception.OBException("@20502@"), dal);
+
+    assertEquals(422, resp.getHttpStatus());
+    JSONObject error = resp.getBody().getJSONObject("error");
+    assertEquals("business_rule", error.getString("code"));
+    assertEquals("Cannot change business partner or price list if there are lines.",
+        error.getString("message"));
+    org.mockito.Mockito.verify(dal).rollbackAndClose();
+  }
+
+  @Test
+  public void aSqlFaultThrownByAProcessIsA500WithoutSql() throws Exception {
+    NeoResponse resp = obuiappClassThatThrows(new org.hibernate.exception.GenericJDBCException(
+        "could not execute", new java.sql.SQLException(
+            "ERROR: relation \"secret_table\" does not exist", "42P01")), mock(OBDal.class));
+
+    assertEquals(500, resp.getHttpStatus());
+    String message = resp.getBody().getJSONObject("error").getString("message");
+    assertTrue(message, message.startsWith("Process execution failed: "));
+    assertFalse(message, message.contains("secret_table"));
+  }
+
   // ===================== translateClassicResult =====================
 
   @Test
@@ -560,6 +769,24 @@ public class NeoProcessServiceTest {
     assertEquals(200, resp.getHttpStatus());
     assertEquals("success", resp.getBody().getString("status"));
     assertEquals("Done", resp.getBody().getString("message"));
+  }
+
+  @Test
+  public void translateClassicResultTranslatesTheTitleToo() throws Exception {
+    OBError error = new OBError();
+    error.setType("Success");
+    error.setTitle("@Success@");
+    error.setMessage("Done");
+
+    try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoMessageTranslator> tr =
+        mockStatic(com.etendoerp.go.schemaforge.util.NeoMessageTranslator.class)) {
+      tr.when(() -> com.etendoerp.go.schemaforge.util.NeoMessageTranslator
+          .safeParseTranslation(anyString())).thenAnswer(i -> "T:" + i.getArgument(0));
+
+      NeoResponse resp = NeoProcessService.translateClassicResult(error, mock(Process.class));
+
+      assertEquals("T:@Success@", resp.getBody().getString("title"));
+    }
   }
 
   @Test
@@ -594,5 +821,224 @@ public class NeoProcessServiceTest {
 
     assertEquals(200, resp.getHttpStatus());
     assertEquals("custom result", resp.getBody().getString("message"));
+  }
+
+  // ETP-5669: a classic DalBaseProcess gets a bundle with a context and a connection (it NPE'd on
+  // bundle.getContext() with the bare map-built one), and its params survive init's reset.
+  @Test
+  public void classicBundleHasContextAndConnectionAndKeepsParams() throws Exception {
+    VariablesSecureApp vars = new VariablesSecureApp("u", "c", "o", "r", "en_US");
+    Map<String, Object> params = Collections.singletonMap("GL_Journal_ID", "J1");
+    List<Object> ctorArgs = new ArrayList<>();
+    try (MockedStatic<OBContext> obMock = mockStatic(OBContext.class);
+        MockedStatic<NeoDefaultsService> neoMock = mockStatic(NeoDefaultsService.class);
+        MockedConstruction<DalConnectionProvider> connMock = mockConstruction(DalConnectionProvider.class);
+        MockedConstruction<ProcessBundle> bundleMock = mockConstruction(ProcessBundle.class,
+            (b, c) -> {
+              ctorArgs.addAll(c.arguments());
+              when(b.init(any())).thenReturn(b);
+            })) {
+      neoMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any())).thenReturn(vars);
+
+      ProcessBundle bundle = NeoProcessService.newClassicBundle("P1", params);
+
+      ProcessBundle built = bundleMock.constructed().get(0);
+      assertSame(built, bundle);
+      assertEquals(List.of("P1", vars), ctorArgs);
+      InOrder order = inOrder(built);
+      order.verify(built).init(connMock.constructed().get(0));
+      order.verify(built).setParams(params);
+    }
+  }
+
+  // ETP-5669: building the bundle only reads the context; it must not switch user, role, client or
+  // org, nor leave admin mode on for the rest of the request.
+  @Test
+  public void classicBundleLeavesTheOBContextUntouched() throws Exception {
+    OBContext ctx = mock(OBContext.class);
+    VariablesSecureApp vars = new VariablesSecureApp("u", "c", "o", "r", "en_US");
+    try (MockedStatic<OBContext> obMock = mockStatic(OBContext.class);
+        MockedStatic<NeoDefaultsService> neoMock = mockStatic(NeoDefaultsService.class);
+        MockedConstruction<DalConnectionProvider> connMock = mockConstruction(DalConnectionProvider.class);
+        MockedConstruction<ProcessBundle> bundleMock = mockConstruction(ProcessBundle.class,
+            (b, c) -> when(b.init(any())).thenReturn(b))) {
+      obMock.when(OBContext::getOBContext).thenReturn(ctx);
+      neoMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any())).thenReturn(vars);
+
+      NeoProcessService.newClassicBundle("P1", Collections.emptyMap());
+
+      neoMock.verify(() -> NeoDefaultsService.buildVariablesSecureApp(ctx));
+      obMock.verify(OBContext::setAdminMode, never());
+      obMock.verify(() -> OBContext.setAdminMode(anyBoolean()), never());
+      obMock.verify(OBContext::restorePreviousMode, never());
+      obMock.verify(() -> OBContext.setOBContext(any(OBContext.class)), never());
+      verifyNoInteractions(ctx);
+    }
+  }
+
+  // ETP-5809: the scheduling path gets the same bundle: context, connection, params kept after init.
+  @Test
+  public void schedulingProcessBundleHasContextAndConnectionAndKeepsParams() throws Exception {
+    VariablesSecureApp vars = new VariablesSecureApp("u", "c", "o", "r", "en_US");
+    org.openbravo.scheduling.Process instance = mock(org.openbravo.scheduling.Process.class);
+    org.openbravo.model.ad.ui.Process adProcess = mock(org.openbravo.model.ad.ui.Process.class);
+    when(adProcess.getId()).thenReturn("P1");
+    org.codehaus.jettison.json.JSONObject params = new org.codehaus.jettison.json.JSONObject();
+    try (MockedStatic<OBContext> obMock = mockStatic(OBContext.class);
+        MockedStatic<NeoDefaultsService> neoMock = mockStatic(NeoDefaultsService.class);
+        MockedStatic<org.openbravo.base.weld.WeldUtils> weldMock =
+            mockStatic(org.openbravo.base.weld.WeldUtils.class);
+        MockedConstruction<DalConnectionProvider> connMock = mockConstruction(DalConnectionProvider.class);
+        MockedConstruction<ProcessBundle> bundleMock = mockConstruction(ProcessBundle.class,
+            (b, c) -> when(b.init(any())).thenReturn(b))) {
+      neoMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any())).thenReturn(vars);
+      weldMock.when(() -> org.openbravo.base.weld.WeldUtils.getInstanceFromStaticBeanManager(any()))
+          .thenReturn(instance);
+
+      java.lang.reflect.Method m = NeoProcessService.class.getDeclaredMethod(
+          "executeSchedulingProcess", org.openbravo.model.ad.ui.Process.class, Class.class,
+          org.codehaus.jettison.json.JSONObject.class);
+      m.setAccessible(true);
+      m.invoke(null, adProcess, instance.getClass(), params);
+
+      ProcessBundle built = bundleMock.constructed().get(0);
+      InOrder order = inOrder(built, instance);
+      order.verify(built).init(connMock.constructed().get(0));
+      order.verify(built).setParams(any());
+      order.verify(instance).execute(built);
+    }
+  }
+
+  // ETP-6407: the key column param is added from the tab's table, never overwriting the caller's.
+  private static Tab tabWithKey(String keyName) {
+    Column key = mock(Column.class);
+    when(key.isKeyColumn()).thenReturn(keyName != null);
+    when(key.getDBColumnName()).thenReturn(keyName);
+    Table table = mock(Table.class);
+    when(table.getADColumnList()).thenReturn(Collections.singletonList(key));
+    Tab tab = mock(Tab.class);
+    when(tab.getTable()).thenReturn(table);
+    return tab;
+  }
+
+  private static Map<String, Object> keyParams(String existing) throws Exception {
+    JSONObject params = new JSONObject();
+    params.put("inpRecordId", "REC1");
+    params.put("inpTabId", "T1");
+    Map<String, Object> bundleParams = new java.util.HashMap<>();
+    bundleParams.put("recordID", "REC1");
+    if (existing != null) {
+      bundleParams.put("M_Inventory_ID", existing);
+    }
+    Process adProcess = mock(Process.class);
+    when(adProcess.getId()).thenReturn("P1");
+    NeoSchedulingKeyColumn.addKeyColumnParam(bundleParams, params, adProcess);
+    return bundleParams;
+  }
+
+  private static Map<String, Object> keyParamsWithTab(Tab tab, String existing) throws Exception {
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Tab.class, "T1")).thenReturn(tab);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      return keyParams(existing);
+    }
+  }
+
+  @Test
+  public void keyColumnParamAddedFromTab() throws Exception {
+    Map<String, Object> result = keyParamsWithTab(tabWithKey("M_Inventory_ID"), null);
+    assertEquals("REC1", result.get("M_Inventory_ID"));
+    assertEquals("REC1", result.get("recordID"));
+  }
+
+  @Test
+  public void keyColumnParamKeepsCallerValue() throws Exception {
+    assertEquals("EXPLICIT",
+        keyParamsWithTab(tabWithKey("M_Inventory_ID"), "EXPLICIT").get("M_Inventory_ID"));
+  }
+
+  @Test
+  public void keyColumnParamSkippedWhenTabHasNoTable() throws Exception {
+    Tab tab = mock(Tab.class);
+    when(tab.getTable()).thenReturn(null);
+    assertFalse(keyParamsWithTab(tab, null).containsKey("M_Inventory_ID"));
+  }
+
+  @Test
+  public void keyColumnParamSkippedWhenTableHasNoKeyColumn() throws Exception {
+    Map<String, Object> result = keyParamsWithTab(tabWithKey(null), null);
+    assertEquals(1, result.size());
+  }
+
+  @Test
+  public void keyColumnParamResolutionFailureIsLoggedAndSwallowed() throws Exception {
+    List<String> warnings = new ArrayList<>();
+    org.apache.logging.log4j.core.Logger logger = (org.apache.logging.log4j.core.Logger)
+        org.apache.logging.log4j.LogManager.getLogger(NeoSchedulingKeyColumn.class);
+    org.apache.logging.log4j.core.appender.AbstractAppender appender =
+        new org.apache.logging.log4j.core.appender.AbstractAppender("etp6407", null, null, true,
+            org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+          @Override
+          public void append(org.apache.logging.log4j.core.LogEvent event) {
+            if (event.getLevel() == org.apache.logging.log4j.Level.WARN) {
+              warnings.add(event.getMessage().getFormattedMessage());
+            }
+          }
+        };
+    appender.start();
+    logger.addAppender(appender);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenThrow(new IllegalStateException("boom"));
+      Map<String, Object> result = keyParams(null);
+      assertFalse(result.containsKey("M_Inventory_ID"));
+      assertEquals("REC1", result.get("recordID"));
+    } finally {
+      logger.removeAppender(appender);
+      appender.stop();
+    }
+    assertEquals(1, warnings.size());
+    assertTrue(warnings.get(0).contains("tab T1"));
+    assertTrue(warnings.get(0).contains("process P1"));
+    assertTrue(warnings.get(0).contains("record REC1"));
+  }
+
+  @Test
+  public void schedulingProcessBundleGetsKeyColumnParam() throws Exception {
+    VariablesSecureApp vars = new VariablesSecureApp("u", "c", "o", "r", "en_US");
+    org.openbravo.scheduling.Process instance = mock(org.openbravo.scheduling.Process.class);
+    Process adProcess = mock(Process.class);
+    when(adProcess.getId()).thenReturn("P1");
+    JSONObject params = new JSONObject();
+    params.put("inpRecordId", "REC1");
+    params.put("inpTabId", "T1");
+    OBDal dal = mock(OBDal.class);
+    Tab tab = tabWithKey("M_Inventory_ID");
+    when(dal.get(Tab.class, "T1")).thenReturn(tab);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obMock = mockStatic(OBContext.class);
+        MockedStatic<NeoDefaultsService> neoMock = mockStatic(NeoDefaultsService.class);
+        MockedStatic<org.openbravo.base.weld.WeldUtils> weldMock =
+            mockStatic(org.openbravo.base.weld.WeldUtils.class);
+        MockedConstruction<DalConnectionProvider> connMock = mockConstruction(DalConnectionProvider.class);
+        MockedConstruction<ProcessBundle> bundleMock = mockConstruction(ProcessBundle.class,
+            (b, c) -> when(b.init(any())).thenReturn(b))) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      neoMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any())).thenReturn(vars);
+      weldMock.when(() -> org.openbravo.base.weld.WeldUtils.getInstanceFromStaticBeanManager(any()))
+          .thenReturn(instance);
+
+      java.lang.reflect.Method m = NeoProcessService.class.getDeclaredMethod(
+          "executeSchedulingProcess", Process.class, Class.class, JSONObject.class);
+      m.setAccessible(true);
+      m.invoke(null, adProcess, instance.getClass(), params);
+
+      @SuppressWarnings("unchecked")
+      org.mockito.ArgumentCaptor<Map<String, Object>> captor =
+          org.mockito.ArgumentCaptor.forClass(Map.class);
+      org.mockito.Mockito.verify(bundleMock.constructed().get(0)).setParams(captor.capture());
+      assertEquals("REC1", captor.getValue().get("M_Inventory_ID"));
+      assertEquals("REC1", captor.getValue().get("recordID"));
+    }
   }
 }

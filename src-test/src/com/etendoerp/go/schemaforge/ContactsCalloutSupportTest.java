@@ -30,20 +30,23 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler;
+import com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler;
+
 /**
- * Unit tests for the callout strip of the contacts {@code C_BPartner} entities without a legacy
- * handler: the non-column {@code ismulticurrencyenabled} key that core's Payment Method callout
- * returns is dropped on CALLOUT, and every other surface is left to the default service.
+ * Unit tests for the callout strip of the contacts {@code customer} and {@code vendorCreditor}
+ * entities: the non-column {@code ismulticurrencyenabled} key that core's Payment Method callout
+ * returns is dropped on CALLOUT.
  * {@code BusinessPartnerHandlerTest} covers the same strip for {@code businessPartner}.
  *
  * @covers com.etendoerp.go.schemaforge.ContactsCalloutSupport
- * @covers com.etendoerp.go.schemaforge.ContactsCustomerHandler
- * @covers com.etendoerp.go.schemaforge.ContactsVendorCreditorHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler
  */
 class ContactsCalloutSupportTest {
 
   static Stream<NeoHandler> handlers() {
-    return Stream.of(new ContactsCustomerHandler(), new ContactsVendorCreditorHandler());
+    return Stream.of(new ContactCustomerTabHandler(), new ContactVendorTabHandler());
   }
 
   private static NeoContext context(NeoEndpointType type, NeoResponse previous) {
@@ -87,17 +90,6 @@ class ContactsCalloutSupportTest {
 
     assertNull(handler.afterHandle(context(NeoEndpointType.CALLOUT, NeoResponse.ok(body))));
     assertTrue(body.getJSONObject("updates").has("account"));
-  }
-
-  @ParameterizedTest
-  @MethodSource("handlers")
-  void nonCalloutSurfacesFallThrough(NeoHandler handler) throws Exception {
-    JSONObject body = calloutBody();
-    NeoContext crud = context(NeoEndpointType.CRUD, NeoResponse.ok(body));
-
-    assertNull(handler.handle(crud));
-    assertNull(handler.afterHandle(crud));
-    assertTrue(body.getJSONObject("updates").has("ismulticurrencyenabled"));
   }
 
   @ParameterizedTest

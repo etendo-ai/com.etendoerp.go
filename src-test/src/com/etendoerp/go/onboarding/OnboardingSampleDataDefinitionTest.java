@@ -24,6 +24,7 @@ import static org.junit.Assert.fail;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -41,7 +42,10 @@ import org.w3c.dom.NodeList;
 
 /**
  * ETP-5426 — {@link OnboardingSampleDataDefinition}: eligibility, value rewrites, and the
- * guarantee that the sample data only references rows a tenant will actually have.
+ * guarantee that the sample data only references rows a tenant will actually have. ETP-6495 — the
+ * date shift and the bounds of the dataset's dates.
+ *
+ * @covers com.etendoerp.go.onboarding.OnboardingSampleDataDefinition
  */
 public class OnboardingSampleDataDefinitionTest {
 
@@ -172,7 +176,192 @@ public class OnboardingSampleDataDefinitionTest {
     }
   }
 
+  /** ETP-6495 — the shift is the distance from the anchor to the import date, in days. */
+  @Test
+  public void testTheShiftMovesTheAnchorOntoTheImportDate() {
+    LocalDate anchor = OnboardingSampleDataDefinition.DATE_ANCHOR;
+    assertEquals(0, OnboardingSampleDataDefinition.dateShiftDays(anchor));
+    assertEquals(365, OnboardingSampleDataDefinition.dateShiftDays(anchor.plusYears(1)));
+    assertEquals("an import before the anchor moves the dates back", -1,
+        OnboardingSampleDataDefinition.dateShiftDays(anchor.minusDays(1)));
+
+    long shift = OnboardingSampleDataDefinition.dateShiftDays(LocalDate.of(2027, 1, 5));
+    assertEquals("2027-01-05",
+        OnboardingSampleDataDefinition.shiftDate(anchor.toString(), shift));
+  }
+
+  /** Day arithmetic, not field arithmetic: month ends and leap days fall where the calendar says. */
+  @Test
+  public void testShiftDateCrossesMonthYearAndLeapDayBoundaries() {
+    assertEquals("2027-01-01", OnboardingSampleDataDefinition.shiftDate("2026-12-31", 1));
+    assertEquals("2028-02-29", OnboardingSampleDataDefinition.shiftDate("2028-02-28", 1));
+    assertEquals("2026-02-28", OnboardingSampleDataDefinition.shiftDate("2026-03-01", -1));
+    assertEquals("a zero shift returns the value untouched", "2026-04-16",
+        OnboardingSampleDataDefinition.shiftDate("2026-04-16", 0));
+  }
+
+  /** "No end" sentinels are not business dates: a shift would turn 9999-12-31 into a real date. */
+  @Test
+  public void testShiftDateNeverMovesSentinels() {
+    assertEquals("9999-12-31", OnboardingSampleDataDefinition.shiftDate("9999-12-31", 365));
+    assertEquals("9999-12-31", OnboardingSampleDataDefinition.shiftDate("9999-12-31", -365));
+  }
+
+  /**
+   * ETP-6495 — every document date of the dataset lies in
+   * [{@link OnboardingSampleDataDefinition#EARLIEST_DATE}, {@link OnboardingSampleDataDefinition#DATE_ANCHOR}].
+   * A later date would land in the future after the shift (and outside every dashboard window); an
+   * earlier one would fall in a calendar year the tenant is not guaranteed to have. Either means
+   * the constants must move with the dataset.
+   */
+  @Test
+  public void testEveryDocumentDateLiesBetweenTheEarliestDateAndTheAnchor() throws Exception {
+    Set<String> outOfRange = new TreeSet<>();
+    for (String table : OnboardingSampleDataDefinition.TRANSACTIONAL_TABLES) {
+      for (Element row : rows(table)) {
+        NodeList columns = row.getChildNodes();
+        for (int i = 0; i < columns.getLength(); i++) {
+          Node column = columns.item(i);
+          String columnName = column.getNodeName().toUpperCase();
+          String value = column.getTextContent() == null ? "" : column.getTextContent().trim();
+          if (!(column instanceof Element) || !DOCUMENT_DATE_COLUMNS.contains(columnName)
+              || value.length() < 10) {
+            continue;
+          }
+          LocalDate date = LocalDate.parse(value.substring(0, 10));
+          if (date.isBefore(OnboardingSampleDataDefinition.EARLIEST_DATE)
+              || date.isAfter(OnboardingSampleDataDefinition.DATE_ANCHOR)) {
+            outOfRange.add(table + "." + columnName + "=" + date);
+          }
+        }
+      }
+    }
+    assertTrue("document dates outside [EARLIEST_DATE, DATE_ANCHOR]: " + outOfRange,
+        outOfRange.isEmpty());
+  }
+
+  /**
+   * ETP-6495 — the sample data shows a green dashboard whatever the signup day: for every import
+   * date over five years and every range of the dashboard period selector, after the date shift,
+   * the net result (sales minus purchases, {@code TOTALLINES} of completed invoices) is positive
+   * and the revenue trend never goes down.
+   *
+   * <p>Mirrors the windows of {@code WidgetQueryHelper} with "now" at noon of the import date:
+   * rolling ranges start at the first midnight after now minus the interval and their previous
+   * window ends where the current one starts; {@code mtd}/{@code ytd} compare with the same elapsed
+   * span of the previous month/year. A dataset change that turns any of them red fails here, not on
+   * a prospect's first screen.
+   *
+   * <p>An empty previous window hides the trend badge (neutral, not red). The default range
+   * ({@code lastYear}) and the rolling ones always have one; {@code mtd}/{@code ytd} are allowed to
+   * miss it on a handful of first-of-month / early-January days, which no single small sale can
+   * cover across month lengths and leap years.
+   */
+  @Test
+  public void testTheShiftedSampleDataKeepsTheDashboardGreenOnEverySignupDay() throws Exception {
+    List<Object[]> invoices = new ArrayList<>();
+    for (Element row : rows("C_INVOICE")) {
+      String status = text(row, "DOCSTATUS");
+      if ("CO".equals(status) || "CL".equals(status)) {
+        invoices.add(new Object[] { LocalDate.parse(text(row, "DATEINVOICED").substring(0, 10)),
+            "Y".equals(text(row, "ISSOTRX")), new java.math.BigDecimal(text(row, "TOTALLINES")) });
+      }
+    }
+
+    List<String> red = new ArrayList<>();
+    int calendarRangesWithoutPrevious = 0;
+    for (LocalDate today = LocalDate.of(2026, 11, 30); !today.isAfter(LocalDate.of(2031, 11, 30));
+        today = today.plusDays(1)) {
+      long shift = OnboardingSampleDataDefinition.dateShiftDays(today);
+      for (DashboardWindow window : DashboardWindow.of(today)) {
+        java.math.BigDecimal revenue = java.math.BigDecimal.ZERO;
+        java.math.BigDecimal expenses = java.math.BigDecimal.ZERO;
+        java.math.BigDecimal previousRevenue = java.math.BigDecimal.ZERO;
+        for (Object[] invoice : invoices) {
+          LocalDate date = ((LocalDate) invoice[0]).plusDays(shift);
+          boolean sale = (Boolean) invoice[1];
+          java.math.BigDecimal amount = (java.math.BigDecimal) invoice[2];
+          if (!date.isBefore(window.from) && !date.isAfter(today)) {
+            if (sale) {
+              revenue = revenue.add(amount);
+            } else {
+              expenses = expenses.add(amount);
+            }
+          } else if (sale && window.isInPrevious(date)) {
+            previousRevenue = previousRevenue.add(amount);
+          }
+        }
+        String at = today + " " + window.range;
+        if (revenue.compareTo(expenses) <= 0) {
+          red.add(at + " net " + revenue.subtract(expenses));
+        } else if (previousRevenue.signum() == 0) {
+          if (window.calendar) {
+            calendarRangesWithoutPrevious++;
+          } else {
+            red.add(at + " has no previous period");
+          }
+        } else if (revenue.compareTo(previousRevenue) <= 0) {
+          red.add(at + " trend " + revenue + " <= " + previousRevenue);
+        }
+      }
+    }
+    assertTrue("dashboard not green: " + red.subList(0, Math.min(10, red.size())), red.isEmpty());
+    assertTrue("mtd/ytd without a previous period on " + calendarRangesWithoutPrevious
+        + " days; expected only a handful", calendarRangesWithoutPrevious <= 10);
+  }
+
   // ── internals ──────────────────────────────────────────────────────────────
+
+  /** One range of the dashboard period selector, see {@code WidgetQueryHelper}. */
+  private static final class DashboardWindow {
+    private final String range;
+    private final LocalDate from;
+    private final LocalDate previousFrom;
+    private final LocalDate previousTo;
+    /** mtd/ytd: the previous window includes its last day (it ends at "now" minus a month/year). */
+    private final boolean calendar;
+
+    private DashboardWindow(String range, LocalDate from, LocalDate previousFrom,
+        LocalDate previousTo, boolean calendar) {
+      this.range = range;
+      this.from = from;
+      this.previousFrom = previousFrom;
+      this.previousTo = previousTo;
+      this.calendar = calendar;
+    }
+
+    private boolean isInPrevious(LocalDate date) {
+      return !date.isBefore(previousFrom)
+          && (calendar ? !date.isAfter(previousTo) : date.isBefore(previousTo));
+    }
+
+    private static List<DashboardWindow> of(LocalDate today) {
+      LocalDate monthStart = today.withDayOfMonth(1);
+      LocalDate yearStart = today.withDayOfYear(1);
+      LocalDate last30 = today.minusDays(29);
+      LocalDate last90 = today.minusDays(89);
+      LocalDate lastYear = today.minusMonths(12).plusDays(1);
+      return List.of(
+          new DashboardWindow("mtd", monthStart, monthStart.minusMonths(1), today.minusMonths(1), true),
+          new DashboardWindow("ytd", yearStart, yearStart.minusYears(1), today.minusYears(1), true),
+          new DashboardWindow("last30d", last30, today.minusDays(59), last30, false),
+          new DashboardWindow("last90d", last90, today.minusDays(179), last90, false),
+          new DashboardWindow("lastYear", lastYear, today.minusMonths(24).plusDays(1), lastYear, false));
+    }
+  }
+
+  private static String text(Element row, String column) {
+    NodeList nodes = row.getElementsByTagName(column);
+    return nodes.getLength() == 0 ? "" : nodes.item(0).getTextContent().trim();
+  }
+
+  /**
+   * The dates a document is dated, accounted or moved on. Due/expected dates and
+   * {@code C_BPARTNER.FIRSTSALE} may legitimately fall after the anchor.
+   */
+  private static final Set<String> DOCUMENT_DATE_COLUMNS = Set.of("DATEINVOICED", "DATEORDERED",
+      "DATEACCT", "TAXDATE", "MOVEMENTDATE", "PAYMENTDATE", "STATEMENTDATE", "DATETRX",
+      "STARTDATE", "AMORTIZATIONSTARTDATE");
 
   private Set<String> definedIds(String table) throws Exception {
     Set<String> ids = new HashSet<>();

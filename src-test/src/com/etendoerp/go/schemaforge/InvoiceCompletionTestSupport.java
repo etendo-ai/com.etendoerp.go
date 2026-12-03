@@ -23,6 +23,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.List;
+
+import org.hibernate.Session;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
@@ -41,6 +44,8 @@ import org.openbravo.model.common.invoice.Invoice;
  * without a CDI container or a database requires the same three stubs. Extracted here
  * (from {@code CreateDraftInvoiceHandlerTest}) once the return handlers needed them too — a
  * second copy would drift the moment {@link InvoiceCompletionService} gains another dependency.
+ *
+ * @covers com.etendoerp.go.schemaforge.InvoiceCompletionService
  */
 final class InvoiceCompletionTestSupport {
 
@@ -65,8 +70,17 @@ final class InvoiceCompletionTestSupport {
     private final MockedStatic<NeoDefaultsService> defaultsMock;
     private final MockedStatic<WeldUtils> weldMock;
     final ProcessInvoiceUtil processInvoiceUtil;
+    private final MockedStatic<OrderInvoiceDuplicateGuard> guardMock;
+    /**
+     * The draft invoice numbers the order-route duplicate guard finds (ETP-5714); the guard's
+     * own refusal and listing stay real, only its DAL lookup is answered from here.
+     */
+    List<String> existingDrafts = List.of();
 
     CompletionMocks(OBDal dal, OBError processResult) {
+      guardMock = Mockito.mockStatic(OrderInvoiceDuplicateGuard.class,
+          invocation -> "draftsOf".equals(invocation.getMethod().getName()) ? existingDrafts
+              : invocation.callRealMethod());
       defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
       weldMock = Mockito.mockStatic(WeldUtils.class);
       processInvoiceUtil = mock(ProcessInvoiceUtil.class);
@@ -78,12 +92,19 @@ final class InvoiceCompletionTestSupport {
           anyString(), eq("CO"), anyString(), anyString(), anyString(), any(), any()))
           .thenReturn(processResult);
       when(dal.get(eq(Process.class), eq("111"))).thenReturn(mock(Process.class));
+      // The completion flushes and clears the session before the process (ETP-6414). A caller
+      // that stubbed its own session keeps it, so its session verifications still hold.
+      if (dal.getSession() == null) {
+        Session session = mock(Session.class);
+        when(dal.getSession()).thenReturn(session);
+      }
     }
 
     @Override
     public void close() {
       weldMock.close();
       defaultsMock.close();
+      guardMock.close();
     }
   }
 

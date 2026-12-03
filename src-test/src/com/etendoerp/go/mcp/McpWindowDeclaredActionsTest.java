@@ -58,16 +58,23 @@ import org.openbravo.model.ad.domain.Reference;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.schemaforge.CurrencyOptionsHandler;
+import com.etendoerp.go.schemaforge.InvoiceInboxHeaderHandler;
+import com.etendoerp.go.schemaforge.GoodsReceiptHeaderHandler;
+import com.etendoerp.go.schemaforge.GoodsShipmentHeaderHandler;
 import com.etendoerp.go.schemaforge.NeoActionRecordGuard;
 import com.etendoerp.go.schemaforge.NeoExtensionDispatcher;
+import com.etendoerp.go.schemaforge.NeoExtensionRequest;
 import com.etendoerp.go.schemaforge.NeoExtensionResult;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandler;
+import com.etendoerp.go.schemaforge.ReturnMaterialReceiptHeaderHandler;
+import com.etendoerp.go.schemaforge.ReturnToVendorShipmentHeaderHandler;
 import com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
@@ -108,12 +115,14 @@ class McpWindowDeclaredActionsTest {
     McpConfigCache.invalidateAll();
     handler = mock(NeoHandler.class);
     indexMock = mockStatic(NeoExtensionIndex.class);
-    lookupMock = mockStatic(NeoHandlerLookup.class);
+    lookupMock = mockStatic(NeoHandlerLookup.class, org.mockito.Mockito.CALLS_REAL_METHODS);
     lookupMock.when(() -> NeoHandlerLookup.byQualifierQuietly(anyString())).thenReturn(handler);
     when(handler.actionContracts()).thenReturn(contracts());
     // The AD buttons etendo_action can fire, as NeoButtonActionHelper.findButtonColumn resolves them:
     // by DB column name or by field name. The DAL names each column the way etendo_schema does.
-    buttonMock = mockStatic(NeoButtonActionHelper.class);
+    buttonMock = mockStatic(NeoButtonActionHelper.class,
+        inv -> "propertyNameOf".equals(inv.getMethod().getName()) ? inv.callRealMethod()
+            : org.mockito.Mockito.RETURNS_DEFAULTS.answer(inv));
     ModelProvider provider = mock(ModelProvider.class);
     Entity dal = mock(Entity.class);
     modelMock = mockStatic(ModelProvider.class);
@@ -350,6 +359,68 @@ class McpWindowDeclaredActionsTest {
       assertTrue(env.getString(McpConstants.KEY_DETAIL).contains("Nothing was run"));
     }
 
+    /**
+     * ETP-5714: an agent typed {@code cancelAndReplace} for the button whose DB column is
+     * {@code Cancelandreplace} and got a bare 404 "Action not found", with no reason. A name that
+     * matches a hidden or redirected entry once case and separators are ignored gets the configured
+     * answer instead.
+     */
+    @Test
+    @DisplayName("another spelling of a hidden action (camelCase, underscores) still gets its reason")
+    void hiddenIsMatchedIgnoringCaseAndSeparators() throws Exception {
+      String config = "{\"actions\":{\"hidden\":[\"Cancelandreplace\",\"RM_Pickfromreceipt\"],"
+          + "\"reason\":\"section reason\",\"reasons\":{\"Cancelandreplace\":\"multi-step flow\"}}}";
+      for (String typed : List.of("cancelAndReplace", "CANCELANDREPLACE", "cancel_and_replace")) {
+        McpRoutingException e = assertThrows(McpRoutingException.class,
+            () -> McpDeclaredActions.precheck(entity("W", config), typed, new JSONObject()), typed);
+        assertEquals(405, e.toEnvelope().getInt(McpConstants.KEY_STATUS), typed);
+        assertTrue(e.toEnvelope().getString(McpConstants.KEY_DETAIL).contains("multi-step flow"),
+            typed + ": " + e.toEnvelope());
+      }
+      McpRoutingException pick = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity("W", config), "rmPickFromReceipt",
+              new JSONObject()));
+      assertTrue(pick.toEnvelope().getString(McpConstants.KEY_DETAIL).contains("section reason"));
+    }
+
+    /**
+     * ETP-5714 (review W3): the loose match must not shadow an action the customization DECLARES. A
+     * hidden {@code RegisterPayment} next to the declared {@code registerPayment} is two different
+     * names: the declared one is judged by its contract (a 422 here), never by the hidden entry.
+     */
+    @Test
+    @DisplayName("a declared contract wins over a hidden entry that differs only by case")
+    void declaredNameIsNotCaughtByTheLooseMatch() throws Exception {
+      String config = "{\"actions\":{\"hidden\":[\"RegisterPayment\"],\"reason\":\"hidden one\"}}";
+      McpRoutingException e = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity("W", config), "registerPayment",
+              new JSONObject("{\"pis\":true}")));
+      assertEquals(422, e.toEnvelope().getInt(McpConstants.KEY_STATUS),
+          "judged by its contract, not refused as hidden");
+      assertFalse(e.toEnvelope().toString().contains("hidden one"));
+      McpRoutingException other = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity("W", config), "REGISTERPAYMENT",
+              new JSONObject()));
+      assertEquals(405, other.toEnvelope().getInt(McpConstants.KEY_STATUS),
+          "a spelling that is not the declared name still gets the hidden reason");
+    }
+
+    @Test
+    @DisplayName("another spelling of a redirected button names the action to use instead")
+    void redirectedIsMatchedIgnoringCase() throws Exception {
+      McpRoutingException e = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity("W", HIDE_PIS), "APRMADDPAYMENT",
+              new JSONObject()));
+      assertTrue(e.toEnvelope().getString(McpConstants.KEY_HINT).contains("registerPayment"));
+    }
+
+    @Test
+    @DisplayName("a name that matches nothing hidden is not refused by the normalised match")
+    void unrelatedNameIsNotCaught() throws Exception {
+      assertNull(McpDeclaredActions.precheck(entity("W", HIDE_PIS), "somethingElse",
+          new JSONObject()));
+    }
+
     @Test
     @DisplayName("a redirected button is refused with the action to use")
     void redirectedIsRefused() throws Exception {
@@ -380,6 +451,91 @@ class McpWindowDeclaredActionsTest {
           new JSONObject());
       assertNotNull(c);
       assertEquals("GET", c.getHttpMethod());
+    }
+
+    /**
+     * ETP-5711: the return flow (both directions) is judged by the contracts the real handlers
+     * declare — the lines of an import and of a create-from-document are optional or typed arrays,
+     * and an undeclared key is a 422 before anything runs.
+     */
+    @ParameterizedTest(name = "{0} {1} {2}")
+    @CsvSource(delimiter = '|', value = {
+        "return-to-vendor | availableReceipts     | {\"businessPartner\":\"BP\"} |",
+        "return-to-vendor | availableReceipts     | {}                    | missing:businessPartner",
+        "return-to-vendor | importReceiptLines    | {\"lines\":[{\"sourceLineId\":\"a\",\"returnQuantity\":1}]} |",
+        "return-to-vendor | importReceiptLines    | {\"foo\":1}             | foo",
+        "return-to-vendor | documentAction        | {\"docAction\":\"CO\"}  |",
+        "return-material  | availableShipments    | {\"businessPartner\":\"BP\"} |",
+        "return-material  | importShipmentLines   | {\"lines\":[{\"sourceLineId\":\"a\",\"returnQuantity\":1}]} |",
+        "return-material  | documentAction        | {\"docAction\":\"CO\"}  |",
+        "goods-receipt    | createPurchaseReturn  | {}                    |",
+        "goods-receipt    | createPurchaseReturn  | {\"lines\":[{\"lineId\":\"a\",\"returnQuantity\":1}],\"reason\":\"x\"} |",
+        "goods-receipt    | createPurchaseReturn  | {\"foo\":1}             | foo",
+        "goods-shipment   | createReturn          | {}                    |",
+        "goods-shipment   | createReturn          | {\"foo\":1}             | foo" })
+    void returnFlowActionsAreJudgedByTheirDeclaredContracts(String window, String action,
+        String body, String refusal) throws Exception {
+      Map<String, NeoActionContract> declared;
+      switch (window) {
+        case "return-to-vendor":
+          declared = new ReturnToVendorShipmentHeaderHandler().actionContracts();
+          break;
+        case "return-material":
+          declared = new ReturnMaterialReceiptHeaderHandler().actionContracts();
+          break;
+        case "goods-receipt":
+          declared = new GoodsReceiptHeaderHandler().actionContracts();
+          break;
+        default:
+          declared = new GoodsShipmentHeaderHandler().actionContracts();
+          break;
+      }
+      when(handler.actionContracts()).thenReturn(declared);
+      SFEntity e = entity("W", null);
+      JSONObject params = new JSONObject(body);
+
+      if (refusal == null) {
+        NeoActionContract contract = McpDeclaredActions.precheck(e, action, params);
+        assertNotNull(contract, action + " is a declared action");
+        assertEquals(action, contract.getName());
+        return;
+      }
+      McpRoutingException refused = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(e, action, params));
+      JSONObject env = refused.toEnvelope();
+      assertEquals(422, env.getInt(McpConstants.KEY_STATUS));
+      String key = refusal.startsWith("missing:") ? refusal.substring("missing:".length())
+          : refusal;
+      assertTrue(env.toString().contains(key), env.toString());
+    }
+
+    /**
+     * ETP-5712: an agent that lists a return header's actions must learn from {@code documentAction}
+     * that confirming does NOT create the factura rectificativa and that createReturnInvoice does;
+     * the goods receipt / goods shipment completion text (the shared contract) must not change.
+     */
+    @Test
+    @DisplayName("the return headers' documentAction points at createReturnInvoice; the goods"
+        + " receipt/shipment one does not")
+    void returnDocumentActionPointsAtCreateReturnInvoice() throws Exception {
+      for (Map<String, NeoActionContract> declared : List.of(
+          new ReturnToVendorShipmentHeaderHandler().actionContracts(),
+          new ReturnMaterialReceiptHeaderHandler().actionContracts())) {
+        String text = declared.get("documentAction").getDescription();
+        assertTrue(text.contains("does NOT create the factura rectificativa"), text);
+        assertTrue(text.contains("createReturnInvoice"), text);
+        assertTrue(text.contains("rectifiableInvoices"), text);
+        assertNull(NeoActionContract.validate(declared, "documentAction",
+            new JSONObject().put("docAction", "CO")));
+        assertEquals(422, NeoActionContract.validate(declared, "documentAction",
+            new JSONObject().put("docAction", "VO")).getHttpStatus());
+      }
+      for (Map<String, NeoActionContract> declared : List.of(
+          new GoodsReceiptHeaderHandler().actionContracts(),
+          new GoodsShipmentHeaderHandler().actionContracts())) {
+        assertFalse(declared.get("documentAction").getDescription().contains("createReturnInvoice"));
+        assertFalse(declared.get("documentAction").getDescription().contains("rectificativa"));
+      }
     }
 
     @Test
@@ -424,6 +580,87 @@ class McpWindowDeclaredActionsTest {
       JSONArray unknown = env.getJSONArray("unknownParameters");
       assertEquals(1, unknown.length(), unknown.toString());
       assertEquals(unknownParameter, unknown.getString(0));
+    }
+
+    /**
+     * ETP-5713: the line imports of the four windows are judged by the contracts the real handlers
+     * declare. {@code lines} is optional, the source id is required, and an undeclared key — or
+     * the other side's id key — is a 422 before anything runs.
+     */
+    @ParameterizedTest(name = "{0} {1} {2}")
+    @CsvSource(delimiter = '|', value = {
+        "goods-receipt     | availableOrders        | {}                    |",
+        "goods-receipt     | availableOrderLines    | {\"orderId\":\"o\"}     |",
+        "goods-receipt     | availableOrderLines    | {}                    | missing:orderId",
+        "goods-receipt     | importOrderLines       | {\"orderId\":\"o\"}     |",
+        "goods-receipt     | importOrderLines       | {\"orderId\":\"o\",\"lines\":[{\"sourceLineId\":\"a\",\"quantity\":1}]} |",
+        "goods-receipt     | importOrderLines       | {\"lines\":[]}          | missing:orderId",
+        "goods-receipt     | importOrderLines       | {\"orderId\":\"o\",\"foo\":1} | foo",
+        "goods-shipment    | importOrderLines       | {\"orderId\":\"o\"}     |",
+        "goods-shipment    | importOrderLines       | {\"foo\":1}             | foo",
+        "purchase-invoice  | importOrderLines       | {\"orderId\":\"o\"}     |",
+        "purchase-invoice  | importReceiptLines     | {\"receiptId\":\"r\"}   |",
+        "purchase-invoice  | importReceiptLines     | {\"shipmentId\":\"r\"}  | shipmentId",
+        "purchase-invoice  | availableReceiptLines  | {\"receiptId\":\"r\"}   |",
+        "purchase-invoice  | availableReceipts      | {}                    |",
+        "sales-invoice     | importOrderLines       | {\"orderId\":\"o\"}     |",
+        "sales-invoice     | importShipmentLines    | {\"shipmentId\":\"s\",\"lines\":[{\"sourceLineId\":\"a\",\"quantity\":1}]} |",
+        "sales-invoice     | importShipmentLines    | {\"receiptId\":\"s\"}   | receiptId",
+        "sales-invoice     | availableShipments     | {}                    |",
+        // ETP-6099: the shared listing parameters, and the invoice import of the goods documents
+        "sales-invoice     | availableShipments     | {\"limit\":10,\"offset\":20,\"includeCovered\":true,\"detail\":true} |",
+        "sales-invoice     | availableOrders        | {\"limit\":10,\"offset\":20,\"includeCovered\":true,\"detail\":true} |",
+        "purchase-invoice  | availableOrders        | {\"limit\":10,\"offset\":20,\"includeCovered\":true,\"detail\":true} |",
+        "purchase-invoice  | availableOrderLines    | {\"orderId\":\"o\",\"includeCovered\":true,\"detail\":true} |",
+        "goods-shipment    | availableInvoices      | {}                    |",
+        "goods-shipment    | availableInvoices      | {\"limit\":10,\"offset\":20,\"includeCovered\":true,\"detail\":true} |",
+        "goods-shipment    | availableInvoiceLines  | {\"invoiceId\":\"i\",\"includeCovered\":true} |",
+        "goods-shipment    | availableInvoiceLines  | {}                    | missing:invoiceId",
+        "goods-receipt     | availableInvoices      | {\"limit\":10,\"offset\":20,\"includeCovered\":true,\"detail\":true} |",
+        "goods-receipt     | availableInvoiceLines  | {\"invoiceId\":\"i\",\"includeCovered\":true} |",
+        "goods-receipt     | availableInvoiceLines  | {\"invoiceId\":\"i\",\"orderId\":\"o\"} | orderId",
+        // ETP-6099 follow-up: pendingBasis is REST-only (§4.12.9), declared in no contract, so the
+        // MCP refuses it as an unknown parameter and keeps the server rule.
+        "purchase-invoice  | availableOrders        | {\"pendingBasis\":\"classic\"} | pendingBasis",
+        "purchase-invoice  | availableOrderLines    | {\"orderId\":\"o\",\"pendingBasis\":\"classic\"} | pendingBasis",
+        "purchase-invoice  | availableReceipts      | {\"pendingBasis\":\"server\"} | pendingBasis",
+        "purchase-invoice  | availableReceiptLines  | {\"receiptId\":\"r\",\"pendingBasis\":\"classic\"} | pendingBasis",
+        "goods-receipt     | availableInvoices      | {\"pendingBasis\":\"classic\"} | pendingBasis",
+        "goods-receipt     | availableInvoiceLines  | {\"invoiceId\":\"i\",\"pendingBasis\":\"classic\"} | pendingBasis" })
+    void lineImportActionsAreJudgedByTheirDeclaredContracts(String window, String action,
+        String body, String refusal) throws Exception {
+      Map<String, NeoActionContract> declared;
+      switch (window.trim()) {
+        case "goods-receipt":
+          declared = new GoodsReceiptHeaderHandler().actionContracts();
+          break;
+        case "goods-shipment":
+          declared = new GoodsShipmentHeaderHandler().actionContracts();
+          break;
+        case "purchase-invoice":
+          declared = new PurchaseInvoiceHeaderHandler().actionContracts();
+          break;
+        default:
+          declared = new SalesInvoiceHeaderHandler().actionContracts();
+          break;
+      }
+      when(handler.actionContracts()).thenReturn(declared);
+      SFEntity e = entity("W", null);
+      JSONObject params = new JSONObject(body);
+
+      if (refusal == null) {
+        NeoActionContract contract = McpDeclaredActions.precheck(e, action.trim(), params);
+        assertNotNull(contract, action + " is a declared action");
+        assertEquals(action.trim(), contract.getName());
+        return;
+      }
+      McpRoutingException refused = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(e, action.trim(), params));
+      JSONObject env = refused.toEnvelope();
+      assertEquals(422, env.getInt(McpConstants.KEY_STATUS));
+      String key = refusal.startsWith("missing:") ? refusal.substring("missing:".length())
+          : refusal;
+      assertTrue(env.toString().contains(key.trim()), env.toString());
     }
 
     @Test
@@ -513,6 +750,23 @@ class McpWindowDeclaredActionsTest {
       when(handler.agentExcludedActions()).thenReturn(Set.of("psd2GenerateBankPayment"));
       assertEquals(405, refused(null, "EM_Psd2_Generate_Bank_Payment").toEnvelope()
           .getInt(McpConstants.KEY_STATUS));
+    }
+
+    /**
+     * ETP-6049: the invoice inbox header customization keeps {@code discard} for people. The real
+     * exclusion set is wired in, so removing it from the handler fails this test.
+     */
+    @Test
+    @DisplayName("the invoice inbox discard action is refused 405 as hidden, without any row config")
+    void invoiceInboxDiscardIsRefusedInCode() throws Exception {
+      when(handler.agentExcludedActions())
+          .thenReturn(new InvoiceInboxHeaderHandler().agentExcludedActions());
+
+      JSONObject env = refused(null, "discard").toEnvelope();
+
+      assertEquals(405, env.getInt(McpConstants.KEY_STATUS));
+      assertTrue(env.getString(McpConstants.KEY_DETAIL)
+          .contains("its customization keeps it for people only"), env.toString());
     }
 
     @Test
@@ -651,6 +905,132 @@ class McpWindowDeclaredActionsTest {
         assertTrue(result.toString().contains("ran"), result.toString());
         dispatch.verify(() -> NeoExtensionDispatcher.dispatch(any()));
       }
+    }
+
+    // ── ETP-5710: the customization sees the button under the name the SPA posts ──
+
+    /**
+     * Runs {@code etendo_action} up to the customization and returns the context it receives. The
+     * dispatcher answers with a response, so nothing past it (the process) runs.
+     */
+    private NeoContext contextSeenBy(String action, String mcpConfig) throws Exception {
+      return contextSeenBy(action, mcpConfig, new JSONObject().put("docAction", "CO"));
+    }
+
+    private NeoContext contextSeenBy(String action, String mcpConfig, JSONObject parameters)
+        throws Exception {
+      current = entity("W", mcpConfig);
+      java.util.concurrent.atomic.AtomicReference<NeoContext> seen =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      try (MockedStatic<NeoExtensionDispatcher> dispatch =
+               mockStatic(NeoExtensionDispatcher.class);
+          MockedStatic<NeoActionRecordGuard> guard = mockStatic(NeoActionRecordGuard.class)) {
+        guard.when(() -> NeoActionRecordGuard.refusalFor(any(), anyString())).thenReturn(null);
+        dispatch.when(() -> NeoExtensionDispatcher.dispatch(any())).thenAnswer(inv -> {
+          seen.set(inv.<NeoExtensionRequest>getArgument(0).context());
+          return new NeoExtensionResult(null, NeoResponse.ok(new JSONObject()), null);
+        });
+        JSONObject args = new JSONObject().put("entity", ENTITY).put("id", "INV-1")
+            .put("action", action).put("parameters", parameters);
+        new McpToolRouter().handleAction(SPEC, args);
+      }
+      assertNotNull(seen.get(), "the customization was reached for " + action);
+      return seen.get();
+    }
+
+    @ParameterizedTest(name = "typed as {0}")
+    @CsvSource({ "DocAction", "documentAction" })
+    @DisplayName("an AD button reaches the customization under its field name, whichever way it"
+        + " was typed")
+    void buttonReachesTheCustomizationUnderItsFieldName(String typed) throws Exception {
+      NeoContext seen = contextSeenBy(typed, null);
+
+      assertEquals("documentAction", seen.getFieldName());
+      assertEquals("INV-1", seen.getRecordId());
+      assertEquals("CO", seen.getRequestBody().getString("docAction"),
+          "the body is the agent's, untouched");
+      assertTrue(seen.isMcpOrigin());
+    }
+
+    @Test
+    @DisplayName("the button is still fired under the name the agent typed")
+    void buttonIsFiredUnderTheTypedName() throws Exception {
+      current = entity("W", null);
+      try (MockedStatic<NeoExtensionDispatcher> dispatch =
+               mockStatic(NeoExtensionDispatcher.class);
+          MockedStatic<NeoActionRecordGuard> guard = mockStatic(NeoActionRecordGuard.class)) {
+        guard.when(() -> NeoActionRecordGuard.refusalFor(any(), anyString())).thenReturn(null);
+        dispatch.when(() -> NeoExtensionDispatcher.dispatch(any())).thenReturn(
+            new NeoExtensionResult(null, null, null));
+        buttonMock.when(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+            anyString(), any())).thenReturn(NeoResponse.ok(new JSONObject()));
+        supportMock.when(() -> McpToolRouterSupport.mapNeoResponseToActionResult(any()))
+            .thenReturn(new JSONObject());
+        JSONObject args = new JSONObject().put("entity", ENTITY).put("id", "INV-1")
+            .put("action", "DocAction");
+        try {
+          new McpToolRouter().handleAction(SPEC, args);
+        } catch (RuntimeException ignored) {
+          // the post-processing is not what this test is about
+        }
+        buttonMock.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(),
+            eq("INV-1"), eq("DocAction"), any()));
+      }
+    }
+
+    @Test
+    @DisplayName("a name that is no button of the entity reaches the customization as typed")
+    void unknownNameIsLeftAlone() throws Exception {
+      assertEquals("cloneRecord", contextSeenBy("cloneRecord", null).getFieldName());
+    }
+
+    @ParameterizedTest(name = "redirected button typed as {0}")
+    @CsvSource({ "EM_APRM_Addpayment", "aPRMAddpayment" })
+    @DisplayName("a redirected button is refused under either spelling, before any customization")
+    void redirectedButtonIsStillRefusedUnderEverySpelling(String typed) throws Exception {
+      current = entity("W", HIDE_PIS);
+      try (MockedStatic<NeoExtensionDispatcher> dispatch =
+               mockStatic(NeoExtensionDispatcher.class)) {
+        JSONObject args = new JSONObject().put("entity", ENTITY).put("id", "INV-1")
+            .put("action", typed);
+        McpRoutingException e = assertThrows(McpRoutingException.class,
+            () -> new McpToolRouter().handleAction(SPEC, args));
+        assertTrue(e.toEnvelope().getString(McpConstants.KEY_HINT).contains("registerPayment"));
+        dispatch.verify(() -> NeoExtensionDispatcher.dispatch(any()), never());
+      }
+    }
+
+    @ParameterizedTest(name = "hidden button typed as {0}")
+    @CsvSource({ "EM_Psd2_Generate_Bank_Payment", "psd2GenerateBankPayment" })
+    @DisplayName("a hidden button is refused under either spelling, before any customization")
+    void hiddenButtonIsStillRefusedUnderEverySpelling(String typed) throws Exception {
+      current = entity("W", HIDE_PIS);
+      try (MockedStatic<NeoExtensionDispatcher> dispatch =
+               mockStatic(NeoExtensionDispatcher.class)) {
+        JSONObject args = new JSONObject().put("entity", ENTITY).put("id", "INV-1")
+            .put("action", typed);
+        assertThrows(McpRoutingException.class,
+            () -> new McpToolRouter().handleAction(SPEC, args));
+        dispatch.verify(() -> NeoExtensionDispatcher.dispatch(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("a declared contract keeps precedence: a contract describing the button is run"
+        + " under its declared name")
+    void declaredContractKeepsPrecedence() throws Exception {
+      Map<String, NeoActionContract> withButtonContract = new LinkedHashMap<>(contracts());
+      withButtonContract.put("documentAction",
+          NeoActionContract.write("documentAction", "Completes the document",
+              NeoActionContract.Param.optional("docAction", NeoActionContract.TYPE_STRING,
+                  "the value")));
+      when(handler.actionContracts()).thenReturn(withButtonContract);
+
+      assertEquals("documentAction", contextSeenBy("DocAction", null).getFieldName());
+      assertEquals("registerPayment", contextSeenBy("registerPayment", null,
+          new JSONObject().put("scheduleId", "S").put("actual_payment", 10)).getFieldName());
+      assertEquals("GET", contextSeenBy("currencyOptions", null, new JSONObject())
+          .getHttpMethod());
     }
   }
 
@@ -800,6 +1180,45 @@ class McpWindowDeclaredActionsTest {
       assertEquals(Set.of("CO", "PR"), view.allowedValuesOf("documentAction"));
       assertNull(view.allowedValuesOf("aPRMProcessPayment"));
       assertNull(view.allowedValuesOf(null));
+    }
+
+    /** ETP-5848: the VO an agent sends to void an issued invoice must lead to the credit note. */
+    private static final String VO_REASON = "{\"actions\":{\"values\":{\"DocAction\":[\"CO\",\"RE\"]},"
+        + "\"valueReasons\":{\"DocAction\":{\"VO\":\"issue a credit note instead\"}},"
+        + "\"reason\":\"the UI completes or reactivates\"}}";
+
+    @Test
+    @DisplayName("a refused value with a valueReason names its route; others keep the bare list")
+    void refusedValueNamesItsRoute() throws Exception {
+      McpRoutingException vo = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity("W", VO_REASON), "documentAction",
+              new JSONObject("{\"docAction\":\"VO\"}")));
+      String detail = vo.toEnvelope().getString(McpConstants.KEY_DETAIL);
+      assertEquals(422, vo.toEnvelope().getInt(McpConstants.KEY_STATUS));
+      assertTrue(detail.contains("[CO, RE]") && detail.contains("issue a credit note instead"), detail);
+
+      McpRoutingException other = assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity("W", VO_REASON), "documentAction",
+              new JSONObject("{\"docAction\":\"CL\"}")));
+      assertFalse(other.toEnvelope().getString(McpConstants.KEY_DETAIL).contains("credit note"));
+      assertNull(McpDeclaredActions.precheck(entity("W", VO_REASON), "documentAction",
+          new JSONObject("{\"docAction\":\"CO\"}")), "an offered value is not refused");
+    }
+
+    @Test
+    @DisplayName("validation: valueReasons name a narrowed button and a value it refuses")
+    void valueReasonsValidation() throws Exception {
+      assertTrue(McpActionsSection.validate(new JSONObject(VO_REASON).getJSONObject("actions"))
+          .isEmpty());
+      for (String bad : List.of(
+          // a button values does not narrow
+          "{\"values\":{\"b\":[\"CO\"]},\"valueReasons\":{\"other\":{\"VO\":\"x\"}},\"reason\":\"r\"}",
+          // a value values offers: its reason could never be read
+          "{\"values\":{\"b\":[\"CO\"]},\"valueReasons\":{\"b\":{\"CO\":\"x\"}},\"reason\":\"r\"}",
+          "{\"values\":{\"b\":[\"CO\"]},\"valueReasons\":{\"b\":{\"VO\":\" \"}},\"reason\":\"r\"}",
+          "{\"values\":{\"b\":[\"CO\"]},\"valueReasons\":{},\"reason\":\"r\"}")) {
+        assertFalse(McpActionsSection.validate(new JSONObject(bad)).isEmpty(), bad);
+      }
     }
 
     @Test
@@ -1007,6 +1426,80 @@ class McpWindowDeclaredActionsTest {
       return entity;
     }
 
+    /**
+     * ETP-5714: the hidden {@code Posted} button of a goods document answers with its reason
+     * under every spelling an agent can use, instead of running core's raw posting process.
+     */
+    @Test
+    @DisplayName("Posted on a goods document is refused with the reason, whatever its spelling")
+    void postedOnAGoodsDocumentIsRefused() throws Exception {
+      for (String rowId : McpConfigSourcedataTest.goodsHeaders()) {
+        SFEntity entity = shipped("M_InOut", rowId, new String[][] { { "Posted", "posted" } });
+        for (String typed : List.of("Posted", "posted", "POSTED")) {
+          McpRoutingException e = assertThrows(McpRoutingException.class,
+              () -> McpDeclaredActions.precheck(entity, typed, new JSONObject()), rowId + typed);
+          assertEquals(405, e.toEnvelope().getInt(McpConstants.KEY_STATUS));
+          String detail = e.toEnvelope().getString(McpConstants.KEY_DETAIL);
+          assertTrue(detail.contains("post action") && detail.contains("unpost action"), detail);
+        }
+      }
+    }
+
+    @Test
+    @DisplayName("Bulk Posting on a receipt, shipment, return or invoice is refused with the reason, by field or column name")
+    void bulkPostingOnGoodsDocumentsIsRefused() throws Exception {
+      List<String[]> rows = List.of(new String[] { "M_InOut", "6102D47FD12A4162858D948885F80544" },
+          new String[] { "M_InOut", "6882D245E7964685A14DCF0ACD66FB13" },
+          new String[] { "M_InOut", "40D5EE72A0F24464BABD21886059F3D8" },
+          new String[] { "M_InOut", "963A22BC87B144E18470530BA256FA78" },
+          new String[] { "C_Invoice", "7240CAF07810439B85DE61E70BE8DC0B" },
+          new String[] { "C_Invoice", "0D654005B02741A29A0491FD5AFEA6E8" });
+      for (String[] row : rows) {
+        String rowId = row[1];
+        SFEntity entity = shipped(row[0], rowId,
+            new String[][] { { "EM_Etblkp_Bulkposting", "etblkpBulkposting" } });
+        for (String typed : List.of("etblkpBulkposting", "EM_Etblkp_Bulkposting", "etblkpbulkposting")) {
+          McpRoutingException e = assertThrows(McpRoutingException.class,
+              () -> McpDeclaredActions.precheck(entity, typed, new JSONObject()), rowId + typed);
+          assertEquals(405, e.toEnvelope().getInt(McpConstants.KEY_STATUS));
+          assertTrue(e.toEnvelope().getString(McpConstants.KEY_DETAIL).contains("unpost action"));
+        }
+      }
+    }
+
+    /**
+     * ETP-5714: strict screen parity on both invoice headers. The shipped {@code values} entry
+     * lets {@code documentAction} take CO or RE and nothing else, so a reversal (RC), a void, a
+     * close or any other value of the shared list is a 422 listing the allowed values, under
+     * every spelling of the button and of the parameter ({@code docAction} / {@code action}).
+     */
+    @Test
+    @DisplayName("invoice documentAction accepts CO and RE only: RC, VO, PR, AP, CL, XL are refused with 422")
+    void invoiceDocActionIsRestrictedToCoAndRe() throws Exception {
+      for (String rowId : List.of("7240CAF07810439B85DE61E70BE8DC0B",
+          "0D654005B02741A29A0491FD5AFEA6E8")) {
+        SFEntity entity = shipped("C_Invoice", rowId,
+            new String[][] { { "DocAction", "documentAction" } });
+        for (String typed : List.of("documentAction", "DocAction")) {
+          for (String key : List.of("docAction", "action")) {
+            for (String value : List.of("RC", "VO", "PR", "AP", "CL", "XL")) {
+              McpRoutingException e = assertThrows(McpRoutingException.class,
+                  () -> McpDeclaredActions.precheck(entity, typed,
+                      new JSONObject().put(key, value)), rowId + typed + key + value);
+              JSONObject env = e.toEnvelope();
+              assertEquals(422, env.getInt(McpConstants.KEY_STATUS));
+              assertEquals(Set.of("CO", "RE"), Set.of(env.getJSONArray("allowedValues").getString(0),
+                  env.getJSONArray("allowedValues").getString(1)));
+              assertTrue(env.getString(McpConstants.KEY_DETAIL).contains("'" + value + "'"));
+            }
+          }
+          assertNull(McpDeclaredActions.precheck(entity, typed, new JSONObject().put("docAction", "CO")));
+          assertNull(McpDeclaredActions.precheck(entity, typed, new JSONObject().put("docAction", "RE")));
+          assertNull(McpDeclaredActions.precheck(entity, typed, new JSONObject()));
+        }
+      }
+    }
+
     private SFEntity payment() throws Exception {
       return shipped("FIN_Payment", PAYMENT_IN, new String[][] {
           { "em_etpr_remove_payment", "eTPRRemovePayment" },
@@ -1103,6 +1596,56 @@ class McpWindowDeclaredActionsTest {
           "{\"redirect\":{\"a\":\"b\"},\"reason\":\"r\",\"redirectReason\":\" \"}")).isEmpty(),
           "a blank redirectReason is refused");
     }
+    @Test
+    @DisplayName("availableWhen / valuesByStatus alone are valid without a reason (ETP-5714)")
+    void availabilityOnlySectionNeedsNoReason() throws Exception {
+      assertTrue(McpActionsSection.validate(new JSONObject(
+          "{\"availableWhen\":{\"post\":{\"documentStatus\":[\"CO\"],\"posted\":[\"!Y\"]}}}"))
+          .isEmpty());
+      assertTrue(McpActionsSection.validate(new JSONObject("{\"valuesByStatus\":{\"documentAction\":"
+          + "{\"property\":\"documentStatus\",\"values\":{\"DR\":[\"CO\"],\"CO\":[]}}}}")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("an action that is also hidden or redirected still needs its reason")
+    void withholdingStillNeedsAReason() throws Exception {
+      assertFalse(McpActionsSection.validate(new JSONObject("{\"hidden\":[\"a\"],"
+          + "\"availableWhen\":{\"b\":{\"documentStatus\":[\"CO\"]}}}")).isEmpty());
+    }
+
+    @Test
+    @DisplayName("malformed availability is refused, naming the action")
+    void malformedAvailabilityIsRefused() throws Exception {
+      for (String bad : List.of(
+          "{\"availableWhen\":{}}",
+          "{\"availableWhen\":{\"post\":[\"CO\"]}}",
+          "{\"availableWhen\":{\"post\":{\"documentStatus\":[]}}}",
+          "{\"valuesByStatus\":{\"a\":{\"values\":{\"CO\":[\"RE\"]}}}}",
+          "{\"valuesByStatus\":{\"a\":{\"property\":\"s\"}}}",
+          "{\"valuesByStatus\":{\"a\":{\"property\":\"s\",\"values\":{\"CO\":\"RE\"}}}}")) {
+        assertFalse(McpActionsSection.validate(new JSONObject(bad)).isEmpty(), bad);
+      }
+      assertTrue(McpActionsSection.validate(new JSONObject(
+          "{\"availableWhen\":{\"post\":{\"documentStatus\":[]}}}")).toString().contains("post"));
+    }
+
+    @Test
+    @DisplayName("the resolved view hands back the availability declared for an action")
+    void viewExposesAvailability() throws Exception {
+      SFEntity e = entity("W", "{\"actions\":{\"valuesByStatus\":{\"documentAction\":{"
+          + "\"property\":\"documentStatus\",\"values\":{\"CO\":[\"CL\",\"RE\"]}}},"
+          + "\"availableWhen\":{\"other\":{\"posted\":[\"Y\"]}}}}");
+
+      McpActionsSection.View view = McpActionsSection.forEntity(e);
+
+      assertEquals(List.of("CL", "RE"), view.availabilityOf("documentAction")
+          .evaluate(Map.of("documentStatus", "CO")::get).valuesNow());
+      assertEquals(Boolean.TRUE, view.availabilityOf("other")
+          .evaluate(Map.of("posted", "Y")::get).available());
+      assertNull(view.availabilityOf("undeclared"));
+      assertNull(view.availabilityOf(null));
+      assertFalse(view.isUnusable());
+    }
   }
 
   // ── wiring ────────────────────────────────────────────────────────────
@@ -1132,7 +1675,8 @@ class McpWindowDeclaredActionsTest {
     @DisplayName("etendo_action calls a declared action on the HTTP method its contract names")
     void actionUsesTheDeclaredMethod() {
       String body = method("handleAction");
-      Matcher method = Pattern.compile("(\\w+)\\s*=\\s*\\w+\\s*!=\\s*null\\s*\\?\\s*\\w+\\s*\\."
+      // The contract's method may be read in a ternary or assigned inside the declared branch.
+      Matcher method = Pattern.compile("(\\w+)\\s*=\\s*(?:\\w+\\s*!=\\s*null\\s*\\?\\s*)?\\w+\\s*\\."
           + "\\s*getHttpMethod\\s*\\(\\s*\\)").matcher(body);
       assertTrue(method.find(), "handleAction must read the contract's HTTP method");
       assertTrue(Pattern.compile("buildActionHookContext\\s*\\([^;]*\\b" + method.group(1)
@@ -1336,6 +1880,200 @@ class McpWindowDeclaredActionsTest {
       JSONObject valid = new JSONObject("{\"hidden\":[\"a\"],\"redirect\":{\"c\":\"d\"},"
           + "\"reason\":\"r\",\"reasons\":{\"a\":\"x\",\"c\":\"y\"}}");
       assertTrue(McpActionsSection.validate(valid).isEmpty(), McpActionsSection.validate(valid).toString());
+    }
+  }
+
+  // ── ETP-5812: a button the catalogue reports not invokable is refused ──────
+
+  /**
+   * ETP-5812 follow-up: {@code etendo_schema(view:"actions")} reported a button
+   * {@code invokable:false} — Classic hides it in the tab, it is curated {@code discarded}, or no
+   * process is behind it — and {@code etendo_action} still fired it by name. The review found two
+   * such leaks (the reconciliation's {@code aPRMProcessReconciliation}, the purchase order's
+   * {@code RM_CreateInvoice}); each was patched with an {@code MCP_CONFIG} entry. The precheck now
+   * applies the catalogue's own verdict to every button nobody configured.
+   */
+  @Nested
+  @DisplayName("ETP-5812 — the catalogue's invokable:false is enforced by etendo_action")
+  class CatalogueVerdict {
+
+    private static final String DISPLAYED = "Y";
+    private static final String NOT_DISPLAYED = "N";
+
+    /**
+     * The included field etendo_action fires {@code db} / {@code property} through, curated
+     * {@code visibility}, with or without a Classic process, on {@code entity}'s tab, displayed
+     * or not ({@code null}: the tab has no field for it).
+     */
+    private Column fire(SFEntity entity, String db, String property, String visibility,
+        boolean withProcess, String displayed) {
+      Column column = buttonColumn(db);
+      if (withProcess) {
+        org.openbravo.model.ad.ui.Process process = mock(org.openbravo.model.ad.ui.Process.class);
+        when(process.getName()).thenReturn(db + " process");
+        when(column.getProcess()).thenReturn(process);
+      }
+      Property prop = mock(Property.class);
+      when(prop.getName()).thenReturn(property);
+      when(ModelProvider.getInstance().getEntityByTableName("C_Invoice")
+          .getPropertyByColumnName(db)).thenReturn(prop);
+      SFField field = mock(SFField.class);
+      when(field.getADColumn()).thenReturn(column);
+      when(field.getVisibility()).thenReturn(visibility);
+      when(field.isIncluded()).thenReturn(true);
+      for (String name : List.of(db, property)) {
+        buttonMock.when(() -> NeoButtonActionHelper.findButtonField(anyString(), eq(name)))
+            .thenReturn(field);
+        buttonMock.when(() -> NeoButtonActionHelper.findButtonColumn(anyString(), eq(name)))
+            .thenReturn(column);
+      }
+      if (displayed != null) {
+        org.openbravo.model.ad.ui.Field adField = mock(org.openbravo.model.ad.ui.Field.class);
+        when(adField.isActive()).thenReturn(true);
+        when(adField.getColumn()).thenReturn(column);
+        when(adField.isDisplayed()).thenReturn(DISPLAYED.equals(displayed));
+        List<org.openbravo.model.ad.ui.Field> fields =
+            new java.util.ArrayList<>(entity.getADTab().getADFieldList());
+        fields.add(adField);
+        when(entity.getADTab().getADFieldList()).thenReturn(fields);
+      }
+      return column;
+    }
+
+    private JSONObject refusal(SFEntity entity, String action) throws Exception {
+      return assertThrows(McpRoutingException.class,
+          () -> McpDeclaredActions.precheck(entity, action, new JSONObject()), action)
+          .toEnvelope();
+    }
+
+    @Test
+    @DisplayName("a button Classic hides in the tab is refused 405 under both names, with the catalogue's reason")
+    void hiddenInTheTabIsRefused() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "Processing", "processNow", "system", true, NOT_DISPLAYED);
+      for (String typed : List.of("processNow", "Processing")) {
+        JSONObject env = refusal(e, typed);
+        assertEquals(405, env.getInt(McpConstants.KEY_STATUS), typed);
+        assertEquals("method_not_allowed", env.getString(McpConstants.KEY_ERROR), typed);
+        String detail = env.getString(McpConstants.KEY_DETAIL);
+        assertTrue(detail.contains("hidden: AD does not display this button in the tab"), detail);
+        assertTrue(detail.contains("Nothing was run"), detail);
+        assertTrue(env.getString(McpConstants.KEY_HINT).contains("view:'actions'"), env.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("a button curated discarded is refused even with a process and a displayed field")
+    void discardedIsRefused() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "Calculate_Promotions", "calculatePromotions", "discarded", true, DISPLAYED);
+      String detail = refusal(e, "calculatePromotions").getString(McpConstants.KEY_DETAIL);
+      assertTrue(detail.contains("discarded: this action is not part of the curated agent surface"),
+          detail);
+    }
+
+    @Test
+    @DisplayName("a button with no process behind it is refused")
+    void noProcessIsRefused() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "CreateFrom", "createLinesFrom", "system", false, DISPLAYED);
+      String detail = refusal(e, "CreateFrom").getString(McpConstants.KEY_DETAIL);
+      assertTrue(detail.contains("no process: the AD button column has no process"), detail);
+    }
+
+    @Test
+    @DisplayName("an MCP_CONFIG fields override is the curation judged, as in the catalogue")
+    void effectiveCurationIsJudged() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "Calculate_Promotions", "calculatePromotions", "system", true, DISPLAYED);
+      SFField field = NeoButtonActionHelper.findButtonField("any", "calculatePromotions");
+      when(field.get(McpEntityConfig.PROPERTY_MCP_CONFIG)).thenReturn(
+          "{\"fields\":{\"visibility\":\"discarded\",\"reason\":\"not for agents\"}}");
+      assertTrue(refusal(e, "calculatePromotions").getString(McpConstants.KEY_DETAIL)
+          .contains("discarded:"));
+    }
+
+    @Test
+    @DisplayName("a displayed button with a process still passes")
+    void invokableButtonPasses() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "DocAction", "documentAction", "system", true, DISPLAYED);
+      assertNull(McpDeclaredActions.precheck(e, "documentAction", new JSONObject()));
+      assertNull(McpDeclaredActions.precheck(e, "DocAction", new JSONObject()));
+    }
+
+    @Test
+    @DisplayName("an uncurated button the tab has no field for is not hidden: it passes")
+    void buttonWithoutTabFieldPasses() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "EM_Mod_Do_It", "modDoIt", null, true, null);
+      assertNull(McpDeclaredActions.precheck(e, "modDoIt", new JSONObject()));
+    }
+
+    /**
+     * The goods receipt and shipment case: Classic hides {@code DocAction} there, yet the
+     * customization declares {@code documentAction} — the declared contract describes the button,
+     * so the call is judged by the contract and never refused as not invokable.
+     */
+    @Test
+    @DisplayName("a button a declared contract describes is judged by the contract, never refused")
+    void declaredNameIsNotRefused() throws Exception {
+      SFEntity e = entity("W", null);
+      fire(e, "EM_Currency_Options", "currencyOptions", "system", false, NOT_DISPLAYED);
+      for (String typed : List.of("currencyOptions", "EM_Currency_Options")) {
+        NeoActionContract contract = McpDeclaredActions.precheck(e, typed, new JSONObject());
+        assertNotNull(contract, typed);
+        assertEquals("currencyOptions", contract.getName(), typed);
+      }
+    }
+
+    @Test
+    @DisplayName("MCP_CONFIG hidden and redirect keep their own, better answer")
+    void configuredEntriesWin() throws Exception {
+      SFEntity e = entity("W", HIDE_PIS);
+      fire(e, "EM_APRM_Addpayment", "aPRMAddpayment", "system", false, NOT_DISPLAYED);
+      JSONObject redirected = refusal(e, "aPRMAddpayment");
+      assertTrue(redirected.getString(McpConstants.KEY_HINT).contains("registerPayment"),
+          redirected.toString());
+      assertFalse(redirected.getString(McpConstants.KEY_DETAIL).contains("not invokable"),
+          redirected.toString());
+      fire(e, "EM_Psd2_Generate_Bank_Payment", "psd2GenerateBankPayment", "system", false,
+          NOT_DISPLAYED);
+      String hidden = refusal(e, "psd2GenerateBankPayment").getString(McpConstants.KEY_DETAIL);
+      assertTrue(hidden.contains("authorize at the bank"), hidden);
+      assertFalse(hidden.contains("not invokable"), hidden);
+    }
+
+    /**
+     * One verdict: for every combination of the three inputs, the catalogue entry
+     * ({@code addButtonInfo}, fed exactly as {@code buildSchemaField} feeds it) is invokable iff the
+     * precheck lets the call through, and a refusal carries the catalogue's reason verbatim.
+     */
+    @ParameterizedTest(name = "visibility={0}, process={1}, displayed={2}")
+    @CsvSource(nullValues = "null", value = {
+        "null,true,Y", "null,true,N", "null,false,Y", "null,false,N",
+        "system,true,Y", "system,true,N", "system,false,Y", "system,false,N",
+        "discarded,true,Y", "discarded,true,N", "discarded,false,Y", "discarded,false,N" })
+    void catalogueAndPrecheckAgree(String visibility, boolean withProcess, String displayed)
+        throws Exception {
+      SFEntity e = entity("W", null);
+      Column column = fire(e, "EM_Mod_Act", "modAct", visibility, withProcess, displayed);
+      JSONObject entry = new JSONObject().put("name", "modAct");
+      java.lang.reflect.Method addButtonInfo = McpSchemaFieldBuilder.class.getDeclaredMethod(
+          "addButtonInfo", JSONObject.class, Column.class, String.class, boolean.class);
+      addButtonInfo.setAccessible(true);
+      addButtonInfo.invoke(null, entry, column, visibility,
+          McpSchemaFieldBuilder.isHiddenButtonField(e.getADTab(), column));
+
+      boolean invokable = entry.optBoolean(McpSchemaFieldBuilder.KEY_INVOKABLE, true);
+      assertEquals(invokable, entry.has(McpSchemaFieldBuilder.KEY_INVOKE_VIA), entry.toString());
+      if (invokable) {
+        assertNull(McpDeclaredActions.precheck(e, "modAct", new JSONObject()));
+      } else {
+        String detail = refusal(e, "modAct").getString(McpConstants.KEY_DETAIL);
+        assertTrue(detail.contains(entry.getString(McpSchemaFieldBuilder.KEY_NOT_INVOKABLE_REASON)),
+            detail + " vs " + entry);
+      }
     }
   }
 }

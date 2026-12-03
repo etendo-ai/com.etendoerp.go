@@ -47,8 +47,10 @@ public final class EmailMessageEdits {
   private static final Set<String> ALLOWED_KEYS = Collections.unmodifiableSet(
       new LinkedHashSet<>(Arrays.asList(KEY_SUBJECT, KEY_MESSAGE)));
 
-  static final int MAX_SUBJECT_LENGTH = 200;
-  static final int MAX_MESSAGE_LENGTH = 5000;
+  /** Longest subject the send accepts; the send modal and the MCP tool both enforce it. */
+  public static final int MAX_SUBJECT_LENGTH = 200;
+  /** Longest message the send accepts; the send modal and the MCP tool both enforce it. */
+  public static final int MAX_MESSAGE_LENGTH = 5000;
 
   /** Reason codes for {@link InvalidMessageEditsException}, mapped to copy on the frontend. */
   public static final String REASON_INVALID_TYPE = "MESSAGE_EDITS_INVALID_TYPE";
@@ -64,6 +66,21 @@ public final class EmailMessageEdits {
   private EmailMessageEdits(String subject, String message) {
     this.subject = subject;
     this.message = message;
+  }
+
+  /**
+   * As {@link #fromBody}, for a caller that already rejected malformed payloads (the send's
+   * resolve answers them with a 400): a parse failure degrades to "no edits".
+   *
+   * @param body command body, may be {@code null}
+   * @return parsed edits, or empty when absent or malformed
+   */
+  public static Optional<EmailMessageEdits> fromBodyQuietly(JSONObject body) {
+    try {
+      return fromBody(body);
+    } catch (InvalidMessageEditsException e) {
+      return Optional.empty();
+    }
   }
 
   /**

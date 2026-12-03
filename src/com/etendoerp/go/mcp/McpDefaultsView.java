@@ -19,6 +19,7 @@ package com.etendoerp.go.mcp;
 
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
@@ -88,6 +89,47 @@ final class McpDefaultsView {
   static String baseProperty(String key) {
     int dollar = key.indexOf('$');
     return dollar < 0 ? key : key.substring(0, dollar);
+  }
+
+  /**
+   * ETP-5852 (M-119): drops from the {@code defaults} the fields the agent surface excludes
+   * ({@link McpQuerySupport#excludedPropertyNames}, which honours an {@code MCP_CONFIG}
+   * {@code fields.included:false}), with their {@code $}-companions. A field the agent may not send
+   * is not a default to offer it: an excluded alternative unit was proposed as "Centímetro" for a
+   * beer. Mutates {@code response} in place.
+   */
+  static void withoutExcluded(JSONObject response, Set<String> excluded) {
+    JSONObject defaults = response == null ? null : response.optJSONObject(KEY_DEFAULTS);
+    if (defaults == null || excluded.isEmpty()) {
+      return;
+    }
+    java.util.List<String> drop = new java.util.ArrayList<>();
+    for (java.util.Iterator<?> keys = defaults.keys(); keys.hasNext();) {
+      String key = String.valueOf(keys.next());
+      if (excluded.contains(baseProperty(key))) {
+        drop.add(key);
+      }
+    }
+    drop.forEach(defaults::remove);
+  }
+
+  /**
+   * {@link #withoutExcluded(JSONObject, Set)} on a defaults answer, for the fields the agent
+   * surface excludes and — ETP-5852 (M-106) — those the entity's customization leaves empty on
+   * create ({@link McpServerResolvedFields#unsetOnCreate}). A refusal is left as is.
+   */
+  static void withoutExcluded(com.etendoerp.go.schemaforge.NeoResponse answer,
+      com.etendoerp.go.schemaforge.data.SFEntity sfEntity,
+      org.openbravo.model.ad.ui.Tab adTab) {
+    if (answer.getHttpStatus() >= 400 || answer.getBody() == null
+        || answer.getBody().optJSONObject(KEY_DEFAULTS) == null) {
+      return;
+    }
+    Set<String> dropped = new java.util.HashSet<>(McpQuerySupport.excludedPropertyNames(sfEntity,
+        org.openbravo.base.model.ModelProvider.getInstance()
+            .getEntityByTableName(adTab.getTable().getDBTableName())));
+    dropped.addAll(McpServerResolvedFields.unsetOnCreate(sfEntity));
+    withoutExcluded(answer.getBody(), dropped);
   }
 
   /**
@@ -212,5 +254,46 @@ final class McpDefaultsView {
     }
     out.put(KEY_UNRESOLVED_FIELDS, unresolved);
     return out;
+  }
+
+  /** Most {@code recordContext} entries {@code etendo_defaults} forwards to the hooks. */
+  static final int MAX_RECORD_CONTEXT_ENTRIES = 32;
+  /** Longest {@code recordContext} value, in characters, {@code etendo_defaults} forwards. */
+  static final int MAX_RECORD_CONTEXT_VALUE_LENGTH = 256;
+  /** Query-param names {@code recordContext} can never override: the tool's own arguments. */
+  private static final Set<String> RESERVED_DEFAULTS_PARAMS = Set.of(
+      McpConstants.PARAM_PARENT_ID, McpConstants.PARAM_ASSET_ID, PARAM_VIEW,
+      McpConstants.PARAM_SPEC, McpConstants.PARAM_ENTITY);
+
+  /**
+   * ETP-5680: copies the scalar entries of {@code etendo_defaults}' {@code recordContext} (the
+   * current values of the record being drafted, e.g. its type) into the query params the
+   * {@code DEFAULTS} hooks read through {@code NeoContext#getQueryParams()}, as the REST
+   * {@code /defaults?key=value} form does. The tool's own arguments always win; nulls, objects and
+   * arrays are ignored; at most {@link #MAX_RECORD_CONTEXT_ENTRIES} entries of at most
+   * {@link #MAX_RECORD_CONTEXT_VALUE_LENGTH} characters are taken. The generic resolver applies
+   * every entry that names an included field before the callout cascade (ETP-5852), and a
+   * customization may read any key.
+   */
+  static void copyRecordContext(JSONObject recordContext, Map<String, String> queryParams) {
+    if (recordContext == null) {
+      return;
+    }
+    int copied = 0;
+    Iterator<?> keys = recordContext.keys();
+    while (keys.hasNext() && copied < MAX_RECORD_CONTEXT_ENTRIES) {
+      String key = String.valueOf(keys.next());
+      Object value = recordContext.opt(key);
+      boolean scalar = value instanceof String || value instanceof Number
+          || value instanceof Boolean;
+      if (!scalar || RESERVED_DEFAULTS_PARAMS.contains(key)) {
+        continue;
+      }
+      String text = String.valueOf(value);
+      if (text.length() <= MAX_RECORD_CONTEXT_VALUE_LENGTH && !queryParams.containsKey(key)) {
+        queryParams.put(key, text);
+        copied++;
+      }
+    }
   }
 }

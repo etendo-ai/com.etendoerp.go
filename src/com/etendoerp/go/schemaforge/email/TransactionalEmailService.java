@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge.email;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,6 +28,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -60,6 +62,7 @@ public class TransactionalEmailService {
       "Email contract did not resolve a recipient";
   private static final String FIELD_DUPLICATE = "duplicate";
   private static final String FIELD_PROVIDER_STATUS = "providerStatus";
+  private static final String FIELD_PREVIOUS_SENT_AT = "previousSentAt";
   private static final String FIELD_RETRY_AFTER_SECONDS = "retryAfterSeconds";
   private static final String MESSAGE_DUPLICATE =
       "Duplicate email request suppressed by idempotency key";
@@ -80,6 +83,8 @@ public class TransactionalEmailService {
   private final EmailSafetyStore safetyStore;
   private final EmailSendLogStore sendLogStore;
   private final EmailObservabilitySink observabilitySink;
+  private final LongSupplier clock;
+  private final long duplicateWindowMillis;
 
   /**
    * Creates the default executor with runtime provider configuration.
@@ -143,6 +148,27 @@ public class TransactionalEmailService {
   TransactionalEmailService(EmailContractRegistry contractRegistry,
       EmailProviderAdapter providerAdapter, EmailSafetyStore safetyStore,
       EmailSendLogStore sendLogStore, EmailObservabilitySink observabilitySink) {
+    this(contractRegistry, providerAdapter, safetyStore, sendLogStore, observabilitySink,
+        System::currentTimeMillis, EmailDuplicateWindow.resolveSeconds());
+  }
+
+  /**
+   * Creates an executor with an explicit clock and duplicate window, so tests are deterministic.
+   *
+   * @param contractRegistry registry that resolves server-side email contracts
+   * @param providerAdapter backend-only provider adapter
+   * @param safetyStore anti-abuse, idempotency, kill-switch, and audit store
+   * @param sendLogStore readable per-document send history store
+   * @param observabilitySink redacted event sink for metrics/logging
+   * @param clock epoch-millis time source used to age prior sends
+   * @param duplicateWindowSeconds seconds during which an identical prior send is a duplicate
+   */
+  TransactionalEmailService(EmailContractRegistry contractRegistry,
+      EmailProviderAdapter providerAdapter, EmailSafetyStore safetyStore,
+      EmailSendLogStore sendLogStore, EmailObservabilitySink observabilitySink,
+      LongSupplier clock, long duplicateWindowSeconds) {
+    this.clock = Objects.requireNonNull(clock, "Email clock cannot be null");
+    this.duplicateWindowMillis = duplicateWindowSeconds * 1000L;
     this.contractRegistry = Objects.requireNonNull(contractRegistry,
         "Email contract registry cannot be null");
     this.providerAdapter = Objects.requireNonNull(providerAdapter,
@@ -430,7 +456,7 @@ public class TransactionalEmailService {
 
     Optional<EmailAuditRecord> duplicate = safetyStore.findSentByIdempotencyKey(context,
         idempotencyKey);
-    if (duplicate.isPresent()) {
+    if (duplicate.isPresent() && isWithinDuplicateWindow(duplicate.get())) {
       EmailAuditRecord prior = duplicate.get();
       recordAudit(context, idempotencyKey, HttpServletResponse.SC_OK, STATUS_DUPLICATE,
           MESSAGE_DUPLICATE, prior.getProviderStatus(), true);
@@ -451,6 +477,14 @@ public class TransactionalEmailService {
               ObservationFields.throttle(throttle.getScope())));
     }
     return null;
+  }
+
+  /**
+   * Only a recent SENT audit suppresses a repeat (double click, network retry). After the window an
+   * operator may intentionally resend the same document to the same recipients (ETP-5484).
+   */
+  private boolean isWithinDuplicateWindow(EmailAuditRecord prior) {
+    return clock.getAsLong() - prior.getCreatedAtMillis() < duplicateWindowMillis;
   }
 
   private NeoResponse submitProviderRequest(long startedAtNanos, EmailSendContext context,
@@ -476,8 +510,8 @@ public class TransactionalEmailService {
         extra.put(FIELD_PROVIDER_STATUS, providerResponse.getStatusCode());
         extra.put(FIELD_DUPLICATE, false);
         extra.put(FIELD_RETRY_AFTER_SECONDS, JSONObject.NULL);
-        recordAudit(context, idempotencyKey, HttpServletResponse.SC_OK, STATUS_SENT, null,
-            providerResponse.getStatusCode(), false);
+        putDeliveredFacts(extra, context);
+        recordDeliveredAudit(context, idempotencyKey, providerResponse.getStatusCode());
         return observedResponse(startedAtNanos, context.getCommand(), context,
             ResponseOutcome.of(HttpServletResponse.SC_OK, STATUS_SENT, context.getContractName(),
                 null, extra, ObservationFields.provider(providerResponse.getStatusCode(),
@@ -534,6 +568,40 @@ public class TransactionalEmailService {
   }
 
   /**
+   * {@link #recordAudit} for a {@code SENT} outcome, then tells the contract the email left.
+   *
+   * <p><b>{@link EmailContract#onDelivered} runs after the audit row, never before it.</b> The DAL
+   * safety store commits a successful send that carries an idempotency key, so by the time the
+   * contract runs the history row and the anti-abuse audit row are already committed, and nothing
+   * the contract does can take them back. Running it before the audit (as first written for
+   * ETP-6209) let one Hibernate failure in the portal link confirmation roll back the history, the
+   * audit and the link together, while the endpoint still answered {@code SENT} and the customer
+   * already had the email. A contract failure is logged and swallowed: the email has left, and the
+   * send is reported as sent.</p>
+   */
+  private void recordDeliveredAudit(EmailSendContext context, String idempotencyKey,
+      Integer providerStatus) {
+    EmailAuditRecord auditRecord = EmailAuditRecord.create(context, idempotencyKey,
+        HttpServletResponse.SC_OK, STATUS_SENT, null, providerStatus, false);
+    Optional<String> sendLogId = recordSendHistory(context, auditRecord);
+    safetyStore.recordAudit(auditRecord);
+    notifyDelivered(context, sendLogId.orElse(null));
+  }
+
+  private void notifyDelivered(EmailSendContext context, String sendLogId) {
+    Optional<EmailContract> contract = contractRegistry.find(context.getContractName());
+    if (!contract.isPresent()) {
+      return;
+    }
+    try {
+      contract.get().onDelivered(context, sendLogId);
+    } catch (RuntimeException e) {
+      log.error("Email contract [{}] failed handling a delivered send",
+          context.getContractName(), e);
+    }
+  }
+
+  /**
    * Writes the readable per-document history row, for the contracts that declare they want one.
    *
    * <p>The gate is {@link EmailContract#logsSendHistory()}, resolved from the registry rather
@@ -545,17 +613,19 @@ public class TransactionalEmailService {
    * <p>Failures are swallowed. A history row is a convenience for the operator; the send and its
    * anti-abuse audit row are not, and neither is ever worth losing to it.</p>
    */
-  private void recordSendHistory(EmailSendContext context, EmailAuditRecord auditRecord) {
+  private Optional<String> recordSendHistory(EmailSendContext context,
+      EmailAuditRecord auditRecord) {
     Optional<EmailContract> contract = contractRegistry.find(context.getContractName());
     if (!contract.isPresent() || !contract.get().logsSendHistory()) {
-      return;
+      return Optional.empty();
     }
     try {
-      sendLogStore.recordSend(EmailSendHistoryRecord.create(context, auditRecord,
-          contract.get().getSpecName()));
+      return sendLogStore.recordSendReturningId(EmailSendHistoryRecord.create(context,
+          auditRecord, contract.get().getSpecName(context)));
     } catch (RuntimeException e) {
       log.error("Could not record email send history for contract [{}]",
           context.getContractName(), e);
+      return Optional.empty();
     }
   }
 
@@ -597,6 +667,10 @@ public class TransactionalEmailService {
       extra.put(FIELD_RETRY_AFTER_SECONDS, JSONObject.NULL);
       extra.put(FIELD_PROVIDER_STATUS, prior.getProviderStatus() == null ? JSONObject.NULL
           : prior.getProviderStatus());
+      // ETP-5715: when the equivalent email went out, so a caller can tell the user instead of only
+      // saying "duplicate". Additive: the send modal reads status and ignores the rest.
+      extra.put(FIELD_PREVIOUS_SENT_AT, Instant.ofEpochMilli(prior.getCreatedAtMillis())
+          .toString());
       return extra;
     } catch (JSONException e) {
       log.debug("Could not build duplicate email response metadata: {}", e.getMessage(), e);
@@ -614,6 +688,29 @@ public class TransactionalEmailService {
     } catch (JSONException e) {
       log.debug("Could not build throttled email response metadata: {}", e.getMessage(), e);
       return null;
+    }
+  }
+
+  /**
+   * Adds the contract's {@link EmailContract#deliveredFacts} to a {@code SENT} answer, never
+   * overwriting a field of the service's own. A failure only loses the facts: the email has left.
+   */
+  private void putDeliveredFacts(JSONObject extra, EmailSendContext context) {
+    try {
+      Optional<EmailContract> contract = contractRegistry.find(context.getContractName());
+      JSONObject facts = contract.isPresent() ? contract.get().deliveredFacts(context) : null;
+      if (facts == null) {
+        return;
+      }
+      for (java.util.Iterator<?> keys = facts.keys(); keys.hasNext();) {
+        String key = String.valueOf(keys.next());
+        if (!extra.has(key)) {
+          extra.put(key, facts.opt(key));
+        }
+      }
+    } catch (JSONException | RuntimeException e) {
+      log.warn("Could not add the delivered facts of contract [{}]: {}",
+          context.getContractName(), e.getClass().getSimpleName());
     }
   }
 
@@ -640,9 +737,13 @@ public class TransactionalEmailService {
         data.put("message", message);
       }
       if (extra != null) {
+        // The service's own fields (status, contract, message) are never overwritten by an extra
+        // key: a contract's deliveredFacts reach the answer only under keys of their own.
         for (java.util.Iterator<?> keys = extra.keys(); keys.hasNext();) {
           String key = String.valueOf(keys.next());
-          data.put(key, extra.opt(key));
+          if (!data.has(key)) {
+            data.put(key, extra.opt(key));
+          }
         }
       }
 

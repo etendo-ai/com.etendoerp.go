@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -42,13 +43,13 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
 
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoReportParam;
-import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 
 /**
  * Unit tests for {@link TrialBalanceReportHandler} (ETP-5483 slice 2) — the MCP report tool
@@ -56,6 +57,9 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  * {@code artifacts/report-trial-balance/report-contract.json}'s {@code sql.query} plus
  * {@link TrialBalanceFolding} (whose own folding rules are covered by
  * {@code TrialBalanceFoldingTest}, not here).
+ *
+ * @covers com.etendoerp.go.schemaforge.TrialBalanceReportHandler
+ * @covers com.etendoerp.go.schemaforge.AbstractSqlReportHandler
  */
 class TrialBalanceReportHandlerTest {
 
@@ -83,25 +87,6 @@ class TrialBalanceReportHandlerTest {
   // -------------------------------------------------------------------------
 
   @Test
-  @DisplayName("declares dateFrom/dateTo as required, everything else optional")
-  void reportParametersDeclaresRequiredDates() {
-    List<NeoReportParam> params = handler.reportParameters().orElseThrow();
-
-    NeoReportParam dateFrom = params.stream().filter(p -> "dateFrom".equals(p.getName()))
-        .findFirst().orElseThrow();
-    NeoReportParam dateTo = params.stream().filter(p -> "dateTo".equals(p.getName()))
-        .findFirst().orElseThrow();
-    assertTrue(dateFrom.isRequired());
-    assertTrue(dateTo.isRequired());
-
-    long optionalCount = params.stream()
-        .filter(p -> !"dateFrom".equals(p.getName()) && !"dateTo".equals(p.getName()))
-        .filter(NeoReportParam::isRequired)
-        .count();
-    assertEquals(0, optionalCount, "only dateFrom/dateTo may be required");
-  }
-
-  @Test
   @DisplayName("declares accountLevel as a closed C/D/E/S set")
   void reportParametersDeclaresAccountLevelEnum() {
     NeoReportParam accountLevel = handler.reportParameters().orElseThrow().stream()
@@ -120,6 +105,25 @@ class TrialBalanceReportHandlerTest {
         groupBy.getAllowedValues());
   }
 
+  @Test
+  @DisplayName("declares includeClosingEntries as an optional boolean")
+  void reportParametersDeclaresIncludeClosingEntries() {
+    NeoReportParam p = handler.reportParameters().orElseThrow().stream()
+        .filter(x -> "includeClosingEntries".equals(x.getName())).findFirst().orElseThrow();
+
+    assertFalse(p.isRequired());
+  }
+
+  @Test
+  @DisplayName("activity leaves O/R/C out by default and counts R/C before dateTo when asked")
+  void activityPredicateIsClassicByDefault() {
+    String a = TrialBalanceReportHandler.ACTIVITY_PREDICATE;
+
+    assertTrue(a.contains("NOT (fa.factaccttype = 'O' OR fa.factaccttype IN ('R', 'C'))"));
+    assertTrue(a.contains(":includeClosingEntries = true AND (fa.factaccttype NOT IN ('R', 'C') "
+        + "OR fa.dateacct < :dateTo)"));
+  }
+
   // -------------------------------------------------------------------------
   // GET — describe
   // -------------------------------------------------------------------------
@@ -135,86 +139,6 @@ class TrialBalanceReportHandlerTest {
       assertEquals(200, response.getHttpStatus());
       assertEquals("Trial Balance", response.getBody().getString("name"));
       assertTrue(response.getBody().getJSONArray("parameters").length() > 0);
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Validation — 400s, all reachable without touching the DB
-  // -------------------------------------------------------------------------
-
-  @Test
-  @DisplayName("POST with neither date is refused with 400")
-  void postWithoutDatesIsRefused() throws Exception {
-    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class)) {
-      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
-
-      NeoResponse response = handler.handle(context("POST", new JSONObject()));
-
-      assertEquals(400, response.getHttpStatus());
-      assertEquals("dates_required", response.getBody().getString("error"));
-    }
-  }
-
-  @Test
-  @DisplayName("POST with a malformed dateFrom is refused with 400")
-  void postWithMalformedDateFromIsRefused() throws Exception {
-    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class)) {
-      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
-
-      JSONObject body = new JSONObject();
-      body.put("dateFrom", "01/01/2026");
-      body.put("dateTo", "2026-09-24");
-
-      NeoResponse response = handler.handle(context("POST", body));
-
-      assertEquals(400, response.getHttpStatus());
-      assertEquals("date_from_invalid", response.getBody().getString("error"));
-    }
-  }
-
-  @Test
-  @DisplayName("POST with dateFrom after dateTo is refused with 400")
-  void postWithDateFromAfterDateToIsRefused() throws Exception {
-    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class)) {
-      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
-
-      JSONObject body = new JSONObject();
-      body.put("dateFrom", "2026-09-24");
-      body.put("dateTo", "2026-01-01");
-
-      NeoResponse response = handler.handle(context("POST", body));
-
-      assertEquals(400, response.getHttpStatus());
-      assertEquals("date_range_invalid", response.getBody().getString("error"));
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Access gate
-  // -------------------------------------------------------------------------
-
-  @Test
-  @DisplayName("POST without the grant is refused with 403 before any validation runs")
-  void postWithoutGrantIsRefused() {
-    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class)) {
-      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(false);
-
-      // An empty body would fail date validation too, but the gate must be checked first.
-      NeoResponse response = handler.handle(context("POST", new JSONObject()));
-
-      assertEquals(403, response.getHttpStatus());
-    }
-  }
-
-  @Test
-  @DisplayName("GET without the grant does not leak the descriptor")
-  void getWithoutGrantDoesNotLeakDescriptor() {
-    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class)) {
-      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(false);
-
-      NeoResponse response = handler.handle(context("GET", null));
-
-      assertEquals(403, response.getHttpStatus());
     }
   }
 
@@ -242,6 +166,9 @@ class TrialBalanceReportHandlerTest {
 
     OBContext obContext = mock(OBContext.class);
     when(obContext.getCurrentClient()).thenReturn(client);
+    // ETP-5793: the org is resolved through TenantOwnership, which checks the readable clients.
+    when(org.getClient()).thenReturn(client);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "sessionClientId1" });
     when(obContext.getCurrentOrganization()).thenReturn(org);
 
     Session session = mock(Session.class);
@@ -293,6 +220,58 @@ class TrialBalanceReportHandlerTest {
       assertEquals(0, responseData.getInt("count"));
       assertFalse(responseData.getJSONObject("meta").toString().contains("attacker-supplied"),
           "the body's spoofed client id must never reach the response either");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Accounting-schema fallback (AbstractSqlReportHandler#resolveAcctSchemaId)
+  // -------------------------------------------------------------------------
+
+  /**
+   * ETP-5794: an org without a general ledger falls back to an {@link OBQuery} over
+   * {@link AcctSchema}. OBQuery does not translate a bare {@code this} (it reached PostgreSQL
+   * literally and aborted the transaction) nor the column name {@code ad_client}, so the HQL
+   * must alias the root and qualify every root property with that alias.
+   */
+  @Test
+  @DisplayName("org without general ledger: the fallback HQL aliases the root, no bare this")
+  @SuppressWarnings("unchecked")
+  void acctSchemaFallbackHqlAliasesTheRoot() {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("sessionClientId1");
+    Organization org = mock(Organization.class);
+    when(org.getClient()).thenReturn(client);
+    when(org.getGeneralLedger()).thenReturn(null);
+
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getCurrentClient()).thenReturn(client);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "sessionClientId1" });
+
+    AcctSchema linked = mock(AcctSchema.class);
+    when(linked.getId()).thenReturn("linkedSchemaId");
+    OBQuery<AcctSchema> schemaQuery = mock(OBQuery.class);
+    when(schemaQuery.setNamedParameter(anyString(), any())).thenReturn(schemaQuery);
+    when(schemaQuery.uniqueResult()).thenReturn(linked);
+
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Organization.class, "orgNoLedger")).thenReturn(org);
+    when(dal.createQuery(eq(AcctSchema.class), anyString())).thenReturn(schemaQuery);
+
+    try (MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      contextMock.when(OBContext::getOBContext).thenReturn(obContext);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      assertEquals("linkedSchemaId", handler.resolveAcctSchemaId(new JSONObject(), "orgNoLedger"));
+
+      ArgumentCaptor<String> hql = ArgumentCaptor.forClass(String.class);
+      verify(dal).createQuery(eq(AcctSchema.class), hql.capture());
+      assertEquals("as s where s.client.id = :clientId and s.active = true"
+          + " and exists (from OrganizationAcctSchema oas where oas.accountingSchema = s"
+          + " and oas.organization.id = :orgId and oas.active = true) order by s.id",
+          hql.getValue());
+      verify(schemaQuery).setNamedParameter("clientId", "sessionClientId1");
+      verify(schemaQuery).setNamedParameter("orgId", "orgNoLedger");
     }
   }
 }

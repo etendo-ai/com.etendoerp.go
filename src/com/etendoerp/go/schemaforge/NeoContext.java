@@ -17,8 +17,11 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
@@ -49,6 +52,12 @@ public class NeoContext {
    * built, and it is a diagnostic: nothing downstream branches on it.
    */
   private JSONObject supersededDefaults;
+  /**
+   * ETP-5669: body keys the mandatory-defaults pass filled with a placeholder (first combo row or a
+   * safe type default) only to satisfy NOT NULL. Not a decision, so the create-path callout cascade
+   * may refine them. Mutable and off the builder for the same reason as {@link #supersededDefaults}.
+   */
+  private final Set<String> fallbackDefaults = new HashSet<>();
   private final NeoEndpointType endpointType;
   private final String fieldName;
   /**
@@ -61,6 +70,13 @@ public class NeoContext {
    */
   private final boolean mcpOrigin;
   /**
+   * ETP-5676 — {@code true} when the caller will read nothing but the record id from this write's
+   * response (a batch sent with {@code _onlyReturnIds}). Lets the write path and the entity's
+   * customization skip work that only decorates the echoed record — field filtering, identifier
+   * enrichment, display flags. The response still carries the full record core returned.
+   */
+  private final boolean idsOnlyResponse;
+  /**
    * ETP-5194 — per-request state a customization hands from its {@code handle()} pre-hook to its
    * own {@code afterHandle()} post-hook. Every channel (REST single, REST batch, MCP) passes the
    * same {@code NeoContext} instance to both phases, while a handler instance may be shared
@@ -68,6 +84,33 @@ public class NeoContext {
    * the owning class to avoid collisions.
    */
   private final Map<String, Object> attributes = new HashMap<>();
+
+  /**
+   * ETP-5791 — {@link #getAttribute attribute} holding the {@code Set<String>} of body keys the
+   * caller itself sent on a create, when the channel has already filled defaults into the body
+   * before the pre-hook runs. MCP {@code etendo_create} sets it; since ETP-6177 {@code etendo_batch}
+   * sets it too (its preprocessor injects prices before the op's pre-hook), on a context that is
+   * NOT {@link #isMcpOrigin()}, so the readers that gate on MCP origin keep ignoring it there. REST
+   * single and REST batch hand the pre-hook the body as sent, so there key presence already
+   * answers "did the caller choose this field". Absent means: presence in the body is the answer.
+   *
+   * <p>The readers NOT gated on MCP origin ({@code ContactTypeRules.isExplicit},
+   * {@code PaymentTermCreateDefaults.isCallerValue}, and through it {@code PaymentTermHandler})
+   * therefore also see the {@code etendo_batch} key set. Their result is unchanged: that set is the
+   * op body before the batch preprocessor ran, and the preprocessor only adds the line {@code uOM},
+   * the bill-to address and the line prices (FK-name resolution replaces values of keys the agent
+   * sent, it adds none), none of which those readers ask about; {@code parentId} is added later by
+   * {@code BatchService} and is not asked about either.
+   */
+  public static final String ATTR_CLIENT_PROVIDED_FIELDS = "neo.clientProvidedFields";
+
+  /**
+   * The values the caller sent on an MCP update, as a {@code JSONObject} snapshot taken before the
+   * callout re-fire and the shared write compensations rewrote the body (ETP-6107). On MCP those
+   * run before the pre-hook, so the body no longer says what the caller sent. Absent on REST, where
+   * the pre-hook runs first and the body IS what the caller sent.
+   */
+  public static final String ATTR_CLIENT_SENT_VALUES = "neo.clientSentValues";
 
   private NeoContext(Builder builder) {
     this.specName = builder.specName;
@@ -83,6 +126,17 @@ public class NeoContext {
     this.endpointType = builder.endpointType;
     this.fieldName = builder.fieldName;
     this.mcpOrigin = builder.mcpOrigin;
+    this.idsOnlyResponse = builder.idsOnlyResponse;
+  }
+
+  /**
+   * Whether the caller reads only the record id from this write's response. See
+   * {@link #idsOnlyResponse}.
+   *
+   * @return {@code true} when response decoration may be skipped
+   */
+  public boolean isIdsOnlyResponse() {
+    return idsOnlyResponse;
   }
 
   /**
@@ -184,6 +238,23 @@ public class NeoContext {
   }
 
   /**
+   * @return the body keys filled by a fallback placeholder during this create (ETP-5669), read-only
+   */
+  public Set<String> getFallbackDefaults() {
+    return Collections.unmodifiableSet(fallbackDefaults);
+  }
+
+  /**
+   * Records a body key the mandatory-defaults pass filled with a fallback placeholder, so the
+   * create does not protect it from the callout cascade (ETP-5669).
+   *
+   * @param propName the body key
+   */
+  public void addFallbackDefault(String propName) {
+    fallbackDefaults.add(propName);
+  }
+
+  /**
    * Returns per-request state an earlier phase of this same request stored with {@link
    * #setAttribute}, typically a customization's {@code handle()} pre-hook handing a marker to its
    * own {@code afterHandle()}. See {@link #attributes}.
@@ -249,6 +320,18 @@ public class NeoContext {
     private NeoEndpointType endpointType;
     private String fieldName;
     private boolean mcpOrigin;
+    private boolean idsOnlyResponse;
+
+    /**
+     * Marks the response as read for its record id only (ETP-5676). Defaults to {@code false}.
+     *
+     * @param idsOnlyResponse {@code true} when the caller reads nothing but the id
+     * @return this builder
+     */
+    public Builder idsOnlyResponse(boolean idsOnlyResponse) {
+      this.idsOnlyResponse = idsOnlyResponse;
+      return this;
+    }
 
     /**
      * Marks this context as MCP-originated and returns this builder. Defaults to {@code false},

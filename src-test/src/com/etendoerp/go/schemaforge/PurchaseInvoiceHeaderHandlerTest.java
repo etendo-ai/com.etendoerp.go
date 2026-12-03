@@ -33,6 +33,7 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -45,6 +46,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
 import org.hibernate.criterion.Criterion;
 import org.junit.Rule;
 import org.junit.Test;
@@ -75,6 +77,7 @@ import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 /**
  * Unit tests for {@link PurchaseInvoiceHeaderHandler}.
@@ -97,11 +100,15 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *       list and write responses (ETP-5087: without it the SIF tab of a purchase invoice sent to
  *       Batuz had no sub-record id and showed neither request nor response XML).</li>
  *   <li>DB error resilience in enrichLinkedReceipts.</li>
+ *   <li>{@code linkedOrders} wiring — detail-only, best-effort (ETP-5828).</li>
  *   <li>{@code followUpFlows()} — the one goods-receipt follow-up and its purchase-side wiring,
  *       and the {@code followUp} annotation written on every GET row (ETP-5576).</li>
+ *   <li>{@code hasManualTaxLines} ({@link PurchaseInvoiceManualTaxLines}) on the detail GET, so
+ *       an import with DUA can be confirmed with no invoice lines (ETP-6284).</li>
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceManualTaxLines
  */
 public class PurchaseInvoiceHeaderHandlerTest {
 
@@ -441,6 +448,139 @@ public class PurchaseInvoiceHeaderHandlerTest {
     }
   }
 
+  // ── afterHandle — linkedOrders (ETP-5828) ────────────────────────────────
+
+  /**
+   * Stubs OBDal so every statement of {@code afterHandle} reads an empty result except
+   * {@link AbstractInvoiceHeaderHandler#LINKED_ORDERS_SQL}, which is answered by
+   * {@code ordersPs}. Returns the connection so a test can verify on it.
+   */
+  private static Connection stubConnectionWithLinkedOrders(MockedStatic<OBDal> dalMock,
+      PreparedStatement ordersPs) throws Exception {
+    OBDal dal = mock(OBDal.class);
+    dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+    dalMock.when(OBDal::getInstance).thenReturn(dal);
+    Connection conn = mock(Connection.class);
+    when(dal.getConnection()).thenReturn(conn);
+    PreparedStatement otherPs = mock(PreparedStatement.class);
+    ResultSet emptyRs = mock(ResultSet.class);
+    when(otherPs.executeQuery()).thenReturn(emptyRs);
+    when(conn.prepareStatement(anyString())).thenReturn(otherPs);
+    when(conn.prepareStatement(AbstractInvoiceHeaderHandler.LINKED_ORDERS_SQL)).thenReturn(ordersPs);
+    return conn;
+  }
+
+  /**
+   * ETP-5828: the detail GET of a purchase invoice built from two orders carries both in
+   * {@code linkedOrders}, next to {@code linkedReceipts}.
+   */
+  @Test
+  public void afterHandle_singleRecord_injectsLinkedOrdersFromInvoiceLines() throws Exception {
+    JSONObject rec = new JSONObject().put("id", "pinv-5828");
+    JSONObject body = new JSONObject()
+        .put("response", new JSONObject().put("data", new JSONArray().put(rec)));
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("GET")
+        .recordId("pinv-5828")
+        .previousResult(new NeoResponse(200, body))
+        .build();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ordersPs = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      stubConnectionWithLinkedOrders(dalMock, ordersPs);
+      when(ordersPs.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true, true, false);
+      when(rs.getString(1)).thenReturn("po-a", "po-b");
+      when(rs.getString(2)).thenReturn("PO-001", "PO-002");
+      when(rs.getString(3)).thenReturn("CO", "CL");
+      when(rs.getBigDecimal(4)).thenReturn(new BigDecimal("100.00"), new BigDecimal("200.00"));
+      when(rs.getString(5)).thenReturn("EUR", "EUR");
+      when(rs.getDate(6)).thenReturn(java.sql.Date.valueOf("2026-02-01"),
+          java.sql.Date.valueOf("2026-02-02"));
+      when(rs.getString(7)).thenReturn("OB", "SO");
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      assertNotNull(result);
+      assertEquals(200, result.getHttpStatus());
+      JSONObject enriched = result.getBody()
+          .getJSONObject("response").getJSONArray("data").getJSONObject(0);
+      JSONArray orders = enriched.getJSONArray("linkedOrders");
+      assertEquals(2, orders.length());
+      JSONObject first = orders.getJSONObject(0);
+      assertEquals("po-a", first.getString("id"));
+      assertEquals("PO-001", first.getString("documentNo"));
+      assertEquals("CO", first.getString("documentStatus"));
+      assertEquals("EUR", first.getString("currency$_identifier"));
+      assertEquals("2026-02-01", first.getString("orderDate"));
+      assertTrue(first.getBoolean("isQuotation"));
+      JSONObject second = orders.getJSONObject(1);
+      assertEquals("po-b", second.getString("id"));
+      assertEquals("PO-002", second.getString("documentNo"));
+      assertEquals("CL", second.getString("documentStatus"));
+      assertFalse(second.getBoolean("isQuotation"));
+      Mockito.verify(ordersPs).setString(1, "pinv-5828");
+      Mockito.verify(ordersPs).setString(2, TotalDiscountService.DISCOUNT_PRODUCT_ID);
+    }
+  }
+
+  /** ETP-5828: {@code linkedOrders} is detail-only — a list GET never runs the query. */
+  @Test
+  public void afterHandle_listMode_neverInjectsLinkedOrders() throws Exception {
+    JSONArray data = new JSONArray()
+        .put(new JSONObject().put("id", "pinv-1"))
+        .put(new JSONObject().put("id", "pinv-2"));
+    JSONObject body = new JSONObject().put("response", new JSONObject().put("data", data));
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("GET")
+        .previousResult(new NeoResponse(200, body))
+        .build();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ordersPs = mock(PreparedStatement.class);
+      Connection conn = stubConnectionWithLinkedOrders(dalMock, ordersPs);
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      assertNotNull(result);
+      JSONArray resultData = result.getBody().getJSONObject("response").getJSONArray("data");
+      for (int i = 0; i < resultData.length(); i++) {
+        assertFalse(resultData.getJSONObject(i).has("linkedOrders"));
+      }
+      Mockito.verify(conn, Mockito.never())
+          .prepareStatement(AbstractInvoiceHeaderHandler.LINKED_ORDERS_SQL);
+    }
+  }
+
+  /** ETP-5828: a failing orders query drops only {@code linkedOrders}; the response stays OK. */
+  @Test
+  public void afterHandle_singleRecord_linkedOrdersSqlFailureKeepsResponseOk() throws Exception {
+    JSONObject rec = new JSONObject().put("id", "pinv-5828-fail");
+    JSONObject body = new JSONObject()
+        .put("response", new JSONObject().put("data", new JSONArray().put(rec)));
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("GET")
+        .recordId("pinv-5828-fail")
+        .previousResult(new NeoResponse(200, body))
+        .build();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      PreparedStatement ordersPs = mock(PreparedStatement.class);
+      stubConnectionWithLinkedOrders(dalMock, ordersPs);
+      when(ordersPs.executeQuery()).thenThrow(new SQLException("boom"));
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      assertNotNull(result);
+      assertEquals(200, result.getHttpStatus());
+      JSONObject enriched = result.getBody()
+          .getJSONObject("response").getJSONArray("data").getJSONObject(0);
+      assertFalse(enriched.has("linkedOrders"));
+      assertTrue("the receipts enrichment still ran", enriched.has("linkedReceipts"));
+    }
+  }
+
   // ── afterHandle — TicketBAI status is a real column, never injected (ETP-5216) ──
 
   /**
@@ -625,6 +765,89 @@ public class PurchaseInvoiceHeaderHandlerTest {
     }
   }
 
+  // ── afterHandle — hasManualTaxLines (ETP-6284) ───────────────────────────
+
+  /**
+   * Runs a detail GET of {@code invoiceId} where every statement reads an empty result except
+   * the manual-tax-lines query of {@link PurchaseInvoiceManualTaxLines}, answered by
+   * {@code manualTaxPs}. Returns the enriched record.
+   */
+  private JSONObject detailWithManualTaxQuery(String invoiceId, PreparedStatement manualTaxPs)
+      throws Exception {
+    JSONObject rec = new JSONObject().put("id", invoiceId);
+    JSONObject body = new JSONObject()
+        .put("response", new JSONObject().put("data", new JSONArray().put(rec)));
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("GET").recordId(invoiceId)
+        .previousResult(new NeoResponse(200, body)).build();
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      Connection conn = stubConnectionWithLinkedOrders(dalMock, mock(PreparedStatement.class));
+      when(conn.prepareStatement(Mockito.argThat(
+          (String sql) -> sql != null && sql.contains("c_invoicetax") && sql.contains("recalculate"))))
+          .thenReturn(manualTaxPs);
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      assertNotNull(result);
+      assertEquals(200, result.getHttpStatus());
+      return result.getBody().getJSONObject("response").getJSONArray("data").getJSONObject(0);
+    }
+  }
+
+  /**
+   * ETP-6284: an import with DUA carries manual tax rows and often no invoice lines; the detail
+   * GET says so, so the SPA keeps Confirm enabled on an invoice without lines.
+   */
+  @Test
+  public void afterHandle_singleRecord_withAManualTaxRow_hasManualTaxLines() throws Exception {
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+
+    JSONObject enriched = detailWithManualTaxQuery("pinv-dua", ps);
+
+    assertTrue(enriched.getBoolean(PurchaseInvoiceManualTaxLines.FIELD));
+    Mockito.verify(ps).setString(1, "pinv-dua");
+  }
+
+  /** ETP-6284: without manual tax rows the SPA keeps its previous rule (no lines, no Confirm). */
+  @Test
+  public void afterHandle_singleRecord_withoutManualTaxRows_hasNoManualTaxLines() throws Exception {
+    PreparedStatement ps = mock(PreparedStatement.class);
+    ResultSet rs = mock(ResultSet.class);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(false);
+
+    assertFalse(detailWithManualTaxQuery("pinv-plain", ps)
+        .getBoolean(PurchaseInvoiceManualTaxLines.FIELD));
+  }
+
+  /** ETP-6284: a failing query is fail-safe — {@code false}, and the response stays OK. */
+  @Test
+  public void afterHandle_singleRecord_manualTaxQueryFailure_hasNoManualTaxLines()
+      throws Exception {
+    PreparedStatement ps = mock(PreparedStatement.class);
+    when(ps.executeQuery()).thenThrow(new SQLException("boom"));
+
+    assertFalse(detailWithManualTaxQuery("pinv-fail", ps)
+        .getBoolean(PurchaseInvoiceManualTaxLines.FIELD));
+  }
+
+  /** ETP-6284: a blank invoice id answers {@code false} without touching the database. */
+  @Test
+  public void manualTaxLines_blankInvoiceId_isFalseWithoutQuerying() throws Exception {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      JSONObject rec = new JSONObject();
+
+      PurchaseInvoiceManualTaxLines.enrich(rec, " ");
+
+      assertFalse(rec.getBoolean(PurchaseInvoiceManualTaxLines.FIELD));
+      dalMock.verifyNoInteractions();
+    }
+  }
+
   // ── classifyDocType (via resolveSubtype) ─────────────────────────────────
 
   /**
@@ -750,6 +973,43 @@ public class PurchaseInvoiceHeaderHandlerTest {
 
       TestablePurchaseHandler h = new TestablePurchaseHandler();
       assertEquals("FAC", h.callResolveSubtype("dt-api"));
+    }
+  }
+
+  /**
+   * ETP-6365: the static {@code isRectificativeDocType} — the AP rule the Currency Conversion KPI
+   * uses to leave credit notes and returns out — and {@code classifyDocType} answer the same for
+   * every shape, so the KPI and {@code apInvoiceSubtype} can never disagree.
+   */
+  @Test
+  public void isRectificativeDocType_agreesWithClassifyDocType() {
+    AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(true);
+    try {
+      // name, category, IsReturn, rectificative flag, expected (null category row = no doc type)
+      Object[][] cases = {
+          { "no document type", null, false, false, false },
+          { "rectificative flag on a plain API", "API", false, true, true },
+          { "APC credit note", "APC", false, false, true },
+          { "API with IsReturn", "API", true, false, true },
+          { "plain API", "API", false, false, false },
+      };
+      TestablePurchaseHandler h = new TestablePurchaseHandler();
+      for (Object[] c : cases) {
+        String name = (String) c[0];
+        DocumentType dt = null;
+        if (c[1] != null) {
+          dt = mock(DocumentType.class);
+          when(dt.getDocumentCategory()).thenReturn((String) c[1]);
+          when(dt.isReturn()).thenReturn((Boolean) c[2]);
+          when(dt.isEtsgIsRectificative()).thenReturn((Boolean) c[3]);
+        }
+        boolean expected = (Boolean) c[4];
+
+        assertEquals(name, expected, PurchaseInvoiceHeaderHandler.isRectificativeDocType(dt));
+        assertEquals(name, expected ? "RECTIFICATIVA" : "FAC", h.classifyDocType(dt));
+      }
+    } finally {
+      AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(null);
     }
   }
 
@@ -952,7 +1212,7 @@ public class PurchaseInvoiceHeaderHandlerTest {
     // ETP-4737: persistOriginInvoice now only acts on the value captureOriginInvoice() captured
     // in handle() (the pre-hook) — call it here too so this test actually exercises the persist
     // path instead of vacuously hitting the "not captured" early-return.
-    handler.captureOriginInvoice(ctx);
+    handler.rectificationLinks.captureOriginInvoice(ctx);
 
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
@@ -1014,7 +1274,7 @@ public class PurchaseInvoiceHeaderHandlerTest {
         .requestBody(body)
         .build();
     // Mirrors the real handle() pre-hook so persistOriginInvoice has a captured value to act on.
-    handler.captureOriginInvoice(ctx);
+    handler.rectificationLinks.captureOriginInvoice(ctx);
 
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
          MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
@@ -1092,6 +1352,8 @@ public class PurchaseInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
       Connection conn = mock(Connection.class);
       PreparedStatement ps = mock(PreparedStatement.class);
@@ -1116,6 +1378,55 @@ public class PurchaseInvoiceHeaderHandlerTest {
       order.verify(processInvoiceUtil).process(
           Mockito.eq("inv-discount-co"), Mockito.eq("CO"), Mockito.eq(""), Mockito.eq(""), Mockito.eq(""),
           any(), any());
+    }
+  }
+
+  /**
+   * ETP-5710: a completion whose invoice still has a line with a quantity and a price but a net
+   * amount of 0 is refused (422) BEFORE the total discount is recalculated and before the document
+   * action runs — it used to complete with a total of 0, no payment plan and paymentComplete = Y.
+   */
+  @Test
+  public void handle_completionWithLinesWithoutAmount_isRefusedBeforeAnythingRuns()
+      throws Exception {
+    JSONObject body = new JSONObject().put("documentAction", "CO");
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("PATCH")
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId("inv-zero-lines")
+        .requestBody(body)
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class)) {
+      obContextMock.when(() -> OBContext.setAdminMode(anyBoolean())).thenAnswer(i -> null);
+      obContextMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true, false);
+      when(rs.getLong(1)).thenReturn(10L);
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      Mockito.verify(totalDiscountService, Mockito.never()).recalculate(anyString(),
+          anyBoolean());
+      Mockito.verify(processInvoiceUtil, Mockito.never()).process(any(), any(), any(), any(),
+          any(), any(), any());
     }
   }
 
@@ -1182,6 +1493,8 @@ public class PurchaseInvoiceHeaderHandlerTest {
 
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
+      // InvoiceCompletionService flushes and clears the session before the process (ETP-6414).
+      when(dal.getSession()).thenReturn(mock(Session.class));
       dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
       Connection conn = mock(Connection.class);
       PreparedStatement ps = mock(PreparedStatement.class);
@@ -1307,6 +1620,25 @@ public class PurchaseInvoiceHeaderHandlerTest {
   private List<String> renderedCriteria(ArgumentCaptor<Criterion> captor) {
     return captor.getAllValues().stream().map(Criterion::toString)
         .collect(java.util.stream.Collectors.toList());
+  }
+
+  /**
+   * ETP-6360: the payment-term SELECTOR the invoice inbox asks for (terms without installments) is
+   * answered by the header's own selector before anything is captured or written.
+   */
+  @Test
+  public void testHandleServesThePaymentTermSelectorBeforeTheWriteGuards() {
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.SELECTOR)
+        .fieldName("paymentTerms").build();
+    NeoResponse served = NeoResponse.ok(new org.codehaus.jettison.json.JSONObject());
+
+    try (MockedStatic<PurchaseInvoicePaymentTermSelector> selector =
+        Mockito.mockStatic(PurchaseInvoicePaymentTermSelector.class)) {
+      selector.when(() -> PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(ctx))
+          .thenReturn(served);
+
+      assertSame(served, handler.handle(ctx));
+    }
   }
 
   /**
@@ -1520,11 +1852,407 @@ public class PurchaseInvoiceHeaderHandlerTest {
    * ETP-5576 (MCP obs. 11): the keys this header injects on every GET record without a spec field
    * behind them — {@code followUp} and the subtype key — are declared, so an MCP
    * {@code fields:[…]} projection does not report them in {@code unknownFields} while the same
-   * response carries them.
+   * response carries them. ETP-6284 adds {@code hasManualTaxLines} (single-record GET).
    */
   @Test
   public void responseEnrichedFields_declaresFollowUpAndSubtypeKey() {
-    assertEquals(java.util.Set.of("followUp", "apInvoiceSubtype"),
+    assertEquals(java.util.Set.of("followUp", "apInvoiceSubtype", "hasManualTaxLines"),
         new PurchaseInvoiceHeaderHandler().responseEnrichedFields());
+  }
+
+  @Test
+  public void actionContracts_declareCloneRecordNextToTheExistingOnes() {
+    java.util.Map<String, NeoActionContract> contracts =
+        new PurchaseInvoiceHeaderHandler().actionContracts();
+
+    NeoActionContract clone = contracts.get("cloneRecord");
+    assertNotNull("cloneRecord is served by handle() and must be declared (ETP-5709)", clone);
+    assertEquals("POST", clone.getHttpMethod());
+    assertTrue(clone.getParams().isEmpty());
+    assertTrue("the existing declarations are kept",
+        contracts.keySet().containsAll(java.util.List.of("currencyOptions", "post", "unpost")));
+    assertNull(NeoActionContract.validate(contracts, "cloneRecord", new JSONObject()));
+  }
+
+  @Test
+  public void siiDeferredVat_isAGetOnlyActionAndRefusesOtherMethods() throws Exception {
+    NeoActionContract contract =
+        new PurchaseInvoiceHeaderHandler().actionContracts().get("siiDeferredVat");
+    assertNotNull("siiDeferredVat is served by handle() and must be declared (ETP-6284)", contract);
+    assertEquals("GET", contract.getHttpMethod());
+
+    try (MockedStatic<SiiImportDuaFlag> flag =
+        Mockito.mockStatic(SiiImportDuaFlag.class, Mockito.CALLS_REAL_METHODS)) {
+      flag.when(SiiImportDuaFlag::isEnabled).thenReturn(true);
+      NeoResponse response =
+          new PurchaseInvoiceHeaderHandler().handle(purchaseActionCtx("siiDeferredVat"));
+      assertNotNull(response);
+      assertEquals(HttpServletResponse.SC_METHOD_NOT_ALLOWED, response.getHttpStatus());
+    }
+  }
+
+
+  // ── line import (ETP-5713) ────────────────────────────────────────────────
+
+  private static PurchaseInvoiceHeaderHandler purchaseWithImportDelegates(
+      ImportOrderLinesIntoInvoiceHandler orders, ImportInOutLinesIntoInvoiceHandler receipts)
+      throws Exception {
+    PurchaseInvoiceHeaderHandler handler = new PurchaseInvoiceHeaderHandler();
+    java.lang.reflect.Field ordersField =
+        PurchaseInvoiceHeaderHandler.class.getDeclaredField("importOrderLinesHandler");
+    ordersField.setAccessible(true);
+    ordersField.set(handler, orders);
+    java.lang.reflect.Field receiptsField =
+        PurchaseInvoiceHeaderHandler.class.getDeclaredField("importReceiptLinesHandler");
+    receiptsField.setAccessible(true);
+    receiptsField.set(handler, receipts);
+    return handler;
+  }
+
+  @Test
+  public void actionContracts_publishTheOrderAndReceiptImports() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new PurchaseInvoiceHeaderHandler().actionContracts();
+
+    assertTrue(contracts.keySet().containsAll(java.util.List.of("availableOrders",
+        "availableOrderLines", "importOrderLines", "availableReceipts", "availableReceiptLines",
+        "importReceiptLines")));
+    assertFalse("a purchase invoice does not take shipments",
+        contracts.containsKey("importShipmentLines"));
+    assertTrue("the existing declarations are kept",
+        contracts.keySet().containsAll(java.util.List.of("currencyOptions", "post", "unpost",
+            "cloneRecord", "createGoodsReceipt")));
+    assertNull(NeoActionContract.validate(contracts, "importOrderLines",
+        new JSONObject().put("orderId", "o1")));
+    assertNull(NeoActionContract.validate(contracts, "importReceiptLines",
+        new JSONObject().put("receiptId", "rc1")));
+    assertEquals(NeoActionContract.SC_UNPROCESSABLE, NeoActionContract.validate(contracts,
+        "importReceiptLines", new JSONObject().put("shipmentId", "rc1")).getHttpStatus());
+  }
+
+  @Test
+  public void handle_dispatchesTheImportsToTheirDelegates() throws Exception {
+    ImportOrderLinesIntoInvoiceHandler orders = mock(ImportOrderLinesIntoInvoiceHandler.class);
+    ImportInOutLinesIntoInvoiceHandler receipts = mock(ImportInOutLinesIntoInvoiceHandler.class);
+    PurchaseInvoiceHeaderHandler header = purchaseWithImportDelegates(orders, receipts);
+    NeoContext orderCtx = NeoContext.builder().httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION).fieldName("importOrderLines").recordId("i1").build();
+    NeoContext receiptCtx = NeoContext.builder().httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION).fieldName("importReceiptLines").recordId("i1")
+        .build();
+    NeoResponse fromOrders = NeoResponse.ok(new JSONObject().put("from", "orders"));
+    NeoResponse fromReceipts = NeoResponse.ok(new JSONObject().put("from", "receipts"));
+    when(orders.handle(orderCtx)).thenReturn(fromOrders);
+    when(receipts.handle(receiptCtx)).thenReturn(fromReceipts);
+
+    assertSame(fromOrders, header.handle(orderCtx));
+    assertSame(fromReceipts, header.handle(receiptCtx));
+  }
+
+  @Test
+  public void actionContracts_publishTheReturnAndOriginImports() throws Exception {
+    java.util.Map<String, NeoActionContract> contracts =
+        new PurchaseInvoiceHeaderHandler().actionContracts();
+
+    assertTrue(contracts.keySet().containsAll(java.util.List.of("availableReturns", "availableReturnLines",
+        "importReturnLines", "availableOriginInvoices", "availableOriginInvoiceLines",
+        "importOriginInvoiceLines")));
+    assertNull(NeoActionContract.validate(contracts,
+        "importReturnLines", new JSONObject().put("returnId", "r1")));
+    assertNull(NeoActionContract.validate(contracts,
+        "importOriginInvoiceLines", new JSONObject().put("invoiceId", "f1")));
+    // ETP-6002: neither side keeps the source line's order line, and the contract says so.
+    assertTrue("the purchase origin import does not keep the order line",
+        contracts.get("importOriginInvoiceLines").getDescription()
+            .contains("never its order line"));
+  }
+
+  /**
+   * The import actions go with the KIND of invoice (ETP-5876), judged by this header's own rule:
+   * the order import of a rectificative is refused and never reaches its delegate, a return import
+   * on a normal invoice too, and the delegates are handed the same policy on the request.
+   */
+  @Test
+  public void handle_routesTheImportsByTheKindOfInvoice() throws Exception {
+    ImportOrderLinesIntoInvoiceHandler orders = mock(ImportOrderLinesIntoInvoiceHandler.class);
+    ImportInOutLinesIntoInvoiceHandler receipts = mock(ImportInOutLinesIntoInvoiceHandler.class);
+    PurchaseInvoiceHeaderHandler purchaseHeader = purchaseWithImportDelegates(orders, receipts);
+    AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(false);
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      OBContext context = mock(OBContext.class);
+      org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+      when(client.getId()).thenReturn("c1");
+      when(context.getCurrentClient()).thenReturn(client);
+      ctxMock.when(OBContext::getOBContext).thenReturn(context);
+      Invoice invoice = mock(Invoice.class);
+      when(invoice.getClient()).thenReturn(client);
+      when(invoice.getDocumentNo()).thenReturn("FCR1");
+      DocumentType type = mock(DocumentType.class);
+      when(type.getDocumentCategory()).thenReturn("APC");
+      when(invoice.getTransactionDocument()).thenReturn(type);
+      when(dal.get(Invoice.class, "i1")).thenReturn(invoice);
+
+      NeoContext orderCtx = NeoContext.builder().httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName("importOrderLines").recordId("i1")
+          .build();
+      NeoResponse refused = purchaseHeader.handle(orderCtx);
+
+      assertEquals("a rectificative takes no order import", 422, refused.getHttpStatus());
+      assertEquals("importNotAvailableOnRectificative",
+          refused.getBody().getJSONObject("error").getString("code"));
+      Mockito.verify(orders, Mockito.never()).handle(any());
+
+      when(type.getDocumentCategory()).thenReturn("API");
+      NeoContext returnCtx = NeoContext.builder().httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName("importReturnLines").recordId("i1")
+          .build();
+      assertEquals("a normal invoice takes no return import", "importRequiresRectificative",
+          purchaseHeader.handle(returnCtx).getBody().getJSONObject("error").getString("code"));
+      assertNotNull("the policy travels on the request",
+          returnCtx.getAttribute(RectificativeImportPolicy.ATTRIBUTE));
+    } finally {
+      AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(null);
+    }
+  }
+
+  // ── whole-set list totals (ETP-5757) ──────────────────────────────────────
+
+  private static NeoContext listTotalsListCtx() {
+    NeoContext ctx = getCtx();
+    NeoListAggregateQuery.remember(ctx, Collections.emptyMap());
+    return ctx;
+  }
+
+  /** Stubs {@code DocumentListTotals.create} for one document kind; everything else stays real. */
+  private static MockedStatic<DocumentListTotals> stubbedTotals(boolean invoices,
+      DocumentListTotals totals) {
+    MockedStatic<DocumentListTotals> mocked = Mockito.mockStatic(DocumentListTotals.class,
+        Mockito.CALLS_REAL_METHODS);
+    mocked.when(() -> DocumentListTotals.create(invoices)).thenReturn(totals);
+    return mocked;
+  }
+
+  private static NeoContext withEmptyPage(NeoContext ctx) throws Exception {
+    ctx.setPreviousResult(NeoResponse.ok(new JSONObject().put("response",
+        new JSONObject().put("data", new JSONArray()))));
+    return ctx;
+  }
+
+  @Test
+  public void listGetInjectsListTotalsEvenOnAnEmptyPage() throws Exception {
+    PurchaseInvoiceHeaderHandler spied = new PurchaseInvoiceHeaderHandler();
+    try (MockedStatic<DocumentListTotals> totalsMock = stubbedTotals(true,
+            DocumentListTotalsTest.stub(true, Collections.emptyList()))) {
+      NeoContext ctx = withEmptyPage(listTotalsListCtx());
+
+      NeoResponse result = spied.afterHandle(ctx);
+
+      assertNotNull(result);
+      JSONObject totals = result.getBody().getJSONObject("response").getJSONObject("listTotals");
+      assertEquals(0, totals.getInt("rowCount"));
+      assertEquals("EUR", totals.getString("orgCurrencyIso"));
+    }
+  }
+
+  @Test
+  public void listGetWithoutAggregateQueryLeavesTheEmptyPageUntouched() throws Exception {
+    PurchaseInvoiceHeaderHandler spied = new PurchaseInvoiceHeaderHandler();
+    try (MockedStatic<DocumentListTotals> totalsMock = stubbedTotals(true,
+            DocumentListTotalsTest.stub(true, Collections.emptyList()))) {
+      NeoContext ctx = withEmptyPage(getCtx());
+
+      assertNull(spied.afterHandle(ctx));
+    }
+  }
+
+  @Test
+  public void singleRecordGetDoesNotComputeListTotals() throws Exception {
+    try (MockedStatic<DocumentListTotals> totalsMock = Mockito.mockStatic(DocumentListTotals.class,
+            Mockito.CALLS_REAL_METHODS)) {
+      PurchaseInvoiceHeaderHandler spied = new PurchaseInvoiceHeaderHandler();
+      NeoContext ctx = withEmptyPage(NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.CRUD).recordId("rec-1").build());
+      NeoListAggregateQuery.remember(ctx, Collections.emptyMap());
+
+      spied.afterHandle(ctx);
+
+      totalsMock.verify(() -> DocumentListTotals.create(Mockito.anyBoolean()),
+          Mockito.never());
+    }
+  }
+
+  @Test
+  public void failingListTotalsQueryIsSwallowedAndTheEmptyPageStaysUnchanged() throws Exception {
+    PurchaseInvoiceHeaderHandler spied = new PurchaseInvoiceHeaderHandler();
+    try (MockedStatic<DocumentListTotals> totalsMock = stubbedTotals(true,
+            DocumentListTotalsTest.failing(true))) {
+      NeoContext ctx = withEmptyPage(listTotalsListCtx());
+
+      assertNull(spied.afterHandle(ctx));
+      assertFalse(ctx.getPreviousResult().getBody().getJSONObject("response").has("listTotals"));
+    }
+  }
+
+  @Test
+  public void listGetWithRowsAddsListTotalsAndStillPostProcessesTheRows() throws Exception {
+    PurchaseInvoiceHeaderHandler spied = handler;
+    try (MockedStatic<DocumentListTotals> totalsMock = stubbedTotals(true,
+            DocumentListTotalsTest.stub(true, Collections.emptyList()))) {
+      NeoContext ctx = listTotalsListCtx();
+      ctx.setPreviousResult(NeoResponse.ok(new JSONObject().put("response", new JSONObject()
+          .put("data", new JSONArray().put(invoiceRecord(false, 10.0, 200.0, 200.0))))));
+
+      NeoResponse result = stubbingFollowUpLookups(() -> spied.afterHandle(ctx));
+
+      JSONObject response = result.getBody().getJSONObject("response");
+      JSONObject row = response.getJSONArray("data").getJSONObject(0);
+      assertEquals(180.0, row.getDouble("grandTotalAmount"), 0.005);
+      assertEquals("FAC", row.getString("apInvoiceSubtype"));
+      assertEquals(0, response.getJSONObject("listTotals").getInt("rowCount"));
+    }
+  }
+
+  @Test
+  public void failingListTotalsQueryWithRowsKeepsTheRowsAndOmitsListTotals() throws Exception {
+    PurchaseInvoiceHeaderHandler spied = handler;
+    try (MockedStatic<DocumentListTotals> totalsMock = stubbedTotals(true,
+            DocumentListTotalsTest.failing(true))) {
+      NeoContext ctx = listTotalsListCtx();
+      ctx.setPreviousResult(NeoResponse.ok(new JSONObject().put("response", new JSONObject()
+          .put("data", new JSONArray().put(invoiceRecord(false, 10.0, 200.0, 200.0))))));
+
+      NeoResponse result = stubbingFollowUpLookups(() -> spied.afterHandle(ctx));
+
+      JSONObject response = result.getBody().getJSONObject("response");
+      assertEquals(180.0, response.getJSONArray("data").getJSONObject(0).getDouble("grandTotalAmount"),
+          0.005);
+      assertFalse(response.has("listTotals"));
+    }
+  }
+
+  /**
+   * A non-GET response (here an action POST that captured an SII authorization number) skips the
+   * list totals and still reaches the authorization-number injection untouched.
+   */
+  @Test
+  public void nonGetRequestSkipsListTotalsAndStillInjectsTheAuthorizationNumber() throws Exception {
+    try (MockedStatic<DocumentListTotals> totalsMock = Mockito.mockStatic(DocumentListTotals.class,
+            Mockito.CALLS_REAL_METHODS)) {
+      PurchaseInvoiceHeaderHandler spied = handler;
+      java.lang.reflect.Field captured = AbstractInvoiceHeaderHandler.class
+          .getDeclaredField("siiAuthorizationCaptured");
+      captured.setAccessible(true);
+      captured.set(spied, true);
+      java.lang.reflect.Field pending = AbstractInvoiceHeaderHandler.class
+          .getDeclaredField("pendingSiiAuthorizationno");
+      pending.setAccessible(true);
+      pending.set(spied, "AUTH-1");
+      NeoContext ctx = NeoContext.builder().httpMethod("POST").build();
+      NeoListAggregateQuery.remember(ctx, Collections.emptyMap());
+      ctx.setPreviousResult(NeoResponse.ok(new JSONObject().put("response", new JSONObject()
+          .put("data", new JSONArray().put(new JSONObject().put("id", "pinv-1"))))));
+
+      NeoResponse result = spied.afterHandle(ctx);
+
+      JSONObject response = result.getBody().getJSONObject("response");
+      assertEquals("AUTH-1",
+          response.getJSONArray("data").getJSONObject(0).getString("aeatsiiAuthorizationno"));
+      assertFalse(response.has("listTotals"));
+      totalsMock.verify(() -> DocumentListTotals.create(Mockito.anyBoolean()),
+          Mockito.never());
+    }
+  }
+
+  /** Runs {@code call} with OBDal stubbed so the per-page follow-up batch query finds nothing. */
+  private static <T> T stubbingFollowUpLookups(java.util.concurrent.Callable<T> call)
+      throws Exception {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+      return call.call();
+    }
+  }
+
+  // ── ETP-6036: userContact default must be a contact of the vendor ─────────────────────────────
+
+  private static JSONObject defaultsBody(String contactId) throws Exception {
+    JSONObject defaults = new JSONObject();
+    defaults.put("userContact", contactId);
+    defaults.put("userContact$_identifier", "Admin");
+    defaults.put("documentStatus", "DR");
+    return new JSONObject().put("defaults", defaults);
+  }
+
+  private static NeoContext defaultsContext(JSONObject body, String partnerId) {
+    Map<String, String> params = new HashMap<>();
+    if (partnerId != null) {
+      params.put("businessPartner", partnerId);
+    }
+    return NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.DEFAULTS)
+        .queryParams(params).previousResult(new NeoResponse(200, body)).build();
+  }
+
+  private static org.openbravo.model.ad.access.User contactOf(String partnerId) {
+    org.openbravo.model.ad.access.User user = mock(org.openbravo.model.ad.access.User.class);
+    org.openbravo.model.common.businesspartner.BusinessPartner partner =
+        mock(org.openbravo.model.common.businesspartner.BusinessPartner.class);
+    when(partner.getId()).thenReturn(partnerId);
+    when(user.getBusinessPartner()).thenReturn(partner);
+    return user;
+  }
+
+  /** Without a vendor, the first user of the combo (Admin) is nobody's choice: no default. */
+  @Test
+  public void defaultsDropTheContactWhenNoVendorIsSent() throws Exception {
+    JSONObject body = defaultsBody("100");
+
+    PurchaseInvoiceHeaderHandler.dropForeignContactDefault(defaultsContext(body, null));
+
+    JSONObject defaults = body.getJSONObject("defaults");
+    assertFalse(defaults.has("userContact"));
+    assertFalse(defaults.has("userContact$_identifier"));
+    assertEquals("DR", defaults.getString("documentStatus"));
+  }
+
+  /** With a vendor, its own contact (what the callout sets) stays; another user does not. */
+  @Test
+  public void defaultsKeepOnlyAContactOfTheSentVendor() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    org.openbravo.model.ad.access.User vendorContact = contactOf("BP-1");
+    org.openbravo.model.ad.access.User otherUser = contactOf("BP-2");
+    when(dal.get(org.openbravo.model.ad.access.User.class, "U-VENDOR")).thenReturn(vendorContact);
+    when(dal.get(org.openbravo.model.ad.access.User.class, "U-OTHER")).thenReturn(otherUser);
+    JSONObject kept = defaultsBody("U-VENDOR");
+    JSONObject dropped = defaultsBody("U-OTHER");
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      PurchaseInvoiceHeaderHandler.dropForeignContactDefault(defaultsContext(kept, "BP-1"));
+      PurchaseInvoiceHeaderHandler.dropForeignContactDefault(defaultsContext(dropped, "BP-1"));
+    }
+
+    assertEquals("U-VENDOR", kept.getJSONObject("defaults").getString("userContact"));
+    assertFalse(dropped.getJSONObject("defaults").has("userContact"));
+  }
+
+  /** Only a defaults answer is touched: a read of a saved invoice keeps whatever contact it has. */
+  @Test
+  public void contactIsLeftAloneOutsideDefaults() throws Exception {
+    JSONObject body = defaultsBody("100");
+    NeoContext crud = NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.CRUD)
+        .previousResult(new NeoResponse(200, body)).build();
+
+    PurchaseInvoiceHeaderHandler.dropForeignContactDefault(crud);
+
+    assertEquals("100", body.getJSONObject("defaults").getString("userContact"));
   }
 }

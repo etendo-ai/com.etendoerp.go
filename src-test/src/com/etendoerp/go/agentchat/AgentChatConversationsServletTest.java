@@ -33,6 +33,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import javax.servlet.ServletInputStream;
 import javax.servlet.http.HttpServletRequest;
@@ -43,20 +44,30 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.ParameterizedTest;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.copilot.data.Conversation;
+import com.etendoerp.copilot.data.Message;
 import com.etendoerp.copilot.util.ConversationUtils;
 import com.etendoerp.copilot.util.ConversationWriteUtils;
 import com.etendoerp.go.common.JwtAuthUtils;
+import com.etendoerp.go.usageevents.UsageEvent;
+import com.etendoerp.go.usageevents.UsageEventRecorder;
+import com.etendoerp.go.usageevents.UsageEventTypes;
 
 /**
  * Tests for {@link AgentChatConversationsServlet}: routing, HTTP mapping and transaction handling.
  * The persistence and ownership rules live in {@link ConversationUtils} and
  * {@link ConversationWriteUtils} (tested in the Copilot module); here they are mocked.
+ *
+ * @covers com.etendoerp.go.agentchat.AgentChatConversationsServlet
  */
 class AgentChatConversationsServletTest {
 
@@ -141,12 +152,171 @@ class AgentChatConversationsServletTest {
   }
 
   @Test
-  void readsMessagesThroughTheOwnerCheckedMethod() throws Exception {
-    writes.when(() -> ConversationWriteUtils.getOwnedConversationMessages(C1))
-        .thenReturn(new JSONArray().put(new JSONObject().put("content", "hola")));
+  void readsMessagesThroughTheOwnerCheckedConversationWithExternalIdAndRating() throws Exception {
+    Conversation conversation = mock(Conversation.class);
+    when(conversation.getId()).thenReturn("PK1");
+    Message rated = storedMessage("M1", "ext-1", "{\"rating\":{\"value\":\"down\",\"comment\":\"wrong\","
+        + "\"ratedAt\":\"2026-12-01T00:00:00Z\"},\"model\":\"m\"}");
+    Message plain = storedMessage("M2", null, null);
+    when(conversation.getETCOPMessageList()).thenReturn(List.of(rated, plain));
+    writes.when(() -> ConversationWriteUtils.requireOwnedConversation(C1)).thenReturn(conversation);
+    conversations.when(() -> ConversationUtils.getConversationMessages("PK1"))
+        .thenReturn(new JSONArray()
+            .put(new JSONObject().put(KEY_ID, "M1").put("content", "hola"))
+            .put(new JSONObject().put(KEY_ID, "M2").put("content", "adios")));
+
     servlet.doGet(request(PATH_CONVERSATIONS + "/" + C1 + "/messages", null), response);
+
     assertStatus(200);
-    assertEquals("hola", new JSONObject(out.toString()).getJSONArray("messages").getJSONObject(0).getString("content"));
+    JSONArray messages = new JSONObject(out.toString()).getJSONArray("messages");
+    JSONObject first = messages.getJSONObject(0);
+    assertEquals("hola", first.getString("content"));
+    assertEquals("ext-1", first.getString("external_id"));
+    assertEquals("down", first.getJSONObject("rating").getString("value"));
+    assertEquals("wrong", first.getJSONObject("rating").getString("comment"));
+    JSONObject second = messages.getJSONObject(1);
+    assertTrue(second.isNull("external_id"));
+    assertTrue(second.isNull("rating"));
+  }
+
+  @Test
+  void readingAForeignConversationsMessagesIsA404() throws Exception {
+    writes.when(() -> ConversationWriteUtils.requireOwnedConversation(C1))
+        .thenThrow(new OBException(ConversationUtils.CONVERSATION_NOT_FOUND));
+    servlet.doGet(request(PATH_CONVERSATIONS + "/" + C1 + "/messages", null), response);
+    assertStatus(404);
+    conversations.verify(() -> ConversationUtils.getConversationMessages(anyString()), never());
+  }
+
+  // ── rating (ETP-6557) ─────────────────────────────────────────────────────
+
+  private static final String RATING_PATH = PATH_CONVERSATIONS + "/" + C1 + "/messages/A1/rating";
+
+  private static Message storedMessage(String id, String externalId, String metadata) {
+    Message message = mock(Message.class);
+    when(message.getId()).thenReturn(id);
+    when(message.getExternalID()).thenReturn(externalId);
+    when(message.getMetadata()).thenReturn(metadata);
+    return message;
+  }
+
+  /** The caller owns C1 and C1 has assistant message A1 with the given metadata. */
+  @SuppressWarnings("unchecked")
+  private Message ownedAssistantMessage(String metadata) {
+    writes.when(() -> ConversationWriteUtils.requireOwnedConversation(C1))
+        .thenReturn(mock(Conversation.class));
+    Message message = storedMessage("PKA1", "A1", metadata);
+    OBCriteria<Message> criteria = mock(OBCriteria.class);
+    when(dal.createCriteria(Message.class)).thenReturn(criteria);
+    when(criteria.uniqueResult()).thenReturn(message);
+    return message;
+  }
+
+  @Test
+  void aThumbsDownWithACommentIsMergedIntoTheMetadataAndRecordedWithoutTheComment()
+      throws Exception {
+    Message message = ownedAssistantMessage("{\"model\":\"kimi\",\"rating\":{\"value\":\"up\"}}");
+    try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
+      servlet.doPost(request(RATING_PATH,
+          "{\"rating\":\"down\",\"comment\":\"secret customer name\",\"target\":\"page-help\"}"),
+          response);
+
+      assertStatus(200);
+      assertEquals("down", new JSONObject(out.toString()).getString("rating"));
+      ArgumentCaptor<String> metadata = ArgumentCaptor.forClass(String.class);
+      verify(message).setMetadata(metadata.capture());
+      JSONObject merged = new JSONObject(metadata.getValue());
+      assertEquals("kimi", merged.getString("model"));
+      assertEquals("down", merged.getJSONObject("rating").getString("value"));
+      assertEquals("secret customer name", merged.getJSONObject("rating").getString("comment"));
+      assertNotNull(merged.getJSONObject("rating").getString("ratedAt"));
+      verify(dal).commitAndClose();
+
+      ArgumentCaptor<UsageEvent> event = ArgumentCaptor.forClass(UsageEvent.class);
+      recorder.verify(() -> UsageEventRecorder.submit(event.capture()));
+      assertEquals(UsageEventTypes.AI_AGENT_FEEDBACK, event.getValue().eventType());
+      assertEquals("down", event.getValue().outcome());
+      assertEquals("page-help", event.getValue().target());
+      assertEquals(C1, event.getValue().sessionKey());
+      assertEquals("A1", new JSONObject(event.getValue().properties()).getString("messageId"));
+      assertTrue(!event.getValue().properties().contains("secret"), "the comment never leaves");
+    }
+  }
+
+  @Test
+  void aThumbsUpReplacesAPreviousRatingWithANullComment() throws Exception {
+    Message message = ownedAssistantMessage(
+        "{\"rating\":{\"value\":\"down\",\"comment\":\"old\"}}");
+    try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
+      servlet.doPost(request(RATING_PATH, "{\"rating\":\"up\",\"target\":\"agent-chat\"}"),
+          response);
+      assertStatus(200);
+      ArgumentCaptor<String> metadata = ArgumentCaptor.forClass(String.class);
+      verify(message).setMetadata(metadata.capture());
+      JSONObject rating = new JSONObject(metadata.getValue()).getJSONObject("rating");
+      assertEquals("up", rating.getString("value"));
+      assertTrue(rating.isNull("comment"));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "{\"rating\":\"up\",\"comment\":\"nice\",\"target\":\"agent-chat\"}",
+      "{\"rating\":\"meh\",\"target\":\"agent-chat\"}",
+      "{\"rating\":\"down\",\"target\":\"elsewhere\"}",
+      "{\"rating\":\"down\"}" })
+  void anInvalidRatingBodyIsA400AndRecordsNothing(String body) throws Exception {
+    ownedAssistantMessage(null);
+    try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
+      servlet.doPost(request(RATING_PATH, body), response);
+      assertStatus(400);
+      verify(dal, never()).commitAndClose();
+      recorder.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void aCommentLongerThanTheLimitIsA400() throws Exception {
+    ownedAssistantMessage(null);
+    String comment = "x".repeat(AgentChatMessageRatings.MAX_COMMENT + 1);
+    try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
+      servlet.doPost(request(RATING_PATH, new JSONObject().put("rating", "down")
+          .put("comment", comment).put("target", "agent-chat").toString()), response);
+      assertStatus(400);
+      recorder.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void ratingAForeignConversationIsA404AndRecordsNothing() throws Exception {
+    writes.when(() -> ConversationWriteUtils.requireOwnedConversation(C1))
+        .thenThrow(new OBException(ConversationUtils.CONVERSATION_NOT_FOUND));
+    try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
+      servlet.doPost(request(RATING_PATH, "{\"rating\":\"up\",\"target\":\"agent-chat\"}"),
+          response);
+      assertStatus(404);
+      verify(dal).rollbackAndClose();
+      recorder.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void ratingAMessageThatIsNotAnAssistantReplyOfTheConversationIsA404() throws Exception {
+    ownedAssistantMessage(null);
+    @SuppressWarnings("unchecked")
+    OBCriteria<Message> empty = mock(OBCriteria.class);
+    when(dal.createCriteria(Message.class)).thenReturn(empty);
+    try (MockedStatic<UsageEventRecorder> recorder = mockStatic(UsageEventRecorder.class)) {
+      servlet.doPost(request(RATING_PATH, "{\"rating\":\"up\",\"target\":\"agent-chat\"}"),
+          response);
+      assertStatus(404);
+      recorder.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  void theFeedbackEventIsServerOnly() {
+    assertTrue(UsageEventTypes.isServerOnly(UsageEventTypes.AI_AGENT_FEEDBACK));
   }
 
   @Test
@@ -224,6 +394,16 @@ class AgentChatConversationsServletTest {
   @Test
   void aMalformedJsonBodyIsA400() throws Exception {
     servlet.doPost(request(PATH_CONVERSATIONS, "{not json"), response);
+    assertStatus(400);
+    conversations.verifyNoInteractions();
+    writes.verifyNoInteractions();
+  }
+
+  /** A body that breaks the JSON parser is a 400 too, never a 500 from the parser. */
+  @ParameterizedTest
+  @ValueSource(strings = { "{\"x\":[", "[[", "{\"a\":[}", "{\"a\":1}#" })
+  void aParserBreakingBodyIsA400(String body) throws Exception {
+    servlet.doPost(request(PATH_CONVERSATIONS, body), response);
     assertStatus(400);
     conversations.verifyNoInteractions();
     writes.verifyNoInteractions();

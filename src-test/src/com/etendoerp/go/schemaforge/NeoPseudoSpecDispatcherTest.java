@@ -21,6 +21,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -54,6 +55,10 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * conventions: {@link NeoServlet} and its collaborators are all Mockito mocks — the dispatcher is
  * the only real object under test — so none of the real {@code NeoServlet} collaborator
  * constructors (several of which touch the DB/DAL) ever run.
+ *
+ * @covers com.etendoerp.go.schemaforge.NeoPseudoSpecDispatcher
+ * @covers com.etendoerp.go.schemaforge.NeoOcrConfigEndpoint
+ * @covers com.etendoerp.go.schemaforge.NeoDocTemplateConfigEndpoint
  */
 public class NeoPseudoSpecDispatcherTest {
 
@@ -96,9 +101,15 @@ public class NeoPseudoSpecDispatcherTest {
 
   @Test
   public void handleReturnsFalseForUnknownSpec() throws Exception {
-    boolean handled = dispatcher.handle(pathInfo("unknown"), "GET", request, response);
-
-    assertFalse(handled);
+    // "portalaccess" was the MVP's revoke webhook (ETP-5267); the link model replaced it
+    // (ETP-6209), so it now gets the same answer as any spec that never existed.
+    for (String spec : new String[] { "unknown", "portalaccess" }) {
+      for (String method : new String[] { "GET", "POST", "DELETE" }) {
+        assertFalse(spec + " " + method,
+            dispatcher.handle(pathInfo(spec), method, request, response));
+      }
+    }
+    verifyNoInteractions(goWebhookBridge);
   }
 
   // -------------------------------------------------------------------------
@@ -121,6 +132,32 @@ public class NeoPseudoSpecDispatcherTest {
     verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
         eq("Batch endpoint only supports POST"));
     verify(batchService, never()).handle(any(), any());
+  }
+
+  // ETP-5677 — the job endpoints of the batch path (read and cancel a job by its id).
+
+  private static NeoServlet.NeoPathInfo jobPath(String id) {
+    return new NeoServlet.NeoPathInfo("batch", "jobs", id);
+  }
+
+  @Test
+  public void batchJobsGetAndDeleteDelegateToHandleJob() throws Exception {
+    assertTrue(dispatcher.handle(jobPath("J1"), "GET", request, response));
+    assertTrue(dispatcher.handle(jobPath("J1"), "DELETE", request, response));
+
+    verify(batchService).handleJob("GET", "J1", response);
+    verify(batchService).handleJob("DELETE", "J1", response);
+    verify(batchService, never()).handle(any(), any());
+  }
+
+  @Test
+  public void batchJobsRejectOtherMethodsAndAMissingId() throws Exception {
+    assertTrue(dispatcher.handle(jobPath("J1"), "POST", request, response));
+    assertTrue(dispatcher.handle(jobPath(null), "GET", request, response));
+
+    verify(servlet, org.mockito.Mockito.times(2)).sendError(eq(response),
+        eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED), org.mockito.ArgumentMatchers.startsWith("Batch jobs support"));
+    verify(batchService, never()).handleJob(any(), any(), any());
   }
 
   // -------------------------------------------------------------------------
@@ -194,6 +231,47 @@ public class NeoPseudoSpecDispatcherTest {
     verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
         eq("Simsearch endpoint only supports GET"));
     verify(simSearchEndpoint, never()).handle(any());
+  }
+
+  // -------------------------------------------------------------------------
+  // ocrconfig (ETP-5715)
+  // -------------------------------------------------------------------------
+
+  @Test
+  public void ocrConfigGetWritesTheConfigurationOfTheDocType() throws Exception {
+    when(request.getParameter("docType")).thenReturn("purchase-invoice");
+
+    boolean handled = dispatcher.handle(pathInfo("ocrconfig"), "GET", request, response);
+
+    assertTrue(handled);
+    ArgumentCaptor<NeoResponse> written = ArgumentCaptor.forClass(NeoResponse.class);
+    verify(servlet).writeResponse(eq(response), written.capture());
+    assertTrue(written.getValue().getHttpStatus() == HttpServletResponse.SC_OK);
+    assertTrue(written.getValue().getBody().getString("question").startsWith("Extract all invoice fields"));
+  }
+
+  @Test
+  public void ocrConfigRejectsNonGetMethod() throws Exception {
+    boolean handled = dispatcher.handle(pathInfo("ocrconfig"), "POST", request, response);
+
+    assertTrue(handled);
+    verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Ocrconfig endpoint only supports GET"));
+    verify(servlet, never()).writeResponse(any(), any());
+  }
+
+  // -------------------------------------------------------------------------
+  // doctemplateconfig (ETP-5988)
+  // -------------------------------------------------------------------------
+
+  @Test
+  public void docTemplateConfigServesOnlyGetAndPut() throws Exception {
+    boolean handled = dispatcher.handle(pathInfo("doctemplateconfig"), "DELETE", request, response);
+
+    assertTrue(handled);
+    verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_METHOD_NOT_ALLOWED),
+        eq("Doctemplateconfig endpoint supports GET and PUT"));
+    verify(servlet, never()).writeResponse(any(), any());
   }
 
   @Test

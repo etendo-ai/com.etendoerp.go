@@ -22,27 +22,43 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-
-import javax.inject.Named;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 import org.openbravo.module.bptaxidkey.ViesService;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.hibernate.criterion.Restrictions;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.base.provider.OBProvider;
+import org.openbravo.base.validation.ValidationException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
+import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.common.geography.Region;
+
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
+import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
+import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
+import com.etendoerp.go.schemaforge.util.StructuredAddressComposer.ComposedAddress;
 
 /**
  * NeoHandler for the {@code locationAddress} entity in the {@code contacts} spec.
@@ -56,31 +72,84 @@ import org.openbravo.model.common.geography.Region;
  * <ul>
  *   <li>POST /contacts/locationAddress?parentId={bpId} — creates C_Location + C_BPartner_Location</li>
  *   <li>PUT  /contacts/locationAddress/{id}            — updates both records via the FK</li>
+ *   <li>PATCH /contacts/locationAddress/{id}           — same, keeping the address fields it omits</li>
  *   <li>GET  /contacts/locationAddress/{id}            — default fetch enriched with C_Location data</li>
  *   <li>GET  /contacts/locationAddress + DELETE        — fall through to default CRUD unchanged</li>
  * </ul>
  *
- * <p>Registered via {@code JAVA_QUALIFIER = 'contactsLocationAddressHandler'} on the
- * ETGO_SF_ENTITY record for {@code locationAddress} in the {@code contacts} spec.
+ * <p>Bound to {@code locationAddress} in the {@code contacts} spec by {@link NeoExtension} alone
+ * (ETP-6206). It was also registered by {@code JAVA_QUALIFIER = 'contactsLocationAddressHandler'}
+ * until then; the annotation already won on every channel, so dropping the qualifier changes no
+ * resolution.
  */
-@Named("contactsLocationAddressHandler")
-public class ContactsLocationAddressHandler implements NeoHandler {
+@NeoExtension(spec = "contacts", entity = "locationAddress")
+public class ContactsLocationAddressHandler implements StructuredAddressCustomization {
 
   private static final Logger log = LogManager.getLogger(ContactsLocationAddressHandler.class);
   private static final String FIELD_SHIP_TO_ADDRESS = "shipToAddress";
   private static final String FIELD_INVOICE_TO_ADDRESS = "invoiceToAddress";
   private static final String FIELD_TAX_LOCATION = "taxLocation";
   private static final String FIELD_COUNTRY = "country";
+  private static final String FIELD_COUNTRY_CODE = "countryCode";
   private static final String FIELD_REGION = "region";
   private static final String FIELD_ADDRESS_LINE1 = "addressLine1";
   private static final String FIELD_ADDRESS_LINE2 = "addressLine2";
   private static final String FIELD_CITY_NAME = "cityName";
   private static final String FIELD_POSTAL_CODE = "postalCode";
+  /**
+   * ETP-5806 — structured SEPA address fields, backed by {@code org.openbravo.sepa.iso20022}'s
+   * typed {@code Location} getters/setters (see {@link #applyGeoLocFields}).
+   */
+  private static final String FIELD_STREET_NAME = "streetName";
+  private static final String FIELD_BUILDING_NUMBER = "buildingNumber";
+  private static final String FIELD_BUILDING_NAME = "buildingName";
+  /**
+   * ETP-5806 follow-up — every spelling of one logical structured-address field a caller can
+   * address it by, in precedence order: the published name first, then the DAL property name,
+   * then the raw AD column name. Mirrors {@code BpLocationHandler#KEYS_STREET_NAME} and its
+   * siblings. Needed here specifically because this handler owns its own body parsing end to
+   * end — {@code handle()} short-circuits generic CRUD entirely and never calls
+   * {@code McpWriteRequestSupport#resolveProperty}, which is what tolerates a raw-column spelling
+   * for most entities — so without this alias list a raw-column or DAL-property spelling was
+   * silently dropped instead of being validated and persisted.
+   */
+  private static final List<String> KEYS_STREET_NAME = List.of(FIELD_STREET_NAME,
+      org.openbravo.model.common.geography.Location.PROPERTY_OBSEPASTREETNAME, "EM_OBSEPA_StrtNm");
+  private static final List<String> KEYS_BUILDING_NUMBER = List.of(FIELD_BUILDING_NUMBER,
+      org.openbravo.model.common.geography.Location.PROPERTY_OBSEPABUILDINGNUMBER,
+      "EM_OBSEPA_BldgNb");
+  private static final List<String> KEYS_BUILDING_NAME = List.of(FIELD_BUILDING_NAME,
+      org.openbravo.model.common.geography.Location.PROPERTY_OBSEPABUILDINGNAME,
+      "EM_OBSEPA_BldgNm");
   /** FK to an existing C_Location, for the "reuse" create mode. See {@link #handleCreate}. */
   private static final String FIELD_LOCATION_ADDRESS = "locationAddress";
   /** Free-text region, resolved server-side against the payload's own country. See {@link #resolveRegionByName}. */
   private static final String FIELD_REGION_NAME = "regionName";
+  /** Query parameter carrying the parent Business Partner id. */
+  private static final String QUERY_PARENT_ID = "parentId";
+  /**
+   * ETP-5806 CP-12h (QA finding) — the {@code C_Location} keys {@link #putGeoLocFields} injects
+   * into EVERY record of a GET, single or list, regardless of the feature flag. Declared through
+   * {@link #responseEnrichedFields()} so the MCP projection validator stops calling them unknown;
+   * see that method for the full reasoning.
+   *
+   * <p>Base property names only, no {@code $}-companions: {@code McpFieldProjection} reduces a
+   * requested name to its base property before judging it, so {@code country$_identifier} is
+   * already covered by {@code country}.
+   */
+  private static final Set<String> ENRICHED_LOCATION_FIELDS = Set.of(
+      FIELD_ADDRESS_LINE1, FIELD_ADDRESS_LINE2, FIELD_CITY_NAME, FIELD_POSTAL_CODE, FIELD_COUNTRY,
+      FIELD_COUNTRY_CODE, FIELD_REGION, FIELD_REGION_NAME);
+  /**
+   * ETP-5806 CP-12h — the 3 structured SEPA keys, injected by {@link #putGeoLocFields} only while
+   * {@code structured-address-for-sepa} is on for the caller's account. Kept apart from
+   * {@link #ENRICHED_LOCATION_FIELDS} so the declaration follows the flag: while off the keys are
+   * genuinely absent from the response, and a caller that asks for them should keep being told so.
+   */
+  private static final Set<String> ENRICHED_STRUCTURED_FIELDS = Set.of(
+      FIELD_STREET_NAME, FIELD_BUILDING_NUMBER, FIELD_BUILDING_NAME);
   private static final String FIELD_RESPONSE = "response";
+  private static final String FIELD_UPDATED = "updated";
   private static final String FIELD_DATA = "data";
   /** DAL property holding the parent Business Partner FK on C_BPartner_Location. */
   private static final String FIELD_BUSINESS_PARTNER =
@@ -91,19 +160,106 @@ public class ContactsLocationAddressHandler implements NeoHandler {
     String method = ctx.getHttpMethod();
     String recordId = ctx.getRecordId();
     try {
+      countryIsoCodeToId(ctx.getRequestBody());
       if ("POST".equals(method) && recordId == null) {
         return handleCreate(ctx);
       }
-      if ("PUT".equals(method) && recordId != null) {
+      if (("PUT".equals(method) || "PATCH".equals(method)) && recordId != null) {
         return handleUpdate(ctx);
       }
+    } catch (OBSecurityException e) {
+      SessionHandler.getInstance().rollback();
+      log.warn("ContactsLocationAddressHandler refused {}", method);
+      return NeoResponse.error(403, "Access denied");
+    } catch (InvalidAddressException | ValidationException e) {
+      // The caller's data (unresolvable region, DAL column validation): a descriptive 400 without
+      // a stack trace. A plain OBException (session, connection) is not client data and falls
+      // through to the 500 below.
+      SessionHandler.getInstance().rollback();
+      log.warn("ContactsLocationAddressHandler rejected {}: {}", method, e.getMessage());
+      return NeoResponse.error(400, e);
     } catch (Exception e) {
       SessionHandler.getInstance().rollback();
-      log.error("ContactsLocationAddressHandler error in {}", method, e);
+      Throwable root = ExceptionUtils.getRootCause(e);
+      Map<String, String> query = ctx.getQueryParams();
+      log.error("ContactsLocationAddressHandler error in {} (recordId={}, parentId={}, cause={})",
+          method, recordId, query != null ? query.get(QUERY_PARENT_ID) : null,
+          (root != null ? root : e).getClass().getName(), e);
       return NeoResponse.error(500, "Location handler error: " + e.getMessage());
     }
     // GET list and DELETE fall through to default CRUD
     return null;
+  }
+
+  /** A client-data refusal raised by this handler, as opposed to any other {@link OBException}. */
+  private static final class InvalidAddressException extends OBException {
+    private static final long serialVersionUID = 1L;
+
+    InvalidAddressException(String message) {
+      super(message);
+    }
+  }
+
+  /** An ISO 3166-1 alpha-2 code ({@code ES}); a {@code C_Country_ID} is never two letters. */
+  private static final Pattern ISO_COUNTRY_CODE = Pattern.compile("^[A-Za-z]{2}$");
+
+  /**
+   * Lets a caller send the country as its ISO code, which is what a public API client knows
+   * (ETP-6012): {@code "ES"} is replaced in the body by Spain's {@code C_Country_ID}. A value that
+   * already is a country id wins, and only a two-letter one is looked up, so every existing caller
+   * — the form's selector sends the id — is untouched; a code no country has is left as sent and
+   * refused as an invalid country below.
+   */
+  static void countryIsoCodeToId(JSONObject body) throws JSONException {
+    String value = body == null ? null : nullIfEmpty(body.optString(FIELD_COUNTRY, null));
+    if (value == null || !ISO_COUNTRY_CODE.matcher(value).matches()) {
+      return;
+    }
+    OBContext.setAdminMode(true);
+    try {
+      if (OBDal.getInstance().get(Country.class, value) != null) {
+        return;
+      }
+      OBCriteria<Country> byCode = OBDal.getInstance().createCriteria(Country.class);
+      byCode.add(Restrictions.eq(Country.PROPERTY_ISOCOUNTRYCODE, value.toUpperCase(Locale.ROOT)));
+      byCode.setMaxResults(1);
+      Country country = (Country) byCode.uniqueResult();
+      if (country != null) {
+        body.put(FIELD_COUNTRY, country.getId());
+      }
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * ETP-5806 CP-12h (QA finding) — the keys {@link #putGeoLocFields} injects into every GET
+   * record, declared so the MCP {@code fields:[…]} projection validator stops reporting them as
+   * {@code unknownFields} while the very same response carries their values.
+   *
+   * <p><b>Root cause this closes.</b> {@code McpQuerySupport#applyProjection} validates a caller's
+   * whitelist against {@code NeoFieldFilter#emittableResponseKeys()}, which is built from this
+   * spec's {@code ETGO_SF_FIELD} rows — i.e. the columns of {@code C_BPartner_Location}, the
+   * wrapper's own table. Every address field lives one table over, in {@code C_Location}, and
+   * reaches the response only because {@link #afterHandle} injects it. So
+   * {@code etendo_list contacts/locationAddress fields:[streetName, cityName, …]} returned the
+   * values AND reported all of them unknown — a self-contradiction an agent reads as a silent
+   * failure, and the reason {@code bp-location} (whose entity IS {@code C_Location}, so the same
+   * names are real curated fields there) showed no such symptom with the identical request.
+   *
+   * <p>The 3 structured SEPA keys follow the flag, the other 8 do not — see
+   * {@link #ENRICHED_STRUCTURED_FIELDS}. Nothing here filters, renames or writes anything; the
+   * only reader is the projection validator.
+   *
+   * @return the injected response keys, by base property name
+   */
+  @Override
+  public Set<String> responseEnrichedFields() {
+    Set<String> keys = new LinkedHashSet<>(ENRICHED_LOCATION_FIELDS);
+    if (StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail())) {
+      keys.addAll(ENRICHED_STRUCTURED_FIELDS);
+    }
+    return keys;
   }
 
   @Override
@@ -116,8 +272,8 @@ public class ContactsLocationAddressHandler implements NeoHandler {
         // Enrich GET-by-ID response with C_Location fields so the modal can pre-populate the form
         return enrichWithLocationData(ctx);
       }
-      // Enrich GET list: replace stale "Location" names with a computed display name
-      return enrichListDisplayNames(ctx);
+      // Enrich GET list with the C_Location fields, and replace stale "Location" names
+      return enrichList(ctx);
     } catch (Exception e) {
       log.error("ContactsLocationAddressHandler afterHandle error", e);
       return null;
@@ -148,30 +304,43 @@ public class ContactsLocationAddressHandler implements NeoHandler {
    */
   private NeoResponse handleCreate(NeoContext ctx) throws Exception {
     JSONObject body = ctx.getRequestBody();
+    // ETP-5806 — resolved ONCE per request and threaded through validation, the write mapping and
+    // the response shape, so all three answer for the same account (and the account lookup is not
+    // repeated 4 times on one create). No ordering trap: this runs before the admin-mode block
+    // below, and NEO authenticates before dispatch anyway (see BpLocationHandler#handle).
+    boolean structuredAddressEnabled =
+        StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
     String bpId = body != null ? body.optString(FIELD_BUSINESS_PARTNER, null) : null;
     if (StringUtils.isBlank(bpId) && ctx.getQueryParams() != null) {
-      bpId = ctx.getQueryParams().get("parentId");
+      bpId = ctx.getQueryParams().get(QUERY_PARENT_ID);
     }
     if (StringUtils.isBlank(bpId)) {
       return NeoResponse.error(400, "Missing parentId (Business Partner ID)");
     }
+    if (body == null) {
+      // parentId came in the query string: let rejectUnusableCreatePayload answer the 400
+      body = new JSONObject();
+    }
 
     String locationAddressId = nullIfEmpty(body.optString(FIELD_LOCATION_ADDRESS, null));
     String countryId = nullIfEmpty(body.optString(FIELD_COUNTRY, null));
-    NeoResponse rejected = rejectUnusableCreatePayload(body, locationAddressId, countryId);
+    NeoResponse rejected = rejectUnusableCreatePayload(body, locationAddressId, countryId,
+        structuredAddressEnabled);
     if (rejected != null) {
       return rejected;
     }
 
-    // Capture the pre-save key before any OBDal save
-    String preSaveKey = queryBPKey(bpId);
-
     OBContext.setAdminMode(true);
     try {
-      BusinessPartner bp = OBDal.getInstance().get(BusinessPartner.class, bpId);
+      // ETP-5785: the partner comes from the request, so it must be the caller's (or System's).
+      // Another tenant's partner gets the very answer a missing one gets. NeoWritePreflight already
+      // refuses it before this handler runs; this is defence in depth for any other caller.
+      BusinessPartner bp = TenantOwnership.loadOwnedByClient(BusinessPartner.class, bpId);
       if (bp == null) {
         return NeoResponse.error(404, "Business Partner not found: " + bpId);
       }
+      // Capture the pre-save key before any OBDal save — only once the partner is known to be ours.
+      String preSaveKey = queryBPKey(bpId);
 
       org.openbravo.model.common.geography.Location geoLoc;
       // The country fed to checkAndAutoSetTaxKey below: what the request said on create, or
@@ -183,8 +352,9 @@ public class ContactsLocationAddressHandler implements NeoHandler {
         // may already be linked to other Business Partners, and running it through
         // applyGeoLocFields would silently overwrite it with whatever partial address this one
         // caller happened to send.
-        geoLoc = OBDal.getInstance()
-            .get(org.openbravo.model.common.geography.Location.class, locationAddressId);
+        // ETP-5785: same rule for the reused address: another tenant's is answered as missing.
+        geoLoc = TenantOwnership.loadOwnedByClient(
+            org.openbravo.model.common.geography.Location.class, locationAddressId);
         if (geoLoc == null) {
           return NeoResponse.error(400, "Invalid locationAddress: " + locationAddressId);
         }
@@ -203,7 +373,7 @@ public class ContactsLocationAddressHandler implements NeoHandler {
         geoLoc.setClient(bp.getClient());
         geoLoc.setOrganization(bp.getOrganization());
         geoLoc.setActive(Boolean.TRUE);
-        applyGeoLocFields(body, geoLoc);
+        applyGeoLocFields(body, geoLoc, structuredAddressEnabled);
         OBDal.getInstance().save(geoLoc);
         effectiveCountryId = countryId;
       }
@@ -216,7 +386,8 @@ public class ContactsLocationAddressHandler implements NeoHandler {
       bpLoc.setActive(Boolean.TRUE);
       bpLoc.setBusinessPartner(bp);
       bpLoc.setLocationAddress(geoLoc);
-      bpLoc.setName(str(body, "name", "."));
+      bpLoc.setName(ContactAddressName.of(ctx, body, geoLoc,
+          ContactsLocationAddressHandler::buildDisplayName));
       bpLoc.setShipToAddress(boolField(body, FIELD_SHIP_TO_ADDRESS, true));
       bpLoc.setInvoiceToAddress(boolField(body, FIELD_INVOICE_TO_ADDRESS, true));
       // C_BPartner_Location.IsTaxLocation's own AD default is an unquoted 'N', so a create that
@@ -231,7 +402,7 @@ public class ContactsLocationAddressHandler implements NeoHandler {
       OBDal.getInstance().flush();
 
       // Build the response record and optionally inject a tax-key warning message
-      JSONObject locationJson = buildRecord(bpLoc, geoLoc);
+      JSONObject locationJson = buildRecord(bpLoc, geoLoc, structuredAddressEnabled);
       checkAndAutoSetTaxKey(locationJson, bpId, effectiveCountryId, preSaveKey);
       return wrapRecord(locationJson, 201);
     } finally {
@@ -258,18 +429,72 @@ public class ContactsLocationAddressHandler implements NeoHandler {
    *
    * <p>Both modes in the same body is refused rather than guessed at: which one would win is not
    * a rule any caller could rely on.
+   *
+   * <p>ETP-5806 — Mode B additionally requires {@code streetName}, {@code buildingNumber} and
+   * {@code cityName} (alongside the pre-existing {@code country} check), a product decision
+   * stricter than Classic (where the 3 SEPA fields are optional): Street, City and Country are
+   * mandatory for any address Etendo Go itself composes, on every channel (REST and MCP reach this
+   * same method). Building Number is not independently mandatory — a blank/omitted value falls
+   * back to {@code "s/n"} when Street Name is present (ETP-5806 follow-up); see
+   * {@link StructuredAddressComposer#effectiveBuildingNumber}. Mode A (reuse) is unaffected — the
+   * reused {@code C_Location} is trusted as already valid.
    */
   private static NeoResponse rejectUnusableCreatePayload(JSONObject body, String locationAddressId,
-      String countryId) {
+      String countryId, boolean structuredAddressEnabled) {
     if (locationAddressId != null && hasRawAddressFields(body)) {
       return NeoResponse.error(400,
           "Ambiguous create: send either locationAddress (to reuse an existing C_Location) or "
               + "raw address fields (country, addressLine1, ...), not both.");
     }
-    if (locationAddressId == null && countryId == null) {
-      return NeoResponse.error(400, "Missing required field: country (C_Country_ID)");
+    if (locationAddressId != null) {
+      return null;
+    }
+    // ETP-5806 — `structured-address-for-sepa` off FOR THIS ACCOUNT: nothing to validate for
+    // fields that do not exist on the wire. Falls back to the pre-ETP-5806 rule, where country was
+    // the only mandatory one and the address line was never enforced server side, matching the
+    // original Mode B check before this feature existed.
+    if (!structuredAddressEnabled) {
+      return countryId == null ? NeoResponse.error(400, "Missing required field: country (C_Country_ID)") : null;
+    }
+    String streetNameForValidation = readAlias(body, KEYS_STREET_NAME);
+    // ETP-5806 CP-13 — Building Number is not part of this check at all: a blank/omitted value
+    // becomes "s/n" (StructuredAddressComposer#effectiveBuildingNumber) before it is persisted, so
+    // it is never something the caller still has to supply.
+    List<String> missing = StructuredAddressComposer.missingMandatoryFields(
+        streetNameForValidation,
+        nullIfEmpty(body.optString(FIELD_CITY_NAME, null)),
+        countryId);
+    if (!missing.isEmpty()) {
+      return NeoResponse.error(400, "Missing required field(s): " + String.join(", ", missing));
+    }
+    NeoResponse tooLong = rejectOversizedFields(body, structuredAddressEnabled);
+    if (tooLong != null) {
+      return tooLong;
     }
     return null;
+  }
+
+  /**
+   * The 400 for a body whose structured address fields overflow their DB column (see
+   * {@link StructuredAddressComposer#fieldsExceedingMaxLength}), or {@code null} when none do.
+   * Shared by create and update so a too-long value is rejected cleanly on both instead of
+   * reaching {@code OBDal.flush()} as a raw data-truncation SQL exception (a bare 500).
+   */
+  private static NeoResponse rejectOversizedFields(JSONObject body,
+      boolean structuredAddressEnabled) {
+    // ETP-5806 — fields that do not exist on the wire while the flag is off for this account
+    // cannot overflow.
+    if (!structuredAddressEnabled) {
+      return null;
+    }
+    List<String> tooLong = StructuredAddressComposer.fieldsExceedingMaxLength(
+        readAlias(body, KEYS_STREET_NAME),
+        readAlias(body, KEYS_BUILDING_NUMBER),
+        readAlias(body, KEYS_BUILDING_NAME));
+    if (tooLong.isEmpty()) {
+      return null;
+    }
+    return NeoResponse.error(400, "Field(s) exceed maximum length: " + String.join(", ", tooLong));
   }
 
   /** The C_Country_ID of {@code geoLoc}, or {@code null} when it carries no country. */
@@ -282,6 +507,17 @@ public class ContactsLocationAddressHandler implements NeoHandler {
   private NeoResponse handleUpdate(NeoContext ctx) throws Exception {
     JSONObject body = ctx.getRequestBody();
     String bplId = ctx.getRecordId();
+    // ETP-5806 — resolved before the admin-mode block, for the same reasons as handleCreate.
+    boolean structuredAddressEnabled =
+        StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
+    // ETP-5806 CP-12b — see StructuredAddressComposer#requiresMergeOnUpdate for why this is a
+    // single call rather than inline `||`/`&&` here: the raw (pre-merge) body values are read as
+    // plain assignments, which cost nothing in Cognitive Complexity, and all the branching that
+    // decides the one boolean lives in that method instead of in this already-busy one.
+    boolean partial = StructuredAddressComposer.requiresMergeOnUpdate(ctx.getHttpMethod(),
+        structuredAddressEnabled, readAlias(body, KEYS_STREET_NAME),
+        nullIfEmpty(body.optString(FIELD_CITY_NAME, null)),
+        nullIfEmpty(body.optString(FIELD_COUNTRY, null)));
 
     OBContext.setAdminMode(true);
     try {
@@ -296,42 +532,147 @@ public class ContactsLocationAddressHandler implements NeoHandler {
         return NeoResponse.error(500, "BPartner Location has no linked C_Location: " + bplId);
       }
 
+      // This handler short-circuits the default CRUD, so its stale-record check never runs:
+      // compare the caller's `updated` here (ETP-6012). A body without one (the UI form) skips it.
+      String clientUpdated = nullIfEmpty(body.optString(FIELD_UPDATED, null));
+      if (clientUpdated != null && !"null".equals(clientUpdated) && NeoRecordVersion.isStale(
+          org.openbravo.model.common.businesspartner.Location.ENTITY_NAME, bplId, clientUpdated,
+          NeoRecordVersion.routeOf(ctx.getHttpMethod(), ctx.getSpecName(), ctx.getEntityName(),
+              bplId))) {
+        return NeoErrorResponses.staleRecord(NeoCrudHandler.STALE_RECORD_MESSAGE);
+      }
+      if (partial) {
+        mergeStoredAddress(body, geoLoc);
+      }
+
       // Capture country and pre-save key before applying changes and flushing
       String countryId = nullIfEmpty(body.optString(FIELD_COUNTRY, null));
+      // ETP-5806 — same mandatory rule as create (Mode B), applied the same way on every update:
+      // a PUT resends the full address and a PATCH was completed from the stored one above (see
+      // applyGeoLocFields, which overwrites address1/address2/city/postal unconditionally), so
+      // there is no partial-update shape here to spare. Country falls back to the existing record's own country when the body omits it,
+      // matching applyGeoLocFields' own set-if-provided semantics for that one field.
+      String effectiveCountryForValidation =
+          countryId != null ? countryId : countryIdOf(geoLoc);
+      NeoResponse validationError = validateUpdateMandatoryFields(body,
+          effectiveCountryForValidation, structuredAddressEnabled);
+      if (validationError != null) {
+        return validationError;
+      }
+      NeoResponse tooLong = rejectOversizedFields(body, structuredAddressEnabled);
+      if (tooLong != null) {
+        return tooLong;
+      }
       String bpId = bpLoc.getBusinessPartner() != null ? bpLoc.getBusinessPartner().getId() : null;
       String preSaveKey = (countryId != null && bpId != null) ? queryBPKey(bpId) : null;
 
-      applyGeoLocFields(body, geoLoc);
+      applyGeoLocFields(body, geoLoc, structuredAddressEnabled);
 
       String nameVal = nullIfEmpty(body.optString("name", null));
-      if (nameVal != null) {
-        bpLoc.setName(nameVal);
+      // ETP-6206 / ETP-5806 CP-12c. A caller-sent name wins and is capped at
+      // C_BPartner_Location.Name (60), like the create path; failing that, ContactAddressName
+      // recomputes the display name from the post-write geoLoc instead of leaving it stale. That
+      // whole decision is resolved inside ContactAddressName, as a plain method call with no
+      // branching added here, for the same Cognitive Complexity reason as the partial flag above.
+      String resolvedName = ContactAddressName.forUpdate(nameVal, structuredAddressEnabled, geoLoc,
+          ContactsLocationAddressHandler::buildDisplayName);
+      if (resolvedName != null) {
+        bpLoc.setName(resolvedName);
       }
-      if (body.has(FIELD_SHIP_TO_ADDRESS)) {
-        bpLoc.setShipToAddress(boolField(body, FIELD_SHIP_TO_ADDRESS,
-            Boolean.TRUE.equals(bpLoc.isShipToAddress())));
-      }
-      if (body.has(FIELD_INVOICE_TO_ADDRESS)) {
-        bpLoc.setInvoiceToAddress(boolField(body, FIELD_INVOICE_TO_ADDRESS,
-            Boolean.TRUE.equals(bpLoc.isInvoiceToAddress())));
-      }
-      // Same gap as create, and the same set-if-provided semantics as the two flags above:
-      // this handler never read taxLocation at all, so any caller sending it on an update was
-      // silently ignored just like on create. `body.has(...)`, not a bare boolField call, so an
-      // update that omits it keeps whatever the record already had instead of resetting it.
-      if (body.has(FIELD_TAX_LOCATION)) {
-        bpLoc.setTaxLocation(boolField(body, FIELD_TAX_LOCATION,
-            Boolean.TRUE.equals(bpLoc.isTaxLocation())));
-      }
+      applyLocationFlags(body, bpLoc);
+      // The address lives in C_Location, so an address-only edit would leave this row clean and
+      // its `updated` (the ETag) unchanged, letting a second writer with the old ETag through.
+      bpLoc.setUpdated(new Date());
 
       OBDal.getInstance().flush();
 
       // Build the response record and optionally inject a tax-key warning message
-      JSONObject locationJson = buildRecord(bpLoc, geoLoc);
+      JSONObject locationJson = buildRecord(bpLoc, geoLoc, structuredAddressEnabled);
       checkAndAutoSetTaxKey(locationJson, bpId, countryId, preSaveKey);
       return wrapRecord(locationJson, 200);
     } finally {
       OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * A PATCH changes only what it sends, but the update path overwrites the whole address: fill
+   * every address field the body omits with the stored value first (ETP-6012). A PUT merges the
+   * same way whenever the body alone cannot satisfy the mandatory fields (ETP-5806 CP-12b) — see
+   * {@link StructuredAddressComposer#requiresMergeOnUpdate}. Name and the flags already keep
+   * their stored value when omitted, so they are not merged here.
+   */
+  static void mergeStoredAddress(JSONObject body,
+      org.openbravo.model.common.geography.Location geoLoc) throws Exception {
+    JSONObject stored = new JSONObject();
+    // Every stored field, the structured ones too: while the flag is off the update never reads them.
+    putGeoLocFields(stored, geoLoc, true);
+    // A stored region belongs to the stored country, and stored structured fields would recompose
+    // the address lines over the ones the caller sent: neither is carried in those cases.
+    String sentCountry = nullIfEmpty(body.optString(FIELD_COUNTRY, null));
+    boolean skipRegion = body.has(FIELD_REGION) || body.has(FIELD_REGION_NAME)
+        || (sentCountry != null && !sentCountry.equals(countryIdOf(geoLoc)));
+    boolean skipStructured = body.has(FIELD_ADDRESS_LINE1) || body.has(FIELD_ADDRESS_LINE2);
+    for (String key : new String[] { FIELD_ADDRESS_LINE1, FIELD_ADDRESS_LINE2, FIELD_CITY_NAME,
+        FIELD_POSTAL_CODE, FIELD_COUNTRY, FIELD_REGION, FIELD_REGION_NAME, FIELD_STREET_NAME,
+        FIELD_BUILDING_NUMBER, FIELD_BUILDING_NAME }) {
+      boolean regionKey = FIELD_REGION.equals(key) || FIELD_REGION_NAME.equals(key);
+      boolean structuredKey = FIELD_STREET_NAME.equals(key) || FIELD_BUILDING_NUMBER.equals(key)
+          || FIELD_BUILDING_NAME.equals(key);
+      if (body.has(key) || (regionKey && skipRegion) || (structuredKey && skipStructured)
+          || !stored.has(key)
+          || stored.isNull(key)) {
+        continue;
+      }
+      body.put(key, stored.get(key));
+    }
+  }
+
+  // ETP-5806 — mandatory-field validation for an update, same rule as create (Mode B): an update
+  // always resends the full address (see applyGeoLocFields, which overwrites address1/address2/
+  // city/postal unconditionally), so there is no partial-update shape here to spare. Country falls
+  // back to the existing record's own country when the body omits it, matching applyGeoLocFields'
+  // own set-if-provided semantics for that one field. With `structured-address-for-sepa` off,
+  // nothing on the wire needs validating beyond the pre-ETP-5806 rule (country only).
+  private NeoResponse validateUpdateMandatoryFields(JSONObject body,
+      String effectiveCountryForValidation, boolean structuredAddressEnabled) {
+    if (!structuredAddressEnabled) {
+      if (effectiveCountryForValidation == null) {
+        return NeoResponse.error(400, "Missing required field: country (C_Country_ID)");
+      }
+      return null;
+    }
+    String streetNameForValidation = readAlias(body, KEYS_STREET_NAME);
+    // ETP-5806 CP-13 — Building Number is not part of this check at all: a blank/omitted value
+    // becomes "s/n" (StructuredAddressComposer#effectiveBuildingNumber) before it is persisted, so
+    // it is never something the caller still has to supply.
+    List<String> missing = StructuredAddressComposer.missingMandatoryFields(
+        streetNameForValidation,
+        nullIfEmpty(body.optString(FIELD_CITY_NAME, null)),
+        effectiveCountryForValidation);
+    if (!missing.isEmpty()) {
+      return NeoResponse.error(400, "Missing required field(s): " + String.join(", ", missing));
+    }
+    return null;
+  }
+
+  // Same gap as create, and the same set-if-provided semantics for all three flags: this handler
+  // never read taxLocation at all, so any caller sending it on an update was silently ignored just
+  // like on create. `body.has(...)`, not a bare boolField call, so an update that omits a flag
+  // keeps whatever the record already had instead of resetting it.
+  private static void applyLocationFlags(JSONObject body,
+      org.openbravo.model.common.businesspartner.Location bpLoc) {
+    if (body.has(FIELD_SHIP_TO_ADDRESS)) {
+      bpLoc.setShipToAddress(boolField(body, FIELD_SHIP_TO_ADDRESS,
+          Boolean.TRUE.equals(bpLoc.isShipToAddress())));
+    }
+    if (body.has(FIELD_INVOICE_TO_ADDRESS)) {
+      bpLoc.setInvoiceToAddress(boolField(body, FIELD_INVOICE_TO_ADDRESS,
+          Boolean.TRUE.equals(bpLoc.isInvoiceToAddress())));
+    }
+    if (body.has(FIELD_TAX_LOCATION)) {
+      bpLoc.setTaxLocation(boolField(body, FIELD_TAX_LOCATION,
+          Boolean.TRUE.equals(bpLoc.isTaxLocation())));
     }
   }
 
@@ -343,10 +684,17 @@ public class ContactsLocationAddressHandler implements NeoHandler {
       return null;
     }
     JSONObject locationJson = dataArr.getJSONObject(0);
-    String geoLocId = nullIfEmpty(locationJson.optString("locationAddress", null));
+    String geoLocId = nullIfEmpty(locationJson.optString(FIELD_LOCATION_ADDRESS, null));
     if (geoLocId == null) {
       return null;
     }
+
+    // ETP-5806 — the read path is gated for the same account as the write path, so a targeted
+    // account that can save the 3 fields can also read them back. Resolved here rather than in
+    // afterHandle(), and before the admin-mode block below on the same principle as
+    // SFWindowAccessMap: resolve the caller's account while the caller is still the context.
+    boolean structuredAddressEnabled =
+        StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
 
     OBContext.setAdminMode(true);
     try {
@@ -355,7 +703,7 @@ public class ContactsLocationAddressHandler implements NeoHandler {
       if (geoLoc == null) {
         return null;
       }
-      putGeoLocFields(locationJson, geoLoc);
+      putGeoLocFields(locationJson, geoLoc, structuredAddressEnabled);
       return NeoResponse.ok(ctx.getPreviousResult().getBody());
     } finally {
       OBContext.restorePreviousMode();
@@ -364,34 +712,38 @@ public class ContactsLocationAddressHandler implements NeoHandler {
 
   // ------------------------------------------------------------------ enrich GET list
 
-  private NeoResponse enrichListDisplayNames(NeoContext ctx) throws Exception {
+  // The address fields live in C_Location, so the default list of C_BPartner_Location returns none
+  // of them: every record gets the same fields a single read returns (ETP-6012), and a stale
+  // "Location" name is replaced with a computed one. One lookup per record, bounded by the page size.
+  private NeoResponse enrichList(NeoContext ctx) throws Exception {
     JSONArray dataArr = extractDataArray(ctx);
     if (dataArr == null) {
       return null;
     }
+
+    // ETP-5806: the structured fields follow the caller's account, as on a single read.
+    boolean structuredAddressEnabled =
+        StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail());
 
     OBContext.setAdminMode(true);
     try {
       boolean modified = false;
       for (int i = 0; i < dataArr.length(); i++) {
         JSONObject rec = dataArr.getJSONObject(i);
-        String name = rec.optString("name", "");
-        if (!"Location".equals(name) && !name.isEmpty()) {
-          continue;
-        }
         String bplId = nullIfEmpty(rec.optString("id", null));
-        if (bplId == null) {
-          continue;
-        }
-        org.openbravo.model.common.businesspartner.Location bpLoc =
-            OBDal.getInstance().get(org.openbravo.model.common.businesspartner.Location.class, bplId);
+        org.openbravo.model.common.businesspartner.Location bpLoc = bplId == null ? null
+            : OBDal.getInstance().get(org.openbravo.model.common.businesspartner.Location.class, bplId);
         if (bpLoc == null || bpLoc.getLocationAddress() == null) {
           continue;
         }
-        String computed = buildDisplayName(bpLoc.getLocationAddress());
-        if (computed != null && !computed.equals(name)) {
-          rec.put("name", computed);
-          modified = true;
+        putGeoLocFields(rec, bpLoc.getLocationAddress(), structuredAddressEnabled);
+        modified = true;
+        String name = rec.optString("name", "");
+        if ("Location".equals(name) || name.isEmpty()) {
+          String computed = buildDisplayName(bpLoc.getLocationAddress());
+          if (computed != null) {
+            rec.put("name", computed);
+          }
         }
       }
       return modified ? NeoResponse.ok(ctx.getPreviousResult().getBody()) : null;
@@ -400,7 +752,13 @@ public class ContactsLocationAddressHandler implements NeoHandler {
     }
   }
 
-  private static String buildDisplayName(org.openbravo.model.common.geography.Location geoLoc) {
+  // Package-visible (ETP-5806 CP-12c, QA finding): BpLocationHandler re-syncs the display name of
+  // every C_BPartner_Location linked to a C_Location it just edited, and must compute that name
+  // the exact same way this handler already does for its own create/update paths — see
+  // BpLocationHandler#syncLinkedContactNames. Reusing this method, rather than a third private
+  // copy, keeps "how a contact address's display name is computed" in one place; WarehouseLocationHandler
+  // keeps its own copy because a Warehouse's C_Location has no C_BPartner_Location to sync.
+  static String buildDisplayName(org.openbravo.model.common.geography.Location geoLoc) {
     String result = joinNonNull(nullIfEmpty(geoLoc.getCityName()), nullIfEmpty(geoLoc.getAddressLine1()));
     if (result != null) {
       return result;
@@ -440,19 +798,63 @@ public class ContactsLocationAddressHandler implements NeoHandler {
    * exactly the reuse mode, not an ambiguous request.
    */
   private static boolean hasRawAddressFields(JSONObject body) {
+    // ETP-5806 follow-up — the 3 structured fields are checked by EVERY spelling (readAlias),
+    // not just the published one: a reuse body that sends the raw column or DAL property
+    // spelling alongside `locationAddress` is exactly as ambiguous as one that sends the
+    // published spelling, and must be refused the same way.
     return nullIfEmpty(body.optString(FIELD_ADDRESS_LINE1, null)) != null
         || nullIfEmpty(body.optString(FIELD_ADDRESS_LINE2, null)) != null
         || nullIfEmpty(body.optString(FIELD_CITY_NAME, null)) != null
         || nullIfEmpty(body.optString(FIELD_POSTAL_CODE, null)) != null
         || nullIfEmpty(body.optString(FIELD_COUNTRY, null)) != null
         || nullIfEmpty(body.optString(FIELD_REGION, null)) != null
-        || nullIfEmpty(body.optString(FIELD_REGION_NAME, null)) != null;
+        || nullIfEmpty(body.optString(FIELD_REGION_NAME, null)) != null
+        || readAlias(body, KEYS_STREET_NAME) != null
+        || readAlias(body, KEYS_BUILDING_NUMBER) != null
+        || readAlias(body, KEYS_BUILDING_NAME) != null;
   }
 
   private static void applyGeoLocFields(JSONObject body,
-      org.openbravo.model.common.geography.Location geoLoc) throws Exception {
-    geoLoc.setAddressLine1(nullIfEmpty(body.optString(FIELD_ADDRESS_LINE1, null)));
-    geoLoc.setAddressLine2(nullIfEmpty(body.optString(FIELD_ADDRESS_LINE2, null)));
+      org.openbravo.model.common.geography.Location geoLoc, boolean structuredAddressEnabled)
+      throws Exception {
+    // ETP-5806 — `structured-address-for-sepa` backend-only flag (TTL 2026-11-15). While off, the 3
+    // structured fields are ignored entirely: never read off the body (so a stray value from a
+    // stale client is dropped, not persisted and not validated) and never written, so a record
+    // that already has structured data from before the flag was switched off keeps it untouched
+    // instead of being clobbered by this write's absence of the fields. Resolved per account in
+    // handle()'s create/update entry points and threaded here.
+    String streetName = structuredAddressEnabled ? readAlias(body, KEYS_STREET_NAME) : null;
+    // ETP-5806 follow-up — same "s/n" fallback applied during validation; persisting the raw
+    // (possibly blank) buildingNumber here would silently disagree with what was just validated.
+    String buildingNumber = structuredAddressEnabled
+        ? StructuredAddressComposer.effectiveBuildingNumber(streetName,
+            readAlias(body, KEYS_BUILDING_NUMBER))
+        : null;
+    String buildingName = structuredAddressEnabled ? readAlias(body, KEYS_BUILDING_NAME) : null;
+    if (structuredAddressEnabled) {
+      geoLoc.setOBSEPAStreetName(streetName);
+      geoLoc.setOBSEPABuildingNumber(buildingNumber);
+      geoLoc.setOBSEPABuildingName(buildingName);
+    }
+
+    // ETP-5806 — Address1/Address2 are no longer user-editable in the UI; they are computed here
+    // from the structured fields, replicating Classic's own rule: the lines are (re)computed only
+    // when a street is present (StringUtils.isNotBlank(data.strtNm) in LocationSEPA.getEditVariables),
+    // so a legacy address with no structured breakdown that is merely READ (never re-saved with a
+    // street) keeps its original free-text Address1/Address2 untouched. Once Street+Number become
+    // mandatory for every NEW save (rejectUnusableCreatePayload / the update check above), this
+    // branch is the one every fresh save actually takes; the raw addressLine1/addressLine2 the
+    // client may still send are deliberately ignored in that case — the composed value wins.
+    // With the flag off, `streetName` is always null here, so this always takes the legacy branch.
+    if (streetName != null) {
+      ComposedAddress composed =
+          StructuredAddressComposer.composeAddressLines(streetName, buildingNumber, buildingName);
+      geoLoc.setAddressLine1(composed.getAddress1());
+      geoLoc.setAddressLine2(composed.getAddress2());
+    } else {
+      geoLoc.setAddressLine1(nullIfEmpty(body.optString(FIELD_ADDRESS_LINE1, null)));
+      geoLoc.setAddressLine2(nullIfEmpty(body.optString(FIELD_ADDRESS_LINE2, null)));
+    }
     geoLoc.setCityName(nullIfEmpty(body.optString(FIELD_CITY_NAME, null)));
     geoLoc.setPostalCode(nullIfEmpty(body.optString(FIELD_POSTAL_CODE, null)));
 
@@ -573,7 +975,7 @@ public class ContactsLocationAddressHandler implements NeoHandler {
    * disagree with its siblings.
    */
   private static OBException regionFailure(String shown, String detail) {
-    return new OBException("The region \"" + shown + "\" " + detail);
+    return new InvalidAddressException("The region \"" + shown + "\" " + detail);
   }
 
   /**
@@ -672,7 +1074,8 @@ public class ContactsLocationAddressHandler implements NeoHandler {
   }
 
   private static void putGeoLocFields(JSONObject locationJson,
-      org.openbravo.model.common.geography.Location geoLoc) throws Exception {
+      org.openbravo.model.common.geography.Location geoLoc, boolean structuredAddressEnabled)
+      throws Exception {
     locationJson.put(FIELD_ADDRESS_LINE1, geoLoc.getAddressLine1() != null ? geoLoc.getAddressLine1() : JSONObject.NULL);
     locationJson.put(FIELD_ADDRESS_LINE2, geoLoc.getAddressLine2() != null ? geoLoc.getAddressLine2() : JSONObject.NULL);
     locationJson.put(FIELD_CITY_NAME,     geoLoc.getCityName()     != null ? geoLoc.getCityName()     : JSONObject.NULL);
@@ -689,9 +1092,13 @@ public class ContactsLocationAddressHandler implements NeoHandler {
       // Region is deliberately left on getName(): C_Region has no _Trl table, so there is
       // nothing to translate and the two calls would be equivalent.
       locationJson.put("country$_identifier",  geoLoc.getCountry().getIdentifier());
+      // ETP-6090: the ISO code a public API client sends on write, returned on read.
+      String isoCode = geoLoc.getCountry().getISOCountryCode();
+      locationJson.put(FIELD_COUNTRY_CODE,     isoCode != null ? isoCode : JSONObject.NULL);
     } else {
       locationJson.put(FIELD_COUNTRY,          JSONObject.NULL);
       locationJson.put("country$_identifier",  JSONObject.NULL);
+      locationJson.put(FIELD_COUNTRY_CODE,     JSONObject.NULL);
     }
     if (geoLoc.getRegion() != null) {
       locationJson.put(FIELD_REGION,           geoLoc.getRegion().getId());
@@ -707,17 +1114,37 @@ public class ContactsLocationAddressHandler implements NeoHandler {
     // was added to end.
     locationJson.put(FIELD_REGION_NAME,
         geoLoc.getRegionName() != null ? geoLoc.getRegionName() : JSONObject.NULL);
+
+    // ETP-5806 — structured SEPA address fields, so the modal can pre-populate Street/Number/
+    // Building Name and so an MCP read sees them too (same response shape on every channel).
+    // Gated behind `structured-address-for-sepa` (backend-only flag, TTL 2026-11-15): while off,
+    // the 3 keys are omitted from the response entirely — not nulled, not present-and-empty —
+    // matching the plan's "hide data, not just a UI entry point" requirement.
+    if (structuredAddressEnabled) {
+      putOrNull(locationJson, FIELD_STREET_NAME, geoLoc.getOBSEPAStreetName());
+      putOrNull(locationJson, FIELD_BUILDING_NUMBER, geoLoc.getOBSEPABuildingNumber());
+      putOrNull(locationJson, FIELD_BUILDING_NAME, geoLoc.getOBSEPABuildingName());
+    }
+  }
+
+  private static void putOrNull(JSONObject json, String key, String value) throws Exception {
+    json.put(key, value != null ? value : JSONObject.NULL);
   }
 
   private static JSONObject buildRecord(org.openbravo.model.common.businesspartner.Location bpLoc,
-      org.openbravo.model.common.geography.Location geoLoc) throws Exception {
+      org.openbravo.model.common.geography.Location geoLoc, boolean structuredAddressEnabled)
+      throws Exception {
     JSONObject locationJson = new JSONObject();
     locationJson.put("id",              bpLoc.getId());
-    locationJson.put("locationAddress", geoLoc.getId());
+    locationJson.put(FIELD_LOCATION_ADDRESS, geoLoc.getId());
     locationJson.put("name",            bpLoc.getName() != null ? bpLoc.getName() : JSONObject.NULL);
-    locationJson.put(FIELD_SHIP_TO_ADDRESS,    Boolean.TRUE.equals(bpLoc.isShipToAddress()) ? "Y" : "N");
-    locationJson.put(FIELD_INVOICE_TO_ADDRESS, Boolean.TRUE.equals(bpLoc.isInvoiceToAddress()) ? "Y" : "N");
-    putGeoLocFields(locationJson, geoLoc);
+    // JSON booleans, as a read through the default CRUD returns them (ETP-6012); the form accepts both.
+    locationJson.put(FIELD_SHIP_TO_ADDRESS,    Boolean.TRUE.equals(bpLoc.isShipToAddress()));
+    locationJson.put(FIELD_INVOICE_TO_ADDRESS, Boolean.TRUE.equals(bpLoc.isInvoiceToAddress()));
+    // The version token a GET returns, so a create or update response carries an ETag (ETP-6012).
+    String updated = NeoDateFormat.toAuditToken(bpLoc.getUpdated());
+    locationJson.put(FIELD_UPDATED, updated != null ? updated : JSONObject.NULL);
+    putGeoLocFields(locationJson, geoLoc, structuredAddressEnabled);
     return locationJson;
   }
 
@@ -890,14 +1317,61 @@ public class ContactsLocationAddressHandler implements NeoHandler {
     return (s == null || s.isEmpty() || "null".equals(s)) ? null : s;
   }
 
+  /**
+   * The key {@code body} actually carries for {@code alias}, matched exactly first and then
+   * ignoring case, or {@code null} when it carries neither. Mirrors
+   * {@code BpLocationHandler#matchingKey}.
+   *
+   * <p>Case-insensitively because AD column resolution is
+   * ({@code Entity#getPropertyByColumnName}), so a caller may legitimately send
+   * {@code em_obsepa_strtnm}. JSON itself is case-sensitive, so the caller's own spelling is what
+   * gets read — never a normalised one.
+   */
+  private static String matchingKey(JSONObject body, String alias) {
+    if (body.has(alias)) {
+      return alias;
+    }
+    // Jettison's keys() is a raw Iterator; read it as Object and convert, rather than casting to
+    // Iterator<String> and taking an unchecked warning for it.
+    Iterator<?> keys = body.keys();
+    while (keys.hasNext()) {
+      String key = String.valueOf(keys.next());
+      if (key.equalsIgnoreCase(alias)) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ETP-5806 follow-up — the resolved value of the first alias {@code body} carries, in
+   * {@code aliases}' own precedence order (so the published spelling wins when more than one
+   * spelling is present in the same body), or {@code null} when {@code body} carries none of
+   * them. See {@link #KEYS_STREET_NAME} for the full rationale.
+   *
+   * @param aliases every spelling of the field, in precedence order
+   */
+  private static String readAlias(JSONObject body, List<String> aliases) {
+    if (body == null) {
+      return null;
+    }
+    for (String alias : aliases) {
+      String present = matchingKey(body, alias);
+      if (present != null) {
+        // trimToNull, not nullIfEmpty: this is only ever called for streetName/buildingNumber/
+        // buildingName (see KEYS_STREET_NAME et al.), and a value of "   " is visually empty to
+        // whoever typed it — nullIfEmpty only rejects "". Left untrimmed, a value like " Main St"
+        // would pass both missingMandatoryFields and fieldsExceedingMaxLength with a leading
+        // space baked in, and reach OBSEPAStreetName/addressLine composition unchanged.
+        return StringUtils.trimToNull(nullIfEmpty(body.optString(present, null)));
+      }
+    }
+    return null;
+  }
+
   private static boolean boolField(JSONObject body, String key, boolean defaultVal) {
     if (!body.has(key)) return defaultVal;
     String v = body.optString(key, "");
     return "Y".equalsIgnoreCase(v) || "true".equalsIgnoreCase(v);
-  }
-
-  private static String str(JSONObject body, String key, String fallback) {
-    String v = nullIfEmpty(body.optString(key, null));
-    return v != null ? v : fallback;
   }
 }

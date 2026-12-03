@@ -31,6 +31,7 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import com.etendoerp.db.extended.data.VectorSource;
 import com.etendoerp.db.extended.data.VectorSearchTarget;
+import com.etendoerp.db.extended.data.VectorSourceColumn;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import org.openbravo.base.model.Entity;
@@ -260,34 +261,37 @@ public class NeoVectorSearchEndpoint {
    * @return the configured keys, possibly empty; {@code null} when the catalogue cannot be read
    */
   public static Optional<List<String>> configuredTargetKeys() {
-    // The admin-mode switch is INSIDE the try on purpose: it is itself a call that can fail (no
-    // live Hibernate session, as in tool generation outside a request), and when it did, the
-    // exception escaped this method, broke buildVectorSearchTool and took the whole MCP tool list
-    // down with it — the opposite of the graceful degradation the catch clause exists to provide.
+    // The admin-mode switch is itself a call that can fail (no live Hibernate session, as in tool
+    // generation outside a request). When its exception escaped this method, it broke
+    // buildVectorSearchTool and took the whole MCP tool list down with it, so it is caught too.
+    // setAdminMode pushes the mode BEFORE it can throw: the failure must pop it, or the mode leaks
+    // to the thread and is charged to whichever OBBaseTest the Gradle worker runs next.
     try {
       OBContext.setAdminMode(true);
-      try {
-        OBCriteria<VectorSearchTarget> criteria =
-            OBDal.getInstance().createCriteria(VectorSearchTarget.class);
-        criteria.add(Restrictions.eq(VectorSearchTarget.PROPERTY_ACTIVE, true));
-        criteria.addOrder(Order.asc(VectorSearchTarget.PROPERTY_SEARCHKEY));
-        List<String> keys = new ArrayList<>();
-        for (VectorSearchTarget target : criteria.list()) {
-          if (target.getSearchKey() != null) {
-            keys.add(target.getSearchKey());
-          }
+    } catch (RuntimeException e) {
+      OBContext.restorePreviousMode();
+      return Optional.empty();
+    }
+    try {
+      OBCriteria<VectorSearchTarget> criteria =
+          OBDal.getInstance().createCriteria(VectorSearchTarget.class);
+      criteria.add(Restrictions.eq(VectorSearchTarget.PROPERTY_ACTIVE, true));
+      criteria.addOrder(Order.asc(VectorSearchTarget.PROPERTY_SEARCHKEY));
+      List<String> keys = new ArrayList<>();
+      for (VectorSearchTarget target : criteria.list()) {
+        if (target.getSearchKey() != null) {
+          keys.add(target.getSearchKey());
         }
-        return Optional.of(keys);
-      } finally {
-        // Only reached when setAdminMode succeeded, so there is always a mode to restore.
-        OBContext.restorePreviousMode();
       }
+      return Optional.of(keys);
     } catch (Exception e) {
       // A catalogue that cannot be read must not turn every search into a 422, nor break tool
       // generation: fall back to the pre-IMP-41 behaviour, where the authorizer alone decides.
       // Optional.empty() is "could not be read" and is NOT the same as a readable-but-empty
       // catalogue, which is Optional.of(List.of()) — conflating the two is the defect IMP-41 fixed.
       return Optional.empty();
+    } finally {
+      OBContext.restorePreviousMode();
     }
   }
 
@@ -322,6 +326,54 @@ public class NeoVectorSearchEndpoint {
       }
     }
     return Optional.of(allowed);
+  }
+
+  /**
+   * The fields a target indexes as content, named as the MCP names them (DAL property names), in
+   * index order: what the text fallback of {@code etendo_vector_search} matches when semantic
+   * search cannot run (ETP-5848). Read in admin mode, like the catalogue; what the caller may read
+   * is decided by the list call that uses them.
+   *
+   * @param targetKey a configured target key
+   * @return the property names, empty when the target, its source or its columns cannot be read
+   */
+  public static List<String> targetTextProperties(String targetKey) {
+    List<String> properties = new ArrayList<>();
+    OBContext.setAdminMode(true);
+    try {
+      OBCriteria<VectorSearchTarget> targets =
+          OBDal.getInstance().createCriteria(VectorSearchTarget.class);
+      targets.add(Restrictions.eq(VectorSearchTarget.PROPERTY_SEARCHKEY, targetKey));
+      targets.add(Restrictions.eq(VectorSearchTarget.PROPERTY_ACTIVE, true));
+      targets.setMaxResults(1);
+      List<VectorSearchTarget> found = targets.list();
+      VectorSource source = found.isEmpty() ? null : found.get(0).getEtarcVectorSource();
+      if (source == null || source.getTable() == null) {
+        return properties;
+      }
+      Entity entity = ModelProvider.getInstance().getEntityByTableId(source.getTable().getId());
+      OBCriteria<VectorSourceColumn> columns =
+          OBDal.getInstance().createCriteria(VectorSourceColumn.class);
+      columns.add(Restrictions.eq(VectorSourceColumn.PROPERTY_ETARCVECTORSOURCE, source));
+      columns.add(Restrictions.eq(VectorSourceColumn.PROPERTY_ACTIVE, true));
+      columns.add(Restrictions.eq(VectorSourceColumn.PROPERTY_ISCONTENT, true));
+      columns.addOrder(Order.asc(VectorSourceColumn.PROPERTY_SEQNO));
+      for (VectorSourceColumn column : columns.list()) {
+        if (entity == null || column.getColumn() == null) {
+          continue;
+        }
+        org.openbravo.base.model.Property property =
+            entity.getPropertyByColumnName(column.getColumn().getDBColumnName());
+        if (property != null) {
+          properties.add(property.getName());
+        }
+      }
+      return properties;
+    } catch (Exception e) {
+      return properties;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
   }
 
   /** Supplies the configured target keys, so the unknown-vs-forbidden split is testable. */

@@ -30,9 +30,12 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.exception.OBException;
 
 import com.etendoerp.go.common.ConfigPropertyReader;
+import com.etendoerp.go.portal.PortalDocumentKind;
+import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.schemaforge.email.render.EmailContent;
 import com.etendoerp.go.schemaforge.email.render.EmailDates;
 import com.etendoerp.go.schemaforge.email.render.EmailEscape;
+import com.etendoerp.go.schemaforge.email.render.EmailFooter;
 import com.etendoerp.go.schemaforge.email.render.EmailLayout;
 import com.etendoerp.go.schemaforge.email.render.EmailMessages;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
@@ -104,6 +107,20 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   public static final String ENV_MAX_PER_DOMAIN = "ETGO_EMAIL_THROTTLE_MAX_PER_DOMAIN";
 
   private static final String DOCUMENT_RECORD_NOT_FOUND = "Email document record was not found";
+
+  /** {@code DocStatus} of a completed document: the only one most windows send (ETP-6013). */
+  protected static final String STATUS_COMPLETED = "CO";
+  /** {@code DocStatus} of a draft. */
+  protected static final String STATUS_DRAFT = "DR";
+  /** {@code AD_MESSAGE}: only completed documents can be emailed ({0} number, {1} status). */
+  public static final String MSG_ONLY_COMPLETED = "ETGO_EmailOnlyCompleted";
+  /** {@code AD_MESSAGE}: a draft cannot be emailed ({0} number, {1} status). */
+  public static final String MSG_NOT_FOR_DRAFT = "ETGO_EmailNotForDraft";
+  /**
+   * HTTP status of a send refused by the document's status: the request is fine, the document's
+   * state is what conflicts, as for the MCP's {@code no_pdf} answer.
+   */
+  public static final int STATUS_NOT_SENDABLE = 409;
   private static final String SPEC_ACCESS_DENIED = "Access denied to spec for current role";
   private static final String FIELD_SUBJECT = "subject";
   private static final String FIELD_BODY = "body";
@@ -139,7 +156,11 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     this.documentNumberAlias = StringUtils.trimToNull(documentNumberAlias);
     this.includeAmount = includeAmount;
     this.documentResolver = Objects.requireNonNull(documentResolver, "documentResolver");
-    this.specName = deriveSpecName(this.name);
+    // Inverts the frontend's `${windowName}-send` contract-name convention to recover the
+    // window (NEO spec) this contract serves; null when the name carries no suffix.
+    this.specName = this.name == null || !this.name.endsWith(CONTRACT_NAME_SUFFIX) ? null
+        : StringUtils.trimToNull(
+            this.name.substring(0, this.name.length() - CONTRACT_NAME_SUFFIX.length()));
   }
 
   /**
@@ -176,19 +197,6 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
           configured, defaultValue);
       return defaultValue;
     }
-  }
-
-  /**
-   * Inverts the frontend's {@code `${windowName}-send`} contract-name convention to recover the
-   * window (NEO spec) a contract serves.
-   *
-   * @param contractName contract name, may be {@code null}
-   * @return spec name without the {@code -send} suffix, or {@code null} when there is none
-   */
-  private static String deriveSpecName(String contractName) {
-    return contractName == null || !contractName.endsWith(CONTRACT_NAME_SUFFIX) ? null
-        : StringUtils.trimToNull(
-            contractName.substring(0, contractName.length() - CONTRACT_NAME_SUFFIX.length()));
   }
 
   @Override
@@ -246,9 +254,67 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     if (!canWriteSpec()) {
       return EmailAuthorizationResult.rejected(403, SPEC_ACCESS_DENIED);
     }
-    return resolveDocument(command).isPresent()
-        ? EmailAuthorizationResult.allowed()
-        : EmailAuthorizationResult.rejected(404, DOCUMENT_RECORD_NOT_FOUND);
+    Optional<EmailDocumentRecord> document = resolveDocument(command);
+    if (!document.isPresent()) {
+      return EmailAuthorizationResult.rejected(404, DOCUMENT_RECORD_NOT_FOUND);
+    }
+    // ETP-6013 — the status rule lives here, on the one path every channel goes through (the SPA's
+    // REST send and the MCP tool), not only in the UI that hides the button. A document completed,
+    // printed and then reactivated still has its old PDF: the status decides, not the PDF.
+    Optional<String> refusal = statusRefusal(document.get(), EmailContractCommandSupport.text(
+        command, EmailContractCommandSupport.FIELD_LANGUAGE));
+    return refusal.isPresent()
+        ? EmailAuthorizationResult.rejected(STATUS_NOT_SENDABLE, refusal.get())
+        : EmailAuthorizationResult.allowed();
+  }
+
+  /**
+   * Why this document cannot be emailed in its current status, if it cannot (ETP-6013).
+   *
+   * <p>A caller that answers before sending — the MCP preview — asks here, so it refuses with the
+   * same rule and the same words as {@link #authorize}. Empty when the document is sendable, when
+   * its resolver reports no status, and when it cannot be resolved (that is a 404, answered by the
+   * caller's own lookup).</p>
+   *
+   * @param recordId the document id
+   * @param language the language of the message, such as {@code es_ES}; blank falls back to the
+   *                 request language
+   * @return the translated refusal, or empty
+   */
+  public Optional<String> statusRefusal(String recordId, String language) {
+    Optional<EmailDocumentRecord> document = documentResolver.resolve(recordId);
+    return document.isPresent() ? statusRefusal(document.get(), language) : Optional.empty();
+  }
+
+  private Optional<String> statusRefusal(EmailDocumentRecord document, String requestedLanguage) {
+    return DocumentSendStatusGate.refusal(document, requestedLanguage, this::isSendableStatus,
+        unsendableStatusMessageKey());
+  }
+
+  /**
+   * Per-contract declaration of the statuses a document can be emailed in (ETP-6013).
+   *
+   * <p>Mirrors what the application offers: the document windows show "Enviar" only on a completed
+   * document ({@code isCompleted}, {@code documentStatus === 'CO'}), so that is the default. A
+   * contract whose window offers it in other statuses overrides this (the sales quotation: any status
+   * but draft).</p>
+   *
+   * @param documentStatus the document's {@code DocStatus} code, never {@code null}
+   * @return {@code true} when the document can be emailed in that status
+   */
+  protected boolean isSendableStatus(String documentStatus) {
+    return STATUS_COMPLETED.equals(documentStatus);
+  }
+
+  /**
+   * Per-contract declaration of the {@code AD_MESSAGE} that refuses a send by status, with
+   * {@code {0}} the document number and {@code {1}} the status name. Overridden together with
+   * {@link #isSendableStatus} so the sentence describes the rule the contract declares.
+   *
+   * @return the message key
+   */
+  protected String unsendableStatusMessageKey() {
+    return MSG_ONLY_COMPLETED;
   }
 
   /**
@@ -281,6 +347,38 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    */
   protected int maxRecipientsTotal() {
     return 10;
+  }
+
+  /**
+   * The subject and message the send modal prefills for a document, composed from this contract's
+   * own catalog (ETP-5715).
+   *
+   * <p>The modal composes the same two texts client-side and posts them back as
+   * {@code messageEdits}; {@code defaultCopyInSync.test.js} keeps both ends saying the same thing.
+   * A caller that cannot render the modal (the MCP) asks here instead, so it never keeps a third
+   * copy. The message is the greeting, a blank line and the body sentence, as plain text with
+   * {@code **bold**} markers: it travels as {@code messageEdits}, which escapes it and renders the
+   * markers, so nothing in it is HTML.</p>
+   *
+   * @param recordId the document id
+   * @param language the language of the copy, such as {@code es_ES}; blank falls back to Spanish
+   * @return the defaults, or empty when the document cannot be resolved
+   */
+  public Optional<EmailSendDefaults> sendDefaults(String recordId, String language) {
+    return documentResolver.resolve(recordId).map(document -> new EmailSendDefaults(
+        buildSubject(document, language), buildDefaultMessage(document, language),
+        EmailContractCommandSupport.isValidEmail(document.getRecipientEmail())
+            ? document.getRecipientEmail().trim() : null,
+        maxRecipientsTotal()));
+  }
+
+  private String buildDefaultMessage(EmailDocumentRecord document, String language) {
+    String body = EmailMessages.get(DocumentSendCopy.bodyKey(name, language), language,
+        documentTypeLabel(document, language),
+        document.getDocumentNumber());
+    String recipientName = StringUtils.trimToNull(document.getRecipientName());
+    return recipientName == null ? body
+        : EmailMessages.get("document.greeting", language, recipientName) + "\n\n" + body;
   }
 
   @Override
@@ -377,14 +475,25 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
       // who sent it. Derived from the session, never from the command body.
       String replyTo = EmailSenderIdentity.resolveReplyTo();
       // Resolved here, at the top of the send, rather than deep inside buildContent: a subclass's
-      // hook may consult feature gates and hit the database (see SalesInvoiceSendEmailContract),
-      // and that belongs where the command is still in scope and the decision is readable.
+      // hook may consult feature gates and hit the database, and that belongs where the command is
+      // still in scope and the decision is readable.
       Optional<String> extraParagraphHtml =
           resolveAdditionalParagraphHtml(command, document.get(), language);
+      // ETP-6209 — the customer portal link, for a contract that declared a portal document kind.
+      // Minted pending: it becomes usable only in onDelivered, i.e. only if this email leaves.
+      Optional<PortalLinkService.MintedLink> portalLink = DocumentSendPortalLink.mint(
+          portalLinkService(), portalDocumentKind().orElse(null), document.get().getRecordId(),
+          recipients, language, name);
+      // ETP-6209 Part B — with a portal link the portal is the email's one call to action and the
+      // download button goes: the portal shows the same printable. Branches only on whether a link
+      // was minted, never on which contract this is; with no link the email is unchanged.
       return EmailContractResolution.ready(new EmailProviderRequest(recipients, CONTENT_TEMPLATE,
-          buildTemplateData(document.get(), downloadLink.get(), language, messageEdits, replyTo,
-              extraParagraphHtml),
-          replyTo));
+          buildTemplateData(document.get(), downloadLink.get(),
+              DocumentSendPortalLink.callToAction(portalLink.orElse(null), downloadLink.get(),
+                  language),
+              language, messageEdits, replyTo, extraParagraphHtml),
+          replyTo).withSendCorrelationId(portalLink.map(PortalLinkService.MintedLink::getId)
+              .orElse(null)));
     } catch (JSONException e) {
       throw new OBException("Could not build document email payload for " + name, e);
     }
@@ -397,13 +506,14 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
         EmailContractCommandSupport.FIELD_RECORD_ID);
     Optional<EmailDocumentRecord> document = resolveDocument(command);
     String tenantId = document.map(EmailDocumentRecord::getClientId).orElse(null);
-    String documentRecordId = resolveEffectiveRecordId(document.orElse(null), recordId);
+    String documentRecordId = EmailContractCommandSupport.firstNonBlank(
+        document.map(EmailDocumentRecord::getRecordId).orElse(null), recordId);
     EmailRecipientSet finalRecipients = recipient.getRecipientSet() != null
         ? recipient.getRecipientSet()
         : providerRequest.getRecipients();
     return EmailDeliveryPolicy.serverDerived(
         resolveSendIdempotencyKey(tenantId, documentRecordId, finalRecipients,
-            messageEditsQuietly(command)),
+            EmailMessageEdits.fromBodyQuietly(command == null ? null : command.getBody())),
         java.util.Arrays.asList(
             EmailThrottleRule.perTenant(maxAttempts(PROP_MAX_PER_TENANT, ENV_MAX_PER_TENANT,
                 DEFAULT_MAX_PER_TENANT), THROTTLE_WINDOW_SECONDS),
@@ -424,9 +534,9 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    *
    * <p><b>Empty by default, and that default is the guarantee.</b> Every contract that does not
    * override this produces a byte-identical email to the one it produced before the hook existed —
-   * not because the caller is careful, but because there is nothing to append. The one override
-   * today is {@code SalesInvoiceSendEmailContract}, for the Business Partner portal link
-   * (ETP-5267), and it answers empty unless both of that feature's gates are open.
+   * not because the caller is careful, but because there is nothing to append. No contract
+   * overrides it today: the customer portal link, its first user (ETP-5267), moved to
+   * {@link #portalDocumentKind()} in ETP-6209.
    *
    * <p>Rendered between the body copy and the summary block (see {@link #buildContent}). It is
    * <em>not</em> a second call to action: {@link EmailContent} carries one button, which belongs to
@@ -442,8 +552,84 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     return Optional.empty();
   }
 
+  /**
+   * Per-contract declaration: the kind of sales document this contract sends, when its email
+   * should carry a customer portal link (ETP-6209).
+   *
+   * <p><b>Empty by default, and that default is the guarantee</b> that no other contract's email
+   * changes and no link row is ever minted for it. The four sales contracts (quotation, order,
+   * goods shipment, invoice — credit notes travel through the invoice one) override it. This base
+   * class only asks whether a kind was declared; it never names a window, a table or a contract,
+   * so the shared send path stays free of entity identity. Whether the link actually goes out is
+   * still the {@code bp-portal-link} flag's decision, evaluated inside
+   * {@link PortalLinkService#mintForSend} for the sending account.
+   *
+   * @return the declared kind, or empty for a contract whose email carries no portal link
+   */
+  protected Optional<PortalDocumentKind> portalDocumentKind() {
+    return Optional.empty();
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>For a contract that declares a portal document kind: {@code portalLink} says whether the
+   * email that left carried the customer portal link (one was minted for this send) or, as without
+   * a link, the PDF download link (ETP-6209: the MCP reports what was actually sent, never what the
+   * flag would suggest — minting can still return nothing, e.g. with no app base URL).</p>
+   */
+  @Override
+  public JSONObject deliveredFacts(EmailSendContext context) {
+    if (!portalDocumentKind().isPresent() || context == null) {
+      return null;
+    }
+    try {
+      return new JSONObject().put(DocumentSendPortalLink.FACT_PORTAL_LINK,
+          context.getProviderRequest() != null
+              && context.getProviderRequest().getSendCorrelationId() != null);
+    } catch (JSONException e) {
+      return null;
+    }
+  }
+
+  /**
+   * The portal link service this contract mints and confirms links with. Overridable so a unit
+   * test can exercise the send without the DAL.
+   *
+   * @return the service
+   */
+  protected PortalLinkService portalLinkService() {
+    return PortalLinkServiceHolder.INSTANCE;
+  }
+
+  /** Lazy holder: a contract never sending a portal link never builds the service. */
+  private static final class PortalLinkServiceHolder {
+    private static final PortalLinkService INSTANCE = new PortalLinkService();
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Confirms the portal link this email carried (ETP-6209): only now, with the email gone, does
+   * the link start its lifetime. A send that was throttled, refused as duplicate or failed never
+   * reaches here, so its link stays pending and never works.</p>
+   */
+  @Override
+  public void onDelivered(EmailSendContext context, String sendLogId) {
+    String linkId = context == null || context.getProviderRequest() == null ? null
+        : context.getProviderRequest().getSendCorrelationId();
+    if (linkId == null || !portalDocumentKind().isPresent()) {
+      return;
+    }
+    EmailRecipientSet recipients = context.getRecipientSet();
+    portalLinkService().confirm(linkId, sendLogId,
+        recipients == null ? 0 : recipients.totalCount());
+  }
+
+  // Private composition step; grouping these into a holder would only move the list elsewhere.
+  @SuppressWarnings("java:S107")
   private JSONObject buildTemplateData(EmailDocumentRecord document, String downloadLink,
-      String language, Optional<EmailMessageEdits> messageEdits, String replyTo,
+      DocumentSendPortalLink.CallToAction cta, String language, Optional<EmailMessageEdits> messageEdits, String replyTo,
       Optional<String> extraParagraphHtml)
       throws JSONException {
     JSONObject data = new JSONObject();
@@ -460,7 +646,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     }
     data.put("download_link", downloadLink);
     data.put(FIELD_SUBJECT, resolveSubject(document, language, messageEdits));
-    data.put(FIELD_BODY, EmailLayout.render(buildContent(document, downloadLink, language,
+    data.put(FIELD_BODY, EmailLayout.render(buildContent(document, cta, language,
         messageEdits, replyTo, extraParagraphHtml)));
     return data;
   }
@@ -468,15 +654,24 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
   /**
    * Composes the document email from shared layout blocks.
    *
-   * <p>An operator-authored message replaces only the introductory paragraph. The download button
+   * <p>An operator-authored message replaces only the introductory paragraph. The call to action
    * and its link fallback are always appended after it, because the whole point of the email is
    * the document and an operator rewriting the greeting must not be able to remove it (ETP-4717,
-   * reopened).</p>
+   * reopened). The button is the download link, or the customer portal when the email carries a
+   * portal link (ETP-6209 Part B).</p>
    */
-  private EmailContent buildContent(EmailDocumentRecord document, String downloadLink,
+  private EmailContent buildContent(EmailDocumentRecord document, DocumentSendPortalLink.CallToAction cta,
       String language, Optional<EmailMessageEdits> messageEdits, String replyTo,
       Optional<String> extraParagraphHtml) {
-    EmailContent.Builder content = EmailContent.builder();
+    // ETP-6209 QA CP-48 — an email that carries a portal link uses the card design of the portal
+    // decision confirmations (logo, card with the document's data, the portal button, the footer).
+    // Branches only on whether a link was minted, never on which contract this is; without a link
+    // the letter below is unchanged.
+    PortalLinkService.MintedLink portalLink = cta.getPortalLink();
+    EmailContent.Builder content = portalLink == null ? EmailContent.builder()
+        : DocumentSendPortalLink.cardBuilder(portalLink, EmailMessages.get("document.card.title",
+            language, documentTypeLabel(document, language), document.getDocumentNumber()),
+            language);
     // toHtmlBody() has already escaped the operator's text and turned newlines into <br>.
     String override = messageEdits.map(EmailMessageEdits::toHtmlBody).orElse(null);
     if (override != null) {
@@ -493,15 +688,21 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
         content.greetingHtml(EmailEscape.applyBold(EmailMessages.get("document.greeting", language,
             EmailEscape.escapeHtml(recipientName))));
       }
-      content.paragraphHtml(EmailEscape.applyBold(EmailMessages.get("document.body", language,
-          EmailEscape.escapeHtml(documentTypeLabel(language)),
+      content.paragraphHtml(EmailEscape.applyBold(EmailMessages.get(
+          DocumentSendCopy.bodyKey(name, language), language,
+          EmailEscape.escapeHtml(documentTypeLabel(document, language)),
           EmailEscape.escapeHtml(document.getDocumentNumber()))));
     }
     // After the body, before the summary block: the extra copy is context about the document, so it
     // reads with the sentence above it rather than after the facts table.
     extraParagraphHtml.ifPresent(content::paragraphHtml);
-    appendDetails(content, document, language);
-    content.cta(EmailMessages.get("document.cta", language), downloadLink)
+    if (portalLink == null) {
+      appendDetails(content, document, language);
+    } else {
+      DocumentSendPortalLink.appendCardSummary(content, portalLink, document, language);
+      content.ctaNote(DocumentSendPortalLink.ctaNote(portalLink, language));
+    }
+    content.cta(cta.getLabel(), cta.getUrl())
         .linkFallbackText(EmailMessages.get("link.fallback", language));
     // A document email is the one place where answering reaches a person, so it closes by saying
     // so instead of with the generic team signature. Only when there is genuinely an address to
@@ -511,6 +712,12 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
       content.note(EmailMessages.get("document.replyNote", language));
     } else {
       content.signature(EmailMessages.get("signature", language));
+    }
+    // ETP-6209 — the «Creado con etendo.ai» footer goes only on an email that reaches the customer
+    // through the portal. No portal link (flag off, or a contract with no portal kind): no footer,
+    // so those emails are byte-identical to before.
+    if (cta.isPortal()) {
+      content.footer(EmailFooter.etendo(EmailFooter.Piece.DOCUMENT_SEND, language));
     }
     return content.build();
   }
@@ -532,7 +739,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     if (details.isEmpty()) {
       return;
     }
-    content.detail(documentTypeLabel(language), document.getDocumentNumber());
+    content.detail(documentTypeLabel(document, language), document.getDocumentNumber());
     for (EmailDocumentDetail detail : details) {
       content.detail(EmailMessages.get(detail.getLabelKey(), language),
           detail.isDate() ? EmailDates.format(detail.getDate(), language) : detail.getText());
@@ -553,10 +760,22 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    * the send modal displays and the subject actually delivered came to disagree under
    * {@code en_US}.</p>
    *
+   * <p>A document whose resolver reports a type variant reads {@code <contract>.documentType.
+   * <variant>} first (a credit note sent through the sales invoice contract is a "Factura
+   * rectificativa", ETP-6209 QA): declared by the resolver and the catalog, never branched on
+   * here.</p>
+   *
+   * @param document the resolved document, for its type variant; may be {@code null}
    * @param language the recipient language
    * @return the localized document type label
    */
-  protected String documentTypeLabel(String language) {
+  protected String documentTypeLabel(EmailDocumentRecord document, String language) {
+    String variant = document == null ? null : document.getDocumentTypeVariant();
+    String own = variant == null ? null
+        : EmailMessages.getOptional(name + ".documentType." + variant, language);
+    if (own != null) {
+      return own;
+    }
     // Falls back to the type the contract was constructed with rather than emitting the raw key:
     // a contract added without its catalog entry would otherwise put "foo-send.documentType" in
     // the subject line of a customer's email.
@@ -570,7 +789,7 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
    * subject back as the override, so the two must agree.
    */
   private String buildSubject(EmailDocumentRecord document, String language) {
-    String label = documentTypeLabel(language);
+    String label = documentTypeLabel(document, language);
     String recipientName = StringUtils.trimToNull(document.getRecipientName());
     return recipientName == null
         ? EmailMessages.get("document.subject", language, label, document.getDocumentNumber())
@@ -587,15 +806,18 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     }
     String recordId = EmailContractCommandSupport.text(command,
         EmailContractCommandSupport.FIELD_RECORD_ID);
-    String documentRecordId = resolveEffectiveRecordId(document, recordId);
-    // The download-link token key stays stable per record so re-sends with edited recipients do
-    // not mint new tokens; it must not depend on the recipient-set hash.
+    String documentRecordId = EmailContractCommandSupport.firstNonBlank(
+        document == null ? null : document.getRecordId(), recordId);
+    // The download-link key is per record, not per send: it never depends on the recipient-set
+    // hash, so every link minted for one document carries the same key. Each send attempt still
+    // mints a new share link (ETP-5035), also one that ends up not sent (duplicate, throttled,
+    // suppressed); the link a recipient got is the download_link of its send log row.
     String downloadTokenKey = EmailContractCommandSupport.idempotencyKey(name,
         document.getClientId(), documentRecordId);
     if (StringUtils.isAnyBlank(documentRecordId, document.getClientId(), downloadTokenKey)) {
       return Optional.empty();
     }
-    return DocumentDownloadTokenService.createDownloadLink(name, inferSpecName(), documentRecordId,
+    return DocumentDownloadTokenService.createDownloadLink(name, StringUtils.removeEnd(name, CONTRACT_NAME_SUFFIX), documentRecordId,
         document.getClientId(), downloadTokenKey);
   }
 
@@ -615,28 +837,6 @@ public class DefaultDocumentSendEmailContract implements EmailContract {
     String key = name + ":" + normalizedTenant + ":" + recordId + ":send:"
         + EmailContractCommandSupport.VERSION + ":" + finalRecipients.recipientSetHash();
     return messageEdits.isPresent() ? key + ":" + messageEdits.get().contentHash() : key;
-  }
-
-  /**
-   * Re-reads {@code messageEdits} for delivery-policy purposes. {@link #resolve} already rejected
-   * malformed payloads with a 400, so a parse failure here cannot reach a real send and degrades to
-   * "no edits".
-   */
-  private Optional<EmailMessageEdits> messageEditsQuietly(EmailContractCommand command) {
-    try {
-      return EmailMessageEdits.fromBody(command == null ? null : command.getBody());
-    } catch (EmailMessageEdits.InvalidMessageEditsException e) {
-      return Optional.empty();
-    }
-  }
-
-  private String resolveEffectiveRecordId(EmailDocumentRecord document, String fallbackRecordId) {
-    return EmailContractCommandSupport.firstNonBlank(
-        document == null ? null : document.getRecordId(), fallbackRecordId);
-  }
-
-  private String inferSpecName() {
-    return StringUtils.removeEnd(name, "-send");
   }
 
   private Optional<EmailDocumentRecord> resolveDocument(EmailContractCommand command) {

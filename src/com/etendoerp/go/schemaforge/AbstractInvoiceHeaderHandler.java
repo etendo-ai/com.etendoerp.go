@@ -22,11 +22,10 @@ import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.util.ArrayList;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
@@ -36,17 +35,19 @@ import org.codehaus.jettison.json.JSONArray;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONObject;
-import org.hibernate.criterion.Restrictions;
-import org.openbravo.base.provider.OBProvider;
+import org.openbravo.base.model.ModelProvider;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
+import org.openbravo.model.common.businesspartner.Location;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
-import org.openbravo.model.common.invoice.ReversedInvoice;
 import org.openbravo.module.sii.data.AEATSIIConfig;
 import org.openbravo.module.sii.utils.SIIUtils;
+
+import com.etendoerp.go.schemaforge.handlers.DocumentPostingService;
+import com.etendoerp.go.schemaforge.handlers.ReactivationUnpost;
 
 /**
  * Abstract base class for AP and AR invoice header handlers.
@@ -77,11 +78,23 @@ public abstract class AbstractInvoiceHeaderHandler {
   // linked back to MORE THAN ONE source invoice (importing from source invoice A, then later
   // from source invoice B, must keep BOTH links). FIELD_ORIGIN_INVOICE is kept as a
   // backward-compatible single-id alias (accepted on input, folded into the id set; emitted on
-  // output as the first linked origin) — see captureOriginInvoice/persistOriginInvoice/
-  // enrichOriginInvoice below.
+  // output as the first linked origin) — see InvoiceRectificationLinkSupport's
+  // captureOriginInvoice/persistOriginInvoice/enrichOriginInvoice (java:S1448, ETP-5745).
   protected static final String FIELD_ORIGIN_INVOICES      = "originInvoices";
+  /**
+   * The reverse of {@link #FIELD_ORIGIN_INVOICES}: the rectificativa(s) that rectify THIS
+   * invoice (ETP-5745 CP-12). {@code C_Invoice_Reverse} is read in the opposite direction here
+   * ({@code reversed_c_invoice_id = invoiceId}, same join {@link InvoiceReactivationGuard} uses
+   * for its own guard query) — without it, the "Rectificaciones" tab and the "Documentos
+   * relacionados" card had no way to show, from the ORIGINAL invoice, which document(s) rectify
+   * it: {@code InvoiceRectificationLinkSupport#enrichOriginInvoice} only ever answers "what does
+   * THIS invoice rectify".
+   */
+  protected static final String FIELD_RECTIFYING_INVOICES  = "rectifyingInvoices";
   protected static final String FIELD_TRANSACTION_DOCUMENT = "transactionDocument";
   private static final String FIELD_CURRENCY = "currency";
+  /** {@code C_BPartner_Location_ID}: the invoicing address. */
+  static final String FIELD_PARTNER_ADDRESS = "partnerAddress";
   // Package-private: also used by InvoiceCalloutHelper (S1448 extraction)
   static final String FIELD_VALUE = "value";
   private static final String FIELD_PROCESSED = "processed";
@@ -93,16 +106,6 @@ public abstract class AbstractInvoiceHeaderHandler {
   static final String FIELD_ETVFAC_INV_TYPE = "etvfacInvType";
   protected static final String FIELD_GRAND_TOTAL_AMOUNT = "grandTotalAmount";
   protected static final String FIELD_OUTSTANDING_AMOUNT = "outstandingAmount";
-
-  // ETP-4737: captured by captureOriginInvoice() (called from each subclass's handle(), the
-  // pre-hook) and consumed by persistOriginInvoice() (called from afterHandle(), the post-hook)
-  // — see the capture-site comment on captureOriginInvoice for why this can't just be re-read
-  // from context.getRequestBody() in afterHandle(). Concrete subclasses are @Named-only CDI
-  // beans, defaulting to @Dependent scope, and NeoServletSupport#handleWithHooks calls handle()
-  // then afterHandle() on the SAME handler instance for a given request, so a plain instance
-  // field on this shared base class safely carries state between them.
-  private List<String> pendingOriginInvoiceIds;
-  private boolean originInvoiceCaptured;
 
   // ETP-4783: SII authorization number — same capture/persist pattern as originInvoice.
   // captureAndValidateSiiAuthorization() (called from handle()) validates the SII config and
@@ -182,6 +185,14 @@ public abstract class AbstractInvoiceHeaderHandler {
    * {@code followUp.annotate(dataArr)} on GET.
    */
   protected final FollowUpSupport followUp = new FollowUpSupport(this::followUpFlows);
+
+  /**
+   * The {@code C_Invoice_Reverse} origin/rectifying-invoice relationship (capture, persist, GET
+   * enrichment) — extracted out of this class into its own collaborator (java:S1448, ETP-5745),
+   * exactly like {@link #followUp}. One instance per handler; see
+   * {@link InvoiceRectificationLinkSupport} for the capture/persist state-carrying rationale.
+   */
+  protected final InvoiceRectificationLinkSupport rectificationLinks = new InvoiceRectificationLinkSupport();
 
   /**
    * The keys this header adds to every GET record that are not spec fields: the follow-up
@@ -328,162 +339,11 @@ public abstract class AbstractInvoiceHeaderHandler {
   }
 
   // ---------------------------------------------------------------------------
-  // Origin invoice persistence
+  // Origin invoice persistence — moved to InvoiceRectificationLinkSupport (java:S1448,
+  // ETP-5745): captureOriginInvoice, persistOriginInvoice and their private helpers now live
+  // on the rectificationLinks collaborator field above. Call them as
+  // rectificationLinks.captureOriginInvoice(context) / rectificationLinks.persistOriginInvoice(context).
   // ---------------------------------------------------------------------------
-
-  /**
-   * Captures and strips {@code originInvoice}/{@code originInvoices} from the raw request body
-   * BEFORE the generic field filter runs, so {@link #persistOriginInvoice} can still use them
-   * later in {@code afterHandle()}. Must be called from each subclass's {@code handle()} (the
-   * pre-hook), e.g. alongside the existing {@code NeoHandlerUtils.mirrorAccountingDateOnCreate(...)}
-   * call.
-   *
-   * <p>Neither field is a decisions.json/contract field, so
-   * {@code NeoFieldFilter#filterCreateRequest}/{@code filterWriteRequest} would otherwise
-   * silently drop them before {@code afterHandle()} got a chance to read them back from
-   * {@code context.getRequestBody()} — the link was never actually persisted (confirmed via an
-   * empty {@code C_Invoice_Reverse} table) despite {@code persistOriginInvoice} looking correct
-   * in isolation. Same reasoning as the {@code parentId} carve-out at the top of
-   * {@code NeoCrudHandler#executePostCreate}.
-   *
-   * <p>ETP-4919: {@code originInvoices} (a JSON array of invoice ids) is the current shape sent
-   * by the "Import from Source Invoice" popup — a rectificativa can be linked to more than one
-   * source invoice across separate import runs. {@code originInvoice} (a single id) is kept as a
-   * backward-compatible alias: if present, its id is folded into the same captured set. Both
-   * keys may be present at once; ids are de-duplicated.
-   *
-   * @param context
-   *     the current request context
-   */
-  protected void captureOriginInvoice(NeoContext context) {
-    if (!NeoHandlerUtils.isWriteMethod(context.getHttpMethod())) {
-      return;
-    }
-    JSONObject body = context.getRequestBody();
-    if (body == null) {
-      return;
-    }
-    List<String> ids = new ArrayList<>();
-    boolean captured = collectOriginInvoiceIds(body, ids);
-
-    if (captured) {
-      pendingOriginInvoiceIds = ids;
-      originInvoiceCaptured = true;
-    }
-  }
-
-  /**
-   * Reads {@code originInvoices} (array) and/or the legacy singular {@code originInvoice} from
-   * {@code body} into {@code ids} (de-duplicated), removing both keys from {@code body} so the
-   * generic field filter never sees them (see {@link #captureOriginInvoice} javadoc for why).
-   *
-   * @return {@code true} if either key was present in {@code body}
-   */
-  private boolean collectOriginInvoiceIds(JSONObject body, List<String> ids) {
-    boolean captured = false;
-
-    if (body.has(FIELD_ORIGIN_INVOICES)) {
-      captured = true;
-      try {
-        JSONArray arr = body.getJSONArray(FIELD_ORIGIN_INVOICES);
-        for (int i = 0; i < arr.length(); i++) {
-          String id = arr.optString(i, null);
-          if (StringUtils.isNotBlank(id) && !ids.contains(id)) {
-            ids.add(id);
-          }
-        }
-      } catch (Exception e) {
-        log.warn("Could not parse {} array: {}", FIELD_ORIGIN_INVOICES, e.getMessage());
-      }
-      body.remove(FIELD_ORIGIN_INVOICES);
-    }
-
-    if (body.has(FIELD_ORIGIN_INVOICE)) {
-      captured = true;
-      String legacyId = body.optString(FIELD_ORIGIN_INVOICE, null);
-      if (StringUtils.isNotBlank(legacyId) && !ids.contains(legacyId)) {
-        ids.add(legacyId);
-      }
-      body.remove(FIELD_ORIGIN_INVOICE);
-    }
-
-    return captured;
-  }
-
-  /**
-   * Persists the origin-invoice relationship(s) to {@code C_Invoice_Reverse} after a POST or
-   * PUT/PATCH, using the ids {@link #captureOriginInvoice} captured from the raw request body
-   * before the generic field filter stripped them.
-   *
-   * <p>ETP-4919 fix: this NEVER deletes existing links to OTHER origin invoices from prior
-   * import runs — the old delete-then-single-create behavior is exactly why importing from a
-   * second source invoice silently dropped the first link. It only creates a link per captured
-   * id, and only if that exact (invoice, origin) pair doesn't already exist — so re-importing
-   * from the same source invoice twice never produces duplicate rows. When the captured id set
-   * is empty (field absent, or present but blank), this is a no-op: there is no supported way to
-   * unlink an origin invoice through this endpoint.
-   *
-   * @param context
-   *     the current request context
-   */
-  protected void persistOriginInvoice(NeoContext context) {
-    try {
-      if (!originInvoiceCaptured) {
-        return;
-      }
-      List<String> originInvoiceIds = pendingOriginInvoiceIds;
-      if (originInvoiceIds == null || originInvoiceIds.isEmpty()) {
-        return;
-      }
-
-      String invoiceId = InvoiceCalloutHelper.resolveInvoiceIdFromContext(context);
-      if (StringUtils.isBlank(invoiceId)) {
-        return;
-      }
-
-      OBContext.setAdminMode(true);
-      try {
-        for (String originInvoiceId : originInvoiceIds) {
-          createReverseLinkIfMissing(invoiceId, originInvoiceId);
-        }
-        OBDal.getInstance().flush();
-      } finally {
-        OBContext.restorePreviousMode();
-      }
-    } catch (Exception e) {
-      log.warn("Could not persist origin invoice: {}", e.getMessage());
-    }
-  }
-
-  /**
-   * Creates a {@code C_Invoice_Reverse} link from {@code invoiceId} to {@code originInvoiceId}
-   * unless one already exists — the dedupe check that replaces the old unconditional
-   * delete-then-create (ETP-4919), so importing from the same source invoice twice never
-   * produces duplicate rows, and importing from a NEW source invoice never removes the link to a
-   * previously-imported one.
-   */
-  private void createReverseLinkIfMissing(String invoiceId, String originInvoiceId) {
-    Invoice invoice = OBDal.getInstance().get(Invoice.class, invoiceId);
-    Invoice origin = OBDal.getInstance().get(Invoice.class, originInvoiceId);
-    if (invoice == null || origin == null) {
-      log.warn("Cannot create reverse link: invoice={} origin={}", invoiceId, originInvoiceId);
-      return;
-    }
-    List<ReversedInvoice> existing = OBDal.getInstance()
-        .createCriteria(ReversedInvoice.class)
-        .add(Restrictions.eq(ReversedInvoice.PROPERTY_INVOICE, invoice))
-        .add(Restrictions.eq(ReversedInvoice.PROPERTY_REVERSEDINVOICE, origin))
-        .list();
-    if (!existing.isEmpty()) {
-      return;
-    }
-    ReversedInvoice link = OBProvider.getInstance().get(ReversedInvoice.class);
-    link.setClient(invoice.getClient());
-    link.setOrganization(invoice.getOrganization());
-    link.setInvoice(invoice);
-    link.setReversedInvoice(origin);
-    OBDal.getInstance().save(link);
-  }
 
   // ---------------------------------------------------------------------------
   // SII authorization (ETP-4783)
@@ -560,7 +420,7 @@ public abstract class AbstractInvoiceHeaderHandler {
    * direct DAL update after the main CRUD write completes (ETP-4783).
    *
    * <p>Must be called from each subclass's {@code afterHandle()} alongside
-   * {@link #persistOriginInvoice(NeoContext)}.
+   * {@code rectificationLinks.persistOriginInvoice(context)}.
    *
    * @param context the current request context
    */
@@ -638,61 +498,10 @@ public abstract class AbstractInvoiceHeaderHandler {
   // ---------------------------------------------------------------------------
   // GET enrichment (virtual fields)
   // ---------------------------------------------------------------------------
-
-  /**
-   * Injects {@code originInvoices} (a JSON array of {@code {id, documentNo}}, one entry per
-   * linked origin invoice) plus the backward-compatible singular {@code originInvoice}/
-   * {@code originInvoice$_identifier} pair (the FIRST linked origin, or {@code null} when none)
-   * into the record, by querying the {@code C_Invoice_Reverse} table for ALL active links where
-   * this invoice is the reversed one.
-   *
-   * <p>ETP-4919 fix: previously this read only the first matching row ({@code rs.next()} called
-   * once) — a rectificativa linked to more than one source invoice (e.g. two separate "Import
-   * from Source Invoice" runs) silently lost every origin but one on the frontend, even on the
-   * rare occasion the backend link itself did survive. Callers that only need "is there at least
-   * one" can keep reading {@code originInvoice}; {@code RelatedDocuments} now reads
-   * {@code originInvoices} to render one chip per linked origin.
-   *
-   * @param rec
-   *     the invoice record JSON object; modified in-place
-   * @param invoiceId
-   *     the primary key of the invoice being enriched
-   * @throws Exception
-   *     if a JSON or DB operation fails
-   */
-  protected void enrichOriginInvoice(JSONObject rec, String invoiceId) throws Exception {
-    String sql =
-        "SELECT inv.c_invoice_id, inv.documentno "
-        + "FROM c_invoice_reverse r "
-        + "JOIN c_invoice inv ON inv.c_invoice_id = r.reversed_c_invoice_id "
-        + "WHERE r.c_invoice_id = ? AND r.isactive = 'Y' "
-        + "ORDER BY inv.documentno";
-    try (PreparedStatement ps = OBDal.getInstance().getConnection().prepareStatement(sql)) {
-      ps.setString(1, invoiceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        JSONArray origins = new JSONArray();
-        boolean first = true;
-        while (rs.next()) {
-          String originId = rs.getString(1);
-          String originDocNo = rs.getString(2);
-          origins.put(new JSONObject().put("id", originId).put("documentNo", originDocNo));
-          if (first) {
-            rec.put(FIELD_ORIGIN_INVOICE, originId);
-            rec.put("originInvoice$_identifier", originDocNo);
-            first = false;
-          }
-        }
-        if (first) {
-          // no rows at all
-          rec.put(FIELD_ORIGIN_INVOICE, JSONObject.NULL);
-          rec.put("originInvoice$_identifier", JSONObject.NULL);
-        }
-        rec.put(FIELD_ORIGIN_INVOICES, origins);
-      }
-    } catch (Exception e) {
-      log.warn("Could not enrich origin invoice for {}: {}", invoiceId, e.getMessage());
-    }
-  }
+  //
+  // enrichOriginInvoice, enrichRectifyingInvoices and enrichHasRectifications moved to
+  // InvoiceRectificationLinkSupport (java:S1448, ETP-5745) alongside the capture/persist methods
+  // above — call them as rectificationLinks.enrichOriginInvoice(rec, invoiceId), etc.
 
   /**
    * Injects the invoice subtype virtual field ({@link #getInvoiceSubtypeKey()}) into the record
@@ -768,11 +577,6 @@ public abstract class AbstractInvoiceHeaderHandler {
   }
 
   /**
-   * Injects {@code hasRectifications} (boolean) into the record.
-   * True when the invoice has one or more records in {@code C_Invoice_Reverse}.
-   * Only meaningful in detail view (single record); do not call for list responses.
-   */
-  /**
    * ETP-4783: Injects the synthetic {@code tbaiConfigActive} field into the GET response
    * so the header form's {@code displayLogic} for {@code tbaiReverseinvoicecode} can
    * evaluate it client-side.
@@ -785,16 +589,7 @@ public abstract class AbstractInvoiceHeaderHandler {
     String value = "N"; // default: TBAI not active
     try {
       String orgId = rec.isNull("organization") ? null : rec.optString("organization", null);
-      if (orgId != null && !orgId.isEmpty()) {
-        String sql = "SELECT 1 FROM tbai_config WHERE ad_org_id = ? AND isactive = 'Y' LIMIT 1";
-        Connection conn = OBDal.getReadOnlyInstance().getConnection();
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-          ps.setString(1, orgId);
-          try (ResultSet rs = ps.executeQuery()) {
-            value = rs.next() ? "Y" : "N";
-          }
-        }
-      }
+      value = InvoiceCalloutHelper.isTbaiConfigActive(orgId) ? "Y" : "N";
     } catch (Exception e) {
       log.debug("[ETP-4783] enrichTbaiConfigActive: {}", e.getMessage());
     }
@@ -805,28 +600,28 @@ public abstract class AbstractInvoiceHeaderHandler {
     }
   }
 
-    @SuppressWarnings("java:S2077")
-  protected void enrichHasRectifications(JSONObject rec, String invoiceId) throws Exception {
-    if (StringUtils.isBlank(invoiceId)) {
-      rec.put("hasRectifications", false);
-      return;
-    }
-    boolean result = false;
-    try {
-      String sql = "SELECT 1 FROM c_invoice_reverse WHERE c_invoice_id = ? AND isactive = 'Y' LIMIT 1";
-      Connection conn = OBDal.getReadOnlyInstance().getConnection();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, invoiceId);
-        try (ResultSet rs = ps.executeQuery()) {
-          result = rs.next();
-        }
-      }
-    } catch (Exception e) {
-      log.warn("Could not check hasRectifications for invoice {}: {}", invoiceId, e.getMessage());
-    }
-    rec.put("hasRectifications", result);
-  }
+  /**
+   * Response key of {@link InvoiceDetailEnrichment#enrichLinkedOrders}: the orders reached through
+   * the invoice lines.
+   */
+  protected static final String FIELD_LINKED_ORDERS = "linkedOrders";
 
+  /**
+   * Distinct orders reached through the invoice's own lines ({@code C_InvoiceLine.C_OrderLine_ID}),
+   * excluding the {@code ETGO_DTO} total-discount line. Bound twice: invoice id, discount product.
+   */
+  static final String LINKED_ORDERS_SQL =
+      "SELECT o.c_order_id, o.documentno, o.docstatus, o.grandtotal, cur.iso_code, o.dateordered, "
+          + "  dt.docsubtypeso "
+          + "FROM c_order o "
+          + "LEFT JOIN c_currency cur ON cur.c_currency_id = o.c_currency_id "
+          + "LEFT JOIN c_doctype dt ON dt.c_doctype_id = o.c_doctypetarget_id "
+          + "WHERE o.c_order_id IN ("
+          + "  SELECT ol.c_order_id FROM c_invoiceline il "
+          + "  JOIN c_orderline ol ON ol.c_orderline_id = il.c_orderline_id "
+          + "  WHERE il.c_invoice_id = ? AND il.isactive = 'Y' "
+          + "    AND (il.m_product_id IS NULL OR il.m_product_id <> ?)) "
+          + "ORDER BY o.dateordered, o.documentno";
 
   /**
    * Adjusts {@code grandTotalAmount} and {@code outstandingAmount} for a draft invoice carrying
@@ -891,6 +686,21 @@ public abstract class AbstractInvoiceHeaderHandler {
   protected static NeoResponse completeInvoiceIfNeeded(NeoContext context) {
     if (!InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
       return null;
+    }
+    // ETP-5745 CP-9: refuse completing a rectificativa that would push the total rectified
+    // against its origin past the origin's own total. Checked here, before the real process
+    // runs, mirroring where validateLineQtyBeforeComplete used to sit.
+    NeoResponse rectificationBlock = RectificationTotalGuard.checkCompletion(context);
+    if (rectificationBlock != null) {
+      return rectificationBlock;
+    }
+    // ETP-5745 CP-13/CP-14: correct the structural SII fields (aeatsiiClaveTipo, aeatsiiTipoRectif)
+    // and require a rectification code/motive from every active fiscal system (SII, TicketBAI,
+    // VERI*FACTU) on the MCP/REST completion path, which never ran the classic UI's own equivalent
+    // logic. See RectificationFiscalCodeGuard for the full rule.
+    NeoResponse fiscalCodeBlock = RectificationFiscalCodeGuard.checkAndApply(context);
+    if (fiscalCodeBlock != null) {
+      return fiscalCodeBlock;
     }
     return InvoiceCompletionService.completeInvoice(context.getRecordId(), context.getObContext());
   }
@@ -997,44 +807,47 @@ public abstract class AbstractInvoiceHeaderHandler {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Server-side defaults for a write that leaves a field out (ETP-5703)
+  // ---------------------------------------------------------------------------
+
   /**
-   * Appends a {@code WARNING} message to the callout response body when the user directly
-   * changes the invoice's {@code currency} field and no {@code C_Conversion_Rate} exists for
-   * (docCurrency → orgCurrency, invoiceDate). Mirrors
-   * {@code AbstractOrderHeaderHandler#checkExchangeRateWarning}.
+   * Fills {@code partnerAddress} (the invoicing address, {@code C_Invoice.C_BPartner_Location_ID},
+   * mandatory) on a create that names a business partner but no address, when the partner has
+   * exactly one active bill-to location (ETP-5703).
    *
-   * <p>ETP-4838: rate availability is resolved by {@link NeoExchangeRateService#hasRate} — the same
-   * lookup {@code GET /sws/neo/validate-exchange-rate} serves the frontend — so the callout warning
-   * and the frontend's own pre-check can never disagree.
+   * <p><b>Why.</b> The SPA always sends the address it picked from the partner's locations, but an
+   * agent creating an invoice with only {@code businessPartner} was refused with a 422 naming
+   * {@code partnerAddress}, even for a partner with a single address: the business-partner callout
+   * cannot select one through NEO (the {@code _LOC} selector aux value it reads does not exist —
+   * see {@code McpBillToInjector}). Sales and purchase invoices alike.
    *
-   * <p>Call from each subclass's {@code afterCallout()} override.
+   * <p><b>Only when unambiguous.</b> With several bill-to locations the choice is the caller's —
+   * a plausible wrong invoicing address is worse than a precise 422 — so this abstains, as it does
+   * when the body already carries an address, when the partner is absent or still a batch
+   * {@code $ref:}, or when the partner has none. Runs in the caller's own DAL scope: a location this
+   * role cannot read never becomes the address of a document it writes.
    *
-   * @param body         the callout response body; messages are appended in-place
-   * @param requestBody  the original callout request payload (carries {@code field}/{@code value})
-   * @param formState    the callout {@code formState}, carries {@code invoiceDate} as fallback
-   * @param triggerField the field that triggered the callout
+   * <p><b>Channels.</b> Called from each subclass's {@code handle()} pre-hook, which runs before
+   * the create on REST single and REST batch / {@code etendo_batch} ({@code handleWithHooks}).
+   * On MCP {@code etendo_create} the mandatory pre-check runs before this pre-hook (ETP-5535), so
+   * the same rule is also run through this hook right before that pre-check (ETP-5710): the
+   * default is identical on every channel, and with several (or no) bill-to locations it abstains
+   * and the precise {@code missingFields} 422 stands.
+   *
+   * <p><b>ETP-5710 hook.</b> Deliberately NOT declared in {@link #serverResolvedCreateFields()}:
+   * that would demote the field to optional in {@code etendo_schema}, yet with several bill-to
+   * locations the default abstains and the field must still be reported missing. Overrides
+   * {@code NeoHandler#resolveServerCreateFields} in the concrete invoice handlers.
+   *
+   * <p>Total: never throws.
+   *
+   * @param context the create request context; its request body is mutated in place
    */
-  protected static void checkExchangeRateWarning(JSONObject body, JSONObject requestBody,
-      JSONObject formState, String triggerField) {
-    if (formState == null) {
-      return;
-    }
-    if (!FIELD_CURRENCY.equals(triggerField) && !"currencyid".equals(triggerField)) {
-      return;
-    }
-    String docCurrencyId = requestBody != null ? requestBody.optString(FIELD_VALUE, "") : "";
-    if (docCurrencyId.isEmpty()) {
-      docCurrencyId = formState.optString("currencyid", "");
-    }
-    String invoiceDate = formState.optString("invoiceDate", "");
-    String orgId = OBContext.getOBContext().getCurrentOrganization().getId();
-    String orgCurrencyId = OBCurrencyUtils.getOrgCurrency(orgId);
-    if (!docCurrencyId.isEmpty() && orgCurrencyId != null
-        && !docCurrencyId.equals(orgCurrencyId) && !invoiceDate.isEmpty()
-        && !NeoExchangeRateService.hasRate(orgCurrencyId, docCurrencyId, invoiceDate)) {
-      InvoiceCalloutHelper.appendMessage(body, "WARNING", "noExchangeRateAvailable");
-      log.debug("[ETP-4029] No conversion rate warning added (currency={})", docCurrencyId);
-    }
+  public void resolveServerCreateFields(NeoContext context) {
+    // The invoicing address column's AD rule ("C_BPartner Location - Bill To") requires IsBillTo.
+    PartnerLocationDefaults.fillIfMissing(context, FIELD_PARTNER_ADDRESS,
+        Location.PROPERTY_INVOICETOADDRESS);
   }
 
   // ---------------------------------------------------------------------------
@@ -1046,9 +859,87 @@ public abstract class AbstractInvoiceHeaderHandler {
   // GoodsShipmentHeaderHandler — see NeoHandlerUtils#mirrorAccountingDateOnCreate. Call sites
   // here invoke it with ("invoiceDate", "accountingDate").
 
+  static final String FIELD_INVOICE_DATE = "invoiceDate";
+  static final String FIELD_ACCOUNTING_DATE = "accountingDate";
   /**
-   * Shared {@code afterCallout} body: blocks callout-driven currency updates and appends an
-   * exchange-rate warning when the user directly changes the invoice currency (ETP-4029); and
+   * The operation date of {@code com.etendoerp.sif.general} ({@code EM_Etsg_Date_Operation}); only
+   * mirrored when the {@code Invoice} entity declares it (the module is installed).
+   */
+  static final String FIELD_OPERATION_DATE = "etsgDateOperation";
+
+  /**
+   * ETP-5840 (QA CP-12b): the update counterpart of
+   * {@link NeoHandlerUtils#mirrorAccountingDateOnCreate}, so an API update (REST single, batch, MCP
+   * {@code etendo_update}) that changes the invoice date gets what the UI gets.
+   *
+   * <p>In the UI, changing the invoice date fires the classic callout registered on
+   * {@code C_Invoice.DateInvoiced} — {@code SifInvoiceOperationDateCallout}, which extends
+   * {@code SE_Invoice_AccountingDate} — and it overwrites the accounting date ({@code inpdateacct})
+   * and the operation date ({@code inpemEtsgDateOperation}) with the new invoice date; the user may
+   * then retype either before saving. An API update runs no interactive callout, so this replays
+   * that rule: on a CRUD {@code PUT}/{@code PATCH} whose {@code invoiceDate} differs from the stored
+   * one, it copies that date into {@code accountingDate} and {@code etsgDateOperation} — each only
+   * when the body does not send its own non-blank value (the "user retyped it" case). An update
+   * that does not change the invoice date mirrors nothing, so an independently edited accounting
+   * date is never clobbered (ETP-5273).
+   *
+   * <p>Must run before the exchange-rate pre-hook ({@link DocumentRateGuards#guardInvoiceHeader}),
+   * whose recalculation reads the accounting date from the body. Total: never throws.
+   *
+   * @param context the current request
+   */
+  protected void mirrorInvoiceDateOnUpdate(NeoContext context) {
+    try {
+      if (context == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())
+          || !("PUT".equals(context.getHttpMethod()) || "PATCH".equals(context.getHttpMethod()))
+          || StringUtils.isBlank(context.getRecordId()) || context.getRequestBody() == null) {
+        return;
+      }
+      JSONObject body = context.getRequestBody();
+      LocalDate newDate = DocumentCurrencyRate.parseDate(body.opt(FIELD_INVOICE_DATE));
+      if (newDate == null) {
+        return;
+      }
+      Invoice stored = OBDal.getInstance().get(Invoice.class, context.getRecordId());
+      if (stored == null
+          || newDate.equals(DocumentCurrencyRate.parseDate(stored.getInvoiceDate()))) {
+        return;
+      }
+      mirrorDateIfNotSent(body, FIELD_ACCOUNTING_DATE);
+      if (invoiceDeclares(FIELD_OPERATION_DATE)) {
+        mirrorDateIfNotSent(body, FIELD_OPERATION_DATE);
+      }
+    } catch (Exception e) {
+      log.warn("[ETP-5840] Could not mirror the invoice date of {}: {}",
+          context != null ? context.getRecordId() : null, e.getMessage());
+    }
+  }
+
+  /** Copies {@code invoiceDate} into {@code target} unless the body sends a non-blank one. */
+  private static void mirrorDateIfNotSent(JSONObject body, String target) {
+    Object sent = body.opt(target);
+    boolean explicit = sent != null && !JSONObject.NULL.equals(sent)
+        && StringUtils.isNotBlank(String.valueOf(sent));
+    if (!explicit) {
+      NeoHandlerUtils.mirrorFieldValue(body, FIELD_INVOICE_DATE, target);
+    }
+  }
+
+  /** Whether the {@code Invoice} entity declares {@code property} (an optional module's column). */
+  static boolean invoiceDeclares(String property) {
+    try {
+      return ModelProvider.getInstance().getEntity(Invoice.ENTITY_NAME)
+          .hasProperty(property);
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /**
+   * Shared {@code afterCallout} body: blocks callout-driven currency updates (ETP-4029); returns
+   * the recalculated exchange rate when the currency or the accounting date changes, including an
+   * accounting date the classic callout copied from a new invoice date (ETP-5840, see
+   * {@link DocumentCurrencyRate#applyToCallout}); and
    * blocks callout-driven document type updates on an already-saved invoice (ETP-4535).
    *
    * <p>Note that {@code accountingDate} is deliberately NOT guarded here — see the comment at the
@@ -1058,7 +949,8 @@ public abstract class AbstractInvoiceHeaderHandler {
    * <p>Identical for both {@link PurchaseInvoiceHeaderHandler} and {@link SalesInvoiceHeaderHandler}
    * — each subclass's {@code afterCallout()} override should just delegate here.
    */
-  protected NeoResponse handleInvoiceAfterCallout(NeoContext context) {
+  protected NeoResponse handleInvoiceAfterCallout(NeoContext context,
+      DocumentCurrencyRate currencyRate) {
     try {
       NeoHandlerUtils.CalloutFields fields = NeoHandlerUtils.extractCalloutFields(context);
       if (fields == null) {
@@ -1073,8 +965,10 @@ public abstract class AbstractInvoiceHeaderHandler {
       // DateInvoiced. Independent editing is preserved by restricting the server-side
       // mirror to creation (NeoHandlerUtils#mirrorAccountingDateOnCreate), not by
       // stripping the cascade.
-      checkExchangeRateWarning(fields.body(), fields.requestBody(), fields.formState(), fields.triggerField());
       String recordId = InvoiceCalloutHelper.resolveCalloutRecordId(context, fields.formState());
+      // ETP-5840: the recalculated rate for the accounting date — also when the classic callout
+      // copied a new invoice date into it — returned in updates.eTGOCurrencyRate.
+      currencyRate.applyToCallout(fields, recordId);
       blockCalloutDocTypeUpdateIfLocked(fields.updates(), fields.triggerField(), recordId);
       InvoiceCalloutHelper.applySiiAuthorizationCallout(fields.triggerField(), fields.requestBody(), fields.updates());
       InvoiceCalloutHelper.applyVerifactuInvTypeFromDocType(fields.triggerField(), fields.requestBody(), fields.updates());
@@ -1094,8 +988,10 @@ public abstract class AbstractInvoiceHeaderHandler {
    * request body — so that {@code foreignAmount} stays in sync as {@code grandTotalAmount}
    * evolves while lines are added/edited after the currency was first set.
    *
-   * <p>No-op when the invoice has no currency or no {@code EM_ETGO_Currency_Rate} override has
-   * been set on the invoice yet. When the invoice currency equals the org currency, any
+   * <p>No-op when the invoice has no currency. When the invoice has no {@code EM_ETGO_Currency_Rate},
+   * its rows are deleted only when this header write left the rate empty
+   * ({@link DocumentRateGuards#invoiceHeaderWriteClearedRate}, ETP-5840); otherwise nothing is done. When the invoice
+   * currency equals the org currency, any
    * conversion-rate row left over from an earlier foreign-currency state is deleted instead
    * (ETP-4836) — switching back to the org currency must clear the tab, not leave it stale.
    *
@@ -1124,7 +1020,8 @@ public abstract class AbstractInvoiceHeaderHandler {
       return;
     }
     String invoiceId = InvoiceCalloutHelper.resolveInvoiceIdFromContext(context);
-    autoCreateOrUpdateConversionRateDocument(invoiceId);
+    autoCreateOrUpdateConversionRateDocument(invoiceId,
+        DocumentRateGuards.invoiceHeaderWriteClearedRate(context));
   }
 
   /**
@@ -1204,8 +1101,23 @@ public abstract class AbstractInvoiceHeaderHandler {
    *
    * @param invoiceId the invoice's primary key, already resolved by the caller; no-op if blank
    */
-  @SuppressWarnings("java:S2077")
   protected static void autoCreateOrUpdateConversionRateDocument(String invoiceId) {
+    autoCreateOrUpdateConversionRateDocument(invoiceId, false);
+  }
+
+  /**
+   * {@link #autoCreateOrUpdateConversionRateDocument(String)}, deciding what a null header rate
+   * means (ETP-5840): with {@code rateCleared} — the current header write, or the generation flow
+   * that just recomputed the rate, left it null — the invoice's rate rows are deleted so the tab
+   * mirrors the header; otherwise (a line save, a write that did not touch the rate) a null rate
+   * leaves the rows alone, as before.
+   *
+   * @param invoiceId   the invoice's primary key; no-op if blank
+   * @param rateCleared whether the caller itself left the header rate null
+   */
+  @SuppressWarnings("java:S2077")
+  protected static void autoCreateOrUpdateConversionRateDocument(String invoiceId,
+      boolean rateCleared) {
     if (StringUtils.isBlank(invoiceId)) {
       return;
     }
@@ -1248,8 +1160,15 @@ public abstract class AbstractInvoiceHeaderHandler {
           return;
         }
         BigDecimal rate = invoice.getETGOCurrencyRate();
-        if (rate == null) {
-          return; // no override set yet
+        if (rate == null || rate.signum() <= 0) {
+          // ETP-5840: when THIS write (or generation flow) left the header rate empty, the tab
+          // follows it — a row from an earlier rate is stale and must not survive. Never from a
+          // line save or a write that did not touch the rate: there a null rate means "no override
+          // set yet", as before.
+          if (rateCleared) {
+            ConversionRateDocumentSync.deleteAllForInvoice(invoice.getId(), orgCurrencyId);
+          }
+          return;
         }
 
         // EM_ETGO_Currency_Rate is the org→doc multiplyRate (mirrors C_Order semantics).
@@ -1268,5 +1187,19 @@ public abstract class AbstractInvoiceHeaderHandler {
       log.warn("[ETP-4029] autoCreateOrUpdateConversionRateDocument failed for invoice {}: {}",
           invoiceId, e.getMessage());
     }
+  }
+
+  /**
+   * ETP-5684: a posted invoice is un-posted on the server, as the last step before it is
+   * reactivated — callers no longer send an unpost first (it needs showAccountingFields).
+   *
+   * @param context the request
+   * @param posting the header's posting service
+   * @return the un-post refusal, or {@code null} when it is not a reactivation or the un-post ran
+   */
+  static NeoResponse unpostBeforeReactivation(NeoContext context, DocumentPostingService posting) {
+    return InvoiceReactivationGuard.isReactivateAction(context)
+        ? ReactivationUnpost.unpostFirst(context, posting)
+        : null;
   }
 }

@@ -18,19 +18,24 @@ package com.etendoerp.go.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Stream;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,6 +44,8 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -89,7 +96,9 @@ import com.etendoerp.go.schemaforge.data.SFField;
  * nothing about a missing exemption is visible in a signature.</p>
  *
  * @covers com.etendoerp.go.mcp.McpQuerySupport
+ * @covers com.etendoerp.go.mcp.McpHqlConditions
  * @covers com.etendoerp.go.mcp.McpWriteRequestSupport
+ * @covers com.etendoerp.go.schemaforge.selector.policy.AddressVirtualSelectorPolicy
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -211,6 +220,16 @@ class McpWriteGateTest {
     when(entity.getId()).thenReturn("sf-entity-" + id);
     when(entity.getName()).thenReturn(ENTITY_NAME);
     when(entity.get(SFEntity.PROPERTY_MCPCONFIG)).thenReturn(mcpConfig);
+    return entity;
+  }
+
+  /** A product entity, whose customization declares create directives (ETP-5676). */
+  private SFEntity productEntity() {
+    SFEntity entity = sfEntityFor("product", null);
+    com.etendoerp.go.schemaforge.data.SFSpec spec =
+        mock(com.etendoerp.go.schemaforge.data.SFSpec.class);
+    when(spec.getName()).thenReturn("product");
+    when(entity.getETGOSFSpec()).thenReturn(spec);
     return entity;
   }
 
@@ -455,6 +474,29 @@ class McpWriteGateTest {
     }
 
     /**
+     * A field row that is editable for the SPA but locked for agents by its own {@code MCP_CONFIG}
+     * — the shipped sii-config {@code acogidaAlSII} payload — is refused on {@code etendo_update}.
+     */
+    @Test
+    @DisplayName("a field locked by its shipped MCP_CONFIG answers 422 read_only_field")
+    void aFieldLockedByItsOwnMcpConfigIsRefused() throws Exception {
+      declareProperty("acogidaAlSII", "Insiisystem");
+      curate("Insiisystem", Boolean.TRUE, Boolean.FALSE, null, null);
+      SFField row = curatedRows.get(curatedRows.size() - 1);
+      when(row.get(McpEntityConfig.PROPERTY_MCP_CONFIG)).thenReturn(McpConfigSourcedataTest
+          .fieldPayloadOf("0986492D5E984AB6870671B29CDFDD52").toString());
+
+      McpRoutingException thrown = assertThrows(McpRoutingException.class,
+          () -> write(fields("acogidaAlSII", "N"), specEntity()));
+
+      JSONObject envelope = thrown.toEnvelope();
+      assertEquals(422, envelope.getInt(McpConstants.KEY_STATUS));
+      assertEquals(McpConstants.ERROR_READ_ONLY_FIELD,
+          envelope.getString(McpConstants.KEY_ERROR));
+      assertEquals("acogidaAlSII", envelope.getString(McpConstants.PARAM_FIELD));
+    }
+
+    /**
      * Naming the reason costs nothing here and is the whole difference from
      * {@code field_not_allowed}: {@code etendo_schema} already published this field with
      * {@code readOnly: true}, so the refusal repeats what the caller was told.
@@ -578,7 +620,9 @@ class McpWriteGateTest {
      * own {@code fields} argument and the pre-hook fires downstream, so every key is the caller's
      * by construction. Keeping the exemption left the gate firing on under two fifths of the
      * surface, and a live probe caught {@code etendo_update} on {@code sales-order/header} —
-     * qualifier {@code salesOrderHeaderHandler} — accepting {@code documentNo} with a 200.
+     * then bound by a qualifier — accepting {@code documentNo} with a 200. That pair moved to
+     * {@code @NeoExtension} in ETP-6026, so the fixture uses a pair still bound by qualifier,
+     * {@code purchase-order/header} ({@code purchaseOrderHeaderHandler}).
      */
     @Test
     @DisplayName("an entity with a Java_Qualifier is NOT exempt from the read-only gate")
@@ -586,7 +630,7 @@ class McpWriteGateTest {
       declareProperty("documentNo", "DocumentNo");
       curate("DocumentNo", Boolean.TRUE, Boolean.TRUE, null, null);
       SFEntity sfEntity = specEntity();
-      when(sfEntity.getJavaQualifier()).thenReturn("salesOrderHeaderHandler");
+      when(sfEntity.getJavaQualifier()).thenReturn("purchaseOrderHeaderHandler");
 
       McpRoutingException thrown = assertThrows(McpRoutingException.class,
           () -> write(fields("documentNo", "SO-9999"), sfEntity));
@@ -713,6 +757,87 @@ class McpWriteGateTest {
       assertFalse(response.has(McpFieldProjection.KEY_UNKNOWN_FIELDS),
           "a warning on a clean write is noise the agent has to rule out every time");
       assertFalse(response.has("unknownFieldsHint"));
+    }
+
+    /**
+     * ETP-5676: a create directive the entity's customization declares (the product's
+     * {@code _skipPricesSeed}) is honoured by its pre-hook, so it is not reported unknown — and it
+     * still travels on to that pre-hook. An undeclared underscore key is still reported.
+     */
+    @Test
+    @DisplayName("a declared create directive is carried through and not reported unknown")
+    void aDeclaredDirectiveIsNotReported() throws Exception {
+      declareProperty("name", "Name");
+      Set<String> unknown = new TreeSet<>();
+      JSONObject body = new JSONObject();
+      body.put("Name", "P");
+      body.put("_skipPricesSeed", true);
+      body.put("_notADirective", true);
+
+      JSONObject mapped;
+      try (MockedStatic<com.etendoerp.go.schemaforge.NeoExtensionDispatcher> dispatcher =
+          mockStatic(com.etendoerp.go.schemaforge.NeoExtensionDispatcher.class)) {
+        dispatcher.when(() -> com.etendoerp.go.schemaforge.NeoExtensionDispatcher
+            .resolveOnly(org.mockito.ArgumentMatchers.any()))
+            .thenReturn(new com.etendoerp.go.schemaforge.ProductDefaultsHandler());
+        mapped = McpWriteRequestSupport.mapFieldsToDalProperties(body, adTab, productEntity(),
+            unknown);
+        // Resolved once for the body, not once per unresolved key.
+        dispatcher.verify(
+            () -> com.etendoerp.go.schemaforge.NeoExtensionDispatcher
+                .resolveOnly(org.mockito.ArgumentMatchers.any()),
+            org.mockito.Mockito.times(1));
+      }
+
+      assertEquals(Set.of("_notADirective"), unknown);
+      assertTrue(mapped.getBoolean("_skipPricesSeed"),
+          "the directive must reach the customization's pre-hook, which strips it");
+    }
+
+    /** A body with nothing unresolved never asks the customization for its directives. */
+    @Test
+    @DisplayName("a clean write does not look up the create directives")
+    void aCleanWriteDoesNotResolveDirectives() throws Exception {
+      declareProperty("name", "Name");
+      try (MockedStatic<com.etendoerp.go.schemaforge.NeoExtensionDispatcher> dispatcher =
+          mockStatic(com.etendoerp.go.schemaforge.NeoExtensionDispatcher.class)) {
+        McpWriteRequestSupport.mapFieldsToDalProperties(fields("Name", "P"), adTab,
+            productEntity(), new TreeSet<>());
+
+        dispatcher.verifyNoInteractions();
+      }
+    }
+
+    /**
+     * ETP-5806 CP-12g (QA finding, Pasada 2, bloqueante) — repro: {@code bp-location}'s own
+     * entity IS {@code C_Location} (not a wrapper around one), so
+     * {@code streetName}/{@code buildingNumber}/{@code buildingName} resolve against neither the
+     * entity's DAL property name ({@code oBSEPABuildingNumber}) nor its own DB column name
+     * ({@code EM_OBSEPA_BldgNb}) — only against the published alias
+     * {@code com.etendoerp.go.schemaforge.BpLocationHandler#KEYS_BUILDING_NUMBER} and friends
+     * actually read. Before this fix the key was reported in {@code unknownFields} even though
+     * the handler recognises and persists it correctly, which an MCP agent reads as a silent
+     * write failure.
+     */
+    @Test
+    @DisplayName("a structured-address field the entity's OWN table carries is not reported "
+        + "unknown, even though no generic property resolves it")
+    void aStructuredAddressFieldOnItsOwnTableIsNotReported() throws Exception {
+      // The DAL property IS oBSEPABuildingNumber — "buildingNumber" (the published name every
+      // handler actually reads/writes) resolves to neither it nor its own DB column name.
+      declareProperty("oBSEPABuildingNumber", "EM_OBSEPA_BLDGNB");
+      Set<String> unknown = new TreeSet<>();
+      JSONObject body = new JSONObject();
+      body.put("buildingNumber", "99");
+
+      JSONObject mapped = McpWriteRequestSupport.mapFieldsToDalProperties(body, adTab,
+          specEntity(), unknown);
+
+      assertTrue(unknown.isEmpty(),
+          "buildingNumber IS handled — by BpLocationHandler's own alias resolution — so it must "
+              + "not be reported unknown just because no generic DAL property resolves it");
+      assertEquals("99", mapped.getString("buildingNumber"),
+          "the key is left exactly as sent, for the handler's own alias lookup to find");
     }
 
     /**
@@ -1019,5 +1144,544 @@ class McpWriteGateTest {
             verb + " collects the report and never attaches it to the response");
       }
     }
+  }
+
+  // ── filters on computed columns (ETP-5705) ────────────────────────────
+
+  /**
+   * A computed column (AD SQLLogic) is a DAL property but not a mapped Hibernate one: written as
+   * {@code e.<name>} the HQL failed with "could not resolve property" and the filter answered 500.
+   * It is only reachable through the {@code _computedColumns} proxy, as in core's
+   * {@code AdvancedQueryBuilder}.
+   */
+  @Nested
+  @DisplayName("a filter on a computed column goes through the _computedColumns proxy")
+  class ComputedColumnFilters {
+
+    @Test
+    @DisplayName("a comparison operator on a computed primitive targets e._computedColumns")
+    void comparisonOnComputedColumnUsesTheProxy() throws Exception {
+      Property prop = declareProperty("deliveryStatus", "DeliveryStatus");
+      when(prop.isComputedColumn()).thenReturn(true);
+      when(prop.isPrimitive()).thenReturn(true);
+      doReturn(BigDecimal.class).when(prop).getPrimitiveObjectType();
+
+      String where = McpQuerySupport.buildWhereFromFilters(
+          fields("deliveryStatus", new JSONObject().put("lt", 100)), adTab, specEntity(), null);
+
+      assertEquals("e." + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY + ".deliveryStatus < 100", where);
+    }
+
+    /**
+     * The other two branches that render the property path, plus the regression guard: a
+     * property that is NOT computed must keep rendering exactly the HQL it rendered before the
+     * proxy was introduced ({@code e.<name>}, and {@code e.<name>.id=} for a foreign key).
+     *
+     * @param property the DAL property name, also used as the filter key
+     * @param computed whether the property is a computed column
+     * @param type     the primitive Java type, or {@code null} for a foreign key
+     * @param filter   the {@code filters} argument as JSON
+     * @param expected the exact HQL condition
+     */
+    @ParameterizedTest(name = "{0} computed={1} {3} -> {4}")
+    @MethodSource("com.etendoerp.go.mcp.McpWriteGateTest#filterPathCases")
+    @DisplayName("each filter branch renders the proxy path only for a computed property")
+    void filterBranchRendersThePathOfThePropertyKind(String property, boolean computed,
+        Class<?> type, String filter, String expected) throws Exception {
+      Property prop = declareProperty(property, property);
+      when(prop.isComputedColumn()).thenReturn(computed);
+      when(prop.isPrimitive()).thenReturn(type != null);
+      if (type != null) {
+        doReturn(type).when(prop).getPrimitiveObjectType();
+      }
+
+      String where = McpQuerySupport.buildWhereFromFilters(new JSONObject(filter), adTab,
+          specEntity(), null);
+
+      assertEquals(expected, where);
+    }
+
+    /**
+     * A customization's {@code filterAliases} redirects every filter shape on the virtual column
+     * to {@code coalesce(<stored twin>, <virtual>)}: the twin holds the value afterHandle shows,
+     * and the virtual is the fallback for a row whose twin was never computed. The key is matched
+     * on the resolved property, so the column-name spelling is redirected too, and an alias for a
+     * different property leaves the filter exactly as it was.
+     *
+     * @param filter   the {@code filters} argument as JSON
+     * @param aliasKey the property the declared alias redirects
+     * @param expected the exact HQL condition
+     */
+    @ParameterizedTest(name = "{0} alias on {1} -> {2}")
+    @MethodSource("com.etendoerp.go.mcp.McpWriteGateTest#aliasedFilterCases")
+    @DisplayName("an aliased filter compares the stored twin, falling back to the virtual")
+    void aliasedFilterComparesTheStoredTwin(String filter, String aliasKey, String expected)
+        throws Exception {
+      declareStatusTwins();
+      java.util.Map<String, String> applied = new java.util.LinkedHashMap<>();
+
+      String where = McpQuerySupport.buildWhereFromFilters(new JSONObject(filter), adTab,
+          specEntity(), java.util.Map.of(aliasKey, "eTGODeliveryStatus"), applied, null);
+
+      assertEquals(expected, where);
+      assertEquals("deliveryStatus".equals(aliasKey)
+          ? java.util.Map.of("deliveryStatus", "eTGODeliveryStatus") : java.util.Map.of(), applied);
+    }
+
+    @Test
+    @DisplayName("an applied alias is reported in the response as filter / evaluatedOn")
+    void appliedAliasIsReportedInTheResponse() throws Exception {
+      declareStatusTwins();
+      java.util.Map<String, String> applied = new java.util.LinkedHashMap<>();
+      McpQuerySupport.buildWhereFromFilters(fields("deliveryStatus", new JSONObject().put("lt", 100)),
+          adTab, specEntity(), java.util.Map.of("deliveryStatus", "eTGODeliveryStatus"), applied,
+          null);
+      JSONObject body = new JSONObject();
+
+      McpQuerySupport.attachFilterAliases(body, applied);
+
+      JSONObject note = body.getJSONArray(McpQuerySupport.KEY_FILTER_ALIASES).getJSONObject(0);
+      assertEquals("deliveryStatus", note.getString("filter"));
+      assertEquals("eTGODeliveryStatus", note.getString("evaluatedOn"));
+      assertTrue(note.getString("reason").contains("eTGODeliveryStatus"), note.toString());
+    }
+
+    /**
+     * The twin is named whenever the spec does not exclude it: an uncurated column (no
+     * {@code ETGO_SF_FIELD} row) and a row that says {@code ISINCLUDED = 'Y'} are both filterable,
+     * so the note may point the caller at them.
+     *
+     * @param curated whether the twin carries an included field row, rather than none at all
+     */
+    @ParameterizedTest(name = "twin has an included row: {0}")
+    @ValueSource(booleans = { true, false })
+    @DisplayName("an alias target the spec exposes is named in the note")
+    void exposedAliasTargetIsNamed(boolean curated) throws Exception {
+      declareStatusTwins();
+      if (curated) {
+        curate("EM_ETGO_Delivery_Status", Boolean.TRUE, Boolean.FALSE, null, null);
+      }
+
+      java.util.Map<String, String> applied = filterOnDeliveryStatus();
+      JSONObject note = noteFor(applied);
+
+      assertEquals(java.util.Map.of("deliveryStatus", "eTGODeliveryStatus"), applied);
+      assertEquals("deliveryStatus", note.getString("filter"));
+      assertEquals("eTGODeliveryStatus", note.getString("evaluatedOn"));
+      assertEquals("The filter on deliveryStatus was evaluated on eTGODeliveryStatus, which holds"
+          + " the value this list shows for deliveryStatus.", note.getString("reason"));
+    }
+
+    /**
+     * The canonical purchase-order case: the spec excludes the stored twin. The evaluation is
+     * unchanged — still {@code coalesce(<twin>, <virtual>)} — but the note must not name a field
+     * the caller would be refused with 422 for filtering on, so {@code applied} records a
+     * {@code null} target and the entry carries no {@code evaluatedOn}.
+     */
+    @Test
+    @DisplayName("an alias target the spec excludes is evaluated but never named")
+    void excludedAliasTargetIsEvaluatedButNotNamed() throws Exception {
+      declareStatusTwins();
+      curate("EM_ETGO_Delivery_Status", Boolean.FALSE, Boolean.FALSE, null, null);
+      java.util.Map<String, String> applied = new java.util.LinkedHashMap<>();
+
+      String where = McpQuerySupport.buildWhereFromFilters(
+          fields("deliveryStatus", new JSONObject().put("lt", 100)), adTab, specEntity(),
+          java.util.Map.of("deliveryStatus", "eTGODeliveryStatus"), applied, null);
+
+      assertEquals("coalesce(e.eTGODeliveryStatus, e." + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY
+          + ".deliveryStatus) < 100", where);
+      assertEquals(1, applied.size(), applied.toString());
+      assertTrue(applied.containsKey("deliveryStatus"), applied.toString());
+      assertNull(applied.get("deliveryStatus"), applied.toString());
+
+      JSONObject note = noteFor(applied);
+      assertEquals("deliveryStatus", note.getString("filter"));
+      assertFalse(note.has("evaluatedOn"), note.toString());
+      String reason = note.getString("reason");
+      assertFalse(reason.contains("eTGODeliveryStatus"), reason);
+      assertEquals("The filter on deliveryStatus was evaluated on the stored value this list shows"
+          + " for deliveryStatus; the field holding that value is not exposed by this spec.",
+          reason);
+    }
+
+    /**
+     * The exclusion is the one {@code excludedPropertyNames} resolves, MCP_CONFIG included: a twin
+     * whose row says {@code ISINCLUDED = 'N'} but whose entity reclaims it with
+     * {@code fields.included:true} is filterable, so the note names it.
+     */
+    @Test
+    @DisplayName("an excluded alias target reclaimed by MCP_CONFIG is named again")
+    void reclaimedAliasTargetIsNamed() throws Exception {
+      declareStatusTwins();
+      curate("EM_ETGO_Delivery_Status", Boolean.FALSE, Boolean.FALSE, null,
+          "{\"fields\":{\"included\":true,\"reason\":\"alias fixture\"}}");
+
+      java.util.Map<String, String> applied = filterOnDeliveryStatus();
+
+      assertEquals(java.util.Map.of("deliveryStatus", "eTGODeliveryStatus"), applied);
+      assertEquals("eTGODeliveryStatus", noteFor(applied).getString("evaluatedOn"));
+    }
+
+    @Test
+    @DisplayName("a named and an unnamed alias are both reported, in order, each in its shape")
+    void mixedAliasesAreReportedInOrder() throws Exception {
+      java.util.Map<String, String> applied = new java.util.LinkedHashMap<>();
+      applied.put("deliveryStatus", "eTGODeliveryStatus");
+      applied.put("invoiceStatus", null);
+      JSONObject body = new JSONObject();
+
+      McpQuerySupport.attachFilterAliases(body, applied);
+
+      JSONArray notes = body.getJSONArray(McpQuerySupport.KEY_FILTER_ALIASES);
+      assertEquals(2, notes.length(), notes.toString());
+      JSONObject named = notes.getJSONObject(0);
+      assertEquals("deliveryStatus", named.getString("filter"));
+      assertEquals("eTGODeliveryStatus", named.getString("evaluatedOn"));
+      JSONObject unnamed = notes.getJSONObject(1);
+      assertEquals("invoiceStatus", unnamed.getString("filter"));
+      assertFalse(unnamed.has("evaluatedOn"), unnamed.toString());
+      assertTrue(unnamed.getString("reason").contains("not exposed by this spec"),
+          unnamed.toString());
+    }
+
+    @Test
+    @DisplayName("a null or empty applied map adds no filterAliases key")
+    void noAppliedAliasAddsNoNote() throws Exception {
+      JSONObject fromNull = new JSONObject();
+      JSONObject fromEmpty = new JSONObject();
+
+      McpQuerySupport.attachFilterAliases(fromNull, null);
+      McpQuerySupport.attachFilterAliases(fromEmpty, new java.util.LinkedHashMap<>());
+
+      assertFalse(fromNull.has(McpQuerySupport.KEY_FILTER_ALIASES), fromNull.toString());
+      assertFalse(fromEmpty.has(McpQuerySupport.KEY_FILTER_ALIASES), fromEmpty.toString());
+    }
+
+    /** Filter {@code deliveryStatus < 100} with the order headers' alias; returns what applied. */
+    private java.util.Map<String, String> filterOnDeliveryStatus() throws Exception {
+      java.util.Map<String, String> applied = new java.util.LinkedHashMap<>();
+      McpQuerySupport.buildWhereFromFilters(fields("deliveryStatus", new JSONObject().put("lt", 100)),
+          adTab, specEntity(), java.util.Map.of("deliveryStatus", "eTGODeliveryStatus"), applied,
+          null);
+      return applied;
+    }
+
+    /** The single {@code filterAliases} entry {@code attachFilterAliases} builds from applied. */
+    private JSONObject noteFor(java.util.Map<String, String> applied) throws Exception {
+      JSONObject body = new JSONObject();
+      McpQuerySupport.attachFilterAliases(body, applied);
+      JSONArray notes = body.getJSONArray(McpQuerySupport.KEY_FILTER_ALIASES);
+      assertEquals(1, notes.length(), notes.toString());
+      return notes.getJSONObject(0);
+    }
+
+    /**
+     * A misdeclared alias fails the read instead of filtering on the raw value: a target that is
+     * not a property of the entity, or one of another type than the filtered property (the value
+     * is formatted for the filtered property, so a String target would compare a Long literal).
+     *
+     * @param target the declared alias target
+     */
+    @ParameterizedTest(name = "deliveryStatus -> {0}")
+    @ValueSource(strings = { "noSuchTwin", "documentNo" })
+    @DisplayName("an alias to a missing or differently typed property fails the read")
+    void misdeclaredAliasFailsTheRead(String target) throws Exception {
+      declareStatusTwins();
+      Property text = declareProperty("documentNo", "DocumentNo");
+      when(text.isPrimitive()).thenReturn(true);
+      doReturn(String.class).when(text).getPrimitiveObjectType();
+
+      IllegalStateException ex = assertThrows(IllegalStateException.class,
+          () -> McpQuerySupport.buildWhereFromFilters(fields("deliveryStatus", 100), adTab,
+              specEntity(), java.util.Map.of("deliveryStatus", target), null, null));
+
+      assertTrue(ex.getMessage().contains(target), ex.getMessage());
+    }
+
+    /** The virtual {@code deliveryStatus} (computed) and its stored twin (a mapped column). */
+    private void declareStatusTwins() {
+      Property virtual = declareProperty("deliveryStatus", "DeliveryStatus");
+      when(virtual.isComputedColumn()).thenReturn(true);
+      when(virtual.isPrimitive()).thenReturn(true);
+      doReturn(Long.class).when(virtual).getPrimitiveObjectType();
+      Property stored = declareProperty("eTGODeliveryStatus", "EM_ETGO_Delivery_Status");
+      when(stored.isComputedColumn()).thenReturn(false);
+      when(stored.isPrimitive()).thenReturn(true);
+      doReturn(Long.class).when(stored).getPrimitiveObjectType();
+    }
+  }
+
+  static Stream<Arguments> aliasedFilterCases() {
+    String aliased = "coalesce(e.eTGODeliveryStatus, e." + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY
+        + ".deliveryStatus)";
+    return Stream.of(
+        Arguments.of("{\"deliveryStatus\":100}", "deliveryStatus", aliased + "=100"),
+        Arguments.of("{\"deliveryStatus\":{\"lt\":100}}", "deliveryStatus", aliased + " < 100"),
+        Arguments.of("{\"deliveryStatus\":{\"between\":[10,20]}}", "deliveryStatus",
+            aliased + " between 10 and 20"),
+        Arguments.of("{\"DeliveryStatus\":100}", "deliveryStatus", aliased + "=100"),
+        Arguments.of("{\"deliveryStatus\":100}", "invoiceStatus",
+            "e." + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY + ".deliveryStatus=100"));
+  }
+
+  // ── property-path fields (ETP-6148) ───────────────────────────────────
+
+  /**
+   * ETP-6148: a property-path field's API key is never a property of the entity. Filters on it
+   * are compared on the property its path ends on, a write of it is refused as read-only, and the
+   * list's grid fields carry it in its position. The paths are those of the mocked remittance-line
+   * model of {@code NeoPropertyPathsTestSupport}, served by a stubbed {@code NeoFieldFilter}.
+   */
+  @Nested
+  @DisplayName("property-path fields: filtered on their path, never written (ETP-6148)")
+  class PropertyPathFields {
+
+    private MockedStatic<com.etendoerp.go.schemaforge.NeoFieldFilter> filterStatic;
+
+    @BeforeEach
+    void stubThePaths() {
+      com.etendoerp.go.schemaforge.NeoFieldFilter filter =
+          mock(com.etendoerp.go.schemaforge.NeoFieldFilter.class);
+      com.etendoerp.go.schemaforge.NeoPropertyPaths paths =
+          com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.allPaths();
+      when(filter.propertyPaths()).thenReturn(paths);
+      filterStatic = mockStatic(com.etendoerp.go.schemaforge.NeoFieldFilter.class,
+          org.mockito.Mockito.CALLS_REAL_METHODS);
+      filterStatic.when(() -> com.etendoerp.go.schemaforge.NeoFieldFilter.forEntity(
+          org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(ENTITY_NAME)))
+          .thenReturn(filter);
+    }
+
+    @AfterEach
+    void closeThePaths() {
+      filterStatic.close();
+    }
+
+    private String where(String json) throws Exception {
+      return McpQuerySupport.buildWhereFromFilters(new JSONObject(json), adTab, specEntity(),
+          null);
+    }
+
+    @Test
+    @DisplayName("equality on a reference path compares its .id")
+    void equalityOnAReferencePath() throws Exception {
+      assertEquals("e.paymentScheduleDetail.businessPartner.id='BP-1'",
+          where("{\"scheduleBusinessPartner\":\"BP-1\"}"));
+    }
+
+    @Test
+    @DisplayName("equality and an operator on a value path compare the value")
+    void equalityAndOperatorsOnAValuePath() throws Exception {
+      assertEquals("e.paymentScheduleDetail.amount=5", where("{\"scheduleAmount\":5}"));
+      assertEquals("e.paymentScheduleDetail.amount > 1",
+          where("{\"scheduleAmount\":{\"gt\":1}}"));
+      assertEquals("e.paymentScheduleDetail.amount between 1 and 9",
+          where("{\"scheduleAmount\":{\"between\":[1,9]}}"));
+    }
+
+    @Test
+    @DisplayName("in on a reference path compares the ids")
+    void inOnAReferencePath() throws Exception {
+      assertEquals("e.paymentScheduleDetail.businessPartner.id in ('A', 'B')",
+          where("{\"scheduleBusinessPartner\":{\"in\":[\"A\",\"B\"]}}"));
+    }
+
+    @Test
+    @DisplayName("a path ending on a computed column goes through the proxy")
+    void aComputedTargetGoesThroughTheProxy() throws Exception {
+      assertEquals("e.paymentScheduleDetail.businessPartner."
+          + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY + ".creditUsed < 100",
+          where("{\"partnerCreditUsed\":{\"lt\":100}}"));
+    }
+
+    @Test
+    @DisplayName("a real property never looks the paths up")
+    void aRealPropertySkipsThePathLookup() throws Exception {
+      Property prop = declareProperty("documentNo", "DocumentNo");
+      when(prop.isPrimitive()).thenReturn(true);
+      doReturn(String.class).when(prop).getPrimitiveObjectType();
+
+      assertEquals("e.documentNo='1001'", where("{\"documentNo\":\"1001\"}"));
+      filterStatic.verify(() -> com.etendoerp.go.schemaforge.NeoFieldFilter.forEntity(
+          org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString()),
+          org.mockito.Mockito.never());
+    }
+
+    @Test
+    @DisplayName("writing a path key answers 422 read_only_field")
+    void aPathKeyWriteIsRefusedAsReadOnly() throws Exception {
+      for (String key : new String[] { "scheduleBusinessPartner",
+          "scheduleBusinessPartner$_identifier", "scheduleAmount" }) {
+        McpRoutingException thrown = assertThrows(McpRoutingException.class,
+            () -> write(fields(key, "x"), specEntity()), key);
+
+        JSONObject envelope = thrown.toEnvelope();
+        assertEquals(422, envelope.getInt(McpConstants.KEY_STATUS));
+        assertEquals(McpConstants.ERROR_READ_ONLY_FIELD,
+            envelope.getString(McpConstants.KEY_ERROR));
+        assertEquals(key, envelope.getString(McpConstants.PARAM_FIELD));
+      }
+    }
+
+    @Test
+    @DisplayName("an unknown key is still reported, not refused as read-only")
+    void anUnknownKeyIsStillReported() throws Exception {
+      Set<String> unknown = new TreeSet<>();
+
+      McpWriteRequestSupport.mapFieldsToDalProperties(fields("notAPath", "x"), adTab,
+          specEntity(), unknown);
+
+      assertEquals(Set.of("notAPath"), unknown);
+    }
+
+    @Test
+    @DisplayName("the list's grid fields carry the path column in its position")
+    void gridFieldsIncludeThePathColumnInPosition() throws Exception {
+      declareProperty("documentNo", "DocumentNo");
+      curate("DocumentNo", Boolean.TRUE, Boolean.FALSE, null, null);
+      curatedRows.add(pathRow(com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.PATH_PARTNER));
+      curatedRows.add(pathRow("paymentScheduleDetail.unknownStep"));
+      declareProperty("grandTotalAmount", "GrandTotal");
+      curate("GrandTotal", Boolean.TRUE, Boolean.FALSE, null, null);
+
+      Set<String> grid = McpQuerySupport.gridFields(specEntity(), adTab);
+
+      assertEquals(List.of("documentNo", "scheduleBusinessPartner", "grandTotalAmount"),
+          new ArrayList<>(grid), "a path that is not a declared field is left out");
+    }
+
+    // ---- W2: the paths are looked up zero times when known, at most once otherwise
+
+    private com.etendoerp.go.schemaforge.NeoPropertyPaths knownPaths() {
+      return com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.allPaths();
+    }
+
+    private void verifyLookups(int times) {
+      filterStatic.verify(() -> com.etendoerp.go.schemaforge.NeoFieldFilter.forEntity(
+          org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString()),
+          org.mockito.Mockito.times(times));
+    }
+
+    @Test
+    @DisplayName("filters with the paths already known never look them up")
+    void knownPathsAreNeverLookedUpByTheFilters() throws Exception {
+      com.etendoerp.go.schemaforge.NeoPropertyPaths paths = knownPaths();
+
+      String where = McpQuerySupport.buildWhereFromFilters(
+          new JSONObject("{\"scheduleAmount\":5,\"scheduleBusinessPartner\":\"BP-1\"}"),
+          adTab, specEntity(), java.util.Map.of(), null, paths, null);
+
+      assertTrue(where.contains("e.paymentScheduleDetail.amount=5"), where);
+      assertTrue(where.contains("e.paymentScheduleDetail.businessPartner.id='BP-1'"), where);
+      verifyLookups(0);
+    }
+
+    @Test
+    @DisplayName("filters without known paths look them up once, whatever the number of path keys")
+    void unknownPathsAreLookedUpOnceByTheFilters() throws Exception {
+      where("{\"scheduleAmount\":5,\"scheduleBusinessPartner\":\"BP-1\","
+          + "\"partnerCreditUsed\":{\"gt\":1}}");
+
+      verifyLookups(1);
+    }
+
+    @Test
+    @DisplayName("grid fields with the paths already known never look them up")
+    void knownPathsAreNeverLookedUpByTheGridFields() throws Exception {
+      com.etendoerp.go.schemaforge.NeoPropertyPaths paths = knownPaths();
+      curatedRows.add(pathRow(com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.PATH_PARTNER));
+      curatedRows.add(pathRow(com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.PATH_AMOUNT));
+
+      Set<String> grid = McpQuerySupport.gridFields(specEntity(), adTab, paths);
+
+      assertEquals(List.of("scheduleBusinessPartner", "scheduleAmount"), new ArrayList<>(grid));
+      verifyLookups(0);
+    }
+
+    @Test
+    @DisplayName("grid fields without known paths look them up once for several path rows")
+    void unknownPathsAreLookedUpOnceByTheGridFields() throws Exception {
+      curatedRows.add(pathRow(com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.PATH_PARTNER));
+      curatedRows.add(pathRow(com.etendoerp.go.schemaforge.NeoPropertyPathsTestSupport.PATH_AMOUNT));
+
+      McpQuerySupport.gridFields(specEntity(), adTab);
+
+      verifyLookups(1);
+    }
+
+    @Test
+    @DisplayName("a write body with several unknown keys looks the paths up once")
+    void aWriteBodyLooksThePathsUpOnce() throws Exception {
+      Set<String> unknown = new TreeSet<>();
+      JSONObject body = new JSONObject().put("notAPath", "x").put("alsoNotAPath", "y")
+          .put("stillNot", "z");
+
+      McpWriteRequestSupport.mapFieldsToDalProperties(body, adTab, specEntity(), unknown);
+
+      assertEquals(Set.of("notAPath", "alsoNotAPath", "stillNot"), unknown);
+      verifyLookups(1);
+    }
+
+    @Test
+    @DisplayName("refuseIfPropertyPath fills its cache on first use and reuses it")
+    void refuseIfPropertyPathCachesTheLookup() {
+      com.etendoerp.go.schemaforge.NeoPropertyPaths[] cache =
+          new com.etendoerp.go.schemaforge.NeoPropertyPaths[1];
+      SFEntity entity = specEntity();
+
+      McpWriteRequestSupport.refuseIfPropertyPath("notAPath", entity, dalEntity, cache);
+      assertTrue(cache[0] != null, "filled on first use");
+      com.etendoerp.go.schemaforge.NeoPropertyPaths first = cache[0];
+      McpWriteRequestSupport.refuseIfPropertyPath("alsoNotAPath", entity, dalEntity, cache);
+      assertThrows(McpRoutingException.class, () -> McpWriteRequestSupport
+          .refuseIfPropertyPath("scheduleAmount", entity, dalEntity, cache));
+
+      assertTrue(first == cache[0], "the same lookup is reused");
+      verifyLookups(1);
+    }
+
+    @Test
+    @DisplayName("refuseIfPropertyPath never looks up for parentId or without an entity")
+    void refuseIfPropertyPathSkipsParentIdAndNoEntity() {
+      com.etendoerp.go.schemaforge.NeoPropertyPaths[] cache =
+          new com.etendoerp.go.schemaforge.NeoPropertyPaths[1];
+
+      McpWriteRequestSupport.refuseIfPropertyPath(McpConstants.PARAM_PARENT_ID, specEntity(),
+          dalEntity, cache);
+      McpWriteRequestSupport.refuseIfPropertyPath("scheduleAmount", null, dalEntity, cache);
+
+      assertNull(cache[0]);
+      verifyLookups(0);
+    }
+
+    private SFField pathRow(String path) {
+      Entity fieldModel = mock(Entity.class);
+      when(fieldModel.hasProperty("propertyPath"))
+          .thenReturn(true);
+      SFField row = mock(SFField.class);
+      when(row.getADColumn()).thenReturn(null);
+      when(row.getEntity()).thenReturn(fieldModel);
+      when(row.get("propertyPath")).thenReturn(path);
+      when(row.isIncluded()).thenReturn(Boolean.TRUE);
+      when(row.isReadOnly()).thenReturn(Boolean.TRUE);
+      return row;
+    }
+  }
+
+  static Stream<Arguments> filterPathCases() {
+    String proxy = "e." + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY + ".";
+    return Stream.of(
+        Arguments.of("deliveryStatus", true, BigDecimal.class, "{\"deliveryStatus\":100}",
+            proxy + "deliveryStatus=100"),
+        Arguments.of("deliveryStatus", true, BigDecimal.class,
+            "{\"deliveryStatus\":{\"between\":[10,20]}}",
+            proxy + "deliveryStatus between 10 and 20"),
+        Arguments.of("grandTotalAmount", false, BigDecimal.class,
+            "{\"grandTotalAmount\":{\"gt\":5}}", "e.grandTotalAmount > 5"),
+        Arguments.of("businessPartner", false, null, "{\"businessPartner\":\"BP-1\"}",
+            "e.businessPartner.id='BP-1'"),
+        Arguments.of("lastShipment", true, null, "{\"lastShipment\":\"SH-1\"}",
+            proxy + "lastShipment.id='SH-1'"));
   }
 }

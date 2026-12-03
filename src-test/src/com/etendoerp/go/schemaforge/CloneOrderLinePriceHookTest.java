@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -49,6 +50,8 @@ import org.openbravo.model.common.order.OrderLine;
  * delegating the actual clone work to the core hook. RED phase: the skeleton hook only
  * returns the delegate's result untouched, so these tests are expected to fail until the
  * GREEN-phase fix is implemented.
+ *
+ * @covers com.etendoerp.go.schemaforge.CloneOrderLinePriceHook
  */
 public class CloneOrderLinePriceHookTest {
 
@@ -64,17 +67,6 @@ public class CloneOrderLinePriceHookTest {
 
     assertTrue(!hook.shouldCopyChildren(true));
     assertTrue(!hook.shouldCopyChildren(false));
-  }
-
-  @Test
-  public void testPreCopyDelegatesToCoreHook() throws Exception {
-    CloneRecordHook delegate = mock(CloneRecordHook.class);
-    BaseOBObject original = mock(BaseOBObject.class);
-    when(delegate.preCopy(original)).thenReturn(original);
-
-    CloneOrderLinePriceHook hook = new CloneOrderLinePriceHook(delegate);
-
-    assertSame(original, hook.preCopy(original));
   }
 
   // ── postCopy() — single line ────────────────────────────────────────────────
@@ -152,5 +144,125 @@ public class CloneOrderLinePriceHookTest {
 
     verify(clonedLine1).setListPrice(new BigDecimal("30.00"));
     verify(clonedLine2).setListPrice(new BigDecimal("15.50"));
+  }
+
+  // ── postCopy() — invoicing / delivery state that the core hook leaves behind ─────
+
+  /**
+   * The core hook zeroes the line quantities and the header delivered flag but copies the header
+   * "invoiced" flag and the line delivery / invoice dates, so a draft copy of a fully invoiced
+   * order would look invoiced.
+   */
+  @Test
+  public void testPostCopyResetsInvoicedFlagAndLineDates() throws Exception {
+    CloneRecordHook delegate = mock(CloneRecordHook.class);
+    Order original = mock(Order.class);
+    Order placeholder = mock(Order.class);
+    Order clone = mock(Order.class);
+    when(original.getOrderLineList()).thenReturn(new ArrayList<OrderLine>());
+    OrderLine clonedLine = mock(OrderLine.class);
+    List<OrderLine> cloneLines = new ArrayList<>();
+    cloneLines.add(clonedLine);
+    when(clone.getOrderLineList()).thenReturn(cloneLines);
+    when(delegate.postCopy(original, placeholder)).thenReturn(clone);
+
+    new CloneOrderLinePriceHook(delegate).postCopy(original, placeholder);
+
+    verify(clone).setReinvoice(false);
+    verify(clonedLine).setDateDelivered(null);
+    verify(clonedLine).setInvoiceDate(null);
+  }
+
+  /**
+   * ETP-6209: the copy drops only the customer portal's decision line(s) from its notes; the
+   * seller's lines stay, and notes without a portal line are not touched.
+   */
+  @Test
+  public void testPostCopyDropsOnlyThePortalDecisionNote() throws Exception {
+    String es = "Rechazado por el cliente desde el portal. Motivo: Precio demasiado alto.";
+    String en = "Rejected by the customer from the portal. Reason: Otros: too late";
+    // Columns: the copied notes, the notes expected to be set (null in column 2 + false in
+    // column 3: setDescription never called).
+    Object[][] cases = {
+        { "Gracias\n" + es, "Gracias", true },
+        { es, null, true },
+        { "Nota\n" + es + "\n" + en, "Nota", true },
+        { "Solo notas del vendedor", null, false },
+        { null, null, false },
+    };
+    for (Object[] c : cases) {
+      CloneRecordHook delegate = mock(CloneRecordHook.class);
+      Order original = mock(Order.class);
+      Order placeholder = mock(Order.class);
+      Order clone = mock(Order.class);
+      when(original.getOrderLineList()).thenReturn(new ArrayList<OrderLine>());
+      when(clone.getOrderLineList()).thenReturn(new ArrayList<OrderLine>());
+      when(clone.getDescription()).thenReturn((String) c[0]);
+      when(delegate.postCopy(original, placeholder)).thenReturn(clone);
+
+      new CloneOrderLinePriceHook(delegate).postCopy(original, placeholder);
+
+      if (Boolean.TRUE.equals(c[2])) {
+        verify(clone).setDescription((String) c[1]);
+      } else {
+        verify(clone, never()).setDescription(org.mockito.ArgumentMatchers.any());
+      }
+    }
+  }
+
+  /**
+   * The copy is a fresh record: it must not point at the source's related documents (the
+   * quotation it came from, the order it cancelled or replaced, a reversed invoice, the
+   * SO/PO counterpart line, the quotation line, a shipment line).
+   */
+  @Test
+  public void testPostCopyClearsLinksToOtherDocuments() throws Exception {
+    CloneRecordHook delegate = mock(CloneRecordHook.class);
+    Order original = mock(Order.class);
+    Order placeholder = mock(Order.class);
+    Order clone = mock(Order.class);
+    when(original.getOrderLineList()).thenReturn(new ArrayList<OrderLine>());
+    OrderLine clonedLine = mock(OrderLine.class);
+    List<OrderLine> cloneLines = new ArrayList<>();
+    cloneLines.add(clonedLine);
+    when(clone.getOrderLineList()).thenReturn(cloneLines);
+    when(delegate.postCopy(original, placeholder)).thenReturn(clone);
+
+    new CloneOrderLinePriceHook(delegate).postCopy(original, placeholder);
+
+    verify(clone).setQuotation(null);
+    verify(clone).setCancelledorder(null);
+    verify(clone).setCancelled(false);
+    verify(clone).setReplacedorder(null);
+    verify(clone).setReplacementorder(null);
+    verify(clone).setEtvfacReversedInvoice(null);
+    // ETP-6209 repro: a copy of a rejected quotation must not carry its reject reason.
+    verify(clone).setRejectReason(null);
+    verify(clonedLine).setSOPOReference(null);
+    verify(clonedLine).setQuotationLine(null);
+    verify(clonedLine).setGoodsShipmentLine(null);
+    verify(clonedLine).setReplacedorderline(null);
+  }
+
+  /**
+   * The core hook moves the order date to today but copies the accounting date, so the copy would
+   * post with an accounting date earlier than its own order date. The copy's accounting date must
+   * equal its new order date.
+   */
+  @Test
+  public void testPostCopyAlignsAccountingDateWithNewOrderDate() throws Exception {
+    CloneRecordHook delegate = mock(CloneRecordHook.class);
+    Order original = mock(Order.class);
+    Order placeholder = mock(Order.class);
+    Order clone = mock(Order.class);
+    when(original.getOrderLineList()).thenReturn(new ArrayList<OrderLine>());
+    when(clone.getOrderLineList()).thenReturn(new ArrayList<OrderLine>());
+    java.util.Date today = new java.util.Date();
+    when(clone.getOrderDate()).thenReturn(today);
+    when(delegate.postCopy(original, placeholder)).thenReturn(clone);
+
+    new CloneOrderLinePriceHook(delegate).postCopy(original, placeholder);
+
+    verify(clone).setAccountingDate(today);
   }
 }

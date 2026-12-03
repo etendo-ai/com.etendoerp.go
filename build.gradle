@@ -60,27 +60,67 @@ sourceSets {
 * Declare Java dependencies using 'implementation'
 * Ex: implementation "com.sun.mail:javax.mail:1.6.2"
 */
+/**
+ * ETP-5751 — the single place the Datadog version is pinned. dd-openfeature (below) and the
+ * dd-java-agent baked into the runtime image MUST be the same version; see the dependency comment.
+ */
+ext.ddJavaAgentVersion = '1.66.0'
+
 dependencies {
-    implementation('com.etendoerp:openapi:[3.0.0,)')
-    implementation('com.etendoerp:webhookevents:[3.0.0,)')
-    implementation('com.etendoerp:copilot.extensions:[4.0.0,)')
+    implementation('com.etendoerp:openapi:3.2.0')
+    implementation('com.etendoerp:webhookevents:3.1.0')
+    implementation('com.etendoerp:copilot.extensions:4.4.0')
     implementation('com.etendoerp:copilot.toolpack:[3.3.0,)')
     implementation('com.etendoerp:db.extended:[1.3.7,)')
-    implementation('com.etendoerp:localization.spain.extensions:[4.0.0,)')
-    implementation('com.etendoerp:go.localization.es.data:[1.0.0,)')
+    implementation('com.etendoerp:localization.spain.extensions:4.5.1')
     implementation('com.etendoerp:bulk.posting.es_es:1.4.0')
     implementation('com.etendoerp:bulk.posting:3.0.0')
-    implementation('com.etendoerp:psd2.bank.integration:[2.0.0,)')
+    // ETP-6463 — 2.3.1 is the first PSD2 release whose BankIntegrationUrlUtils.buildBaseUrl() adds
+    // context.name only when context.url does not already end with it (Issue #151). PisPaymentBridge
+    // relies on it for the PIS return URL fallback and no longer collapses a repeated context path
+    // itself, so an older PSD2 would send the bank to /etendo/etendo/sws/pis-return again.
+    // Declared only here, with no AD_MODULE_DEPENDENCY row (as the SII and Verifactu extensions).
+    implementation('com.etendoerp:psd2.bank.integration:[2.3.1,)')
     implementation('io.modelcontextprotocol.sdk:mcp:1.1.1')
-    implementation('com.etendoerp:docker:[3.0.0,)')
-    implementation('com.etendoerp:accounting.dimensions.assets:[3.0.0,)')
-    implementation('com.etendoerp:accounting.dimensions.assets.template:[3.0.0,)')
-    implementation('com.etendoerp:payment.removal:[3.0.0,)')
+    implementation('com.etendoerp:docker:3.3.0')
+    implementation('com.etendoerp:accounting.dimensions.assets:3.2.0')
+    implementation('com.etendoerp:accounting.dimensions.assets.template:3.2.0')
+    implementation('com.etendoerp:payment.removal:3.2.0')
+    // ETP-6148 — SEPA remittances. com.etendoerp.go points ETGO_SF_* rows at the Classic Remittance
+    // window, reads and filters by REM_REMITTANCE.REMITTANCE_STATUS (added and maintained by the
+    // remittance module itself, ETP-6148) and reads the OBSEPAD mandate columns of C_BPARTNER.
+    // ETP-6247 — the floor is 5.2.1: up to 5.2.0 REMSelectInvoicesAndOrders.getScheduleDetailList
+    // did not skip the schedule details already linked to a payment, so the part of an invoice
+    // already in a confirmed remittance could be remitted again (CP-16; fixed in REM 5.2.1,
+    // ETP-5827). GO also guards it on its own (RemittanceTakenDetailsGuard.refuse), so an older
+    // REM never double-remits, but 5.2.1 is the version GO is tested against.
+    // com.etendoerp.automated.remittance must not pin an older REM either (it must require 5.2.1 or
+    // later, never an exact 5.2.0), or the resolution conflicts with this floor.
+    // ETP-6247 (CP-8) — the dependency is ALSO declared in the AD (AD_MODULE_DEPENDENCY, row
+    // org.openbravo.module.remittance): GO now adds two stored computed columns to REM_REMITTANCE
+    // (EM_Etgo_Line_Count, EM_Etgo_Total_Amt) that read REM_REMITTANCELINE, and the
+    // stored-computed-column engine refuses a dependency on a table of an undeclared module. This
+    // replaces the earlier decision of a Gradle-only dependency for the remittance module; every
+    // build that installs com.etendoerp.go must install it.
+    implementation('org.openbravo:module.remittance:[5.2.1,)')
+    implementation('org.openbravo:sepa.iso20022:[2.0.0,)')
+    implementation('org.openbravo:sepa.iso20022.coredirectdebit.customertobank:[2.0.0,)')
+    // ETP-6247 — «Confirmar» writes the payment remittance's file with Classic's pain.001.001.09
+    // generator (CreditTransfer), named by class on the provisioned SCT remittance type.
+    implementation('org.openbravo:sepa.iso20022.credittransfer.customertobank:[2.0.0,)')
+    // ETP-6148 — the remittance spec's ETGO_SF_FIELD rows reference columns of the automated
+    // remittance module (REM_Remittance.EM_Etar_Automaticprocess,
+    // REM_RemittanceLine_Cancel.EM_Etar_ReturnReceipt),
+    // and the automated-remittance work (returns and settlements) is planned on top of it. Without
+    // the module installed, update.database fails on ETGO_SF_FLD_COL_FK. Same Gradle-only pattern
+    // as the remittance module above: no AD_MODULE_DEPENDENCY row. It pins
+    // org.openbravo:module.remittance:5.2.0 exactly, which the range above resolves to.
+    implementation('com.etendoerp:automated.remittance:[3.2.0,)')
     implementation('com.google.api-client:google-api-client:2.8.1')
     // Feature flags: OpenFeature is the application-facing API. GoFeatureFlags.createProvider() is
-    // the single registration point that chooses the control plane — ConfigCat when an SDK key is
-    // configured, the local properties-backed provider otherwise. See
-    // docs/feature-flags-and-tenant-upgrade.md.
+    // the single registration point that chooses the control plane — Datadog when switched on and
+    // dd-java-agent is loaded, else ConfigCat when an SDK key is configured, else the local
+    // properties-backed provider. See docs/feature-flags-and-tenant-upgrade.md.
     implementation('dev.openfeature:sdk:1.20.1')
     // ETP-5267 — hosted control plane, so a flag can be flipped without a Tomcat restart. Pinned
     // rather than '0.1.+': this is a 0.x artifact with no API stability guarantee, and 0.1.1 is the
@@ -90,6 +130,13 @@ dependencies {
     // build; gson, slf4j-api and commons-codec are already deployed at HIGHER versions, which
     // Gradle's highest-wins resolution keeps, so nothing is double-bundled.
     implementation('dev.openfeature.contrib.providers:configcat:0.1.1')
+    // ETP-5751 — Datadog Feature Flags provider. It is only a bridge: the flag configuration is
+    // fetched by dd-java-agent, which must be loaded with -javaagent (GoFeatureFlags skips this arm
+    // when it is not). VERSION LOCK: this MUST equal the dd-java-agent version baked into the
+    // runtime image — the provider talks to the agent's internal bootstrap classes, which carry no
+    // compatibility guarantee across versions. deploy-staging.yml passes ddJavaAgentVersion to
+    // .github/docker/Dockerfile.runtime, whose pinned DD_JAVA_AGENT_SHA256 must be updated with it. Its only transitive dependency is dev.openfeature:sdk 1.20.1.
+    implementation("com.datadoghq:dd-openfeature:${ddJavaAgentVersion}")
     compileOnly 'io.swagger.core.v3:swagger-models:2.1.13'
     compileOnly 'org.apache.commons:commons-lang3:3.12.0'
     // ETP-4997 — xlsx export (NeoXlsxExportWriter). compileOnly, not implementation: POI is
@@ -99,6 +146,10 @@ dependencies {
     // Same pattern as commons-lang3 above. Version pinned to the deployed one — a compileOnly
     // that drifts ahead of the runtime jar compiles fine and fails with NoSuchMethodError.
     compileOnly 'org.apache.poi:poi-ooxml:5.4.0'
+    // ETP-6013 — the Verifactu tax QR on a server-rendered invoice (NeoPrintableCommons). The same
+    // coordinates com.etendoerp.verifactu declares, so the two never resolve different versions.
+    // Not part of the Etendo core deployment, hence implementation, not compileOnly.
+    implementation('com.google.zxing:core:3.5.3') { transitive = false }
     testImplementation 'junit:junit:4.13.2'
     compileOnly 'com.fasterxml.jackson.core:jackson-databind:2.15.3'
     testImplementation 'org.junit.jupiter:junit-jupiter-api:5.9.2'
@@ -110,70 +161,69 @@ dependencies {
 }
 
 /**
- * ETP-4766 — run DAL-backed integration tests in their own JVM.
+ * ETP-4766 — run this module's DAL-backed tests in a JVM of their own, apart from the mocked ones.
  *
- * <p>{@code ReactivatePaymentHandlerRemoveIntegrationTest} extends {@code OBBaseTest}, whose
- * {@code @BeforeClass} initializes the DAL layer. When it shares a Gradle test worker with the
- * mocked handler tests that run before it, the Apache JDBC pool singleton is left without a
- * datasource, and DAL initialization dies with:</p>
+ * <p>Mocked tests leave JVM-wide state behind that a DAL test cannot survive. Three leaks are
+ * known, and the first two are reported by {@code StaticStateLeakListener}:</p>
+ * <ul>
+ * <li>an unbalanced {@code OBContext.setAdminMode()}: {@code OBBaseTest}'s
+ * {@code TestWatcher.finished()} then throws {@code IllegalStateException: Test case should take
+ * care of reseting admin mode correctly...} on whichever DAL test runs next;</li>
+ * <li>a {@code JdbcExternalConnectionPool} whose first {@code initPool()} ran under mocked
+ * properties and kept an empty pool map: DAL setup then dies with {@code "datasource" is
+ * null};</li>
+ * <li>a static initializer that failed without a CDI container, such as
+ * {@code DefaultJsonDataService}'s {@code WeldUtils.getInstanceFromStaticBeanManager(...)}: the
+ * class stays unusable for the rest of the JVM ({@code NoClassDefFoundError: Could not initialize
+ * class}). Nothing can repair this one from outside the JVM.</li>
+ * </ul>
  *
- * <pre>
- *   OBException: Failed to load reference classes
- *    └─ NPE: DataSource.getConnection() — "datasource" is null
- *       at OBBaseTest.staticInitializeDalLayer(OBBaseTest.java:447)
- * </pre>
+ * <p>Gradle packs classes into workers in an order that changes whenever a class is added or
+ * removed, so which DAL test paid for a leak moved from one merge block to the next. The earlier
+ * fix gave each affected class a JVM of its own ({@code forkEvery = 1}) and listed them here by
+ * hand; it grew to 18 classes, about half a minute of JVM and DAL start-up each.</p>
  *
- * <p>This is state leaking across classes inside one JVM, not a missing database: the other
- * {@code OBBaseTest} subclasses in this module initialize the DAL fine in the very same run. It
- * surfaced when this merge block added enough test classes to change how Gradle distributes them
- * across workers, which is also why it reproduces identically instead of coming and going.</p>
+ * <p>The DAL tests do not leak into each other: all of them pass together in a single JVM. So the
+ * split is by kind instead of by class: the root {@code test} task skips every
+ * {@code com.etendoerp.go} {@code *IntegrationTest}, and {@code goIsolatedDalTest} runs them all
+ * in one JVM, finalizing {@code test}. Membership is the same naming convention that
+ * {@code goTestUnit} and {@code scripts/check-unit-test-classification.sh} already rely on, so a
+ * new DAL test needs no entry here. The task keeps its old name because CI publishes its report
+ * from {@code build/reports/tests/goIsolatedDalTest}.</p>
  *
- * <p>ETP-4722 added a second symptom of the same contamination: a test whose assertions all
- * PASSED still fails because {@code OBBaseTest}'s {@code TestWatcher.finished()} finds the
- * admin-mode stack dirty and throws {@code IllegalStateException: Test case should take care of
- * reseting admin mode correctly...}. {@code OBContext.adminModeStack} is a static
- * {@code ThreadLocal} that {@code OBContext.setOBContext()} does not reset, and Gradle reuses one
- * "Test worker" thread across classes, so an unbalanced {@code setAdminMode()} left by any earlier
- * test in the worker is charged to whichever {@code OBBaseTest} subclass runs next. See
- * {@code docs/test-jvm-isolation.md} for both symptoms.</p>
- *
- * <p>The fix isolates the affected class into its own {@code Test} task with {@code forkEvery = 1},
- * so it always gets a pristine JVM. It is wired as {@code finalizedBy} the root {@code test} task
- * rather than as a separate CI step, so it keeps running in Jenkins without touching the pipeline
- * definition, and its failures still fail the build. A focused test run whose command-line filter
- * cannot select any of these Go tests skips this unrelated finalizer; an unfiltered run or a
- * filter that reaches a Go isolated test still executes it. JaCoCo coverage is preserved: the root
- * {@code jacocoRootReport} globs {@code build/jacoco/ ** /*.exec}, which picks up the new task's
- * execution data automatically.</p>
+ * <p>A {@code --tests} filter given to {@code test} also selects what this task runs, and
+ * {@code test} does not fail when such a filter only matches DAL tests, which it no longer runs.
+ * A filter that matches no Go DAL test skips this task. JaCoCo coverage is preserved: the root
+ * {@code jacocoRootReport} globs {@code build/jacoco/ ** /*.exec}.</p>
  *
  * <p>The root {@code test} task is contributed by the Etendo Gradle plugin and has no editable
  * source in this repository, so both the exclusion and the new task are declared here against
- * {@code rootProject}.</p>
+ * {@code rootProject}. See {@code docs/test-jvm-isolation.md}.</p>
  */
 // Declared as a local so the closures below capture it lexically, instead of relying on
 // property resolution against a delegate that is the root project / the task, not this module.
-def isolatedDalTests = [
-        '**/ReactivatePaymentHandlerRemoveIntegrationTest.class',
-        '**/CreateDraftInvoiceHandlerNegativeQuantityIntegrationTest.class',
-        '**/CreateDraftInvoiceHandlerPriceListRequiredIntegrationTest.class',
-        '**/CreateGoodsReceiptHandlerNegativeQuantityIntegrationTest.class',
-        '**/CreatePurchaseInvoiceHandlerNegativeQuantityIntegrationTest.class',
-        '**/AbstractInvoiceHeaderHandlerOriginInvoiceIntegrationTest.class',
+def dbBackedGoTests = [
+        '**/com/etendoerp/go/**/*IntegrationTest.class',
 ]
 
-def isolatedDalTestClasses = [
-        'com.etendoerp.go.schemaforge.handlers.ReactivatePaymentHandlerRemoveIntegrationTest',
-        'com.etendoerp.go.schemaforge.CreateDraftInvoiceHandlerNegativeQuantityIntegrationTest',
-        'com.etendoerp.go.schemaforge.CreateDraftInvoiceHandlerPriceListRequiredIntegrationTest',
-        'com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerNegativeQuantityIntegrationTest',
-        'com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerNegativeQuantityIntegrationTest',
-        'com.etendoerp.go.schemaforge.AbstractInvoiceHeaderHandlerOriginInvoiceIntegrationTest',
-]
+// Class names of the Go DAL tests, read from the sources, to tell whether a --tests filter reaches any.
+def goIntegrationTestClasses = {
+    def root = file('src-test/src')
+    def names = []
+    if (root.isDirectory()) {
+        root.eachFileRecurse(groovy.io.FileType.FILES) { f ->
+            if (f.name.endsWith('IntegrationTest.java')) {
+                names << (root.toPath().relativize(f.toPath()).toString() - '.java').replace(File.separator, '.')
+            }
+        }
+    }
+    names
+}
 
-def commandLineFilterReachesIsolatedGoTest = { requestedTestPatterns ->
+def commandLineFilterReachesGoIntegrationTest = { requestedTestPatterns, classNames ->
     requestedTestPatterns.isEmpty() || requestedTestPatterns.any { pattern ->
         String regex = '^' + pattern.replace('.', '\\.').replace('*', '.*') + '$'
-        isolatedDalTestClasses.any { className ->
+        classNames.any { className ->
             className ==~ regex || pattern.startsWith(className + '.')
         }
     }
@@ -185,23 +235,23 @@ rootProject.afterEvaluate { rootProj ->
         return
     }
 
-    isolatedDalTests.each { pattern -> rootTest.exclude(pattern) }
+    dbBackedGoTests.each { pattern -> rootTest.exclude(pattern) }
 
     def isolated = rootProj.tasks.findByName('goIsolatedDalTest')
     if (isolated == null) {
         isolated = rootProj.tasks.create('goIsolatedDalTest', Test) { Test t ->
             t.group = 'verification'
-            t.description = 'Runs com.etendoerp.go DAL integration tests one per JVM (see modules/com.etendoerp.go/build.gradle).'
+            t.description = 'Runs the com.etendoerp.go DAL integration tests together in one JVM, apart from the mocked tests (see modules/com.etendoerp.go/build.gradle).'
 
             t.testClassesDirs = rootTest.testClassesDirs
             t.classpath = rootTest.classpath
 
-            // A fresh JVM per class — the whole point of this task.
-            t.forkEvery = 1
+            // One JVM for every DAL test, none shared with mocked tests — the whole point of this task.
+            t.forkEvery = 0
             t.maxParallelForks = 1
 
             t.useJUnitPlatform()
-            isolatedDalTests.each { pattern -> t.include(pattern) }
+            dbBackedGoTests.each { pattern -> t.include(pattern) }
 
             // Nothing to run is not an error: the module may be absent from a given build.
             t.filter.failOnNoMatchingTests = false
@@ -216,11 +266,299 @@ rootProject.afterEvaluate { rootProj ->
         }
     }
 
-    // Command-line --tests patterns are applied to the root Test task after project configuration.
-    // Inspect them at execution time: run the finalizer only when its own Go tests are eligible.
-    isolated.onlyIf {
-        commandLineFilterReachesIsolatedGoTest(rootTest.filter.commandLineIncludePatterns)
+    // Command-line --tests patterns reach the root Test task after project configuration, so they
+    // are read once the task graph is ready, before either task runs.
+    boolean reachesGoDalTest = true
+    rootProj.gradle.taskGraph.whenReady { graph ->
+        if (!graph.hasTask(rootTest)) {
+            return
+        }
+        def requested = rootTest.filter.commandLineIncludePatterns
+        reachesGoDalTest = commandLineFilterReachesGoIntegrationTest(requested, goIntegrationTestClasses())
+        if (!requested.isEmpty() && reachesGoDalTest) {
+            requested.each { pattern -> isolated.filter.includeTestsMatching(pattern) }
+            // The DAL tests this filter selects run in goIsolatedDalTest, not here.
+            rootTest.filter.failOnNoMatchingTests = false
+        }
     }
+    isolated.onlyIf { reachesGoDalTest }
 
     rootTest.finalizedBy isolated
+}
+
+/**
+ * ETP-6069 — how many JVMs {@code goTestUnit} runs side by side.
+ *
+ * <p>One by default, the serial run. Measured on 12 cores: 1 fork 341 s, 2 forks ~250 s, more
+ * forks no faster. Not worth it yet: with more than one fork, which classes share a JVM depends on
+ * scheduling, so a leak {@code StaticStateLeakListener} cannot repair (a failed static
+ * initializer, see {@code docs/test-jvm-isolation.md}) would turn into a CI failure nobody can
+ * reproduce. {@code -PgoTestUnitForks=N} runs N forks, for a local run or once those leaks are
+ * fixed at their source.</p>
+ */
+def goTestUnitForks = { rootProj ->
+    def requested = rootProj.findProperty('goTestUnitForks')
+    return requested == null ? 1 : Math.max(1, requested.toString().toInteger())
+}
+
+/**
+ * ETP-5695 — {@code goTestUnit}: the database-free half of this module's Java suite.
+ *
+ * <p>The module's test classes split cleanly in two. A few dozen reach {@code OBBaseTest} or
+ * {@code WeldBaseTest} through their {@code extends} chain, so they need a live database — and,
+ * for the {@code WeldBaseTest} ones, the CDI container that a full {@code ./gradlew install}
+ * leaves behind. The rest, the vast majority, are Mockito-only and need nothing but a compiled
+ * classpath. {@code scripts/check-unit-test-classification.sh} prints the current count; it is not
+ * repeated here because it changes with every new test. Today both halves run in one {@code ./gradlew test --tests "com.etendoerp.go.*"}, which is why
+ * the Java suite can only start after the pipeline's install, roughly an hour of job time before
+ * its first assertion.</p>
+ *
+ * <p>This task runs the second half on its own: the suite a developer can run with no Postgres and
+ * no Tomcat, and the one a PR pipeline can run before any environment exists. Membership is by
+ * naming convention: every {@code *IntegrationTest} is excluded, with no exceptions.</p>
+ *
+ * <p>{@code scripts/check-unit-test-classification.sh} enforces that split: a new DB-backed test
+ * that does not follow the convention fails that check, instead of failing inside a
+ * database-less pipeline with a DAL stack trace that looks like an infrastructure problem.</p>
+ *
+ * <p>It excludes {@code dbBackedGoTests}, declared above with {@code goIsolatedDalTest}. Declared
+ * against {@code rootProject} for the same reason as that task: the {@code test} task is contributed by the Etendo Gradle plugin and has no editable source in
+ * this repository.</p>
+ */
+rootProject.afterEvaluate { rootProj ->
+    def rootTest = rootProj.tasks.findByName('test')
+    if (rootTest == null || rootProj.tasks.findByName('goTestUnit') != null) {
+        return
+    }
+
+    rootProj.tasks.create('goTestUnit', Test) { Test t ->
+        t.group = 'verification'
+        t.description = 'Runs the com.etendoerp.go tests that need no database (see modules/com.etendoerp.go/build.gradle).'
+
+        t.testClassesDirs = rootTest.testClassesDirs
+        // Resources (Hibernate *.hbm.xml mappings, message bundles, META-INF/services) live next to
+        // the sources and reach build/classes only through Etendo's ant compile. A full Gradle
+        // recompile wipes them, and a pipeline with no install never runs that compile, so the
+        // tests that need them failed for a missing file. The same folders ant copies from go FIRST
+        // on the classpath: appended last, an older copy won instead, such as the message bundles
+        // inside a com.etendoerp.go jar that a local build leaves in WebContent/WEB-INF/lib. These
+        // folders hold no compiled classes, so class loading is unchanged.
+        def resourceDirs = ['src', 'src-gen'].collect { rootProj.file(it) }
+        ['modules', 'modules_core'].each { parent ->
+            def parentDir = rootProj.file(parent)
+            if (parentDir.isDirectory()) {
+                parentDir.eachDir { module -> resourceDirs << new File(module, 'src') }
+            }
+        }
+        t.classpath = rootProj.files(resourceDirs.findAll { it.isDirectory() }) + rootTest.classpath
+
+        t.useJUnitPlatform()
+        t.include '**/com/etendoerp/go/**/*Test.class'
+        dbBackedGoTests.each { pattern -> t.exclude pattern }
+
+        // The module may be absent from a given build: nothing to run is not an error.
+        t.filter.failOnNoMatchingTests = false
+
+        // Same JVM shape as the root task, so a test that passes here passes there.
+        t.systemProperties = rootTest.systemProperties
+        t.jvmArgs = rootTest.jvmArgs
+        t.minHeapSize = rootTest.minHeapSize
+        t.maxHeapSize = rootTest.maxHeapSize
+        t.workingDir = rootTest.workingDir
+        t.environment(rootTest.environment)
+        t.forkEvery = rootTest.forkEvery
+        t.maxParallelForks = goTestUnitForks(rootProj)
+    }
+
+    // goTestUnit's own coverage, read by scripts/check-diff-coverage.py. jacocoRootReport merges
+    // every *.exec under build/jacoco, stale ones from earlier runs included; this report reads
+    // only goTestUnit.exec and only this module's classes, so it describes the run that just ended.
+    rootProj.tasks.create('goTestUnitCoverageReport', JacocoReport) { JacocoReport r ->
+        r.group = 'verification'
+        r.description = 'JaCoCo XML of the last goTestUnit run, com.etendoerp.go classes only.'
+        r.mustRunAfter rootProj.tasks.named('goTestUnit')
+        r.executionData.setFrom(rootProj.file("${rootProj.buildDir}/jacoco/goTestUnit.exec"))
+        r.sourceDirectories.setFrom(rootProj.files('modules/com.etendoerp.go/src'))
+        r.classDirectories.setFrom(rootProj.fileTree(dir: "${rootProj.buildDir}/classes",
+                include: 'com/etendoerp/go/**/*.class'))
+        r.reports {
+            xml.required = true
+            html.required = false
+            csv.required = false
+            xml.outputLocation = rootProj.file(
+                    "${rootProj.buildDir}/reports/jacoco/goTestUnit/goTestUnit.xml")
+        }
+    }
+}
+
+/**
+ * Tests de schemaforge separados por célula (ventas, compras, almacenes, financiero, contabilidad, localizacion, plataforma).
+ *
+ * <p>Cada célula es un archivo {@code src-test/cells/<célula>.txt} con una clase de test por
+ * línea. Las clases {@code *IntegrationTest} usan la base de datos; el resto
+ * son con mocks. Los tests que pertenecen a varias células van en
+ * {@code src-test/cells/compartidos/<grupo>.txt}, y cada célula los suma con una línea
+ * {@code @incluye <grupo>}. Ejemplos:</p>
+ *
+ * <pre>
+ *   ./gradlew goCellTest -Pcell=ventas                      # mocks + integración de ventas
+ *   ./gradlew goCellTest -Pcell=ventas,compras -Pkind=mock  # solo los de mocks
+ *   ./gradlew goCellTest -Pcell=all -Pkind=integration      # todos los de integración
+ *   ./gradlew goCellList                                    # células y número de tests
+ *   ./gradlew goCellCheck                                   # falla si hay tests sin célula
+ * </pre>
+ *
+ * <p>Los de integración se ejecutan en {@code goCellIntegrationTest}, en una JVM sin tests de mocks,
+ * por el mismo motivo que {@code goIsolatedDalTest} (ver arriba). Los de mocks, en
+ * {@code goCellMockTest}.</p>
+ */
+def cellsDir = file('src-test/cells')
+def testsDir = file('src-test/src')
+
+def sharedCellsDir = new File(cellsDir, 'compartidos')
+
+// Clases listadas directamente en cada archivo, sin resolver los '@incluye': una entrada por archivo
+// ('ventas', 'compartidos/ventas-compras', ...). Es lo que valida goCellCheck.
+def readCellFiles = {
+    def files = [:] as TreeMap
+    def readDir = { File dir, String prefix ->
+        dir.listFiles({ f -> f.isFile() && f.name.endsWith('.txt') } as FileFilter)?.each { f ->
+            files[prefix + (f.name - '.txt')] = f.readLines('UTF-8')*.trim()
+                    .findAll { it && !it.startsWith('#') }
+        }
+    }
+    readDir(cellsDir, '')
+    readDir(sharedCellsDir, 'compartidos/')
+    files
+}
+
+// Células ejecutables con sus clases, incluyendo los grupos compartidos ('@incluye ventas-compras').
+def readCells = {
+    def files = readCellFiles()
+    def cells = [:] as TreeMap
+    files.findAll { !it.key.startsWith('compartidos/') }.each { cell, lines ->
+        cells[cell] = lines.collectMany { line ->
+            if (!line.startsWith('@incluye ')) {
+                return [line]
+            }
+            String shared = 'compartidos/' + line.substring('@incluye '.length()).trim()
+            if (!files.containsKey(shared)) {
+                throw new GradleException("La célula ${cell} incluye ${shared}.txt, que no existe en src-test/cells/")
+            }
+            files[shared]
+        }.unique()
+    }
+    cells
+}
+
+def isIntegrationTest = { String className -> className ==~ /.*IntegrationTest$/ }
+
+def selectedCellTests = { String kind ->
+    def cells = readCells()
+    String requested = rootProject.findProperty('cell')?.toString()
+    if (!requested) {
+        throw new GradleException("Indica la célula con -Pcell=<${cells.keySet().join('|')}|all>")
+    }
+    def names = requested == 'all' ? cells.keySet() : requested.split(',')*.trim()
+    def unknown = names.findAll { !cells.containsKey(it) }
+    if (unknown) {
+        throw new GradleException("Célula desconocida: ${unknown.join(', ')}. Disponibles: ${cells.keySet().join(', ')}")
+    }
+    String wanted = rootProject.findProperty('kind')?.toString() ?: 'all'
+    if (!(wanted in ['mock', 'integration', 'all'])) {
+        throw new GradleException("-Pkind debe ser mock, integration o all (recibido: ${wanted})")
+    }
+    if (wanted != 'all' && wanted != kind) {
+        return []
+    }
+    names.collectMany { cells[it] }.unique().findAll { isIntegrationTest(it) == (kind == 'integration') }
+}
+
+rootProject.afterEvaluate { rootProj ->
+    def rootTest = rootProj.tasks.findByName('test')
+    if (rootTest == null || rootProj.tasks.findByName('goCellTest') != null) {
+        return
+    }
+
+    def cellTask = { String name, String kind ->
+        rootProj.tasks.create(name, Test) { Test t ->
+            t.group = 'verification'
+            t.description = "Tests de schemaforge (${kind}) de las células indicadas con -Pcell."
+            t.testClassesDirs = rootTest.testClassesDirs
+            t.classpath = rootTest.classpath
+            t.useJUnitPlatform()
+            t.systemProperties = rootTest.systemProperties
+            t.jvmArgs = rootTest.jvmArgs
+            t.minHeapSize = rootTest.minHeapSize
+            t.maxHeapSize = rootTest.maxHeapSize
+            t.workingDir = rootTest.workingDir
+            t.environment(rootTest.environment)
+            t.filter.failOnNoMatchingTests = false
+            // Siempre se ejecutan: el resultado depende de -Pcell/-Pkind, no de las entradas.
+            t.outputs.upToDateWhen { false }
+
+            // Solo se lee -Pcell cuando se pide una de estas tareas, para no romper el resto de builds.
+            def runsCellTests = rootProj.gradle.startParameter.taskNames.any { taskName ->
+                taskName.tokenize(':').last() in ['goCellTest', 'goCellMockTest', 'goCellIntegrationTest']
+            }
+            def selected = runsCellTests ? selectedCellTests(kind) : []
+            selected.each { className -> t.filter.includeTestsMatching(className) }
+            t.onlyIf { !selected.isEmpty() }
+        }
+    }
+
+    def mockTask = cellTask('goCellMockTest', 'mock')
+    def integrationTask = cellTask('goCellIntegrationTest', 'integration')
+    integrationTask.mustRunAfter mockTask
+
+    rootProj.tasks.create('goCellTest') { t ->
+        t.group = 'verification'
+        t.description = 'Tests de schemaforge por célula: -Pcell=ventas[,compras|all] -Pkind=mock|integration|all'
+        t.dependsOn mockTask, integrationTask
+    }
+
+    rootProj.tasks.create('goCellList') { t ->
+        t.group = 'verification'
+        t.description = 'Lista las células de tests de schemaforge y cuántos tests tiene cada una.'
+        t.doLast {
+            readCells().each { cell, tests ->
+                int integration = tests.count { isIntegrationTest(it) }
+                println String.format('%-28s mocks=%3d  integración=%2d', cell, tests.size() - integration, integration)
+            }
+        }
+    }
+
+    rootProj.tasks.create('goCellCheck') { t ->
+        t.group = 'verification'
+        t.description = 'Falla si algún test de src-test no está en ninguna célula o está en varias.'
+        t.doLast {
+            // Cada clase debe estar en un solo archivo; una célula puede además incluir grupos compartidos.
+            readCells()
+            def assigned = readCellFiles().collectMany { cell, tests ->
+                tests.findAll { !it.startsWith('@incluye ') }.collect { [it, cell] }
+            }
+            def byClass = assigned.groupBy { it[0] }
+            def existing = []
+            testsDir.eachFileRecurse(groovy.io.FileType.FILES) { f ->
+                if (!f.name.endsWith('.java')) {
+                    return
+                }
+                String src = f.getText('UTF-8')
+                if (src =~ /@(org\.junit\.(jupiter\.api\.)?)?(Test|ParameterizedTest)\b/ && !(src =~ /abstract\s+class/)) {
+                    String rel = testsDir.toPath().relativize(f.toPath()).toString()
+                    existing << (rel - '.java').replace(File.separator, '.')
+                }
+            }
+            def missing = existing - byClass.keySet()
+            def stale = byClass.keySet() - existing
+            def duplicated = byClass.findAll { it.value.size() > 1 }
+            missing.each { println "Sin célula: ${it}" }
+            stale.each { println "En una célula pero ya no existe: ${it}" }
+            duplicated.each { k, v -> println "En varias células (${v*.getAt(1).join(', ')}): ${k}" }
+            if (missing || stale || duplicated) {
+                throw new GradleException("Revisa src-test/cells/: ${missing.size()} sin célula, ${stale.size()} obsoletos, ${duplicated.size()} duplicados.")
+            }
+            println "OK: ${existing.size()} clases de test, cada una en un solo archivo de célula."
+        }
+    }
 }

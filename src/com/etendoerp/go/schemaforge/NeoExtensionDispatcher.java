@@ -92,6 +92,14 @@ public final class NeoExtensionDispatcher {
     try {
       response = invoke(request, customization);
     } catch (RuntimeException e) {
+      // ETP-5051 — a NEO action's created rows refused by a plan quota (NeoQuotaCreateCheck)
+      // answer the CRUD gate's 403 QUOTA_EXCEEDED on every channel, even when the customization
+      // let the refusal escape or wrapped it. Structural: driven by the exception type only.
+      NeoResponse quotaRefusal = NeoQuotaCreateCheck.responseFor(e);
+      if (quotaRefusal != null) {
+        return finish(request, customization, quotaRefusal,
+            NeoExtensionOutcome.RESOLVED_AND_RAN);
+      }
       finish(request, customization, null, NeoExtensionOutcome.FAILED);
       throw e;
     }
@@ -200,6 +208,13 @@ public final class NeoExtensionDispatcher {
    * that is indistinguishable from a working dispatch everywhere else in the system.</p>
    */
   private static void logTrace(NeoExtensionTrace trace) {
+    // ETP-5693: an entity with no qualifier and no annotation is the normal case, not the anomaly
+    // the INFO line exists for; every REST call now dispatches, so keep that one at DEBUG.
+    if (trace.outcome() == NeoExtensionOutcome.NO_CUSTOMIZATION && StringUtils.isBlank(trace.qualifier())) {
+      log.debug("NeoExtension dispatched: spec={} entity={} surface={} channel={} outcome={}",
+          trace.specName(), trace.entityName(), trace.surface(), trace.channel(), trace.outcome());
+      return;
+    }
     String prefix = trace.outcome() == NeoExtensionOutcome.RESOLVED_AND_RAN
         || trace.outcome() == NeoExtensionOutcome.RESOLVED_RETURNED_NULL ? "(debug)" : "(warn)";
     log.info(

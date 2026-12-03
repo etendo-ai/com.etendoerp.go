@@ -16,11 +16,13 @@
  */
 package com.etendoerp.go.schemaforge.selector.policy;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
@@ -101,6 +103,33 @@ public final class ProductPriceSelectorPolicy implements SelectorEnrichmentPolic
     return response;
   }
 
+  /**
+   * The standard price the selector shows for a product (ETP-6051): the {@code pricestd} of the
+   * product in the latest ACTIVE version of the price list whose {@code validfrom} is not after
+   * NOW(), through the very query that enriches the selector rows ({@link #buildProductPriceSql}),
+   * so what the picker displays is what a caller applies. Note the version rule is the selector's
+   * (NOW()), not the one of {@code FinancialUtils.getProductPrice} (the document date).
+   *
+   * @param priceListId the price list
+   * @param productId   the product
+   * @return the standard price ({@code 0} when the row carries none), empty when the product has no
+   *         active row in that version, or the arguments are blank
+   */
+  public static Optional<BigDecimal> standardPrice(String priceListId, String productId) {
+    return priceRow(priceListId, productId);
+  }
+
+  private static Optional<BigDecimal> priceRow(String priceListId, String productId) {
+    if (StringUtils.isBlank(priceListId) || StringUtils.isBlank(productId)) {
+      return Optional.empty();
+    }
+    Object[] cols = loadProductPrices(priceListId, List.of(productId)).get(productId);
+    if (cols == null) {
+      return Optional.empty();
+    }
+    return Optional.of(cols[1] == null ? BigDecimal.ZERO : new BigDecimal(String.valueOf(cols[1])));
+  }
+
   private static DeduplicatedItems deduplicateProductItems(JSONArray items) throws Exception {
     Set<String> seenIds = new LinkedHashSet<>();
     JSONArray deduplicatedItems = new JSONArray();
@@ -141,7 +170,8 @@ public final class ProductPriceSelectorPolicy implements SelectorEnrichmentPolic
     return "SELECT pp.m_product_id,"
         + "  COALESCE(pp.pricestd, 0) AS standard_price,"
         + "  COALESCE(pp.pricelist, 0) AS list_price,"
-        + "  pl.istaxincluded AS is_tax_included"
+        + "  pl.istaxincluded AS is_tax_included,"
+        + "  COALESCE(pp.pricelimit, 0) AS limit_price"
         + " FROM m_productprice pp"
         + " JOIN m_pricelist_version plv"
         + "   ON plv.m_pricelist_version_id = pp.m_pricelist_version_id"
@@ -174,6 +204,15 @@ public final class ProductPriceSelectorPolicy implements SelectorEnrichmentPolic
         }
         aux.put("_PSTD", String.valueOf(cols[1]));
         aux.put("_PLIST", String.valueOf(cols[2]));
+        // ETP-5703: the limit too. The selector row the aux values came from is one per
+        // price-list version and, since rows are collapsed per product, may belong to any price
+        // list (a purchase one, at 0.90 instead of 1.50); all three aux prices must be the context
+        // price list's, like standardPrice/listPrice above.
+        if (cols.length > 4) {
+          // The grid value too, so every price the item shows is the context price list's.
+          item.put("priceLimit", cols[4]);
+          aux.put("_PLIM", String.valueOf(cols[4]));
+        }
       }
     }
   }

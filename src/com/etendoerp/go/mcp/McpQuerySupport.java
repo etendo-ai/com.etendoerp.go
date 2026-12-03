@@ -32,8 +32,11 @@ import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.schemaforge.NeoFieldFilter;
+import com.etendoerp.go.schemaforge.NeoPropertyPaths;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
+import com.etendoerp.go.schemaforge.selector.policy.AddressVirtualSelectorPolicy;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 
 /**
  * etendo_list query-shaping helpers extracted from {@link McpToolRouterSupport} (ETP-4254): builds the
@@ -42,6 +45,9 @@ import com.etendoerp.go.schemaforge.data.SFField;
  * {@link McpToolRouterSupport} stays within the class method-count limit.
  */
 final class McpQuerySupport {
+
+  /** Response key of the note {@link #attachFilterAliases} adds to an {@code etendo_list} body. */
+  static final String KEY_FILTER_ALIASES = "filterAliases";
 
   private McpQuerySupport() {
     // utility class — no instances
@@ -74,6 +80,150 @@ final class McpQuerySupport {
    */
   static String buildWhereFromFilters(JSONObject filters, Tab adTab, SFEntity sfEntity,
       org.apache.logging.log4j.Logger log) throws JSONException {
+    return buildWhereFromFilters(filters, adTab, sfEntity, java.util.Collections.emptyMap(), null,
+        log);
+  }
+
+  /**
+   * ETP-5852 (M-188): appends {@code id} to an agent's {@code orderBy} so paging over a value many
+   * rows share (a date) is stable. Core sorts only by the fields it is given, and the database may
+   * return tied rows in a different order on each page, so a row could repeat on page 2 or never
+   * appear. Left as is when the caller already sorts by {@code id}.
+   *
+   * @param orderBy the caller's {@code orderBy}: comma-separated, each optionally {@code -}prefixed
+   *                or followed by {@code asc}/{@code desc}
+   * @return the same order with {@code id} as the last key
+   */
+  static String withIdTieBreak(String orderBy) {
+    if (StringUtils.isBlank(orderBy)) {
+      return orderBy;
+    }
+    for (String part : orderBy.split(",")) {
+      String name = StringUtils.removeStart(part.trim(), "-");
+      int space = name.indexOf(' ');
+      if ("id".equals(space < 0 ? name : name.substring(0, space))) {
+        return orderBy;
+      }
+    }
+    return orderBy + ",id";
+  }
+
+  /**
+   * ETP-6087: refuses a filter or a sort on accounting data ({@code posted} and the other columns
+   * of {@link NeoAccountingAccessPolicy#isAccountingFieldName}) for a role without
+   * {@code showAccountingFields}. The projection hides those fields from such a role (ETP-5684),
+   * but {@code filters:{"posted":"Y"}} or {@code orderBy:"posted"} still split the rows by it, so
+   * the status was readable all the same.
+   *
+   * <p>Checked before anything is read, so it also covers a customization that serves the list
+   * itself (the read provider gets the same filters and order). The refusal is the one a field
+   * the spec excludes gets, so the answer neither confirms nor denies that the column exists. The
+   * role flag is read only when an accounting name is present.</p>
+   *
+   * @param filters    the caller's filters, or {@code null}
+   * @param orderBy    the caller's {@code orderBy}, or {@code null}
+   * @param sfEntity   the entity listed
+   * @param entityName the entity name as the caller sent it, for the refusal
+   * @throws McpRoutingException 422 when a filter or sort names accounting data the role may not
+   *     see
+   */
+  static void refuseHiddenAccountingFields(JSONObject filters, String orderBy, SFEntity sfEntity,
+      String entityName) {
+    String filterKey = firstAccountingFilterKey(filters);
+    String sortKey = filterKey == null ? firstAccountingSortField(orderBy) : null;
+    if ((filterKey == null && sortKey == null)
+        || NeoAccountingAccessPolicy.currentRoleSeesAccounting()) {
+      return;
+    }
+    Entity dalEntity = dalEntityOf(sfEntity);
+    java.util.List<String> available = dalEntity == null ? java.util.List.of()
+        : availableFilterNames(sfEntity, dalEntity);
+    String name = sfEntity == null ? entityName : sfEntity.getName();
+    throw filterKey != null ? McpRoutingException.unknownFilterField(filterKey, name, available)
+        : McpRequestRefusals.sortFieldNotAvailable(sortKey, name, available);
+  }
+
+  private static String firstAccountingFilterKey(JSONObject filters) {
+    if (filters == null) {
+      return null;
+    }
+    java.util.Iterator<String> keys = filters.keys();
+    while (keys.hasNext()) {
+      String key = keys.next();
+      if (NeoAccountingAccessPolicy.isAccountingFieldName(key)) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  private static String firstAccountingSortField(String orderBy) {
+    if (StringUtils.isBlank(orderBy)) {
+      return null;
+    }
+    for (String part : orderBy.split(",")) {
+      String name = StringUtils.substringBefore(StringUtils.removeStart(part.trim(), "-"), " ");
+      if (NeoAccountingAccessPolicy.isAccountingFieldName(name)) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  private static Entity dalEntityOf(SFEntity sfEntity) {
+    Tab tab = sfEntity == null ? null : sfEntity.getADTab();
+    return tab == null || tab.getTable() == null ? null
+        : org.openbravo.base.model.ModelProvider.getInstance()
+            .getEntityByTableName(tab.getTable().getDBTableName());
+  }
+
+  /**
+   * {@link #filterablePropertyNames} as a refusal advertises them to the current role: without
+   * accounting data when the role may not see it (ETP-6087), so the {@code available} list does
+   * not name the very field the refusal hides.
+   */
+  private static java.util.List<String> availableFilterNames(SFEntity sfEntity,
+      Entity dalEntity) {
+    java.util.List<String> names = filterablePropertyNames(sfEntity, dalEntity);
+    if (names.stream().noneMatch(NeoAccountingAccessPolicy::isAccountingFieldName)
+        || NeoAccountingAccessPolicy.currentRoleSeesAccounting()) {
+      return names;
+    }
+    return names.stream().filter(n -> !NeoAccountingAccessPolicy.isAccountingFieldName(n))
+        .collect(java.util.stream.Collectors.toList());
+  }
+
+  /**
+   * {@link #buildWhereFromFilters(JSONObject, Tab, SFEntity, org.apache.logging.log4j.Logger)},
+   * with the customization's {@code filterAliases} honoured (ETP-5705).
+   *
+   * <p>A filter whose resolved property is aliased is evaluated on the alias target (see
+   * {@link #aliasTarget} and {@link #filterPath}), whatever its shape — equality, a comparison
+   * operator or {@code between}. The key is still resolved and gated as the caller spelled it, so
+   * an excluded or unknown key is refused exactly as before; only the compared expression
+   * changes. A named {@code status} filter is never aliased: it is a hand-authored fragment, not a
+   * property.</p>
+   *
+   * @param aliases the customization's aliases, property name to property name; never {@code null}
+   * @param applied collects every alias actually used, for the response note (see
+   *                {@link #aliasTarget} for what a {@code null} value means); may be {@code null}
+   */
+  static String buildWhereFromFilters(JSONObject filters, Tab adTab, SFEntity sfEntity,
+      java.util.Map<String, String> aliases, java.util.Map<String, String> applied,
+      org.apache.logging.log4j.Logger log) throws JSONException {
+    return buildWhereFromFilters(filters, adTab, sfEntity, aliases, applied, null, log);
+  }
+
+  /**
+   * As above, with the entity's property-path fields already in hand (ETP-6148): the caller's
+   * own field filter has them, so they are not looked up again. {@code null} looks them up on
+   * the first key that is no property of the entity.
+   *
+   * @param knownPaths the entity's property-path fields, or {@code null}
+   */
+  static String buildWhereFromFilters(JSONObject filters, Tab adTab, SFEntity sfEntity,
+      java.util.Map<String, String> aliases, java.util.Map<String, String> applied,
+      NeoPropertyPaths knownPaths, org.apache.logging.log4j.Logger log) throws JSONException {
     Entity dalEntity = org.openbravo.base.model.ModelProvider.getInstance()
         .getEntityByTableName(adTab.getTable().getDBTableName());
     if (dalEntity == null) {
@@ -82,24 +232,71 @@ final class McpQuerySupport {
 
     // IMP-39: resolved once per request, not once per key - it costs one query, and the previous
     // contract was that the happy path pays nothing for the failure path's `available` list.
-    java.util.Set<String> excluded = excludedPropertyNames(sfEntity, dalEntity);
+    java.util.Set<String> excluded = new java.util.HashSet<>(
+        excludedPropertyNames(sfEntity, dalEntity));
+    // ETP-5852 (M-118): the link to the parent is how parentId scopes a child list (and the
+    // filter that satisfies the parent gate), so it stays filterable even when the spec does not
+    // publish it as a field: period control's documents excluded `period`, and every
+    // etendo_list(parentId) on them was refused as an unknown filter.
+    excluded.remove(McpParentScope.forEntity(sfEntity).getParentField());
 
     StringBuilder where = new StringBuilder();
+    PathFieldLookup pathFields = new PathFieldLookup(sfEntity, dalEntity, knownPaths);
     java.util.Iterator<String> keys = filters.keys();
     while (keys.hasNext()) {
       String key = keys.next();
       Object value = filters.get(key);
-      if (McpBusinessFilters.STATUS_KEY.equalsIgnoreCase(key) && value instanceof String
-          && appendStatusCondition(where, sfEntity, (String) value, log)) {
-        continue;
-      }
-      if (value instanceof JSONObject) {
-        appendOperatorConditions(where, dalEntity, sfEntity, excluded, key, (JSONObject) value);
-      } else {
-        appendEqualityCondition(where, dalEntity, sfEntity, excluded, key, value);
+      boolean statusApplied = McpBusinessFilters.STATUS_KEY.equalsIgnoreCase(key)
+          && value instanceof String
+          && appendStatusCondition(where, sfEntity, (String) value, log);
+      NeoPropertyPaths.PathField pathField = statusApplied ? null : pathFields.of(key);
+      if (pathField != null) {
+        McpHqlConditions.appendPathCondition(where, pathField, key, value);
+      } else if (!statusApplied) {
+        Property prop = resolveFilterProperty(dalEntity, sfEntity, excluded, key);
+        appendPropertyCondition(where, prop, aliasTarget(dalEntity, prop, aliases, excluded,
+            applied), key, value);
       }
     }
     return where.length() > 0 ? where.toString() : null;
+  }
+
+  /**
+   * ETP-6148: the property-path field a filter key names, looked up lazily — a property-path
+   * field's API key is never a property of the entity, so the paths are only read (one query) for
+   * the first key that is not one, and never when the caller already has them.
+   */
+  private static final class PathFieldLookup {
+    private final SFEntity sfEntity;
+    private final Entity dalEntity;
+    private NeoPropertyPaths paths;
+
+    PathFieldLookup(SFEntity sfEntity, Entity dalEntity, NeoPropertyPaths knownPaths) {
+      this.sfEntity = sfEntity;
+      this.dalEntity = dalEntity;
+      this.paths = knownPaths;
+    }
+
+    /** @return the path field named {@code key}, or {@code null} for a property of the entity */
+    NeoPropertyPaths.PathField of(String key) {
+      if (dalEntity.getPropertyByColumnName(key, false) != null || dalEntity.hasProperty(key)) {
+        return null;
+      }
+      if (paths == null) {
+        paths = NeoPropertyPaths.forEntity(sfEntity, dalEntity.getName());
+      }
+      return paths.get(key);
+    }
+  }
+
+  /** The condition of a filter on a property of the entity, evaluated on its alias target. */
+  private static void appendPropertyCondition(StringBuilder where, Property prop, Property target,
+      String key, Object value) throws JSONException {
+    if (value instanceof JSONObject) {
+      appendOperatorConditions(where, prop, target, key, (JSONObject) value);
+    } else {
+      appendEqualityCondition(where, key, prop, target, value);
+    }
   }
 
   /**
@@ -127,7 +324,10 @@ final class McpQuerySupport {
       try {
         resolved = dalEntity.getProperty(key);
       } catch (Exception ignored) {
-        throw unknownFilterField(key, dalEntity, sfEntity);
+        resolved = resolveAddressPublishedNameFilter(dalEntity, key);
+        if (resolved == null) {
+          throw unknownFilterField(key, dalEntity, sfEntity);
+        }
       }
     }
     // IMP-39: resolving against the DAL model is not the same question as "may this be filtered".
@@ -139,6 +339,28 @@ final class McpQuerySupport {
       throw unknownFilterField(key, dalEntity, sfEntity);
     }
     return resolved;
+  }
+
+  /**
+   * The property behind a structured-address published field name (ETP-5806 CP-10b, QA finding).
+   *
+   * <p>{@code etendo_schema} advertises the 3 structured SEPA columns under
+   * {@link AddressVirtualSelectorPolicy#publishedNameOverride}'s names
+   * ({@code streetName}/{@code buildingNumber}/{@code buildingName}), but neither
+   * {@code getPropertyByColumnName} nor {@code getProperty} above ever resolves one of those
+   * names — the DAL property is {@code oBSEPAStreetName} and friends, a different spelling — so a
+   * filter on the exact name the caller was told to use 422'd, and only the undocumented DAL
+   * property name actually worked. Tried only after both resolve attempts above have already
+   * failed, so it costs nothing on the overwhelming majority of keys that are not one of these 3.
+   *
+   * @param dalEntity the DAL entity the filter is aimed at
+   * @param key       the filter key as the caller spelled it
+   * @return the resolved property, or {@code null} when {@code key} is not a published
+   *     structured-address name, or the entity carries no such column
+   */
+  private static Property resolveAddressPublishedNameFilter(Entity dalEntity, String key) {
+    String rawColumn = AddressVirtualSelectorPolicy.rawColumnNameForPublishedName(key);
+    return rawColumn == null ? null : dalEntity.getPropertyByColumnName(rawColumn, false);
   }
 
   /**
@@ -161,7 +383,7 @@ final class McpQuerySupport {
       SFEntity sfEntity) {
     return McpRoutingException.unknownFilterField(key,
         sfEntity == null ? dalEntity.getName() : sfEntity.getName(),
-        filterablePropertyNames(sfEntity, dalEntity));
+        availableFilterNames(sfEntity, dalEntity));
   }
 
   /**
@@ -246,9 +468,9 @@ final class McpQuerySupport {
    *       have cost most of the gate — <b>79 of the 128 writable entities declare a qualifier, and
    *       783 curated read-only fields behind them are AD-updatable</b>, so the rejection would
    *       have fired on under two fifths of the surface. It was kept in the first implementation
-   *       and a live probe caught it: {@code etendo_update} on {@code sales-order/header}, whose
-   *       qualifier is {@code salesOrderHeaderHandler}, accepted {@code documentNo} and answered
-   *       200.</li>
+   *       and a live probe caught it: {@code etendo_update} on {@code sales-order/header}, then
+   *       bound by a qualifier (it moved to {@code @NeoExtension} in ETP-6026), accepted
+   *       {@code documentNo} and answered 200.</li>
    *   <li><b>Kept: the configured-AD-default exemption.</b> The platform fills that column, and an
    *       agent following {@code etendo_defaults} is actively invited to send resolved values back in
    *       {@code fields} (the subject of IMP-45), so a default echoed into a write is a shape the
@@ -394,54 +616,163 @@ final class McpQuerySupport {
     return new java.util.ArrayList<>(names);
   }
 
-  /** Append {@code e.prop = value} (or {@code e.prop.id = 'value'} for a FK), type-aware. */
-  private static void appendEqualityCondition(StringBuilder where, Entity dalEntity,
-      SFEntity sfEntity, java.util.Set<String> excluded, String key, Object value) {
-    Property prop = resolveFilterProperty(dalEntity, sfEntity, excluded, key);
-    appendAnd(where);
-    if (!prop.isPrimitive()) {
-      where.append("e.").append(prop.getName()).append(".id=")
-          .append(McpBusinessFilters.formatHqlValue(String.class, false, value));
-    } else {
-      where.append("e.").append(prop.getName()).append('=').append(
-          McpBusinessFilters.formatHqlValue(prop.getPrimitiveObjectType(), true, value));
+  /**
+   * The HQL path of a resolved filter property, rooted at the {@code e} alias.
+   *
+   * <p>ETP-5705: a computed column (AD SQLLogic) is a DAL property but not a mapped Hibernate
+   * one, so {@code e.<name>} failed with "could not resolve property" and every filter on it
+   * answered 500. Hibernate only reaches it through the {@code _computedColumns} proxy, the same
+   * path core's {@code AdvancedQueryBuilder} uses. Any other property keeps {@code e.<name>}.</p>
+   */
+  private static String hqlPath(Property prop) {
+    return prop.isComputedColumn()
+        ? "e." + Entity.COMPUTED_COLUMNS_PROXY_PROPERTY + "." + prop.getName()
+        : "e." + prop.getName();
+  }
+
+  /**
+   * The HQL expression a filter on {@code prop} compares against: its {@link #hqlPath} plus
+   * {@code suffix}, or — when the customization aliased it (ETP-5705) —
+   * {@code coalesce(<target path><suffix>, <own path><suffix>)}.
+   *
+   * <p>The alias target comes first because it holds the value the caller is shown. The fallback
+   * to the property's own value covers a target that has not been computed yet: a stored twin that
+   * is only refreshed when a dependency changes is {@code NULL} until then, and comparing a bare
+   * {@code NULL} would drop the row from every result, including the ones the caller asked for.</p>
+   *
+   * @param prop   the property the caller filtered on
+   * @param target the alias target, or {@code null} when none applies
+   * @param suffix appended to each path ({@code ".id"} for a foreign-key equality, else empty)
+   * @return the HQL expression
+   */
+  private static String filterPath(Property prop, Property target, String suffix) {
+    String own = hqlPath(prop) + suffix;
+    return target == null ? own : "coalesce(" + hqlPath(target) + suffix + ", " + own + ")";
+  }
+
+  /**
+   * The property a filter on {@code prop} is redirected to by the customization's
+   * {@link com.etendoerp.go.schemaforge.NeoHandler#filterAliases}, recording the redirection in
+   * {@code applied}.
+   *
+   * <p>Matched on the resolved property name, so a caller that spells the key as its DB column
+   * name is redirected too. The target is not checked against the spec's excluded fields for the
+   * evaluation: it is declared by the server, and the condition only compares the value the
+   * caller is already shown. A target that is not a property of the entity, or whose type
+   * differs from the filtered property's (the value is formatted for the latter), is a
+   * customization bug, not a caller mistake, so it fails the read instead of silently filtering
+   * on the raw value.</p>
+   *
+   * <p>The exclusion does decide what the note may name, though. A target the spec excludes is
+   * recorded with a {@code null} value: the evaluation is the same, but naming it would invite a
+   * filter that {@link #resolveFilterProperty} refuses with 422 {@code unknown_filter_field}, and
+   * would disclose a field the spec was curated to hide.</p>
+   *
+   * @param dalEntity the DAL entity being read
+   * @param prop      the property the caller filtered on
+   * @param aliases   the customization's aliases, property name to property name
+   * @param excluded  the property names the spec excluded, as {@link #excludedPropertyNames}
+   *                  resolves them — the same set that refuses a filter key
+   * @param applied   collects {@code prop -> target} for every alias used, with a {@code null}
+   *                  target when the spec excludes it; may be {@code null}
+   * @return the target property, or {@code null} when {@code prop} is not aliased
+   * @throws IllegalStateException when the declared target does not exist on the entity or its
+   *                               type differs from {@code prop}'s
+   */
+  static Property aliasTarget(Entity dalEntity, Property prop,
+      java.util.Map<String, String> aliases, java.util.Set<String> excluded,
+      java.util.Map<String, String> applied) {
+    String targetName = aliases == null ? null : aliases.get(prop.getName());
+    if (StringUtils.isBlank(targetName) || targetName.equals(prop.getName())) {
+      return null;
     }
+    Property target = dalEntity.getProperty(targetName, false);
+    if (target == null) {
+      throw new IllegalStateException("Filter alias " + prop.getName() + " -> " + targetName
+          + " names no property of entity " + dalEntity.getName());
+    }
+    if (prop.isPrimitive() != target.isPrimitive() || (prop.isPrimitive()
+        && !java.util.Objects.equals(prop.getPrimitiveObjectType(),
+            target.getPrimitiveObjectType()))) {
+      throw new IllegalStateException("Filter alias " + prop.getName() + " -> " + targetName
+          + " joins properties of different types on entity " + dalEntity.getName());
+    }
+    if (applied != null) {
+      applied.put(prop.getName(),
+          excluded.contains(target.getName()) ? null : target.getName());
+    }
+    return target;
+  }
+
+  /**
+   * Put the {@code filterAliases} note on an {@code etendo_list} body when any filter was
+   * evaluated on an alias target (ETP-5705), so the caller is not left to wonder why a filter on
+   * one field was answered by another. Nothing is added otherwise.
+   *
+   * <p>Shape: {@code "filterAliases": [{"filter": <requested>, "evaluatedOn": <target>,
+   * "reason": <one sentence>}]}, a top-level sibling of the rows exactly like the
+   * {@code namedFilters} block {@link McpNamedFilters#attachApplied} adds. When the spec excludes
+   * the target ({@code null} in {@code applied}), the entry is still emitted — the caller must
+   * know the filter was redirected — but {@code evaluatedOn} is omitted and the reason does not
+   * name the target: every field a note names must be one the caller can filter on.</p>
+   *
+   * @param body    the response body about to be returned
+   * @param applied the redirections {@link #aliasTarget} recorded, a {@code null} target meaning
+   *                the spec does not expose it; may be {@code null} or empty
+   * @throws JSONException never in practice (all values are plain strings)
+   */
+  static void attachFilterAliases(JSONObject body, java.util.Map<String, String> applied)
+      throws JSONException {
+    if (body == null || applied == null || applied.isEmpty()) {
+      return;
+    }
+    JSONArray notes = new JSONArray();
+    for (java.util.Map.Entry<String, String> alias : applied.entrySet()) {
+      notes.put(filterAliasNote(alias.getKey(), alias.getValue()));
+    }
+    body.put(KEY_FILTER_ALIASES, notes);
+  }
+
+  /**
+   * One entry of the {@code filterAliases} note.
+   *
+   * @param filter the property the caller filtered on
+   * @param target the property the filter was evaluated on, or {@code null} when the spec does not
+   *               expose it
+   * @return the note entry
+   * @throws JSONException never in practice (all values are plain strings)
+   */
+  private static JSONObject filterAliasNote(String filter, String target) throws JSONException {
+    JSONObject note = new JSONObject();
+    note.put("filter", filter);
+    if (target == null) {
+      note.put("reason", "The filter on " + filter + " was evaluated on the stored value this list"
+          + " shows for " + filter
+          + "; the field holding that value is not exposed by this spec.");
+    } else {
+      note.put("evaluatedOn", target);
+      note.put("reason", "The filter on " + filter + " was evaluated on " + target
+          + ", which holds the value this list shows for " + filter + ".");
+    }
+    return note;
+  }
+
+  /**
+   * Append {@code <path> = value} (or {@code <path>.id = 'value'} for a FK), type-aware, where
+   * {@code <path>} is the expression from {@link #filterPath}.
+   */
+  private static void appendEqualityCondition(StringBuilder where, String key, Property prop,
+      Property target,
+      Object value) {
+    McpHqlConditions.appendEqualityAt(where, key, prop, filterPath(prop, target, ""),
+        filterPath(prop, target, ".id"), value);
   }
 
   /** Append one HQL comparison per range operator found in {@code operators}. */
-  private static void appendOperatorConditions(StringBuilder where, Entity dalEntity,
-      SFEntity sfEntity, java.util.Set<String> excluded, String key,
-      JSONObject operators) throws JSONException {
-    Property prop = resolveFilterProperty(dalEntity, sfEntity, excluded, key);
-    Class<?> type = prop.isPrimitive() ? prop.getPrimitiveObjectType() : String.class;
-    java.util.Iterator<String> ops = operators.keys();
-    while (ops.hasNext()) {
-      String op = ops.next();
-      if (McpBusinessFilters.OP_BETWEEN.equals(op)) {
-        JSONArray bounds = operators.optJSONArray(op);
-        if (bounds == null || bounds.length() != 2) {
-          // ETP-5184: same silent-drop shape as an unknown key. A malformed between used to be
-          // logged and skipped, so `{"amount":{"between":[100]}}` answered 200 with every row —
-          // the opposite of the narrowing the caller asked for.
-          throw McpRoutingException.malformedFilterOperator(key, op,
-              "the 'between' operator takes a two-element [from, to] array");
-        }
-        appendAnd(where);
-        where.append("e.").append(prop.getName()).append(" between ")
-            .append(McpBusinessFilters.formatHqlValue(type, prop.isPrimitive(), bounds.get(0)))
-            .append(" and ")
-            .append(McpBusinessFilters.formatHqlValue(type, prop.isPrimitive(), bounds.get(1)));
-      } else {
-        String sql = McpBusinessFilters.operatorToSql(op);
-        if (sql == null) {
-          throw McpRoutingException.unknownFilterOperator(key, op,
-              McpBusinessFilters.operatorKeys());
-        }
-        appendAnd(where);
-        where.append("e.").append(prop.getName()).append(' ').append(sql).append(' ')
-            .append(McpBusinessFilters.formatHqlValue(type, prop.isPrimitive(), operators.get(op)));
-      }
-    }
+  private static void appendOperatorConditions(StringBuilder where, Property prop,
+      Property target, String key, JSONObject operators) throws JSONException {
+    McpHqlConditions.appendOperatorConditionsAt(where, prop, filterPath(prop, target, ""),
+        filterPath(prop, target, ".id"), key, operators);
   }
 
   /**
@@ -472,15 +803,9 @@ final class McpQuerySupport {
           McpNamedFilters.summarize(sfEntity.getNamedFilters()));
     }
     log.debug("Applying named filter '{}' for entity '{}'", status, sfEntity.getName());
-    appendAnd(where);
+    McpHqlConditions.appendAnd(where);
     where.append('(').append(fragment).append(')');
     return true;
-  }
-
-  private static void appendAnd(StringBuilder where) {
-    if (where.length() > 0) {
-      where.append(" and ");
-    }
   }
 
   /**
@@ -554,10 +879,62 @@ final class McpQuerySupport {
   }
 
   /**
-   * Apply the optional IMP-2 field projection to a {@code etendo_list}/{@code etendo_get} response.
-   * Precedence: an explicit {@code fields:[...]} whitelist wins; otherwise {@code view:"summary"}
-   * uses the entity's business-critical fields; anything else leaves the response full. A no-op
-   * when neither is present, so the default behavior is unchanged.
+   * The DAL property names of the window's list columns ({@code ETGO_SF_FIELD.GRID_SEQNO}, written
+   * by push-to-neo from the frontend contract), in list order (ETP-5848). Empty when the entity has
+   * none, in which case the caller leaves the response full.
+   */
+  static java.util.Set<String> gridFields(SFEntity sfEntity, Tab adTab) {
+    return gridFields(sfEntity, adTab, null);
+  }
+
+  /**
+   * As {@link #gridFields(SFEntity, Tab)}, with the entity's property-path fields already in hand
+   * (ETP-6148); {@code null} looks them up on the first path row.
+   */
+  static java.util.Set<String> gridFields(SFEntity sfEntity, Tab adTab,
+      NeoPropertyPaths knownPaths) {
+    java.util.Set<String> result = new java.util.LinkedHashSet<>();
+    Entity dalEntity = org.openbravo.base.model.ModelProvider.getInstance()
+        .getEntityByTableName(adTab.getTable().getDBTableName());
+    if (dalEntity == null) {
+      return result;
+    }
+    OBCriteria<SFField> crit = OBDal.getInstance().createCriteria(SFField.class);
+    crit.add(Restrictions.eq(SFField.PROPERTY_ETGOSFENTITY + ".id", sfEntity.getId()));
+    crit.add(Restrictions.eq(SFField.PROPERTY_ISACTIVE, true));
+    crit.add(Restrictions.isNotNull(SFField.PROPERTY_GRIDPOSITION));
+    crit.addOrder(org.hibernate.criterion.Order.asc(SFField.PROPERTY_GRIDPOSITION));
+    NeoPropertyPaths propertyPaths = knownPaths;
+    for (SFField sfField : crit.list()) {
+      Column col = sfField.getADColumn();
+      Property prop = col == null ? null
+          : dalEntity.getPropertyByColumnName(col.getDBColumnName(), false);
+      if (prop != null) {
+        result.add(prop.getName());
+        continue;
+      }
+      // ETP-6148: a property-path list column, in its list position, under its API key.
+      String path = NeoFieldFilter.propertyPathOf(sfField);
+      if (col == null && path != null) {
+        if (propertyPaths == null) {
+          propertyPaths = NeoPropertyPaths.forEntity(sfEntity, dalEntity.getName());
+        }
+        NeoPropertyPaths.PathField pathField = propertyPaths.byPath(path);
+        if (pathField != null) {
+          result.add(pathField.getApiKey());
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Apply the field projection to a {@code etendo_list}/{@code etendo_get} response. Precedence:
+   * an explicit {@code fields:[...]} whitelist wins; otherwise {@code view:"summary"} uses the
+   * entity's business-critical fields; otherwise {@code view:"full"} leaves the response full.
+   * With none of those, a list ({@code listDefault}) is cut to its default columns — the entity's
+   * {@code MCP_CONFIG} {@code list.fields}, else the window's list columns — and names the fields
+   * it left out; a get, or an entity with no default columns, stays full.
    *
    * <p>IMP-18: an explicit whitelist is also validated, and any name the entity cannot emit comes
    * back as {@code response.unknownFields} instead of vanishing. {@code fieldFilter} is the same
@@ -565,18 +942,23 @@ final class McpQuerySupport {
    * emittable set has to be the spec's exposure post-rename, not the DAL model.
    */
   static void applyProjection(JSONObject responseJson, JSONObject args, SFEntity sfEntity, Tab adTab,
-      NeoFieldFilter fieldFilter) throws JSONException {
-    if (args == null) {
-      return;
-    }
+      NeoFieldFilter fieldFilter, boolean listDefault) throws JSONException {
+    JSONObject safeArgs = args == null ? new JSONObject() : args;
+    String view = safeArgs.optString(McpFieldProjection.PARAM_VIEW, null);
     java.util.Set<String> requested;
-    JSONArray fields = args.optJSONArray(McpFieldProjection.PARAM_FIELDS);
+    JSONArray fields = safeArgs.optJSONArray(McpFieldProjection.PARAM_FIELDS);
     boolean explicitWhitelist = fields != null;
     if (explicitWhitelist) {
       requested = McpFieldProjection.baseNames(McpFieldProjection.parseFields(fields));
-    } else if (McpFieldProjection.isSummaryView(
-        args.optString(McpFieldProjection.PARAM_VIEW, null))) {
+    } else if (McpFieldProjection.isSummaryView(view)) {
       requested = summaryFields(sfEntity, adTab);
+    } else if (listDefault && !McpFieldProjection.isFullView(view)) {
+      requested = McpListSection.configuredFields(sfEntity);
+      if (requested.isEmpty()) {
+        requested = gridFields(sfEntity, adTab,
+            fieldFilter == null ? null : NeoPropertyPaths.of(fieldFilter));
+      }
+      McpFieldProjection.reportOmittedFields(responseJson, requested);
     } else {
       return;
     }

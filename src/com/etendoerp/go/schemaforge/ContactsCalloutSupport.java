@@ -38,7 +38,7 @@ import org.codehaus.jettison.json.JSONObject;
  * non-column key on another window, that is the moment to generalise (see the schema_forge repo,
  * {@code docs/feedback.md}).
  */
-final class ContactsCalloutSupport {
+public final class ContactsCalloutSupport {
 
   /** Callout keys that are not columns of {@code C_BPartner}; see the class javadoc. */
   static final Set<String> NON_COLUMN_CALLOUT_KEYS = Set.of("ismulticurrencyenabled");
@@ -57,7 +57,7 @@ final class ContactsCalloutSupport {
    * @return the (mutated) previous result when a key was removed, {@code null} when there was
    *     nothing to remove — so the dispatcher keeps the response untouched
    */
-  static NeoResponse stripNonColumnCalloutKeys(NeoContext ctx) {
+  public static NeoResponse stripNonColumnCalloutKeys(NeoContext ctx) {
     NeoResponse previous = ctx.getPreviousResult();
     if (previous == null || previous.getBody() == null) {
       return null;

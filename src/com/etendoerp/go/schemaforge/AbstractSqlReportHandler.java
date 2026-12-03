@@ -282,7 +282,9 @@ abstract class AbstractSqlReportHandler implements NeoHandler {
           "Pass a real C_Organization id, or omit orgId to use the session's organization, or "
               + "pass an empty string to report on every organization.");
     }
-    if (OBDal.getInstance().get(Organization.class, orgId) == null) {
+    // ETP-5793: another tenant's org answers like an unknown one — the report SQL is client-scoped,
+    // but an empty report would still confirm that the id exists.
+    if (TenantOwnership.loadOwned(Organization.class, orgId) == null) {
       return actionableError(400, "organization_not_resolved",
           "Could not resolve organization " + orgId + " for the " + reportLabel() + " report.",
           "Pass a valid orgId (a C_Organization id readable by your role), an empty string for "
@@ -340,7 +342,7 @@ abstract class AbstractSqlReportHandler implements NeoHandler {
       OBContext.setAdminMode(true);
       AcctSchema schema = null;
       if (!orgId.isEmpty()) {
-        Organization org = OBDal.getInstance().get(Organization.class, orgId);
+        Organization org = TenantOwnership.loadOwned(Organization.class, orgId);
         AcctSchema ledger = org != null ? org.getGeneralLedger() : null;
         if (ledger != null) {
           schema = ledger;
@@ -348,11 +350,17 @@ abstract class AbstractSqlReportHandler implements NeoHandler {
       }
       if (schema == null) {
         String clientId = OBContext.getOBContext().getCurrentClient().getId();
-        StringBuilder hql = new StringBuilder("ad_client.id = :clientId and active = true");
+        // OBQuery does not translate a bare `this`, so the root entity carries an explicit
+        // alias (`as s`) and every root property is qualified with it (ETP-5794).
+        StringBuilder hql =
+            new StringBuilder("as s where s.client.id = :clientId and s.active = true");
         if (!orgId.isEmpty()) {
-          hql.append(" and exists (from OrganizationAcctSchema oas where oas.accountingSchema=this"
-              + " and oas.organization.id=:orgId and oas.active=true)");
+          hql.append(" and exists (from OrganizationAcctSchema oas where oas.accountingSchema = s"
+              + " and oas.organization.id = :orgId and oas.active = true)");
         }
+        // Deterministic pick when several schemas match; same order as TaxReportHandler,
+        // AgingReportHandler and ReportSelectorsServlet so all of them agree.
+        hql.append(" order by s.id");
         org.openbravo.dal.service.OBQuery<AcctSchema> query =
             OBDal.getInstance().createQuery(AcctSchema.class, hql.toString());
         query.setNamedParameter(SQL_PARAM_CLIENT_ID, clientId);

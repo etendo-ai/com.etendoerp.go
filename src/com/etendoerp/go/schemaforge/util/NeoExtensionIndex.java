@@ -122,6 +122,30 @@ public final class NeoExtensionIndex {
   }
 
   /**
+   * Whether a class claims this {@code (spec, entity)} through {@link NeoExtension}, without
+   * instantiating it.
+   *
+   * <p>For callers that only need to know that the entity is customized — e.g. to relax a check
+   * the customization is trusted to handle itself — and must not create a handler for that.</p>
+   *
+   * @param specName the spec, as {@code ETGO_SF_SPEC.Name} spells it
+   * @param entity   the entity, as {@code ETGO_SF_ENTITY.Name} spells it
+   * @return {@code true} when an annotated class claims the pair; {@code false} when none does or
+   *         the index cannot be built
+   */
+  public static boolean claims(String specName, String entity) {
+    if (StringUtils.isBlank(specName) || StringUtils.isBlank(entity)) {
+      return false;
+    }
+    try {
+      return index(WeldUtils.getStaticInstanceBeanManager()).containsKey(Key.of(specName, entity));
+    } catch (RuntimeException e) {
+      log.debug("@NeoExtension claim check failed for {}/{}: {}", specName, entity, e.getMessage());
+      return false;
+    }
+  }
+
+  /**
    * Drop the index so the next resolution rescans CDI.
    *
    * <p>For tests, and for a caller that deliberately wants a rebuild. Nothing in normal operation
@@ -201,8 +225,8 @@ public final class NeoExtensionIndex {
   private static void claim(Map<Key, Bean<?>> built, Key key, Bean<?> bean, Class<?> beanClass) {
     Bean<?> previous = built.putIfAbsent(key, bean);
     if (previous != null) {
-      log.error(
-          "(warn) @NeoExtension conflict on spec={} entity={}: {} and {} both claim it; "
+      log.warn(
+          "@NeoExtension conflict on spec={} entity={}: {} and {} both claim it; "
               + "keeping {}",
           key.spec(), key.entity(), previous.getBeanClass().getName(), beanClass.getName(),
           previous.getBeanClass().getName());
@@ -228,8 +252,8 @@ public final class NeoExtensionIndex {
     if (qualifier.equals(ownName)) {
       return;
     }
-    log.error(
-        "(warn) @NeoExtension conflict on spec={} entity={}: {} claims it by annotation while the "
+    log.warn(
+        "@NeoExtension conflict on spec={} entity={}: {} claims it by annotation while the "
             + "row still carries Java_Qualifier={} (the class's own @Named is {}); the annotation "
             + "wins",
         specName, entity, bean.getBeanClass().getName(), qualifier,

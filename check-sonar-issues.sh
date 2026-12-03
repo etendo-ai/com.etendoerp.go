@@ -28,7 +28,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-CLASSIC_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+CLASSIC_ROOT="${GO_CORE_DIR:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
 
 BASE_REF="${1:-}"
 POLL_INTERVAL=5
@@ -234,7 +234,7 @@ if blocking:
         filepath = comp[len(prefix):] if comp.startswith(prefix) else comp
         print(f"  {i}. {filepath}:{issue.get('line', '?')} — {issue.get('rule', '')} [{issue.get('severity', '')}]")
         print(f"     {issue.get('message', '')}")
-    print("\n   Fix these before pushing, or 'git push --no-verify' to bypass (WIP only).")
+    print("\n   Fix these before pushing.")
     sys.exit(1)
 
 print("✅ No blocking Sonar issues in your changed lines.")

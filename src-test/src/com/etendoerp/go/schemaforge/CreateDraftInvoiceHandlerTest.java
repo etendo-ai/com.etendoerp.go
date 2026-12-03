@@ -23,6 +23,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -37,16 +38,25 @@ import static com.etendoerp.go.schemaforge.InvoiceCompletionTestSupport.completi
 import static com.etendoerp.go.schemaforge.InvoiceCompletionTestSupport.completionSuccess;
 import static com.etendoerp.go.schemaforge.InvoiceCompletionTestSupport.mockCompletedInvoice;
 
+import com.etendoerp.go.portal.PortalKpiTelemetry;
 import com.etendoerp.go.schemaforge.InvoiceCompletionTestSupport.CompletionMocks;
+import com.etendoerp.go.usage.quota.QuotaClientCache;
+import com.etendoerp.go.usage.quota.QuotaDefinition;
+import com.etendoerp.go.usage.quota.QuotaEvaluation;
+import com.etendoerp.go.usage.quota.QuotaPeriod;
+import com.etendoerp.go.usage.quota.QuotaVerdict;
+import com.etendoerp.go.usage.quota.QuotaWriteGuard;
 
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import javax.enterprise.inject.Vetoed;
 
@@ -58,6 +68,7 @@ import org.hibernate.query.NativeQuery;
 import org.hibernate.query.Query;
 import org.mockito.ArgumentCaptor;
 import org.junit.Test;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Answers;
 import org.mockito.Mockito;
@@ -110,6 +121,10 @@ import org.openbravo.model.pricing.pricelist.PriceList;
  *
  * @covers com.etendoerp.go.schemaforge.CreateDraftInvoiceHandler
  * @covers com.etendoerp.go.schemaforge.OrderInvoiceListSupport
+ * @covers com.etendoerp.go.schemaforge.NeoQuotaCreateCheck
+ * @covers com.etendoerp.go.schemaforge.OrderInvoiceDuplicateGuard
+ * @covers com.etendoerp.go.schemaforge.DuplicateCreationRefusal
+ * @covers com.etendoerp.go.schemaforge.OrderInvoicePending
  */
 public class CreateDraftInvoiceHandlerTest {
 
@@ -424,6 +439,78 @@ public class CreateDraftInvoiceHandlerTest {
     assertNull(new CreateDraftInvoiceHandler().resolvePendingForLine(ol, false, new HashMap<>()));
   }
 
+  private static OrderLine pendingOrderLine(String id, String ordered, String invoiced) {
+    OrderLine ol = mock(OrderLine.class);
+    when(ol.isActive()).thenReturn(true);
+    when(ol.getProduct()).thenReturn(mock(Product.class));
+    when(ol.getId()).thenReturn(id);
+    when(ol.getLineNo()).thenReturn(10L);
+    when(ol.getOrderedQuantity()).thenReturn(new BigDecimal(ordered));
+    when(ol.getInvoicedQuantity()).thenReturn(new BigDecimal(invoiced));
+    return ol;
+  }
+
+  /**
+   * ETP-5709 (item 4): ordered 2 / invoiced 4 is pending -2, an OVER-invoiced line. It used to be
+   * selected and would have produced a -2 invoice line.
+   */
+  @Test
+  public void testResolvePendingLineOverInvoicedReturnsNull() {
+    OrderLine ol = pendingOrderLine("ol-1", "2", "4");
+
+    assertNull(new CreateDraftInvoiceHandler().resolvePendingForLine(ol, false, new HashMap<>()));
+  }
+
+  /** ETP-5709 (item 4): with an override, an over-invoiced line is still not invoiceable (was -2). */
+  @Test
+  public void testResolvePendingLineOverInvoicedWithOverrideReturnsNull() {
+    OrderLine ol = pendingOrderLine("ol-1", "2", "4");
+
+    assertNull(new CreateDraftInvoiceHandler().resolvePendingForLine(ol, true,
+        Collections.singletonMap("ol-1", BigDecimal.ONE)));
+  }
+
+  /** ETP-4722/ETP-4567 keep working: ordered -3 / invoiced 0 is a legit -3 pending line. */
+  @Test
+  public void testResolvePendingLineLegitNegativeLineStillInvoiced() {
+    OrderLine ol = pendingOrderLine("ol-1", "-3", "0");
+
+    assertEquals(new BigDecimal("-3"),
+        new CreateDraftInvoiceHandler().resolvePendingForLine(ol, false, new HashMap<>()));
+  }
+
+  /** A negative line over-invoiced in its own direction (ordered -3, invoiced -5) is not pending. */
+  @Test
+  public void testResolvePendingLineOverInvoicedNegativeLineReturnsNull() {
+    OrderLine ol = pendingOrderLine("ol-1", "-3", "-5");
+
+    assertNull(new CreateDraftInvoiceHandler().resolvePendingForLine(ol, false, new HashMap<>()));
+  }
+
+  /**
+   * Pending is ORDERED-based (ordered - invoiced), not delivered-based: a partially shipped line
+   * (ordered 5, delivered 3, nothing invoiced) is still pending 5 here. What gets invoiced for
+   * its shipped part is decided later by core (see toOrderLineOverrides), so the sign rule must
+   * not look at delivered quantities.
+   */
+  @Test
+  public void testResolvePendingLineIsOrderedBasedNotDeliveredBased() {
+    OrderLine ol = pendingOrderLine("ol-1", "5", "0");
+    when(ol.getDeliveredQuantity()).thenReturn(new BigDecimal("3"));
+
+    assertEquals(new BigDecimal("5"),
+        new CreateDraftInvoiceHandler().resolvePendingForLine(ol, false, new HashMap<>()));
+  }
+
+  /** An override against the line's sign is never turned into an invoice quantity. */
+  @Test
+  public void testResolvePendingLineOverrideAgainstNegativeSignReturnsNull() {
+    OrderLine ol = pendingOrderLine("ol-1", "-3", "0");
+
+    assertNull(new CreateDraftInvoiceHandler().resolvePendingForLine(ol, true,
+        Collections.singletonMap("ol-1", new BigDecimal("2"))));
+  }
+
   // ── resolveShipmentLineQty ────────────────────────────────────────────────
 
   @Test
@@ -631,6 +718,34 @@ public class CreateDraftInvoiceHandlerTest {
     }
   }
 
+  /**
+   * ETP-6209 KPI — marking a quotation as invoice-created is an app acceptance, unless the customer
+   * had already accepted it from the portal ({@code ETGO_AC}).
+   */
+  @Test
+  public void testMarkQuotationRecordsAnAppAcceptanceUnlessAcceptedFromThePortal() {
+    // Columns: quotation status before, acceptances recorded.
+    Object[][] cases = { { "UE", 1 }, { "ETGO_AC", 0 } };
+    for (Object[] c : cases) {
+      try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+           MockedStatic<PortalKpiTelemetry> kpi = Mockito.mockStatic(PortalKpiTelemetry.class)) {
+        OBDal dal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        Order quotation = mock(Order.class);
+        when(quotation.getDocumentStatus()).thenReturn((String) c[0]);
+        when(dal.get(eq(Order.class), eq("q-1"))).thenReturn(quotation);
+        kpi.when(() -> PortalKpiTelemetry.appQuotationConverted(any(), any()))
+            .thenCallRealMethod();
+
+        new CreateDraftInvoiceHandler().markQuotationAsInvoiceCreated("q-1");
+
+        kpi.verify(() -> PortalKpiTelemetry.appQuotationDecided(true, quotation),
+            Mockito.times((Integer) c[1]));
+        verify(quotation).setDocumentStatus("ETGO_CI");
+      }
+    }
+  }
+
   // ── ensureDocumentNo ──────────────────────────────────────────────────────
 
   @Test
@@ -743,6 +858,7 @@ public class CreateDraftInvoiceHandlerTest {
           mock(org.openbravo.model.common.businesspartner.BusinessPartner.class);
       when(bp.getId()).thenReturn("bp-1");
       when(s.getBusinessPartner()).thenReturn(bp);
+      when(s.getDocumentStatus()).thenReturn("CO");
       when(dal.get(eq(ShipmentInOut.class), eq("s-1"))).thenReturn(s);
       List<ShipmentInOut> result = new CreateDraftInvoiceHandler()
           .loadAndValidateShipments(Collections.singletonList("s-1"));
@@ -770,6 +886,31 @@ public class CreateDraftInvoiceHandlerTest {
       when(dal.get(eq(ShipmentInOut.class), eq("s-2"))).thenReturn(s2);
       new CreateDraftInvoiceHandler()
           .loadAndValidateShipments(Arrays.asList("s-1", "s-2"));
+    }
+  }
+
+  @Test
+  public void testLoadClosedShipmentIsRefusedNamingNumberAndClBeforeAnything() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      org.openbravo.model.common.businesspartner.BusinessPartner bp =
+          mock(org.openbravo.model.common.businesspartner.BusinessPartner.class);
+      when(bp.getId()).thenReturn("bp-1");
+      ShipmentInOut s = mock(ShipmentInOut.class);
+      when(s.getBusinessPartner()).thenReturn(bp);
+      when(s.getDocumentStatus()).thenReturn("CL");
+      when(s.getDocumentNo()).thenReturn("SH-CL-2");
+      when(dal.get(eq(ShipmentInOut.class), eq("s-cl"))).thenReturn(s);
+
+      try {
+        new CreateDraftInvoiceHandler().loadAndValidateShipments(Collections.singletonList("s-cl"));
+        org.junit.Assert.fail("a closed shipment must be refused");
+      } catch (OBException e) {
+        assertTrue(e.getMessage(),
+            e.getMessage().contains("SH-CL-2") && e.getMessage().contains("estado CL"));
+      }
+      Mockito.verify(dal, Mockito.never()).save(Mockito.any());
     }
   }
 
@@ -1027,12 +1168,21 @@ public class CreateDraftInvoiceHandlerTest {
     List<String> parsedShipmentIds = Collections.emptyList();
     List<String> receivedShipmentIds;
     String markedQuotationId;
+    String sourceOrderStatus = "CO";
     boolean ensuredDocumentNo;
     boolean ensuredGrossAmounts;
+    Invoice alignedListPricesInvoice;
     List<Invoice> draftsToReturn = Collections.emptyList();
     RuntimeException checkFailure;
     List<String> checkedIds;
     String checkedSpecName;
+    QuotaWriteGuard quotaGuard;
+
+    @Override
+    protected QuotaWriteGuard quotaGuard() {
+      // No guard by default: these tests run without a client, which the default guard skips.
+      return quotaGuard != null ? quotaGuard : super.quotaGuard();
+    }
 
     @Override
     protected Invoice createFromOrder(String orderId, Map<String, BigDecimal> lineOverrides,
@@ -1060,6 +1210,24 @@ public class CreateDraftInvoiceHandlerTest {
       return parsedShipmentIds;
     }
 
+    /** ETP-5828: the dispatch tests observe the order route at createFromOrder, as before. */
+    @Override
+    protected Invoice createFromSalesOrder(String orderId, Map<String, BigDecimal> lineOverrides) {
+      return createFromOrder(orderId, lineOverrides, null);
+    }
+
+    @Override
+    protected void requireOrderCompleted(String orderId) {
+      com.etendoerp.go.schemaforge.util.DocumentStatusGuard.requireCompleted(orderId,
+          sourceOrderStatus, "order %s is %s");
+    }
+
+    @Override
+    protected void requireQuotationInvoiceable(String quotationId) {
+      com.etendoerp.go.schemaforge.util.DocumentStatusGuard.requireAnyStatus(quotationId,
+          sourceOrderStatus, "quotation %s is %s", "UE", "CO");
+    }
+
     @Override
     protected void markQuotationAsInvoiceCreated(String quotationId) {
       markedQuotationId = quotationId;
@@ -1077,6 +1245,11 @@ public class CreateDraftInvoiceHandlerTest {
         public void ensureLineGrossAmounts(Invoice invoice) {
           ensuredGrossAmounts = true;
         }
+
+        @Override
+        public void alignLineListPrices(Invoice invoice, java.util.Set<String> onlyLineIds) {
+          alignedListPricesInvoice = onlyLineIds == null ? invoice : null;
+        }
       };
     }
 
@@ -1092,6 +1265,144 @@ public class CreateDraftInvoiceHandlerTest {
   }
 
   /**
+   * ETP-5828: {@link CreateDraftInvoiceHandler#createFromSalesOrder} with its two creations and the
+   * draft quantities as seams, so only its decision runs.
+   */
+  @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
+  private static class SalesOrderNetHandler extends CreateDraftInvoiceHandler {
+    final Map<String, BigDecimal> held = new HashMap<>();
+    /** What the no-draft quantity rule answers for the order (shipment-scoped). */
+    final Map<String, BigDecimal> scoped = new HashMap<>();
+    String path;
+    Map<String, BigDecimal> netOverrides;
+    /** The order-line selection the ETP-5709 creation was handed. */
+    JSONArray plainSelection;
+
+    @Override
+    protected Map<String, BigDecimal> draftInvoicedQuantities(java.util.Collection<String> ids) {
+      return held;
+    }
+
+    /** The ETP-5709 native population: completed shipment lines not yet invoiced (drafts ignored). */
+    boolean uninvoicedShipments;
+    /** Whether those shipment lines can still take part of the net pending, drafts counted. */
+    boolean shipmentLeft;
+
+    @Override
+    protected boolean hasUninvoicedShipmentLines(OrderLine orderLine) {
+      return uninvoicedShipments;
+    }
+
+    @Override
+    protected boolean hasShipmentLeftNetOfDrafts(OrderLine orderLine, BigDecimal netPending) {
+      return shipmentLeft;
+    }
+
+    @Override
+    protected Map<String, BigDecimal> shipmentScopedPending(Order order) {
+      return scoped;
+    }
+
+    @Override
+    protected Invoice createFromOrderLines(String orderId, JSONArray selectedLines,
+        String priceListId, String currencyId) {
+      path = "plain";
+      plainSelection = selectedLines;
+      return null;
+    }
+
+    @Override
+    protected Invoice createFromOrderNetOfDrafts(Order order,
+        Map<String, BigDecimal> lineOverrides) {
+      path = "net";
+      netOverrides = lineOverrides;
+      return null;
+    }
+  }
+
+  /**
+   * ETP-5828: the REAL {@link CreateDraftInvoiceHandler#createFromSalesOrder} and
+   * {@link CreateDraftInvoiceHandler#createFromOrderNetOfDrafts} on an order a draft holds 4 of 10
+   * of (so the partial-draft path runs), with the DB seams stubbed and the order import either
+   * stubbed ({@link #importFailure}, {@link #importedQuantities}) or the real seam over
+   * {@link #orderLineImport} ({@link #realImport}). The support keeps its real
+   * {@code applyOrderDiscountToInvoice}; only its DB-bound tail is recorded.
+   */
+  @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
+  private static class NetOfDraftsCreationHandler extends CreateDraftInvoiceHandler {
+    final DocumentType docType = mock(DocumentType.class);
+    boolean realImport;
+    RuntimeException importFailure;
+    Map<String, BigDecimal> importedQuantities;
+    Invoice grossAmountsOf;
+    Invoice rateOf;
+
+    @Override
+    protected void requireOrderCompleted(String orderId) {
+      // the order is completed
+    }
+
+    @Override
+    protected Map<String, BigDecimal> draftInvoicedQuantities(java.util.Collection<String> ids) {
+      return Map.of("ol-1", new BigDecimal("4"));
+    }
+
+    @Override
+    protected Map<String, BigDecimal> shipmentScopedPending(Order order) {
+      return Map.of("ol-1", new BigDecimal("6"));
+    }
+
+    @Override
+    protected DocumentType resolveARInvoiceDocType(Order order) {
+      return docType;
+    }
+
+    @Override
+    protected void importNetOfDrafts(Invoice invoice, Order order,
+        Map<String, BigDecimal> lineOverrides) {
+      if (realImport) {
+        super.importNetOfDrafts(invoice, order, lineOverrides);
+        return;
+      }
+      if (importFailure != null) {
+        throw importFailure;
+      }
+      importedQuantities = lineOverrides;
+    }
+
+    @Override
+    InvoiceFromOrderSupport getSupport() {
+      return new InvoiceFromOrderSupport() {
+        @Override
+        public void ensureLineGrossAmounts(Invoice invoice) {
+          grossAmountsOf = invoice;
+        }
+
+        @Override
+        public void propagateOrderRateToInvoice(Order order, Invoice invoice) {
+          rateOf = invoice;
+        }
+      };
+    }
+  }
+
+  /** One active order line {@code ol-1}, ordered 10, nothing invoiced, of {@code order-1}. */
+  private static Order netOfDraftsOrder() {
+    Product product = mock(Product.class);
+    when(product.getId()).thenReturn("prod-1");
+    OrderLine line = mock(OrderLine.class);
+    when(line.getId()).thenReturn("ol-1");
+    when(line.isActive()).thenReturn(true);
+    when(line.getProduct()).thenReturn(product);
+    when(line.getOrderedQuantity()).thenReturn(new BigDecimal("10"));
+    when(line.getInvoicedQuantity()).thenReturn(BigDecimal.ZERO);
+    Order order = mock(Order.class);
+    when(order.getId()).thenReturn("order-1");
+    when(order.getOrderLineList()).thenReturn(List.of(line));
+    return order;
+  }
+
+  /**
    * Test double for isolating {@code createFromOrder()} from downstream helpers.
    */
   @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
@@ -1101,6 +1412,10 @@ public class CreateDraftInvoiceHandlerTest {
     Map<String, BigDecimal> receivedOverrides;
     Invoice ensuredGrossInvoice;
     Invoice copiedDiscountsInvoice;
+    /** ETP-5714: the copy-side support calls in the order they happened (copy, align, gross). */
+    final List<String> supportCalls = new java.util.ArrayList<>();
+    Invoice alignedInvoice;
+    java.util.Set<String> alignedScope = Collections.singleton("unset");
 
     @Override
     protected JSONArray buildSelectedLinesForOrder(Order order, Map<String, BigDecimal> lineOverrides) {
@@ -1119,11 +1434,20 @@ public class CreateDraftInvoiceHandlerTest {
         @Override
         public void ensureLineGrossAmounts(Invoice invoice) {
           ensuredGrossInvoice = invoice;
+          supportCalls.add("gross");
         }
 
         @Override
         public void copyLineDiscountsFromOrder(Invoice invoice) {
           copiedDiscountsInvoice = invoice;
+          supportCalls.add("copy");
+        }
+
+        @Override
+        public void alignLineListPrices(Invoice invoice, java.util.Set<String> onlyLineIds) {
+          supportCalls.add("align");
+          alignedInvoice = invoice;
+          alignedScope = onlyLineIds;
         }
       };
     }
@@ -1139,6 +1463,14 @@ public class CreateDraftInvoiceHandlerTest {
     Invoice receivedInvoice;
     List<ShipmentInOut> receivedShipments;
     Map<String, BigDecimal> receivedOverrides;
+    /** Pending quantities the multi-shipment pre-validation sees (ETP-5709); non-empty by default. */
+    Map<String, BigDecimal> pendingToReturn = Collections.singletonMap("sl-x", BigDecimal.ONE);
+
+    @Override
+    protected Map<String, BigDecimal> computePendingQtyPerLineOrThrow(String shipmentId,
+        boolean includeDrafts) {
+      return pendingToReturn;
+    }
 
     @Override
     protected List<ShipmentInOut> loadAndValidateShipments(List<String> shipmentIds) {
@@ -1177,7 +1509,7 @@ public class CreateDraftInvoiceHandlerTest {
 
   /**
    * Test double that captures generated line numbers while bypassing invoice line creation
-   * and DB access (pending-qty computation is stubbed to return an empty map).
+   * and DB access (the throwing pending-qty computation is stubbed to return an empty map).
    */
   @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
   private static class AddShipmentLinesHandler extends CreateDraftInvoiceHandler {
@@ -1185,7 +1517,8 @@ public class CreateDraftInvoiceHandlerTest {
     JSONArray capturedLines;
 
     @Override
-    protected Map<String, BigDecimal> computePendingQtyPerLine(String shipmentId, boolean includeDrafts) {
+    protected Map<String, BigDecimal> computePendingQtyPerLineOrThrow(String shipmentId,
+        boolean includeDrafts) {
       return Collections.emptyMap();
     }
 
@@ -1314,6 +1647,299 @@ public class CreateDraftInvoiceHandlerTest {
   }
 
   /**
+   * ETP-5828: "Generar factura" on a sales order invoices what is pending NET of the draft
+   * invoices. One order line ordered 10, nothing invoiced; the table varies what drafts hold, the
+   * {@code lines} asked for and the shipment-scoped quantity of the no-draft rule (what the order
+   * import's {@code shipmentScopedPending} answers), and pins which creation runs with which
+   * quantities (the unchanged ETP-5709 one when no draft holds anything, the order import
+   * otherwise) or which 400 answers (nothing created).
+   */
+  @Test
+  public void createFromSalesOrder_invoicesWhatIsLeftNetOfTheDraftInvoices() throws JSONException {
+    Object[][] cases = {
+        // name, invoiced, held by drafts, requested (null = all), shipment-scoped (null = none),
+        // expected path or error fragment, quantity handed to the creation (null = n/a),
+        // optional: the line has uninvoiced shipments, and some of them are left net of drafts
+        { "no draft: the ETP-5709 creation", "0", null, null, null, "plain", null },
+        // a draft linked by C_Invoice.C_Order_ID that holds no line of the order (draftsOf names
+        // it, the draft-line quantities have nothing): the full pending, as if there were none
+        { "header-only draft: the ETP-5709 creation, full pending", "0", null, null, null, "plain",
+            "10" },
+        { "no draft, lines on a shipped line: refused as before", "0", null, "4", null,
+            "albaranes sin facturar", null, true, true },
+        { "partial, lines on a line with shipment left: refused", "0", "4", "3", null,
+            "albaranes sin facturar", null, true, true },
+        { "partial, lines on a line whose shipped part drafts hold: honoured", "0", "4", "6", null,
+            "net", "6", true, false },
+        { "a draft holds part, no shipments: the net pending", "0", "4", null, "6", "net", "6" },
+        { "a draft holds part, shipped 3: only the shipped part", "0", "4", null, "3", "net", "3" },
+        { "the drafts hold all that was shipped: the unshipped rest", "0", "4", null, "6", "net",
+            "6" },
+        { "partial with a quantity within the rest", "0", "4", "6", null, "net", "6" },
+        { "partial with a quantity above the rest", "0", "4", "7", null,
+            "lo pendiente de facturar es 6", null },
+        { "the drafts hold everything left", "0", "10", null, null, "DRAFT-1) already covers",
+            null },
+        { "a draft holds more than is left", "6", "5", null, null, "DRAFT-1) already covers", null },
+        { "nothing pending at all", "10", null, null, null,
+            "No hay líneas a facturar en este pedido", null },
+    };
+    Product product = mock(Product.class);
+    when(product.getId()).thenReturn("prod-1");
+    for (Object[] c : cases) {
+      OrderLine line = mock(OrderLine.class);
+      when(line.getId()).thenReturn("ol-1");
+      when(line.getLineNo()).thenReturn(10L);
+      when(line.isActive()).thenReturn(true);
+      when(line.getProduct()).thenReturn(product);
+      when(line.getOrderedQuantity()).thenReturn(new BigDecimal("10"));
+      when(line.getInvoicedQuantity()).thenReturn(new BigDecimal((String) c[1]));
+      Order order = mock(Order.class);
+      when(order.getId()).thenReturn("order-1");
+      when(order.getOrderLineList()).thenReturn(List.of(line));
+      OBDal dal = mock(OBDal.class);
+      when(dal.get(Order.class, "order-1")).thenReturn(order);
+
+      SalesOrderNetHandler handler = new SalesOrderNetHandler();
+      if (c[2] != null) {
+        handler.held.put("ol-1", new BigDecimal((String) c[2]));
+      }
+      Map<String, BigDecimal> requested = new HashMap<>();
+      if (c[3] != null) {
+        requested.put("ol-1", new BigDecimal((String) c[3]));
+      }
+      if (c[4] != null) {
+        handler.scoped.put("ol-1", new BigDecimal((String) c[4]));
+      }
+      handler.uninvoicedShipments = c.length > 7 && Boolean.TRUE.equals(c[7]);
+      handler.shipmentLeft = c.length > 8 && Boolean.TRUE.equals(c[8]);
+      try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+          MockedStatic<OrderInvoiceDuplicateGuard> guard =
+              Mockito.mockStatic(OrderInvoiceDuplicateGuard.class)) {
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        guard.when(() -> OrderInvoiceDuplicateGuard.draftsOf("order-1", true))
+            .thenReturn(List.of("DRAFT-1"));
+        String expected = (String) c[5];
+        try {
+          handler.createFromSalesOrder("order-1", requested);
+          assertEquals((String) c[0], expected, handler.path);
+          if ("net".equals(expected)) {
+            assertEquals((String) c[0], Map.of("ol-1", new BigDecimal((String) c[6])),
+                handler.netOverrides);
+          }
+          if ("plain".equals(expected) && c[6] != null) {
+            assertEquals((String) c[0], 1, handler.plainSelection.length());
+            JSONObject entry = handler.plainSelection.getJSONObject(0);
+            assertEquals((String) c[0], "ol-1", entry.getString("id"));
+            assertEquals((String) c[0], 0, new BigDecimal((String) c[6])
+                .compareTo(new BigDecimal(entry.getString("orderedQuantity"))));
+          }
+        } catch (OBException e) {
+          assertTrue(c[0] + ": " + e.getMessage(), e.getMessage().contains(expected));
+          assertNull(c[0] + ": nothing is created", handler.path);
+        }
+      }
+    }
+  }
+
+  /**
+   * ETP-5828: the invoice of an order partly held by drafts is finished like every invoice built
+   * from an order: the order's global discount ({@code em_etgo_total_discount}, a %) is set on the
+   * new invoice as that same % and materialised by the discount service, and the gross amounts and
+   * the rate run on the invoice reloaded after it. Only the line import is a seam (a no-op here).
+   */
+  @Test
+  public void createFromOrderNetOfDrafts_carriesTheOrdersGlobalDiscountAsTheSamePercent()
+      throws Exception {
+    Order order = netOfDraftsOrder();
+    Invoice header = mock(Invoice.class);
+    when(header.getId()).thenReturn("inv-1");
+    Invoice reloaded = mock(Invoice.class);
+    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+    when(rs.next()).thenReturn(true);
+    when(rs.getBigDecimal(1)).thenReturn(new BigDecimal("12.5"));
+    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+    when(ps.executeQuery()).thenReturn(rs);
+    Connection conn = mock(Connection.class);
+    when(conn.prepareStatement("SELECT em_etgo_total_discount FROM c_order WHERE c_order_id = ?"))
+        .thenReturn(ps);
+    Session session = mock(Session.class);
+    OBDal dal = mock(OBDal.class);
+    when(dal.getConnection()).thenReturn(conn);
+    when(dal.getSession()).thenReturn(session);
+    when(dal.get(Invoice.class, "inv-1")).thenReturn(reloaded);
+    TotalDiscountService discounts = mock(TotalDiscountService.class);
+    NetOfDraftsCreationHandler handler = new NetOfDraftsCreationHandler();
+    handler.totalDiscountService = discounts;
+    Map<String, BigDecimal> quantities = Map.of("ol-1", new BigDecimal("6"));
+
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoCommercialDocumentFactory> factory =
+            Mockito.mockStatic(NeoCommercialDocumentFactory.class)) {
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      factory.when(() -> NeoCommercialDocumentFactory.createInvoiceFromOrderHeader(order,
+          handler.docType, true)).thenReturn(header);
+
+      Invoice result = handler.createFromOrderNetOfDrafts(order, quantities);
+
+      assertEquals(quantities, handler.importedQuantities);
+      verify(header).setEtgoTotalDiscount(new BigDecimal("12.5"));
+      verify(discounts).recalculate("inv-1", true);
+      assertSame("the invoice reloaded after the discount is the one returned", reloaded, result);
+      assertSame(reloaded, handler.grossAmountsOf);
+      assertSame(reloaded, handler.rateOf);
+      verify(dal, never()).rollbackAndClose();
+    }
+  }
+
+  /** The {@code createDraftInvoice} POST on sales order {@code order-1}. */
+  private static NeoContext createInvoiceOnOrder1() {
+    return NeoContext.builder()
+        .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER).httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+        .recordId("order-1").requestBody(new JSONObject()).build();
+  }
+
+  /**
+   * ETP-5828: when the order import refuses on an order partly held by drafts, the invoice header
+   * already flushed is rolled back (no orphan draft survives the request's commit) and the refusal
+   * is answered as the 400 with its own message.
+   */
+  @Test
+  public void handle_salesOrderPartlyHeldByDrafts_rollsBackAndAnswers400WhenTheImportRefuses()
+      throws JSONException {
+    Order order = netOfDraftsOrder();
+    Invoice header = mock(Invoice.class);
+    Session session = mock(Session.class);
+    OBDal dal = mock(OBDal.class);
+    when(dal.get(Order.class, "order-1")).thenReturn(order);
+    when(dal.getSession()).thenReturn(session);
+    NetOfDraftsCreationHandler handler = new NetOfDraftsCreationHandler();
+    String refusal = "La línea 10 (ol-1) ya no tiene cantidad pendiente de facturar";
+    handler.importFailure = new OBException(refusal);
+
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<NeoCommercialDocumentFactory> factory =
+            Mockito.mockStatic(NeoCommercialDocumentFactory.class)) {
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      mockAdminMode(obContextMock);
+      factory.when(() -> NeoCommercialDocumentFactory.createInvoiceFromOrderHeader(order,
+          handler.docType, true)).thenReturn(header);
+
+      NeoResponse response = handler.handle(createInvoiceOnOrder1());
+
+      assertEquals(400, response.getHttpStatus());
+      assertEquals(refusal, response.getBody().getString("message"));
+      verify(dal).rollbackAndClose();
+    }
+  }
+
+  /**
+   * ETP-5828: a DB or JSON failure inside the order import of an order partly held by drafts rolls
+   * the flushed header back and is answered as the generic 500: the failure's own text (SQL, JSON
+   * parser) never reaches the response.
+   */
+  @Test
+  public void handle_salesOrderPartlyHeldByDrafts_rollsBackAndAnswersAGeneric500OnADbFailure()
+      throws Exception {
+    Exception[] failures = {
+        new java.sql.SQLException("ERROR: deadlock detected on relation c_invoiceline"),
+        new JSONException("Unterminated string at character 12"),
+    };
+    for (Exception failure : failures) {
+      Order order = netOfDraftsOrder();
+      Invoice header = mock(Invoice.class);
+      ImportOrderLinesIntoInvoiceHandler importer = mock(ImportOrderLinesIntoInvoiceHandler.class);
+      when(importer.importOrderInto(any(), any(), any())).thenThrow(failure);
+      Session session = mock(Session.class);
+      OBDal dal = mock(OBDal.class);
+      when(dal.get(Order.class, "order-1")).thenReturn(order);
+      when(dal.getSession()).thenReturn(session);
+      NetOfDraftsCreationHandler handler = new NetOfDraftsCreationHandler();
+      handler.realImport = true;
+      handler.orderLineImport = importer;
+
+      try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+          MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+          MockedStatic<NeoCommercialDocumentFactory> factory =
+              Mockito.mockStatic(NeoCommercialDocumentFactory.class)) {
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        mockAdminMode(obContextMock);
+        factory.when(() -> NeoCommercialDocumentFactory.createInvoiceFromOrderHeader(order,
+            handler.docType, true)).thenReturn(header);
+
+        NeoResponse response = handler.handle(createInvoiceOnOrder1());
+
+        String name = failure.getClass().getSimpleName();
+        assertEquals(name, 500, response.getHttpStatus());
+        String body = response.getBody().toString();
+        assertTrue(name + ": " + body,
+            body.contains("An internal error occurred while creating the invoice"));
+        assertFalse(name + ": " + body, body.contains(failure.getMessage()));
+        verify(importer).importOrderInto(header, order, Map.of("ol-1", new BigDecimal("6")));
+        verify(dal).rollbackAndClose();
+      }
+    }
+  }
+
+  /** ETP-5714: the status error comes before the draft refusal: an uncompleted order is a 400. */
+  @Test
+  public void handle_uncompletedOrderWithADraftInvoice_answersTheStatusErrorFirst()
+      throws JSONException {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      DispatchHandler handler = new DispatchHandler();
+      handler.sourceOrderStatus = "DR";
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        completion.existingDrafts = List.of("DRAFT-1");
+
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER).httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+            .recordId("order-1").requestBody(new JSONObject()).build());
+
+        assertEquals(400, response.getHttpStatus());
+        assertNull("nothing is created", handler.receivedLineOverrides);
+      }
+    }
+  }
+
+  /** ETP-5714: with no draft invoice the answer carries no {@code existingDraftInvoices} key. */
+  @Test
+  public void handle_orderWithoutADraftInvoice_answersAsBefore() throws JSONException {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      Invoice invoice = mock(Invoice.class);
+      when(invoice.getId()).thenReturn("inv-1");
+      DispatchHandler handler = new DispatchHandler();
+      handler.orderInvoice = invoice;
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        mockCompletedInvoice(dal, "inv-1", "INV-001", "CO");
+
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER).httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+            .recordId("order-1").requestBody(new JSONObject()).build());
+
+        assertEquals(201, response.getHttpStatus());
+        assertFalse(response.getBody().getJSONObject("response").getJSONObject("data")
+            .has("existingDraftInvoices"));
+      }
+    }
+  }
+
+  /**
    * ETP-5381 — the sales-order branch confirms the invoice it just created: the response reports
    * the CONFIRMED status (not {@code DR}) and the completion process runs exactly once. Creating
    * a draft and leaving it behind is what allowed the same order to be invoiced twice, because
@@ -1401,6 +2027,319 @@ public class CreateDraftInvoiceHandlerTest {
   }
 
   /**
+   * ETP-5051 — an invoice generated from a sales order is checked against the plan quotas BEFORE
+   * the completion commits it: with a {@code block} quota at its limit the action answers the CRUD
+   * gate's 403 {@code QUOTA_EXCEEDED} with the {@code quota} body (not the handler's generic 400),
+   * the generation is rolled back and the completion never runs.
+   */
+  @Test
+  public void handleCreate_salesOrderOverABlockQuota_answers403AndCompletesNothing()
+      throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+
+      Invoice invoice = mock(Invoice.class);
+      when(invoice.getId()).thenReturn("inv-quota-1");
+      when(invoice.getEntityName()).thenReturn(Invoice.ENTITY_NAME);
+
+      QuotaWriteGuard guard =
+          mock(QuotaWriteGuard.class);
+      QuotaClientCache.Entry entry =
+          mock(QuotaClientCache.Entry.class);
+      when(guard.entryIfChecked(Invoice.ENTITY_NAME)).thenReturn(Optional.of(entry));
+      when(guard.refusalFor(entry, Invoice.ENTITY_NAME, List.of("inv-quota-1")))
+          .thenReturn(Optional.of(atLimit()));
+
+      DispatchHandler handler = new DispatchHandler();
+      handler.orderInvoice = invoice;
+      handler.quotaGuard = guard;
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName(SPEC_SALES_ORDER)
+            .entityName(ENTITY_HEADER)
+            .httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION)
+            .fieldName(ACTION_CREATE)
+            .recordId("order-quota-1")
+            .build());
+
+        assertNotNull(response);
+        assertEquals(403, response.getHttpStatus());
+        JSONObject error = response.getBody().getJSONObject("error");
+        assertEquals("QUOTA_EXCEEDED", error.getString("code"));
+        assertEquals("CREATED_SALES_INVOICES",
+            error.getJSONObject("quota").getString("resourceKey"));
+        verify(dal).rollbackAndClose();
+        verify(completion.processInvoiceUtil, never()).process(any(), any(), any(), any(), any(),
+            any(), any());
+      }
+    }
+  }
+
+  /**
+   * ETP-5051 — the quotation route generates the invoice through the same creator and is checked
+   * the same way: refused at the limit, the quotation is not marked as invoiced and nothing is
+   * completed.
+   */
+  @Test
+  public void handleCreate_quotationOverABlockQuota_answers403AndMarksNothing() throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+
+      DispatchHandler handler = new DispatchHandler();
+      handler.orderInvoice = quotaInvoice("inv-quota-q");
+      handler.sourceOrderStatus = "UE";
+      handler.quotaGuard = refusingGuard("inv-quota-q");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName(SPEC_SALES_QUOTATION)
+            .entityName(ENTITY_HEADER)
+            .httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION)
+            .fieldName(ACTION_CREATE)
+            .recordId("quotation-quota-1")
+            .build());
+
+        assertQuotaExceeded(response);
+        assertNull("the quotation must not be marked as invoiced", handler.markedQuotationId);
+        verify(dal).rollbackAndClose();
+        verify(completion.processInvoiceUtil, never()).process(any(), any(), any(), any(), any(),
+            any(), any());
+      }
+    }
+  }
+
+  /** ETP-5051 — the goods-shipment route: refused at the limit, nothing completed. */
+  @Test
+  public void handleCreate_goodsShipmentOverABlockQuota_answers403AndCompletesNothing()
+      throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock =
+            Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      supportMock.when(() -> NeoInvoiceSupport.computePendingQtyPerLineOrThrow(anyString(),
+          eq(true))).thenReturn(Collections.singletonMap("sl-1", new BigDecimal("3")));
+
+      DispatchHandler handler = new DispatchHandler();
+      handler.shipmentInvoice = quotaInvoice("inv-quota-s");
+      handler.parsedShipmentIds = Arrays.asList("ship-1");
+      handler.quotaGuard = refusingGuard("inv-quota-s");
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName(SPEC_GOODS_SHIPMENT)
+            .entityName(ENTITY_HEADER)
+            .httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION)
+            .fieldName(ACTION_CREATE)
+            .recordId("ship-1")
+            .requestBody(new JSONObject())
+            .build());
+
+        assertQuotaExceeded(response);
+        verify(dal).rollbackAndClose();
+        verify(completion.processInvoiceUtil, never()).process(any(), any(), any(), any(), any(),
+            any(), any());
+      }
+    }
+  }
+
+  /**
+   * ETP-5051 — a quota check that failed on the database lost the transaction: 500
+   * {@code QUOTA_CHECK_FAILED}, rolled back, never the handler's generic error, nothing completed.
+   */
+  @Test
+  public void handleCreate_quotaCheckFailedOnTheDatabase_answers500AndCompletesNothing()
+      throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+
+      QuotaWriteGuard guard = mock(QuotaWriteGuard.class);
+      QuotaClientCache.Entry entry = mock(QuotaClientCache.Entry.class);
+      when(guard.entryIfChecked(anyString())).thenReturn(Optional.empty());
+      when(guard.entryIfChecked(Invoice.ENTITY_NAME)).thenReturn(Optional.of(entry));
+      when(guard.refusalFor(entry, Invoice.ENTITY_NAME, List.of("inv-quota-f")))
+          .thenThrow(new IllegalStateException("wrapped",
+              new org.hibernate.exception.GenericJDBCException("could not execute query",
+                  new java.sql.SQLException("canceling statement due to statement timeout"))));
+
+      DispatchHandler handler = new DispatchHandler();
+      handler.orderInvoice = quotaInvoice("inv-quota-f");
+      handler.quotaGuard = guard;
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName(SPEC_SALES_ORDER)
+            .entityName(ENTITY_HEADER)
+            .httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION)
+            .fieldName(ACTION_CREATE)
+            .recordId("order-quota-f")
+            .build());
+
+        assertNotNull(response);
+        assertEquals(500, response.getHttpStatus());
+        assertEquals("QUOTA_CHECK_FAILED",
+            response.getBody().getJSONObject("error").getString("code"));
+        verify(dal).rollbackAndClose();
+        verify(completion.processInvoiceUtil, never()).process(any(), any(), any(), any(), any(),
+            any(), any());
+      }
+    }
+  }
+
+  private static Invoice quotaInvoice(String id) {
+    Invoice invoice = mock(Invoice.class);
+    when(invoice.getId()).thenReturn(id);
+    when(invoice.getEntityName()).thenReturn(Invoice.ENTITY_NAME);
+    return invoice;
+  }
+
+  /** A guard that counts invoices only and refuses {@code invoiceId} at the limit. */
+  private static QuotaWriteGuard refusingGuard(String invoiceId) {
+    QuotaWriteGuard guard = mock(QuotaWriteGuard.class);
+    QuotaClientCache.Entry entry = mock(QuotaClientCache.Entry.class);
+    when(guard.entryIfChecked(anyString())).thenReturn(Optional.empty());
+    when(guard.entryIfChecked(Invoice.ENTITY_NAME)).thenReturn(Optional.of(entry));
+    when(guard.refusalFor(entry, Invoice.ENTITY_NAME, List.of(invoiceId)))
+        .thenReturn(Optional.of(atLimit()));
+    return guard;
+  }
+
+  private static void assertQuotaExceeded(NeoResponse response) throws Exception {
+    assertNotNull(response);
+    assertEquals(403, response.getHttpStatus());
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("QUOTA_EXCEEDED", error.getString("code"));
+    assertEquals("CREATED_SALES_INVOICES", error.getJSONObject("quota").getString("resourceKey"));
+  }
+
+  /** A {@code block} quota of 10 sales invoices, all 10 consumed: the next one is refused. */
+  private static QuotaEvaluation atLimit() {
+    QuotaDefinition quota =
+        QuotaDefinition.builder().resourceId("RES-INV")
+            .resourceKey("CREATED_SALES_INVOICES").resourceName("Sales invoices")
+            .unitLabel("Inv").enforcementMode("block").includedQty(10L).build();
+    Date start = new Date(1_790_000_000_000L);
+    Date end = new Date(1_792_600_000_000L);
+    return new QuotaEvaluation(quota, "month",
+        QuotaPeriod.current(start, end, false,
+            new Date(1_791_000_000_000L)), 10L, QuotaVerdict.DENY);
+  }
+
+  /**
+   * A generated invoice whose org→document currency differs, in currency {@code currencyId} with
+   * header rate {@code rate}, for org {@code org-1} (organization currency {@code eur}).
+   */
+  private static Invoice generatedInvoice(String id, String currencyId, BigDecimal rate) {
+    Organization org = mock(Organization.class);
+    when(org.getId()).thenReturn("org-1");
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    Invoice invoice = mock(Invoice.class);
+    when(invoice.getId()).thenReturn(id);
+    when(invoice.get(Invoice.PROPERTY_ORGANIZATION)).thenReturn(org);
+    when(invoice.get(Invoice.PROPERTY_CURRENCY)).thenReturn(currency);
+    when(invoice.get(Invoice.PROPERTY_ETGOCURRENCYRATE)).thenReturn(rate);
+    return invoice;
+  }
+
+  /**
+   * ETP-5840, table-driven: an invoice generated from a sales order, a quotation or (ETP-6365)
+   * goods shipments in a foreign currency WITHOUT a rate (none configured for its accounting date)
+   * is refused BEFORE completing — 422 {@code exchange_rate_missing_on_complete} with its message
+   * keys and params, the generation rolled back ({@code rollbackAndClose}), the completion never
+   * run and the quotation not marked invoiced. With a rate, or in the organization currency, it
+   * completes as before.
+   */
+  @Test
+  public void handleCreate_foreignInvoiceWithoutRate_isRefusedAndRolledBack() throws Exception {
+    Object[][] cases = {
+        // name, spec, currency, rate, expected status
+        { "order, foreign, no rate", SPEC_SALES_ORDER, "usd", null, 422 },
+        { "quotation, foreign, no rate", SPEC_SALES_QUOTATION, "usd", null, 422 },
+        { "order, foreign, with rate", SPEC_SALES_ORDER, "usd", new BigDecimal("1.1"), 201 },
+        { "order, org currency", SPEC_SALES_ORDER, "eur", null, 201 },
+        { "shipment, foreign, no rate", SPEC_GOODS_SHIPMENT, "usd", null, 422 },
+        { "shipment, org currency", SPEC_GOODS_SHIPMENT, "eur", null, 201 },
+    };
+    for (Object[] c : cases) {
+      String name = (String) c[0];
+      String spec = (String) c[1];
+      try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+          MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+          MockedStatic<org.openbravo.erpCommon.utility.OBCurrencyUtils> currencies =
+              Mockito.mockStatic(org.openbravo.erpCommon.utility.OBCurrencyUtils.class);
+          MockedStatic<NeoInvoiceSupport> supportMock =
+              Mockito.mockStatic(NeoInvoiceSupport.class)) {
+        mockAdminMode(obContextMock);
+        OBDal dal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        when(dal.getSession()).thenReturn(mock(Session.class));
+        currencies.when(() -> org.openbravo.erpCommon.utility.OBCurrencyUtils.getOrgCurrency("org-1"))
+            .thenReturn("eur");
+        supportMock.when(() -> NeoInvoiceSupport.computePendingQtyPerLineOrThrow(eq("ship-1"),
+            eq(true))).thenReturn(Collections.singletonMap("sl-1", BigDecimal.ONE));
+
+        Invoice invoice = generatedInvoice("inv-fx", (String) c[2], (BigDecimal) c[3]);
+        DispatchHandler handler = new DispatchHandler();
+        handler.orderInvoice = invoice;
+        handler.shipmentInvoice = invoice;
+        handler.parsedShipmentIds = Collections.singletonList("ship-1");
+        handler.sourceOrderStatus = SPEC_SALES_QUOTATION.equals(spec) ? "UE" : "CO";
+
+        try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+          mockCompletedInvoice(dal, "inv-fx", "INV-FX-001", "CO");
+
+          NeoResponse response = handler.handle(NeoContext.builder()
+              .specName(spec).entityName(ENTITY_HEADER).httpMethod("POST")
+              .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+              .recordId(SPEC_GOODS_SHIPMENT.equals(spec) ? "ship-1" : "src-1")
+              .requestBody(new JSONObject()).build());
+
+          assertEquals(name, c[4], response.getHttpStatus());
+          if ((Integer) c[4] == 422) {
+            JSONObject error = response.getBody().getJSONObject("error");
+            assertEquals(name, DocumentRateMessages.CODE_MISSING_ON_COMPLETE,
+                error.getString("code"));
+            assertEquals(name, DocumentRateMessages.MSG_MISSING_ON_COMPLETE,
+                error.getJSONArray(NeoProcessService.MESSAGE_KEYS).getString(0));
+            JSONObject params = error.getJSONObject(NeoProcessService.MESSAGE_PARAMS);
+            assertEquals(name, "eur", params.getString("orgCurrency"));
+            assertEquals(name, "usd", params.getString("documentCurrency"));
+            verify(dal).rollbackAndClose();
+            verify(completion.processInvoiceUtil, never()).process(any(), any(), any(), any(),
+                any(), any(), any());
+            assertNull(name, handler.markedQuotationId);
+          } else {
+            verify(dal, never()).rollbackAndClose();
+            verify(completion.processInvoiceUtil, Mockito.times(1)).process(
+                eq("inv-fx"), eq("CO"), eq(""), eq(""), eq(""), any(), any());
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * ETP-5381 ordering regression — {@code markQuotationAsInvoiceCreated} must run AFTER the
    * confirmation, never before. Marking first would leave the quotation in {@code ETGO_CI} even
    * though the invoice was rolled back, and {@code assertQuotationNotInvoiced} would then reject
@@ -1463,6 +2402,7 @@ public class CreateDraftInvoiceHandlerTest {
 
       DispatchHandler handler = new DispatchHandler();
       handler.orderInvoice = invoice;
+      handler.sourceOrderStatus = "UE"; // a quotation is invoiced from Under Evaluation
 
       try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
         mockCompletedInvoice(dal, "inv-q-1", "INV-Q-001", "CO");
@@ -1537,7 +2477,17 @@ public class CreateDraftInvoiceHandlerTest {
         assertEquals(Arrays.asList("ship-1", "ship-2"), handler.receivedShipmentIds);
         assertEquals(new BigDecimal("3"), handler.receivedLineOverrides.get("sl-1"));
         assertTrue(handler.ensuredGrossAmounts);
-        verify(dal, Mockito.times(2)).flush();
+      assertNotNull("ETP-5714: the shipment path aligns the list prices of its whole invoice",
+          handler.alignedListPricesInvoice);
+        // The recalculation is flushed before the completion runs: the handler flushes after the
+        // refresh (post-alignment), then the completion flushes and clears the session (ETP-6414).
+        InOrder order = Mockito.inOrder(dal, session, completion.processInvoiceUtil);
+        order.verify(dal, Mockito.calls(1)).flush();
+        order.verify(session, Mockito.calls(1)).refresh(invoice);
+        order.verify(dal, Mockito.calls(2)).flush();
+        order.verify(session, Mockito.calls(1)).clear();
+        order.verify(completion.processInvoiceUtil).process(
+            eq("inv-s-1"), eq("CO"), anyString(), anyString(), anyString(), any(), any());
       }
     }
   }
@@ -1596,8 +2546,13 @@ public class CreateDraftInvoiceHandlerTest {
    */
   @Test
   public void testHandleCreateUnexpectedErrorReturns500() throws Exception {
-    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OrderInvoiceDuplicateGuard> guard =
+            Mockito.mockStatic(OrderInvoiceDuplicateGuard.class)) {
       mockAdminMode(obContextMock);
+      // ETP-5714: the draft lookup is not what this test is about
+      guard.when(() -> OrderInvoiceDuplicateGuard.draftsOf(anyString(), anyBoolean()))
+          .thenReturn(Collections.emptyList());
 
       DispatchHandler handler = new DispatchHandler();
       handler.createFailure = new RuntimeException("boom");
@@ -1695,6 +2650,8 @@ public class CreateDraftInvoiceHandlerTest {
   @Test
   @SuppressWarnings("unchecked")
   public void testHandleListMergesDeduplicatesAndFormatsRows() throws Exception {
+    // The rectificative flag column is probed with SQL, so this test decides by doc category
+    RectificativeSupport.setColumnPresentForTests(false);
     try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
         MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
       mockAdminMode(obContextMock);
@@ -1719,6 +2676,9 @@ public class CreateDraftInvoiceHandlerTest {
       Currency euro = mock(Currency.class);
       when(euro.getISOCode()).thenReturn("EUR");
       when(invoiceFromLines.getCurrency()).thenReturn(euro);
+      DocumentType rectificativeType = mock(DocumentType.class);
+      when(rectificativeType.getDocumentCategory()).thenReturn("ARC");
+      when(invoiceFromLines.getTransactionDocument()).thenReturn(rectificativeType);
 
       Invoice directOnlyInvoice = mock(Invoice.class);
       when(directOnlyInvoice.getId()).thenReturn("inv-2");
@@ -1757,6 +2717,12 @@ public class CreateDraftInvoiceHandlerTest {
       assertFalse(data.getJSONObject(1).has("invoiceDate"));
       assertTrue(data.getJSONObject(1).has("currency$_identifier"));
       assertTrue(data.getJSONObject(1).isNull("currency$_identifier"));
+      // ETP-6002: each sales row says whether it is a rectificative, so the order's and the
+      // quotation's related documents can leave it out (the rows themselves are unchanged).
+      assertTrue(data.getJSONObject(0).getBoolean("isRectificative"));
+      assertFalse(data.getJSONObject(1).getBoolean("isRectificative"));
+    } finally {
+      RectificativeSupport.setColumnPresentForTests(null);
     }
   }
 
@@ -1967,6 +2933,13 @@ public class CreateDraftInvoiceHandlerTest {
       assertEquals(overrides, handler.receivedOverrides);
       assertSame(invoice, handler.ensuredGrossInvoice);
       assertSame(invoice, handler.copiedDiscountsInvoice);
+      // ETP-5714: the list price the native copy left at 0 is aligned for the whole invoice, after
+      // the discount copy (it reads the discount) and before the gross amounts
+      assertSame(invoice, handler.alignedInvoice);
+      assertNull(handler.alignedScope);
+      assertTrue(handler.supportCalls.toString(),
+          handler.supportCalls.indexOf("copy") < handler.supportCalls.indexOf("align")
+              && handler.supportCalls.indexOf("align") < handler.supportCalls.indexOf("gross"));
       verify(invoice).setDocumentType(handler.resolvedDocType);
       verify(invoice).setTransactionDocument(handler.resolvedDocType);
       // Factory delegates document numbering to DocumentNoHandlerLegacy
@@ -1977,6 +2950,78 @@ public class CreateDraftInvoiceHandlerTest {
       verify(process).createInvoiceLinesFromDocumentLines(eq(handler.selectedLines), eq(invoice), eq(OrderLine.class));
       verify(session).refresh(invoice);
       verify(dal, Mockito.atLeastOnce()).flush();
+    }
+  }
+
+  /**
+   * The shipment link of the new lines is chosen by direction ({@code IsSOTrx}), never by window:
+   * a sales order plans its shipment lines with the shared rule BEFORE the native process creates
+   * the lines (afterwards the invoice's own draft lines would hold every shipment line), then links
+   * the lines to that plan; a purchase order keeps the {@code MAX(M_InOutLine_ID)} backfill.
+   */
+  @Test
+  public void testCreateFromOrderLinksShipmentLinesByPlanOnSalesAndByBackfillOnPurchase()
+      throws Exception {
+    for (boolean sales : new boolean[] { true, false }) {
+      String label = sales ? "sales order" : "purchase order";
+      try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+          MockedStatic<OBProvider> obProviderMock = Mockito.mockStatic(OBProvider.class);
+          MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+          MockedStatic<WeldUtils> weldUtilsMock = Mockito.mockStatic(WeldUtils.class);
+          MockedStatic<InvoiceLineLinker> linker = Mockito.mockStatic(InvoiceLineLinker.class)) {
+        OBDal dal = mock(OBDal.class);
+        Session session = mock(Session.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        Order order = mockOrderWithHeaderData();
+        when(order.isSalesTransaction()).thenReturn(sales);
+        when(dal.get(eq(Order.class), eq("order-dir"))).thenReturn(order);
+        when(dal.getSession()).thenReturn(session);
+
+        OBProvider provider = mock(OBProvider.class);
+        Invoice invoice = mock(Invoice.class);
+        when(invoice.getId()).thenReturn("invoice-dir");
+        obProviderMock.when(OBProvider::getInstance).thenReturn(provider);
+        when(provider.get(Invoice.class)).thenReturn(invoice);
+        OBContext obCtx = mock(OBContext.class);
+        obContextMock.when(OBContext::getOBContext).thenReturn(obCtx);
+
+        List<String> calls = new java.util.ArrayList<>();
+        CreateInvoiceLinesFromProcess process = mock(CreateInvoiceLinesFromProcess.class);
+        Mockito.doAnswer(inv -> {
+          calls.add("native");
+          return 0;
+        }).when(process).createInvoiceLinesFromDocumentLines(any(), any(), any());
+        weldUtilsMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(CreateInvoiceLinesFromProcess.class))
+            .thenReturn(process);
+        Map<String, List<OrderLineMovementAllocation.Allocation>> plan = new HashMap<>();
+        linker.when(() -> InvoiceLineLinker.planSalesShipmentLines(any())).thenAnswer(inv -> {
+          calls.add("plan");
+          return plan;
+        });
+
+        CreateFromOrderHandler handler = new CreateFromOrderHandler();
+        handler.resolvedDocType = mock(DocumentType.class);
+        handler.selectedLines = new JSONArray().put(new JSONObject()
+            .put("id", "ol-1")
+            .put("orderedQuantity", "2"));
+        JSONArray selection = handler.selectedLines;
+
+        handler.createFromOrder("order-dir", Collections.emptyMap(), null);
+
+        if (sales) {
+          assertEquals(label, Arrays.asList("plan", "native"), calls);
+          linker.verify(() -> InvoiceLineLinker.planSalesShipmentLines(selection));
+          linker.verify(() -> InvoiceLineLinker.linkSalesInvoiceLinesToPlannedShipments(invoice, plan));
+          linker.verify(() -> InvoiceLineLinker.linkInvoiceLinesToExistingInouts(anyString()),
+              Mockito.never());
+        } else {
+          assertEquals(label, Collections.singletonList("native"), calls);
+          linker.verify(() -> InvoiceLineLinker.linkInvoiceLinesToExistingInouts("invoice-dir"));
+          linker.verify(() -> InvoiceLineLinker.planSalesShipmentLines(any()), Mockito.never());
+          linker.verify(() -> InvoiceLineLinker.linkSalesInvoiceLinesToPlannedShipments(any(), any()),
+              Mockito.never());
+        }
+      }
     }
   }
 
@@ -2819,6 +3864,68 @@ public class CreateDraftInvoiceHandlerTest {
     }
   }
 
+  /**
+   * ETP-6179 repro: an ordinary invoice was generated with a return or rectificative document
+   * type whenever one ranked first (the org's own default "Factura rectificativa", say), and was
+   * then sent to SII/TicketBAI/VERI*FACTU as a correction of nothing.
+   */
+  @Test
+  public void testFindArInvoiceDocTypeNeverPicksAReturnOrRectificativeType() {
+    RectificativeSupport.setColumnPresentForTests(true);
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      DocumentType rectificative = mockCandidate("dt-rectif", "org-1", true, "SEQ-R");
+      when(rectificative.isEtsgIsRectificative()).thenReturn(true);
+      DocumentType returnType = mockCandidate("dt-return", "org-1", false, "SEQ-RM");
+      when(returnType.isReturn()).thenReturn(true);
+      DocumentType ordinary = mockCandidate("dt-ordinary", "0", false, "SEQ-1");
+      mockDocumentTypeCriteria(dal, Arrays.asList(rectificative, returnType, ordinary));
+
+      DocumentType result = new CreateDraftInvoiceHandler().findARInvoiceDocType("org-1");
+
+      assertSame(ordinary, result);
+    } finally {
+      RectificativeSupport.setColumnPresentForTests(null);
+    }
+  }
+
+  /**
+   * ETP-6179 review W2 repro: several shipments are invoiced through a header that carries NO
+   * order (createInvoiceHeaderFromShipment links it for a single shipment only), so the sifDefaults
+   * preview must not read the order either — otherwise a caller sending no sifFields gets the
+   * order's SII description/operation date in the preview and today's/the org's on the invoice.
+   */
+  @Test
+  public void testShipmentSifTargetCarriesTheOrderOnlyForASingleShipment() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Organization org = mock(Organization.class);
+      when(org.getId()).thenReturn("org-1");
+      Order order = mock(Order.class);
+      DocumentType orderDocType = mock(DocumentType.class);
+      DocumentType invoiceDocType = mock(DocumentType.class);
+      when(invoiceDocType.getDocumentSequence()).thenReturn(mock(Sequence.class));
+      when(orderDocType.getDocumentTypeForInvoice()).thenReturn(invoiceDocType);
+      when(order.getTransactionDocument()).thenReturn(orderDocType);
+      ShipmentInOut first = mock(ShipmentInOut.class);
+      when(first.getOrganization()).thenReturn(org);
+      when(first.getSalesOrder()).thenReturn(order);
+      when(dal.get(ShipmentInOut.class, "sh-1")).thenReturn(first);
+      CreateDraftInvoiceHandler handler = new CreateDraftInvoiceHandler();
+
+      InvoiceSifPreset.Target several = handler.shipmentSifTarget(
+          new JSONObject().put("shipmentIds", new JSONArray().put("sh-1").put("sh-2")), "sh-1");
+      InvoiceSifPreset.Target single = handler.shipmentSifTarget(new JSONObject(), "sh-1");
+
+      assertNull("several shipments: the header carries no order", several.order());
+      assertSame(invoiceDocType, several.docType());
+      assertSame("one shipment: the header carries the order", order, single.order());
+    }
+  }
+
   // ── handlePendingLines ────────────────────────────────────────────────────
 
   /** Blank recordId returns 400. */
@@ -3112,16 +4219,32 @@ public class CreateDraftInvoiceHandlerTest {
         .resolveShipmentLineQty(sl, false, new HashMap<>(), pendingMap));
   }
 
-  /** lineId not in pendingQtyMap → falls back to movementQty (backward-compat). */
+  /**
+   * ETP-5709: a line absent from a NON-NULL pendingQtyMap has nothing pending (the pending query
+   * omits fully-invoiced lines) and is skipped. It used to fall back to the movement quantity,
+   * which re-invoiced every already-invoiced line.
+   */
   @Test
-  public void testResolveShipmentLineQty4ArgMissingFromMapFallsBackToMovement() {
+  public void testResolveShipmentLineQty4ArgMissingFromMapIsSkipped() {
     ShipmentInOutLine sl = mock(ShipmentInOutLine.class);
     when(sl.isActive()).thenReturn(true);
     when(sl.getId()).thenReturn("sl-not-in-map");
     when(sl.getMovementQuantity()).thenReturn(new BigDecimal("7"));
 
+    assertNull(new CreateDraftInvoiceHandler()
+        .resolveShipmentLineQty(sl, false, new HashMap<>(), new HashMap<>()));
+  }
+
+  /** No pending information at all ({@code null} map) → movement quantity (backward-compat). */
+  @Test
+  public void testResolveShipmentLineQty4ArgNullMapFallsBackToMovement() {
+    ShipmentInOutLine sl = mock(ShipmentInOutLine.class);
+    when(sl.isActive()).thenReturn(true);
+    when(sl.getId()).thenReturn("sl-no-info");
+    when(sl.getMovementQuantity()).thenReturn(new BigDecimal("7"));
+
     BigDecimal result = new CreateDraftInvoiceHandler()
-        .resolveShipmentLineQty(sl, false, new HashMap<>(), new HashMap<>());
+        .resolveShipmentLineQty(sl, false, new HashMap<>(), null);
     assertEquals(0, new BigDecimal("7").compareTo(result));
   }
 
@@ -3152,8 +4275,13 @@ public class CreateDraftInvoiceHandlerTest {
    */
   @Test
   public void testHandleCreateOBExceptionReturns400WithStructuredBody() throws Exception {
-    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OrderInvoiceDuplicateGuard> guard =
+            Mockito.mockStatic(OrderInvoiceDuplicateGuard.class)) {
       mockAdminMode(obContextMock);
+      // ETP-5714: the draft lookup is not what this test is about
+      guard.when(() -> OrderInvoiceDuplicateGuard.draftsOf(anyString(), anyBoolean()))
+          .thenReturn(Collections.emptyList());
 
       DispatchHandler handler = new DispatchHandler();
       handler.createFailure = new OBException("not enough stock");
@@ -3216,8 +4344,9 @@ public class CreateDraftInvoiceHandlerTest {
   // ── createFromShipments — single shipment with linked order delegates ────────
 
   /**
-   * When there is exactly one shipment and it has a linked sales order,
-   * createFromShipments delegates to createFromOrder instead of the multi-shipment path.
+   * When there is exactly one shipment and it has a linked sales order, createFromShipments
+   * delegates to the order-based creation (header/pricing) instead of the multi-shipment path,
+   * handing it a selection scoped to the shipment's own lines (ETP-5709).
    */
   @Test
   public void testCreateFromShipmentsSingleShipmentWithOrderDelegatesToCreateFromOrder() {
@@ -3226,7 +4355,9 @@ public class CreateDraftInvoiceHandlerTest {
 
     ShipmentInOut single = mock(ShipmentInOut.class);
     when(single.getSalesOrder()).thenReturn(linkedOrder);
-    when(single.getMaterialMgmtShipmentInOutLineList()).thenReturn(Collections.emptyList());
+    List<ShipmentInOutLine> singleLines =
+        Collections.singletonList(shipmentLine("sl-1", "2", "ol-1"));
+    when(single.getMaterialMgmtShipmentInOutLineList()).thenReturn(singleLines);
     when(single.getId()).thenReturn("ship-single");
 
     Invoice expectedInvoice = mock(Invoice.class);
@@ -3240,10 +4371,16 @@ public class CreateDraftInvoiceHandlerTest {
       }
 
       @Override
-      protected Invoice createFromOrder(String orderId, Map<String, BigDecimal> lineOverrides,
+      protected void evictShipmentFromSession(ShipmentInOut shipment) {
+        // the real one needs a Hibernate session
+      }
+
+      @Override
+      protected Invoice createFromOrderLines(String orderId, JSONArray selectedLines,
           String priceListId, String currencyId) {
         orderPathCalled[0] = true;
         assertEquals("order-linked", orderId);
+        assertEquals(1, selectedLines.length());
         return expectedInvoice;
       }
 
@@ -3254,17 +4391,116 @@ public class CreateDraftInvoiceHandlerTest {
       }
 
       @Override
-      protected Map<String, BigDecimal> computePendingQtyPerLine(String shipmentId, boolean includeDrafts) {
-        return Collections.emptyMap();
+      protected Map<String, BigDecimal> computePendingQtyPerLineOrThrow(String shipmentId,
+          boolean includeDrafts) {
+        return Collections.singletonMap("sl-1", new BigDecimal("2"));
       }
     };
 
     Invoice result = handler.createFromShipments(
         Collections.singletonList("ship-single"), Collections.emptyMap(), null);
     assertSame(expectedInvoice, result);
-    assertTrue("Single-shipment-with-order path must delegate to createFromOrder",
+    assertTrue("Single-shipment-with-order path must delegate to the order-based creation",
         orderPathCalled[0]);
     assertFalse("Multi-shipment path must NOT be entered", multiPathCalled[0]);
+  }
+
+  // ── single shipment with order, NEGATIVE (return-style) line (ETP-4722 / ETP-5709) ──
+
+  /** Handler whose single-shipment-with-order route captures the selection handed to core. */
+  private static final class SelectionCapturingHandler extends CreateDraftInvoiceHandler {
+    private final ShipmentInOut shipment;
+    private final Map<String, BigDecimal> pending;
+    JSONArray capturedSelection;
+
+    SelectionCapturingHandler(ShipmentInOut shipment, Map<String, BigDecimal> pending) {
+      this.shipment = shipment;
+      this.pending = pending;
+    }
+
+    @Override
+    protected List<ShipmentInOut> loadAndValidateShipments(List<String> ids) {
+      return Collections.singletonList(shipment);
+    }
+
+    @Override
+    protected void evictShipmentFromSession(ShipmentInOut s) {
+      // the real one needs a Hibernate session
+    }
+
+    @Override
+    protected Invoice createFromOrderLines(String orderId, JSONArray selectedLines,
+        String priceListId, String currencyId) {
+      capturedSelection = selectedLines;
+      return mock(Invoice.class);
+    }
+
+    @Override
+    protected Map<String, BigDecimal> computePendingQtyPerLineOrThrow(String shipmentId,
+        boolean includeDrafts) {
+      return pending;
+    }
+  }
+
+  private static SelectionCapturingHandler negativeShipmentHandler() {
+    ShipmentInOut shipment = shipmentOf("neg", true, shipmentLine("sl-neg", "-3", "ol-neg"));
+    return new SelectionCapturingHandler(shipment,
+        Collections.singletonMap("sl-neg", new BigDecimal("3")));
+  }
+
+  /** A -3 return-style shipment line with no explicit lines is selected at -3, bound to its line. */
+  @Test
+  public void testCreateFromShipmentsSingleNegativeLine_noOverrides_emitsSignedPendingBoundToLine()
+      throws JSONException {
+    SelectionCapturingHandler handler = negativeShipmentHandler();
+
+    handler.createFromShipments(Collections.singletonList("neg"), Collections.emptyMap(), null);
+
+    assertEquals(1, handler.capturedSelection.length());
+    JSONObject entry = handler.capturedSelection.getJSONObject(0);
+    assertEquals("ol-neg", entry.getString("id"));
+    assertEquals("-3", entry.getString("orderedQuantity"));
+    assertEquals("sl-neg", entry.getString("shipmentInOutLine"));
+  }
+
+  /**
+   * The sales parser only accepts quantity &gt; 0, so a NEGATIVE partial cannot be expressed on
+   * this path: {@code -1} is dropped and the request, whose {@code lines} carries an entry, is
+   * refused by {@code requireParsedLines} instead of invoicing the whole line.
+   */
+  @Test
+  public void testSalesPathCannotExpressANegativePartial_negativeQuantityIsDroppedAndRefused()
+      throws JSONException {
+    JSONObject body = new JSONObject().put("lines", new JSONArray()
+        .put(new JSONObject().put("shipmentLineId", "sl-neg").put("quantity", "-1")));
+
+    Map<String, BigDecimal> parsed = new CreateDraftInvoiceHandler().parseLineOverrides(body);
+
+    assertTrue("a negative quantity is dropped by the sales parser", parsed.isEmpty());
+    try {
+      MultiDocumentInvoiceSupport.requireParsedLines(body, "lines", parsed, "lines unusable");
+      org.junit.Assert.fail("lines that parse to nothing must be refused, not invoice everything");
+    } catch (OBException expected) {
+      assertEquals("lines unusable", expected.getMessage());
+    }
+  }
+
+  /** The only expressible quantity (+1) is the opposite sign of a -3 line: 400 naming line and -3. */
+  @Test
+  public void testCreateFromShipmentsSingleNegativeLine_positiveOverride_refusedNamingLineAndPending() {
+    SelectionCapturingHandler handler = negativeShipmentHandler();
+
+    try {
+      handler.createFromShipments(Collections.singletonList("neg"),
+          Collections.singletonMap("sl-neg", BigDecimal.ONE), null);
+      org.junit.Assert.fail("+1 on a -3 line must be refused");
+    } catch (OBException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("SH-neg"));
+      assertTrue(e.getMessage(), e.getMessage().contains("sl-neg"));
+      assertTrue(e.getMessage(), e.getMessage().contains("cantidad solicitada 1"));
+      assertTrue(e.getMessage(), e.getMessage().contains("pendiente de facturar es -3"));
+    }
+    assertNull("nothing may be handed to core for a refused request", handler.capturedSelection);
   }
 
   // ── capShipmentLineOverrides — all lines capped to zero throws ──────────────
@@ -3298,11 +4534,10 @@ public class CreateDraftInvoiceHandlerTest {
       }
 
       @Override
-      protected Map<String, BigDecimal> computePendingQtyPerLine(String shipmentId, boolean includeDrafts) {
-        // Returns zero for sl-used → override gets capped to 0 → dropped → OBException
-        Map<String, BigDecimal> m = new HashMap<>();
-        m.put("sl-used", BigDecimal.ZERO);
-        return m;
+      protected Map<String, BigDecimal> computePendingQtyPerLineOrThrow(String shipmentId,
+          boolean includeDrafts) {
+        // The pending query omits fully-invoiced lines: nothing pending → OBException
+        return Collections.emptyMap();
       }
     };
 
@@ -3979,4 +5214,875 @@ public class CreateDraftInvoiceHandlerTest {
         Collections.emptyMap());
   }
 
+  // ── source order must be completed (ETP-5709) ──────────────────────────────
+
+  @Test
+  public void handleCreate_salesOrderNotCompleted_returns400AndCreatesNothing() throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+      mockAdminMode(obContextMock);
+      DispatchHandler handler = new DispatchHandler();
+      handler.sourceOrderStatus = "DR";
+      handler.orderInvoice = mock(Invoice.class);
+
+      NeoResponse response = handler.handle(NeoContext.builder()
+          .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER).httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+          .recordId("order-draft").build());
+
+      assertEquals(400, response.getHttpStatus());
+      assertTrue(response.getBody().toString().contains("order-draft is DR"));
+      assertNull("nothing may be created", handler.receivedLineOverrides);
+    }
+  }
+
+  @Test
+  public void requireOrderCompleted_realCheck_namesNumberAndStatus() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = mock(Order.class);
+      when(order.getDocumentNo()).thenReturn("SO-5");
+      when(order.getDocumentStatus()).thenReturn("DR");
+      when(dal.get(Order.class, "o-1")).thenReturn(order);
+
+      try {
+        new TestableHandler().requireOrderCompleted("o-1");
+        org.junit.Assert.fail("a draft order must be refused");
+      } catch (OBException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("SO-5") && e.getMessage().contains("DR"));
+      }
+      when(order.getDocumentStatus()).thenReturn("CO");
+      new TestableHandler().requireOrderCompleted("o-1");
+    }
+  }
+
+  @Test
+  public void handleCreate_realCheck_closedSalesOrderReturns400NamingNumberAndClAndCreatesNothing()
+      throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = mock(Order.class);
+      when(order.getDocumentNo()).thenReturn("SO-CL-12");
+      when(order.getDocumentStatus()).thenReturn("CL");
+      when(dal.get(Order.class, "order-closed")).thenReturn(order);
+
+      NeoResponse response = new TestableHandler().handle(NeoContext.builder()
+          .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER).httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+          .recordId("order-closed").build());
+
+      assertEquals(400, response.getHttpStatus());
+      String body = response.getBody().toString();
+      assertTrue(body, body.contains("SO-CL-12") && body.contains("estado CL"));
+      Mockito.verify(dal, Mockito.never()).save(Mockito.any());
+      Mockito.verify(order, Mockito.never()).getOrderLineList();
+    }
+  }
+
+  @Test
+  public void handleCreate_salesQuotation_isNotSubjectToTheCompletedCheck() throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      Invoice invoice = mock(Invoice.class);
+      when(invoice.getId()).thenReturn("inv-q");
+      DispatchHandler handler = new DispatchHandler();
+      handler.sourceOrderStatus = "UE"; // a quotation is never CO; the order check must not run
+      handler.orderInvoice = invoice;
+
+      try (CompletionMocks completion = new CompletionMocks(dal, completionSuccess())) {
+        mockCompletedInvoice(dal, "inv-q", "INV-Q", "CO");
+        NeoResponse response = handler.handle(NeoContext.builder()
+            .specName("sales-quotation").entityName("quotation").httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+            .recordId("quote-1").build());
+
+        assertEquals(201, response.getHttpStatus());
+        assertEquals("quote-1", handler.markedQuotationId);
+      }
+    }
+  }
+
+  /**
+   * ETP-5709 review W4: the REAL check, end to end through {@code handle -> handleCreate} (no seam
+   * stub): a DRAFT sales order answers 400 naming number and status, and nothing is created.
+   */
+  @Test
+  public void handleCreate_realCheck_draftSalesOrderReturns400AndCreatesNothing() throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      mockAdminMode(obContextMock);
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = mock(Order.class);
+      when(order.getDocumentNo()).thenReturn("SO-12");
+      when(order.getDocumentStatus()).thenReturn("DR");
+      when(dal.get(Order.class, "order-real")).thenReturn(order);
+
+      NeoResponse response = new TestableHandler().handle(NeoContext.builder()
+          .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER).httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+          .recordId("order-real").build());
+
+      assertEquals(400, response.getHttpStatus());
+      String body = response.getBody().toString();
+      assertTrue(body, body.contains("SO-12") && body.contains("DR"));
+      Mockito.verify(dal, Mockito.never()).save(Mockito.any());
+      Mockito.verify(order, Mockito.never()).getOrderLineList();
+    }
+  }
+
+  /**
+   * ETP-5709: a quotation is invoiced only from "Under Evaluation" (UE), the one status the SPA
+   * offers the action from. Draft, rejected, already-invoiced and order-converted quotations answer
+   * 400 naming number and status, and nothing is created.
+   */
+  @Test
+  public void handleCreate_realCheck_quotationNotUnderEvaluationReturns400AndCreatesNothing()
+      throws Exception {
+    for (String status : new String[] {"DR", "RJ", "CJ", "ETGO_CI", "CA", "VO"}) {
+      try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+          MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+        mockAdminMode(obContextMock);
+        OBDal dal = mock(OBDal.class);
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        Order quotation = mock(Order.class);
+        when(quotation.getDocumentNo()).thenReturn("QT-7");
+        when(quotation.getDocumentStatus()).thenReturn(status);
+        when(dal.get(Order.class, "quote-real")).thenReturn(quotation);
+
+        NeoResponse response = new TestableHandler().handle(NeoContext.builder()
+            .specName(SPEC_SALES_QUOTATION).entityName(ENTITY_HEADER).httpMethod("POST")
+            .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+            .recordId("quote-real").build());
+
+        assertEquals(status, 400, response.getHttpStatus());
+        String body = response.getBody().toString();
+        assertTrue(body, body.contains("QT-7") && body.contains(status));
+        Mockito.verify(dal, Mockito.never()).save(Mockito.any());
+        Mockito.verify(quotation, Mockito.never()).getOrderLineList();
+      }
+    }
+  }
+
+  /**
+   * ETP-5709: a quotation is invoiced in full. A body with {@code lines} is refused with 400 on
+   * every channel (REST reaches the handler without the MCP contract check) and nothing is created.
+   */
+  @Test
+  public void handleCreate_quotationWithLines_returns400AndCreatesNothing() throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+      mockAdminMode(obContextMock);
+      DispatchHandler handler = new DispatchHandler();
+      handler.sourceOrderStatus = "UE";
+      handler.orderInvoice = mock(Invoice.class);
+
+      NeoResponse response = handler.handle(NeoContext.builder()
+          .specName(SPEC_SALES_QUOTATION).entityName(ENTITY_HEADER).httpMethod("POST")
+          .endpointType(NeoEndpointType.ACTION).fieldName(ACTION_CREATE)
+          .requestBody(new JSONObject().put("lines", new JSONArray()
+              .put(new JSONObject().put("orderLineId", "L1").put("quantity", "1"))))
+          .recordId("quote-lines").build());
+
+      assertEquals(400, response.getHttpStatus());
+      assertTrue(response.getBody().toString(), response.getBody().toString().contains("lines"));
+      assertNull("nothing may be created", handler.receivedLineOverrides);
+      assertNull("the quotation must not be closed", handler.markedQuotationId);
+    }
+  }
+
+  /**
+   * ETP-5709: the quotation status guard mirrors where the SPA offers the action
+   * (QuotationTopbarActions opens QuotationConfirmModal for CO or UE): both are accepted, and so is
+   * a quotation the customer accepted from the portal (ETGO_AC, ETP-6209); draft,
+   * rejected, order-converted, already-invoiced and voided quotations are refused.
+   */
+  @Test
+  public void requireQuotationInvoiceable_realCheck_acceptsUeCoAndAcceptedRefusesTheRest() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order quotation = mock(Order.class);
+      when(quotation.getDocumentNo()).thenReturn("QT-9");
+      when(dal.get(Order.class, "q-1")).thenReturn(quotation);
+
+      // ETGO_AC: accepted by the customer from the portal, still invoiceable (ETP-6209).
+      for (String ok : new String[] {"UE", "CO", "ETGO_AC"}) {
+        when(quotation.getDocumentStatus()).thenReturn(ok);
+        new TestableHandler().requireQuotationInvoiceable("q-1");
+      }
+      for (String refused : new String[] {"DR", "RJ", "CJ", "CA", "ETGO_CI", "VO", null}) {
+        when(quotation.getDocumentStatus()).thenReturn(refused);
+        try {
+          new TestableHandler().requireQuotationInvoiceable("q-1");
+          org.junit.Assert.fail("status " + refused + " must be refused");
+        } catch (OBException e) {
+          assertTrue(e.getMessage(), e.getMessage().contains("QT-9")
+              && e.getMessage().contains(String.valueOf(refused)));
+        }
+      }
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ETP-5709 — explicit `lines` are validated, never capped (order / quotation routes)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /** Records the 4-arg createFromOrder the 3-arg entry delegates to, without building anything. */
+  @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
+  private static class DelegationHandler extends CreateDraftInvoiceHandler {
+    String receivedOrderId;
+    Map<String, BigDecimal> receivedOrderOverrides;
+    int createFromOrderCalls;
+    /** Order line ids that have completed, not-yet-invoiced shipment lines (the DB seam). */
+    java.util.Set<String> orderLinesWithUninvoicedShipments = new java.util.HashSet<>();
+
+    @Override
+    protected boolean hasUninvoicedShipmentLines(OrderLine orderLine) {
+      return orderLinesWithUninvoicedShipments.contains(orderLine.getId());
+    }
+
+    @Override
+    protected Invoice createFromOrder(String orderId, Map<String, BigDecimal> lineOverrides,
+        String priceListId, String currencyId) {
+      createFromOrderCalls++;
+      receivedOrderId = orderId;
+      receivedOrderOverrides = lineOverrides;
+      return mock(Invoice.class);
+    }
+  }
+
+  private static Order orderWith(OrderLine... lines) {
+    Order order = mock(Order.class);
+    when(order.getOrderLineList()).thenReturn(Arrays.asList(lines));
+    return order;
+  }
+
+  @Test
+  public void testCreateFromOrderExplicitQuantityAbovePendingAnswers400NamingLineAndPending() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = orderWith(pendingOrderLine("ol-1", "10", "3"));
+      when(dal.get(eq(Order.class), eq("so-1"))).thenReturn(order);
+      DelegationHandler handler = new DelegationHandler();
+
+      try {
+        handler.createFromOrder("so-1", Collections.singletonMap("ol-1", new BigDecimal("8")), null);
+        fail("8 requested but only 7 pending must be refused, not capped");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("ol-1"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("solicitada 8"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("pendiente de facturar es 7"));
+      }
+      assertEquals("nothing may be built for a refused request", 0, handler.createFromOrderCalls);
+    }
+  }
+
+  @Test
+  public void testCreateFromOrderExplicitPartialQuantityWithinPendingIsForwardedAsSent() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = orderWith(pendingOrderLine("ol-1", "10", "3"));
+      when(dal.get(eq(Order.class), eq("so-1"))).thenReturn(order);
+      DelegationHandler handler = new DelegationHandler();
+      Map<String, BigDecimal> overrides = Collections.singletonMap("ol-1", new BigDecimal("4"));
+
+      handler.createFromOrder("so-1", overrides, null);
+
+      assertEquals(overrides, handler.receivedOrderOverrides);
+    }
+  }
+
+  @Test
+  public void testCreateFromOrderExplicitQuantityOnOverInvoicedLineAnswers400() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = orderWith(pendingOrderLine("ol-1", "2", "4"));
+      when(dal.get(eq(Order.class), eq("so-1"))).thenReturn(order);
+      DelegationHandler handler = new DelegationHandler();
+
+      try {
+        handler.createFromOrder("so-1", Collections.singletonMap("ol-1", BigDecimal.ONE), null);
+        fail("a line with nothing pending must be refused");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("pendiente de facturar es 0"));
+      }
+      assertEquals(0, handler.createFromOrderCalls);
+    }
+  }
+
+  /** A positive quantity against a negative (return-style) pending line has the wrong sign. */
+  @Test
+  public void testCreateFromOrderExplicitQuantityAgainstNegativeLineSignAnswers400() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = orderWith(pendingOrderLine("ol-1", "-3", "0"));
+      when(dal.get(eq(Order.class), eq("so-1"))).thenReturn(order);
+      DelegationHandler handler = new DelegationHandler();
+
+      try {
+        handler.createFromOrder("so-1", Collections.singletonMap("ol-1", new BigDecimal("2")), null);
+        fail("a positive quantity on a -3 pending line must be refused");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("pendiente de facturar es -3"));
+      }
+    }
+  }
+
+  /**
+   * ETP-5709: core replaces an order-line entry that has completed, not-yet-invoiced shipment lines
+   * by ALL of those shipment lines at their full quantity, ignoring the quantity asked for. We do
+   * not allocate over shipments: the request is refused, naming the line, before anything is built.
+   */
+  @Test
+  public void testCreateFromOrderExplicitLinesOnLineWithUninvoicedShipmentsAnswers400() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = orderWith(pendingOrderLine("ol-1", "10", "0"));
+      when(dal.get(eq(Order.class), eq("so-1"))).thenReturn(order);
+      DelegationHandler handler = new DelegationHandler();
+      handler.orderLinesWithUninvoicedShipments.add("ol-1");
+
+      try {
+        handler.createFromOrder("so-1", Collections.singletonMap("ol-1", new BigDecimal("4")), null);
+        fail("core would ignore the 4 and invoice the shipped quantity: must be refused");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("ol-1"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("albaranes sin facturar"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("facture desde el albarán"));
+      }
+      assertEquals("nothing may be built for a refused request", 0, handler.createFromOrderCalls);
+    }
+  }
+
+  /** Order lines with NO shipment lines keep honouring a partial quantity (core uses the entry as is). */
+  @Test
+  public void testCreateFromOrderExplicitPartialOnLineWithoutShipmentsIsStillForwarded() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      Order order = orderWith(pendingOrderLine("ol-1", "10", "0"), pendingOrderLine("ol-2", "5", "0"));
+      when(dal.get(eq(Order.class), eq("so-1"))).thenReturn(order);
+      DelegationHandler handler = new DelegationHandler();
+      handler.orderLinesWithUninvoicedShipments.add("ol-2"); // shipped, but not requested
+
+      Map<String, BigDecimal> overrides = Collections.singletonMap("ol-1", new BigDecimal("4"));
+      handler.createFromOrder("so-1", overrides, null);
+
+      assertEquals(overrides, handler.receivedOrderOverrides);
+    }
+  }
+
+  @Test
+  public void testCreateFromOrderWithoutExplicitLinesDelegatesWithoutTouchingTheOrderTwice() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      DelegationHandler handler = new DelegationHandler();
+
+      handler.createFromOrder("so-1", Collections.emptyMap(), null);
+
+      assertEquals(1, handler.createFromOrderCalls);
+      verify(dal, never()).get(eq(Order.class), anyString());
+    }
+  }
+
+  /**
+   * ETP-5709 — a {@code lines} array whose entries all fail to parse (zero quantity) used to leave
+   * an empty override map, which means "no lines requested": the whole order was invoiced.
+   */
+  @Test
+  public void testHandleCreateLinesThatParseToNothingAnswers400InsteadOfInvoicingEverything()
+      throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class)) {
+      mockAdminMode(obContextMock);
+      DispatchHandler handler = new DispatchHandler();
+      handler.orderInvoice = mock(Invoice.class);
+      JSONObject body = new JSONObject().put("lines", new JSONArray()
+          .put(new JSONObject().put("orderLineId", "ol-1").put("quantity", "0")));
+
+      NeoResponse response = handler.handle(NeoContext.builder()
+          .specName(SPEC_SALES_ORDER).entityName(ENTITY_HEADER)
+          .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+          .fieldName(ACTION_CREATE).recordId("so-1").requestBody(body).build());
+
+      assertNotNull(response);
+      assertEquals(400, response.getHttpStatus());
+      assertNull("createFromOrder must not run", handler.receivedLineOverrides);
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ETP-5709 — invoice from shipment(s): pending-scoped, DB errors surface
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  private static ShipmentInOutLine shipmentLine(String id, String movementQty, String orderLineId) {
+    ShipmentInOutLine sl = mock(ShipmentInOutLine.class);
+    when(sl.getId()).thenReturn(id);
+    when(sl.isActive()).thenReturn(true);
+    when(sl.getLineNo()).thenReturn(10L);
+    when(sl.getMovementQuantity()).thenReturn(new BigDecimal(movementQty));
+    if (orderLineId != null) {
+      OrderLine ol = mock(OrderLine.class);
+      when(ol.getId()).thenReturn(orderLineId);
+      when(sl.getSalesOrderLine()).thenReturn(ol);
+    }
+    return sl;
+  }
+
+  private static ShipmentInOut shipmentOf(String id, boolean withOrder, ShipmentInOutLine... lines) {
+    ShipmentInOut ship = mock(ShipmentInOut.class);
+    when(ship.getId()).thenReturn(id);
+    when(ship.getDocumentNo()).thenReturn("SH-" + id);
+    when(ship.getMaterialMgmtShipmentInOutLineList()).thenReturn(Arrays.asList(lines));
+    if (withOrder) {
+      Order order = mock(Order.class);
+      when(order.getId()).thenReturn("so-1");
+      when(ship.getSalesOrder()).thenReturn(order);
+    }
+    return ship;
+  }
+
+  private static void pendingFor(MockedStatic<NeoInvoiceSupport> supportMock, String shipmentId,
+      Map<String, BigDecimal> pending) {
+    supportMock.when(() -> NeoInvoiceSupport.computePendingQtyPerLineOrThrow(eq(shipmentId), eq(true)))
+        .thenReturn(pending);
+  }
+
+  /** Single-shipment route: records the selectedLines the order-based creation is handed. */
+  @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
+  private static class SingleShipmentHandler extends CreateDraftInvoiceHandler {
+    List<ShipmentInOut> shipments;
+    JSONArray receivedSelectedLines;
+    String receivedOrderId;
+    String receivedPriceListId;
+    int createFromOrderCalls;
+    int evictions;
+
+    @Override
+    protected List<ShipmentInOut> loadAndValidateShipments(List<String> shipmentIds) {
+      return shipments;
+    }
+
+    @Override
+    protected void evictShipmentFromSession(ShipmentInOut shipment) {
+      evictions++; // the real one needs a Hibernate session
+    }
+
+    @Override
+    protected Invoice createFromOrderLines(String orderId, JSONArray selectedLines,
+        String priceListId, String currencyId) {
+      createFromOrderCalls++;
+      receivedOrderId = orderId;
+      receivedSelectedLines = selectedLines;
+      receivedPriceListId = priceListId;
+      return mock(Invoice.class);
+    }
+  }
+
+  @Test
+  public void testSingleShipmentExplicitQuantityAbovePendingAnswers400NamingLine() {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("4")));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "10", "ol-1")));
+
+      try {
+        handler.createFromShipments(Collections.singletonList("ship-1"),
+            Collections.singletonMap("sl-1", new BigDecimal("5")), null);
+        fail("5 requested but only 4 pending must be refused, not capped");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("SH-ship-1"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("solicitada 5"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("pendiente de facturar es 4"));
+      }
+      assertEquals(0, handler.createFromOrderCalls);
+    }
+  }
+
+  @Test
+  public void testSingleShipmentExplicitPartialQuantityEmitsEntryBoundToTheShipmentLine()
+      throws Exception {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("4")));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "4", "ol-1")));
+
+      handler.createFromShipments(Collections.singletonList("ship-1"),
+          Collections.singletonMap("sl-1", new BigDecimal("2")), null);
+
+      assertEquals(1, handler.receivedSelectedLines.length());
+      JSONObject entry = handler.receivedSelectedLines.getJSONObject(0);
+      assertEquals("ol-1", entry.getString("id"));
+      assertEquals("2", entry.getString("orderedQuantity"));
+      assertEquals("without shipmentInOutLine core ignores the quantity and invoices the shipment",
+          "sl-1", entry.getString("shipmentInOutLine"));
+    }
+  }
+
+  /** An explicit selection of a line that has no order line used to widen into the whole order. */
+  @Test
+  public void testSingleShipmentExplicitLineWithoutOrderLineAnswers400InsteadOfWholeOrder() {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("4")));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "4", null)));
+
+      try {
+        handler.createFromShipments(Collections.singletonList("ship-1"),
+            Collections.singletonMap("sl-1", new BigDecimal("2")), null);
+        fail("nothing selectable must be a 400, not 'invoice the order'");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("No hay líneas pendientes"));
+      }
+      assertEquals(0, handler.createFromOrderCalls);
+    }
+  }
+
+  /**
+   * Explicit lines + a failed pending query: the error surfaces. The swallowing variant returned
+   * an empty map, which every line then "capped" to zero, answering a misleading
+   * "no pending lines" 400 for what is an infrastructure failure.
+   */
+  @Test
+  public void testSingleShipmentExplicitLinesDbErrorSurfacesAsTheRealError() {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      supportMock.when(() -> NeoInvoiceSupport.computePendingQtyPerLineOrThrow(anyString(), eq(true)))
+          .thenThrow(new OBException("Could not determine pending quantities to invoice"));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "4", "ol-1")));
+
+      try {
+        handler.createFromShipments(Collections.singletonList("ship-1"),
+            Collections.singletonMap("sl-1", new BigDecimal("2")), null);
+        fail("a failed pending query must surface as such");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("Could not determine"));
+      }
+      assertEquals(0, handler.createFromOrderCalls);
+    }
+  }
+
+  /**
+   * Pins the live-verified behaviour (sales order of 5, shipment lowered to 3 and completed,
+   * invoice from the shipment with body {@code {priceListId}} gave 3 units) on what is emitted now:
+   * ONE entry of 3 bound to the shipment line, built from the shipment's own pending quantity,
+   * with the price list still forwarded to the order-based creation.
+   */
+  @Test
+  public void testSingleShipmentWithoutLinesEmitsThePendingQuantityBoundToTheShipmentLine()
+      throws Exception {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("3")));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "3", "ol-1")));
+
+      handler.createFromShipments(Collections.singletonList("ship-1"), Collections.emptyMap(),
+          "pl-1");
+
+      assertEquals(1, handler.createFromOrderCalls);
+      assertEquals("the shipment is detached before the process links lines to it", 1,
+          handler.evictions);
+      assertEquals("so-1", handler.receivedOrderId);
+      assertEquals("pl-1", handler.receivedPriceListId);
+      assertEquals(1, handler.receivedSelectedLines.length());
+      JSONObject entry = handler.receivedSelectedLines.getJSONObject(0);
+      assertEquals("ol-1", entry.getString("id"));
+      assertEquals("3", entry.getString("orderedQuantity"));
+      assertEquals("sl-1", entry.getString("shipmentInOutLine"));
+    }
+  }
+
+  /**
+   * Reviewer B1: a second call on an already-invoiced shipment used to reach the order with an
+   * empty selection, which invoiced the order line's remaining (never shipped) quantity. Nothing
+   * pending on the shipment is now a 400 before anything is created.
+   */
+  @Test
+  public void testSingleShipmentAlreadyInvoicedAnswers400AndNeverReachesTheOrder() {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-1", Collections.emptyMap());
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "3", "ol-1")));
+
+      try {
+        handler.createFromShipments(Collections.singletonList("ship-1"), Collections.emptyMap(), null);
+        fail("an already-invoiced shipment must not invoice the order's remaining quantity");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("No hay líneas pendientes"));
+      }
+      assertEquals(0, handler.createFromOrderCalls);
+    }
+  }
+
+  /** Order shipped in two deliveries: invoicing A must carry A's lines only, never B's. */
+  @Test
+  public void testSingleShipmentOfAnOrderWithTwoShipmentsOnlyInvoicesItsOwnLines() throws Exception {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-a", Collections.singletonMap("sl-a", new BigDecimal("2")));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-a", true,
+          shipmentLine("sl-a", "2", "ol-1")));
+
+      handler.createFromShipments(Collections.singletonList("ship-a"), Collections.emptyMap(), null);
+
+      assertEquals(1, handler.receivedSelectedLines.length());
+      assertEquals("sl-a",
+          handler.receivedSelectedLines.getJSONObject(0).getString("shipmentInOutLine"));
+      assertEquals("2", handler.receivedSelectedLines.getJSONObject(0).getString("orderedQuantity"));
+    }
+  }
+
+  /** ETP-4722 regression: a negative shipment line keeps its sign (the pending map is magnitude-only). */
+  @Test
+  public void testSingleShipmentNegativeLineKeepsItsSign() throws Exception {
+    try (MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("3")));
+      SingleShipmentHandler handler = new SingleShipmentHandler();
+      handler.shipments = Collections.singletonList(shipmentOf("ship-1", true,
+          shipmentLine("sl-1", "-3", "ol-1")));
+
+      handler.createFromShipments(Collections.singletonList("ship-1"), Collections.emptyMap(), null);
+      assertEquals("-3", handler.receivedSelectedLines.getJSONObject(0).getString("orderedQuantity"));
+
+      handler.createFromShipments(Collections.singletonList("ship-1"),
+          Collections.singletonMap("sl-1", new BigDecimal("-1")), null);
+      assertEquals("-1", handler.receivedSelectedLines.getJSONObject(0).getString("orderedQuantity"));
+    }
+  }
+
+  /**
+   * ETP-5709: the classic Invoicefromshipment button (redirected here for agents) checked the
+   * status; this path did not, so a DRAFT shipment could be invoiced. Refused before anything is
+   * created, naming the document and its status.
+   */
+  @Test
+  public void testLoadAndValidateShipmentsRefusesAShipmentThatIsNotCompleted() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      ShipmentInOut draft = mock(ShipmentInOut.class);
+      when(draft.getDocumentNo()).thenReturn("SH-9");
+      when(draft.getDocumentStatus()).thenReturn("DR");
+      when(dal.get(eq(ShipmentInOut.class), eq("ship-9"))).thenReturn(draft);
+
+      try {
+        new TestableHandler().loadAndValidateShipments(Collections.singletonList("ship-9"));
+        fail("a draft shipment must not be invoiced");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("SH-9")
+            && expected.getMessage().contains("DR"));
+      }
+      when(draft.getDocumentStatus()).thenReturn("CO");
+      assertEquals(1, new TestableHandler()
+          .loadAndValidateShipments(Collections.singletonList("ship-9")).size());
+    }
+  }
+
+  /** Multi-shipment route (two shipments): records the header and the lines handed to the process. */
+  @Vetoed // not a CDI bean: a discoverable subclass makes @Inject of the real handler ambiguous
+  private static class MultiShipmentHandler extends CreateDraftInvoiceHandler {
+    List<ShipmentInOut> shipments;
+    Invoice header;
+    int headerCalls;
+    JSONArray capturedLines;
+
+    @Override
+    protected List<ShipmentInOut> loadAndValidateShipments(List<String> shipmentIds) {
+      return shipments;
+    }
+
+    @Override
+    protected Invoice createInvoiceHeaderFromShipment(ShipmentInOut first, List<ShipmentInOut> all) {
+      headerCalls++;
+      return header;
+    }
+
+    @Override
+    protected void createInvoiceLinesFromShipmentLines(JSONArray selectedLines, Invoice invoice) {
+      capturedLines = selectedLines;
+    }
+
+    /** The invoice whose own rate was stored (ETP-6365), or {@code null}. */
+    Invoice rateOf;
+
+    @Override
+    InvoiceFromOrderSupport getSupport() {
+      return new InvoiceFromOrderSupport() {
+        @Override
+        public void propagateOrderRateToInvoice(Order order, Invoice invoice) {
+          rateOf = invoice;
+        }
+      };
+    }
+  }
+
+  /** Two shipments (no linked order): SH-ship-1 has sl-1 (10 units), SH-ship-2 has sl-2 (3 units). */
+  private static MultiShipmentHandler multiShipmentHandler() {
+    MultiShipmentHandler handler = new MultiShipmentHandler();
+    handler.shipments = Arrays.asList(
+        shipmentOf("ship-1", false, shipmentLine("sl-1", "10", null)),
+        shipmentOf("ship-2", false, shipmentLine("sl-2", "3", null)));
+    handler.header = mock(Invoice.class);
+    when(handler.header.getPriceList()).thenReturn(mock(PriceList.class));
+    return handler;
+  }
+
+  private static List<String> twoShipmentIds() {
+    return Arrays.asList("ship-1", "ship-2");
+  }
+
+  /**
+   * ETP-5709 (item 2): the pending map omits fully-invoiced lines and an absent line used to mean
+   * "fully pending", so a multi-shipment invoice re-invoiced the full quantity of every line that
+   * was already invoiced. Only the still-pending line may reach the invoice, at its pending qty.
+   */
+  @Test
+  public void testMultiShipmentSkipsAlreadyInvoicedLineAndInvoicesPendingOneAtPendingQuantity()
+      throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      pendingFor(supportMock, "ship-1", Collections.emptyMap());
+      pendingFor(supportMock, "ship-2", Collections.singletonMap("sl-2", new BigDecimal("2")));
+      MultiShipmentHandler handler = multiShipmentHandler();
+
+      handler.createFromShipments(twoShipmentIds(), Collections.emptyMap(), null);
+
+      assertEquals("the already-invoiced sl-1 must not come back", 1, handler.capturedLines.length());
+      assertEquals("sl-2", handler.capturedLines.getJSONObject(0).getString("id"));
+      assertEquals("2", handler.capturedLines.getJSONObject(0).getString("orderedQuantity"));
+    }
+  }
+
+  /**
+   * ETP-6365: an invoice from several shipments (no single order to take the rate from) stores its
+   * own rate for its accounting date, as the order route does — so a foreign-currency one has a
+   * rate to complete with, and the completion check (see
+   * {@code handleCreate_foreignInvoiceWithoutRate_isRefusedAndRolledBack}) refuses it otherwise.
+   */
+  @Test
+  public void testMultiShipmentStoresTheInvoicesOwnRate() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("10")));
+      pendingFor(supportMock, "ship-2", Collections.singletonMap("sl-2", new BigDecimal("3")));
+      MultiShipmentHandler handler = multiShipmentHandler();
+
+      Invoice result = handler.createFromShipments(twoShipmentIds(), Collections.emptyMap(), null);
+
+      assertSame(handler.header, result);
+      assertSame("the generated invoice must get its own rate", handler.header, handler.rateOf);
+    }
+  }
+
+  /** ETP-5709 (item 2): every line invoiced -> 400 and nothing is saved. */
+  @Test
+  public void testMultiShipmentWithNothingPendingAnswers400BeforeSavingAnything() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      pendingFor(supportMock, "ship-1", Collections.emptyMap());
+      pendingFor(supportMock, "ship-2", Collections.emptyMap());
+      MultiShipmentHandler handler = multiShipmentHandler();
+
+      try {
+        handler.createFromShipments(twoShipmentIds(), Collections.emptyMap(), null);
+        fail("fully-invoiced shipments must not produce a duplicate invoice");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("No hay líneas pendientes"));
+      }
+      verify(dal, never()).save(any(Invoice.class));
+      assertNull(handler.capturedLines);
+    }
+  }
+
+  /**
+   * ETP-5709 (item 2): the swallowing variant returned an empty map on a DB error, which read as
+   * "no pending info" and invoiced everything in full. A failed query must now surface.
+   */
+  @Test
+  public void testMultiShipmentDbErrorSurfacesInsteadOfInvoicingEverything() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      supportMock.when(() -> NeoInvoiceSupport.computePendingQtyPerLineOrThrow(anyString(), eq(true)))
+          .thenThrow(new OBException("Could not determine pending quantities to invoice"));
+      MultiShipmentHandler handler = multiShipmentHandler();
+
+      try {
+        handler.createFromShipments(twoShipmentIds(), Collections.emptyMap(), null);
+        fail("a failed pending query must not read as 'invoice everything'");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("Could not determine"));
+      }
+      verify(dal, never()).save(any(Invoice.class));
+      assertNull(handler.capturedLines);
+    }
+  }
+
+  /** ETP-5709 (item 5): explicit quantity above pending on the multi route: 400, nothing saved. */
+  @Test
+  public void testMultiShipmentExplicitQuantityAbovePendingAnswers400BeforeSavingAnything() {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("7")));
+      pendingFor(supportMock, "ship-2", Collections.singletonMap("sl-2", new BigDecimal("3")));
+      MultiShipmentHandler handler = multiShipmentHandler();
+
+      try {
+        handler.createFromShipments(twoShipmentIds(),
+            Collections.singletonMap("sl-1", new BigDecimal("8")), null);
+        fail("8 requested but only 7 pending must be refused, not capped");
+      } catch (OBException expected) {
+        assertTrue(expected.getMessage(), expected.getMessage().contains("solicitada 8"));
+        assertTrue(expected.getMessage(), expected.getMessage().contains("pendiente de facturar es 7"));
+      }
+      verify(dal, never()).save(any(Invoice.class));
+    }
+  }
+
+  /** ETP-5709 (item 5): a partial explicit quantity within pending is invoiced exactly as sent. */
+  @Test
+  public void testMultiShipmentExplicitPartialQuantityWithinPendingIsInvoicedAsSent()
+      throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<NeoInvoiceSupport> supportMock = Mockito.mockStatic(NeoInvoiceSupport.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      pendingFor(supportMock, "ship-1", Collections.singletonMap("sl-1", new BigDecimal("7")));
+      pendingFor(supportMock, "ship-2", Collections.singletonMap("sl-2", new BigDecimal("3")));
+      MultiShipmentHandler handler = multiShipmentHandler();
+
+      handler.createFromShipments(twoShipmentIds(),
+          Collections.singletonMap("sl-1", new BigDecimal("4")), null);
+
+      assertEquals(1, handler.capturedLines.length());
+      assertEquals("4", handler.capturedLines.getJSONObject(0).getString("orderedQuantity"));
+    }
+  }
 }

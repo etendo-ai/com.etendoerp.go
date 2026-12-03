@@ -40,7 +40,6 @@ import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBDateUtils;
 import org.openbravo.erpCommon.utility.OBError;
-import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.DocumentType;
@@ -283,6 +282,9 @@ final class AddPaymentService {
       if (psd == null) {
         throw new OBException("Invoice installment not found: " + psdId);
       }
+      // ETP-6247: a detail already linked to a payment is not payable — in particular the part of
+      // an installment that sits in a confirmed remittance, which the remittance collects.
+      InvoiceRemittance.assertDetailPayable(psd);
       boolean isWriteoff = writeoffs != null && writeoffs.optBoolean(psdId, false);
       FIN_AddPayment.updatePaymentDetail(psd, payment, amt, isWriteoff);
     }
@@ -372,7 +374,7 @@ final class AddPaymentService {
       String docBaseType = docType.getDocumentCategory();
       if (!FIN_Utility.isPeriodOpen(org.getClient().getId(), docBaseType, org.getId(),
           OBDateUtils.formatDate(paymentDate))) {
-        throw new OBException(OBMessageUtils.messageBD("PeriodNotAvailable"));
+        throw new MessageKeyedException("PeriodNotAvailable");
       }
     } catch (OBException e) {
       throw e;

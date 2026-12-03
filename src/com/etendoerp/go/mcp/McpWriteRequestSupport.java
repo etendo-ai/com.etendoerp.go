@@ -26,7 +26,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import javax.servlet.http.HttpServletResponse;
+
+
 import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -40,12 +44,20 @@ import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.service.json.JsonConstants;
 
+import com.etendoerp.go.schemaforge.NeoErrorClassifier;
+import com.etendoerp.go.schemaforge.NeoErrorResponses;
+import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.NeoPropertyPaths;
+import com.etendoerp.go.schemaforge.NeoReferenceActiveness;
+import com.etendoerp.go.schemaforge.NeoReferenceOwnership;
 import com.etendoerp.go.schemaforge.NeoServerOwnedFields;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
 import com.etendoerp.go.schemaforge.util.NeoErrorSanitizer;
+import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 import com.etendoerp.go.schemaforge.util.NeoListReferenceError;
+import com.etendoerp.go.schemaforge.util.NeoValidationErrorResponseBuilder;
 
 /**
  * Request-body preparation and DAL-response classification helpers extracted from
@@ -61,6 +73,8 @@ import com.etendoerp.go.schemaforge.util.NeoListReferenceError;
  * rather than an arbitrary one: no field carried along, no constructor needed.
  */
 final class McpWriteRequestSupport {
+
+  private static final Logger LOG = LogManager.getLogger(McpWriteRequestSupport.class);
 
   private static final String FK_ZERO = "0";
   /** Target entity name → whether it holds a record with id "0". See {@link #isExistingZeroRecord}. */
@@ -78,7 +92,7 @@ final class McpWriteRequestSupport {
     if (tab == null) {
       // ETP-5405: a routing failure, not a server fault — see McpRoutingException.entityHasNoTab.
       throw McpRoutingException.entityHasNoTab(entityName,
-          McpHookExecutor.resolveEntityHandler(sfEntity) != null);
+          NeoHandlerLookup.forEntity(sfEntity) != null);
     }
     return tab;
   }
@@ -193,6 +207,12 @@ final class McpWriteRequestSupport {
     McpQuerySupport.WriteGate gate = McpQuerySupport.writeGate(sfEntity, dalEntity);
     // ETP-5368: resolved once for the whole body rather than per unresolved key — it is a DB read.
     Set<String> virtualFieldNames = virtualFieldNames(sfEntity);
+    // ETP-5676: request options the entity's customization reads and strips in its pre-hook. Not
+    // properties, so they would otherwise be reported unknown while being honoured. Resolved only
+    // when an unresolved key turns up: it is a customization lookup most writes never need.
+    Set<String> directiveNames = null;
+    // ETP-6148: the property-path fields, looked up once per body and only if a key needs them.
+    NeoPropertyPaths[] propertyPaths = new NeoPropertyPaths[1];
     JSONObject mapped = new JSONObject();
 
     Iterator<String> keys = fields.keys();
@@ -212,20 +232,72 @@ final class McpWriteRequestSupport {
       }
 
       if (prop == null) {
+        // ETP-6148: a property-path field is advertised by etendo_schema as readOnly:true, so it
+        // gets the read-only refusal every other read-only field gets, not the unknown report.
+        refuseIfPropertyPath(key, sfEntity, dalEntity, propertyPaths);
         // parentId is a declared argument of the write tools, not a stray key - see
         // resolveParentFK. Every other unresolved key is reported, not refused (IMP-18).
         // ETP-5368: a wrapper entity's virtual fields resolve against a second table, so they are
         // not properties of this one - but etendo_schema now publishes them and the handler writes
         // them, and a key the schema advertises must not come back labelled unrecognised.
-        if (!McpConstants.PARAM_PARENT_ID.equals(key) && !virtualFieldNames.contains(key)) {
-          unknown.add(key);
-        }
+        // ETP-5806 CP-12g: the same courtesy for a structured-address field an entity carries on
+        // its OWN table (bp-location IS C_Location, not a wrapper around one) — see
+        // NeoSelectorPolicy#ownPropertyForPublishedName.
+        directiveNames = reportIfUnknown(key, sfEntity, dalEntity, virtualFieldNames,
+            directiveNames, unknown);
       } else {
         applyWriteGates(gate, key, mappedKey, value, sfEntity, dalEntity);
       }
       mapped.put(mappedKey, value);
     }
     return mapped;
+  }
+
+  /**
+   * Refuses a write of a property-path field's key (ETP-6148) with the read-only refusal.
+   * Looked up only for a key that is no property of the entity, which a path key never is, and
+   * at most once per body: {@code cache} holds the lookup across the body's keys.
+   *
+   * @param cache a one-slot holder, empty on the body's first key and filled on first need
+   *
+   * @throws McpRoutingException 422 {@code read_only_field} when {@code key} is a path field's
+   */
+  static void refuseIfPropertyPath(String key, SFEntity sfEntity, Entity dalEntity,
+      NeoPropertyPaths[] cache) {
+    if (sfEntity == null || McpConstants.PARAM_PARENT_ID.equals(key)) {
+      return;
+    }
+    if (cache[0] == null) {
+      cache[0] = NeoPropertyPaths.forEntity(sfEntity, dalEntity.getName());
+    }
+    if (cache[0].isPathKey(key)) {
+      throw McpRoutingException.readOnlyField(key, sfEntity.getName());
+    }
+  }
+
+  /**
+   * Adds an unresolved key to {@code unknown} unless the write tools or the entity declare it:
+   * {@code parentId}, a wrapper's virtual field, a structured-address field the entity's own table
+   * carries directly (ETP-5806 CP-12g), or a create directive of its customization.
+   *
+   * @param dalEntity      the entity being written to, for {@link
+   *                       NeoSelectorPolicy#ownPropertyForPublishedName}
+   * @param directiveNames the create directives resolved so far, or {@code null} when not yet
+   *                       resolved
+   * @return the create directives, resolved on first need so most writes never look them up
+   */
+  private static Set<String> reportIfUnknown(String key, SFEntity sfEntity, Entity dalEntity,
+      Set<String> virtualFieldNames, Set<String> directiveNames, Set<String> unknown) {
+    if (McpConstants.PARAM_PARENT_ID.equals(key) || virtualFieldNames.contains(key)
+        || NeoSelectorPolicy.ownPropertyForPublishedName(dalEntity, key) != null) {
+      return directiveNames;
+    }
+    Set<String> resolved = directiveNames != null ? directiveNames
+        : McpServerResolvedFields.createDirectives(sfEntity).keySet();
+    if (!resolved.contains(key)) {
+      unknown.add(key);
+    }
+    return resolved;
   }
 
   /**
@@ -389,44 +461,6 @@ final class McpWriteRequestSupport {
   }
 
   /**
-   * Attach the callout-vs-caller divergences a create left behind (IMP-45).
-   *
-   * <p>{@code etendo_defaults} tells an agent to use its result as the starting point for
-   * {@code etendo_create}, and {@code etendo_create} repeats the advice. Follow it literally and every
-   * value handed over becomes a value the caller sent, which ETP-4784 protects from being
-   * recomputed by a callout that knows the record's real context. The measured case:
-   * {@code etendo_defaults(sales-order/header)} answers {@code paymentTerms: "30 Días"} with no
-   * business partner in sight, and the partner chosen a moment later implies {@code "Inmediato"} —
-   * an agent that echoed the default has pinned the wrong one, and the 201 says nothing.</p>
-   *
-   * <p>The value the caller sent still wins. Overriding it would be worse: on this path the server
-   * cannot tell an echoed default from a value a human deliberately chose, and silently replacing
-   * the second is a harder failure than reporting the first. So this reports, as IMP-18 does for
-   * unrecognised names — the write succeeded, and now the caller can see what its own value
-   * displaced.</p>
-   *
-   * @param body       the flattened response body handed to the agent, mutated in place
-   * @param superseded field → {sent, callout}, or {@code null}/empty when nothing diverged
-   */
-  static void reportSupersededDefaults(JSONObject body, JSONObject superseded) {
-    if (body == null || superseded == null || superseded.length() == 0) {
-      return;
-    }
-    try {
-      body.put("supersededDefaults", superseded);
-      body.put("supersededDefaultsHint", "For each field listed, the value you sent was kept and a "
-          + "callout had resolved a different one from this record's own context (the business "
-          + "partner's configuration, for one). That is correct if the value was chosen "
-          + "deliberately. If you copied it from etendo_defaults, it was a generic default resolved "
-          + "before this record had a business partner: omit that field and let the server resolve "
-          + "it, or send the value under \"callout\" instead.");
-    } catch (JSONException ignored) {
-      // Same reasoning as reportUnknownFields: the record is written and correct as far as the
-      // caller asked; losing a diagnostic must never turn a successful create into a failure.
-    }
-  }
-
-  /**
    * Reports the server-owned fields this write discarded, when the value differed from the
    * session's own.
    *
@@ -507,6 +541,98 @@ final class McpWriteRequestSupport {
       }
     }
     return missing;
+  }
+
+  /**
+   * ETP-5726: refuses an {@code etendo_update} that CLEARS a field AD declares mandatory.
+   *
+   * <p>The update path never runs {@link #validateMandatoryFields} (that pre-check is about what a
+   * create omitted), so a mandatory column whose database constraint is nullable — AD says
+   * mandatory, the table says {@code NULL} — could be saved empty by sending {@code null}; the
+   * screen never offers that, because its mandatory inputs cannot be emptied. Only the keys the
+   * caller actually SENT are inspected: a sparse update that does not mention the field leaves the
+   * stored value alone and is never refused here.
+   *
+   * <p>Structural only, like {@link #validateMandatoryFields}: it reads the AD mandatory flag and
+   * the key names, never an entity or a business property. The primary key, the audit/system
+   * columns and the fields the wrapper policy resolves on the server are skipped (the same
+   * exclusions the create pre-check applies); read-only and excluded fields never reach this
+   * point, they are refused earlier by the write gates of the field mapping.
+   *
+   * @param body          the mapped update body, every key of which is the caller's own
+   * @param adTab         the entity's AD tab, whose table columns are walked
+   * @param dalEntity     the DAL entity of that table
+   * @param systemColumns upper-cased system/audit column names that are never checked
+   * @param selectorRefs  AD_Reference ids of foreign-key selectors, for the {@code type} of each item
+   * @param sfEntity      the Schema Forge entity, consulted for the server-resolved field names;
+   *                      may be {@code null}
+   * @param langCode      the user's language, for the field label; blank falls back to the AD name
+   * @return the 422 {@code validation_error} envelope naming each cleared field, or {@code null}
+   *         when none was cleared
+   */
+  static JSONObject rejectClearedMandatoryFields(JSONObject body, Tab adTab, Entity dalEntity,
+      Set<String> systemColumns, Set<String> selectorRefs, SFEntity sfEntity, String langCode)
+      throws JSONException {
+    if (body == null || dalEntity == null) {
+      return null;
+    }
+    Set<String> serverResolved = NeoSelectorPolicy.serverResolvedFieldNames(sfEntity);
+    Map<String, String[]> labels = null;
+    JSONArray cleared = new JSONArray();
+    for (Column col : adTab.getTable().getADColumnList()) {
+      Property prop = McpToolRouterSupport.resolveMandatoryProperty(adTab, dalEntity, col,
+          systemColumns);
+      if (prop == null || serverResolved.contains(prop.getName()) || !body.has(prop.getName())
+          || !McpToolRouterSupport.isMandatoryValueMissing(body, prop.getName())) {
+        continue;
+      }
+      if (labels == null) {
+        labels = McpSchemaFieldBuilder.loadFieldLabels(adTab, langCode);
+      }
+      try {
+        JSONObject info = McpToolRouterSupport.buildMissingFieldInfo(col, prop.getName(),
+            selectorRefs);
+        String[] label = labels.get(col.getDBColumnName().toUpperCase());
+        if (label != null && StringUtils.isNotBlank(label[0])) {
+          info.put("label", label[0]);
+        }
+        cleared.put(info);
+      } catch (Exception e) {
+        LOG.warn("Error building cleared field info for column {}: {}", col.getDBColumnName(),
+            e.getMessage());
+      }
+    }
+    return cleared.length() == 0 ? null : buildClearedMandatoryError(cleared, langCode);
+  }
+
+  /** {@code AD_MESSAGE} values of the cleared-required-field refusal (ETP-5726, OBS-1). */
+  static final String MSG_REQUIRED_CLEARED = "ETGO_RequiredFieldsCleared";
+  static final String MSG_REQUIRED_CLEARED_HINT = "ETGO_RequiredFieldsClearedHint";
+
+  /** The 422 for {@link #rejectClearedMandatoryFields}: same envelope as the create pre-check. */
+  private static JSONObject buildClearedMandatoryError(JSONArray cleared, String langCode)
+      throws JSONException {
+    StringBuilder names = new StringBuilder();
+    for (int i = 0; i < cleared.length(); i++) {
+      JSONObject item = cleared.getJSONObject(i);
+      if (i > 0) {
+        names.append(", ");
+      }
+      names.append(item.getString("name"));
+      String label = item.optString("label", "");
+      if (!label.isEmpty() && !label.equals(item.getString("name"))) {
+        names.append(" (").append(label).append(")");
+      }
+    }
+    JSONObject error = new JSONObject();
+    error.put(McpConstants.KEY_STATUS, McpConstants.STATUS_UNPROCESSABLE);
+    error.put(McpConstants.KEY_ERROR, McpConstants.ERROR_VALIDATION);
+    error.put(McpConstants.KEY_DETAIL,
+        NeoMessageText.text(MSG_REQUIRED_CLEARED, langCode, names.toString()));
+    error.put(McpConstants.KEY_MISSING_FIELDS, cleared);
+    error.put(McpConstants.KEY_HINT, NeoMessageText.text(MSG_REQUIRED_CLEARED_HINT, langCode));
+    error.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+    return error;
   }
 
   /**
@@ -775,6 +901,62 @@ final class McpWriteRequestSupport {
   }
 
   /**
+   * Refuse a write whose request references a row of another tenant (ETP-5785).
+   *
+   * <p>The check itself is {@link NeoReferenceOwnership}, shared with the REST CRUD path. Its
+   * refusal is the body core returns for a reference that names no row, so it is turned into the
+   * agent's answer by {@link #checkJsonServiceError(JSONObject, String, Set)} — the same envelope a
+   * genuinely missing id produces, which is what keeps the two indistinguishable.</p>
+   *
+   * @param adTab                the tab being written
+   * @param fields               the body keyed by DAL property name, holding only what the caller
+   *                             sent; {@code null} to check the parent alone
+   * @param parentId             the parent id of a child create, or {@code null}
+   * @param callerProvidedFields the caller's own field names, for the envelope's hint
+   * @return the 422 validation envelope, or {@code null} when every reference is acceptable
+   * @throws JSONException if the envelope cannot be built
+   */
+  static JSONObject refuseUnownedReferences(Tab adTab, JSONObject fields, String parentId,
+      Set<String> callerProvidedFields) throws JSONException {
+    String refusal = NeoReferenceOwnership.refuseUnownedReferences(adTab, fields, parentId);
+    return refusal == null ? null
+        : checkJsonServiceError(new JSONObject(refusal), McpConstants.SEE_ALSO_WRITING,
+            callerProvidedFields);
+  }
+
+  /**
+   * Refuse a write whose request SETS a reference/FK field to a value whose target row is
+   * inactive (ETP-5802).
+   *
+   * <p>The check itself is {@link NeoReferenceActiveness}, shared with the REST CRUD path
+   * ({@code NeoWritePreflight}). Must run after {@link #refuseUnownedReferences}, which already
+   * establishes the reference resolves to a row of the caller's tenant — and, like it, after
+   * FK-by-name resolution: {@code fields} must already carry ids, not search strings.
+   *
+   * @param adTab  the tab being written
+   * @param fields the body keyed by DAL property name, holding only what the caller sent
+   * @return the 422 envelope, or {@code null} when every reference the request sets is active
+   */
+  static JSONObject refuseInactiveReference(Tab adTab, JSONObject fields) throws JSONException {
+    NeoReferenceActiveness.InactiveReference inactive =
+        NeoReferenceActiveness.findInactiveReference(adTab, fields);
+    if (inactive == null) {
+      return null;
+    }
+    JSONObject error = new JSONObject();
+    error.put(McpConstants.KEY_STATUS, McpConstants.STATUS_UNPROCESSABLE);
+    error.put(McpConstants.KEY_ERROR, "INACTIVE_REFERENCE_VALUE");
+    error.put(McpConstants.KEY_DETAIL, "Field '" + inactive.fieldName() + "' was set to a record of"
+        + " '" + inactive.targetEntityName() + "' that is inactive; the write was rejected rather"
+        + " than silently accepted.");
+    error.put("field", inactive.fieldName());
+    error.put(McpConstants.KEY_HINT, "Choose an active record for '" + inactive.fieldName()
+        + "' — list or search the entity again; the inactive id is no longer a valid selection.");
+    error.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+    return error;
+  }
+
+  /**
    * Check if a DefaultJsonDataService response contains an error.
    *
    * <p>Returns the IMP-5 envelope describing it, or {@code null} when the response is not a failure.
@@ -822,12 +1004,55 @@ final class McpWriteRequestSupport {
           ? innerResponse.getJSONObject(JsonConstants.RESPONSE_ERROR)
               .optString(McpConstants.KEY_MESSAGE, "Operation failed")
           : "Operation failed";
-      return buildDalFailureEnvelope(message, seeAlso);
+      JSONObject classified = buildClassifiedDalFailure(innerResponse, message, seeAlso);
+      return classified != null ? classified : buildDalFailureEnvelope(message, seeAlso);
     }
     if (status == JsonConstants.RPCREQUEST_STATUS_VALIDATION_ERROR) {
+      if (NeoValidationErrorResponseBuilder.isUnknownReference(
+          innerResponse.optJSONObject(JsonConstants.RESPONSE_ERRORS))) {
+        // ETP-5782: core's message names the entity class and echoes the id, and would tell a
+        // missing id apart from another tenant's. The same generic answer REST gives, as MCP's 422.
+        JSONObject envelope = McpToolResponses.classifiedEnvelope(
+            HttpServletResponse.SC_BAD_REQUEST, NeoErrorClassifier.CODE_UNKNOWN_REFERENCE,
+            NeoErrorClassifier.MSG_UNKNOWN_REFERENCE, null);
+        envelope.put(McpConstants.KEY_SEE_ALSO, seeAlso);
+        return envelope;
+      }
       return buildDalValidationEnvelope(innerResponse, seeAlso, callerProvidedFields);
     }
     return null;
+  }
+
+  /**
+   * ETP-5782: the envelope for a write failure NEO's write service captured and classified (a
+   * trigger refusal, a row still in use, a deadlock, a lost connection…), or {@code null} to keep
+   * the existing handling — for a failure that was not captured, for the stale-record and
+   * duplicate-key wordings handled by {@link #buildDalFailureEnvelope}, and for a failure classified
+   * as a server fault, which keeps this channel's existing answer (declared in
+   * {@code neo-headless.md} §4.12.9).
+   */
+  private static JSONObject buildClassifiedDalFailure(JSONObject innerResponse, String message,
+      String seeAlso) throws JSONException {
+    JSONObject classification = NeoErrorResponses.classificationOf(innerResponse);
+    if (classification == null || NeoErrorSanitizer.isStaleRecordMessage(message)
+        || NeoErrorSanitizer.isDuplicateKeyMessage(message)) {
+      return null;
+    }
+    int status = classification.optInt(McpConstants.KEY_STATUS,
+        McpConstants.STATUS_SERVER_ERROR);
+    if (status >= McpConstants.STATUS_SERVER_ERROR && status != 503) {
+      return null;
+    }
+    List<String> keys = new ArrayList<>();
+    JSONArray rawKeys = classification.optJSONArray("messageKeys");
+    for (int i = 0; rawKeys != null && i < rawKeys.length(); i++) {
+      keys.add(rawKeys.optString(i));
+    }
+    JSONObject envelope = McpToolResponses.classifiedEnvelope(status,
+        classification.optString("code", NeoErrorClassifier.CODE_SERVER_ERROR),
+        classification.optString(McpConstants.KEY_MESSAGE, null), keys);
+    envelope.put(McpConstants.KEY_SEE_ALSO, seeAlso);
+    return envelope;
   }
 
   /**

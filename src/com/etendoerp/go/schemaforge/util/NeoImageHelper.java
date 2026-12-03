@@ -43,7 +43,10 @@ import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.utility.Image;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.TenantOwnership;
 
 /**
  * Static helpers for the image endpoints, and the one place an {@code AD_Image} row is created.
@@ -374,6 +377,8 @@ public final class NeoImageHelper {
         sendError(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED,
             "Image endpoint only supports GET and POST");
       }
+    } catch (MalformedJsonException e) {
+      sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body");
     } catch (Exception e) {
       log.error("Error handling image request", e);
       OBDal.getInstance().rollbackAndClose();
@@ -386,7 +391,8 @@ public final class NeoImageHelper {
       sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Image ID required");
       return;
     }
-    Image image = OBDal.getInstance().get(Image.class, imageId);
+    // ETP-5819: another tenant's image is answered exactly like a missing one.
+    Image image = TenantOwnership.loadOwned(Image.class, imageId);
     if (image == null) {
       sendError(response, HttpServletResponse.SC_NOT_FOUND, "Image not found: " + imageId);
       return;
@@ -415,7 +421,7 @@ public final class NeoImageHelper {
       return;
     }
     String bodyStr = new String(rawBytes, StandardCharsets.UTF_8);
-    JSONObject body = new JSONObject(bodyStr);
+    JSONObject body = BoundedJsonParser.parseObject(bodyStr);
     String name = body.optString("name", "image");
     String mimeType = body.optString("mimeType", "image/png");
     String dataBase64 = body.optString("data", "");

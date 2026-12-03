@@ -663,11 +663,12 @@ class NeoDateFormatTest {
   class AuditToken {
 
     /**
-     * The exact round trip the server performs: emit the token, then read it back the way
-     * {@code JsonToDataConverter} does.
+     * The exact round trip the server performs: emit the token, hand core its fraction-less form
+     * as every write path does, then read it back the way {@code JsonToDataConverter} does.
      */
     private Date reread(String token) throws ParseException {
-      return JsonUtils.createDateTimeFormat().parse(JsonUtils.convertFromXSDToJavaFormat(token));
+      return JsonUtils.createDateTimeFormat()
+          .parse(JsonUtils.convertFromXSDToJavaFormat(NeoRecordVersion.forCore(token)));
     }
 
     /** Core's comparison zeroes milliseconds, so the contract is equality to the second. */
@@ -718,7 +719,7 @@ class NeoDateFormatTest {
       // colon offset (`+02:00`) — the only shape core's own reader repair recognises. Hence the
       // `XXX` pattern letter rather than `Z`.
       OffsetDateTime parsed = OffsetDateTime.parse(
-          token, DateTimeFormatter.ofPattern(NeoDateFormat.ISO_DATETIME + "XXX"));
+          token, DateTimeFormatter.ofPattern(NeoDateFormat.ISO_DATETIME + ".SSSXXX"));
 
       ZoneOffset expected = ZoneId.systemDefault().getRules().getOffset(updated.toInstant());
       assertEquals(expected, parsed.getOffset());
@@ -790,5 +791,36 @@ class NeoDateFormatTest {
     // No Openbravo.properties is available in a plain unit test, so the lookup fails and the
     // documented default must apply — this is the pattern the whole conversion depends on.
     assertEquals("dd-MM-yyyy", NeoDateFormat.getUiDatePattern());
+  }
+
+  private static void configuredPattern(String pattern) throws ReflectiveOperationException {
+    Field cache = NeoDateFormat.class.getDeclaredField("cachedUiDatePattern");
+    cache.setAccessible(true);
+    cache.set(null, pattern);
+  }
+
+  @Test
+  @DisplayName("formatUiDate renders a calendar date in the configured UI pattern")
+  void formatUiDateUsesTheConfiguredPattern() throws ReflectiveOperationException {
+    LocalDate date = LocalDate.of(2026, 12, 3);
+
+    configuredPattern("dd/MM/yyyy");
+    assertEquals("03/12/2026", NeoDateFormat.formatUiDate(date));
+    configuredPattern("MM-dd-yyyy");
+    assertEquals("12-03-2026", NeoDateFormat.formatUiDate(date));
+  }
+
+  @Test
+  @DisplayName("formatUiDate uses the dd-MM-yyyy default when dateFormat.java is unreadable")
+  void formatUiDateFallsBackToTheDefaultPattern() {
+    assertEquals("03-12-2026", NeoDateFormat.formatUiDate(LocalDate.of(2026, 12, 3)));
+  }
+
+  @Test
+  @DisplayName("formatUiDate answers the ISO form for an unusable pattern and empty for no date")
+  void formatUiDateDegradesToIsoAndEmpty() throws ReflectiveOperationException {
+    configuredPattern("dd-MM-yyyy {bad");
+    assertEquals("2026-12-03", NeoDateFormat.formatUiDate(LocalDate.of(2026, 12, 3)));
+    assertEquals("", NeoDateFormat.formatUiDate(null));
   }
 }

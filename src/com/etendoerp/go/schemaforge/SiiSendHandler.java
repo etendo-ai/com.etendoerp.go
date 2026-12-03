@@ -25,6 +25,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.invoice.Invoice;
 
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
+
 /**
  * NeoHandler delegate for the legacy SII button on Sales Invoice.
  *
@@ -59,14 +61,17 @@ public class SiiSendHandler extends AbstractLegacyInvoiceActionHandler {
   @Override
   protected NeoResponse executeAction(String recordId) throws Exception {
     Invoice invoice = OBDal.getInstance().get(Invoice.class, recordId);
+    // ETP-5745 bilingual follow-up: captured BEFORE the classic bridge call, not after — see
+    // remapDriftedFieldLabels's javadoc for why.
+    String requestLanguage = NeoLanguage.currentCode();
 
     if (invoice != null && Boolean.TRUE.equals(invoice.isAeatsiiErrorRegistral())) {
-      return executeRegistralModification(recordId, invoice);
+      return executeRegistralModification(recordId, invoice, requestLanguage);
     }
 
     NeoResponse response = NeoProcessService.executeObuiappClass(PROCESS_CLASS, PROCESS_ID,
         buildInvoiceSendParams(recordId, invoice));
-    return normalizeErrorShape(response);
+    return remapDriftedFieldLabels(normalizeErrorShape(response), requestLanguage);
   }
 
   /**
@@ -75,12 +80,14 @@ public class SiiSendHandler extends AbstractLegacyInvoiceActionHandler {
    * {@link Invoice#isAeatsiiErrorRegistral()} is {@code true} — regardless of the invoice's
    * AEAT error code. Like {@code MultiEnvioFactura}, this is a real {@code BaseActionHandler},
    * so it is invoked through the same {@link NeoProcessService#executeObuiappClass} bridge.
+   *
+   * @param requestLanguage the language {@link #executeAction} captured BEFORE this call
    */
-  private static NeoResponse executeRegistralModification(String recordId, Invoice invoice)
-      throws Exception {
+  private static NeoResponse executeRegistralModification(String recordId, Invoice invoice,
+      String requestLanguage) throws Exception {
     NeoResponse response = NeoProcessService.executeObuiappClass(MODIFICATION_PROCESS_CLASS,
         MODIFICATION_PROCESS_ID, buildInvoiceSendParams(recordId, invoice));
-    return normalizeErrorShape(response);
+    return remapDriftedFieldLabels(normalizeErrorShape(response), requestLanguage);
   }
 
   /**
@@ -133,6 +140,33 @@ public class SiiSendHandler extends AbstractLegacyInvoiceActionHandler {
    */
   static NeoResponse normalizeErrorShape(NeoResponse response) {
     return NeoResponse.ensureTopLevelMessage(response);
+  }
+
+  /**
+   * Rewords the Classic sentences of the response for GO, in {@code requestLanguage}, through the
+   * central {@link ClassicMessageRemap} (ETP-6158). The two SII pre-send sentences of
+   * {@code SIIUtils.invoicePreviousValidations} (org.openbravo.module.sii, not touched) that name a
+   * field by a label GO does not use (ETP-5745: "Clave tipo factura" → "Tipo factura",
+   * "Referencia del proveedor" → "Nº documento") are literal entries of that catalog now; the
+   * third one, "Descripción SII", already matches GO's label and is left alone.
+   *
+   * <p><b>Language captured BEFORE the Classic call (ETP-5745, live-verified regression).</b> A
+   * live English-locale session got the Spanish text when the language was read after
+   * {@code executeObuiappClass}: something inside the Classic {@code MultiEnvioFactura} /
+   * {@code MultiInvoiceSIIModification} invocation overwrites the {@code OBContext} language (the
+   * exact line was not pinpointed; {@code setAdminMode}/{@code restorePreviousMode} were ruled
+   * out). {@link #executeAction} therefore reads {@code NeoLanguage.currentCode()} itself, before
+   * the call, and passes it here. The REST and MCP choke points apply the same remap again with the
+   * language captured at the start of the request ({@code NeoLanguage.requestCode()}); a text
+   * already reworded is recognised as a GO text and left as is (only its key is published), so
+   * the two never conflict.
+   *
+   * @param response the response {@link #normalizeErrorShape} already ran on
+   * @param requestLanguage the language captured BEFORE the Classic call
+   * @return {@code response}, its catalogued Classic texts replaced in place
+   */
+  static NeoResponse remapDriftedFieldLabels(NeoResponse response, String requestLanguage) {
+    return ClassicMessageRemap.apply(response, requestLanguage);
   }
 
   @Override

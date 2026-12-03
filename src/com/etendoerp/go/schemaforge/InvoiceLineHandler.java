@@ -34,6 +34,8 @@ import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.order.Order;
 
+import com.etendoerp.go.schemaforge.util.NeoAdminMode;
+
 /**
  * NeoHandler for invoice line entities (Sales Invoice, Purchase Invoice).
  *
@@ -230,7 +232,7 @@ public class InvoiceLineHandler implements NeoHandler {
    */
   private NeoResponse autoFillExemptionCauseAfterLineSave(NeoContext context) {
     try {
-      OBContext.setAdminMode(true);
+      NeoAdminMode.enter();
       try {
         String invoiceId = resolveParentInvoiceIdAfterSave(context);
         if (StringUtils.isBlank(invoiceId) || !shouldAutoFillExemptionCause(invoiceId)) {
@@ -341,7 +343,7 @@ public class InvoiceLineHandler implements NeoHandler {
   /**
    * Injects {@code sourceInvoiceLineId} (the id of the source line this line was imported
    * from, or {@code null}) into every GET record — mirrors
-   * {@link AbstractInvoiceHeaderHandler#enrichOriginInvoice}'s injection pattern at the line
+   * {@link InvoiceRectificationLinkSupport#enrichOriginInvoice}'s injection pattern at the line
    * level. Read by the "Import from Source Invoice" popup to mark already-imported source
    * lines so the user cannot pick the same one twice.
    */

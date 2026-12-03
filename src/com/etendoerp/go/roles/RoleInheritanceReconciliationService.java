@@ -38,6 +38,7 @@ import org.openbravo.model.ad.access.RoleInheritance;
 import org.openbravo.model.ad.access.WindowAccess;
 
 import com.etendoerp.go.roles.overlap.HigherPrecedenceSkip;
+import com.etendoerp.go.schemaforge.NeoTenantWriteGuard;
 
 /**
  * ETP-5019 — extracted out of {@link UserRoleCompositionService} (SonarQube S1448, that class was
@@ -118,7 +119,8 @@ class RoleInheritanceReconciliationService {
     for (RoleInheritance inheritance : existing) {
       if (!desiredIds.contains(inheritance.getInheritFrom().getId())) {
         long removeStart = System.nanoTime();
-        OBDal.getInstance().remove(inheritance);
+        // ETP-5819: core retracts the copied accesses (System rows) right here, on remove.
+        NeoTenantWriteGuard.allowingSystemRows(() -> OBDal.getInstance().remove(inheritance));
         // Same core RoleInheritanceEventHandler fan-out as the ADD loop below (see its own
         // comment) — deleting this row triggers RoleInheritanceManager#applyRemoveInheritance,
         // which retracts every AccessTypeInjector's propagated rows (window, tab, field, process,
@@ -128,7 +130,8 @@ class RoleInheritanceReconciliationService {
         // ClientList check the ADD loop already guards against.
         OBContext.setAdminMode(false);
         try {
-          OBDal.getInstance().flush();
+          // ETP-5819: the NEO write guard needs the same exemption, for System rows only.
+          NeoTenantWriteGuard.allowingSystemRows(() -> OBDal.getInstance().flush());
         } finally {
           OBContext.restorePreviousMode();
         }
@@ -192,7 +195,8 @@ class RoleInheritanceReconciliationService {
     inheritance.setInheritFrom(template);
     inheritance.setSequenceNumber(sequenceNumber);
     long saveStart = System.nanoTime();
-    OBDal.getInstance().save(inheritance);
+    // ETP-5819: core copies the template's accesses (System rows) right here, on save.
+    NeoTenantWriteGuard.allowingSystemRows(() -> OBDal.getInstance().save(inheritance));
     RoleCompositionMetrics.addStageTime("save", System.nanoTime() - saveStart);
     // Saving this AD_Role_Inheritance row fires core's RoleInheritanceEventHandler, which
     // fans out through EVERY registered AccessTypeInjector (window, tab, field, process,
@@ -210,7 +214,8 @@ class RoleInheritanceReconciliationService {
     long flushStart = System.nanoTime();
     OBContext.setAdminMode(false);
     try {
-      OBDal.getInstance().flush();
+      // ETP-5819: the NEO write guard needs the same exemption, for System rows only.
+      NeoTenantWriteGuard.allowingSystemRows(() -> OBDal.getInstance().flush());
     } finally {
       OBContext.restorePreviousMode();
     }
@@ -226,23 +231,23 @@ class RoleInheritanceReconciliationService {
    * {@code 'N'} otherwise (including when Finance is being removed on this very call).
    *
    * <p>This is the "going forward" half of a two-front fix: {@code
-   * SFWindowAccessMap#resolveShowAccountingFields} reads the column as a flat stored value with
-   * no join to {@code AD_Role_Inheritance} at read time, so the column is a DERIVED fact, not an
-   * independent one — whoever last changed a role's template inheritance is responsible for
+   * NeoAccountingAccessPolicy#readShowAccountingFieldsFlag} reads the column as a flat stored value
+   * with no join to {@code AD_Role_Inheritance} at read time, so the column is a DERIVED fact, not
+   * an independent one — whoever last changed a role's template inheritance is responsible for
    * keeping it in sync, and this was the one gap in that chain: nothing previously wrote this
    * column when {@code UserRoleCompositionService#assignTemplateRoles} changed a personal role's
    * templates (only {@code EnsureSystemRoleTemplatesScript}/R16/R23 ever set it, once, at
    * role-clone time, for the old per-client-clone model). Called unconditionally at the end of
    * every {@link #reconcileInheritances(Role, List)} call — including a no-op reconciliation — so
    * this is self-healing on every {@code assignTemplateRoles} call, not only when something
-   * actually changed. The retroactive half (every PRE-EXISTING personal role, not touched by a
-   * live composition call) is the sibling {@code R26-tenant-owner-and-personal-role-retrofit.sql}
-   * data-fix's Step 8b, in {@code etendo_schema_forge} — same predicate, kept in lockstep; a
-   * change to one must be mirrored in the other.</p>
+   * actually changed. The retroactive half (every PRE-EXISTING personal role, not touched by a live
+   * composition call) is the sibling {@code R26-tenant-owner-and-personal-role-retrofit.sql}
+   * data-fix's Step 8b, in {@code etendo_schema_forge} — same predicate, kept in lockstep; a change
+   * to one must be mirrored in the other.</p>
    *
    * <p>Native SQL, not a DAL property — same reasoning {@code OwnerSupport} and {@code
-   * SFWindowAccessMap#resolveShowAccountingFields} document for this exact column: it was added
-   * straight to the physical table (ETP-4520) and is not mapped as a typed entity property.
+   * NeoAccountingAccessPolicy#readShowAccountingFieldsFlag} document for this exact column: it was
+   * added straight to the physical table (ETP-4520) and is not mapped as a typed entity property.
    * Guarded to a no-op UPDATE when the value already matches, so a call that changes nothing here
    * costs one cheap, index-backed statement.</p>
    */

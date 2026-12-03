@@ -60,6 +60,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
  * runs for real.</p>
  *
  * @covers com.etendoerp.go.mcp.McpToolRouterSupport
+ * @covers com.etendoerp.go.mcp.McpReportActionsSchema
  */
 @DisplayName("etendo_schema on an action report spec (ETP-5468)")
 class McpSchemaReportActionsTest {
@@ -98,7 +99,7 @@ class McpSchemaReportActionsTest {
         .thenThrow(new GenericPathReached());
 
     NeoHandler plain = context -> null;
-    lookup = mockStatic(NeoHandlerLookup.class);
+    lookup = mockStatic(NeoHandlerLookup.class, Mockito.CALLS_REAL_METHODS);
     lookup.when(() -> NeoHandlerLookup.byQualifierQuietly(REC_Q))
         .thenReturn(new ReconciliationHandler());
     lookup.when(() -> NeoHandlerLookup.byQualifierQuietly(PLAIN_Q)).thenReturn(plain);
@@ -159,8 +160,9 @@ class McpSchemaReportActionsTest {
     JSONObject body = body(result);
     assertEquals(SPEC, body.getString("spec"));
     assertEquals(entityName, body.getString("entity"));
-    assertEquals(9, body.getInt("actionCount"));
-    assertEquals(9, body.getJSONArray("actions").length());
+    // The eleven bank-reconciliation actions (discardPair and restorePair since ETP-5581).
+    assertEquals(11, body.getInt("actionCount"));
+    assertEquals(11, body.getJSONArray("actions").length());
   }
 
   @Test
@@ -238,12 +240,12 @@ class McpSchemaReportActionsTest {
   }
 
   @Test
-  @DisplayName("BUG-4: without declared actions and no entity → still 'Missing required argument'")
+  @DisplayName("BUG-4: without declared actions and no entity → still 'Missing required arguments: entity, view'")
   void noActionsSpecNoEntity() {
     specDeclaresNoActions();
     McpRoutingException ex = assertThrows(McpRoutingException.class,
         () -> handleSchema(new JSONObject()));
-    assertTrue(ex.getMessage().contains("Missing required argument: entity"));
+    assertTrue(ex.getMessage().contains("Missing required arguments: entity, view"));
     support.verify(() -> McpToolRouterSupport.listIncludedEntities(anyString()), never());
   }
 
@@ -259,7 +261,7 @@ class McpSchemaReportActionsTest {
   }
 
   @Test
-  @DisplayName("no entity + no action entity → 'Missing required argument: entity'")
+  @DisplayName("no entity + no action entity → 'Missing required arguments: entity, view'")
   void noEntityZeroActionEntities() {
     specDeclaresNoActions();
     SFEntity other = entity("other", PLAIN_Q);
@@ -267,7 +269,7 @@ class McpSchemaReportActionsTest {
         .thenReturn(List.of(other));
     McpRoutingException ex = assertThrows(McpRoutingException.class,
         () -> handleSchema(new JSONObject()));
-    assertTrue(ex.getMessage().contains("Missing required argument: entity"), ex.getMessage());
+    assertTrue(ex.getMessage().contains("Missing required arguments: entity, view"), ex.getMessage());
   }
 
   @Test
@@ -304,12 +306,12 @@ class McpSchemaReportActionsTest {
   }
 
   @Test
-  @DisplayName("a window spec without entity still gets 'Missing required argument: entity'")
+  @DisplayName("a window spec without entity still gets 'Missing required arguments: entity, view'")
   void windowSpecMissingEntity() {
     when(spec.getSpecType()).thenReturn("W");
     McpRoutingException ex = assertThrows(McpRoutingException.class,
         () -> handleSchema(new JSONObject()));
-    assertTrue(ex.getMessage().contains("Missing required argument: entity"));
+    assertTrue(ex.getMessage().contains("Missing required arguments: entity, view"));
   }
 
   @Test

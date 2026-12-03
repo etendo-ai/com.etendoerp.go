@@ -108,7 +108,7 @@ public final class PaymentMethodSelectorSupport {
   private static final String SELECTOR_PARAM_LIMIT = "limit";
   private static final String SELECTOR_PARAM_OFFSET = "offset";
   private static final int SELECTOR_DEFAULT_LIMIT = 20;
-  private static final int SELECTOR_MAX_LIMIT = 100;
+  private static final int SELECTOR_MAX_LIMIT = 1000;
 
   private static final String SELECTOR_FIELD_ID = "id";
   private static final String SELECTOR_FIELD_LABEL = "label";
@@ -328,6 +328,8 @@ public final class PaymentMethodSelectorSupport {
 
       OBCriteria<FIN_PaymentMethod> dataCriteria = buildPaymentMethodCriteria(direction, search);
       dataCriteria.addOrderBy(FIN_PaymentMethod.PROPERTY_NAME, true);
+      // ETP-5903 — equal names must not let a row sit on two pages or on none.
+      dataCriteria.addOrderBy(FIN_PaymentMethod.PROPERTY_ID, true);
       dataCriteria.setMaxResults(limit);
       dataCriteria.setFirstResult(offset);
       List<FIN_PaymentMethod> rows = dataCriteria.list();

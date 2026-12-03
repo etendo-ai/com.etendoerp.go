@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -57,6 +58,8 @@ import org.openbravo.model.ad.ui.Window;
 import com.etendoerp.go.schemaforge.NeoServlet.NeoPathInfo;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
+import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 import com.etendoerp.go.schemaforge.util.NeoReportCallability;
 
 /**
@@ -65,7 +68,10 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
  * <p>Covers: parseRequestPath (valid, null, exception), handleSpecRequest dispatch
  * (process/report/window), handleProcessSpecRequest (access denied, GET describe,
  * GET with null process, POST execute, unsupported methods), handleWindowSpecRequest
- * (access denied, spec describe on GET without entity, method not allowed without entity).
+ * (access denied, spec describe on GET without entity, method not allowed without entity, a
+ * write action refused for a read-only window tier).
+ *
+ * @covers com.etendoerp.go.schemaforge.NeoRequestRouter
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -330,9 +336,37 @@ class NeoRequestRouterTest {
 
     supportMock.when(() -> NeoServletSupport.findSpec("myWindow")).thenReturn(spec);
 
-    router.handleSpecRequest(pathInfo, "GET", request, response);
+    try (MockedStatic<NeoAccountingAccessPolicy> policy = mockStatic(NeoAccountingAccessPolicy.class)) {
+      policy.when(() -> NeoAccountingAccessPolicy.isEntityNameAllowed(spec, "myEntity"))
+          .thenReturn(true);
+      router.handleSpecRequest(pathInfo, "GET", request, response);
+    }
 
     verify(servlet.crudHandler).handleWindowEntityCrud(spec, pathInfo, "GET", request, response);
+  }
+
+  /**
+   * ETP-5648: an accounting entity the role cannot see is refused with 403 before any
+   * sub-endpoint or CRUD handler runs, even though the spec itself is reachable.
+   */
+  @Test
+  void testHandleSpecRequestDeniesHiddenAccountingEntity() throws Exception {
+    NeoPathInfo pathInfo = new NeoPathInfo("product", "accounting", null);
+    SFSpec spec = mock(SFSpec.class);
+    when(spec.getSpecType()).thenReturn("W");
+    when(servlet.authenticator.hasWindowAccessForSpec(spec, "PUT")).thenReturn(true);
+    supportMock.when(() -> NeoServletSupport.findSpec("product")).thenReturn(spec);
+
+    try (MockedStatic<NeoAccountingAccessPolicy> policy = mockStatic(NeoAccountingAccessPolicy.class)) {
+      policy.when(() -> NeoAccountingAccessPolicy.isEntityNameAllowed(spec, "accounting"))
+          .thenReturn(false);
+      router.handleSpecRequest(pathInfo, "PUT", request, response);
+    }
+
+    verify(servlet).sendError(eq(response), eq(HttpServletResponse.SC_FORBIDDEN), anyString());
+    verify(servlet.subEndpointDispatcher, never()).handleWindowSubEndpoint(
+        any(), any(), any(), any(), any());
+    verify(servlet.crudHandler, never()).handleWindowEntityCrud(any(), any(), any(), any(), any());
   }
 
   // ── handleProcessSpecRequest ─────────────────────────────────────────────
@@ -399,6 +433,63 @@ class NeoRequestRouterTest {
     when(process.getId()).thenReturn("proc-id");
     when(spec.getProcess()).thenReturn(process);
     when(servlet.authenticator.hasProcessAccess("proc-id")).thenReturn(true);
+
+    router.handleProcessSpecRequest(spec, "POST", request, response);
+
+    verify(servlet.processReportEndpoint).handleProcessSpec(spec, request, response);
+  }
+
+  /**
+   * ETP-5783: a process spec is told apart by its spec type, not its path, so the process scope is
+   * asked here. An OAuth2 key holding only the write scope must not run a process.
+   */
+  @Test
+  void testHandleProcessSpecPostRefusesAnOAuth2KeyWithoutTheProcessScope() throws Exception {
+    SFSpec spec = mock(SFSpec.class);
+    Process process = mock(Process.class);
+    when(process.getId()).thenReturn("proc-id");
+    when(spec.getProcess()).thenReturn(process);
+    when(servlet.authenticator.hasProcessAccess("proc-id")).thenReturn(true);
+    when(request.getAttribute(
+        com.etendoerp.go.auth.EnvironmentRequestAuthenticator.ATTR_GRANTED_SCOPES))
+        .thenReturn("etendo:write");
+
+    router.handleProcessSpecRequest(spec, "POST", request, response);
+
+    ArgumentCaptor<NeoResponse> written = ArgumentCaptor.forClass(NeoResponse.class);
+    verify(servlet).writeResponse(eq(response), written.capture());
+    assertEquals(HttpServletResponse.SC_FORBIDDEN, written.getValue().getHttpStatus());
+    verify(servlet.processReportEndpoint, never()).handleProcessSpec(any(), any(), any());
+  }
+
+  /** The same key with the process scope, and any non-OAuth2 credential, still runs it. */
+  @Test
+  void testHandleProcessSpecPostAllowsTheProcessScope() throws Exception {
+    SFSpec spec = mock(SFSpec.class);
+    Process process = mock(Process.class);
+    when(process.getId()).thenReturn("proc-id");
+    when(spec.getProcess()).thenReturn(process);
+    when(servlet.authenticator.hasProcessAccess("proc-id")).thenReturn(true);
+    when(request.getAttribute(
+        com.etendoerp.go.auth.EnvironmentRequestAuthenticator.ATTR_GRANTED_SCOPES))
+        .thenReturn("etendo:process");
+
+    router.handleProcessSpecRequest(spec, "POST", request, response);
+
+    verify(servlet.processReportEndpoint).handleProcessSpec(spec, request, response);
+  }
+
+  /** A cookie or legacy-JWT session carries no granted-scopes attribute: never narrowed by scope. */
+  @Test
+  void testHandleProcessSpecPostAllowsASessionWithoutGrantedScopes() throws Exception {
+    SFSpec spec = mock(SFSpec.class);
+    Process process = mock(Process.class);
+    when(process.getId()).thenReturn("proc-id");
+    when(spec.getProcess()).thenReturn(process);
+    when(servlet.authenticator.hasProcessAccess("proc-id")).thenReturn(true);
+    when(request.getAttribute(
+        com.etendoerp.go.auth.EnvironmentRequestAuthenticator.ATTR_GRANTED_SCOPES))
+        .thenReturn(null);
 
     router.handleProcessSpecRequest(spec, "POST", request, response);
 
@@ -491,7 +582,98 @@ class NeoRequestRouterTest {
     verify(servlet).writeResponse(eq(response), any(NeoResponse.class));
   }
 
+  /**
+   * ETP-6154 (QA G1): the gate is asked with the request's own HTTP method. For the bank
+   * connection spec and a role with read-only access to the Financial Account window
+   * ({@code hasReportSpecAccess} true for GET, false for POST — see
+   * {@code NeoAccessHelperTest#hasReportSpecAccess_bankConnectionSpecReadOnlyRole_allowsGetSyncStatusDeniesPostSync}),
+   * {@code POST ?action=sync} is refused with a 403 before any dispatch, while
+   * {@code GET ?action=syncStatus} reaches the {@code @NeoExtension} handler (no qualifier) as a
+   * GET carrying its action.
+   */
+  @SuppressWarnings("unchecked")
+  @Test
+  void testBankConnectionReadOnlyRoleGetsSyncStatusButNotSync() throws Exception {
+    String specName = "financial-account-bank-connection";
+    NeoPathInfo pathInfo = new NeoPathInfo(specName, null, null);
+    SFSpec spec = mock(SFSpec.class);
+    when(spec.getId()).thenReturn("spec-bank-connection");
+    when(spec.getName()).thenReturn(specName);
+    when(servlet.authenticator.hasReportSpecAccess(spec, "GET")).thenReturn(true);
+    when(servlet.authenticator.hasReportSpecAccess(spec, "POST")).thenReturn(false);
+
+    SFEntity entity = mock(SFEntity.class);
+    when(entity.getJavaQualifier()).thenReturn(null);
+    OBCriteria<SFEntity> entityCriteria = mock(OBCriteria.class);
+    when(obDal.createCriteria(SFEntity.class)).thenReturn(entityCriteria);
+    when(entityCriteria.add(any(Criterion.class))).thenReturn(entityCriteria);
+    when(entityCriteria.list()).thenReturn(java.util.List.of(entity));
+    when(servlet.extractQueryParams(request)).thenReturn(java.util.Map.of(
+        "action", "syncStatus", "financialAccountIds", "FA-1,FA-2"));
+    NeoResponse syncStatusAnswer = NeoResponse.ok(new org.codehaus.jettison.json.JSONObject());
+    when(servlet.handleWithHooks(isNull(), any(), eq(request), eq(response)))
+        .thenReturn(syncStatusAnswer);
+
+    try (MockedStatic<NeoHandlerLookup> lookupMock = mockStatic(NeoHandlerLookup.class);
+         MockedStatic<NeoRequestBodyParser> bodyParserMock = mockStatic(NeoRequestBodyParser.class);
+         MockedStatic<NeoCsvExportService> csvMock = mockStatic(NeoCsvExportService.class)) {
+      lookupMock.when(() -> NeoHandlerLookup.hasCustomization(entity)).thenReturn(true);
+      bodyParserMock.when(() -> NeoRequestBodyParser.readRequestBody(request)).thenReturn(null);
+      bodyParserMock.when(() -> NeoRequestBodyParser.parseOptionalJsonObject(any()))
+          .thenReturn(null);
+      csvMock.when(() -> NeoCsvExportService.tryExport(any(), any(), eq(response)))
+          .thenReturn(false);
+
+      router.handleReportSpecRequest(spec, pathInfo, "POST", request, response);
+
+      verify(servlet).sendError(response, HttpServletResponse.SC_FORBIDDEN,
+          "Access denied to spec for current role");
+      verify(servlet, never()).handleWithHooks(any(), any(), any(), any());
+
+      router.handleReportSpecRequest(spec, pathInfo, "GET", request, response);
+
+      ArgumentCaptor<NeoContext> dispatched = ArgumentCaptor.forClass(NeoContext.class);
+      verify(servlet).handleWithHooks(isNull(), dispatched.capture(), eq(request), eq(response));
+      assertEquals("GET", dispatched.getValue().getHttpMethod());
+      assertEquals(specName, dispatched.getValue().getSpecName());
+      assertEquals("syncStatus", dispatched.getValue().getQueryParams().get("action"));
+      verify(servlet).writeResponse(response, syncStatusAnswer);
+      verify(servlet, org.mockito.Mockito.times(1)).sendError(any(), anyInt(), anyString());
+    }
+  }
+
   // ── handleWindowSpecRequest ──────────────────────────────────────────────
+
+  /**
+   * ETP-6148: a declared write action of a window spec — the remittance header's {@code process}
+   * and {@code reactivate} — is a POST, so it is refused 403 by the window write-access check for
+   * a role whose window tier is read-only ({@code hasWindowAccessForSpec(spec, "POST")} false; the
+   * read-only tier itself is pinned in {@code NeoAccessHelperTest}), before any sub-endpoint or
+   * customization runs.
+   */
+  @Test
+  void testHandleWindowSpecRefusesAWriteActionForAReadOnlyTier() throws Exception {
+    SFSpec spec = mock(SFSpec.class);
+    when(servlet.authenticator.hasWindowAccessForSpec(spec, "POST")).thenReturn(false);
+    when(servlet.authenticator.hasWindowAccessForSpec(spec, "GET")).thenReturn(true);
+
+    for (String action : new String[] { "process", "reactivate" }) {
+      NeoPathInfo pathInfo = new NeoPathInfo("remittance", "remittance", "REM-1", false, null,
+          true, action);
+
+      router.handleWindowSpecRequest(spec, pathInfo, "POST", request, response);
+    }
+
+    verify(servlet, org.mockito.Mockito.times(2)).sendError(eq(response),
+        eq(HttpServletResponse.SC_FORBIDDEN), anyString());
+    verify(servlet.subEndpointDispatcher, org.mockito.Mockito.never())
+        .handleWindowSubEndpoint(org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any(), anyString(), org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.any());
+    verify(servlet.crudHandler, org.mockito.Mockito.never()).handleWindowEntityCrud(
+        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), anyString(),
+        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+  }
 
   /**
    * Verifies that access denied to the window returns 403.

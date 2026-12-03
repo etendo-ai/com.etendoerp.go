@@ -21,14 +21,19 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.WidgetAccessPolicy;
+import com.etendoerp.go.schemaforge.WidgetPeriod;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 
 /**
  * Handles the {@code etendo_widget} MCP tool (gap G4, ETP-4284), extracted from
@@ -46,6 +51,24 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * discoverable/invocable.
  */
 final class McpWidgetHandler {
+
+  private static final Logger log = LogManager.getLogger(McpWidgetHandler.class);
+
+  static final String KEY_RANGE = "range";
+
+  /** The range a widget computes when none is sent (WidgetKpisHandler, WidgetRevenueTrendHandler). */
+  static final Map<String, String> DEFAULT_RANGE_BY_WIDGET = Map.of(
+      McpConstants.WIDGET_KPIS, "ytd",
+      McpConstants.WIDGET_REVENUE_TREND, "lastYear");
+
+  /** The default window of a ranked widget called without a range (WidgetQueryPolicyRegistry). */
+  static final Map<String, String> DEFAULT_WINDOW_BY_WIDGET = Map.of(
+      McpConstants.WIDGET_BEST_PRODUCTS, "all completed sales invoices; trend = the month of the "
+          + "latest invoice against the month before",
+      McpConstants.WIDGET_BEST_SELLERS, "all completed sales invoices; trend = the month of the "
+          + "latest invoice against the month before",
+      McpConstants.WIDGET_TOP_CLIENTS, "the 12 months up to the latest completed sales invoice",
+      McpConstants.WIDGET_RECENT_INVOICES, "the 30 days up to the latest completed sales invoice");
 
   private McpWidgetHandler() {
   }
@@ -72,10 +95,19 @@ final class McpWidgetHandler {
     SFSpec spec = McpToolRouterSupport.findActiveSpecByName(McpConstants.SPEC_DASHBOARD);
     SFEntity sfEntity = McpToolRouterSupport.findIncludedEntity(spec.getId(), entityName);
 
-    NeoHandler handler = McpHookExecutor.resolveEntityHandler(sfEntity);
+    NeoHandler handler = NeoHandlerLookup.forEntity(sfEntity);
     if (handler == null) {
       return McpToolRouter.wrapAsErrorContent("No handler registered for widget '" + widget
-          + "' (entity '" + entityName + "', qualifier '" + sfEntity.getJavaQualifier() + "').");
+          + "' (spec '" + McpConstants.SPEC_DASHBOARD + "', entity '" + entityName + "').");
+    }
+
+    // ETP-5852 (M-38): an unknown range used to fall back to the rolling 12 months in silence,
+    // answering figures of another period than the one asked for.
+    JSONObject rawParams = arguments.optJSONObject(McpConstants.PARAM_PARAMS);
+    String asked = rawParams == null ? null
+        : org.apache.commons.lang3.StringUtils.trimToNull(rawParams.optString(KEY_RANGE, null));
+    if (asked != null && !WidgetPeriod.RANGES.contains(asked)) {
+      throw McpRequestRefusals.invalidWidgetRange(widget, asked, WidgetPeriod.RANGES);
     }
 
     // Forward the optional params object as the query-param map (e.g. range), mirroring
@@ -108,6 +140,63 @@ final class McpWidgetHandler {
     if (response.getHttpStatus() >= 400) {
       return McpToolRouter.wrapAsErrorContent(body);
     }
+    JSONObject refusal = refusalIfRestricted(body, widget);
+    if (refusal != null) {
+      return McpToolRouter.wrapAsErrorContent(refusal);
+    }
+    addPeriod(body, widget, asked);
     return McpToolRouter.wrapAsTextContent(body);
+  }
+
+  /**
+   * ETP-5850: a widget the role may not see answers an empty list flagged {@code restricted} (the
+   * dashboard's "deny silently"). Passed through, the empty list read as "no data in the period":
+   * an agent with the Inventory role answered the quarter's result from revenue widgets that had
+   * only been denied to it. The MCP answers the same 403 as a spec the role cannot reach.
+   *
+   * @return the forbidden body, or {@code null} when the widget was not denied
+   */
+  static JSONObject refusalIfRestricted(JSONObject body, String widget) {
+    JSONObject response = body == null ? null : body.optJSONObject("response");
+    if (response == null || !response.optBoolean(WidgetAccessPolicy.KEY_RESTRICTED, false)) {
+      return null;
+    }
+    return McpRouterErrorBodies.forbidden(McpConstants.TOOL_NEO_WIDGET, "Widget '" + widget
+        + "' is not available to the current role: its figures come from documents this role "
+        + "cannot read. It is not empty for lack of data.");
+  }
+
+  /**
+   * ETP-5852 (M-38 / M-42): says which period the figures cover and when they were computed, next
+   * to {@code data}. Widgets are computed on every call (no cache), so {@code asOf} is now. A
+   * widget whose figures depend on a range gets {@code range} (the effective one, the widget's
+   * default when none was sent), {@code from} and {@code to}; a ranked widget called without a
+   * range describes its own default window instead.
+   */
+  static void addPeriod(JSONObject body, String widget, String asked) {
+    JSONObject response = body == null ? null : body.optJSONObject("response");
+    if (response == null) {
+      return;
+    }
+    try {
+      JSONObject period = new JSONObject();
+      java.time.LocalDate today = java.time.LocalDate.now();
+      String range = asked != null ? asked : DEFAULT_RANGE_BY_WIDGET.get(widget);
+      if (range != null) {
+        period.put(KEY_RANGE, range);
+        period.put("from", WidgetPeriod.start(range).toString());
+        period.put("to", today.toString());
+      } else if (DEFAULT_WINDOW_BY_WIDGET.containsKey(widget)) {
+        period.put(KEY_RANGE, JSONObject.NULL);
+        period.put("window", DEFAULT_WINDOW_BY_WIDGET.get(widget));
+      } else {
+        period.put("window", "point in time: the state now, whatever the date of the documents");
+      }
+      period.put("asOf", java.time.OffsetDateTime.now().withNano(0).toString());
+      response.put("period", period);
+    } catch (Exception e) {
+      // The period is an annotation: the figures already computed are still answered.
+      log.debug("Could not describe the period of widget {}: {}", widget, e.getMessage());
+    }
   }
 }

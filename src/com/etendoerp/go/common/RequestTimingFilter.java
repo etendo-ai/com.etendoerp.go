@@ -18,6 +18,8 @@
 package com.etendoerp.go.common;
 
 import java.io.IOException;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 import javax.servlet.Filter;
 import javax.servlet.FilterChain;
@@ -27,9 +29,11 @@ import javax.servlet.ServletRequest;
 import javax.servlet.ServletResponse;
 import javax.servlet.annotation.WebFilter;
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.ThreadContext;
 
 /**
  * Measures wall-clock time for every Etendo GO HTTP request and emits a single
@@ -42,6 +46,13 @@ import org.apache.logging.log4j.Logger;
  * and the timing is taken in a {@code finally} block, so even failed requests are
  * reported. Mapped to {@code /*} so it covers every endpoint served by the webapp
  * (all Etendo GO servlets and any other request reaching this context).
+ *
+ * <p>It also gives every request an id (ValerIA "capa 2"): the front sends
+ * {@value #REQUEST_ID_HEADER} on each call; when absent or malformed, the ALB's
+ * {@code X-Amzn-Trace-Id} root is used, else a fresh UUID. The id goes into the log4j
+ * {@link ThreadContext} under {@value #MDC_KEY} (printed at the end of every log line of the
+ * request by log4j2-web.xml) and back to the browser in the same response header, so a failed
+ * call seen by the user — and by the support chat — can be found in the server logs.</p>
  */
 @WebFilter(urlPatterns = "/*")
 public class RequestTimingFilter implements Filter {
@@ -54,6 +65,13 @@ public class RequestTimingFilter implements Filter {
    * latency of normal CRUD calls so only genuinely slow requests (e.g. onboarding) show up.
    */
   private static final long SLOW_REQUEST_THRESHOLD_SECONDS = 10L;
+
+  static final String REQUEST_ID_HEADER = "X-Request-Id";
+  static final String MDC_KEY = "rid";
+  private static final String AMZN_TRACE_HEADER = "X-Amzn-Trace-Id";
+  /** Only short ids made of safe characters: the value ends up in every log line. */
+  private static final Pattern VALID_ID = Pattern.compile("[A-Za-z0-9._-]{8,64}");
+  private static final Pattern AMZN_ROOT = Pattern.compile("Root=([A-Za-z0-9-]{8,64})");
 
   private final long thresholdMillis;
 
@@ -77,6 +95,14 @@ public class RequestTimingFilter implements Filter {
   public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
       throws IOException, ServletException {
     long startNanos = System.nanoTime();
+    String previousId = ThreadContext.get(MDC_KEY);
+    if (request instanceof HttpServletRequest) {
+      String requestId = resolveRequestId((HttpServletRequest) request);
+      ThreadContext.put(MDC_KEY, requestId);
+      if (response instanceof HttpServletResponse) {
+        ((HttpServletResponse) response).setHeader(REQUEST_ID_HEADER, requestId);
+      }
+    }
     try {
       chain.doFilter(request, response);
     } finally {
@@ -86,7 +112,30 @@ public class RequestTimingFilter implements Filter {
         log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
             httpReq.getMethod(), buildFullUrl(httpReq), elapsedMillis, thresholdMillis);
       }
+      // Pooled threads: never let an id leak into the next request (forwards/includes re-enter
+      // the filter on the same thread, so restore rather than blindly remove).
+      if (previousId == null) {
+        ThreadContext.remove(MDC_KEY);
+      } else {
+        ThreadContext.put(MDC_KEY, previousId);
+      }
     }
+  }
+
+  /** The front's id if well-formed, else the ALB trace root, else a new UUID. */
+  static String resolveRequestId(HttpServletRequest req) {
+    String fromFront = req.getHeader(REQUEST_ID_HEADER);
+    if (fromFront != null && VALID_ID.matcher(fromFront).matches()) {
+      return fromFront;
+    }
+    String trace = req.getHeader(AMZN_TRACE_HEADER);
+    if (trace != null) {
+      java.util.regex.Matcher m = AMZN_ROOT.matcher(trace);
+      if (m.find()) {
+        return m.group(1);
+      }
+    }
+    return UUID.randomUUID().toString();
   }
 
   @Override

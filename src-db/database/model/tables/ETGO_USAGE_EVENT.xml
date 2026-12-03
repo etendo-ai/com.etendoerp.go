@@ -85,6 +85,10 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="COST_USD" primaryKey="false" required="false" type="DECIMAL" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="AD_CLIENT" name="ETGO_USAGE_EVENT_AD_CLIENT_FK">
         <reference local="AD_CLIENT_ID" foreign="AD_CLIENT_ID"/>
       </foreign-key>
@@ -115,6 +119,6 @@
         <index-column name="OCCURRED_AT"/>
       </index>
       <check name="ETGO_USAGE_EVENT_ISACTIVE_CHK"><![CDATA[ISACTIVE IN ('Y', 'N')]]></check>
-      <check name="ETGO_USAGE_EVENT_SOURCE_CHK"><![CDATA[SOURCE IN ('backend', 'ui', 'ai-bff', 'mcp')]]></check>
+      <check name="ETGO_USAGE_EVENT_SOURCE_CHK"><![CDATA[SOURCE IN ('backend', 'ui', 'ai-bff', 'mcp', 'rest', 'rest_batch', 'mcp_batch')]]></check>
     </table>
   </database>

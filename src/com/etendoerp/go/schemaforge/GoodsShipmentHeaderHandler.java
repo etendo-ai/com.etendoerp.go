@@ -23,36 +23,59 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import javax.inject.Inject;
-import javax.inject.Named;
+
+import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOut;
 import org.openbravo.model.pricing.pricelist.PriceList;
 
 import com.etendoerp.go.schemaforge.handlers.DocumentPostingService;
+import com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry;
 
 /**
  * Post-hook for the Goods Shipment header entity.
  *
- * Appends {@code invoiceStatus} (0–100 integer) to every GET response by
- * calling the existing {@code C_GETINVOICESTATUSFROMSHIPMENT} DB function.
- * List responses use a single batch IN query to avoid N+1.
+ * Appends {@code invoiceStatus} (0–100 integer) to every GET response, computed by
+ * {@code buildInvoiceStatusSql}: per line, the greatest of the M_MatchSI, direct-link and
+ * order-line arms, capped at what the line moved (ETP-6002), over what the shipment moved. It is
+ * NOT the core {@code C_GETINVOICESTATUSFROMSHIPMENT} function behind the AD column, which counts
+ * M_MatchSI only. List responses use a single batch IN query to avoid N+1.
+ *
+ * <p><b>Binding (ETP-6002).</b> Bound by {@link NeoExtension} on every channel. The row's
+ * {@code Java_Qualifier} ({@code goodsShipmentHeaderHandler}) and the class's {@code @Named} were
+ * removed in the same change (neo-extension-migration).
  */
-@Named("goodsShipmentHeaderHandler")
+@NeoExtension(spec = "goods-shipment", entity = "goodsShipment")
 public class GoodsShipmentHeaderHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(GoodsShipmentHeaderHandler.class);
+  /**
+   * The invoices this shipment's "Import from invoice" popup offers (ETP-6099, ETP-6002 IMP-3):
+   * plain sales invoices only (a rectificative delivers nothing). Pending by the invoice line's own
+   * shipment links, capped by its order line's headroom (ETP-6002 CP-22,
+   * {@link ImportInvoiceLinesIntoInOutHandler.SourcePolicy#byDirectLinks}): an invoice already
+   * shipped is not offered again, whether its shipment carries the order line (window) or only the
+   * invoice line link (MCP {@code invoiceLineId}).
+   */
+  static final ImportInvoiceLinesIntoInOutHandler.SourcePolicy INVOICE_IMPORT_POLICY =
+      ImportInvoiceLinesIntoInOutHandler.SourcePolicy.byDirectLinks(
+          invoice -> !SalesInvoiceHeaderHandler.isRectificativeDocType(
+              invoice.getTransactionDocument()));
   private static final String FIELD_INVOICE_STATUS = "invoiceStatus";
   private static final String CAN_RETURN_SQL =
       "SELECT 1 FROM m_inoutline sil" +
@@ -65,16 +88,29 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       "       AND rl.isactive = 'Y' AND r.isactive = 'Y'" +
       "       AND r.docstatus <> 'VO'" +
       "   )";
+  /**
+   * Restricts an aggregation arm to the requested shipment's lines. It is applied to each arm's
+   * own {@code GROUP BY} key ({@code m_inoutline_id}), so whole groups are kept or dropped and no
+   * sum changes; the planner can then drive the arm from the shipment instead of aggregating every
+   * invoice in the instance (ETP-5653).
+   */
+  private static final String SHIPMENT_LINES_FILTER =
+      " IN (SELECT m_inoutline_id FROM shipment_lines)";
   private static final String FIELD_DOCUMENT_NO = "documentNo";
   private static final String FIELD_DOCUMENT_STATUS = "documentStatus";
   private static final String FIELD_MOVEMENT_DATE = "movementDate";
   private static final String FIELD_ACCOUNTING_DATE = "accountingDate";
   private static final String ACTION_DOCUMENT_ACTION = "documentAction";
   private static final String FIELD_LINKED_ORDERS = "linkedOrders";
+  private static final String FIELD_LINKED_INVOICES = "linkedInvoices";
   private static final String FIELD_PRICE_LIST_ID = "priceListId";
   private static final String FIELD_PRICE_LIST_IDENTIFIER = "priceList$_identifier";
   private static final String FIELD_RESOLVED_PRICE_LIST_ID = "resolvedPriceListId";
   private static final String FIELD_RESOLVED_PRICE_LIST_IDENTIFIER = "resolvedPriceList$_identifier";
+  /** The amount "Generar factura" would invoice now (ETP-6323), the sales order's same key. */
+  static final String FIELD_PENDING_INVOICE_AMOUNT =
+      AbstractOrderHeaderHandler.FIELD_PENDING_INVOICE_AMOUNT;
+  private static final String DOC_STATUS_COMPLETED = "CO";
 
   @Inject
   private CreateDraftInvoiceHandler createDraftInvoiceHandler;
@@ -86,6 +122,13 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
   private CreateReturnReceiptHandler createReturnReceiptHandler;
 
   @Inject
+  private ImportOrderLinesIntoInOutHandler importOrderLinesHandler;
+
+  /** {@code availableInvoices} / {@code availableInvoiceLines} (ETP-6099). */
+  @Inject
+  private ImportInvoiceLinesIntoInOutHandler importInvoiceLinesHandler;
+
+  @Inject
   private DocumentPostingService postingService;
 
   /** Package-private seam so unit tests can inject a mocked {@link DocumentPostingService}. */
@@ -93,9 +136,75 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
     this.postingService = postingService;
   }
 
+  /**
+   * The actions this header serves AND declares for agents (ETP-5709): {@code documentAction}
+   * (CO only, {@link InOutCompletionContract}), {@code createDraftInvoice} (shipment to sales
+   * invoice, {@link CreateDraftInvoiceHandler#SHIPMENT_CONTRACT}), {@code createReturn} (ETP-5711,
+   * {@link CreateReturnReceiptHandler#CONTRACT}), the order import ({@code availableOrders},
+   * {@code availableOrderLines}, {@code importOrderLines},
+   * {@link ImportOrderLinesIntoInOutHandler}, ETP-5713) and {@code cloneRecord}.
+   * {@code createDraftInvoice} is declared because the classic {@code Invoicefromshipment} button
+   * bypasses the guards of that path (status check, nothing-pending 400, scoping to the
+   * shipment's own lines, honoured partial {@code lines}); MCP_CONFIG redirects the button to it.
+   * Published by the MCP next to the AD buttons; REST and the SPA do not read it.
+   */
+  @Override
+  public Map<String, NeoActionContract> actionContracts() {
+    Map<String, NeoActionContract> contracts = new LinkedHashMap<>();
+    contracts.put(InOutCompletionContract.CONTRACT.getName(), InOutCompletionContract.CONTRACT);
+    contracts.putAll(ImportOrderLinesIntoInOutHandler.contracts(true));
+    contracts.putAll(ImportInvoiceLinesIntoInOutHandler.contracts(true));
+    contracts.put(CreateDraftInvoiceHandler.SHIPMENT_CONTRACT.getName(),
+        CreateDraftInvoiceHandler.SHIPMENT_CONTRACT);
+    // ETP-6179: the SIF fields the generated invoice would get.
+    contracts.put(CreateDraftInvoiceHandler.SHIPMENT_SIF_DEFAULTS_CONTRACT.getName(),
+        CreateDraftInvoiceHandler.SHIPMENT_SIF_DEFAULTS_CONTRACT);
+    contracts.put(CreateReturnReceiptHandler.CONTRACT.getName(),
+        CreateReturnReceiptHandler.CONTRACT);
+    contracts.put(NeoCloneRecordHandler.CONTRACT.getName(), NeoCloneRecordHandler.CONTRACT);
+    contracts.putAll(GoodsPostingContracts.CONTRACTS);
+    return contracts;
+  }
+
+  /**
+   * The keys {@link #afterHandle} adds to a GET record that no spec field backs (ETP-5714):
+   * {@code invoiceStatus} (0 to 100: the percentage of the shipment already invoiced),
+   * {@code linkedOrders}, {@code linkedInvoices}, {@code returnReceipts}, {@code canCreateReturn},
+   * {@code issuerOrg}, the resolved price list and (ETP-6323, single record only)
+   * {@code pendingInvoiceAmount}. Declared so an MCP {@code fields:[…]} projection does not report
+   * them in {@code unknownFields} while the same response carries them.
+   */
+  static final Set<String> RESPONSE_ENRICHED_FIELDS = Set.of(FIELD_INVOICE_STATUS,
+      FIELD_LINKED_ORDERS, FIELD_LINKED_INVOICES, "returnReceipts", "canCreateReturn", "issuerOrg",
+      FIELD_RESOLVED_PRICE_LIST_ID, FIELD_RESOLVED_PRICE_LIST_IDENTIFIER,
+      FIELD_PENDING_INVOICE_AMOUNT);
+
+  /**
+   * {@inheritDoc} The keys {@link #afterHandle} adds to a GET record (see
+   * {@link #RESPONSE_ENRICHED_FIELDS}).
+   */
+  @Override
+  public Set<String> responseEnrichedFields() {
+    return RESPONSE_ENRICHED_FIELDS;
+  }
+
+  /**
+   * {@inheritDoc} The invoice action does not apply once nothing is left to invoice or a draft
+   * invoice already covers it (ETP-5714).
+   */
+  @Override
+  public Map<String, String> unavailableActions(BaseOBObject subject) {
+    return InOutInvoiceAvailability.unavailable(subject,
+        CreateDraftInvoiceHandler.SHIPMENT_CONTRACT.getName(), "goods shipment");
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     mirrorAccountingDate(context);
+    NeoResponse unpostRefusal = GoodsPostingContracts.checkUnpost(context);
+    if (unpostRefusal != null) {
+      return unpostRefusal;
+    }
     NeoResponse posting = postingService != null ? postingService.handleAction(context) : null;
     if (posting != null) {
       return posting;
@@ -108,10 +217,28 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       // after the user switches the header to warehouse B. Re-anchor every line to the
       // header's CURRENT warehouse right before the native completion flow runs.
       NeoHandlerUtils.reanchorLinesToHeaderWarehouse(context.getRecordId(), log);
+      refreshDraftMatchQuantities(context.getRecordId());
+      GoodsShipmentTelemetry.beforeAction(context);
       return null; // let NEO native process handle completion
     }
+    context.setAttribute(ImportInvoiceLinesIntoInOutHandler.ATTRIBUTE, INVOICE_IMPORT_POLICY);
     return NeoHeaderActionRouter.dispatch(context,
-        createDraftInvoiceHandler, neoCloneRecordHandler, createReturnReceiptHandler);
+        createDraftInvoiceHandler, neoCloneRecordHandler, createReturnReceiptHandler,
+        importOrderLinesHandler, importInvoiceLinesHandler);
+  }
+
+  /**
+   * ETP-6002 review M4: a later partial shipment of an invoice line got its {@code M_MatchSI} row
+   * at draft time with the line's quantity then; bring it to the current quantity before the
+   * shipment is completed ({@link InvoiceLineLinker#refreshDraftMatchQuantities}). A failure is
+   * NOT swallowed: on PostgreSQL a failed statement aborts the transaction, so going on would only
+   * make the completion fail later with a misleading "current transaction is aborted".
+   */
+  private static void refreshDraftMatchQuantities(String shipmentId) {
+    if (shipmentId == null) {
+      return;
+    }
+    InvoiceLineLinker.refreshDraftMatchQuantities(shipmentId, InOutInvoiceLinks.MatchTable.SALES);
   }
 
   /**
@@ -134,6 +261,12 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
 
   @Override
   public NeoResponse afterHandle(NeoContext context) {
+    if (NeoEndpointType.ACTION.equals(context.getEndpointType())
+        && ACTION_DOCUMENT_ACTION.equals(context.getFieldName())
+        && "POST".equals(context.getHttpMethod())) {
+      GoodsShipmentTelemetry.afterAction(context);
+      return null;
+    }
     try {
       JSONArray dataArr = NeoHandlerUtils.extractGetDataArray(context);
       if (dataArr == null) {
@@ -145,12 +278,21 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
         shipmentRec.put(FIELD_INVOICE_STATUS, computeSingle(context.getRecordId()));
         NeoHandlerUtils.enrichIssuerOrg(shipmentRec, context.getRecordId());
         enrichLinkedOrder(shipmentRec, context.getRecordId());
-        enrichResolvedPriceList(shipmentRec, context.getRecordId());
         enrichLinkedInvoices(shipmentRec, context.getRecordId());
+        enrichResolvedPriceList(shipmentRec, context.getRecordId());
         enrichReturnReceipts(shipmentRec, context.getRecordId());
         enrichCanCreateReturn(shipmentRec, context.getRecordId());
+        // Last read of the GET: a DB failure in it cannot spoil a later query (ETP-6323).
+        enrichPendingInvoiceAmount(shipmentRec, context.getRecordId());
       } else {
         annotateBatch(dataArr);
+        if (context.isMcpOrigin()) {
+          // ETP-5852: an agent listing shipments needs to know which invoices cover each one
+          // (54 production reports). One query for the page; the SPA list does not use it, so it
+          // is not paid there.
+          InOutInvoiceLinks.putLinkedInvoices(dataArr, InOutInvoiceLinks.linkedInvoicesByInOut(
+              InOutInvoiceLinks.MatchTable.SALES, NeoHandlerUtils.collectIds(dataArr)));
+        }
       }
       return NeoResponse.ok(body);
     } catch (Exception e) {
@@ -212,6 +354,13 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
     }
   }
 
+  /**
+   * Injects {@code linkedOrders}: the order of the shipment header plus every order the
+   * shipment's lines point at — never a QUOTATION ({@code DocSubTypeSO = 'OB'}, ETP-6002 CP-14).
+   * A shipment made from an invoice that came straight from a quotation relates to the invoice
+   * only; older shipments whose lines still carry quotation lines no longer list the quotation
+   * either.
+   */
   @SuppressWarnings("java:S2077")
   private void enrichLinkedOrder(JSONObject shipmentRec, String shipmentId) {
     // Union: orders linked via header C_Order_ID + orders linked via imported lines
@@ -224,7 +373,10 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
         "FROM c_order co " +
         "LEFT JOIN c_currency cur ON cur.c_currency_id = co.c_currency_id " +
         "LEFT JOIN m_pricelist pl ON pl.m_pricelist_id = co.m_pricelist_id " +
-        "WHERE co.isactive = 'Y' AND co.c_order_id IN (" +
+        "LEFT JOIN c_doctype dt ON dt.c_doctype_id = co.c_doctypetarget_id " +
+        "WHERE co.isactive = 'Y' " +
+        "  AND (dt.docsubtypeso IS NULL OR dt.docsubtypeso <> '" + SalesQuotations.QUOTATION_SUBTYPE + "') " +
+        "  AND co.c_order_id IN (" +
         "  SELECT io.c_order_id FROM m_inout io WHERE io.m_inout_id = ? AND io.c_order_id IS NOT NULL" +
         "  UNION" +
         "  SELECT ol.c_order_id FROM m_inoutline il JOIN c_orderline ol ON ol.c_orderline_id = il.c_orderline_id" +
@@ -266,6 +418,9 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
    *   <li>the price list of the first linked sales order — same "linked order" notion as
    *       {@link #enrichLinkedOrder} (i.e. {@code shipmentRec.linkedOrders[0]}), which this
    *       method reads rather than re-querying;</li>
+   *   <li>otherwise (ETP-6002), the price list of the first directly linked invoice
+   *       ({@code linkedInvoices[0]}, so {@link #enrichLinkedInvoices} runs first) — a shipment
+   *       made from an invoice that came from a quotation has no linked order;</li>
    *   <li>otherwise, the Business Partner's own configured price list;</li>
    *   <li>otherwise, the client's own DEFAULT sales price list — matching what Etendo Classic
    *       falls back to when a Business Partner has none configured (ETP-5410 follow-up: this
@@ -275,13 +430,17 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
    * </ol>
    * Adds {@code resolvedPriceListId} / {@code resolvedPriceList$_identifier} to the header
    * JSON. Must run AFTER {@link #enrichLinkedOrder} in {@link #afterHandle}, since it reads
-   * the {@code linkedOrders} array that method just populated. Defensive by design — like
+   * the {@code linkedOrders} array that method just populated, and after
+   * {@link #enrichLinkedInvoices} (its {@code linkedInvoices}). Defensive by design — like
    * every other {@code enrich*} method here, a failure is logged and swallowed, never
    * propagated to the response.
    */
   private void enrichResolvedPriceList(JSONObject shipmentRec, String shipmentId) {
     try {
       if (applyPriceListFromLinkedOrder(shipmentRec)) {
+        return;
+      }
+      if (applyPriceListFromLinkedInvoice(shipmentRec)) {
         return;
       }
       if (applyPriceListFromBusinessPartner(shipmentRec, shipmentId)) {
@@ -294,11 +453,29 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
   }
 
   private boolean applyPriceListFromLinkedOrder(JSONObject shipmentRec) throws JSONException {
-    JSONArray linkedOrders = shipmentRec.optJSONArray(FIELD_LINKED_ORDERS);
-    if (linkedOrders == null || linkedOrders.length() == 0) {
+    return applyPriceListOfFirst(shipmentRec, shipmentRec.optJSONArray(FIELD_LINKED_ORDERS));
+  }
+
+  /**
+   * ETP-6002 (CP-14 follow-up): a shipment made from an invoice that came straight from a
+   * quotation has no linked order any more (a quotation is never one), so the price list the
+   * create-invoice modal preselects comes from its directly linked invoice — the price list that
+   * quotation's invoice used, as the quotation itself did before. Only when there is no order.
+   */
+  private boolean applyPriceListFromLinkedInvoice(JSONObject shipmentRec) throws JSONException {
+    return applyPriceListOfFirst(shipmentRec, shipmentRec.optJSONArray(FIELD_LINKED_INVOICES));
+  }
+
+  /**
+   * Copies the price list of the FIRST entry of {@code linked}, the rule the order tier always
+   * had; {@code false} when there is none or it has no price list.
+   */
+  private boolean applyPriceListOfFirst(JSONObject shipmentRec, JSONArray linked)
+      throws JSONException {
+    if (linked == null || linked.length() == 0) {
       return false;
     }
-    JSONObject firstOrder = linkedOrders.getJSONObject(0);
+    JSONObject firstOrder = linked.getJSONObject(0);
     Object rawPriceListId = firstOrder.opt(FIELD_PRICE_LIST_ID);
     String priceListId = (rawPriceListId == null || JSONObject.NULL.equals(rawPriceListId))
         ? null : rawPriceListId.toString();
@@ -356,20 +533,24 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
    * {@link InOutInvoiceLinks#linkedInvoiceIdsSql} — the invoice line's {@code M_InOutLine_ID}
    * (invoice created FROM this shipment, or this shipment created from the invoice), the
    * {@code M_MatchSI} match table (read since ETP-5576: a second partial shipment of an invoice
-   * line can only be linked there), and the pre-existing shared {@code C_OrderLine_ID} arm.
+   * line can only be linked there). Never through a shared {@code C_OrderLine_ID}: ETP-6002
+   * dropped that arm on the sales side, it made a shipment show every invoice of its order.
    */
   // The sub-select is built from a fixed enum literal; every value is bound — no injection risk.
   @SuppressWarnings("java:S2077")
   private void enrichLinkedInvoices(JSONObject shipmentRec, String shipmentId) {
     String sql =
-        "SELECT DISTINCT i.c_invoice_id, i.documentno, i.grandtotal, i.docstatus, cur.iso_code " +
+        "SELECT DISTINCT i.c_invoice_id, i.documentno, i.grandtotal, i.docstatus, cur.iso_code, " +
+        "  i.m_pricelist_id, pl.name " +
         "FROM (" + InOutInvoiceLinks.linkedInvoiceIdsSql(InOutInvoiceLinks.MatchTable.SALES) + ") lk " +
         "JOIN c_invoice i ON i.c_invoice_id = lk.c_invoice_id " +
         "LEFT JOIN c_currency cur ON cur.c_currency_id = i.c_currency_id " +
+        "LEFT JOIN m_pricelist pl ON pl.m_pricelist_id = i.m_pricelist_id " +
         "WHERE i.isactive = 'Y' AND i.docstatus NOT IN ('VO', 'CL')";
     Connection conn = OBDal.getReadOnlyInstance().getConnection();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      InOutInvoiceLinks.bindRepeated(ps, 1, shipmentId, InOutInvoiceLinks.LINKED_INVOICES_PARAMS);
+      InOutInvoiceLinks.bindRepeated(ps, 1, shipmentId,
+          InOutInvoiceLinks.linkedInvoicesParams(InOutInvoiceLinks.MatchTable.SALES));
       JSONArray invoices = new JSONArray();
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
@@ -380,10 +561,17 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
           inv.put("grandTotalAmount", invTotal != null ? invTotal : JSONObject.NULL);
           inv.put(FIELD_DOCUMENT_STATUS, rs.getString(4));
           inv.put("currency$_identifier", rs.getString(5));
+          // ETP-6002: read by enrichResolvedPriceList when the shipment has no order.
+          String invoicePriceListId = rs.getString(6);
+          inv.put(FIELD_PRICE_LIST_ID, invoicePriceListId != null ? invoicePriceListId
+              : JSONObject.NULL);
+          String invoicePriceListName = rs.getString(7);
+          inv.put(FIELD_PRICE_LIST_IDENTIFIER, invoicePriceListName != null ? invoicePriceListName
+              : JSONObject.NULL);
           invoices.put(inv);
         }
       }
-      shipmentRec.put("linkedInvoices", invoices);
+      shipmentRec.put(FIELD_LINKED_INVOICES, invoices);
     } catch (Exception e) {
       log.warn("Could not enrich linked invoices for shipment {}: {}", shipmentId, e.getMessage());
     }
@@ -437,16 +625,75 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
     }
   }
 
+  /**
+   * Puts {@link #FIELD_PENDING_INVOICE_AMOUNT} on a completed, not fully invoiced shipment's
+   * single-record GET (ETP-6323): the amount "Generar factura" would invoice for it now, so the
+   * modal no longer shows the linked order's total. Same key and same arithmetic as the sales
+   * order's ({@link OrderInvoicePendingAmount}). Advisory, like every {@code enrich*} here: when it
+   * cannot be computed the key is left out and the modal keeps its own figure.
+   */
+  private void enrichPendingInvoiceAmount(JSONObject shipmentRec, String shipmentId) {
+    if (!DOC_STATUS_COMPLETED.equals(shipmentRec.optString(FIELD_DOCUMENT_STATUS, null))
+        || shipmentRec.optInt(FIELD_INVOICE_STATUS, 0) >= 100) {
+      return;
+    }
+    try {
+      BigDecimal amount = pendingInvoiceAmount(shipmentId);
+      if (amount != null) {
+        shipmentRec.put(FIELD_PENDING_INVOICE_AMOUNT, amount);
+      }
+    } catch (Exception e) {
+      log.warn("Could not compute {} for shipment {}: {}", FIELD_PENDING_INVOICE_AMOUNT,
+          shipmentId, e.getMessage());
+    }
+  }
+
+  /**
+   * What {@code createDraftInvoice} would invoice for {@code shipmentId} without explicit
+   * {@code lines}: the action's own draft-aware pending quantities
+   * ({@link CreateDraftInvoiceHandler#computePendingQtyPerLineOrThrow}, the rule behind
+   * {@code pendingInvoiceLines}), priced by {@link OrderInvoicePendingAmount#forShipment}.
+   *
+   * @return the gross amount, or {@code null} when the shipment is missing or has no order
+   */
+  BigDecimal pendingInvoiceAmount(String shipmentId) {
+    OBContext.setAdminMode(true);
+    try {
+      ShipmentInOut shipment = OBDal.getInstance().get(ShipmentInOut.class, shipmentId);
+      if (shipment == null) {
+        return null;
+      }
+      Map<String, BigDecimal> pending = createDraftInvoiceHandler != null
+          ? createDraftInvoiceHandler.computePendingQtyPerLineOrThrow(shipmentId, true)
+          : NeoInvoiceSupport.computePendingQtyPerLineOrThrow(shipmentId, true);
+      return OrderInvoicePendingAmount.forShipment(shipment, pending);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
   private static String buildInvoiceStatusSql(String whereClause) {
+    // The requested shipment's lines are resolved once, in a CTE, so `whereClause` keeps its
+    // placeholders exactly once and every arm can be restricted to that set. The restriction is
+    // applied to each arm's own GROUP BY key, so it keeps or drops whole groups and the sums are
+    // unchanged — it only spares the planner from aggregating every invoice in the instance.
     return
+      "WITH shipment_lines AS ( " +
+      "  SELECT iol.m_inoutline_id FROM m_inoutline iol " +
+      "  WHERE iol.isactive = 'Y' AND " + whereClause + " " +
+      ") " +
       "SELECT iol.m_inout_id, " +
       "  CASE WHEN SUM(ABS(iol.movementqty)) = 0 THEN 0 " +
       "       ELSE LEAST(100, ROUND( " +
-      "         COALESCE(SUM(GREATEST( " +
+      // ETP-6002: each line counts at most what it moved. The direct arm reads the whole invoice
+      // line, so a first partial shipment line linked by the column counted the full invoiced
+      // quantity (two lines of 1 on one invoice line of 2 read 2 + 1). Same cap as the goods
+      // receipt header and the line enrichment of AbstractInOutLineHandler.
+      "         COALESCE(SUM(LEAST(GREATEST( " +
       "           COALESCE(msi_qty.qtymatched, 0), " +
       "           COALESCE(direct_qty.qtyinvoiced, 0), " +
       "           COALESCE(ol_qty.qtyinvoiced, 0) " +
-      "         )), 0) / SUM(ABS(iol.movementqty)) * 100 " +
+      "         ), ABS(iol.movementqty))), 0) / SUM(ABS(iol.movementqty)) * 100 " +
       "       )) " +
       "  END " +
       "FROM m_inoutline iol " +
@@ -456,6 +703,7 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       "  JOIN c_invoiceline il ON il.c_invoiceline_id = msi.c_invoiceline_id " +
       "  JOIN c_invoice i ON i.c_invoice_id = il.c_invoice_id " +
       "  WHERE i.docstatus NOT IN ('VO','CL','DR') AND i.isactive = 'Y' " +
+      "    AND msi.m_inoutline_id" + SHIPMENT_LINES_FILTER + " " +
       "  GROUP BY msi.m_inoutline_id " +
       ") msi_qty ON msi_qty.m_inoutline_id = iol.m_inoutline_id " +
       "LEFT JOIN ( " +
@@ -463,6 +711,7 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       "  FROM c_invoiceline il2 " +
       "  JOIN c_invoice i2 ON i2.c_invoice_id = il2.c_invoice_id " +
       "  WHERE i2.docstatus NOT IN ('VO','CL','DR') AND i2.isactive = 'Y' " +
+      "    AND il2.m_inoutline_id" + SHIPMENT_LINES_FILTER + " " +
       "  GROUP BY il2.m_inoutline_id " +
       ") direct_qty ON direct_qty.m_inoutline_id = iol.m_inoutline_id " +
       // Invoice created from the order (m_inoutline_id is NULL on the invoice line):
@@ -476,9 +725,10 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       "  WHERE i3.docstatus NOT IN ('VO','CL','DR') AND i3.isactive = 'Y' " +
       "    AND il3.c_orderline_id IS NOT NULL " +
       "    AND il3.m_inoutline_id IS NULL " +
+      "    AND iol2.m_inoutline_id" + SHIPMENT_LINES_FILTER + " " +
       "  GROUP BY iol2.m_inoutline_id " +
       ") ol_qty ON ol_qty.m_inoutline_id = iol.m_inoutline_id " +
-      "WHERE iol.isactive = 'Y' AND " + whereClause + " " +
+      "WHERE iol.m_inoutline_id" + SHIPMENT_LINES_FILTER + " " +
       "GROUP BY iol.m_inout_id";
   }
 

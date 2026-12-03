@@ -17,10 +17,12 @@
 
 package com.etendoerp.go.schemaforge.email.contracts;
 
+import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.schemaforge.email.DefaultDocumentSendEmailContract;
 import com.etendoerp.go.schemaforge.email.EmailDocumentRecordResolver;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Contract for sending sales quotation document notifications.
@@ -38,4 +40,23 @@ public final class SalesQuotationSendEmailContract extends DefaultDocumentSendEm
     super(NAME, "Sales Quotation", Objects.requireNonNull(documentResolver, "documentResolver"));
   }
 
+  /**
+   * A quotation is sent in any status but draft (ETP-6013), as its window offers "Enviar":
+   * {@code showSend={Boolean(status) && status !== 'DR'}} in {@code QuotationSecondaryActions}.
+   */
+  @Override
+  protected boolean isSendableStatus(String documentStatus) {
+    return !STATUS_DRAFT.equals(documentStatus);
+  }
+
+  @Override
+  protected String unsendableStatusMessageKey() {
+    return MSG_NOT_FOR_DRAFT;
+  }
+
+  /** Carries a customer portal link (ETP-6209); the shared contract mints and confirms it. */
+  @Override
+  protected Optional<PortalDocumentKind> portalDocumentKind() {
+    return Optional.of(PortalDocumentKind.QUOTATION);
+  }
 }

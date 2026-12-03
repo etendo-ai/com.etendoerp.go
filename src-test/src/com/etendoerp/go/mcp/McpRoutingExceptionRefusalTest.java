@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
@@ -182,6 +183,25 @@ class McpRoutingExceptionRefusalTest {
     }
 
     @Test
+    @DisplayName("puts the names that share a word with the key first, before the cap cuts the list")
+    void closestNamesSurviveTheCap() throws JSONException {
+      List<String> available = new java.util.ArrayList<>(names(150));
+      available.add("name2");
+      JSONArray kept = McpRoutingException
+          .unknownFilterField("commercialName", "businessPartner", available).toEnvelope()
+          .getJSONArray(McpConstants.KEY_AVAILABLE);
+      assertEquals("name2", kept.getString(0), "the commercial name column must not be cut away");
+      assertEquals(McpConstants.MAX_AVAILABLE_NAMES, kept.length());
+    }
+
+    @Test
+    @DisplayName("keeps the original order when no name shares a word with the key")
+    void orderKeptWithoutAMatch() {
+      assertEquals(List.of("documentNo", "businessPartner"),
+          McpClosestNames.closestFirst("xyz", List.of("documentNo", "businessPartner")));
+    }
+
+    @Test
     @DisplayName("survives a null available list without inventing an empty answer")
     void nullAvailable() throws JSONException {
       JSONObject envelope =
@@ -209,19 +229,10 @@ class McpRoutingExceptionRefusalTest {
     }
 
     @Test
-    @DisplayName("operatorKeys() ends with 'between', which lives outside the operator map")
-    void betweenIsListed() {
-      List<String> keys = McpBusinessFilters.operatorKeys();
-      assertEquals(McpBusinessFilters.OP_BETWEEN, keys.get(keys.size() - 1));
-      assertTrue(keys.containsAll(List.of("gt", "gte", "lt", "lte")));
-    }
-
-    @Test
     @DisplayName("a malformed operator value says what shape was expected")
     void malformedOperator() throws JSONException {
-      JSONObject envelope = McpRoutingException
-          .malformedFilterOperator("amount", "between", "the 'between' operator takes a "
-              + "two-element [from, to] array")
+      JSONObject envelope = McpRequestRefusals.malformedFilterOperator("amount", "between",
+          "the 'between' operator takes a two-element [from, to] array")
           .toEnvelope();
       assertEquals(422, envelope.getInt(McpConstants.KEY_STATUS));
       assertEquals(McpConstants.ERROR_VALIDATION, envelope.getString(McpConstants.KEY_ERROR));

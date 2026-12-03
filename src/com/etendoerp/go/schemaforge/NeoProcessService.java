@@ -27,6 +27,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
+import javax.servlet.ServletException;
+
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -55,10 +57,12 @@ import org.openbravo.scheduling.ProcessBundle;
 import org.openbravo.service.db.CallProcess;
 import org.openbravo.model.ad.domain.ModelImplementation;
 import org.openbravo.service.db.DalBaseProcess;
+import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
+import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
 
 /**
  * Service for executing AD_Process definitions via the Neo headless API.
@@ -79,6 +83,7 @@ public class NeoProcessService {
   private static final Logger log = LogManager.getLogger(NeoProcessService.class);
 
   /** UIPattern value for OBUIAPP (Standard) processes. */
+  private static final String PROCESS_NAME_PREFIX = "Process ";
   private static final String UI_PATTERN_STANDARD = "S";
 
   public static final String MESSAGE = "message";
@@ -96,6 +101,7 @@ public class NeoProcessService {
   public static final String PROCESS_TYPE = "processType";
   public static final String INP_RECORD_ID = "inpRecordId";
   public static final String RECORD_ID = "recordId";
+  static final String BUNDLE_RECORD_ID = "recordID";
   public static final String INP_TAB_ID = "inpTabId";
   public static final String STATUS = "status";
   public static final String ERROR = "error";
@@ -113,25 +119,25 @@ public class NeoProcessService {
   }
 
   /**
-   * Resolve a human-readable failure message from an exception caught around a
-   * reflective process invocation.
+   * ETP-5782: the answer for a process that threw rather than reporting its failure. Classified
+   * like every other NEO failure — a trigger refusal or an AD-message-keyed refusal raised inside
+   * the process is a 422 with its translated message; a fault stays a 500 whose message is
+   * sanitized (it used to forward the raw message, SQL included) — and rolled back, so nothing the
+   * process wrote before throwing is committed by the request.
    *
-   * <p>Reflection ({@link Method#invoke}) wraps any exception thrown by the invoked
-   * business logic in an {@link InvocationTargetException} whose own
-   * {@code getMessage()} always returns {@code null} -- the real message lives on
-   * {@code getCause()}. Without this unwrap, a bare exception with no message
-   * (e.g. a {@link NullPointerException}) surfaces to the caller as the literal,
-   * undiagnosable string "Process execution failed: null".
+   * <p>Reflection ({@link Method#invoke}) wraps whatever the process threw in an
+   * {@link InvocationTargetException} whose own message is always {@code null}, so it is unwrapped
+   * first: the classification and the message belong to the cause.
    *
-   * @param e the exception caught around the process invocation
-   * @return the cause's message, or its simple class name if the message is null
+   * @param e     the exception thrown by the process
+   * @param where the process, for the log line
+   * @return the error response
    */
-  private static String resolveFailureMessage(Throwable e) {
+  private static NeoResponse processFailure(Exception e, String where) {
     Throwable cause = (e instanceof InvocationTargetException && e.getCause() != null)
         ? e.getCause()
         : e;
-    String msg = cause.getMessage();
-    return msg != null ? msg : cause.getClass().getSimpleName();
+    return NeoErrorResponses.fromException(cause, "POST", where, PROCESS_EXECUTION_FAILED_PREFIX);
   }
 
   /**
@@ -168,9 +174,7 @@ public class NeoProcessService {
       }
 
     } catch (Exception e) {
-      log.error("Error executing process {}", process.getName(), e);
-      result = NeoResponse.error(500,
-          PROCESS_EXECUTION_FAILED_PREFIX + resolveFailureMessage(e));
+      result = processFailure(e, PROCESS_NAME_PREFIX + process.getName());
     }
     // Normalize at the single exit point: every early-return guard clause above
     // (access denied, missing mandatory param, unmet precondition) and every
@@ -493,7 +497,7 @@ public class NeoProcessService {
       String key = keys.next();
       Object value = params.isNull(key) ? null : params.get(key);
       if (INP_RECORD_ID.equals(key)) {
-        bundleParams.put("recordID", value);
+        bundleParams.put(BUNDLE_RECORD_ID, value);
       } else if (INP_TAB_ID.equals(key)) {
         bundleParams.put("tabId", value);
       } else {
@@ -566,9 +570,7 @@ public class NeoProcessService {
         OBContext.restorePreviousMode();
       }
     } catch (Exception e) {
-      log.error("Error executing OBUIAPP process {}", obuiappProcess.getName(), e);
-      result = NeoResponse.error(500,
-          PROCESS_EXECUTION_FAILED_PREFIX + resolveFailureMessage(e));
+      result = processFailure(e, "OBUIAPP process " + obuiappProcess.getName());
     }
     return NeoResponse.ensureTopLevelMessage(result);
   }
@@ -599,17 +601,17 @@ public class NeoProcessService {
         OBContext.restorePreviousMode();
       }
     } catch (Exception e) {
-      log.error("Error executing OBUIAPP action handler {}", className, e);
-      result = NeoResponse.error(500,
-          PROCESS_EXECUTION_FAILED_PREFIX + resolveFailureMessage(e));
+      result = processFailure(e, "OBUIAPP action handler " + className);
     }
     return NeoResponse.ensureTopLevelMessage(result);
   }
 
   /**
    * Pushes a VariablesSecureApp into RequestContext and restores the previous one on close.
+   * Package-private since ETP-6247: the remittance returns call Classic helpers that read
+   * {@code RequestContext.get().getVariablesSecureApp()} ({@code TransactionRemovalUtil}).
    */
-  private static RequestContextScope pushRequestContextVars() {
+  static RequestContextScope pushRequestContextVars() {
     VariablesSecureApp previous = null;
     try {
       previous = RequestContext.get().getVariablesSecureApp();
@@ -779,17 +781,10 @@ public class NeoProcessService {
           "Process class is not a DalBaseProcess: " + processClass.getName());
     }
 
-    // Build a ProcessBundle using the Map-based constructor
-    Map<String, Object> bundleMap = new HashMap<>();
-    bundleMap.put(ProcessBundle.FIELD_PROCESS_ID, process.getId());
-    ProcessBundle bundle = new ProcessBundle(bundleMap);
+    ProcessBundle bundle = newClassicBundle(process.getId(), buildBundleParams(params));
 
-    // Set the process parameters
-    bundle.setParams(buildBundleParams(params));
-
-    // Invoke protected doExecute directly via reflection.
-    // We bypass DalBaseProcess.execute() because it requires a
-    // ProcessContext with VariablesSecureApp (HTTP session-based).
+    // Invoke protected doExecute directly via reflection: DalBaseProcess.execute() would also
+    // commit, close and restore the context, which NEO manages itself.
     // OBContext is already set by the caller (admin mode).
     Method doExecuteMethod = DalBaseProcess.class
         .getDeclaredMethod("doExecute", ProcessBundle.class);
@@ -802,11 +797,25 @@ public class NeoProcessService {
   }
 
   /**
+   * ETP-5669/ETP-5809 — a classic or scheduling bundle with a {@code ProcessContext} and a connection: many
+   * {@code DalBaseProcess}es call {@code bundle.getContext()} / {@code getConnection()} and NPE'd
+   * on the bare map-built bundle. {@code init} resets the params, so they are set after it.
+   * Package-private seam for unit tests.
+   */
+  static ProcessBundle newClassicBundle(String processId, Map<String, Object> params)
+      throws ServletException {
+    VariablesSecureApp vars = NeoDefaultsService.buildVariablesSecureApp(OBContext.getOBContext());
+    ProcessBundle bundle = new ProcessBundle(processId, vars).init(new DalConnectionProvider(false));
+    bundle.setParams(params);
+    return bundle;
+  }
+
+  /**
    * Execute a scheduling process (implements {@link Process}).
    *
    * These processes are called via {@link Process#execute(ProcessBundle)}.
    * The bundle params include both generic keys (recordID, inpRecordId) and
-   * the table-specific key injected by the caller (e.g. M_Inventory_ID).
+   * the table-specific key injected by this service (e.g. M_Inventory_ID, see NeoSchedulingKeyColumn).
    */
   private static NeoResponse executeSchedulingProcess(
       org.openbravo.model.ad.ui.Process adProcess,
@@ -818,13 +827,12 @@ public class NeoProcessService {
           "Process class does not implement org.openbravo.scheduling.Process: "
           + processClass.getName());
     }
-    // Use the VariablesSecureApp constructor so ProcessBundle.getContext() is non-null.
-    // Scheduling processes (e.g. InventoryCountProcess) call getContext().getLanguage()
-    // internally; the Map-based constructor leaves context null.
-    VariablesSecureApp vars = NeoDefaultsService.buildVariablesSecureApp(
-        OBContext.getOBContext());
-    ProcessBundle bundle = new ProcessBundle(adProcess.getId(), vars);
-    bundle.setParams(buildBundleParams(params));
+    // ETP-5809 — same bundle as the classic path: context and connection, params kept after init.
+    // Scheduling processes (e.g. InventoryCountProcess, RMCreateInvoice) call getContext() and
+    // getConnection() internally.
+    Map<String, Object> bundleParams = buildBundleParams(params);
+    NeoSchedulingKeyColumn.addKeyColumnParam(bundleParams, params, adProcess);
+    ProcessBundle bundle = newClassicBundle(adProcess.getId(), bundleParams);
     ((org.openbravo.scheduling.Process) processInstance).execute(bundle);
     Object bundleResult = bundle.getResult();
     return translateClassicResult(bundleResult, adProcess);
@@ -852,11 +860,21 @@ public class NeoProcessService {
 
       // For DocAction processes: set the action on the document before calling
       String docAction = DocActionResolution.requestedDocAction(params);
-      if (docAction != null) {
-        String tabId = params.optString(INP_TAB_ID, null);
-        if (tabId != null) {
-          setDocAction(tabId, recordId, docAction);
+      String tabId = params.optString(INP_TAB_ID, null);
+      boolean docActionOnRecord = docAction != null && tabId != null;
+      if (docActionOnRecord) {
+        // ETP-6013 — Reactivate on a draft is refused with an explanation, not the procedure's
+        // ActionNotSupported. Before anything is written on the record.
+        NeoResponse notReactivatable = DocActionReactivationRule.refusal(tabId, recordId, docAction);
+        if (notReactivatable != null) {
+          return notReactivatable;
         }
+        // ETP-5783 — a document already in the status this action leads to has nothing to run.
+        NeoResponse alreadyApplied = DocActionIdempotency.alreadyApplied(tabId, recordId, docAction);
+        if (alreadyApplied != null) {
+          return alreadyApplied;
+        }
+        setDocAction(tabId, recordId, docAction);
       }
 
       // Build parameters map for CallProcess (excludes internal context keys)
@@ -881,7 +899,12 @@ public class NeoProcessService {
       // Refresh to get the result written by the procedure
       OBDal.getInstance().getSession().refresh(pInstance);
 
-      return translatePInstanceResult(pInstance, process);
+      NeoResponse result = translatePInstanceResult(pInstance, process);
+      // ETP-5783 — a concurrent request may have reached the target status first, which made this
+      // run refuse it; re-read the status once and report that as the success it is.
+      return docActionOnRecord
+          ? DocActionIdempotency.orAlreadyApplied(result, tabId, recordId, docAction)
+          : result;
     }
   }
 
@@ -925,7 +948,7 @@ public class NeoProcessService {
       if (!messageKeys.isEmpty()) {
         result.put(MESSAGE_KEYS, new JSONArray(messageKeys));
       }
-      return new NeoResponse(400, result);
+      return NeoErrorResponses.businessRuleRefusal(result, messageKeys);
     }
 
     // Success
@@ -934,12 +957,13 @@ public class NeoProcessService {
       result.put(MESSAGE, errorMsg.replaceFirst("@SUCCESS=", ""));
     } else {
       result.put(MESSAGE,
-          "Process " + process.getName() + " executed successfully");
+          PROCESS_NAME_PREFIX + process.getName() + " executed successfully");
     }
     return NeoResponse.ok(result);
   }
 
-  private static final class RequestContextScope implements AutoCloseable {
+
+  static final class RequestContextScope implements AutoCloseable {
     private final VariablesSecureApp previous;
 
     private RequestContextScope(VariablesSecureApp previous) {
@@ -973,7 +997,7 @@ public class NeoProcessService {
           && (!params.has(columnName) || params.isNull(columnName)) && StringUtils.isBlank(param.getDefaultValue())) {
         return NeoResponse.error(400,
             "Missing mandatory parameter: " + columnName
-                + " (" + param.getName() + ")");
+                + " (" + param.getName() + ")" + NeoListValues.oneOf(param.getReferenceSearchKey()));
       }
     }
     return null;
@@ -1104,11 +1128,19 @@ public class NeoProcessService {
     if (bundleResult instanceof OBError) {
       OBError error = (OBError) bundleResult;
       result.put(STATUS, error.getType().toLowerCase());
-      result.put("title", StringUtils.defaultString(error.getTitle()));
+      result.put("title", safeParseTranslation(StringUtils.defaultString(error.getTitle())));
       result.put(MESSAGE,
           safeParseTranslation(StringUtils.defaultString(error.getMessage())));
 
       if (ERROR.equalsIgnoreCase(error.getType())) {
+        // ETP-5577 — a classic process hands its error over already translated (ProcessInvoiceUtil,
+        // FIN_AddPaymentFromJournal), so a period refusal is recognised from its text: the SPA
+        // keys the "open the period" way out, and its own wording, on this identity.
+        List<String> periodKeys = NeoMessageTranslator.recognizeMessageKeys(
+            error.getMessage(), NeoMessageTranslator.PERIOD_REFUSAL_KEYS);
+        if (!periodKeys.isEmpty()) {
+          result.put(MESSAGE_KEYS, new JSONArray(periodKeys));
+        }
         return new NeoResponse(400, result);
       }
       return NeoResponse.ok(result);
@@ -1120,7 +1152,7 @@ public class NeoProcessService {
     } else {
       result.put(STATUS, SUCCESS);
       result.put(MESSAGE,
-          "Process " + process.getName() + " executed successfully");
+          PROCESS_NAME_PREFIX + process.getName() + " executed successfully");
     }
 
     return NeoResponse.ok(result);

@@ -88,6 +88,7 @@ import org.openbravo.model.ad.ui.Tab;
  * mocked {@link ConnectionProvider}. The public API stays exactly as specified.</p>
  *
  * @covers com.etendoerp.go.schemaforge.handlers.DocumentPostingService
+ * @covers com.etendoerp.go.schemaforge.handlers.CostingStall
  */
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class DocumentPostingServiceTest {
@@ -209,6 +210,45 @@ public class DocumentPostingServiceTest {
       assertEquals(List.of("OtherPostingProcessActive"), r.messageKeys());
       assertTrue(r.messageParams().isEmpty());
       verify(conn).releaseRollbackConnection(con);
+    }
+  }
+
+  /**
+   * ETP-5577: a document dated in a period that is not open ({@code STATUS_PeriodClosed}) is
+   * re-localized like a locked one and names {@code PeriodNotAvailable}, so the SPA can send the
+   * user to open the period.
+   */
+  @Test
+  public void postReLocalizesPeriodClosedMessageAndSendsItsKey() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    Connection con = mock(Connection.class);
+    when(conn.getTransactionConnection()).thenReturn(con);
+
+    AcctServer acct = mock(AcctServer.class);
+    acct.errors = 0;
+    when(acct.post(eq("rec-1"), eq(false), any(), any(), any())).thenReturn(false);
+    when(acct.getStatus()).thenReturn(AcctServer.STATUS_PeriodClosed);
+    OBError err = new OBError();
+    err.setMessage("Period does not exist or is not open");
+    when(acct.getMessageResult()).thenReturn(err);
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "es_ES");
+      acctStatic
+          .when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("PeriodNotAvailable"))
+          .thenReturn("El Periodo no existe o no está abierto");
+
+      DocumentPostingService.PostResult r = svc.post("318", "rec-1", conn);
+
+      assertFalse(r.ok());
+      assertEquals("El Periodo no existe o no está abierto", r.message());
+      assertEquals(List.of("PeriodNotAvailable"), r.messageKeys());
     }
   }
 
@@ -353,6 +393,227 @@ public class DocumentPostingServiceTest {
       assertEquals(1, body.getJSONArray("messageKeys").length());
       assertFalse(body.has("messageParams"));
     }
+  }
+
+  /**
+   * ETP-5714: a post refused only because cost is not calculated yet ({@code STATUS_NotCalculatedCost}
+   * — a goods receipt, shipment or return posted right after completing) is RETRYABLE: its own
+   * identity, the generic GO-locale text instead of core's per-product one, and the delay.
+   */
+  @Test
+  public void postNotCalculatedCostIsRetryableWithItsOwnIdentity() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    Connection con = mock(Connection.class);
+    when(conn.getTransactionConnection()).thenReturn(con);
+    AcctServer acct = stubNotCalculatedCostAcctServer();
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "es_ES");
+      acctStatic
+          .when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("NotCalculatedCost"))
+          .thenReturn("El coste aún no se ha calculado para todos los productos del documento.");
+
+      DocumentPostingService.PostResult r = svc.post("319", "rec-1", conn);
+
+      assertFalse(r.ok());
+      assertEquals("El coste aún no se ha calculado para todos los productos del documento.",
+          r.message());
+      assertEquals(List.of("NotCalculatedCost"), r.messageKeys());
+      assertEquals(30, r.messageParams().get("retryAfterSeconds"));
+      verify(conn).releaseRollbackConnection(con);
+    }
+  }
+
+  /**
+   * ETP-5714: through the action endpoint the retryable post answers HTTP 409 with the code
+   * {@code costNotCalculated} as {@code error} (so the MCP envelope keeps it), {@code retryable},
+   * {@code retryAfterSeconds}, {@code Retry-After}, and the flat {@code message}/{@code messageKeys}
+   * the SPA reads. Every other failure stays a 422.
+   */
+  @Test
+  public void handleActionAnswersNotCalculatedCostWith409AndRetryAfter() throws Exception {
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    Connection con = mock(Connection.class);
+    when(conn.getTransactionConnection()).thenReturn(con);
+    DocumentPostingService svc = new DocumentPostingService() {
+      @Override
+      ConnectionProvider getConnectionProvider() {
+        return conn;
+      }
+    };
+    AcctServer acct = stubNotCalculatedCostAcctServer();
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "en_US");
+      obDalStatic.when(OBDal::getInstance).thenReturn(mock(OBDal.class));
+      acctStatic
+          .when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("NotCalculatedCost"))
+          .thenReturn("Cost has not yet been calculated for all products in the document.");
+
+      NeoResponse resp = svc.handleAction(mockPostActionContext());
+
+      assertEquals(409, resp.getHttpStatus());
+      assertEquals("30", resp.getHeaders().get("Retry-After"));
+      JSONObject body = resp.getBody();
+      assertFalse(body.getBoolean("success"));
+      assertEquals("costNotCalculated", body.getString("error"));
+      assertEquals(409, body.getInt("status"));
+      assertTrue(body.getBoolean("retryable"));
+      assertEquals(30, body.getInt("retryAfterSeconds"));
+      assertEquals(30, body.getJSONObject("messageParams").getInt("retryAfterSeconds"));
+      assertEquals("NotCalculatedCost", body.getJSONArray("messageKeys").getString(0));
+      assertEquals("Cost has not yet been calculated for all products in the document.",
+          body.getString("message"));
+      assertTrue(body.getString("hint"), body.getString("hint").contains("every 30 seconds"));
+    }
+  }
+
+  /**
+   * ETP-5714 (round 2): "retry in 30 seconds" is a lie when costing is stuck — in a live tenant the
+   * background process ran every 30 s but aborted on the first transaction it could not cost, so
+   * everything behind it waited for ever. When the oldest uncalculated transaction of the
+   * document's organisation is older than the threshold the answer is still 409
+   * {@code costNotCalculated} (ETP-6406: one code for one cause), flagged {@code stalled:true}
+   * with its own message key, {@code retryable:false} and no {@code Retry-After}.
+   */
+  @Test
+  public void handleActionAnswersStalledCostingAsNotRetryable() throws Exception {
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    Connection con = mock(Connection.class);
+    when(conn.getTransactionConnection()).thenReturn(con);
+    DocumentPostingService svc = new DocumentPostingService() {
+      @Override
+      ConnectionProvider getConnectionProvider() {
+        return conn;
+      }
+    };
+    AcctServer acct = stubNotCalculatedCostAcctServer();
+    acct.AD_Client_ID = "C1";
+    acct.AD_Org_ID = "O1";
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "en_US");
+      stubStalledLookup(obDalStatic, true);
+      acctStatic
+          .when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("ETGO_CostCalculationStalled"))
+          .thenReturn("Cost calculation looks stalled.");
+
+      NeoResponse resp = svc.handleAction(mockPostActionContext());
+
+      assertEquals(409, resp.getHttpStatus());
+      assertNull(resp.getHeaders().get("Retry-After"));
+      JSONObject body = resp.getBody();
+      assertEquals("costNotCalculated", body.getString("error"));
+      assertTrue(body.getBoolean("stalled"));
+      assertFalse(body.getBoolean("retryable"));
+      assertFalse(body.has("retryAfterSeconds"));
+      assertEquals("ETGO_CostCalculationStalled", body.getJSONArray("messageKeys").getString(0));
+      assertEquals("Cost calculation looks stalled.", body.getString("message"));
+      assertTrue(body.getString("hint"), body.getString("hint").contains("missing product costs"));
+    }
+  }
+
+  /** A fresh queue (nothing older than the threshold) keeps the 409 with its 30 second retry. */
+  @Test
+  public void handleActionKeepsTheRetryWhenCostingIsNotStalled() throws Exception {
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    Connection con = mock(Connection.class);
+    when(conn.getTransactionConnection()).thenReturn(con);
+    DocumentPostingService svc = new DocumentPostingService() {
+      @Override
+      ConnectionProvider getConnectionProvider() {
+        return conn;
+      }
+    };
+    AcctServer acct = stubNotCalculatedCostAcctServer();
+    acct.AD_Client_ID = "C1";
+    acct.AD_Org_ID = "O1";
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "en_US");
+      stubStalledLookup(obDalStatic, false);
+      acctStatic
+          .when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("NotCalculatedCost")).thenReturn("not yet");
+
+      NeoResponse resp = svc.handleAction(mockPostActionContext());
+
+      assertEquals(409, resp.getHttpStatus());
+      assertEquals("costNotCalculated", resp.getBody().getString("error"));
+      assertEquals("30", resp.getHeaders().get("Retry-After"));
+    }
+  }
+
+  /** A failing stalled-queue lookup keeps the retryable answer: the check must never make a post worse. */
+  @Test
+  public void aFailingStalledLookupKeepsTheRetryableAnswer() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    Connection con = mock(Connection.class);
+    when(conn.getTransactionConnection()).thenReturn(con);
+    AcctServer acct = stubNotCalculatedCostAcctServer();
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "en_US");
+      obDalStatic.when(OBDal::getInstance).thenThrow(new IllegalStateException("no session"));
+      acctStatic
+          .when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("NotCalculatedCost")).thenReturn("not yet");
+
+      DocumentPostingService.PostResult r = svc.post("319", "rec-1", conn);
+
+      assertEquals(List.of("NotCalculatedCost"), r.messageKeys());
+    }
+  }
+
+  /** Stubs the one query that asks whether an uncalculated transaction is older than the threshold. */
+  private static void stubStalledLookup(MockedStatic<OBDal> obDalStatic, boolean stalled)
+      throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Connection read = mock(Connection.class);
+    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+    obDalStatic.when(OBDal::getInstance).thenReturn(dal);
+    when(dal.getConnection()).thenReturn(read);
+    when(read.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getBoolean(1)).thenReturn(stalled);
+  }
+
+  /** An {@code AcctServer} mock whose post fails with core's per-product cost message. */
+  private static AcctServer stubNotCalculatedCostAcctServer() throws Exception {
+    AcctServer acct = mock(AcctServer.class);
+    acct.errors = 0;
+    when(acct.post(eq("rec-1"), eq(false), any(), any(), any())).thenReturn(false);
+    when(acct.getStatus()).thenReturn(AcctServer.STATUS_NotCalculatedCost);
+    OBError err = new OBError();
+    err.setMessage("The cost of the product Widget has not been calculated.");
+    when(acct.getMessageResult()).thenReturn(err);
+    return acct;
   }
 
   /** An {@code AcctServer} mock whose post fails on the Processing lock, with core's English text. */
@@ -651,9 +912,9 @@ public class DocumentPostingServiceTest {
     acct.errors = 1;
     acct.C_BPartner_ID = "bp-1";
     when(acct.post(anyString(), eq(false), any(), any(), any())).thenReturn(true);
-    when(acct.getStatus()).thenReturn(AcctServer.STATUS_PeriodClosed);
+    when(acct.getStatus()).thenReturn(AcctServer.STATUS_NotBalanced);
     OBError err = new OBError();
-    err.setMessage("Period is closed.");
+    err.setMessage("Document is not balanced.");
     when(acct.getMessageResult()).thenReturn(err);
 
     try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
@@ -665,7 +926,7 @@ public class DocumentPostingServiceTest {
       DocumentPostingService.PostResult r = svc.post("318", "rec-1", conn);
 
       assertFalse(r.ok());
-      assertEquals("Period is closed.", r.message());
+      assertEquals("Document is not balanced.", r.message());
       assertTrue(r.messageKeys().isEmpty());
       assertTrue(r.messageParams().isEmpty());
     }
@@ -771,9 +1032,9 @@ public class DocumentPostingServiceTest {
     AcctServer acct = mock(AcctServer.class);
     acct.errors = 1;
     when(acct.post(anyString(), eq(false), any(), any(), any())).thenReturn(true);
-    when(acct.getStatus()).thenReturn(AcctServer.STATUS_PeriodClosed);
+    when(acct.getStatus()).thenReturn(AcctServer.STATUS_NotBalanced);
     OBError err = new OBError();
-    err.setMessage("Period is closed.");
+    err.setMessage("Document is not balanced.");
     when(acct.getMessageResult()).thenReturn(err);
 
     try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
@@ -786,7 +1047,7 @@ public class DocumentPostingServiceTest {
       DocumentPostingService.PostResult r = svc.post("318", "rec-1", conn);
 
       assertFalse(r.ok());
-      assertEquals("Period is closed.", r.message());
+      assertEquals("Document is not balanced.", r.message());
       msgMock.verify(() -> OBMessageUtils.messageBD("InvalidAccount"), never());
     }
   }
@@ -836,12 +1097,12 @@ public class DocumentPostingServiceTest {
   }
 
   /**
-   * ETP-5436 scoping guard: {@code STATUS_DocumentDisabled} on a NON-M_Movement table must
-   * NOT be rewritten — core's own message passes through untouched, proving the
-   * {@code TABLE_M_MOVEMENT} check actually scopes the rewrite.
+   * ETP-5591: {@code STATUS_DocumentDisabled} on a NON-M_Movement table is no longer core's
+   * classic-language text: it is re-resolved in the GO locale and named in {@code messageKeys}
+   * ({@code DocumentDisabled} when no certain reason is found — here the invoice is not found).
    */
   @Test
-  public void postDoesNotRewriteDocumentDisabledMessageForNonMovementTable() throws Exception {
+  public void postLocalizesDocumentDisabledMessageForNonMovementTable() throws Exception {
     DocumentPostingService svc = new DocumentPostingService();
 
     ConnectionProvider conn = mock(ConnectionProvider.class);
@@ -857,16 +1118,62 @@ public class DocumentPostingServiceTest {
     err.setMessage("Document disabled");
     when(acct.getMessageResult()).thenReturn(err);
 
+    OBDal dal = mock(OBDal.class);
     try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
-        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class)) {
-      stubObContext(obc, "en_US");
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "es_ES");
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
       acctStatic.when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
           .thenReturn(acct);
+      msgMock.when(() -> OBMessageUtils.messageBD("DocumentDisabled"))
+          .thenReturn("Documento deshabilitado para contabilidad");
 
       DocumentPostingService.PostResult r = svc.post("259", "rec-1", conn);
 
       assertFalse(r.ok());
-      assertEquals("Document disabled", r.message());
+      assertEquals("Documento deshabilitado para contabilidad", r.message());
+      assertEquals(List.of("DocumentDisabled"), r.messageKeys());
+    }
+  }
+
+  /**
+   * ETP-5591: a confirmed reason carries its key and params, and its text is interpolated.
+   */
+  @Test
+  public void postNamesTheMissingDepositAccountOfADisabledTransaction() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+    when(conn.getTransactionConnection()).thenReturn(mock(Connection.class));
+    AcctServer acct = mock(AcctServer.class);
+    acct.errors = 1;
+    acct.tableName = "FIN_Finacc_Transaction";
+    when(acct.post(anyString(), eq(false), any(), any(), any())).thenReturn(true);
+    when(acct.getStatus()).thenReturn(AcctServer.STATUS_DocumentDisabled);
+    OBError err = new OBError();
+    err.setMessage("Document disabled for accounting");
+    when(acct.getMessageResult()).thenReturn(err);
+
+    try (MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<DocumentDisabledReason> reasonStatic = mockStatic(DocumentDisabledReason.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      stubObContext(obc, "en_US");
+      acctStatic.when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(acct);
+      reasonStatic.when(() -> DocumentDisabledReason.of(acct)).thenReturn(new DocumentDisabledReason.Reason(
+          "ETGO_PostingDisabledNoDepositAccount", Map.of("financialAccount", "Caja")));
+      msgMock.when(() -> OBMessageUtils.messageBD("ETGO_PostingDisabledNoDepositAccount"))
+          .thenReturn("The financial account @financialAccount@ has no deposit account.");
+
+      DocumentPostingService.PostResult r = svc.post("4D8C3B3C31D1410DA046140C9F024D17", "rec-1", conn);
+
+      assertEquals("The financial account Caja has no deposit account.", r.message());
+      assertEquals(List.of("ETGO_PostingDisabledNoDepositAccount"), r.messageKeys());
+      assertEquals(Map.of("financialAccount", "Caja"), r.messageParams());
+      // A missing account is an error the user can fix: the row is kept as 'i', not left 'D'.
+      reasonStatic.verify(() -> DocumentDisabledReason.markInvalidAccount("rec-1", conn));
     }
   }
 
@@ -3197,6 +3504,259 @@ public class DocumentPostingServiceTest {
       assertEquals(422, resp.getHttpStatus());
       assertFalse(resp.getBody().getBoolean(BODY_SUCCESS));
       assertEquals(coreMessage, resp.getBody().getString(BODY_MESSAGE));
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // ETP-6406: the cost pre-check answers like a goods document (ETP-5714) — a retryable 409
+  // costNotCalculated, or the same 409 flagged stalled (not retryable) when the org's costing queue is
+  // stuck — instead of a plain 422 with no retry guidance.
+  // ---------------------------------------------------------------------------------------------
+
+  /** Gives the mocked Internal Consumption a client and an organisation for the stall probe. */
+  private void stubInternalConsumptionOwner() {
+    org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+    when(client.getId()).thenReturn("C1");
+    org.openbravo.model.common.enterprise.Organization org =
+        mock(org.openbravo.model.common.enterprise.Organization.class);
+    when(org.getId()).thenReturn("O1");
+    when(mockInternalConsumption.get("client")).thenReturn(client);
+    when(mockInternalConsumption.get("organization")).thenReturn(org);
+  }
+
+  /** Answers the costing-queue probe on the mocked DAL's connection. */
+  private void stubIcQueueStalled(boolean stalled) throws Exception {
+    Connection read = mock(Connection.class);
+    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+    when(mockIcObDal.getConnection()).thenReturn(read);
+    when(read.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getBoolean(1)).thenReturn(stalled);
+  }
+
+  /**
+   * ETP-6406 — an uncalculated Internal Consumption is refused with the retryable identity a goods
+   * document gets: {@code NotCalculatedCost} plus {@code retryAfterSeconds}, so the action endpoint
+   * answers 409 with {@code Retry-After} and the agent waits and repeats instead of falling back
+   * to the AD {@code Posted} button.
+   */
+  @Test
+  public void testUncalculatedInternalConsumptionIsRetryable() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    stubInternalConsumption(mockUncalculatedTransaction);
+    stubInternalConsumptionOwner();
+    stubIcQueueStalled(false);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(mockIcObDal);
+      msgMock.when(() -> OBMessageUtils.messageBD(MSG_NOT_CALCULATED_COST))
+          .thenReturn(NOT_CALCULATED_COST_TEXT);
+
+      DocumentPostingService.PostResult r =
+          svc.post(TABLE_ID_M_INTERNAL_CONSUMPTION, IC_RECORD_ID, mockIcConnectionProvider);
+      NeoResponse resp = svc.toResponse(r, IC_RECORD_ID);
+
+      assertFalse(r.ok());
+      assertEquals(List.of(MSG_NOT_CALCULATED_COST), r.messageKeys());
+      assertEquals(30, r.messageParams().get("retryAfterSeconds"));
+      assertEquals(409, resp.getHttpStatus());
+      assertEquals("30", resp.getHeaders().get("Retry-After"));
+      JSONObject body = resp.getBody();
+      assertEquals("costNotCalculated", body.getString("error"));
+      assertTrue(body.getBoolean("retryable"));
+      assertEquals(NOT_CALCULATED_COST_TEXT, body.getString("message"));
+      acctStatic.verify(
+          () -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)), never());
+    }
+  }
+
+  /**
+   * ETP-6406 — when an uncalculated transaction of the document's organisation is older than the
+   * threshold, costing is stuck: the pre-check answers the non-retryable
+   * 409 flagged {@code stalled}, as a goods document does (ETP-5714).
+   */
+  @Test
+  public void testUncalculatedInternalConsumptionWithStalledCostingIsNotRetryable() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    stubInternalConsumption(mockUncalculatedTransaction);
+    stubInternalConsumptionOwner();
+    stubIcQueueStalled(true);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(mockIcObDal);
+
+      DocumentPostingService.PostResult r =
+          svc.post(TABLE_ID_M_INTERNAL_CONSUMPTION, IC_RECORD_ID, mockIcConnectionProvider);
+      NeoResponse resp = svc.toResponse(r, IC_RECORD_ID);
+
+      assertFalse(r.ok());
+      assertEquals(List.of("ETGO_CostCalculationStalled"), r.messageKeys());
+      assertEquals(409, resp.getHttpStatus());
+      assertNull(resp.getHeaders().get("Retry-After"));
+      assertEquals("costNotCalculated", resp.getBody().getString("error"));
+      assertTrue(resp.getBody().getBoolean("stalled"));
+      assertFalse(resp.getBody().getBoolean("retryable"));
+      assertFalse(resp.getBody().has("retryAfterSeconds"));
+      acctStatic.verify(
+          () -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)), never());
+    }
+  }
+
+  /**
+   * ETP-6406 — the probe needs the document's client and organisation; a header that cannot give
+   * them keeps the retryable answer (the probe fails open, as it does for goods documents).
+   */
+  @Test
+  public void testUncalculatedInternalConsumptionWithoutOwnerKeepsTheRetry() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    stubInternalConsumption(mockUncalculatedTransaction);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(mockIcObDal);
+      msgMock.when(() -> OBMessageUtils.messageBD(MSG_NOT_CALCULATED_COST))
+          .thenReturn(NOT_CALCULATED_COST_TEXT);
+
+      DocumentPostingService.PostResult r =
+          svc.post(TABLE_ID_M_INTERNAL_CONSUMPTION, IC_RECORD_ID, mockIcConnectionProvider);
+
+      assertEquals(List.of(MSG_NOT_CALCULATED_COST), r.messageKeys());
+      assertEquals(30, r.messageParams().get("retryAfterSeconds"));
+      verify(mockIcObDal, never()).getConnection();
+    }
+  }
+
+  /** Arbitrary test AD_Table_ID standing in for M_Movement (fully mocked, never looked up live). */
+  private static final String TABLE_ID_M_MOVEMENT = "323";
+  private static final String MOVEMENT_RECORD_ID = "mov-1";
+
+  /**
+   * Stubs the table lookup to resolve {@code M_Movement} and the header lookup to a single-line
+   * Goods Movement whose line carries one transaction with the given cost-calculated flag, owned
+   * by client C1 / organisation O1.
+   */
+  private static org.openbravo.model.materialmgmt.transaction.InternalMovement stubMovement(
+      OBDal obDal, Boolean costCalculated) {
+    stubTableWithDbName(obDal, TABLE_ID_M_MOVEMENT, "M_Movement");
+    MaterialTransaction transaction = mock(MaterialTransaction.class);
+    when(transaction.isCostCalculated()).thenReturn(costCalculated);
+    org.openbravo.model.materialmgmt.transaction.InternalMovementLine line =
+        mock(org.openbravo.model.materialmgmt.transaction.InternalMovementLine.class);
+    when(line.getMaterialMgmtMaterialTransactionList()).thenReturn(List.of(transaction));
+    org.openbravo.model.materialmgmt.transaction.InternalMovement movement =
+        mock(org.openbravo.model.materialmgmt.transaction.InternalMovement.class);
+    when(movement.getMaterialMgmtInternalMovementLineList()).thenReturn(List.of(line));
+    org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+    when(client.getId()).thenReturn("C1");
+    org.openbravo.model.common.enterprise.Organization org =
+        mock(org.openbravo.model.common.enterprise.Organization.class);
+    when(org.getId()).thenReturn("O1");
+    when(movement.get("client")).thenReturn(client);
+    when(movement.get("organization")).thenReturn(org);
+    when(obDal.get(org.openbravo.model.materialmgmt.transaction.InternalMovement.class,
+        MOVEMENT_RECORD_ID)).thenReturn(movement);
+    return movement;
+  }
+
+  /** Answers the costing-queue probe on the given mocked DAL's connection. */
+  private static void stubQueueStalled(OBDal obDal, boolean stalled) throws Exception {
+    Connection read = mock(Connection.class);
+    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+    when(obDal.getConnection()).thenReturn(read);
+    when(read.prepareStatement(anyString())).thenReturn(ps);
+    when(ps.executeQuery()).thenReturn(rs);
+    when(rs.next()).thenReturn(true);
+    when(rs.getBoolean(1)).thenReturn(stalled);
+  }
+
+  /**
+   * ETP-6406 — a Goods Movement whose cost is not calculated yet used to reach core's
+   * {@code DocMovement}, whose swallowed exception came back as a 422 {@code validation_error}
+   * reading "the product product". The pre-check now stops it before {@code AcctServer} with the
+   * retryable 409 {@code costNotCalculated}, like an Internal Consumption.
+   */
+  @Test
+  public void testUncalculatedGoodsMovementIsRetryable() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    OBDal obDal = mock(OBDal.class);
+    stubMovement(obDal, Boolean.FALSE);
+    stubQueueStalled(obDal, false);
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+      msgMock.when(() -> OBMessageUtils.messageBD(MSG_NOT_CALCULATED_COST))
+          .thenReturn(NOT_CALCULATED_COST_TEXT);
+
+      DocumentPostingService.PostResult r = svc.post(TABLE_ID_M_MOVEMENT, MOVEMENT_RECORD_ID, conn);
+      NeoResponse resp = svc.toResponse(r, MOVEMENT_RECORD_ID);
+
+      assertEquals(List.of(MSG_NOT_CALCULATED_COST), r.messageKeys());
+      assertEquals(409, resp.getHttpStatus());
+      assertEquals("costNotCalculated", resp.getBody().getString("error"));
+      assertEquals(NOT_CALCULATED_COST_TEXT, resp.getBody().getString("message"));
+      acctStatic.verify(
+          () -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)), never());
+      verify(conn, never()).getTransactionConnection();
+    }
+  }
+
+  /** ETP-6406 — the same Goods Movement with the organisation's costing stuck: 409 stalled. */
+  @Test
+  public void testUncalculatedGoodsMovementWithStalledCostingIsNotRetryable() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    OBDal obDal = mock(OBDal.class);
+    stubMovement(obDal, Boolean.FALSE);
+    stubQueueStalled(obDal, true);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class);
+        MockedStatic<OBMessageUtils> msgMock = mockStatic(OBMessageUtils.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+
+      DocumentPostingService.PostResult r =
+          svc.post(TABLE_ID_M_MOVEMENT, MOVEMENT_RECORD_ID, mock(ConnectionProvider.class));
+
+      assertEquals(List.of("ETGO_CostCalculationStalled"), r.messageKeys());
+      assertEquals(409, svc.toResponse(r, MOVEMENT_RECORD_ID).getHttpStatus());
+      acctStatic.verify(
+          () -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)), never());
+    }
+  }
+
+  /**
+   * ETP-6406 — a Goods Movement whose cost IS calculated is not stopped: the pre-check lets it
+   * reach {@code AcctServer.get()} as before.
+   */
+  @Test
+  public void testCalculatedGoodsMovementReachesTheAccountingEngine() throws Exception {
+    DocumentPostingService svc = new DocumentPostingService();
+    OBDal obDal = mock(OBDal.class);
+    stubMovement(obDal, Boolean.TRUE);
+    ConnectionProvider conn = mock(ConnectionProvider.class);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obc = mockStatic(OBContext.class);
+        MockedStatic<AcctServer> acctStatic = mockStatic(AcctServer.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+      stubObContext(obc, "en_US");
+      acctStatic.when(() -> AcctServer.get(anyString(), anyString(), anyString(), any(ConnectionProvider.class)))
+          .thenReturn(null);
+
+      svc.post(TABLE_ID_M_MOVEMENT, MOVEMENT_RECORD_ID, conn);
+
+      acctStatic.verify(
+          () -> AcctServer.get(eq(TABLE_ID_M_MOVEMENT), anyString(), anyString(), any(ConnectionProvider.class)));
+      verify(obDal, never()).getConnection();
     }
   }
 }
