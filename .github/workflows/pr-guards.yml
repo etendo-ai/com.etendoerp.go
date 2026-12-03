@@ -22,8 +22,10 @@ on:
 permissions:
   contents: read
 
+# An `edited` run gets its own group, as in etendo_schema_forge's pr-guards.yml: a title or base edit
+# does not cancel the run of the push that opened or updated the PR.
 concurrency:
-  group: pr-guards-${{ github.event.pull_request.number }}
+  group: pr-guards-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && 'edited' || 'code' }}
   cancel-in-progress: true
 
 jobs:
