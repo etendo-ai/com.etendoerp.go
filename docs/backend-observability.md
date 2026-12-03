@@ -255,6 +255,26 @@ The denylist always wins. Do not pass secrets, raw URLs, document numbers,
 record ids, names, labels, OAuth values, authorization values, or user-entered
 free text.
 
+## Slow request log (`RequestTimingFilter`)
+
+`RequestTimingFilter` (`@WebFilter /*`) measures every request and writes one ERROR line when it
+takes longer than its threshold:
+
+```text
+Slow Etendo GO request: <METHOD> <uri[?query]> took <n> ms (threshold <t> ms)
+```
+
+- Default threshold: 10 s.
+- `POST <context>/sws/go/onboarding` (with or without a trailing `/`): 120 s (ETP-6482). It
+  provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
+  so the global threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
+  `/onboarding/first-steps`) and other methods keep the default.
+- A new long-running endpoint gets an explicit entry in the filter, with its reason here; do not
+  raise the global threshold, which would hide slow CRUD/NEO calls.
+- The line is observational: the request always continues unchanged. The log line carries the
+  threshold it was compared against. The per-step timing of onboarding is in
+  `docs/onboarding-flow.md` → *Performance observability*.
+
 ## NEO Write Timing
 
 `NeoCrudHandler` wraps write operations with `NeoTelemetryService` and emits:

@@ -42,6 +42,11 @@ import org.apache.logging.log4j.ThreadContext;
  * the full URL (with query string) so slow endpoints can be spotted without enabling
  * per-class debug logging.
  *
+ * <p>{@code POST /sws/go/onboarding} has its own, longer threshold
+ * ({@link #ONBOARDING_THRESHOLD_SECONDS}): it provisions a whole tenant synchronously and streams
+ * NDJSON with a heartbeat, so 14-30 s is its normal duration. A run beyond that threshold is still
+ * reported.
+ *
  * <p>It is purely observational: the request always proceeds down the chain unchanged
  * and the timing is taken in a {@code finally} block, so even failed requests are
  * reported. Mapped to {@code /*} so it covers every endpoint served by the webapp
@@ -62,9 +67,16 @@ public class RequestTimingFilter implements Filter {
   /**
    * Slow-request threshold, expressed in SECONDS. This is the single knob to tune: set it
    * to the number of seconds beyond which a request is considered slow. Kept above the
-   * latency of normal CRUD calls so only genuinely slow requests (e.g. onboarding) show up.
+   * latency of normal CRUD calls so only genuinely slow requests show up.
    */
   private static final long SLOW_REQUEST_THRESHOLD_SECONDS = 10L;
+
+  /**
+   * Slow-request threshold of the onboarding stream, in SECONDS (ETP-6482). Production runs take
+   * 14-30 s; this is the single knob for what counts as an abnormal one.
+   */
+  static final long ONBOARDING_THRESHOLD_SECONDS = 120L;
+  static final String ONBOARDING_STREAM_PATH = "/sws/go/onboarding";
 
   static final String REQUEST_ID_HEADER = "X-Request-Id";
   static final String MDC_KEY = "rid";
@@ -74,21 +86,28 @@ public class RequestTimingFilter implements Filter {
   private static final Pattern AMZN_ROOT = Pattern.compile("Root=([A-Za-z0-9-]{8,64})");
 
   private final long thresholdMillis;
+  private final long onboardingThresholdMillis;
 
   /** Production constructor used by the servlet container (no-arg). */
   public RequestTimingFilter() {
-    this(SLOW_REQUEST_THRESHOLD_SECONDS * 1000L);
+    this(SLOW_REQUEST_THRESHOLD_SECONDS * 1000L, ONBOARDING_THRESHOLD_SECONDS * 1000L);
   }
 
-  /** Threshold-injectable variant (package-private, milliseconds) so tests need not wait. */
+  /** One threshold for every request (package-private, milliseconds) so tests need not wait. */
   RequestTimingFilter(long thresholdMillis) {
+    this(thresholdMillis, thresholdMillis);
+  }
+
+  /** Separate onboarding threshold (package-private, milliseconds). */
+  RequestTimingFilter(long thresholdMillis, long onboardingThresholdMillis) {
     this.thresholdMillis = thresholdMillis;
+    this.onboardingThresholdMillis = onboardingThresholdMillis;
   }
 
   @Override
   public void init(FilterConfig filterConfig) throws ServletException {
-    log.info("RequestTimingFilter initialized (slow-request threshold = {} s)",
-        thresholdMillis / 1000L);
+    log.info("RequestTimingFilter initialized (slow-request threshold = {} s, onboarding = {} s)",
+        thresholdMillis / 1000L, onboardingThresholdMillis / 1000L);
   }
 
   @Override
@@ -107,10 +126,17 @@ public class RequestTimingFilter implements Filter {
       chain.doFilter(request, response);
     } finally {
       long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
-      if (elapsedMillis > thresholdMillis && request instanceof HttpServletRequest) {
+      // The request is only inspected once it is slower than the lowest threshold in force.
+      if (elapsedMillis > Math.min(thresholdMillis, onboardingThresholdMillis)
+          && request instanceof HttpServletRequest) {
         HttpServletRequest httpReq = (HttpServletRequest) request;
-        log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
-            httpReq.getMethod(), buildFullUrl(httpReq), elapsedMillis, thresholdMillis);
+        String method = httpReq.getMethod();
+        String uri = httpReq.getRequestURI();
+        long limit = thresholdMillisFor(method, uri, httpReq.getContextPath());
+        if (elapsedMillis > limit) {
+          log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
+              method, buildFullUrl(uri, httpReq.getQueryString()), elapsedMillis, limit);
+        }
       }
       // Pooled threads: never let an id leak into the next request (forwards/includes re-enter
       // the filter on the same thread, so restore rather than blindly remove).
@@ -120,6 +146,23 @@ public class RequestTimingFilter implements Filter {
         ThreadContext.put(MDC_KEY, previousId);
       }
     }
+  }
+
+  /**
+   * The slow-request threshold for this request: the onboarding one for
+   * {@code POST <context>/sws/go/onboarding} (with or without a trailing slash, as
+   * {@code EtendoGoJwtServlet} matches it), the default otherwise. Never throws: it runs in the
+   * {@code finally} of {@link #doFilter}.
+   */
+  long thresholdMillisFor(String method, String uri, String contextPath) {
+    if (uri == null || !"POST".equalsIgnoreCase(method)) {
+      return thresholdMillis;
+    }
+    String path = contextPath != null && uri.startsWith(contextPath)
+        ? uri.substring(contextPath.length()) : uri;
+    boolean onboarding = ONBOARDING_STREAM_PATH.equals(path)
+        || (ONBOARDING_STREAM_PATH + "/").equals(path);
+    return onboarding ? onboardingThresholdMillis : thresholdMillis;
   }
 
   /** The front's id if well-formed, else the ALB trace root, else a new UUID. */
@@ -143,9 +186,7 @@ public class RequestTimingFilter implements Filter {
     // no-op
   }
 
-  private static String buildFullUrl(HttpServletRequest httpReq) {
-    String uri = httpReq.getRequestURI();
-    String query = httpReq.getQueryString();
+  private static String buildFullUrl(String uri, String query) {
     return query == null ? uri : uri + "?" + query;
   }
 }
