@@ -55,8 +55,14 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  *       {@code EM_Etar_Automaticprocess = 'Y'} — «settled by the automated-remittance module» —
  *       which is what Classic and the SPA read to offer the returns and hide «Reactivar». All or
  *       nothing: any failure rolls everything back, 422.</li>
+ *   <li>{@value #ACTION_MARK_PENDING_SEND} (write): «Volver a pendiente de envío»,
+ *       {@code SB -> PR}.
+ *       The undo of {@value #ACTION_MARK_SENT}: only the status changes back, since
+ *       {@code markSent} writes nothing else. Written from GO ({@link #markBackToProcessed}),
+ *       mirroring {@link RemittanceStatusUtil#markSentToBank}; REM's {@code refresh} keeps
+ *       {@code SB} on purpose, so it cannot be used for this.</li>
  * </ul>
- * Both are POST only and sit behind {@code sepa-remittances} like the rest of the header.
+ * All three are POST only and sit behind {@code sepa-remittances} like the rest of the header.
  */
 final class RemittanceStatusAction {
 
@@ -64,25 +70,29 @@ final class RemittanceStatusAction {
 
   static final String ACTION_MARK_SENT = "markSent";
   static final String ACTION_MARK_COLLECTED = "markCollected";
+  static final String ACTION_MARK_PENDING_SEND = "markPendingSend";
 
   static final String MSG_SENT_NOT_ALLOWED = "ETGO_RemittanceMarkSentNotAllowed";
   static final String MSG_COLLECTED_NOT_ALLOWED = "ETGO_RemittanceMarkCollectedNotAllowed";
   static final String MSG_COLLECTED_FAILED = "ETGO_RemittanceMarkCollectedFailed";
+  static final String MSG_PENDING_SEND_NOT_ALLOWED = "ETGO_RemittanceMarkPendingSendNotAllowed";
 
   private static final int SC_UNPROCESSABLE = NeoActionContract.SC_UNPROCESSABLE;
   private static final String POST = "POST";
   private static final String KEY_STATUS = "status";
+  /** Id description shared by the three action contracts: the record id is the remittance. */
+  private static final String ID_DESCRIPTION = "the id of the remittance";
 
   private RemittanceStatusAction() {
   }
 
-  /** Declares the two actions on the remittance header. */
+  /** Declares the three actions on the remittance header. */
   static void addContracts(Map<String, NeoActionContract> contracts) {
     contracts.put(ACTION_MARK_SENT, NeoActionContract.write(ACTION_MARK_SENT,
         "Marks a confirmed remittance as sent to the bank (status PR to SB). Informational only: "
             + "nothing is settled, no payment or accounting row changes. Refused unless the "
             + "remittance is confirmed and still PR. Takes no parameters. Returns status.")
-        .withIdDescription("the id of the remittance"));
+        .withIdDescription(ID_DESCRIPTION));
     contracts.put(ACTION_MARK_COLLECTED, NeoActionContract.write(ACTION_MARK_COLLECTED,
         "Marks a confirmed remittance as collected (a payment remittance: paid): settles every "
             + "payment of it on the remittance due date, with the remittance module's own "
@@ -90,12 +100,19 @@ final class RemittanceStatusAction {
             + "Allowed from PR or SB; the status becomes CT (PT for a payment remittance) and the "
             + "remittance can no longer be reactivated, but its lines can be returned. Takes no "
             + "parameters. Returns status and settledOn (the due date, yyyy-MM-dd).")
-        .withIdDescription("the id of the remittance"));
+        .withIdDescription(ID_DESCRIPTION));
+    contracts.put(ACTION_MARK_PENDING_SEND, NeoActionContract.write(ACTION_MARK_PENDING_SEND,
+        "Moves a remittance sent to the bank back to pending send (status SB to PR), the undo of "
+            + "markSent. Informational only: nothing is settled, no payment or accounting row "
+            + "changes. Refused unless the remittance is confirmed and SB. Takes no parameters. "
+            + "Returns status.")
+        .withIdDescription(ID_DESCRIPTION));
   }
 
   /** @return whether {@code action} is one of this class's actions */
   static boolean serves(String action) {
-    return ACTION_MARK_SENT.equals(action) || ACTION_MARK_COLLECTED.equals(action);
+    return ACTION_MARK_SENT.equals(action) || ACTION_MARK_COLLECTED.equals(action)
+        || ACTION_MARK_PENDING_SEND.equals(action);
   }
 
   /**
@@ -145,7 +162,11 @@ final class RemittanceStatusAction {
       // Row lock BEFORE the state check: two concurrent «Cobrada» (or «Enviada» racing
       // «Cobrada») would otherwise both see PR/SB and settle every payment twice.
       handler.lockRemittance(remittance);
-      return ACTION_MARK_SENT.equals(action) ? markSent(remittance) : markCollected(remittance);
+      if (ACTION_MARK_SENT.equals(action)) {
+        return markSent(remittance);
+      }
+      return ACTION_MARK_PENDING_SEND.equals(action) ? markPendingSend(remittance)
+          : markCollected(remittance);
     } catch (Exception e) {
       log.error("remittance action {} failed on {}", action, context.getRecordId(), e);
       NeoErrorResponses.rollbackUnlessBatchOwned();
@@ -172,6 +193,25 @@ final class RemittanceStatusAction {
       return NeoMessageText.error(SC_UNPROCESSABLE, MSG_SENT_NOT_ALLOWED);
     }
     return NeoResponse.ok(new JSONObject().put(KEY_STATUS, RemittanceStatusUtil.SENT_TO_BANK));
+  }
+
+  /**
+   * «Volver a pendiente de envío»: {@code SB -> PR}. The status is refreshed first, so a remittance
+   * that is no longer only sent (a settlement or a return moved it on) is refused.
+   *
+   * @param remittance a remittance of the tenant, already row-locked by the caller
+   * @return {@code {status}}, or 422
+   * @throws JSONException when the answer body cannot be built
+   */
+  static NeoResponse markPendingSend(Remittance remittance) throws JSONException {
+    if (!Boolean.TRUE.equals(remittance.isProcessed())) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, MSG_PENDING_SEND_NOT_ALLOWED);
+    }
+    refresh(remittance);
+    if (!markBackToProcessed(remittance)) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, MSG_PENDING_SEND_NOT_ALLOWED);
+    }
+    return NeoResponse.ok(new JSONObject().put(KEY_STATUS, RemittanceStatusUtil.PROCESSED));
   }
 
   /**
@@ -241,6 +281,25 @@ final class RemittanceStatusAction {
   /** Seam over {@link RemittanceStatusUtil#markSentToBank}. */
   static boolean markSentToBank(Remittance remittance) {
     return RemittanceStatusUtil.markSentToBank(remittance);
+  }
+
+  /**
+   * Seam: writes {@code PR} back on a remittance in {@code SB}, the mirror of
+   * {@link RemittanceStatusUtil#markSentToBank}. Purely informational: only the status changes.
+   *
+   * @param remittance the remittance; {@code null} is a no-op
+   * @return {@code true} when the status was written, {@code false} when it is not {@code SB}
+   */
+  static boolean markBackToProcessed(Remittance remittance) {
+    if (remittance == null || !RemittanceStatusUtil.SENT_TO_BANK.equals(
+        remittance.get(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS))) {
+      return false;
+    }
+    remittance.set(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS,
+        RemittanceStatusUtil.PROCESSED);
+    OBDal.getInstance().save(remittance);
+    OBDal.getInstance().flush();
+    return true;
   }
 
   /** Seam over {@link RemittanceProcessHookImpl#settleOnDueDate}. */

@@ -953,7 +953,6 @@
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <ISPUT><![CDATA[N]]></ISPUT>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <ISPATCH><![CDATA[N]]></ISPATCH>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <ISDELETE><![CDATA[N]]></ISDELETE>
-<!--296EE5752DA54E7880FECB13F5C7B40D-->  <JAVA_QUALIFIER><![CDATA[productStockWarehouseHandler]]></JAVA_QUALIFIER>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <SEQNO><![CDATA[170]]></SEQNO>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <AGENT_PROMPT><![CDATA[Stock per product, warehouse and storage bin. Lots, serial numbers and expiry dates are not handled in Etendo GO, so a row says nothing about them and no product is lot-tracked here.]]></AGENT_PROMPT>
 <!--296EE5752DA54E7880FECB13F5C7B40D-->  <MCP_CONFIG><![CDATA[{"parent":{"field":"product","reason":"M_Storage_Detail's only isparent column is M_RefInventory_ID, which points at the referenced inventory, not at the M_Product parent tab. Auto-resolution would have picked the wrong column."}}]]></MCP_CONFIG>
@@ -4229,7 +4228,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--BE9B1D0B1492472989E127757A10A60D-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--BE9B1D0B1492472989E127757A10A60D-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--BE9B1D0B1492472989E127757A10A60D-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--BE9B1D0B1492472989E127757A10A60D-->  <JAVA_QUALIFIER><![CDATA[productCostingHandler]]></JAVA_QUALIFIER>
 <!--BE9B1D0B1492472989E127757A10A60D-->  <SEQNO><![CDATA[70]]></SEQNO>
 <!--BE9B1D0B1492472989E127757A10A60D--></ETGO_SF_ENTITY>
 
@@ -5314,7 +5312,6 @@ Bank connection (PSD2): to import a connected account's new bank movements use `
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <ISPUT><![CDATA[Y]]></ISPUT>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <ISPATCH><![CDATA[Y]]></ISPATCH>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <ISDELETE><![CDATA[Y]]></ISDELETE>
-<!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <JAVA_QUALIFIER><![CDATA[year-close]]></JAVA_QUALIFIER>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <SEQNO><![CDATA[20]]></SEQNO>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <AGENT_PROMPT><![CDATA[To know whether a date falls in an open period, do not walk the calendar: call etendo_list on spec 'open-close-period-control', entity 'periodControl', with filters {startingDate:{lte:<date>}, endingDate:{gte:<date>}}; its status says whether the period is open (O). The fiscal-year start (a January-December, April-March, July-June or October-September year) cannot be changed through this API, and creating or deleting years does not change it: tell the user the account owner chooses it in the app, in Primeros pasos > 'Revisar calendario contable' > Modificar, only while no period has been opened and nothing has been posted; a later year takes its start when its periods are created in the Calendario window (Crear períodos).]]></AGENT_PROMPT>
 <!--E868F4B584D14B1BBB4EC4DAFA1D5E67-->  <MCP_CONFIG><![CDATA[{"parent":{"allParents":true,"reason":"Agents list the fiscal years to check a date or a year-close, and the calendar entity is excluded, so there is no parent id to pass; allParents keeps them to years of fiscal calendars."}}]]></MCP_CONFIG>

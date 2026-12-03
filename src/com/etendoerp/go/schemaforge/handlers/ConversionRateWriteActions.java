@@ -26,6 +26,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.model.common.currency.ConversionRate;
 import org.openbravo.model.common.currency.Currency;
 
+import com.etendoerp.go.schemaforge.CurrencyConversionKpiTelemetry;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.handlers.ConversionRateRules.Range;
@@ -68,11 +69,11 @@ final class ConversionRateWriteActions {
 
   private static final String CREATE_PARAMS_NOTE = " Parameters: toCurrency (C_Currency id or ISO"
       + " code), multipleRateBy (units of toCurrency per 1 unit of the organization currency, > 0),"
-      + " optional validFromDate (yyyy-MM-ddTHH:mm[:ss] server-local; default: now; never later"
-      + " than now). The server writes the rate AND its inverse and closes the range in force one"
-      + " minute before validFromDate, in one transaction. Answers the new rate"
-      + " (organization currency -> toCurrency). Run previewManualRate with the same parameters"
-      + " to see the effect first.";
+      + " optional validFromDate (yyyy-MM-ddTHH:mm[:ss], wall clock of the server's time zone"
+      + " returned by serverClock; default: now; never later than now). The server writes the"
+      + " rate AND its inverse and closes the range in force one minute before validFromDate,"
+      + " in one transaction. Answers the new rate (organization currency -> toCurrency). Run"
+      + " previewManualRate with the same parameters to see the effect first.";
 
   private ConversionRateWriteActions() {
   }
@@ -119,8 +120,9 @@ final class ConversionRateWriteActions {
             "Units of the destination currency per 1 unit of the organization currency;"
                 + " greater than zero."),
         Param.optional(ConversionRateWrites.F_VALID_FROM, NeoActionContract.TYPE_STRING,
-            "Start of the rate, server-local yyyy-MM-ddTHH:mm[:ss]; default: the current"
-                + " minute (serverClock). Never later than now.") };
+            "Start of the rate, yyyy-MM-ddTHH:mm[:ss] wall clock of the server's time zone"
+                + " (timeZone of serverClock); default: the current minute (now of serverClock)."
+                + " Never later than now.") };
   }
 
   /** Whether {@code name} is one of these actions. */
@@ -148,7 +150,19 @@ final class ConversionRateWriteActions {
         : CreateMode.NEW_RATE;
     ConversionRate forward = writes.applyCreate(writes.planCreate(writes.parseCreate(params,
         mode)));
-    return ConversionRateActions.wrap(ConversionRateResponses.recordJson(forward, store));
+    NeoResponse created = ConversionRateActions.wrap(ConversionRateResponses.recordJson(forward,
+        store));
+    if (mode == CreateMode.NEW_CURRENCY) {
+      // ETP-6365 KPI: once per successful "Nueva divisa"; never for a new rate of a known one.
+      CurrencyConversionKpiTelemetry.manualCurrencyCreated(clientIdOf(forward, store),
+          forward.getToCurrency() != null ? forward.getToCurrency().getISOCode() : null);
+    }
+    return created;
+  }
+
+  /** The tenant the rate was written for, else the request's client. */
+  private static String clientIdOf(ConversionRate forward, ConversionRateStore store) {
+    return forward.getClient() != null ? forward.getClient().getId() : store.currentClientId();
   }
 
   private static NeoResponse updateRate(String recordId, JSONObject params,

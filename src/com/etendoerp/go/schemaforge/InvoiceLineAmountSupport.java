@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.IntSupplier;
 
@@ -161,7 +162,11 @@ final class InvoiceLineAmountSupport {
   static final List<String> AMOUNT_OUTPUTS = Arrays.asList(FIELD_LINE_NET_AMOUNT,
       FIELD_GROSS_AMOUNT);
 
-  private InvoiceLineAmountSupport() {
+  /** Every amount derived on an update; a 0 of one in the body is the callout re-fire's. */
+  private static final List<String> DERIVED_AMOUNTS = Arrays.asList(FIELD_LINE_NET_AMOUNT,
+      FIELD_GROSS_AMOUNT, FIELD_TAXABLE_AMOUNT);
+
+    private InvoiceLineAmountSupport() {
   }
 
   /**
@@ -176,6 +181,7 @@ final class InvoiceLineAmountSupport {
     }
     deriveAmountsOnCreate(ctx);
     deriveAmountsOnUpdate(ctx);
+    completeAmountInputsOnUpdate(ctx);
     return null;
   }
 
@@ -210,20 +216,117 @@ final class InvoiceLineAmountSupport {
       if (StringUtils.isBlank(productId) || StringUtils.isBlank(invoiceId)) {
         return;
       }
-      Product product = OBDal.getInstance().get(Product.class, productId);
-      Invoice invoice = OBDal.getInstance().get(Invoice.class, invoiceId);
-      if (product == null || invoice == null || invoice.getInvoiceDate() == null
-          || invoice.getPriceList() == null
-          || Boolean.TRUE.equals(invoice.getPriceList().isPriceIncludesTax())) {
-        return;
-      }
-      ProductPrice catalog = FinancialUtils.getProductPrice(product, invoice.getInvoiceDate(),
-          Boolean.TRUE.equals(invoice.isSalesTransaction()), invoice.getPriceList(), false);
+      ProductPrice catalog = catalogPrice(OBDal.getInstance().get(Product.class, productId),
+          OBDal.getInstance().get(Invoice.class, invoiceId));
       LinePriceListSupport.applyCatalogPrice(body, catalog, FIELD_UNIT_PRICE, FIELD_LIST_PRICE);
     } catch (Exception e) {
       log.warn("[INVOICE-LINE-PRICE] Could not price the line on {} {}: {}", ctx.getSpecName(),
           ctx.getEntityName(), e.getMessage());
     }
+  }
+
+  /**
+   * ETP-6107: an update that points the line at another product takes that product's price in the
+   * invoice's price list, as {@link #setPriceFromPriceListOnCreate} does for a new line. The invoice
+   * line's product selector carries no prices, so the product callout the update re-fires
+   * ({@code NeoUpdateCalloutRefire}) answers 0 and the line was priced at 0. A price the caller sent
+   * is kept as the net and the list price still follows the new product, as in the form when the
+   * user picks a product and then types the price. Total: never throws.
+   *
+   * @param ctx the pre-hook context; its request body is mutated in place
+   */
+  static void setPriceFromPriceListOnProductChange(NeoContext ctx) {
+    if (!isCrudUpdate(ctx) || StringUtils.isBlank(ctx.getRecordId())) {
+      return;
+    }
+    JSONObject body = ctx.getRequestBody();
+    try {
+      String productId = body.optString(FIELD_PRODUCT, null);
+      if (StringUtils.isBlank(productId)) {
+        return;
+      }
+      InvoiceLine line = OBDal.getInstance().get(InvoiceLine.class, ctx.getRecordId());
+      if (line != null && changesProduct(body, line)) {
+        priceForNewProduct(body, productId, line);
+      }
+    } catch (Exception e) {
+      log.warn("[INVOICE-LINE-PRICE] Could not re-price the line on {} {}: {}",
+          ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
+    }
+  }
+
+  /** Whether {@code body} points the stored line at another product. */
+  private static boolean changesProduct(JSONObject body, InvoiceLine line) {
+    String productId = body.optString(FIELD_PRODUCT, null);
+    return StringUtils.isNotBlank(productId)
+        && (line.getProduct() == null || !productId.equals(line.getProduct().getId()));
+  }
+
+  private static boolean isCrudUpdate(NeoContext ctx) {
+    return ctx != null && NeoEndpointType.CRUD.equals(ctx.getEndpointType())
+        && (METHOD_PATCH.equals(ctx.getHttpMethod()) || METHOD_PUT.equals(ctx.getHttpMethod()))
+        && ctx.getRequestBody() != null;
+  }
+
+  /** {@link #setPriceFromPriceListOnProductChange} once the line is known to change product. */
+  private static void priceForNewProduct(JSONObject body, String productId, InvoiceLine line)
+      throws JSONException {
+    // A sent list price, or the catalog one, is undiscounted unless a discount is sent: the
+    // stored discount was the previous product's.
+    if (LinePriceListSupport.applyClientListPrice(body, FIELD_UNIT_PRICE, FIELD_LIST_PRICE,
+        FIELD_DISCOUNT)) {
+      undiscountedUnlessSent(body);
+      return;
+    }
+    ProductPrice catalog = catalogPrice(OBDal.getInstance().get(Product.class, productId),
+        line.getInvoice());
+    if (LinePriceListSupport.applyCatalogPrice(body, catalog, FIELD_UNIT_PRICE,
+        FIELD_LIST_PRICE)) {
+      undiscountedUnlessSent(body);
+      return;
+    }
+    if (catalog != null && catalog.getListPrice() != null
+        && catalog.getListPrice().signum() > 0
+        && LineAmountSupport.isZero(body.opt(FIELD_LIST_PRICE))) {
+      body.put(FIELD_LIST_PRICE, catalog.getListPrice());
+      discountAgainstNewList(body, catalog.getListPrice());
+    }
+  }
+
+  private static void undiscountedUnlessSent(JSONObject body) throws JSONException {
+    if (!body.has(FIELD_DISCOUNT)) {
+      body.put(FIELD_DISCOUNT, BigDecimal.ZERO);
+    }
+  }
+
+  /**
+   * The discount of a net price sent with a new product, as on an order: the gap to the new list
+   * price, or none when the price is at or above it. A sent discount is kept.
+   */
+  private static void discountAgainstNewList(JSONObject body, BigDecimal list)
+      throws JSONException {
+    BigDecimal unit = LineAmountSupport.decimal(body.opt(FIELD_UNIT_PRICE));
+    if (body.has(FIELD_DISCOUNT) || unit == null || unit.signum() < 0) {
+      return;
+    }
+    body.put(FIELD_DISCOUNT, unit.compareTo(list) < 0
+        ? list.subtract(unit).multiply(HUNDRED).divide(list, 2, RoundingMode.HALF_UP)
+        : BigDecimal.ZERO);
+  }
+
+  /**
+   * The product's entry in the invoice's price list at the invoice date, or {@code null} when the
+   * product or invoice is missing, the invoice has no price list or its list includes tax
+   * (deriving the net side is the callout's job).
+   */
+  private static ProductPrice catalogPrice(Product product, Invoice invoice) {
+    if (product == null || invoice == null || invoice.getInvoiceDate() == null
+        || invoice.getPriceList() == null
+        || Boolean.TRUE.equals(invoice.getPriceList().isPriceIncludesTax())) {
+      return null;
+    }
+    return FinancialUtils.getProductPrice(product, invoice.getInvoiceDate(),
+        Boolean.TRUE.equals(invoice.isSalesTransaction()), invoice.getPriceList(), false);
   }
 
   /**
@@ -343,29 +446,39 @@ final class InvoiceLineAmountSupport {
    * whose quantity was patched from 10 to 20 kept the amount of 10 and the header total stayed
    * where it was (ETP-5710).
    *
-   * <p>An amount the patch carries is the caller's and is kept. A patch with none of the inputs, a
-   * line that cannot be read or a request that is not a CRUD update is left untouched. Total:
-   * never throws.
+   * <p>An amount the patch carries is the caller's and is kept, unless it is 0: on MCP the callout
+   * re-fire runs before this pre-hook, and the product callout's chained {@code SL_Invoice_Amt}
+   * publishes a net and tax base of 0 (the selector carries no price), which stored a product
+   * change at net 0 (ETP-6477). As on order lines ({@code dropZeroGrossOnUpdate}, ETP-6107), a 0
+   * amount on an update is server-derived and is derived again. The tax base is not an amount the
+   * caller chooses: it always follows the net stored (ETP-6481), as REST does.
+   *
+   * <p>A patch with none of the inputs, a line that cannot be read or a request that is not a CRUD
+   * update is left untouched. Total: never throws.
    *
    * @param ctx the pre-hook context; its request body is mutated in place
    */
   static void deriveAmountsOnUpdate(NeoContext ctx) {
-    if (ctx == null || !NeoEndpointType.CRUD.equals(ctx.getEndpointType())
-        || !(METHOD_PATCH.equals(ctx.getHttpMethod()) || METHOD_PUT.equals(ctx.getHttpMethod()))
-        || StringUtils.isBlank(ctx.getRecordId())) {
+    if (!isCrudUpdate(ctx) || StringUtils.isBlank(ctx.getRecordId())) {
       return;
     }
     JSONObject body = ctx.getRequestBody();
-    if (body == null || AMOUNT_TRIGGERS.stream().noneMatch(body::has)) {
+    if (AMOUNT_TRIGGERS.stream().noneMatch(body::has)) {
       return;
     }
     try {
-      JSONObject state = storedInputs(ctx.getRecordId());
-      if (state == null) {
+      InvoiceLine line = OBDal.getInstance().get(InvoiceLine.class, ctx.getRecordId());
+      if (line == null) {
         return;
       }
+      JSONObject state = storedInputs(line);
       IntSupplier scale = NeoCurrencyPrecision.forWrite(ctx.getAdTab(), body, ctx.getRecordId());
       JSONObject sent = new JSONObject(body.toString());
+      for (String amount : DERIVED_AMOUNTS) {
+        if (sent.has(amount) && LineAmountSupport.isZero(sent.opt(amount))) {
+          sent.remove(amount);
+        }
+      }
       BigDecimal storedUnit = LineAmountSupport.decimal(state.opt(FIELD_UNIT_PRICE));
       overlay(state, body);
       alignListPriceWithPrice(body, state, false, storedUnit);
@@ -380,11 +493,64 @@ final class InvoiceLineAmountSupport {
           body.put(out, value.setScale(scale.getAsInt(), RoundingMode.HALF_UP));
         }
       }
-      if (!sent.has(FIELD_TAXABLE_AMOUNT)) {
-        writeTaxableAmount(body, netToStore(body, derived), scale);
-      }
+      writeTaxableAmount(body, netToStore(body, derived), scale);
     } catch (Exception | LinkageError e) {
       log.warn("[INVOICE-LINE-AMOUNTS] Could not recalculate the line {} on {} {}: {}",
+          ctx.getRecordId(), ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
+    }
+  }
+
+  /**
+   * Carries into an update's body the stored amount inputs it lacks — quantity, price, gross price
+   * and tax — so the derivation that runs after the pre-hook sees the line it saves (ETP-6477, the
+   * invoice-line counterpart of {@code OrderLineDiscountSupport.completeAmountInputsOnUpdate}).
+   * Runs after {@link #deriveAmountsOnUpdate}, whose price is the body's and is kept.
+   *
+   * <p>On REST {@code filterWriteRequest} drops the amounts {@link #deriveAmountsOnUpdate} wrote,
+   * and {@code NeoCommercialLinePolicy#injectCommercialAmounts} derives them again over the body:
+   * {@code {invoicedQuantity: 3}} on 2 × 0.83 had no price there and stored net 0 with the old
+   * gross; a new price, discount or tax had no quantity and left both amounts as they were.
+   * Writing the stored values back changes nothing in the line, and the callout re-fire ignores a
+   * value equal to the stored one.
+   *
+   * <p>On a product change only the quantity is carried: the stored price and tax are the previous
+   * product's, and the re-fire brings the new tax (as {@code StoredLine.carryQuantityInto},
+   * ETP-6107), even when the patch carries no amount input. A price in the body makes the stored
+   * gross price stale, so it is not carried then. Any other patch, a line that cannot be read or a
+   * request that is not a CRUD update is left untouched. Total: never throws.
+   *
+   * @param ctx the pre-hook context; its request body is mutated in place
+   */
+  static void completeAmountInputsOnUpdate(NeoContext ctx) {
+    if (!isCrudUpdate(ctx) || StringUtils.isBlank(ctx.getRecordId())) {
+      return;
+    }
+    JSONObject body = ctx.getRequestBody();
+    boolean changesInput = AMOUNT_TRIGGERS.stream().anyMatch(body::has);
+    if (!changesInput && !body.has(FIELD_PRODUCT)) {
+      return;
+    }
+    try {
+      InvoiceLine line = OBDal.getInstance().get(InvoiceLine.class, ctx.getRecordId());
+      if (line == null) {
+        return;
+      }
+      boolean changesProduct = changesProduct(body, line);
+      if (!changesProduct && !changesInput) {
+        return;
+      }
+      JSONObject stored = storedInputs(line);
+      List<String> inputs = changesProduct ? Collections.singletonList(FIELD_INVOICED_QTY)
+          : AMOUNT_INPUTS;
+      boolean hasUnitPrice = body.has(FIELD_UNIT_PRICE);
+      for (String input : inputs) {
+        boolean staleGrossPrice = hasUnitPrice && FIELD_GROSS_UNIT_PRICE.equals(input);
+        if (!staleGrossPrice && !body.has(input) && stored.has(input)) {
+          body.put(input, stored.get(input));
+        }
+      }
+    } catch (Exception e) {
+      log.warn("[INVOICE-LINE-AMOUNTS] Could not complete the amount inputs of {} on {} {}: {}",
           ctx.getRecordId(), ctx.getSpecName(), ctx.getEntityName(), e.getMessage());
     }
   }
@@ -623,6 +789,31 @@ final class InvoiceLineAmountSupport {
   }
 
   /**
+   * Sets {@code taxableAmount} to the {@code lineNetAmount} of the body about to be saved, from
+   * {@link NeoHandler#completeFilteredWrite} (ETP-6481). The value {@link #deriveAmountsOnWrite}
+   * wrote does not survive the REST field filter: an update drops every read-only field, and a
+   * create on {@code sales-invoice} drops {@code taxableAmount}, which that spec does not include.
+   * The line then kept its previous tax base, or the one the callouts left (0 with an explicit tax).
+   * The tax base follows the net that is saved, never a {@code taxableAmount} the caller sent: on
+   * update that net is server-derived, on create it may be the caller's, as the class rule allows.
+   * A body without a net (a patch that changes no amount) is left alone. Never throws.
+   *
+   * @param body the body about to be saved; mutated in place
+   */
+  static void taxableAmountFollowsNet(JSONObject body) {
+    BigDecimal net = body == null ? null : LineAmountSupport.decimal(body.opt(FIELD_LINE_NET_AMOUNT));
+    if (net == null) {
+      return;
+    }
+    try {
+      body.put(FIELD_TAXABLE_AMOUNT, net);
+    } catch (JSONException e) {
+      log.warn("[INVOICE-LINE-AMOUNTS] Could not align the tax base with the net: {}",
+          e.getMessage());
+    }
+  }
+
+  /**
    * The policy leaves {@code grossAmount} indeterminate when the net is 0 (it cannot tell a missing
    * price from a free line), so a line whose net derived to exactly 0 — a 100 % discount, a free
    * line, a quantity edited to 0 — would keep its previous gross. A net of 0 with no explicit gross
@@ -699,14 +890,9 @@ final class InvoiceLineAmountSupport {
 
   /**
    * The stored line's inputs, in the shape of a body (DAL property names, a foreign key as its id).
-   *
-   * @return the inputs, or {@code null} when the line cannot be read
+   * A new object on each call: the recalculation overlays the patch on it.
    */
-  private static JSONObject storedInputs(String lineId) throws JSONException {
-    InvoiceLine line = OBDal.getInstance().get(InvoiceLine.class, lineId);
-    if (line == null) {
-      return null;
-    }
+  private static JSONObject storedInputs(InvoiceLine line) throws JSONException {
     JSONObject state = new JSONObject();
     putIfPresent(state, FIELD_INVOICED_QTY, line.getInvoicedQuantity());
     putIfPresent(state, FIELD_UNIT_PRICE, line.getUnitPrice());

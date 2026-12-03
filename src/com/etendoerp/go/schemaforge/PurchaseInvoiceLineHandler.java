@@ -129,7 +129,14 @@ public class PurchaseInvoiceLineHandler extends InvoiceLineHandler {
     }
     // Before the amounts: a line sent without a price takes the price list's (ETP-5881).
     InvoiceLineAmountSupport.setPriceFromPriceListOnCreate(context);
+    InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(context);
     return InvoiceLineAmountSupport.deriveAmountsOnWrite(context);
+  }
+
+  /** Keeps the tax base equal to the final net on REST and batch writes (ETP-6481). */
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(body);
   }
 
   private NeoResponse defaultTax(NeoContext context) {

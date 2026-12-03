@@ -3,12 +3,15 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=financiero [-Pkind=mock|integration|all]
 
-# --- con mocks (128)
+# --- con mocks (137)
 com.etendoerp.go.schemaforge.AccountTargetedFlagTest
 com.etendoerp.go.schemaforge.AddPaymentServiceTest
 com.etendoerp.go.schemaforge.AutoMatchSupportRuleDimensionsTest
 com.etendoerp.go.schemaforge.AutoMatchSupportTest
+com.etendoerp.go.schemaforge.BankBounceAiQuestionsTest
+com.etendoerp.go.schemaforge.BankBounceAiTest
 com.etendoerp.go.schemaforge.BankBounceDetectorTest
+com.etendoerp.go.schemaforge.BankBounceDiscardedPairsTest
 com.etendoerp.go.schemaforge.BankBounceKpiTelemetryIdentityTest
 com.etendoerp.go.schemaforge.BankBounceLineTextTest
 com.etendoerp.go.schemaforge.BankBouncePairServiceTest
@@ -28,6 +31,7 @@ com.etendoerp.go.schemaforge.BankStatementsSupportTest
 com.etendoerp.go.schemaforge.CandidatesSupportTest
 com.etendoerp.go.schemaforge.CashCloseHandlerTest
 com.etendoerp.go.schemaforge.ConversionRateDocumentSyncTest
+com.etendoerp.go.schemaforge.CurrencyConversionKpiTelemetryTest
 com.etendoerp.go.schemaforge.CurrencyOptionsHandlerTest
 com.etendoerp.go.schemaforge.DocumentCurrencyRateTest
 com.etendoerp.go.schemaforge.DocumentRateMessagesTest
@@ -83,6 +87,7 @@ com.etendoerp.go.schemaforge.PisPaymentBridgeReturnUrlTest
 com.etendoerp.go.schemaforge.PisPaymentServiceTest
 com.etendoerp.go.schemaforge.PisPaymentStatusGatesTest
 com.etendoerp.go.schemaforge.PisRejectedPaymentHandlerTest
+com.etendoerp.go.schemaforge.PisReturnCallbackServletFallbackBodyTest
 com.etendoerp.go.schemaforge.ReconciledPaymentReactivationTest
 com.etendoerp.go.schemaforge.ReconciliationAgentActionsTest
 com.etendoerp.go.schemaforge.ReconciliationConversionSupportTest
@@ -110,6 +115,7 @@ com.etendoerp.go.schemaforge.RemittanceFileTelemetryTest
 com.etendoerp.go.schemaforge.RemittanceHeaderHandlerTest
 com.etendoerp.go.schemaforge.RemittanceIbanTest
 com.etendoerp.go.schemaforge.RemittanceLineAmountTest
+com.etendoerp.go.schemaforge.RemittanceLineRefreshTest
 com.etendoerp.go.schemaforge.RemittanceLinesHandlerTest
 com.etendoerp.go.schemaforge.RemittanceMethodLinkObserverTest
 com.etendoerp.go.schemaforge.RemittanceNameSuggestionTest
@@ -125,6 +131,7 @@ com.etendoerp.go.schemaforge.SepaCreditorIdTest
 com.etendoerp.go.schemaforge.SepaRemittancesFlagTest
 com.etendoerp.go.schemaforge.StatementLineFilterTest
 com.etendoerp.go.schemaforge.TransactionTypeHandlerTest
+com.etendoerp.go.schemaforge.handlers.ConversionRateActionsTest
 com.etendoerp.go.schemaforge.handlers.ConversionRateHandlerTest
 com.etendoerp.go.schemaforge.handlers.ConversionRateWritesTest
 com.etendoerp.go.schemaforge.handlers.DocumentActionHandlerTest

@@ -192,7 +192,7 @@ public final class NeoErrorClassifier {
     String message;
     switch (c.code()) {
       case CODE_BUSINESS_RULE:
-        message = translatedOrGeneric(c.rawMessage(), MSG_BUSINESS_RULE);
+        message = translatedOrGeneric(c.rawMessage(), keyedCatalogTextOrGeneric(c));
         break;
       case CODE_INVALID_VALUE:
         message = translatedOrGeneric(c.rawMessage(), MSG_INVALID_VALUE);
@@ -224,6 +224,29 @@ public final class NeoErrorClassifier {
         break;
     }
     return NeoErrorSanitizer.stripRowDump(NeoErrorSanitizer.redactObjectReferences(message));
+  }
+
+  /**
+   * The generic fallback of a business rule, unless the refusal is exactly one message key that
+   * the module's versioned catalog words: a GO-authored key with no {@code AD_MESSAGE} row
+   * ({@link MessageKeyedException} with a catalog-only key, e.g.
+   * {@code ETGO_RecordRemovedOnSave}, ETP-6247) cannot be translated from the database, and
+   * without this would always show the generic sentence. Reads only the catalog, never the
+   * database, so it is safe on a session a failed write left unusable. A catalog pattern with
+   * placeholders is not used: the classification has no arguments to fill them.
+   *
+   * @param c the business-rule classification
+   * @return the catalog text in the request language, or {@link #MSG_BUSINESS_RULE}
+   */
+  private static String keyedCatalogTextOrGeneric(Classification c) {
+    List<String> keys = c.messageKeys();
+    if (keys.size() != 1 || !("@" + keys.get(0) + "@").equals(c.rawMessage())) {
+      return MSG_BUSINESS_RULE;
+    }
+    String text = NeoMessageText.catalogText(keys.get(0));
+    // A pattern with placeholders needs arguments the classification does not carry: formatted
+    // without them it would show a literal {0}, so the generic sentence is the safer answer.
+    return text != null && !text.isBlank() && text.indexOf('{') < 0 ? text : MSG_BUSINESS_RULE;
   }
 
   private static Classification classifySqlState(SQLException sql, boolean delete) {

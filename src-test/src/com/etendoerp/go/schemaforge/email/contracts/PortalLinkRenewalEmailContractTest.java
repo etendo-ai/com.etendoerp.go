@@ -50,6 +50,7 @@ import com.etendoerp.go.portal.PortalDocumentKind;
 import com.etendoerp.go.portal.PortalLink;
 import com.etendoerp.go.portal.PortalLinkService;
 import com.etendoerp.go.portal.PortalLogoReference;
+import com.etendoerp.go.portal.PortalRenewalRecipients;
 import com.etendoerp.go.schemaforge.email.EmailAuthorizationResult;
 import com.etendoerp.go.schemaforge.email.EmailContractCommand;
 import com.etendoerp.go.schemaforge.email.EmailContractCommandSupport;
@@ -58,6 +59,7 @@ import com.etendoerp.go.schemaforge.email.EmailProviderRequest;
 import com.etendoerp.go.schemaforge.email.EmailRecipientResolution;
 import com.etendoerp.go.schemaforge.email.EmailRecipientSet;
 import com.etendoerp.go.schemaforge.email.EmailSendContext;
+import com.etendoerp.go.schemaforge.email.render.EmailFooter;
 
 /**
  * Unit tests for {@link PortalLinkRenewalEmailContract}, the email that carries a renewed customer
@@ -151,13 +153,25 @@ public class PortalLinkRenewalEmailContractTest {
     assertNull(contract().getSpecName(context(NEW_ID)));
   }
 
+  /**
+   * The email goes to the expired link's recipients that are still the customer's own addresses
+   * (the service's {@code renewalRecipients}, the filter {@code renew} decided with), never to the
+   * raw link recipients nor to whoever opened it; invalid addresses are dropped, and nothing
+   * qualifying means no recipient.
+   */
   @Test
-  public void recipientsAreTheExpiredLinksToAndCcNeverWhoeverOpenedIt() throws Exception {
+  public void recipientsAreTheExpiredLinksQualifyingToAndCcNeverWhoeverOpenedIt()
+      throws Exception {
     PortalLink expired = link(PortalDocumentKind.ORDER, true);
     when(expired.getRecipientsTo()).thenReturn(Arrays.asList("billing@customer.test",
-        "not-an-address"));
-    when(expired.getRecipientsCc()).thenReturn(Collections.singletonList("boss@customer.test"));
+        "not-an-address", "former@customer.test"));
+    when(expired.getRecipientsCc()).thenReturn(Arrays.asList("boss@customer.test",
+        "old-boss@customer.test"));
     when(linkService.findLink(EXPIRED_ID)).thenReturn(Optional.of(expired));
+    // former@ and old-boss@ are no longer the customer's: the filter leaves them out.
+    PortalRenewalRecipients qualifying = PortalRenewalRecipients.of(expired,
+        Arrays.asList("billing@customer.test", "not-an-address", "boss@customer.test"));
+    when(linkService.renewalRecipients(expired)).thenReturn(qualifying);
     JSONObject body = new JSONObject()
         .put(EmailContractCommandSupport.FIELD_RECIPIENT, "opener@elsewhere.test");
 
@@ -168,6 +182,11 @@ public class PortalLinkRenewalEmailContractTest {
         recipients.getRecipientSet().getTo());
     assertEquals(Collections.singletonList("boss@customer.test"),
         recipients.getRecipientSet().getCc());
+
+    PortalRenewalRecipients none = PortalRenewalRecipients.of(expired,
+        Collections.singletonList("someone@else.test"));
+    when(linkService.renewalRecipients(expired)).thenReturn(none);
+    assertFalse(contract().resolveRecipient(command(body)).isResolved());
   }
 
   /**
@@ -199,7 +218,8 @@ public class PortalLinkRenewalEmailContractTest {
       assertTrue(body, body.contains("Tu nuevo enlace al portal de cliente</h1>"));
       assertFalse(body, body.contains("Equipo de Etendo"));
       assertTrue("the renewal closes with the etendo.ai footer: " + body,
-          body.contains("Creado con&nbsp;<a ") && body.contains("utm_content=mail_reenvio_enlace"));
+          body.contains("Creado con&nbsp;<img src=\"" + EmailFooter.LOGO_URL + "\"")
+              && body.contains("utm_content=mail_reenvio_enlace"));
       assertEquals("onDelivered confirms the new link, not the expired one", NEW_ID,
           request.getSendCorrelationId());
     }

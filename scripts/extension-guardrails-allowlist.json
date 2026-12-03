@@ -58,10 +58,8 @@
     "ProductAccountingHandler",
     "ProductCategoryAccountingHandler",
     "ProductCategoryDefaultHandler",
-    "ProductCostingHandler",
     "ProductDefaultsHandler",
     "ProductPriceHandler",
-    "ProductStockWarehouseHandler",
     "ProfitLossReportHandler",
     "RegisterPaymentHandler",
     "RegisterPaymentOutHandler",
@@ -84,8 +82,7 @@
     "WidgetRecentInvoicesHandler",
     "WidgetRevenueTrendHandler",
     "WidgetTopClientsHandler",
-    "YearAccountingHandler",
-    "YearCloseHandler"
+    "YearAccountingHandler"
   ],
   "qualifierReads": {
     "src/com/etendoerp/go/mcp/McpHookExecutor.java": 2,

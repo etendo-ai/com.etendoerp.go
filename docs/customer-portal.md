@@ -29,7 +29,7 @@ dropped in a follow-up once production is confirmed empty.
 | Token | 256-bit `SecureRandom`, base64url, written into that one email; only its SHA-256 (`TOKEN_HASH`, unique) is stored. `etendo.go.portal.tokenSecret` is no longer read |
 | Scope | `AD_CLIENT_ID` + `C_BPARTNER_ID` of the document the link was sent for. The portal never takes a client or Business Partner from the request (`PortalSession` has no public constructor) |
 | Document | `AD_TABLE_ID`, `RECORD_ID`, `DOCUMENT_KIND` (`QUOTATION`, `ORDER`, `SHIPMENT`, `INVOICE`; a credit note is `INVOICE`) |
-| Recipients | `RECIPIENTS_TO`, `RECIPIENTS_CC`, `EMAIL_LANGUAGE` of the send — a renewal goes back to exactly these |
+| Recipients | `RECIPIENTS_TO`, `RECIPIENTS_CC`, `EMAIL_LANGUAGE` of the send — a renewal goes back to these, minus any that is no longer the customer's own address (§4) |
 | Lifecycle | Minted **pending** (`SENT_AT` null) while the email is built; confirmed by `EmailContract#onDelivered` only on a `SENT` outcome (`SENT_AT`, `EXPIRES_AT = SENT_AT + TTL`, `ETGO_EMAIL_SEND_LOG_ID`). A pending row is invalid forever |
 | Chain | `LINK_ORIGIN` = `SEND`, `RENEWAL`, `DECISION` (minted by a confirmed quotation decision, §6b) or `SHARED` (asked for from the contact, §6c); `PARENT_LINK_ID` (the expired link a renewal replaced) and `ROOT_LINK_ID` (the original send — the KPI unit). Loose references, no DB foreign key, on purpose |
 | Usage | `FIRST_USED`, `LAST_USED` |
@@ -53,11 +53,11 @@ CRUD engine), reachable with no Etendo session. Every response is `no-store`, ex
 | Endpoint | Answers |
 |---|---|
 | `GET /me[/{token}]` | The link's state: `valid` (Business Partner name, `email` — the customer's address the portal already uses, the first valid To of the link's root send, `""` when none; shown in the user menu —, tenant name, `hasLogo`, `entryDocument` or `null` + `entryKind` when the link's own document left its scope), `expired`, `unavailable`; or the 401 below |
-| `POST /renew` | For an expired link: `{state:"renewed", renewal:"sent"}`, `{state:"renewed", renewal:"recentlySent"}` (cool-down, nothing sent), `{state:"unavailable"}`, `{state:"valid"}` (not expired), `503` when the email could not be sent |
+| `POST /renew` | For an expired link: `{state:"renewed", renewal:"sent"}`, `{state:"renewed", renewal:"recentlySent"}` (cool-down, nothing sent) — either with `partial: true` when some of the link's recipients were left out (§4; omitted otherwise) —, `{state:"notRenewable"}` (sent to nobody of the customer's, never renewed, nothing sent), `{state:"unavailable"}`, `{state:"valid"}` (not expired), `503` when the email could not be sent |
 | `GET /logo` | The issuing company's logo, resolved from the link's organization; served for any sent link, so the expired page keeps the branding |
 | `GET /public-logo/{reference}` | **No portal token** (ETP-6209). The same logo, for the header of the portal emails, where the portal token must never appear in an image URL. Details below |
 | `GET /home?months=` | Pending-payment balances, one tile per kind (count + highlight: quotations awaiting an answer, overdue invoices, orders in progress, shipments this month), recent documents, `paidThisYear` (per currency, `Invoice.totalPaid` of this year's completed/closed invoices), `invoicesThisYear` (`total`, `upToDate`) and `chart` (invoiced per month over `months` = 3, 6 or 12, default 12, in the currency invoiced in most months) — server-side aggregates |
-| `GET /search?q=` | Documents of every kind matching `q` (number, reference, description), newest first, 8 at most; blank `q` answers an empty list |
+| `GET /search?q=` | Documents of every kind matching `q` (number, reference, description). `documents`: newest first across kinds, 8 at most. `groups`: `[{kind, count, documents}]`, one entry per kind with at least one match, in kind order (`QUOTATION`, `ORDER`, `SHIPMENT`, `INVOICE`), so one kind cannot crowd the others out — `documents` is the kind's 5 newest, `count` every match of the kind in the same scope (a count query, not capped by either limit). Rows are the usual list rows. Blank `q` answers both empty. Details below |
 | `GET /documents?type=&group=&status=&dateFrom=&dateTo=&q=&limit=&offset=` | One kind's list, filtered and paged (default 50, max 200), with invoice payment fields, a quotation's generated order (`orderId`, `orderNo`) and the kind's `groups`; `group` (one of the kind's status groups, below) replaces `status` |
 | `GET /documents/{kind}/{id}` | Read-only detail, related documents (each re-checked against the scope), `hasPdf` |
 | `GET /documents/{kind}/{id}/pdf` | The document's printable (§5) |
@@ -67,6 +67,28 @@ CRUD engine), reachable with no Etendo session. Every response is `no-store`, ex
 `expired` or `unavailable`. On an expired or unavailable link the data reads (`/home`, `/search`,
 `/documents*`) answer that same 401; the page then re-checks `/me` once. A document outside the
 scope, of the wrong kind or in a hidden status is **404, never 403**.
+
+### Header search
+
+`GET /search?q=` runs, per kind, one page query of 8 rows (the larger of the two limits) with the
+same scope as every portal read (tenant, Business Partner, active, sales side, the kind's
+discriminator and status allow-list) plus a case-insensitive substring match on `documentNo`,
+`orderReference` and `description` (`%` and `_` match themselves). A count query runs only for a
+kind whose page came back full; a shorter page is already the whole count. So the search costs
+4 page queries, at most 4 count queries and one grouped instalment query for every invoice shown.
+
+```json
+{
+  "documents": [ /* the 8 newest across kinds, unchanged from before groups existed */ ],
+  "groups": [
+    { "kind": "ORDER",   "count": 1,  "documents": [ /* 1 row */ ] },
+    { "kind": "INVOICE", "count": 37, "documents": [ /* the 5 newest */ ] }
+  ]
+}
+```
+
+A kind with no match has no entry. `count` can exceed the rows of its group; the rest is reachable
+through `GET /documents?type=<kind>&q=` with the same `q`, which applies the same match.
 
 ### Visible documents
 
@@ -160,11 +182,34 @@ GETs never send an email). `PortalLinkService#renew`:
    | `PLAN_EXPIRED` | `EnvironmentAccessGuard#checkAsSystem(clientId, "portal")` returns a denial; a legacy tenant (no decision) is allowed, and the enforcement kill switch applies |
 
    The same checks also close a **still-valid** link (decision D-1): `/me` answers `unavailable`.
-2. Locks the expired link's row (`SELECT … FOR UPDATE`) and applies the limits, counting renewals by
+2. Checks the link has expired (`{state:"valid"}` otherwise).
+3. Applies the **recipient rule** (QA/PO, 2026-11-27; `PortalRenewalRecipients`). A renewal goes
+   only to those of the link's To and CC that are, **now**, the customer's own addresses: the
+   Business Partner's email (`C_BPartner.EM_ETGO_EMAIL`, the one the Contacts form edits) or the
+   email of one of its **active** contact persons (`AD_User` with that `C_BPartner_ID`), same
+   tenant. Compared trimmed and case-insensitive, read at renewal time, never at send time.
+   A stored email field holding several addresses (`a@x.com; b@x.com`, or separated by commas or
+   blanks) counts each of them. Whether a renewal is partial is counted on distinct addresses, so
+   an address repeated in the link (twice, or in both To and CC) never makes it partial.
+   - **None qualifies** — the link was sent to someone else: answer `notRenewable`, no lock, no
+     row, no email, `errorCode` `RECIPIENT_NOT_CONTACT`. The link still lived its normal 48 h; it
+     is just never renewed, and the page tells the person to ask the issuing company to send the
+     document again.
+   - **Some qualify** — the renewal goes to those only, each in its original To/CC role, and the
+     answer carries `partial: true` (for `sent` and `recentlySent` alike), so the page can say the
+     new link went to the customer's registered addresses.
+   - **Only CC addresses qualify** — they become the renewal's To (an email needs a To).
+   - **All qualify** — as before.
+
+   The same filter addresses the email (`portal-link-renewal`'s `resolveRecipient`) and is stored
+   as the new `RENEWAL` row's recipients, so a renewed link renews to the same people. Links of
+   origin `SHARED` record the customer's email as their recipient and pass; `DECISION` links copy
+   the recipients of the link the decision was made from, so they follow that link's fate.
+4. Locks the expired link's row (`SELECT … FOR UPDATE`) and applies the limits, counting renewals by
    creation, pending ones included — so the cool-down holds across requests and nodes. A second
    open waits for the first one's commit and then answers `recentlySent`.
-3. Mints a `RENEWAL` row chained to the expired one and sends `portal-link-renewal` to the
-   **original To and CC** — never to whoever opened the link — in the original language.
+5. Mints a `RENEWAL` row chained to the expired one and sends `portal-link-renewal` to the
+   qualifying **original To and CC** — never to whoever opened the link — in the original language.
 
 | Property (env) | Default | Meaning |
 |---|---|---|
@@ -274,6 +319,11 @@ A customer can accept or reject a quotation of their scope, confirmed by email. 
   provider's `messageId`; follow-up with infra). The detail's `decision` carries `email` (first To)
   and `confirmationRecipients` (every To) so the popups name them before anything is sent, as the
   request's 200 does; shown in full, a product decision following the Figma.
+  **Deliberately not filtered by the renewal recipient rule** (§4, product decision 2026-11-27):
+  every To of the original send receives the confirmation, even an address that is not the
+  customer's email nor an active contact person's. The seller chose those recipients for that
+  quotation, and CP-45 makes them the ones who confirm its decision; the renewal rule only limits
+  who gets a fresh portal link, not who confirms a decision on a quotation already sent to them.
 - **`ETGO_PORTAL_DECISION`** (native SQL, no AD registration): one row per request, the SHA-256 of
   a 256-bit token, `STATUS` `PENDING` / `CONFIRMED` / `VOIDED` / `NOT_APPLIED`, `SENT_AT` (a row is
   usable only once its email left). Single use, never expires.
@@ -389,7 +439,7 @@ Four server-only types in `UsageEventTypes` (a browser cannot submit them), sour
 |---|---|
 | `portal.link.sent` | A link is confirmed after its email left (`SEND` origin) |
 | `portal.link.opened` | `/me` answers `valid` |
-| `portal.link.renewed` | Ok when the renewal link is confirmed after its email left; refused with `errorCode` `BLOCKED_CUSTOMER`, `INACTIVE`, `PLAN_EXPIRED`, `COOLDOWN`, `DAILY_LIMIT`, the email status (`DUPLICATE`, `THROTTLED`) or `SEND_FAILED` |
+| `portal.link.renewed` | Ok when the renewal link is confirmed after its email left; refused with `errorCode` `BLOCKED_CUSTOMER`, `INACTIVE`, `PLAN_EXPIRED`, `RECIPIENT_NOT_CONTACT`, `COOLDOWN`, `DAILY_LIMIT`, the email status (`DUPLICATE`, `THROTTLED`) or `SEND_FAILED` |
 | `portal.document.downloaded` | `/pdf` after the file was actually streamed (a failed read emits nothing) |
 
 Metric queries, the per-send vs per-document reading and the link-scanner caveat: plan §A.7.

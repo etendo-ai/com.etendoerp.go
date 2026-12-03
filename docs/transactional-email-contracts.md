@@ -360,7 +360,7 @@ link we mailed.
 | `return-to-vendor-shipment-send` | `custom` | `C_BPartner.EM_Etgo_Email`, falling back to active contact email, resolved from the return shipment business partner | `version`, `recordId` |
 | `portal-quotation-decision-confirm` | `custom` | **Every To of the quotation's original send, never its CC** (QA CP-45 as revised): the newest `sales-quotation-send` row of `ETGO_EMAIL_SEND_LOG` with status `SENT` that reached the To/CC of the session's link (`PortalQuotationSends`) — never an address from the caller. Its own subject (`confirm.subject.<DECISION>`), a standalone email: no "Re:" until the gateway carries `In-Reply-To`/`References` | `linkId`, `recordId` (the quotation), `tenantId`, `language`, `decision`, `reasonCode`?, `reasonText`?. Only inside `PortalDecisionScope` (set by `PortalDecisionService#request`); else 403. Mints the `ETGO_PORTAL_DECISION` row in `resolve`, usable from `onDelivered`. Card design and etendo.ai footer (see *Portal email design* below). Its button names the decision ("Confirmar rechazo" / "Confirmar aceptación", `confirm.cta.<DECISION>`) and is the confirmation itself: the landing auto-submits the confirm POST on open, a bare GET applies nothing |
 | `portal-quotation-decision-notice` | `custom` | The ETGO_ACCOUNT email of the user who created the decision's root link (the sender of the quotation) | `decisionId`, `recordId`, `tenantId`, `language`. Only inside `PortalDecisionScope`, after the confirmation's commit |
-| `portal-link-renewal` | `custom` | The To and CC stored on the expired `ETGO_Portal_Link` row named by `linkId` — never the person who opened the link | `linkId`, `recordId` (the document), `tenantId`, `language`. Accepted only inside `PortalRenewalScope` (set by `PortalLinkService#renew`); any other caller gets 403. Card design (issuer logo or initials, title, button, fallback, validity note, etendo.ai footer), no Etendo signature |
+| `portal-link-renewal` | `custom` | The To and CC stored on the expired `ETGO_Portal_Link` row named by `linkId`, filtered to those that are still the customer's email or an active contact person's (`PortalLinkService#renewalRecipients`; a CC becomes the To when no To qualifies) — never the person who opened the link | `linkId`, `recordId` (the document), `tenantId`, `language`. Accepted only inside `PortalRenewalScope` (set by `PortalLinkService#renew`); any other caller gets 403. Card design (issuer logo or initials, title, button, fallback, validity note, etendo.ai footer), no Etendo signature |
 
 ### Customer portal link (ETP-5267, ETP-6209)
 
@@ -406,10 +406,20 @@ The portal side (endpoints, renewal checks, rate limits, PDF) is in `customer-po
   `portal-quotation-decision-notice` carry none: the footer exists only when the content asks for
   it.
 - **Footer design (marketing / legal spec, ETP-6209 QA).** One small centred line: «Creado con» /
-  «Built with» and the brand `etendo.ai` as a plain link. No button, no «Conoce más», no social, no
-  privacy link (dropped from the spec). The spec wants the horizontal etendo.ai logo after «Creado
-  con»; no such asset is published where an email can load it (the app's public assets hold the
-  square icon and the old "Etendo" wordmark), so the brand is text until marketing publishes one.
+  «Built with» followed by the horizontal etendo.ai logo published by marketing
+  (`EmailFooter.LOGO_URL` =
+  `https://etendo.ai/wp-content/uploads/2026/11/etendoai-logo-email-200.png`, a 200×30 asset drawn
+  at 100×15: `width`/`height` attributes for Outlook plus inline `width`/`height`, `border:0`,
+  `vertical-align:baseline`), `alt="etendo.ai"` so the brand still reads when the client blocks
+  remote images. The words are 14px (`line-height:20px`) in `#4B5563` (`EmailLayout.FOOTER_TEXT_COLOR`),
+  separated from the logo by a `&nbsp;`. The logo is **baseline-aligned** because the wordmark's
+  baseline is the image's bottom edge, so words and wordmark sit on one line; `vertical-align:middle`
+  read as the words dropping below the logo in Gmail. Words and logo are **one** anchor to the
+  footer link below. No button, no «Conoce más», no social, no privacy link (dropped from the spec). These emails have no
+  plain-text part, so there is no text variant of the footer.
+- **The footer logo is a marketing-owned asset** on etendo.ai (the WordPress uploads path above),
+  not shipped with this module: if marketing moves or renames it, update `EmailFooter.LOGO_URL`,
+  or every email silently falls back to the `alt` text — nothing fails or logs.
 - **Footer link.** `https://etendo.ai/` with the email's UTM, declared per `EmailFooter.Piece`
   (each contract passes its own piece; the layout names no contract):
   `utm_source=portal_clientes&utm_medium=email&utm_campaign=portal_clientes&utm_content=` +
@@ -417,8 +427,9 @@ The portal side (endpoints, renewal checks, rate limits, PDF) is in `customer-po
   `mail_aceptacion` (`DECISION_ACCEPT`), `mail_rechazo` (`DECISION_REJECT`).
 - **No tracking in the markup.** None of these emails adds an open pixel, and every link points
   straight at its target (no click-redirect wrapping). The only images are the issuer's logo
-  (`/sws/portal/public-logo/…`, which records nothing) and, in the letter design, the Etendo
-  header icon. SES open/click tracking would come from an SES configuration set, which the gateway
+  (`/sws/portal/public-logo/…`, which records nothing), the footer's etendo.ai logo (a static,
+  shared asset with no per-email parameter, so it identifies no recipient) and, in the letter
+  design, the Etendo header icon. SES open/click tracking would come from an SES configuration set, which the gateway
   Lambda does not pass (`send_email` without `ConfigurationSetName`); a default configuration set
   on the sending identity is infra configuration, outside this repo.
 

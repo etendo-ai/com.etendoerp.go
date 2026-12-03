@@ -45,6 +45,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_STATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_LABEL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_TAX_RATE;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_MANUAL;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UNIT_PRICE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_UOM_ID;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_VALIDATION;
@@ -116,6 +117,9 @@ final class InvoiceInboxApply {
   static final String CODE_REQUEST_TOO_LARGE = "request_too_large";
   static final String CODE_DOCUMENT_TOO_LARGE = "document_too_large";
   static final String CODE_INVALID_VALUE = "invalid_value";
+  static final String CODE_DUE_DATE_UNREACHABLE = "due_date_unreachable";
+  static final String CODE_PAYMENT_TERM_INSTALLMENTS = "payment_term_installments";
+  static final String CODE_PAYMENT_TERM_OUT_OF_ORG = "payment_term_out_of_org";
   static final String CODE_LINE_NOT_FOUND = "line_not_found";
   static final String CODE_TOO_MANY_LINES = "too_many_lines";
   static final String CODE_UNKNOWN_VENDOR = "unknown_vendor";
@@ -123,6 +127,7 @@ final class InvoiceInboxApply {
   static final String CODE_UNKNOWN_CATEGORY = "unknown_category";
   static final String CODE_UNKNOWN_UOM = "unknown_uom";
   static final String CODE_UNKNOWN_TAX = "unknown_tax";
+  static final String CODE_INVALID_CURRENCY = "invalid_currency";
 
   static final String OP_SET_HEADER = "setHeader";
   static final String OP_SET_LINE = "setLine";
@@ -132,6 +137,8 @@ final class InvoiceInboxApply {
   static final String OP_NEW_VENDOR = "newVendor";
   static final String OP_SELECT_PRODUCT = "selectProduct";
   static final String OP_NEW_PRODUCT = "newProduct";
+  static final String OP_SET_CURRENCY = "setCurrency";
+  private static final String KEY_CURRENCY_ID = "currencyId";
 
   private static final String KEY_UPDATED = "updated";
   private static final String KEY_OPERATIONS = "operations";
@@ -164,7 +171,8 @@ final class InvoiceInboxApply {
       "postalCode", "city", "countryName", "email", "phone");
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
-      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE),
+      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE,
+          InvoiceInboxPaymentTerms.TERM_ID, InvoiceInboxPaymentTerms.DUE, InvoiceInboxPaymentTerms.NEW_DAYS),
       OP_SET_LINE, Set.of(KEY_OP, K_INDEX, K_DESCRIPTION, K_QUANTITY, K_UNIT_PRICE, K_TAX_RATE,
           K_DISCOUNT, KEY_TAX_ID),
       OP_ADD_LINE, Set.of(KEY_OP),
@@ -172,7 +180,8 @@ final class InvoiceInboxApply {
       OP_SELECT_VENDOR, Set.of(KEY_OP, KEY_ID),
       OP_NEW_VENDOR, Set.of(KEY_OP, KEY_FIELDS),
       OP_SELECT_PRODUCT, Set.of(KEY_OP, K_INDEX, KEY_ID),
-      OP_NEW_PRODUCT, Set.of(KEY_OP, K_INDEX, K_NAME, K_CATEGORY_ID, K_UOM_ID));
+      OP_NEW_PRODUCT, Set.of(KEY_OP, K_INDEX, K_NAME, K_CATEGORY_ID, K_UOM_ID),
+      OP_SET_CURRENCY, Set.of(KEY_OP, KEY_CURRENCY_ID));
 
   private InvoiceInboxApply() {
   }
@@ -320,7 +329,13 @@ final class InvoiceInboxApply {
     if (allowed.contains(KEY_ID) && !isId(op.opt(KEY_ID))) {
       throw invalidRequest();
     }
+    if (allowed.contains(KEY_CURRENCY_ID) && !isId(op.opt(KEY_CURRENCY_ID))) {
+      throw invalidRequest();
+    }
     validateOptionalIds(op);
+    if (OP_SET_HEADER.equals(op.optString(KEY_OP))) {
+      InvoiceInboxPaymentTerms.validateShape(op);
+    }
     if (OP_NEW_VENDOR.equals(op.optString(KEY_OP)) && op.has(KEY_FIELDS)) {
       validateVendorFields(op.opt(KEY_FIELDS));
     }
@@ -360,6 +375,7 @@ final class InvoiceInboxApply {
     // filters every query by the role's readable clients and organizations.
     OBContext.setAdminMode(true);
     try {
+      InvoiceInboxPaymentTerms.initialize(document, row);
       for (JSONObject op : operations) {
         run(edit, op);
       }
@@ -471,7 +487,10 @@ final class InvoiceInboxApply {
   private static void run(Edit edit, JSONObject op) throws JSONException {
     switch (op.optString(KEY_OP)) {
       case OP_SET_HEADER:
+        String previousDate = text(edit.header(), K_INVOICE_DATE);
         setHeader(edit, op);
+        InvoiceInboxPaymentTerms.edit(edit, op,
+            !previousDate.equals(text(edit.header(), K_INVOICE_DATE)), false);
         break;
       case OP_SET_LINE:
         setLine(edit, op);
@@ -483,18 +502,32 @@ final class InvoiceInboxApply {
         removeLine(edit, op);
         break;
       case OP_SELECT_VENDOR:
-        InvoiceInboxApplyResolution.selectVendor(edit, op);
-        break;
       case OP_NEW_VENDOR:
-        InvoiceInboxApplyResolution.newVendor(edit, op);
+        editVendor(edit, op);
         break;
       case OP_SELECT_PRODUCT:
         InvoiceInboxApplyResolution.selectProduct(edit, op);
+        break;
+      case OP_SET_CURRENCY:
+        InvoiceInboxApplyResolution.setCurrency(edit, op);
         break;
       default:
         InvoiceInboxApplyResolution.newProduct(edit, op);
         break;
     }
+  }
+
+  private static void editVendor(Edit edit, JSONObject op) throws JSONException {
+    JSONObject before = edit.vendor();
+    String previous = before.optString(K_STATE) + ":" + before.optString(K_ID, "");
+    if (OP_SELECT_VENDOR.equals(op.optString(KEY_OP))) {
+      InvoiceInboxApplyResolution.selectVendor(edit, op);
+    } else {
+      InvoiceInboxApplyResolution.newVendor(edit, op);
+    }
+    JSONObject after = edit.vendor();
+    String current = after.optString(K_STATE) + ":" + after.optString(K_ID, "");
+    InvoiceInboxPaymentTerms.edit(edit, op, false, !previous.equals(current));
   }
 
   // ── Header and lines ─────────────────────────────────────────────────────────────────────────
@@ -684,8 +717,8 @@ final class InvoiceInboxApply {
     int index = nextIndex(lines);
     JSONObject previous = lines.length() == 0 ? null : lines.optJSONObject(lines.length() - 1);
     BigDecimal rate = previous == null ? null : storedNumber(previous, K_TAX_RATE, RATE_SCALE);
-    JSONObject line = new JSONObject().put(K_INDEX, index).put(K_DESCRIPTION, "")
-        .put(K_QUANTITY, 1).put(K_UNIT_PRICE, 0)
+    JSONObject line = new JSONObject().put(K_INDEX, index).put(K_MANUAL, true)
+        .put(K_DESCRIPTION, "").put(K_QUANTITY, 1).put(K_UNIT_PRICE, 0)
         .put(K_TAX_RATE, rate == null ? JSONObject.NULL : (Object) rate.doubleValue())
         .put(K_TAX_LABEL, "")
         .put(K_PRODUCT, new JSONObject().put(K_STATE, S_NONE).put(K_CANDIDATES, new JSONArray()))

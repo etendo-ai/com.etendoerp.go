@@ -262,6 +262,52 @@ class NeoTelemetryServiceTest {
   }
 
   /**
+   * ETP-6359: the four AI facts of a bounce-pair decision pass the allowlist. The three booleans
+   * only as real booleans, the probability as a 0-100 percentage; anything else is dropped
+   * silently, which is why the keys are pinned here.
+   */
+  @Test
+  void emitKeepsTheBounceAiFactsWithTheirTypesAndBounds() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED, mapOf(
+        "decision", "discarded", "ai_assessed", true, "ai_probability", 87,
+        "ai_recommended", true, "ai_recommendation_accepted", false));
+    Map<String, Object> kept = sink.last().getProperties();
+    assertEquals(5, kept.size(), kept.toString());
+    assertEquals(Boolean.TRUE, kept.get("ai_assessed"));
+    assertEquals(87, kept.get("ai_probability"));
+    assertEquals(Boolean.TRUE, kept.get("ai_recommended"));
+    assertEquals(Boolean.FALSE, kept.get("ai_recommendation_accepted"));
+
+    for (int edge : new int[] { 0, 100 }) {
+      service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED,
+          mapOf("ai_probability", edge));
+      assertEquals(edge, sink.last().getProperties().get("ai_probability"));
+    }
+    for (int outside : new int[] { 101, -1, Integer.MAX_VALUE }) {
+      service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED,
+          mapOf("decision", "discarded", "ai_probability", outside));
+      assertFalse(sink.last().getProperties().containsKey("ai_probability"),
+          "ai_probability=" + outside);
+      assertEquals("discarded", sink.last().getProperties().get("decision"));
+    }
+  }
+
+  /** ETP-6359: a mistyped AI boolean is dropped, not coerced. */
+  @Test
+  void emitDropsNonBooleanBounceAiFlags() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_BANK_BOUNCE_PAIR_DECIDED, mapOf(
+        "ai_assessed", "true", "ai_recommended", 1, "ai_recommendation_accepted", "Y"));
+
+    assertTrue(sink.last().getProperties().isEmpty(), sink.last().getProperties().toString());
+  }
+
+  /**
    * ETP-6247: backend_remittance_file_generated keeps its properties with their types: role_groups
    * a sorted, deduplicated list of known groups, direction AR or AP, invoice_count a bounded
    * number, is_regeneration a real boolean.
@@ -329,6 +375,36 @@ class NeoTelemetryServiceTest {
     service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED,
         mapOf("is_regeneration", "true"));
     assertFalse(sink.last().getProperties().containsKey("is_regeneration"));
+  }
+
+  /**
+   * ETP-6365 Currency Conversion KPI: {@code currency} keeps only an ISO-shaped code (the join key
+   * of its two events), never free text; {@code invoice_type} and {@code currency_origin} keep
+   * only a word of their vocabulary. {@code direction} is guarded above, through the same rule.
+   */
+  @Test
+  void theCurrencyConversionKeysKeepOnlyAnIsoCodeAndTheirVocabulary() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED, mapOf(
+        "currency", "CHF", "invoice_type", "purchase", "currency_origin", "manual"));
+    Map<String, Object> kept = sink.last().getProperties();
+    assertEquals("CHF", kept.get("currency"));
+    assertEquals("purchase", kept.get("invoice_type"));
+    assertEquals("manual", kept.get("currency_origin"));
+
+    Object[][] dropped = {
+        { "currency", "chf" }, { "currency", "CHFX" }, { "currency", "Swiss franc" },
+        { "currency", 756 }, { "invoice_type", "Sales" }, { "invoice_type", "credit" },
+        { "currency_origin", "AUTO" }, { "currency_origin", "downloaded" },
+    };
+    for (Object[] c : dropped) {
+      service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED,
+          mapOf(c[0], c[1]));
+      assertFalse(sink.last().getProperties().containsKey((String) c[0]),
+          "must drop " + c[0] + "=" + c[1]);
+    }
   }
 
   /**

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -668,6 +669,245 @@ class InvoiceLineAmountSupportTest {
             null));
   }
 
+  // ── ETP-6107: an update to another product takes that product's price, not the callout's 0 ──
+
+  static Stream<Arguments> productChange() {
+    return Stream.of(
+        Arguments.of("new product alone → its catalog price, undiscounted", "PATCH",
+            "{\"product\":\"P2\"}", "12", "12", "0"),
+        Arguments.of("PUT behaves as PATCH", "PUT", "{\"product\":\"P2\"}", "12", "12", "0"),
+        Arguments.of("a price at or above the new list is undiscounted", "PATCH",
+            "{\"product\":\"P2\",\"unitPrice\":15}", "15", "12", "0"),
+        Arguments.of("the caller's list price is applied as on create", "PATCH",
+            "{\"product\":\"P2\",\"listPrice\":20}", "20", "20", "0"),
+        Arguments.of("the caller's list price and discount", "PATCH",
+            "{\"product\":\"P2\",\"listPrice\":20,\"etgoDiscount\":10}", "18", "20", "10"),
+        Arguments.of("a price sent with it is the net, discounted from the new list", "PATCH",
+            "{\"product\":\"P2\",\"unitPrice\":9}", "9", "12", "25"),
+        Arguments.of("a sent discount is the caller's", "PATCH",
+            "{\"product\":\"P2\",\"unitPrice\":9,\"etgoDiscount\":5}", "9", "12", "5"),
+        Arguments.of("the stored product sent back → untouched", "PATCH",
+            "{\"product\":\"P1\"}", null, null, null),
+        Arguments.of("no product → untouched", "PATCH", "{\"invoicedQuantity\":3}", null, null,
+            null),
+        Arguments.of("a create is not a product change", "POST", "{\"product\":\"P2\"}", null,
+            null, null));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("productChange")
+  void setPriceFromPriceListOnProductChange(String label, String method, String body,
+      String expectedUnit, String expectedList, String expectedDiscount) throws Exception {
+    JSONObject json = new JSONObject(body);
+    OBDal dal = mock(OBDal.class);
+    Product stored = mock(Product.class);
+    when(stored.getId()).thenReturn("P1");
+    Product product = mock(Product.class);
+    Invoice invoice = mock(Invoice.class);
+    InvoiceLine line = mock(InvoiceLine.class);
+    PriceList priceList = mock(PriceList.class);
+    ProductPrice price = mock(ProductPrice.class);
+    Date invoiceDate = new Date();
+    when(line.getProduct()).thenReturn(stored);
+    when(line.getInvoice()).thenReturn(invoice);
+    when(dal.get(InvoiceLine.class, "L1")).thenReturn(line);
+    when(dal.get(Product.class, "P2")).thenReturn(product);
+    when(invoice.getInvoiceDate()).thenReturn(invoiceDate);
+    when(invoice.getPriceList()).thenReturn(priceList);
+    when(invoice.isSalesTransaction()).thenReturn(Boolean.TRUE);
+    when(priceList.isPriceIncludesTax()).thenReturn(Boolean.FALSE);
+    when(price.getListPrice()).thenReturn(new BigDecimal("12"));
+    when(price.getStandardPrice()).thenReturn(new BigDecimal("12"));
+    NeoContext ctx = NeoContext.builder().specName("sales-invoice").entityName("lines")
+        .httpMethod(method).endpointType(NeoEndpointType.CRUD).recordId("L1").requestBody(json)
+        .build();
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialUtils> financial = mockStatic(FinancialUtils.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      financial.when(() -> FinancialUtils.getProductPrice(eq(product), eq(invoiceDate),
+          anyBoolean(), eq(priceList), eq(false))).thenReturn(price);
+
+      InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(ctx);
+    }
+
+    assertAmount(label, expectedUnit, json, InvoiceLineAmountSupport.FIELD_UNIT_PRICE);
+    assertAmount(label, expectedList, json, InvoiceLineAmountSupport.FIELD_LIST_PRICE);
+    assertAmount(label, expectedDiscount, json, InvoiceLineAmountSupport.FIELD_DISCOUNT);
+  }
+
+  /**
+   * ETP-6107: the product change abstains, leaving the body as sent, when the new price cannot be
+   * read — a tax-included list (the callout derives the net side), a product without an entry in
+   * the list, or a failing read (total: never throws).
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("productChangeWithoutACatalogPrice")
+  void setPriceFromPriceListOnProductChangeAbstains(String label, boolean taxIncluded,
+      boolean hasPrice, boolean failingRead) throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\"}");
+    OBDal dal = mock(OBDal.class);
+    Product stored = mock(Product.class);
+    when(stored.getId()).thenReturn("P1");
+    Invoice invoice = mock(Invoice.class);
+    InvoiceLine line = mock(InvoiceLine.class);
+    PriceList priceList = mock(PriceList.class);
+    when(line.getProduct()).thenReturn(stored);
+    when(line.getInvoice()).thenReturn(invoice);
+    if (failingRead) {
+      when(dal.get(InvoiceLine.class, "L1")).thenThrow(new IllegalStateException("boom"));
+    } else {
+      when(dal.get(InvoiceLine.class, "L1")).thenReturn(line);
+    }
+    when(dal.get(Product.class, "P2")).thenReturn(mock(Product.class));
+    when(invoice.getInvoiceDate()).thenReturn(new Date());
+    when(invoice.getPriceList()).thenReturn(priceList);
+    when(priceList.isPriceIncludesTax()).thenReturn(taxIncluded);
+    ProductPrice price = hasPrice ? mock(ProductPrice.class) : null;
+    if (price != null) {
+      when(price.getListPrice()).thenReturn(new BigDecimal("12"));
+      when(price.getStandardPrice()).thenReturn(new BigDecimal("12"));
+    }
+    NeoContext ctx = NeoContext.builder().specName("sales-invoice").entityName("lines")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD).recordId("L1").requestBody(json)
+        .build();
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialUtils> financial = mockStatic(FinancialUtils.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      financial.when(() -> FinancialUtils.getProductPrice(any(), any(), anyBoolean(), any(),
+          eq(false))).thenReturn(price);
+
+      InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(ctx);
+    }
+
+    assertEquals(1, json.length(), label + ": untouched, was " + json);
+  }
+
+  static Stream<Arguments> productChangeWithoutACatalogPrice() {
+    return Stream.of(
+        Arguments.of("tax-included list", true, true, false),
+        Arguments.of("no entry in the price list", false, false, false),
+        Arguments.of("the stored line cannot be read", false, true, true));
+  }
+
+  /**
+   * Runs {@code setPriceFromPriceListOnProductChange} over a stored line whose product is
+   * {@code storedProduct}, with a catalog entry of the given amounts for the new product "P2".
+   */
+  private static void runProductChange(NeoContext ctx, Product storedProduct,
+      BigDecimal catalogList, BigDecimal catalogStandard) {
+    OBDal dal = mock(OBDal.class);
+    Product product = mock(Product.class);
+    Invoice invoice = mock(Invoice.class);
+    InvoiceLine line = mock(InvoiceLine.class);
+    PriceList priceList = mock(PriceList.class);
+    ProductPrice price = mock(ProductPrice.class);
+    Date invoiceDate = new Date();
+    when(line.getProduct()).thenReturn(storedProduct);
+    when(line.getInvoice()).thenReturn(invoice);
+    when(dal.get(InvoiceLine.class, "L1")).thenReturn(line);
+    when(dal.get(Product.class, "P2")).thenReturn(product);
+    when(invoice.getInvoiceDate()).thenReturn(invoiceDate);
+    when(invoice.getPriceList()).thenReturn(priceList);
+    when(invoice.isSalesTransaction()).thenReturn(Boolean.TRUE);
+    when(priceList.isPriceIncludesTax()).thenReturn(Boolean.FALSE);
+    when(price.getListPrice()).thenReturn(catalogList);
+    when(price.getStandardPrice()).thenReturn(catalogStandard);
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialUtils> financial = mockStatic(FinancialUtils.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      financial.when(() -> FinancialUtils.getProductPrice(eq(product), eq(invoiceDate),
+          anyBoolean(), eq(priceList), eq(false))).thenReturn(price);
+
+      InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(ctx);
+    }
+  }
+
+  private static NeoContext productChangeCtx(String method, NeoEndpointType type,
+      String recordId, JSONObject json) {
+    return NeoContext.builder().specName("sales-invoice").entityName("lines")
+        .httpMethod(method).endpointType(type).recordId(recordId).requestBody(json).build();
+  }
+
+  /** ETP-6107: a stored line with no product at all counts as a product change. */
+  @Test
+  void aStoredLineWithoutAProductTakesTheNewProductsPrice() throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\"}");
+
+    runProductChange(productChangeCtx("PATCH", NeoEndpointType.CRUD, "L1", json), null,
+        new BigDecimal("12"), new BigDecimal("12"));
+
+    assertAmount("stored line without product", "12", json,
+        InvoiceLineAmountSupport.FIELD_UNIT_PRICE);
+    assertAmount("stored line without product", "12", json,
+        InvoiceLineAmountSupport.FIELD_LIST_PRICE);
+  }
+
+  /** ETP-6107: without a record id, or off the CRUD endpoint, there is nothing to re-price. */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("productChangeOutOfScope")
+  void aProductChangeOutOfScopeLeavesTheBodyUntouched(String label, NeoEndpointType type,
+      String recordId) throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\"}");
+    NeoContext ctx = productChangeCtx("PATCH", type, recordId, json);
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(ctx);
+      dalMock.verifyNoInteractions();
+    }
+
+    assertEquals(1, json.length(), label + ": untouched, was " + json);
+  }
+
+  static Stream<Arguments> productChangeOutOfScope() {
+    return Stream.of(
+        Arguments.of("blank record id", NeoEndpointType.CRUD, " "),
+        Arguments.of("null record id", NeoEndpointType.CRUD, null),
+        Arguments.of("not the CRUD endpoint", NeoEndpointType.SELECTOR, "L1"));
+  }
+
+  /**
+   * ETP-6107: with a price sent, a catalog entry whose list price is missing or not positive gives
+   * no list price to discount from: the body stays as sent.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("catalogListsWithoutAUsableListPrice")
+  void aCatalogWithoutAUsableListPriceLeavesTheSentPriceAlone(String label,
+      BigDecimal catalogList) throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\",\"unitPrice\":9}");
+    Product stored = mock(Product.class);
+    when(stored.getId()).thenReturn("P1");
+
+    runProductChange(productChangeCtx("PATCH", NeoEndpointType.CRUD, "L1", json), stored,
+        catalogList, new BigDecimal("12"));
+
+    assertEquals(2, json.length(), label + ": untouched, was " + json);
+    assertAmount(label, "9", json, InvoiceLineAmountSupport.FIELD_UNIT_PRICE);
+  }
+
+  static Stream<Arguments> catalogListsWithoutAUsableListPrice() {
+    return Stream.of(
+        Arguments.of("list price null", null),
+        Arguments.of("list price zero", BigDecimal.ZERO),
+        Arguments.of("list price negative", new BigDecimal("-3")));
+  }
+
+  /** ETP-6107: a negative price sent is no net to discount from the list: no discount is written. */
+  @Test
+  void aNegativeSentPriceWritesNoDiscount() throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\",\"unitPrice\":-5}");
+    Product stored = mock(Product.class);
+    when(stored.getId()).thenReturn("P1");
+
+    runProductChange(productChangeCtx("PATCH", NeoEndpointType.CRUD, "L1", json), stored,
+        new BigDecimal("12"), new BigDecimal("12"));
+
+    assertFalse(json.has(InvoiceLineAmountSupport.FIELD_DISCOUNT), json.toString());
+    assertAmount("the sent price is kept", "-5", json, InvoiceLineAmountSupport.FIELD_UNIT_PRICE);
+  }
+
   // ── ETP-5710 point 2: taxableAmount (TaxBaseAmt) is the final net, after the discount ──
 
   static Stream<Arguments> taxableOnCreate() {
@@ -711,6 +951,170 @@ class InvoiceLineAmountSupportTest {
     }
   }
 
+  // ── ETP-6477: the derivation after the pre-hook sees the whole line ──────────
+
+  static Stream<Arguments> restUpdates() {
+    return Stream.of(
+        // label, patch, tax rate, expected net, gross (over storedLine(): 10 x 24.50, 21 %)
+        Arguments.of("quantity only", "{\"invoicedQuantity\":20}", 21.0, "490", "592.90"),
+        Arguments.of("price only", "{\"unitPrice\":30}", 21.0, "300", "363"),
+        Arguments.of("discount only", "{\"etgoDiscount\":10}", 21.0, "225", "272.25"),
+        Arguments.of("tax only", "{\"tax\":\"TAX10\"}", 10.0, "245", "269.50"));
+  }
+
+  /**
+   * The REST update: the pre-hook runs, {@code filterWriteRequest} drops the read-only amounts it
+   * wrote, and {@code NeoCommercialLinePolicy#injectCommercialAmounts} derives them again over the
+   * body alone. A sparse patch used to reach it without the stored price (quantity 3 on 2 x 0.83
+   * stored net 0) or without the quantity (a new price left net and gross as they were).
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("restUpdates")
+  void theRestDerivationSeesTheStoredAmountInputs(String label, String patch, double rate,
+      String net, String gross) throws Exception {
+    for (String spec : new String[] {"sales-invoice", "purchase-invoice"}) {
+      JSONObject json = new JSONObject(patch);
+      NeoContext ctx = NeoContext.builder().specName(spec).entityName("lines")
+          .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+          .recordId(LineAmountTestSupport.STORED_LINE_ID).requestBody(json).build();
+
+      try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(rate, storedLine())) {
+        InvoiceLineAmountSupport.deriveAmountsOnWrite(ctx);
+        dropReadOnlyAmounts(json);
+        NeoCommercialLinePolicy.injectCommercialAmounts(json);
+      }
+
+      assertAmount(label + " / " + spec, net, json, InvoiceLineAmountSupport.FIELD_LINE_NET_AMOUNT);
+      assertAmount(label + " / " + spec, gross, json, InvoiceLineAmountSupport.FIELD_GROSS_AMOUNT);
+    }
+  }
+
+  /**
+   * A product change carries only the stored quantity: the stored price and tax are the previous
+   * product's, and the callout re-fire brings the new tax after the pre-hook (as ETP-6107 does on
+   * order lines).
+   */
+  @Test
+  void aProductChangeCarriesOnlyTheStoredQuantity() throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\",\"unitPrice\":50,\"listPrice\":50,"
+        + "\"etgoDiscount\":0}"); // as setPriceFromPriceListOnProductChange leaves it
+    NeoContext ctx = NeoContext.builder().specName("sales-invoice").entityName("lines")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(LineAmountTestSupport.STORED_LINE_ID).requestBody(json).build();
+
+    try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(21.0, storedLine())) {
+      InvoiceLineAmountSupport.deriveAmountsOnWrite(ctx);
+      dropReadOnlyAmounts(json);
+      assertAmount("stored quantity", "10", json, InvoiceLineAmountSupport.FIELD_INVOICED_QTY);
+      assertFalse(json.has(InvoiceLineAmountSupport.FIELD_TAX), "no stored tax: " + json);
+      assertFalse(json.has(InvoiceLineAmountSupport.FIELD_GROSS_UNIT_PRICE), json.toString());
+      json.put(InvoiceLineAmountSupport.FIELD_TAX, "TAX21"); // the re-fire's
+      NeoCommercialLinePolicy.injectCommercialAmounts(json);
+    }
+
+    assertAmount("net", "500", json, InvoiceLineAmountSupport.FIELD_LINE_NET_AMOUNT);
+    assertAmount("gross", "605", json, InvoiceLineAmountSupport.FIELD_GROSS_AMOUNT);
+  }
+
+  /**
+   * On MCP the callout re-fire runs before the pre-hook, and the product callout's chained
+   * {@code SL_Invoice_Amt} publishes a net and tax base of 0 (the selector carries no price). A 0
+   * there is the re-fire's, not the caller's: a product change stored net 0 with the right gross.
+   */
+  @Test
+  void aZeroAmountFromTheRefireIsDerivedAgain() throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\",\"unitPrice\":50,\"listPrice\":50,"
+        + "\"etgoDiscount\":0,\"tax\":\"TAX21\",\"lineNetAmount\":0,\"taxableAmount\":0,"
+        + "\"grossAmount\":0}");
+    NeoContext ctx = NeoContext.builder().specName("purchase-invoice").entityName("lines")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(LineAmountTestSupport.STORED_LINE_ID).requestBody(json).build();
+
+    try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(21.0, storedLine())) {
+      InvoiceLineAmountSupport.deriveAmountsOnUpdate(ctx);
+    }
+
+    assertAmount("net", "500", json, InvoiceLineAmountSupport.FIELD_LINE_NET_AMOUNT);
+    assertAmount("gross", "605", json, InvoiceLineAmountSupport.FIELD_GROSS_AMOUNT);
+    assertAmount("tax base", "500", json, InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
+  }
+
+  /** A product alone is no amount input, yet the new product's gross needs the stored quantity. */
+  @Test
+  void aProductOnlyChangeStillCarriesTheStoredQuantity() throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\"}");
+    NeoContext ctx = NeoContext.builder().specName("sales-invoice").entityName("lines")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(LineAmountTestSupport.STORED_LINE_ID).requestBody(json).build();
+
+    try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(21.0, storedLine())) {
+      InvoiceLineAmountSupport.deriveAmountsOnWrite(ctx);
+    }
+
+    assertAmount("stored quantity", "10", json, InvoiceLineAmountSupport.FIELD_INVOICED_QTY);
+    assertFalse(json.has(InvoiceLineAmountSupport.FIELD_UNIT_PRICE), json.toString());
+    assertFalse(json.has(InvoiceLineAmountSupport.FIELD_TAX), json.toString());
+    assertFalse(json.has(InvoiceLineAmountSupport.FIELD_GROSS_UNIT_PRICE), json.toString());
+  }
+
+  static Stream<Arguments> storedGrossPrice() {
+    return Stream.of(
+        // label, patch, whether the stored gross price (29.65) is carried
+        Arguments.of("a new price makes the stored gross price stale", "{\"unitPrice\":30}", false),
+        Arguments.of("a quantity alone carries it", "{\"invoicedQuantity\":20}", true));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("storedGrossPrice")
+  void theStoredGrossPriceIsCarriedOnlyWithoutANewPrice(String label, String patch,
+      boolean carried) throws Exception {
+    JSONObject json = new JSONObject(patch);
+    NeoContext ctx = NeoContext.builder().specName("purchase-invoice").entityName("lines")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(LineAmountTestSupport.STORED_LINE_ID).requestBody(json).build();
+
+    try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(21.0,
+        LineAmountTestSupport.storedInvoiceLine("10", "24.5", "25", "2", "29.65", "TAX21"))) {
+      InvoiceLineAmountSupport.deriveAmountsOnWrite(ctx);
+    }
+
+    assertAmount(label, carried ? "29.65" : null, json,
+        InvoiceLineAmountSupport.FIELD_GROSS_UNIT_PRICE);
+  }
+
+  static Stream<Arguments> amountsInTheBody() {
+    return Stream.of(
+        // label, body amounts, expected net, gross (stored quantity 10 x unitPrice 50)
+        Arguments.of("non-zero amounts are the caller's",
+            ",\"lineNetAmount\":7,\"grossAmount\":8.47", "7", "8.47"),
+        Arguments.of("only the zero one is derived again",
+            ",\"lineNetAmount\":0,\"grossAmount\":8.47", "500", "8.47"));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("amountsInTheBody")
+  void onlyAZeroAmountInTheBodyIsDerivedAgain(String label, String amounts, String net,
+      String gross) throws Exception {
+    JSONObject json = new JSONObject("{\"product\":\"P2\",\"unitPrice\":50" + amounts + "}");
+    NeoContext ctx = NeoContext.builder().specName("sales-invoice").entityName("lines")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(LineAmountTestSupport.STORED_LINE_ID).requestBody(json).build();
+
+    try (MockedStatic<OBDal> dal = LineAmountTestSupport.taxRate(21.0, storedLine())) {
+      InvoiceLineAmountSupport.deriveAmountsOnUpdate(ctx);
+    }
+
+    assertAmount(label, net, json, InvoiceLineAmountSupport.FIELD_LINE_NET_AMOUNT);
+    assertAmount(label, gross, json, InvoiceLineAmountSupport.FIELD_GROSS_AMOUNT);
+  }
+
+  /** What {@code filterWriteRequest} drops from a REST update: the line's read-only amounts. */
+  private static void dropReadOnlyAmounts(JSONObject body) {
+    body.remove(InvoiceLineAmountSupport.FIELD_LINE_NET_AMOUNT);
+    body.remove(InvoiceLineAmountSupport.FIELD_GROSS_AMOUNT);
+    body.remove(InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
+  }
+
   static Stream<Arguments> taxableOnUpdate() {
     return Stream.of(
         // label, patch, expected taxableAmount (null: not written)
@@ -720,8 +1124,9 @@ class InvoiceLineAmountSupportTest {
         Arguments.of("100 % discount → 0", "{\"etgoDiscount\":100}", "0"),
         Arguments.of("the caller's own net is followed", "{\"invoicedQuantity\":20,\"lineNetAmount\":480}",
             "480"),
-        Arguments.of("an explicit taxableAmount is the caller's",
-            "{\"invoicedQuantity\":20,\"taxableAmount\":123}", "123"),
+        // ETP-6481: the tax base is never the caller's to choose; REST drops it, MCP now replaces it
+        Arguments.of("a taxableAmount the patch sends is replaced by the derived net",
+            "{\"invoicedQuantity\":20,\"taxableAmount\":123}", "490"),
         Arguments.of("nothing the amounts depend on changes → untouched",
             "{\"project\":\"P1\"}", null));
   }
@@ -747,5 +1152,48 @@ class InvoiceLineAmountSupportTest {
             InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
       }
     }
+  }
+
+  // ── ETP-6481: taxableAmountFollowsNet, the completeFilteredWrite step of the line handlers ──
+
+  static Stream<Arguments> taxableAmountFollowsNetCases() {
+    return Stream.of(
+        // label, body, expected taxableAmount (null: absent)
+        Arguments.of("net present, no tax base → net", "{\"lineNetAmount\":245}", "245"),
+        Arguments.of("an existing tax base is overwritten by the net",
+            "{\"lineNetAmount\":245,\"taxableAmount\":0}", "245"),
+        Arguments.of("a stale tax base is overwritten by the net",
+            "{\"lineNetAmount\":490,\"taxableAmount\":250}", "490"),
+        Arguments.of("net 0 → 0", "{\"lineNetAmount\":0,\"taxableAmount\":99}", "0"),
+        Arguments.of("negative net (return) keeps its sign", "{\"lineNetAmount\":-37.5}", "-37.5"),
+        Arguments.of("net as a string is parsed", "{\"lineNetAmount\":\"12.34\"}", "12.34"),
+        Arguments.of("no net → body unchanged, tax base absent", "{\"project\":\"P1\"}", null));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("taxableAmountFollowsNetCases")
+  void taxableAmountFollowsNetCopiesTheNetOntoTheTaxBase(String label, String body,
+      String expected) throws Exception {
+    JSONObject json = new JSONObject(body);
+
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(json);
+
+    assertAmount(label, expected, json, InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
+  }
+
+  @Test
+  void taxableAmountFollowsNetLeavesTheTaxBaseOfANetlessBodyUntouched() throws Exception {
+    JSONObject json = new JSONObject("{\"taxableAmount\":123}");
+
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(json);
+
+    assertAmount("no net: the value is not ours to touch", "123", json,
+        InvoiceLineAmountSupport.FIELD_TAXABLE_AMOUNT);
+  }
+
+  @Test
+  void taxableAmountFollowsNetToleratesANullBody() {
+    org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+        () -> InvoiceLineAmountSupport.taxableAmountFollowsNet(null));
   }
 }

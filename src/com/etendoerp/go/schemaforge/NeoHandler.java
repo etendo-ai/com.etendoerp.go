@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.structure.BaseOBObject;
 
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
@@ -317,6 +318,28 @@ public interface NeoHandler {
   }
 
   /**
+   * Last word on the body of a REST or batch write, after the field filter, the callouts and the
+   * commercial amounts ({@code NeoCommercialLinePolicy.injectCommercialAmounts}) have run and right
+   * before it is saved (ETP-6481).
+   *
+   * <p><b>Why it exists.</b> The field filter drops on update every read-only field, and on create
+   * every field the spec does not include, so a value this customization's {@link #handle} derived
+   * for such a field never reaches the save. Here the customization can derive it again from the
+   * final body, which already went through the field filter and the server's derivations (on
+   * create the filter keeps the spec's read-only fields, so a value in it may be the caller's).
+   * The MCP write verbs do not filter the body this way and do not call it.
+   *
+   * <p>Called by {@code NeoCrudHandler} on the default create ({@code executePostCreate}, REST and
+   * {@code /batch}) and update ({@code executeUpdate}) steps. The keys are DAL property names. The
+   * default does nothing. Must never throw.
+   *
+   * @param context the write context
+   * @param body    the body about to be saved; mutated in place
+   */
+  default void completeFilteredWrite(NeoContext context, JSONObject body) {
+  }
+
+  /**
    * Declares the DAL property names whose value on create this customization decides, so a create
    * callout that proposes a different value for them is not reported as a superseded default
    * (ETP-5680).
@@ -595,6 +618,22 @@ public interface NeoHandler {
    */
   default Set<String> agentExcludedActions() {
     return Collections.emptySet();
+  }
+
+  /**
+   * The name the user knows this customization's window by, in the request language, when it is
+   * not the AD window name (ETP-6365: a window renamed only while a per-account flag is on).
+   *
+   * <p>Read by the MCP only, for {@code windowName} in {@code etendo_discover} and the
+   * {@code etendo://specs} resources, on the spec's header (level 0) entity. The SPA names its
+   * menu entries itself.</p>
+   *
+   * <p>Returns {@code Optional.empty()} by default: the translated AD window name stays.</p>
+   *
+   * @return the name to advertise, or empty to keep the AD window name
+   */
+  default Optional<String> windowDisplayName() {
+    return Optional.empty();
   }
 
   /**

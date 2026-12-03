@@ -323,6 +323,10 @@ final class RemittanceDueItems {
       return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_SELECTION_FAILED,
           failure);
     }
+    NeoResponse taken = RemittanceTakenDetailsGuard.refuse(remittance);
+    if (taken != null) {
+      return taken;
+    }
     long created = Math.max(0L, countLines(remittance) - before);
     JSONObject body = new JSONObject();
     body.put("created", created);
@@ -481,6 +485,10 @@ final class RemittanceDueItems {
         rollback();
         return NeoMessageText.error(NeoActionContract.SC_UNPROCESSABLE, MSG_SELECTION_FAILED,
             failure);
+      }
+      NeoResponse taken = RemittanceTakenDetailsGuard.refuse(remittance);
+      if (taken != null) {
+        return taken;
       }
       message = RemittanceDueSelection.successText(result, plan.created + (long) plan.updated);
     }
@@ -657,7 +665,7 @@ final class RemittanceDueItems {
   }
 
   /** @return the outstanding amount of each of {@code ids} that is a candidate, by id */
-  private static Map<String, BigDecimal> outstandingOf(Criteria criteria, Set<String> ids) {
+  static Map<String, BigDecimal> outstandingOf(Criteria criteria, Set<String> ids) {
     Map<String, BigDecimal> outstanding = new HashMap<>();
     if (ids.isEmpty()) {
       return outstanding;
@@ -690,7 +698,7 @@ final class RemittanceDueItems {
   }
 
   /** Removes the given lines of {@code remittance}, as REM's own line removal does. */
-  private static void deleteLines(Remittance remittance, List<String> lineIds) {
+  static void deleteLines(Remittance remittance, List<String> lineIds) {
     Set<String> ids = new HashSet<>(lineIds);
     remittance.getREMRemittanceLineList().removeIf(line -> ids.contains(line.getId()));
     for (String id : lineIds) {

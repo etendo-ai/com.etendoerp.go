@@ -61,7 +61,6 @@ public final class OnboardingDatasetDefinition {
       "C_ACCTSCHEMA_GL",
       "C_ACCTSCHEMA_TABLE",
       "C_BP_GROUP",
-      "C_BP_TAXCATEGORY",
       "C_CALENDAR",
       "C_DOCTYPE",
       // ETP-5079: C_DOCTYPE_TRL was missing from this allowlist, so a new tenant got 49 doc
@@ -77,9 +76,12 @@ public final class OnboardingDatasetDefinition {
       "C_PAYMENTTERM",
       "C_PERIOD",
       "C_PERIODCONTROL",
-      // NOTE: C_TAX and C_TAXCATEGORY are intentionally NOT imported per-client. They are now
-      // provisioned at system level (ad_client_id = '0') and shared by every tenant; imported
-      // products and the client-level C_BP_TAXCATEGORY reference those system rows directly. The
+      // NOTE: C_TAX, C_TAXCATEGORY and C_BP_TAXCATEGORY are intentionally NOT imported
+      // per-client. They are provisioned at system level (ad_client_id = '0') by the
+      // Spanish_Fiscal_Taxes_Go dataset and shared by every tenant; imported products reference
+      // those system rows directly. C_BP_TAXCATEGORY joined them in ETP-6428: a system tax can
+      // only point at a system BP tax category, so per-client copies left every withholding tax
+      // without its category and C_GETTAX proposed a -24%R variant to every vendor. The
       // per-client posting accounts (C_TAX_ACCT) ARE still client-level and are created by
       // OnboardingAccountingWiringService against the system taxes.
       "C_VALIDCOMBINATION",

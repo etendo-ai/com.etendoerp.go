@@ -75,8 +75,9 @@ import org.openbravo.service.json.JsonUtils;
  * </ul>
  * <p>Everything else (save, flush, the dirty-session loop, the session clear, the refresh of
  * computed columns, {@code doPreAction}/{@code doPostAction}, the error shapes) is byte-for-byte
- * core behaviour. The naming follows the module's existing convention for
- * "deliberately leaves the commit to the caller" — see
+ * core behaviour, except that a saved row the save removed is refused by key instead of failing
+ * with a {@code NullPointerException} (ETP-6247, see {@code refreshBobsFromDb}). The naming
+ * follows the module's existing convention for "deliberately leaves the commit to the caller" — see
  * {@code FiscalDeclCrudHandler#replaceIncidentsNoCommit} (ETP-4456).</p>
  *
  * <h2>Single writes too, and why (ETP-5782)</h2>
@@ -123,6 +124,12 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
 
   /** Duplicated from core's private constant — see the class javadoc on silent drift. */
   private static final String ADD_FLAG = "_doingAdd";
+
+  /**
+   * The refusal for a saved row that the save itself removed (ETP-6247); a catalog-only key of
+   * {@code messages/neo_hints_<lang>.properties}, see {@link NeoMessageText}.
+   */
+  static final String MSG_RECORD_REMOVED_ON_SAVE = "ETGO_RecordRemovedOnSave";
 
   private static NeoBatchJsonDataService instance;
 
@@ -423,17 +430,30 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
   }
 
   /**
-   * Core's post-clear refresh loop, verbatim. Extracted from {@link #persistWithoutCommitting}
-   * purely to reduce its cognitive complexity (Sonar).
+   * Core's post-clear refresh loop, verbatim except for the missing-row check below. Extracted
+   * from {@link #persistWithoutCommitting} purely to reduce its cognitive complexity (Sonar).
+   *
+   * <p><b>Deviation from core (ETP-6247).</b> Core dereferences the re-fetched object
+   * unconditionally, so a row that something in the save removed — an event observer that
+   * orphan-deletes it through its parent's collection, a trigger — failed with a
+   * {@code NullPointerException} ({@code "refreshedBob" is null}), answered as an unexplained
+   * server error. Here it is a keyed refusal ({@value #MSG_RECORD_REMOVED_ON_SAVE}); the rollback
+   * is unchanged — the catch of {@link #update(Map, String)} answers it through core's
+   * {@code JsonUtils.convertExceptionToJson}, which rolls the transaction back, and a batch rolls
+   * back the whole set, as for any other failed operation.
    *
    * @param bobs the objects to re-fetch from the database
    * @return the refreshed objects, in the same order as {@code bobs}
+   * @throws MessageKeyedException when an object saved by this write is no longer in the database
    */
   private List<BaseOBObject> refreshBobsFromDb(List<BaseOBObject> bobs) {
     final List<BaseOBObject> refreshedBobs = new ArrayList<>();
     for (BaseOBObject bob : bobs) {
       // forcing fetch from DB
       BaseOBObject refreshedBob = OBDal.getInstance().get(bob.getEntityName(), bob.getId());
+      if (refreshedBob == null) {
+        throw MessageKeyedException.withArgs(MSG_RECORD_REMOVED_ON_SAVE);
+      }
 
       // if object has computed columns refresh from the database too
       if (refreshedBob.getEntity().hasComputedColumns()) {

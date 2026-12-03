@@ -1128,7 +1128,7 @@ public class NeoProcessService {
     if (bundleResult instanceof OBError) {
       OBError error = (OBError) bundleResult;
       result.put(STATUS, error.getType().toLowerCase());
-      result.put("title", StringUtils.defaultString(error.getTitle()));
+      result.put("title", safeParseTranslation(StringUtils.defaultString(error.getTitle())));
       result.put(MESSAGE,
           safeParseTranslation(StringUtils.defaultString(error.getMessage())));
 

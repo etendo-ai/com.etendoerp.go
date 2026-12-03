@@ -59,21 +59,120 @@ final class RemittanceHeaderWrites {
     if (!create && !update && !delete) {
       return null;
     }
+    // ETP-6516: the account and the type are chosen by the caller, never defaulted. First on a
+    // create, before anything is provisioned and before the generic mandatory-defaults pass
+    // (REST) can pick the first combo option.
+    NeoResponse refusal = create ? requireChosenAccountAndType(context) : null;
+    if (refusal != null) {
+      return refusal;
+    }
+    // On a create there is no stored record to check: the account is set up first, before
+    // anything is loaded.
+    refusal = create ? provisionNamedAccount(handler, context.getRequestBody()) : null;
+    if (refusal != null) {
+      return refusal;
+    }
     Remittance stored = create ? null : handler.loadRemittance(context.getRecordId());
     if (!create && stored == null) {
       return null; // the generic CRUD answers the missing record
     }
-    if (stored != null && Boolean.TRUE.equals(stored.isProcessed())) {
-      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_PROCESSED);
+    refusal = processedRefusal(stored);
+    if (refusal != null) {
+      return refusal;
     }
     JSONObject body = context.getRequestBody();
     if (delete || body == null) {
       return null;
     }
+    return validateBody(handler, body, stored, create, update);
+  }
+
+  /**
+   * ETP-6516 — a CREATE must name its account and its type: 422
+   * {@code ETGO_RemittanceAccountRequired} / {@code ETGO_RemittanceTypeRequired} when one is
+   * missing (account first). Without this the generic mandatory-defaults pass would silently pick
+   * the first combo option, an account this window never validated. "Missing" is judged on what
+   * the CALLER sent: on the channels that fill defaults before the pre-hook (MCP create, batch)
+   * the hook context carries the caller's own key set
+   * ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}); on REST the body is the request itself. A
+   * blank or JSON null value counts as missing. Updates are never refused here.
+   */
+  private static NeoResponse requireChosenAccountAndType(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (!chosen(context, body, RemittanceHeaderHandler.FIELD_ACCOUNT)) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_ACCOUNT_REQUIRED);
+    }
+    if (!chosen(context, body, RemittanceHeaderHandler.FIELD_TYPE)) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_TYPE_REQUIRED);
+    }
+    return null;
+  }
+
+  private static boolean chosen(NeoContext context, JSONObject body, String field) {
+    Object provided = context.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
+    if (provided instanceof java.util.Collection
+        && !((java.util.Collection<?>) provided).contains(field)) {
+      return false;
+    }
+    return body != null && RemittanceHeaderHandler.idOf(body.opt(field)) != null;
+  }
+
+  /** The processed-remittance 422 when {@code stored} is processed, else {@code null}. */
+  private static NeoResponse processedRefusal(Remittance stored) {
+    if (stored != null && Boolean.TRUE.equals(stored.isProcessed())) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_PROCESSED);
+    }
+    return null;
+  }
+
+  /**
+   * The checks of a create or update body, once the processed check passed: the account setup of an
+   * update (after the processed check, so a refused update never provisions anything; a failure
+   * returns at once, the stored remittance loaded before is not used after the rollback), the
+   * suggested name of a create, then {@link #validateFields}.
+   */
+  private static NeoResponse validateBody(RemittanceHeaderHandler handler, JSONObject body,
+      Remittance stored, boolean create, boolean update) throws JSONException {
+    if (update) {
+      NeoResponse provisioning = provisionNamedAccount(handler, body);
+      if (provisioning != null) {
+        return provisioning;
+      }
+    }
     if (create) {
       RemittanceNameCallout.fillSuggestedName(handler, body);
     }
     return validateFields(handler, body, stored, create);
+  }
+
+  /**
+   * CP-16 of ETP-6148 — the account half of the account-and-type rule, the fallback of the
+   * {@code prepareRemittanceAccount} action: when the body names a never-linked Bank account
+   * (created before the {@code sepa-remittances} flag, or with it off) of an organization the
+   * caller can read, its remittance methods are provisioned
+   * ({@link RemittanceHeaderHandler#provisionIfNeverLinked}); the selectors only offer it. Runs
+   * first on a create (nothing loaded yet) and right after the processed check on an update, so a
+   * refused update never provisions. When it fails, or the account's organization is not
+   * readable, the answer is 422 {@value RemittanceHeaderHandler#MSG_ACCOUNT_NOT_ALLOWED}, built
+   * from the message catalog BEFORE the rollback (the rollback closes the session) and returned
+   * at once, so no entity loaded before the failure is used after it. Inside a batch the rollback
+   * is the batch's: a failed operation rolls the whole set back, so the dirty session is never
+   * committed. An account already linked costs one count query and nothing else.
+   *
+   * @return the 422, or {@code null} to go on
+   */
+  private static NeoResponse provisionNamedAccount(RemittanceHeaderHandler handler,
+      JSONObject body) {
+    String accountId = body != null && body.has(RemittanceHeaderHandler.FIELD_ACCOUNT)
+        ? RemittanceHeaderHandler.idOf(body.opt(RemittanceHeaderHandler.FIELD_ACCOUNT))
+        : null;
+    if (accountId == null || handler.provisionIfNeverLinked(accountId)) {
+      return null;
+    }
+    NeoResponse refusal = NeoMessageText.error(SC_UNPROCESSABLE,
+        RemittanceHeaderHandler.MSG_ACCOUNT_NOT_ALLOWED);
+    handler.rollbackRefusedWrite();
+    return refusal;
   }
 
   /**
@@ -391,7 +490,7 @@ final class RemittanceHeaderWrites {
   }
 
   /**
-   * A new or changed due date (the charge / credit date) cannot be earlier than today, the
+   * A new or changed due date (the expected date) cannot be earlier than today, the
    * server's calendar day in the JVM default time zone ({@link RemittanceHeaderHandler#today()}).
    * Checked only when the body carries {@code dueDate} and, on update, only when it differs from
    * the stored day, so a remittance whose stored date is already in the past stays editable in its

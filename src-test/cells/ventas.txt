@@ -6,7 +6,7 @@
 # Tests comunes a ventas y compras (src-test/cells/compartidos/ventas-compras.txt)
 @incluye ventas-compras
 
-# --- con mocks (57)
+# --- con mocks (58)
 com.etendoerp.go.portal.PortalContactShareTest
 com.etendoerp.go.portal.PortalCurrencyTotalsTest
 com.etendoerp.go.portal.PortalDecisionEntryTest
@@ -20,6 +20,7 @@ com.etendoerp.go.portal.PortalLinkServiceTest
 com.etendoerp.go.portal.PortalLogoReferenceTest
 com.etendoerp.go.portal.PortalPrintableTest
 com.etendoerp.go.portal.PortalRateLimiterTest
+com.etendoerp.go.portal.PortalRenewalRecipientsTest
 com.etendoerp.go.portal.PortalServletTest
 com.etendoerp.go.portal.PortalSessionTrackerTest
 com.etendoerp.go.portal.PortalUsageEventsTest
@@ -27,6 +28,7 @@ com.etendoerp.go.schemaforge.AgingReportHandlerTest
 com.etendoerp.go.schemaforge.BpLocationHandlerTest
 com.etendoerp.go.schemaforge.BusinessPartnerHandlerTest
 com.etendoerp.go.schemaforge.CloneShipmentHookTest
+com.etendoerp.go.schemaforge.ContactCategoryRequiredFieldsTest
 com.etendoerp.go.schemaforge.ContactIdentityRulesTest
 com.etendoerp.go.schemaforge.ContactNameSyncHandlerTest
 com.etendoerp.go.schemaforge.ContactPortalLinkActionTest

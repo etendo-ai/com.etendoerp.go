@@ -114,6 +114,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionHandler
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionEndpoint
  * @covers com.etendoerp.go.schemaforge.ContactsLocationAddressHandler
+ * @covers com.etendoerp.go.schemaforge.ProductCostingHandler
  * @covers com.etendoerp.go.schemaforge.NeoRequestRouter
  * @covers com.etendoerp.go.schemaforge.util.NeoHandlerLookup
  * @covers com.etendoerp.go.schemaforge.util.NeoReportCallability
@@ -148,7 +149,9 @@ class NeoExtensionMigrationTest {
       new Binding(ContactsLocationAddressHandler.class, "contacts", "locationAddress"),
       // ETP-6148 / ETP-6154: the bank connection report spec, its row's qualifier removed.
       new Binding(FinancialAccountBankConnectionHandler.class, "financial-account-bank-connection",
-          "financial-account-bank-connection") };
+          "financial-account-bank-connection"),
+      // ETP-6504: the product Costing tab, its row's qualifier removed.
+      new Binding(ProductCostingHandler.class, "product", "costing") };
 
   /** The bean classes to deploy in the mocked CDI container, one per migrated binding. */
   private static final List<Class<? extends NeoHandler>> MIGRATED_TYPES = Stream.of(MIGRATED)

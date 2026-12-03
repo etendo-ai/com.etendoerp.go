@@ -62,7 +62,9 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  *       the outcome (CT/PT), flags the remittance settled and answers {@code {status, settledOn}};
  *       a failure of the settlement, or an outcome that is not CT/PT, is a 422 with the
  *       transaction rolled back;</li>
- *   <li>concurrency: both lock the remittance row BEFORE reading its state, so two concurrent
+ *   <li>{@code markPendingSend}: only a processed remittance in SB goes back to PR; every other
+ *       state is a 422 and nothing is written;</li>
+ *   <li>concurrency: all lock the remittance row BEFORE reading its state, so two concurrent
  *       requests cannot both pass the check (a double settlement).</li>
  * </ul>
  * The REM status util, the settlement and the request-context scope are mocked seams; {@code
@@ -130,21 +132,21 @@ class RemittanceStatusActionTest {
   // ---------------------------------------------------------------- requests
 
   @ParameterizedTest
-  @ValueSource(strings = { "markSent", "markCollected" })
+  @ValueSource(strings = { "markSent", "markCollected", "markPendingSend" })
   void aGetIsA405(String name) throws Exception {
     assertEquals(405, handler.handle(context("GET", name)).getHttpStatus());
     verify(handler, never()).loadRemittance(any());
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "markSent", "markCollected" })
+  @ValueSource(strings = { "markSent", "markCollected", "markPendingSend" })
   void anUnknownRemittanceIsA404(String name) throws Exception {
     doReturn(null).when(handler).loadRemittance(REM_ID);
     assertEquals(404, handler.handle(context("POST", name)).getHttpStatus());
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "markSent", "markCollected" })
+  @ValueSource(strings = { "markSent", "markCollected", "markPendingSend" })
   void bothAnswer403WhileTheFlagIsOff(String name) throws Exception {
     doReturn(false).when(handler).isFlagEnabled();
     assertEquals(403, handler.handle(context("POST", name)).getHttpStatus());
@@ -157,6 +159,9 @@ class RemittanceStatusActionTest {
     assertTrue(handler.actionContracts().get("markSent").getParams().isEmpty());
     assertTrue(RemittanceStatusAction.serves("markSent"));
     assertTrue(RemittanceStatusAction.serves("markCollected"));
+    assertTrue(handler.actionContracts().get("markPendingSend").isMutating());
+    assertTrue(handler.actionContracts().get("markPendingSend").getParams().isEmpty());
+    assertTrue(RemittanceStatusAction.serves("markPendingSend"));
     assertFalse(RemittanceStatusAction.serves("confirm"));
   }
 
@@ -192,7 +197,7 @@ class RemittanceStatusActionTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "markSent", "markCollected" })
+  @ValueSource(strings = { "markSent", "markCollected", "markPendingSend" })
   void anUnknownRemittanceIsNotLocked(String name) throws Exception {
     doReturn(null).when(handler).loadRemittance(REM_ID);
 
@@ -233,6 +238,51 @@ class RemittanceStatusActionTest {
 
     assertEquals(422, response.getHttpStatus());
     assertEquals(RemittanceStatusAction.MSG_SENT_NOT_ALLOWED, messageKey(response));
+  }
+
+  // ---------------------------------------------------------------- markPendingSend
+
+  @Test
+  void aSentRemittanceGoesBackToPendingSend() throws Exception {
+    remittance = remittance(true, RemittanceStatusUtil.SENT_TO_BANK);
+    doReturn(remittance).when(handler).loadRemittance(REM_ID);
+
+    NeoResponse response = handler.handle(context("POST", "markPendingSend"));
+
+    assertEquals(200, response.getHttpStatus(), String.valueOf(response.getBody()));
+    assertEquals("PR", response.getBody().getString("status"));
+    verify(remittance).set(STATUS, RemittanceStatusUtil.PROCESSED);
+    verify(dal).save(remittance);
+    InOrder order = inOrder(handler, remittance);
+    order.verify(handler).lockRemittance(remittance);
+    order.verify(remittance).isProcessed();
+    action.verify(() -> RemittanceStatusAction.settle(any()), never());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "PE", "PR", "CT", "PT", "CP", "PP", "AN" })
+  void anyStatusOtherThanSbCannotGoBackToPendingSend(String from) throws Exception {
+    remittance = remittance(true, from);
+    doReturn(remittance).when(handler).loadRemittance(REM_ID);
+
+    NeoResponse response = handler.handle(context("POST", "markPendingSend"));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceStatusAction.MSG_PENDING_SEND_NOT_ALLOWED, messageKey(response));
+    verify(remittance, never()).set(any(), any());
+    verify(dal, never()).save(any());
+  }
+
+  @Test
+  void anUnprocessedRemittanceCannotGoBackToPendingSend() throws Exception {
+    remittance = remittance(false, RemittanceStatusUtil.SENT_TO_BANK);
+    doReturn(remittance).when(handler).loadRemittance(REM_ID);
+
+    NeoResponse response = handler.handle(context("POST", "markPendingSend"));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceStatusAction.MSG_PENDING_SEND_NOT_ALLOWED, messageKey(response));
+    action.verify(() -> RemittanceStatusAction.markBackToProcessed(any()), never());
   }
 
   // ---------------------------------------------------------------- markCollected

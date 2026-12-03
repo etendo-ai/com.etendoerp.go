@@ -153,9 +153,13 @@ redeploy.
 
 `etendo.go.configcat.sdkKey` (JVM system property or `Openbravo.properties`) or the environment
 variable `ETGO_CONFIGCAT_SDK_KEY` selects ConfigCat when the Datadog arm is not selected. Note the
-spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. While Datadog rolls
-out, ConfigCat stays as the second arm so an environment whose image has not gained the agent keeps
-reading hosted flags.
+spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. Datadog is the
+primary control plane since ETP-5751. ConfigCat is kept **on purpose** as the second arm
+(fallback): an environment whose image has not gained the Datadog agent keeps reading hosted flags,
+and the `VITE_FLAGS_PROVIDER=configcat` rollback of the web client stays available. Retiring it (the
+`configcat` dependency, its registration in `GoFeatureFlags`, the `Email` attribute spelling and
+`@configcat/sdk` in the web client) is out of scope of ETP-5751 and belongs to the infrastructure
+owners; until then, do not remove the arm.
 
 The provider is bound to the OpenFeature **domain** `etendo-go` rather than the global default
 provider, so this module cannot clobber a provider installed by another module.
@@ -177,7 +181,6 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `bp-portal-link` | `etendo.go.flags.bp-portal-link` | `ETGO_FLAG_BP_PORTAL_LINK` | absent ⇒ **`false`** |
 | `environment-access-enforcement-off` | `etendo.go.flags.environment-access-enforcement-off` | `ETGO_FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF` | absent ⇒ **`false`** = enforcing (an OFF switch — see its section below) |
 | `onboarding-tenant-pool` | `etendo.go.flags.onboarding-tenant-pool` | `ETGO_FLAG_ONBOARDING_TENANT_POOL` | absent ⇒ **`false`** |
-| `mcp-modern-era-disabled` | `etendo.go.flags.mcp-modern-era-disabled` | `ETGO_FLAG_MCP_MODERN_ERA_DISABLED` | absent ⇒ **`false`** (dual-era on) |
 | `batch-callout-skip-disabled` | `etendo.go.flags.batch-callout-skip-disabled` | `ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED` | absent ⇒ **`false`** (opt-in skip honoured) |
 | `contact-category-type` | `etendo.go.flags.contact-category-type` | `ETGO_FLAG_CONTACT_CATEGORY_TYPE` | absent ⇒ **`false`** (pre-ETP-5791 contact behaviour); per account on a hosted arm only — see its section below |
 | `billing-reconciliation-schedule` | `etendo.go.flags.billing-reconciliation-schedule` | `ETGO_FLAG_BILLING_RECONCILIATION_SCHEDULE` | absent ⇒ **`false`** (no schedule is planted) |
@@ -190,7 +193,12 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `sepa-remittances` | `etendo.go.flags.sepa-remittances` | `ETGO_FLAG_SEPA_REMITTANCES` | absent ⇒ **`false`** (no SEPA remittances: settings and the `remittance` spec refused, mandate keys dropped; per account on a hosted arm only; TTL 2027-03-31, provisional) — see its section below |
 | `sii-import-dua` | `etendo.go.flags.sii-import-dua` | `ETGO_FLAG_SII_IMPORT_DUA` | absent ⇒ **`false`** (no imports with DUA: turning `etgoImportDua` on, purchase-invoice tax-line writes and `siiDeferredVat` refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
-| `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; placeholder TTL 2027-03-31) — see its section below |
+| `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
+| `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
+| `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
+| `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
+| `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | *(pattern for a new flag)* | `etendo.go.flags.<key>` | `ETGO_FLAG_<KEY>` | absent ⇒ **`false`** |
 
 `bp-portal-link` (ETP-5267, extended in ETP-6209) decides whether a sales document email —
@@ -226,10 +234,10 @@ Product window. One evaluator only, the backend: `ProductMovementsPolicy` evalua
 publishes the answer as `capabilities.productMovements`, and the tab reads that capability. The
 browser never evaluates the flag, so a rule on email, tenant or percentage cannot make the two ends
 disagree; a change reaches a user when the access map is next loaded. `ProductTransactionsHandler`
-asks the same policy before adding `etgoStockAfter` and `etgoProcessTime`. A request with no account is
+asks the same policy before adding `etgoStockAfter` and `etgoProcessTime`, and `ProductStockWarehouseHandler` (the `product/stock` rows, bound by `@NeoExtension`) before adding `etgoUomSymbol`, the `C_UOM.UOMSymbol` of the product's unit that the side panel prints after each quantity (left out when the UOM has no symbol). A request with no account is
 evaluated account-less and gets the default (off). Only behaviour is gated: the stored computed
 columns of `M_Transaction`, their triggers and the `ETGO_SF_*` configuration ship unconditionally, so
-run `update.database` and check `ad_scd_check` = 0 before targeting any account. The flag is not access control: with it off the `/transactions` rows (and the new `etgoWarehouse`, `etgoDocKind` and `etgoDocHeaderId` fields) stay readable under the role's entity and organization access; it only withholds `etgoStockAfter` and `etgoProcessTime` and hides the tab.
+run `update.database` and check `ad_scd_check` = 0 before targeting any account. The flag is not access control: with it off the `/transactions` rows (and the new `etgoWarehouse`, `etgoDocKind` and `etgoDocHeaderId` fields) stay readable under the role's entity and organization access; it only withholds `etgoStockAfter`, `etgoProcessTime` and `etgoUomSymbol` and hides the tab.
 
 `etgoProcessTime` is the time of day under each movement's date: `M_TRANSACTION.TRXPROCESSDATE` (timestamp without time zone, the server wall clock) as an ISO local date-time string `yyyy-MM-ddTHH:mm:ss`, fractions dropped and no time-zone conversion. It comes from the same statement as `etgoStockAfter` (no extra query), is display only (it changes neither ordering nor any other field), and is absent from a row with no process date.
 
@@ -573,24 +581,13 @@ claim never touches the pool and the filler run does nothing — onboarding is b
 classic path. The pool size and the other knobs are plain runtime properties, not flags. Full
 reference: [`onboarding-flow.md`](onboarding-flow.md), "Tenant pool".
 
-### `mcp-modern-era-disabled` (ETP-5640) — backend-only kill switch, inverted
-
-Turns off the stateless MCP era (spec 2026-07-28) on `/sws/mcp`: `true` makes `server/discover`
-answer `-32601` again and serves every request under the `initialize`-based era, exactly as before
-ETP-5640. **Inverted on purpose**: every flag resolves to `false` when it is missing or the control
-plane is unreachable, and that must leave the server dual-era rather than switch it off. Environment
-level only (evaluated with an empty context) — never target it per account, because MCP clients
-cache the era per origin and one origin serves every tenant. Its only caller is
-`McpRequestEra.modernEnabled()`. Retire it, keeping the modern path, once the modern era is stable in
-production. Full reference: [`neo-headless.md`](neo-headless.md) §4.12.30.
-
 ### `batch-callout-skip-disabled` (ETP-5676) — backend-only kill switch, inverted
 
 Turns off the per-batch redundant-callout skip: `true` makes every `/sws/neo/batch` and
 `etendo_batch` request run every create-cascade callout, even one sent with
 `_skipRedundantCallouts: true`. Unset or `false` honours that opt-in; a batch without it never
-skips anything either way. Inverted for the same reason as `mcp-modern-era-disabled`: a missing
-flag or an unreachable control plane must not change behaviour. Environment level (empty context),
+skips anything either way. **Inverted on purpose**: every flag resolves to `false` when it is missing
+or the control plane is unreachable, and that must not change behaviour. Environment level (empty context),
 evaluated once per batch; its only caller is `NeoBatchScope.calloutSkipKillSwitchOn()`. Retire it,
 keeping the skip, once the skip has run on real tenant imports without a wrong default. Full
 reference: [`neo-headless.md`](neo-headless.md) §4.3.6.
@@ -963,6 +960,35 @@ MCP):
 of an invoice whose check is already on, `hasManualTaxLines` and `aeatsiiFacturaIds` (the SII attachments of every record, for every
 invoice).
 
+### `currency-conversion-v2` (ETP-6365) — backend-only, per account, off by default
+
+Gates the **redesigned Currency Conversion window** (`conversion-rates`): the manual rates written
+through actions. Positive polarity: `true` = the redesign. Default and every failure = `false`, the
+window as it was before ETP-6365 (read-only). One evaluator, `CurrencyConversionV2Flag`, at request
+entry: `FeatureFlagContext.forAccount(GoAccountResolver.currentAccountEmail())`; write
+Datadog/ConfigCat rules on the lowercase `email` attribute. Locally
+`etendo.go.flags.currency-conversion-v2=true` / `ETGO_FLAG_CURRENCY_CONVERSION_V2=true` (Tomcat
+restart).
+
+**What it gates** (403 `feature_disabled`, `messageKeys = [ETGO_CurrencyConversionV2Disabled]`, on
+every channel — REST single, batch, MCP — because all of them reach the entity's customization,
+`ConversionRateHandler` (`@NeoExtension(spec = "conversion-rates", entity = "conversionRate")`); the
+list of gated requests is `ConversionRateFlagGate`):
+- the actions `createManualCurrency`, `createManualRate`, `updateManualRate` (each writes the rate
+  and its inverse) and their dry run `previewManualRate`;
+- `DELETE` of a rate (also the System-row delete answered by `refusalForReadOnlyTarget`) and any
+  generic `POST`/`PUT`/`PATCH`;
+- what the MCP is told: `actionContracts()` declares only the read actions while the flag is off,
+  so `etendo_schema(view:"actions")` and `etendo_discover` do not advertise the writes;
+- `SFWindowAccessMap`, which publishes `capabilities.currencyConversionV2`. The SPA route
+  `conversion-rates` renders the redesigned page when it is `true` and the generated read-only
+  window otherwise. The SPA never evaluates the flag and has no key for it.
+
+**Not gated:** the reads, `serverClock`, `currentRates`, `manualCurrencyOptions` and the
+`etgoRateStatus` column. **Known gap:** the entity's `DELETE` method comes from configuration
+(`ETGO_SF_ENTITY`), so `etendo_delete` still lists the spec while the flag is off; the call is
+refused with the 403 above.
+
 ### `mcp-routines` (ETP-6236) — backend-only, per account, off by default
 
 > Registry entry `mcp-routines` in `etendo_schema_forge` `flags-registry.json`. The only evaluator is
@@ -995,7 +1021,8 @@ accounts that should see the tool. The mcp-tests harness needs it on for a targe
 > `ReconciliationHandler.buildAutoMatch` and `buildPendingLines` (bounce pairs, the `bounce` state),
 > `ReconciliationHandler.applySuggestions` (`bouncePair` groups, and the KPI events through the
 > detection it hands to `BankBounceKpiTelemetry.ModalDecisions`),
-> `BankBouncePairService.discardPair`, `restorePair` and `dismissPair` (KPI-only, writes nothing),
+> `BankBouncePairService.discardPair`, `restorePair` and `dismissPair` (marks the rejection line
+> "No es un rechazo", `BankBounceDismissal`), `BankBounceDismissal.restoreSuggestion` (its undo),
 > every caller of `StatementLineFilter`
 > (whether discarded lines are honoured at all) and `BankStatementsHandler.loadStatements`.
 > Contract: `docs/neo-headless.md` §4.12.1.1, *Discarded lines and bounce pairs*.
@@ -1041,6 +1068,18 @@ the way `PortalLinkPolicy#currentAccountEmail` does (`GoAccountResolver.currentA
 same shape as `bp-portal-link`. No account, no email or a failed lookup means **off**, never on.
 Write Datadog rules on the lowercase `email` attribute against lowercase values. Evaluate per request
 and never cache the answer in a `static final`.
+
+**AI second layer (ETP-6359) is gated by this same flag.** There is no flag of its own, by product
+decision: the ticket asked for a separate `bank-bounce-ai` flag and it was deliberately not created,
+so there is no such key to target, register or retire (retiring `bank-bounce-suggestions` retires
+the AI too). With `bank-bounce-suggestions` on for the account and a Decisions API key configured,
+`autoMatch` also asks the Decisions API about the `review` pairs (`BankBounceAi`) and answers
+`bounceAiAssessments`; `discardPair` and the `bouncePair` groups of `applySuggestions` honour
+`choiceSource:"ai"` with a server-side check (409 `BOUNCE_AI_SUGGESTION_STALE`); and the decision
+KPI carries the `ai_*` properties. The AI cannot be switched off per account while the flag stays on. With the flag off none of it runs and Etendo is as before
+ETP-5581. The other off-ramps stay: no Copilot key, a running back-off, no concurrency slot, the
+daily cap, the MCP channel and batches (never annotated) and any failure each leave the answer
+without the field. Contract: `neo-headless.md` §4.12.1.1, *AI second layer*.
 
 **Turning it on locally:** `etendo.go.flags.bank-bounce-suggestions=true` in `Openbravo.properties`
 (or `ETGO_FLAG_BANK_BOUNCE_SUGGESTIONS=true` in Tomcat's environment), with no Datadog/ConfigCat arm
@@ -1126,6 +1165,74 @@ toggle points (`Psd2ImportSettingsFlag.isEnabled()` in the four handlers), delet
 (`BankStatementDeletion#prepareLegacy`, `MSG_STATEMENT_BANK_CONNECTED`,
 `FinancialAccountBankConnectionSupport#fetchProviderLogo`), the flag constant, this section and its
 table row, and the hosted setting. Keep the registry feature entry.
+
+### `unified-support-copilot` (ETP-6521, epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `unified-support-copilot` in this module's `flags-registry.json` (paths and
+> test specs); its header (description, owner, TTL) lives in `etendo_schema_forge`
+> `flags-registry.json`. The only evaluator is `SupportFeatureFlags`
+> (`GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT`).
+
+The Copilot (AI agent chat) is the one help and support window. Positive polarity: `true` = the
+unified window. Default and every failure = `false`: the legacy support chat, and the Copilot without
+support. **Evaluation scope: per account.** `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)` plus
+the `clientId` attribute (`SupportFeatureFlags.isEnabled`); write Datadog/ConfigCat rules on the
+lowercase `email` attribute. Locally `etendo.go.flags.unified-support-copilot=true` /
+`ETGO_FLAG_UNIFIED_SUPPORT_COPILOT=true` (Tomcat restart).
+
+**What it gates** (off ⇒ every answer exactly as before):
+- `capabilities.unifiedSupportCopilot`, published by `SFWindowAccessMap` (the SPA reads it on top of
+  `webmcp-agent-chat` and never evaluates it) and by `GET /sws/support/capabilities` (the AI BFF asks
+  it with the user's own credential before offering `consult_support`, handing a message to the
+  person or using its unified prompt; it never trusts the browser);
+- `SupportConversationsServlet` honours a Copilot chat id as the support case id (`conversationId`
+  on create) only when it is on, and a reopen resets the satisfaction rating only then;
+- the app context of support messages (the SPA's capture of screen, last actions and failed calls
+  with their `X-Request-Id`), validated by `SupportAppContext`;
+- seeded in ValerIA's session state with the two flags below: ValerIA's own diagnostics (server log,
+  GitHub known failures and roadmap, known errors).
+
+**TTL 2027-03-31 — placeholder, not a commitment.** Retire it when the rollout to every account is
+done: unwrap `SupportFeatureFlags.unifiedSupportCopilot`, the flag constant, this section and its
+table row, and the hosted setting. Keep the registry feature entry.
+
+### `copilot-native-support` (ETP-6521, epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `copilot-native-support` in this module's `flags-registry.json`. The only
+> evaluator is `SupportFeatureFlags.copilotNativeSupport`.
+
+The Copilot answers support itself (manual, escalation to a person through the core, diagnostics),
+without ValerIA. Positive polarity, default `false`. **Only meaningful with
+`unified-support-copilot` on:** `copilotNativeSupport` is unified AND native, so it reads off whenever
+the unified flag is off. Same per-account evaluation (email + `clientId`) and the same local property
+form (`etendo.go.flags.copilot-native-support` / `ETGO_FLAG_COPILOT_NATIVE_SUPPORT`).
+
+**What it gates:** `capabilities.copilotNativeSupport` of `GET /sws/support/capabilities` (the AI BFF
+reads both capabilities with the user's credential; the browser reads it from `SFWindowAccessMap`
+only to offer attaching files to the chat); `POST /sws/support/diagnostics` (roadmap, known
+failures, known-errors catalogue, server log of the failed requests; `404` when off, as if it did not
+exist); the escalation to a person with the files the user attached (`SupportJiraEscalation`,
+`SupportJiraAttachments`, kept in Etendo by `SupportAttachmentStore`). Off, the Copilot keeps
+consulting ValerIA through `consult_support`. TTL 2027-03-31, placeholder; retire it together with
+`unified-support-copilot`.
+
+### `support-ticket-on-escalation-only` and `support-direct-escalation` (ETP-6521, epic ETP-3504) — ValerIA's behaviour, per account, off by default
+
+> Contribution entries of the same names in this module's `flags-registry.json`. The only evaluator
+> is `SupportFeatureFlags` (`valeriaFlags`).
+
+ValerIA has no flag client. `SupportConversationsServlet` evaluates the flags when it creates the
+conversation (email + `clientId`, same lowercase `email` rules) and
+`SupportIntegrationClient.buildSessionState` seeds the result in the ADK session state (`flags`);
+ValerIA reads it with `feature_enabled`. A conversation created before the flags (no `flags` in its
+state) behaves as before.
+
+- `support-ticket-on-escalation-only`: ValerIA opens the Jira ticket only when a person is needed.
+  Off: she opens it on the first answered turn, as before.
+- `support-direct-escalation`: on a system failure she escalates directly. Off: she offers to
+  escalate, as before.
+
+Local properties: `etendo.go.flags.<key>=true`. TTL 2027-03-31, placeholder.
 
 ### `usage-aggregation-schedule` (ETP-5051) — backend-only, strictly off by default
 
