@@ -166,6 +166,29 @@ the existing `backend_*` telemetry event of each operation, emitted after commit
 `docs/ops/feature-usage-and-correlation.md` for dashboards, sampling, forwarding and APM
 prerequisites.
 
+## Slow Request Log (ETP-6560)
+
+`RequestTimingFilter` writes one `log.error` per request that takes longer than 10 s:
+
+```
+Slow Etendo GO request: POST /sws/go/onboarding took 12034 ms (threshold 10000 ms)
+Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list spec=sales-order] took 20112 ms (threshold 10000 ms)
+```
+
+- The bracket is optional. A servlet adds it by setting the request attribute
+  `RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE` to a short `String`. The filter reads it only for
+  a slow request, replaces control characters, and cuts it to 200 characters (a cut detail ends in `...`).
+  Without the attribute the line is byte-identical to the historical one, so existing Datadog searches
+  on non-MCP traffic keep matching.
+- The detail must never hold arguments, filters, record ids, user or tenant data.
+- `McpServlet.doPost` sets it right after parsing the JSON-RPC message, before routing: `mcp method=<method>`,
+  plus `tool=<tool> spec=<spec>` for `tools/call` (spec from `ToolRegistry.resolveSpecName`, omitted when the
+  tool has none). Each value is limited to `[A-Za-z0-9/_.:-]` and 64 characters. `resources/read` URIs are not
+  included. A request that fails before the message is parsed (authentication, access check, malformed JSON)
+  carries no detail and logs the plain line.
+- MCP slow lines therefore have a new message fingerprint in Datadog: group them by tool.
+- Correlate a slow line with the call's other log lines through the `rid` of the request.
+
 ## Payload Safety
 
 Payloads are allowlisted before reaching the sink.

@@ -235,6 +235,8 @@ public class McpServlet extends HttpServlet {
       toolName = TOOLS_CALL.equals(method) && callParams != null
           ? callParams.optString("name", null)
           : null;
+      // Before routing, so a call that throws or never returns still names itself in the slow line.
+      McpSlowRequestDetail.publish(request, method, toolName, callParams);
 
       log.debug("MCP request: method={}, id={}", method, id);
 
