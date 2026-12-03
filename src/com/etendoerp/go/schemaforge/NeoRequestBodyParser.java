@@ -105,6 +105,43 @@ public final class NeoRequestBodyParser {
   }
 
   /**
+   * Reads the body through {@link HttpServletRequest#getReader()} with its line breaks dropped, as
+   * the MCP JSON-RPC endpoint always read it, under the same {@link #MAX_JSON_BODY_BYTES} cap (by
+   * declared length and while reading, in chunks, so nothing past the cap is buffered).
+   *
+   * @param request the HTTP request whose body is read
+   * @return the body text without line breaks
+   * @throws IOException if the body cannot be read
+   * @throws BodyTooLargeException if the body exceeds the cap
+   */
+  public static String readRequestLines(HttpServletRequest request)
+      throws IOException, BodyTooLargeException {
+    if (request.getContentLengthLong() > MAX_JSON_BODY_BYTES) {
+      throw new BodyTooLargeException();
+    }
+    StringBuilder sb = new StringBuilder();
+    char[] chunk = new char[8192];
+    try (java.io.BufferedReader reader = request.getReader()) {
+      int read;
+      while ((read = reader.read(chunk)) != -1) {
+        appendWithoutLineBreaks(sb, chunk, read);
+        if (sb.length() > MAX_JSON_BODY_BYTES) {
+          throw new BodyTooLargeException();
+        }
+      }
+    }
+    return sb.toString();
+  }
+
+  private static void appendWithoutLineBreaks(StringBuilder sb, char[] chunk, int length) {
+    for (int i = 0; i < length; i++) {
+      if (chunk[i] != '\n' && chunk[i] != '\r') {
+        sb.append(chunk[i]);
+      }
+    }
+  }
+
+  /**
    * The 400 for a body the client sent that could not be read as JSON: for an oversized one
    * {@code {"error":{"code":"REQUEST_TOO_LARGE","message":…,"status":400}}}, otherwise the
    * historical {@code "Invalid JSON body: …"} message. Neither echoes the body.

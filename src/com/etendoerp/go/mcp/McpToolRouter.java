@@ -67,7 +67,6 @@ import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.etendoerp.go.schemaforge.util.NeoReportContract;
 import com.etendoerp.go.schemaforge.NeoContext;
-import com.etendoerp.go.schemaforge.NeoDeclarativeValidation;
 import com.etendoerp.go.schemaforge.NeoTabDefaultSort;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoExtensionDispatcher;
@@ -821,7 +820,7 @@ public class McpToolRouter {
     // ETP-4558 + ETP-5785: the declared field constraints (the same check REST and every batch
     // create run in NeoWritePreflight), then the parent's ownership — both before the selector
     // context, the defaults pass, resolveParentFK or any customization read the request.
-    JSONObject createRefusal = createPreflightRefusal(sfEntity, adTab, fields);
+    JSONObject createRefusal = McpWritePreflight.createRefusal(sfEntity, adTab, fields);
     if (createRefusal != null) {
       return createRefusal;
     }
@@ -1082,42 +1081,6 @@ public class McpToolRouter {
   }
 
 
-  /**
-   * The refusal of a create before any transform: its declared field constraints (ETP-4558), then
-   * the ownership of its parent (ETP-5785). {@code null} to proceed.
-   */
-  private static JSONObject createPreflightRefusal(SFEntity sfEntity, Tab adTab,
-      JSONObject fields) throws JSONException {
-    JSONObject invalid = declarativeRefusal(sfEntity, adTab, fields);
-    if (invalid != null) {
-      return invalid;
-    }
-    JSONObject unownedParent = McpWriteRequestSupport.refuseUnownedReferences(adTab, null,
-        fields.optString(McpConstants.PARAM_PARENT_ID, null),
-        NeoCrudHelper.snapshotBodyFields(fields));
-    return unownedParent == null ? null : wrapAsErrorContent(unownedParent);
-  }
-
-  /**
-   * The refusal of an update once its target guard passed: a record outside the spec's scope,
-   * then its declared field constraints (ETP-4558). {@code null} to proceed.
-   */
-  private static JSONObject updatePreflightRefusal(String specName, String entityName,
-      SFEntity sfEntity, Tab adTab, String recordId, JSONObject fields) throws JSONException {
-    JSONObject outOfScope = McpSpecScope.refusalFor(specName, entityName, adTab, recordId);
-    if (outOfScope != null) {
-      return wrapAsErrorContent(outOfScope);
-    }
-    return declarativeRefusal(sfEntity, adTab, fields);
-  }
-
-  /** The MCP answer to a body that breaks a declared field constraint, or {@code null}. */
-  private static JSONObject declarativeRefusal(SFEntity sfEntity, Tab adTab, JSONObject fields)
-      throws JSONException {
-    NeoResponse invalid = NeoDeclarativeValidation.refusalFor(sfEntity, adTab, fields);
-    return invalid == null ? null : McpHookExecutor.neoResponseToMcpResult(invalid);
-  }
-
   // ── etendo_update ────────────────────────────────────────────────────────
 
   /**
@@ -1159,7 +1122,7 @@ public class McpToolRouter {
     }
     // ETP-4558: the declared field constraints, after the target guard (a caller who cannot write
     // the row never learns its constraints), on the fields as the agent sent them.
-    JSONObject updateRefusal = updatePreflightRefusal(specName, entityName, sfEntity, adTab,
+    JSONObject updateRefusal = McpWritePreflight.updateRefusal(specName, entityName, sfEntity, adTab,
         recordId, fields);
     if (updateRefusal != null) {
       return updateRefusal;

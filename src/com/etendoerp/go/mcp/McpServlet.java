@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.mcp;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.List;
@@ -215,7 +214,7 @@ public class McpServlet extends HttpServlet {
     String body;
     JSONObject rpcMessage;
     try {
-      body = readRequestBody(request);
+      body = NeoRequestBodyParser.readRequestLines(request);
       rpcMessage = BoundedJsonParser.parseObject(body);
     } catch (MalformedJsonException e) {
       // The client's error, not ours: a body over the cap (ETP-4558) or not JSON, and no id can be
@@ -1084,36 +1083,6 @@ public class McpServlet extends HttpServlet {
   }
 
   // ── Utility methods ─────────────────────────────────────────────────────
-
-  /**
-   * The JSON-RPC body, with its line breaks dropped as it always was; refused when it is
-   * larger than {@link NeoRequestBodyParser#MAX_JSON_BODY_BYTES} (ETP-4558: the cap of every JSON
-   * body of {@code /sws/neo}), by its declared length or while reading — read in chunks, so nothing
-   * past the cap is buffered.
-   */
-  private String readRequestBody(HttpServletRequest request)
-      throws IOException, NeoRequestBodyParser.BodyTooLargeException {
-    long cap = NeoRequestBodyParser.MAX_JSON_BODY_BYTES;
-    if (request.getContentLengthLong() > cap) {
-      throw new NeoRequestBodyParser.BodyTooLargeException();
-    }
-    StringBuilder sb = new StringBuilder();
-    char[] chunk = new char[8192];
-    try (BufferedReader reader = request.getReader()) {
-      int read;
-      while ((read = reader.read(chunk)) != -1) {
-        for (int i = 0; i < read; i++) {
-          if (chunk[i] != '\n' && chunk[i] != '\r') {
-            sb.append(chunk[i]);
-          }
-        }
-        if (sb.length() > cap) {
-          throw new NeoRequestBodyParser.BodyTooLargeException();
-        }
-      }
-    }
-    return sb.toString();
-  }
 
   /**
    * Answers a body that cannot be read as a JSON-RPC message, with HTTP 400: one over the cap is an
