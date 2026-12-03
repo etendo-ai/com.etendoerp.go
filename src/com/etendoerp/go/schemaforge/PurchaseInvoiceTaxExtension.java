@@ -59,8 +59,12 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  *   <li><b>Update / delete</b> of an automatic row ({@code Recalculate = 'Y'}, derived by the core
  *       from the invoice lines) is refused: the core would overwrite or recreate it anyway.</li>
  *   <li><b>Any write</b> is refused when the invoice is not a draft, is processed, or was already
- *       sent to SII ({@code aeatsiiIssent}) — the backend form of the SPA's
- *       {@code siiFieldReadOnly} plus its draft check ({@code useSifFieldPatcher.js}).</li>
+ *       sent to SII ({@code aeatsiiIssent}) without being flagged "Modificada error registral"
+ *       ({@code aeatsiiErrorRegistral}) — see {@link #areTaxRowsLocked(Invoice)}. The flag is
+ *       what lets Classic's {@code AEATSII_REACTIVATE_INV} reactivate an invoice the AEAT
+ *       accepted, so the reactivated draft can be corrected and resent as a modification (A1) of
+ *       the same record (QA CP-27). The SPA applies the same rule
+ *       ({@code importTaxRowsReadOnly} in {@code importDua.js}).</li>
  *   <li><b>Múltiple DUA</b> = Y on an import ("Importación con DUA" checked, or invoice type F5 /
  *       LC) of an organization that files SII for the invoice
  *       ({@link PurchaseInvoiceImportDua#orgFilesSii(Invoice)}): the row must carry DUA and Fecha
@@ -310,7 +314,7 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
    */
   private static NeoResponse checkWrite(NeoContext context, Invoice invoice, InvoiceTax existing,
       JSONObject body, boolean create, boolean delete) throws JSONException {
-    if (isLocked(invoice)) {
+    if (areTaxRowsLocked(invoice)) {
       return NeoMessageText.error(HttpServletResponse.SC_CONFLICT, MSG_LOCKED);
     }
     if (existing != null && Boolean.TRUE.equals(existing.isRecalculate())) {
@@ -634,11 +638,30 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
     return StringUtils.trimToNull(body.optString(FIELD_INVOICE, null));
   }
 
-  /** Not a draft, processed, or already sent to SII: its tax lines are frozen. */
+  /**
+   * Not a draft, processed, or already sent to SII: the header's import data is frozen. Used by
+   * {@link PurchaseInvoiceImportDua} for the header-side automatic type changes, which stay off
+   * on a sent invoice even when it is flagged with a registral error: the DUA number and date
+   * identify the F5 at the AEAT, so they cannot change in a modification of it.
+   */
   static boolean isLocked(Invoice invoice) {
     return !"DR".equals(invoice.getDocumentStatus())
         || Boolean.TRUE.equals(invoice.isProcessed())
         || Boolean.TRUE.equals(invoice.isAeatsiiIssent());
+  }
+
+  /**
+   * Whether the import tax rows of the invoice are frozen: not a draft, processed, or sent to SII
+   * and not flagged "Modificada error registral". A reactivated draft carrying that flag is the
+   * registral-error correction flow (Classic's {@code AEATSII_REACTIVATE_INV} only lets an
+   * accepted invoice be reactivated with the flag on): its rows are corrected and the invoice is
+   * resent as a modification of the same F5 (QA CP-27).
+   */
+  static boolean areTaxRowsLocked(Invoice invoice) {
+    return !"DR".equals(invoice.getDocumentStatus())
+        || Boolean.TRUE.equals(invoice.isProcessed())
+        || (Boolean.TRUE.equals(invoice.isAeatsiiIssent())
+            && !Boolean.TRUE.equals(invoice.isAeatsiiErrorRegistral()));
   }
 
   /**

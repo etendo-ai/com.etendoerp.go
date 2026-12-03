@@ -321,6 +321,38 @@ public class PurchaseInvoiceTaxExtensionTest {
   }
 
   @Test
+  public void aSentDraftNotFlaggedWithRegistralErrorIsLocked() throws Exception {
+    when(invoice.isAeatsiiIssent()).thenReturn(true);
+    when(invoice.isAeatsiiErrorRegistral()).thenReturn(false);
+
+    assertRefused(extension.handle(crud("PATCH", TAX_ID,
+        new JSONObject().put("taxableAmount", 100))), 409, PurchaseInvoiceTaxExtension.MSG_LOCKED);
+  }
+
+  /** QA CP-27: a reactivated F5 flagged "Modificada error registral" is corrected, then resent. */
+  @Test
+  public void aSentDraftFlaggedWithRegistralErrorIsEditable() throws Exception {
+    when(invoice.isAeatsiiIssent()).thenReturn(true);
+    when(invoice.isAeatsiiErrorRegistral()).thenReturn(true);
+
+    assertNull(extension.handle(crud("PATCH", TAX_ID,
+        new JSONObject().put("taxableAmount", 100))));
+    assertNull(extension.handle(crud("POST", null, newRow())));
+    assertNull(extension.handle(crud("DELETE", TAX_ID, null)));
+  }
+
+  @Test
+  public void aCompletedInvoiceFlaggedWithRegistralErrorStaysLocked() throws Exception {
+    when(invoice.getDocumentStatus()).thenReturn("CO");
+    when(invoice.isProcessed()).thenReturn(true);
+    when(invoice.isAeatsiiIssent()).thenReturn(true);
+    when(invoice.isAeatsiiErrorRegistral()).thenReturn(true);
+
+    assertRefused(extension.handle(crud("DELETE", TAX_ID, null)), 409,
+        PurchaseInvoiceTaxExtension.MSG_LOCKED);
+  }
+
+  @Test
   public void aProcessedDraftIsLocked() throws Exception {
     when(invoice.isProcessed()).thenReturn(true);
 
