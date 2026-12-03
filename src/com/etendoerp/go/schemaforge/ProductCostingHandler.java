@@ -151,6 +151,7 @@ public class ProductCostingHandler implements NeoHandler {
   static final String ERR_NO_PRODUCT = "A cost line must belong to a product.";
   static final String ERR_COST_REQUIRED = "The cost is required.";
   static final String ERR_COST_NEGATIVE = "The cost cannot be negative.";
+  static final String ERR_STARTING_DATE_REQUIRED = "The start date is required.";
   static final String ERR_INVALID_RANGE = "The expiry date must be later than the start date.";
   static final String ERR_PREPARE_FAILED = "The cost line could not be prepared. Try again.";
   static final String ERR_ENGINE_ROW =
@@ -359,6 +360,12 @@ public class ProductCostingHandler implements NeoHandler {
     NeoResponse costError = validateCost(body);
     if (costError != null) {
       return costError;
+    }
+    // A row with no DateFrom is stored but never applied: the engine resolves a cost with
+    // startingDate <= date, which a NULL never satisfies. Create only; an update keeps the date.
+    if (body.isNull(FIELD_STARTING_DATE)
+        || StringUtils.isBlank(body.optString(FIELD_STARTING_DATE, null))) {
+      return NeoResponse.error(400, ERR_STARTING_DATE_REQUIRED);
     }
     return validateRange(parseDate(body.optString(FIELD_STARTING_DATE, null)),
         parseDate(body.optString(FIELD_ENDING_DATE, null)));
