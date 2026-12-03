@@ -29,7 +29,7 @@ import org.codehaus.jettison.json.JSONObject;
 
 /**
  * The {@code validation} section of a field's {@code MCP_CONFIG} (ETP-4558): the declarative
- * constraints NEO enforces on REST/batch writes before any customization or persistence runs.
+ * constraints NEO enforces on every write channel before any customization or persistence runs.
  *
  * <pre>
  * { "validation": { "required": true, "minLength": 1, "maxLength": 60, "minimum": 0,

@@ -67,6 +67,7 @@ import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.etendoerp.go.schemaforge.util.NeoReportContract;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoDeclarativeValidation;
 import com.etendoerp.go.schemaforge.NeoTabDefaultSort;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoExtensionDispatcher;
@@ -817,6 +818,13 @@ public class McpToolRouter {
     // unmappable link on its own and attach the record to a parent nobody chose.
     McpWriteRequestSupport.requireApplicableParent(sfEntity,
         fields.optString(McpConstants.PARAM_PARENT_ID, null));
+    // ETP-4558: the declared field constraints, judged on the fields as the agent sent them — the
+    // same check REST and every batch create run in NeoWritePreflight, before any of the write's
+    // own checks, transforms or customization.
+    NeoResponse invalidFields = NeoDeclarativeValidation.refusalFor(sfEntity, adTab, fields);
+    if (invalidFields != null) {
+      return McpHookExecutor.neoResponseToMcpResult(invalidFields);
+    }
     // ETP-5785: the parent must be a row of the caller's client or of System. Checked before the
     // selector context, the defaults pass or resolveParentFK read it.
     JSONObject unownedParent = McpWriteRequestSupport.refuseUnownedReferences(adTab, null,
@@ -1124,6 +1132,12 @@ public class McpToolRouter {
     JSONObject updateOutOfScope = McpSpecScope.refusalFor(specName, entityName, adTab, recordId);
     if (updateOutOfScope != null) {
       return wrapAsErrorContent(updateOutOfScope);
+    }
+    // ETP-4558: same declared-constraint check as handleCreate, after the target guard (a caller who
+    // cannot write the row never learns its constraints), on the fields as the agent sent them.
+    NeoResponse invalidFields = NeoDeclarativeValidation.refusalFor(sfEntity, adTab, fields);
+    if (invalidFields != null) {
+      return McpHookExecutor.neoResponseToMcpResult(invalidFields);
     }
 
 

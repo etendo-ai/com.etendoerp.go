@@ -48,7 +48,7 @@ import com.etendoerp.go.schemaforge.util.NeoValidationErrorResponseBuilder;
  * </ul>
  * The default step itself no longer checks, so every write is checked exactly once. MCP
  * {@code etendo_create} / {@code etendo_update} persist through their own pipeline and run the same
- * reference check before their own customization dispatch.
+ * declarative validation and reference checks before their own customization dispatch.
  *
  * <p>This is the single pre-dispatch point for REST CRUD writes: a further write check that must
  * hold whatever the customization does belongs here.

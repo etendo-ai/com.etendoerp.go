@@ -369,17 +369,41 @@ class NeoRequestBodyParserTest {
     @Test
     @DisplayName("refuses by the declared length")
     void refusedByDeclaredLength() throws Exception {
-      MalformedJsonException e = assertThrows(MalformedJsonException.class,
+      MalformedJsonException e = assertThrows(NeoRequestBodyParser.BodyTooLargeException.class,
           () -> NeoRequestBodyParser.readRequestBody(
               request(new byte[0], NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L)));
-      assertEquals("Request body too large (limit 10 MB)", e.getMessage());
+      assertEquals("Request body too large (limit 16 MB)", e.getMessage());
+    }
+
+    /**
+     * The cap is sized for the one JSON caller that carries a file (the bank-statement import,
+     * {@code contentBase64}): the largest file the platform accepts, base64-encoded, still fits.
+     */
+    @Test
+    @DisplayName("fits the largest accepted file encoded as base64")
+    void fitsTheLargestAcceptedFileAsBase64() {
+      long largestFile = NeoAttachmentPolicy.MAX_SIZE_MB * 1024L * 1024L;
+      long base64 = 4 * ((largestFile + 2) / 3);
+      assertTrue(base64 < NeoRequestBodyParser.MAX_JSON_BODY_BYTES);
+    }
+
+    @Test
+    @DisplayName("an oversized body answers a structured 400 that names only the limit")
+    void oversizedBodyAnswersAStructured400() throws Exception {
+      NeoResponse response = NeoRequestBodyParser.invalidBodyResponse(
+          new NeoRequestBodyParser.BodyTooLargeException());
+      assertEquals(400, response.getHttpStatus());
+      org.codehaus.jettison.json.JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("REQUEST_TOO_LARGE", error.getString("code"));
+      assertEquals("Request body too large (limit 16 MB)", error.getString("message"));
+      assertEquals(400, error.getInt("status"));
     }
 
     @Test
     @DisplayName("refuses while reading when no length was declared")
     void refusedWhileReading() throws Exception {
       byte[] big = new byte[NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1];
-      MalformedJsonException e = assertThrows(MalformedJsonException.class,
+      MalformedJsonException e = assertThrows(NeoRequestBodyParser.BodyTooLargeException.class,
           () -> NeoRequestBodyParser.readRequestBody(request(big, -1)));
       assertFalse(e.getMessage().contains("Exception"));
     }

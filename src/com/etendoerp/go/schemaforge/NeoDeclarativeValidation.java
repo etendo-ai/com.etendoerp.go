@@ -41,11 +41,18 @@ import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.mcp.McpFieldValidationRules;
 import com.etendoerp.go.mcp.McpValidationSection;
+import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
  * Authoritative server-side enforcement of the per-field {@code validation} constraints
- * (ETP-4558), run by {@link NeoWritePreflight} before any customization or persistence — so REST
- * POST/PUT/PATCH and every batch create share it.
+ * (ETP-4558), run before any customization or persistence on every write channel:
+ * <ul>
+ *   <li>REST POST/PUT/PATCH and every batch create (REST {@code /batch} and MCP
+ *       {@code etendo_batch}), through {@link NeoWritePreflight};</li>
+ *   <li>MCP {@code etendo_create} / {@code etendo_update}, which persist through their own pipeline
+ *       and call {@link #refusalFor(SFEntity, Tab, JSONObject)} before their own checks.</li>
+ * </ul>
  *
  * <h2>Source</h2>
  * The constraints are the {@code validation} section of the field's {@code ETGO_SF_FIELD.MCP_CONFIG}
@@ -54,12 +61,18 @@ import com.etendoerp.go.mcp.McpValidationSection;
  *
  * <h2>Semantics</h2>
  * <ul>
- *   <li>{@code required} is demanded only on POST; a PUT/PATCH is partial, so an omitted field is
- *       never required, but an explicit {@code null}/blank for a required field is refused.</li>
+ *   <li>{@code required}: a field that is sent must not be empty ({@code null} or blank), on every
+ *       method. An <b>omitted</b> field is never refused here: on a PUT/PATCH it is unchanged, and on
+ *       a POST the server may still fill it (sequence, default, session, parent link, callout). The
+ *       create path checks the required fields after that resolution, before saving
+ *       ({@code NeoMandatoryFieldValidator}, ETP-3894); judging omission before it would refuse
+ *       writes the server completes itself.</li>
  *   <li>Every other constraint applies only to a value that is sent and not {@code null}; zero and
  *       {@code false} are real values.</li>
+ *   <li>Length is counted on text. A number or boolean sent for a text field is measured as its
+ *       text (a postal code sent as {@code 28001}); an object or array is {@code INVALID_TYPE}.</li>
  *   <li>The field is found under its API key or under its DAL property name, the two names the
- *       write path accepts.</li>
+ *       write path accepts. Sent under both, each violation is reported once.</li>
  *   <li>A constraint of unknown shape or an unknown {@code format} is not enforced and is logged.</li>
  * </ul>
  *
@@ -71,7 +84,7 @@ import com.etendoerp.go.mcp.McpValidationSection;
  * {@code INVALID_ENUM} ({@code allowed}), {@code DISALLOWED_SCHEME} ({@code allowedSchemes}).
  * The rejected value is never echoed or logged.
  */
-final class NeoDeclarativeValidation {
+public final class NeoDeclarativeValidation {
 
   private static final String K_EXPECTED = "expected";
   private static final String C_INVALID_TYPE = "INVALID_TYPE";
@@ -92,28 +105,45 @@ final class NeoDeclarativeValidation {
   }
 
   /**
-   * The refusal for a create/update whose body breaks a declared constraint, or {@code null}.
+   * The refusal for a REST create/update whose body breaks a declared constraint, or {@code null}.
    *
    * @param context the CRUD request context
    * @param adTab the AD tab the write targets
    * @return the 400 response, or {@code null} to proceed
    */
   static NeoResponse refusalFor(NeoContext context, Tab adTab) {
-    Map<String, JSONObject> rules = McpFieldValidationRules.forEntity(context.getSfEntity());
+    return refusalFor(context.getSfEntity(), adTab, context.getRequestBody());
+  }
+
+  /**
+   * The refusal for a write whose body breaks a declared constraint, or {@code null}: the one
+   * check every write channel runs before its customization dispatch and persistence.
+   *
+   * @param sfEntity the SchemaForge entity written
+   * @param adTab the AD tab the write targets
+   * @param body the fields as the caller sent them (API keys or DAL property names), possibly
+   *     wrapped under {@code data}; {@code null} is empty
+   * @return the 400 response, or {@code null} to proceed
+   */
+  public static NeoResponse refusalFor(SFEntity sfEntity, Tab adTab, JSONObject body) {
+    Map<String, JSONObject> rules = McpFieldValidationRules.forEntity(sfEntity);
     if (rules.isEmpty()) {
       return null;
     }
-    NeoFieldFilter filter = NeoFieldFilter.forEntity(context.getSfEntity(),
-        adTab.getTable().getName());
-    Map<String, List<JSONObject>> errors = evaluate(rules, filter::resolveWritablePropName,
-        context.getRequestBody(), "POST".equals(context.getHttpMethod()));
+    NeoFieldFilter filter = NeoFieldFilter.forEntity(sfEntity, adTab.getTable().getName());
+    Map<String, List<JSONObject>> errors = evaluate(rules, filter::resolveWritablePropName, body);
     if (errors.isEmpty()) {
       return null;
     }
     // Field names and codes only: values may be personal data or secrets.
-    log.warn("Declarative validation refused a {} on {}/{}: {}", context.getHttpMethod(),
-        context.getSpecName(), context.getEntityName(), summary(errors));
+    log.warn("Declarative validation refused a write on {}: {}", entityLabel(sfEntity),
+        summary(errors));
     return toResponse(errors);
+  }
+
+  private static String entityLabel(SFEntity sfEntity) {
+    SFSpec spec = sfEntity.getETGOSFSpec();
+    return (spec == null ? "?" : spec.getName()) + "/" + sfEntity.getName();
   }
 
   /**
@@ -122,11 +152,10 @@ final class NeoDeclarativeValidation {
    * @param rules API key to constraints
    * @param propResolver API key to DAL property name
    * @param body the request body, possibly wrapped under {@code data}; {@code null} is empty
-   * @param create whether {@code required} demands presence (POST)
    * @return API key to its violations, in declaration order; empty when the body is valid
    */
   static Map<String, List<JSONObject>> evaluate(Map<String, JSONObject> rules,
-      UnaryOperator<String> propResolver, JSONObject body, boolean create) {
+      UnaryOperator<String> propResolver, JSONObject body) {
     Map<String, List<JSONObject>> errors = new LinkedHashMap<>();
     JSONObject source = body == null ? new JSONObject() : body;
     JSONObject data = source.optJSONObject(DATA_WRAPPER);
@@ -136,7 +165,7 @@ final class NeoDeclarativeValidation {
     for (Map.Entry<String, JSONObject> rule : rules.entrySet()) {
       String apiKey = rule.getKey();
       List<JSONObject> found = evaluateRule(apiKey, rule.getValue(), propResolver.apply(apiKey),
-          source, create);
+          source);
       if (!found.isEmpty()) {
         errors.put(rule.getKey(), found);
       }
@@ -144,21 +173,23 @@ final class NeoDeclarativeValidation {
     return errors;
   }
 
-  /** The violations of one field: found under its API key and/or its DAL name. */
+  /**
+   * The violations of one field, found under its API key and/or its DAL name. Each code is
+   * reported once even when the field arrives under both names.
+   */
   private static List<JSONObject> evaluateRule(String apiKey, JSONObject rule, String propName,
-      JSONObject source, boolean create) {
-    List<JSONObject> found = new ArrayList<>();
-    boolean present = false;
+      JSONObject source) {
+    Map<String, JSONObject> byCode = new LinkedHashMap<>();
     for (String key : candidateKeys(apiKey, propName)) {
       if (source.has(key)) {
-        present = true;
+        List<JSONObject> found = new ArrayList<>();
         checkValue(rule, source.opt(key), found);
+        for (JSONObject violation : found) {
+          byCode.putIfAbsent(violation.optString(CODE), violation);
+        }
       }
     }
-    if (!present && create && rule.optBoolean(McpValidationSection.REQUIRED, false)) {
-      found.add(error(C_REQUIRED));
-    }
-    return found;
+    return new ArrayList<>(byCode.values());
   }
 
   private static String[] candidateKeys(String apiKey, String propName) {
@@ -189,12 +220,13 @@ final class NeoDeclarativeValidation {
     if (!hasMin && !hasMax) {
       return;
     }
-    if (!(value instanceof String)) {
+    String text = asText(value);
+    if (text == null) {
       out.add(error(C_INVALID_TYPE, K_EXPECTED, "string"));
       return;
     }
     // UTF-16 code units, the semantics the contract documents (JS String.length / AD fieldlength).
-    int length = ((String) value).length();
+    int length = text.length();
     if (hasMin && length < rule.optLong(McpValidationSection.MIN_LENGTH)) {
       out.add(error("TOO_SHORT", McpValidationSection.MIN_LENGTH,
           rule.opt(McpValidationSection.MIN_LENGTH)));
@@ -203,6 +235,20 @@ final class NeoDeclarativeValidation {
       out.add(error("TOO_LONG", McpValidationSection.MAX_LENGTH,
           rule.opt(McpValidationSection.MAX_LENGTH)));
     }
+  }
+
+  /**
+   * The text a length is measured on: a string as is, a number or boolean as JSON writes it
+   * ({@code 28001}, {@code true}); {@code null} for an object or array, which has no length.
+   */
+  private static String asText(Object value) {
+    if (value instanceof String) {
+      return (String) value;
+    }
+    if (value instanceof Number || value instanceof Boolean) {
+      return String.valueOf(value);
+    }
+    return null;
   }
 
   private static void checkRange(JSONObject rule, Object value, List<JSONObject> out) {

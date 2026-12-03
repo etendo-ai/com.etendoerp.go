@@ -7435,6 +7435,19 @@ this fix.
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
 
+> **Declared field constraints: one check on every channel, two envelopes (ETP-4558).** REST
+> single and every batch create (REST `/batch`, MCP `etendo_batch`) run
+> `NeoDeclarativeValidation` in `NeoWritePreflight`; MCP `etendo_create` / `etendo_update`, which
+> never reach the preflight, call the same `NeoDeclarativeValidation.refusalFor` before their own
+> checks. Same rules, same order relative to persistence and customizations, same codes and
+> `fields` map. Only the envelope differs, as for every refusal: REST answers HTTP 400
+> `{"error":{"code":"VALIDATION_FAILED","fields":{…}}}`, the MCP the tool error envelope with
+> `code`, `fields` and `status: 400` at its top level (`McpHookExecutor.neoResponseToMcpResult`).
+> An omitted required field is judged after the server's own resolution on both channels (REST
+> `MISSING_REQUIRED_FIELDS`, the MCP's missing-mandatory refusal), not by this check. The JSON body
+> cap (16 MB) applies to both endpoints; an oversized MCP body is a JSON-RPC `-32600`.
+> Reference: [`neo-declarative-validation.md`](neo-declarative-validation.md).
+
 > **Accounting status: REST returns it, MCP does not (ETP-5684).** For a role without
 > `showAccountingFields`, every MCP tool result drops `posted`, `etblkpAccountingstatus` and
 > `etblkpBulkposting` (`McpResponseSanitizer`), and `etendo_schema` does not list those columns.

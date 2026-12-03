@@ -20,7 +20,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
@@ -75,6 +78,7 @@ public class McpFieldValidationRulesTest {
 
   @After
   public void tearDown() {
+    McpConfigCache.invalidateAll();
     obDal.close();
     obContext.close();
     Mockito.framework().clearInlineMocks();
@@ -91,8 +95,10 @@ public class McpFieldValidationRulesTest {
     return field;
   }
 
+  /** A fresh read of the entity's rules: the per-entity cache is dropped first. */
   private Map<String, JSONObject> rulesOf(SFField... fields) {
     when(criteria.list()).thenReturn(Arrays.asList(fields));
+    McpConfigCache.invalidateAll();
     return McpFieldValidationRules.forEntity(entity);
   }
 
@@ -161,6 +167,8 @@ public class McpFieldValidationRulesTest {
     Entity dalEntity = mock(Entity.class);
     Property property = mock(Property.class);
     when(property.getName()).thenReturn("name");
+    when(property.isPrimitive()).thenReturn(true);
+    doReturn(String.class).when(property).getPrimitiveObjectType();
     when(dalEntity.getPropertyByColumnName("Name", false)).thenReturn(property);
     ModelProvider provider = mock(ModelProvider.class);
     when(provider.getEntity("BusinessPartner", false)).thenReturn(dalEntity);
@@ -175,5 +183,69 @@ public class McpFieldValidationRulesTest {
   public void fieldWithoutAnyKeyIsReportedNotSilentlyEnforced() {
     assertTrue(rulesOf(field(null, true, false, "{\"validation\":{\"maxLength\":3}}", null))
         .isEmpty());
+  }
+
+  /**
+   * {@code minLength}/{@code maxLength} are dropped on a column that is not text: the contract
+   * derives them from {@code AD_COLUMN.FIELDLENGTH}, a storage size there (an amount's 22, a date's
+   * 10). The other constraints of the same field stay.
+   */
+  @Test
+  public void lengthIsDroppedOnANonTextColumnAndKeptOnText() {
+    Table table = mock(Table.class);
+    when(table.getName()).thenReturn("OrderLine");
+    Tab tab = mock(Tab.class);
+    when(tab.getTable()).thenReturn(table);
+    when(entity.getADTab()).thenReturn(tab);
+    Entity dalEntity = mock(Entity.class);
+    Property amount = property(dalEntity, "Discount", java.math.BigDecimal.class);
+    Property text = property(dalEntity, "Description", String.class);
+    when(amount.getName()).thenReturn("discount");
+    when(text.getName()).thenReturn("description");
+    ModelProvider provider = mock(ModelProvider.class);
+    when(provider.getEntity("OrderLine", false)).thenReturn(dalEntity);
+
+    try (MockedStatic<ModelProvider> model = Mockito.mockStatic(ModelProvider.class)) {
+      model.when(ModelProvider::getInstance).thenReturn(provider);
+      Map<String, JSONObject> rules = rulesOf(
+          withColumn(field("discount", true, false,
+              "{\"validation\":{\"maxLength\":22,\"minimum\":0,\"maximum\":100}}", null),
+              "Discount"),
+          withColumn(field("description", true, false,
+              "{\"validation\":{\"maxLength\":255}}", null), "Description"));
+
+      assertFalse(rules.get("discount").has("maxLength"));
+      assertEquals(100, rules.get("discount").optInt("maximum"));
+      assertEquals(255, rules.get("description").optInt("maxLength"));
+    }
+  }
+
+  /** The rules are read once per entity and read again only after the entry is dropped. */
+  @Test
+  public void rulesAreCachedPerEntityUntilInvalidated() {
+    Map<String, JSONObject> first = rulesOf(
+        field("n", true, false, "{\"validation\":{\"maxLength\":3}}", null));
+
+    assertEquals(first, McpFieldValidationRules.forEntity(entity));
+    verify(criteria, times(1)).list();
+
+    McpConfigCache.invalidateConfig(McpFieldValidationRules.cacheKey("E1"));
+    McpFieldValidationRules.forEntity(entity);
+    verify(criteria, times(2)).list();
+  }
+
+  private static Property property(Entity dalEntity, String column, Class<?> type) {
+    Property property = mock(Property.class);
+    when(property.isPrimitive()).thenReturn(true);
+    doReturn(type).when(property).getPrimitiveObjectType();
+    when(dalEntity.getPropertyByColumnName(column, false)).thenReturn(property);
+    return property;
+  }
+
+  private static SFField withColumn(SFField field, String dbColumnName) {
+    Column column = mock(Column.class);
+    when(column.getDBColumnName()).thenReturn(dbColumnName);
+    when(field.getADColumn()).thenReturn(column);
+    return field;
   }
 }

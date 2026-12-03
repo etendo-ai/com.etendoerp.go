@@ -48,6 +48,7 @@ import com.etendoerp.go.oauth2.ApiScopes;
 import com.etendoerp.go.oauth2.OAuth2Filter;
 import com.etendoerp.go.payment.EnvironmentAccessGuard;
 import com.etendoerp.go.schemaforge.NeoPrintAfterComplete;
+import com.etendoerp.go.schemaforge.NeoRequestBodyParser;
 import com.etendoerp.go.schemaforge.NeoWriteChannel;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.etendoerp.go.schemaforge.NeoTenantWriteGuard;
@@ -86,6 +87,8 @@ public class McpServlet extends HttpServlet {
   private static final String CONTENT_TYPE_JSON = "application/json;charset=UTF-8";
   /** JSON-RPC 2.0: the body is not valid JSON. */
   static final int JSON_RPC_PARSE_ERROR = -32700;
+  /** JSON-RPC 2.0: the JSON sent is not a valid request object (here: a body over the cap). */
+  static final int JSON_RPC_INVALID_REQUEST = -32600;
   /** JSON-RPC 2.0: the method does not exist or is not available. */
   static final int JSON_RPC_METHOD_NOT_FOUND = -32601;
   /** JSON-RPC 2.0: internal JSON-RPC error. */
@@ -202,6 +205,13 @@ public class McpServlet extends HttpServlet {
     response.setContentType(CONTENT_TYPE_JSON);
 
     String body = readRequestBody(request);
+    if (body == null) {
+      // ETP-4558: over the JSON body cap; answered before anything parses or buffers the rest.
+      writeRpcError(response, null, JSON_RPC_INVALID_REQUEST, "Request body too large (limit "
+          + NeoRequestBodyParser.MAX_JSON_BODY_BYTES / (1024 * 1024) + " MB)",
+          HttpServletResponse.SC_BAD_REQUEST, null);
+      return;
+    }
     // Telemetry only (B1): started before parsing so the measured duration is the whole call, and
     // read here because nothing downstream sees the raw request.
     long startedAtNanos = System.nanoTime();
@@ -1082,12 +1092,30 @@ public class McpServlet extends HttpServlet {
 
   // ── Utility methods ─────────────────────────────────────────────────────
 
+  /**
+   * The JSON-RPC body, with its line breaks dropped as it always was, or {@code null} when it is
+   * larger than {@link NeoRequestBodyParser#MAX_JSON_BODY_BYTES} (ETP-4558: the cap of every JSON
+   * body of {@code /sws/neo}), by its declared length or while reading — read in chunks, so nothing
+   * past the cap is buffered.
+   */
   private String readRequestBody(HttpServletRequest request) throws IOException {
+    long cap = NeoRequestBodyParser.MAX_JSON_BODY_BYTES;
+    if (request.getContentLengthLong() > cap) {
+      return null;
+    }
     StringBuilder sb = new StringBuilder();
+    char[] chunk = new char[8192];
     try (BufferedReader reader = request.getReader()) {
-      String line;
-      while ((line = reader.readLine()) != null) {
-        sb.append(line);
+      int read;
+      while ((read = reader.read(chunk)) != -1) {
+        for (int i = 0; i < read; i++) {
+          if (chunk[i] != '\n' && chunk[i] != '\r') {
+            sb.append(chunk[i]);
+          }
+        }
+        if (sb.length() > cap) {
+          return null;
+        }
       }
     }
     return sb.toString();

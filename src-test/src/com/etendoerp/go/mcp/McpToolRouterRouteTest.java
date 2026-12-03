@@ -1650,6 +1650,8 @@ class McpToolRouterRouteTest {
     private MockedStatic<McpSelectorContextHelper> selectorCtxMock;
     private MockedStatic<com.etendoerp.go.schemaforge.util.NeoRecordVersion> versionMock;
     private MockedStatic<com.etendoerp.go.schemaforge.util.NeoLanguage> languageMock;
+    /** No declared field constraints (ETP-4558): the update path reaches what these cases test. */
+    private MockedStatic<McpFieldValidationRules> rulesMock;
 
     private SFEntity entity;
 
@@ -1704,12 +1706,14 @@ class McpToolRouterRouteTest {
       // which reads the attribute the (stubbed) waiver sets on the probe context.
       guardMock.when(() -> NeoActionRecordGuard.refusalForUndeliveredDelegation(any()))
           .thenCallRealMethod();
+      rulesMock = mockStatic(McpFieldValidationRules.class);
     }
 
     @AfterEach
     void closeUpdatePath() {
       for (MockedStatic<?> mock : java.util.Arrays.asList(guardMock, dispatcherMock, writeSupportMock, batchMock,
-          filterMock, modelMock, imageMock, fkMock, selectorCtxMock, versionMock, languageMock)) {
+          filterMock, modelMock, imageMock, fkMock, selectorCtxMock, versionMock, languageMock,
+          rulesMock)) {
         if (mock != null) {
           mock.close();
         }

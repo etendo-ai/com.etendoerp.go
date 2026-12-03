@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.mcp;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +36,6 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.ui.Tab;
 
-import com.etendoerp.go.schemaforge.NeoFieldFilter;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 
@@ -46,13 +46,23 @@ import com.etendoerp.go.schemaforge.data.SFField;
  * <p>Only the field's <b>own</b> {@code MCP_CONFIG} is read: a {@code validation} section at entity
  * or spec level is never inherited by fields, and a problem in an unrelated section of another level
  * cannot make the field's constraints disappear. Fields the caller cannot send are left out: not
- * included, read-only, or with a configured default (server-defaulted, so a "required" there must not
- * refuse a request that omits it). A field whose own payload is unusable is skipped and logged at
- * error level, never half-applied.</p>
+ * included, or read-only. A field whose own payload is unusable is skipped and logged at error level,
+ * never half-applied.</p>
+ *
+ * <p>Two constraints are dropped by structure, so the contract's form hints never refuse a value the
+ * write path accepts: {@code required} on a field with a configured default (the server fills it),
+ * and {@code minLength}/{@code maxLength} on a column that is not text. The contract derives
+ * {@code maxLength} from {@code AD_COLUMN.FIELDLENGTH}, which on a number, date, boolean or reference
+ * column is a storage size, not a count of characters the client types.</p>
+ *
+ * <p>The result is cached per entity in {@link McpConfigCache} and dropped by
+ * {@link McpConfigInvalidationObserver} when the entity or one of its fields is saved, the same
+ * invalidation every other {@code MCP_CONFIG} reader relies on.</p>
  */
 public final class McpFieldValidationRules {
 
   private static final Logger log = LogManager.getLogger(McpFieldValidationRules.class);
+  private static final String CACHE_PREFIX = "validationRules:";
 
   private McpFieldValidationRules() {
   }
@@ -61,13 +71,26 @@ public final class McpFieldValidationRules {
    * Reads the declared {@code validation} constraints of every sendable field of an entity.
    *
    * @param sfEntity the SchemaForge entity; {@code null} yields no rules
-   * @return API key to constraints, empty when nothing is declared
+   * @return API key to constraints, empty when nothing is declared; unmodifiable and shared, so
+   *     neither the map nor its constraint objects may be changed
    */
   public static Map<String, JSONObject> forEntity(SFEntity sfEntity) {
-    Map<String, JSONObject> rules = new LinkedHashMap<>();
     if (sfEntity == null) {
-      return rules;
+      return Collections.emptyMap();
     }
+    return McpConfigCache.parsedConfig(cacheKey(sfEntity.getId()), () -> load(sfEntity));
+  }
+
+  /**
+   * The {@link McpConfigCache} key of an entity's rules: its record id, prefixed so it never meets
+   * the entity's own parsed {@code MCP_CONFIG} entry.
+   */
+  static String cacheKey(String entityId) {
+    return entityId == null ? null : CACHE_PREFIX + entityId;
+  }
+
+  private static Map<String, JSONObject> load(SFEntity sfEntity) {
+    Map<String, JSONObject> rules = new LinkedHashMap<>();
     // ETGO_SF_FIELD is system-level metadata: read it in admin mode, or a tenant caller's client/org
     // filter hides every row and the check would pass silently.
     OBContext.setAdminMode(false);
@@ -76,7 +99,7 @@ public final class McpFieldValidationRules {
     } finally {
       OBContext.restorePreviousMode();
     }
-    return rules;
+    return Collections.unmodifiableMap(rules);
   }
 
   private static void collect(SFEntity sfEntity, Map<String, JSONObject> rules) {
@@ -84,18 +107,32 @@ public final class McpFieldValidationRules {
     crit.add(Restrictions.eq(SFField.PROPERTY_ETGOSFENTITY + ".id", sfEntity.getId()));
     crit.add(Restrictions.eq(SFField.PROPERTY_ISACTIVE, true));
     List<SFField> fields = crit.list();
+    Entity dalEntity = dalEntityOf(sfEntity);
     for (SFField field : fields) {
       if (!Boolean.TRUE.equals(field.isIncluded()) || Boolean.TRUE.equals(field.isReadOnly())) {
         continue;
       }
-      String apiKey = apiKeyOf(sfEntity, field);
+      Property property = propertyOf(dalEntity, field);
+      String apiKey = apiKeyOf(field, property);
       JSONObject body = ownValidation(field, apiKey);
       if (body != null && apiKey == null) {
         log.error("Declarative validation NOT enforced: a field has constraints but no API key");
       } else if (body != null) {
-        rules.put(apiKey, hasDefault(field) ? withoutRequired(body) : body);
+        rules.put(apiKey, applicable(field, property, body));
       }
     }
+  }
+
+  private static Entity dalEntityOf(SFEntity sfEntity) {
+    Tab tab = sfEntity.getADTab();
+    return tab == null || tab.getTable() == null ? null
+        : ModelProvider.getInstance().getEntity(tab.getTable().getName(), false);
+  }
+
+  private static Property propertyOf(Entity dalEntity, SFField field) {
+    Column column = field.getADColumn();
+    return dalEntity == null || column == null ? null
+        : dalEntity.getPropertyByColumnName(column.getDBColumnName(), false);
   }
 
   /**
@@ -103,20 +140,36 @@ public final class McpFieldValidationRules {
    * name equals the AD column name and the push left it empty — the column's DAL property name,
    * which is the key {@code NeoFieldFilter} uses for such a field. {@code null} when neither exists.
    */
-  private static String apiKeyOf(SFEntity sfEntity, SFField field) {
-    String qualifier = StringUtils.trimToNull(NeoFieldFilter.apiKeyQualifier(field));
+  private static String apiKeyOf(SFField field, Property property) {
+    String qualifier = StringUtils.trimToNull(field.getJavaQualifier());
     if (qualifier != null) {
       return qualifier;
     }
-    Column column = field.getADColumn();
-    Tab tab = sfEntity.getADTab();
-    if (column == null || tab == null || tab.getTable() == null) {
-      return null;
-    }
-    Entity entity = ModelProvider.getInstance().getEntity(tab.getTable().getName(), false);
-    Property property = entity == null ? null
-        : entity.getPropertyByColumnName(column.getDBColumnName(), false);
     return property == null ? null : property.getName();
+  }
+
+  /** The body without the constraints that cannot apply to this field (see the class comment). */
+  private static JSONObject applicable(SFField field, Property property, JSONObject body) {
+    boolean dropRequired = hasDefault(field) && body.has(McpValidationSection.REQUIRED);
+    boolean dropLength = property != null && !isText(property)
+        && (body.has(McpValidationSection.MIN_LENGTH) || body.has(McpValidationSection.MAX_LENGTH));
+    if (!dropRequired && !dropLength) {
+      return body;
+    }
+    JSONObject copy = copyOf(body);
+    if (dropRequired) {
+      copy.remove(McpValidationSection.REQUIRED);
+    }
+    if (dropLength) {
+      copy.remove(McpValidationSection.MIN_LENGTH);
+      copy.remove(McpValidationSection.MAX_LENGTH);
+    }
+    return copy;
+  }
+
+  /** A text column: a primitive DAL property held as a {@link String}, not a reference. */
+  private static boolean isText(Property property) {
+    return property.isPrimitive() && String.class.equals(property.getPrimitiveObjectType());
   }
 
   /** The field's own {@code validation} body, or {@code null} when absent or unusable. */
@@ -151,14 +204,12 @@ public final class McpFieldValidationRules {
             && StringUtils.isNotBlank(field.getADColumn().getDefaultValue()));
   }
 
-  /** The body without {@code required}; it is a copy, the parsed body is not shared. */
-  private static JSONObject withoutRequired(JSONObject body) {
+  /** A copy of a just-parsed body, so a dropped constraint never touches the parsed one. */
+  private static JSONObject copyOf(JSONObject body) {
     try {
-      JSONObject copy = new JSONObject(body.toString());
-      copy.remove(McpValidationSection.REQUIRED);
-      return copy;
+      return new JSONObject(body.toString());
     } catch (JSONException e) {
-      // Cannot happen for a body that was just parsed; never keep a meaningless "required".
+      // Cannot happen for a body that was just parsed; never keep a constraint that must not apply.
       throw new IllegalStateException("Could not copy a validation body", e);
     }
   }

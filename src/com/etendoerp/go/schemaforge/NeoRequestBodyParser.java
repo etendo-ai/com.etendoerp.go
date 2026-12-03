@@ -21,9 +21,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
 import com.etendoerp.go.common.BoundedJsonParser;
@@ -43,11 +45,39 @@ public final class NeoRequestBodyParser {
   public static final int MAX_JSON_DEPTH = BoundedJsonParser.DEFAULT_MAX_DEPTH;
 
   /**
-   * Largest JSON request body {@link #readRequestBody} accepts (ETP-4558). The container's
-   * {@code maxRequestSize} only bounds multipart requests, so without this a JSON write was read
-   * whole whatever its size, before any validation could run.
+   * Largest JSON request body {@link #readRequestBody} accepts (ETP-4558): 16 MB. The container's
+   * {@code maxRequestSize} only bounds multipart requests, so without this a JSON body was read whole
+   * whatever its size, before any validation could run.
+   *
+   * <p>Sized from the callers, not guessed. Every JSON body of {@code /sws/neo} is read here — CRUD
+   * writes ({@code NeoCrudHandler}), {@code /batch}, actions, callouts, process and report specs, and
+   * the small built-in endpoints — and the only one that carries a file is the bank-statement
+   * import/preview action ({@code contentBase64}). The largest file the platform accepts anywhere is
+   * {@link NeoAttachmentPolicy#MAX_SIZE_MB} (10 MB; images have the same cap and are uploaded raw, not
+   * through this method). Base64 makes that 13.3 MB, so 16 MB leaves room for the envelope while
+   * still bounding what a client can make the server buffer.</p>
    */
-  public static final int MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
+  public static final int MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
+
+  /** Stable {@code error.code} of the refusal of an oversized body. */
+  public static final String CODE_REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE";
+
+  private static final String TOO_LARGE_MESSAGE =
+      "Request body too large (limit " + MAX_JSON_BODY_BYTES / (1024 * 1024) + " MB)";
+
+  /**
+   * The body exceeded {@link #MAX_JSON_BODY_BYTES}. A {@link MalformedJsonException}, so every
+   * caller that already answers an unreadable body with a 400 keeps doing so; callers that answer
+   * through {@link #invalidBodyResponse} also get the stable {@link #CODE_REQUEST_TOO_LARGE}.
+   */
+  public static final class BodyTooLargeException extends MalformedJsonException {
+
+    private static final long serialVersionUID = 1L;
+
+    BodyTooLargeException() {
+      super(TOO_LARGE_MESSAGE);
+    }
+  }
 
   private NeoRequestBodyParser() {
   }
@@ -58,24 +88,64 @@ public final class NeoRequestBodyParser {
    * @param request the HTTP request whose body is read
    * @return the request body text decoded as UTF-8
    * @throws IOException if an I/O error occurs while reading the request input stream
-   * @throws MalformedJsonException if the body exceeds {@link #MAX_JSON_BODY_BYTES}; the message
-   *     states only the limit, never the body
+   * @throws BodyTooLargeException if the body exceeds {@link #MAX_JSON_BODY_BYTES}, by its declared
+   *     length or while reading; the message states only the limit, never the body
    */
   public static String readRequestBody(HttpServletRequest request)
-      throws IOException, MalformedJsonException {
+      throws IOException, BodyTooLargeException {
     if (request.getContentLengthLong() > MAX_JSON_BODY_BYTES) {
-      throw tooLarge();
+      throw new BodyTooLargeException();
     }
     byte[] bytes = request.getInputStream().readNBytes(MAX_JSON_BODY_BYTES + 1);
     if (bytes.length > MAX_JSON_BODY_BYTES) {
-      throw tooLarge();
+      throw new BodyTooLargeException();
     }
     return new String(bytes, StandardCharsets.UTF_8);
   }
 
-  private static MalformedJsonException tooLarge() {
-    return new MalformedJsonException(
-        "Request body too large (limit " + MAX_JSON_BODY_BYTES / (1024 * 1024) + " MB)");
+  /**
+   * The 400 for a body the client sent that could not be read as JSON: for an oversized one
+   * {@code {"error":{"code":"REQUEST_TOO_LARGE","message":…,"status":400}}}, otherwise the
+   * historical {@code "Invalid JSON body: …"} message. Neither echoes the body.
+   *
+   * @param e the refusal of {@link #readRequestBody} or of the parser
+   * @return the response to write
+   */
+  static NeoResponse invalidBodyResponse(JSONException e) {
+    if (!(e instanceof BodyTooLargeException)) {
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
+          "Invalid JSON body: " + e.getMessage());
+    }
+    try {
+      JSONObject error = new JSONObject()
+          .put("code", CODE_REQUEST_TOO_LARGE)
+          .put("message", TOO_LARGE_MESSAGE)
+          .put("status", HttpServletResponse.SC_BAD_REQUEST);
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
+          new JSONObject().put("error", error));
+    } catch (JSONException jsonError) {
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, TOO_LARGE_MESSAGE);
+    }
+  }
+
+  /**
+   * Answers a body the client sent that could not be read as JSON, as {@link #invalidBodyResponse}
+   * describes: the oversized case written whole (it carries a code), the rest through
+   * {@link NeoServlet#sendError}, as every caller always answered it.
+   *
+   * @param servlet  the servlet that writes the answer
+   * @param response the HTTP response
+   * @param e        the refusal of {@link #readRequestBody} or of the parser
+   * @throws IOException if the response cannot be written
+   */
+  static void sendInvalidBody(NeoServlet servlet, HttpServletResponse response, JSONException e)
+      throws IOException {
+    if (e instanceof BodyTooLargeException) {
+      servlet.writeResponse(response, invalidBodyResponse(e));
+    } else {
+      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
+          "Invalid JSON body: " + e.getMessage());
+    }
   }
 
   /**
