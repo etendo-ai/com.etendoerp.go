@@ -110,7 +110,8 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
  *   <li>{@code etendo_delete} — delete a record (DELETE)</li>
  *   <li>{@code etendo_selectors} — query FK selector values</li>
  *   <li>{@code etendo_defaults} — get default field values for new records</li>
- *   <li>{@code generate_*} — report generation tools</li>
+ *   <li>{@code etendo_report} — report generation, by {@code spec} (ETP-6568; the old
+ *       {@code generate_*} names still run)</li>
  *   <li>All other names — process execution tools</li>
  * </ul>
  */
@@ -229,6 +230,11 @@ public class McpToolRouter {
 
         // Resolve spec name from tool name or arguments
         String specName = ToolRegistry.resolveSpecName(toolName, arguments);
+        if (McpConstants.TOOL_NEO_REPORT.equals(toolName)) {
+          // ETP-6568: before the spec gate, so a mistyped or non-report name gets the list of the
+          // reports this role can run instead of a bare "spec not found".
+          requireCallableReport(specName);
+        }
         authorizeSpecAccess(specName, resolveAccessMethod(toolName));
         McpEntityNames.defaultToPrimary(toolName, specName, arguments);
 
@@ -299,14 +305,26 @@ public class McpToolRouter {
           case McpConstants.TOOL_NEO_ROUTINE:
             return McpRoutineTool.route(arguments,
                 (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes));
+          // ETP-6568: the consolidated report and upload tools. `purpose` picks the upload handler.
+          case McpConstants.TOOL_NEO_REPORT:
+            return handleReport(specName, arguments, true);
+          case McpConstants.TOOL_NEO_REQUEST_UPLOAD:
+          case McpConstants.TOOL_NEO_GET_UPLOAD:
+            return McpUploadTools.handle(toolName, arguments);
+          // The five upload tools ETP-6568 replaced still run, with a supersededBy note.
           case McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD:
-            return imageToolResult(McpImageTools.requestUpload(arguments));
+            return McpSupersededTools.annotate(
+                imageToolResult(McpImageTools.requestUpload(arguments)), toolName, arguments);
           case McpConstants.TOOL_NEO_UPLOAD_IMAGE:
-            return imageToolResult(McpImageTools.uploadImage(arguments));
+            return McpSupersededTools.annotate(
+                imageToolResult(McpImageTools.uploadImage(arguments)), toolName, arguments);
           case McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD:
-            return imageToolResult(McpImageTools.getUpload(arguments));
+            return McpSupersededTools.annotate(
+                imageToolResult(McpImageTools.getUpload(arguments)), toolName, arguments);
           // ETP-5715: a document's attachments. Authorized per document by NeoAttachmentTarget.
           case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
+            return McpSupersededTools.annotate(
+                McpAttachmentTools.handle(toolName, arguments), toolName, arguments);
           case McpConstants.TOOL_NEO_LIST_ATTACHMENTS:
           case McpConstants.TOOL_NEO_DELETE_ATTACHMENT:
             return McpAttachmentTools.handle(toolName, arguments);
@@ -315,14 +333,18 @@ public class McpToolRouter {
           case McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL:
             return McpDocumentEmailTool.handle(arguments);
           case McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD:
+            return McpSupersededTools.annotate(
+                McpOcrTools.handle(toolName, arguments), toolName, arguments);
           case McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT:
             return McpOcrTools.handle(toolName, arguments);
           case "docs":
             return handleDocs(arguments);
           default:
-            // Check if it's a report tool (generate_*)
+            // A pre-ETP-6568 report tool (generate_*): still runs, with a supersededBy note.
+            // It keeps its old validation: an undeclared parameter is ignored, as it always was.
             if (toolName.startsWith(McpConstants.GENERATE_PREFIX)) {
-              return handleReport(specName, arguments);
+              return McpSupersededTools.annotate(
+                  handleReport(specName, arguments, false), toolName, arguments);
             }
             // Otherwise it's a process tool
             return handleProcess(specName, arguments);
@@ -2341,7 +2363,8 @@ public class McpToolRouter {
    * JSON. When the spec has no NEO-native handler it is non-callable: this returns the
    * exact same {@code not_configured_for_report_generation} message shown by discover.</p>
    */
-  private JSONObject handleReport(String specName, JSONObject args) throws Exception {
+  private JSONObject handleReport(String specName, JSONObject args, boolean viaReportTool)
+      throws Exception {
     SFSpec spec = McpToolRouterSupport.findActiveSpecByName(specName);
 
     // First included entity that is customized (@NeoExtension or Java_Qualifier), or null.
@@ -2390,7 +2413,7 @@ public class McpToolRouter {
     }
 
     JSONObject contractError = validateReportRequest(contract.get(), parameters,
-        args != null ? args.optString(McpConstants.PARAM_FORMAT, null) : null);
+        args != null ? args.optString(McpConstants.PARAM_FORMAT, null) : null, viaReportTool);
     if (contractError != null) {
       return wrapAsErrorContent(contractError);
     }
@@ -2415,7 +2438,32 @@ public class McpToolRouter {
   }
 
   /**
-   * Check a {@code generate_*} call against the handler's declared contract (ETP-4793 / IMP-19).
+   * Refuses an {@code etendo_report} call whose {@code spec} is missing or is not a report this role
+   * can run (ETP-6568), with the list of the reports it can. The spec enum of the published tool
+   * holds exactly those names ({@link McpReportTool#entryFor}); this is the same check at call time.
+   * A window spec, an unknown name and a report the role cannot reach are deliberately
+   * indistinguishable, as they are for {@code etendo_discover(spec)}.
+   *
+   * @param specName the {@code spec} argument, may be {@code null}
+   */
+  private void requireCallableReport(String specName) {
+    if (StringUtils.isBlank(specName)) {
+      throw McpRoutingException.missingArgument("'" + McpConstants.PARAM_SPEC + "' is required",
+          McpConstants.PARAM_SPEC);
+    }
+    SFSpec spec;
+    try {
+      spec = McpToolRouterSupport.findActiveSpecByName(specName);
+    } catch (RuntimeException e) {
+      spec = null;
+    }
+    if (spec == null || McpReportTool.entryFor(spec).isEmpty()) {
+      throw McpRoutingException.unknownReport(specName, McpReportTool.reachableSpecNames());
+    }
+  }
+
+  /**
+   * Check a report call against the handler's declared contract (ETP-4793 / IMP-19).
    *
    * <p>Two things used to fail silently or opaquely. A missing mandatory parameter reached the
    * handler and came back as its own ad-hoc 400 ({@code "dateFrom and dateTo are required"}) —
@@ -2425,13 +2473,19 @@ public class McpToolRouter {
    * Both now fail here, in the flat envelope the rest of the MCP surface uses
    * ({@code status}/{@code error}/{@code detail}), before the handler runs.</p>
    *
+   * <p>ETP-6568: a refusal about parameters also carries {@code parameters}, the report's input
+   * schema, because the per-report schema is no longer in {@code tools/list}. A parameter the
+   * contract does not declare is refused only when {@code rejectUnknownParameters} is set, which is
+   * the case for {@code etendo_report}; the legacy {@code generate_*} names keep ignoring it.</p>
+   *
    * @param contract the handler's declared contract
    * @param params   the {@code parameters} object as submitted
    * @param format   the requested format, may be {@code null}
+   * @param rejectUnknownParameters whether a parameter the contract does not declare is an error
    * @return the error body to return, or {@code null} when the request satisfies the contract
    */
   private JSONObject validateReportRequest(NeoReportContract contract, JSONObject params,
-      String format) throws JSONException {
+      String format, boolean rejectUnknownParameters) throws JSONException {
     if (!contract.supportsFormat(format)) {
       JSONObject error = new JSONObject();
       error.put(McpConstants.KEY_STATUS, McpConstants.STATUS_UNPROCESSABLE);
@@ -2454,17 +2508,39 @@ public class McpToolRouter {
         missing.put(name);
       }
     }
-    if (missing.length() == 0) {
+    JSONArray unknown = new JSONArray();
+    if (rejectUnknownParameters) {
+      Iterator<String> keys = params.keys();
+      while (keys.hasNext()) {
+        String key = keys.next();
+        if (contract.findParameter(key).isEmpty()) {
+          unknown.put(key);
+        }
+      }
+    }
+    if (missing.length() == 0 && unknown.length() == 0) {
       return null;
     }
 
     JSONObject error = new JSONObject();
     error.put(McpConstants.KEY_STATUS, McpConstants.STATUS_UNPROCESSABLE);
     error.put(McpConstants.KEY_ERROR, McpConstants.ERROR_VALIDATION);
-    error.put(McpConstants.KEY_DETAIL, "Missing required report parameters");
-    error.put("missingParameters", missing);
-    error.put(McpConstants.KEY_HINT, "These are declared in this tool's parameters schema, with their expected "
-        + "types and accepted values.");
+    error.put(McpConstants.KEY_DETAIL, missing.length() == 0 ? "Unknown report parameters"
+        : unknown.length() == 0 ? "Missing required report parameters"
+            : "Missing required and unknown report parameters");
+    if (missing.length() > 0) {
+      error.put("missingParameters", missing);
+    }
+    if (unknown.length() > 0) {
+      error.put("unknownParameters", unknown);
+    }
+    error.put(McpConstants.KEY_HINT, rejectUnknownParameters
+        ? "'parameters' in this answer is the report's input schema: the names, types and accepted "
+            + "values. Nothing was run; retry with names from it."
+        : "These are declared in this tool's parameters schema, with their expected "
+            + "types and accepted values.");
+    error.put(McpConstants.PARAM_PARAMETERS,
+        McpReportTool.toJson(McpReportTool.parametersSchema(contract)));
     return error;
   }
 

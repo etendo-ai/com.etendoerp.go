@@ -256,7 +256,8 @@ class McpDocumentPdfToolTest {
       assertEquals("no_pdf", result.getString("error"));
       assertEquals("This document has no supplier document attached.", result.getString("detail"));
       String hint = result.getString("hint");
-      assertTrue(hint.contains("etendo_request_attachment_upload"), hint);
+      assertTrue(hint.contains("etendo_request_upload"), hint);
+      assertTrue(hint.contains("purpose:'attachment'"), hint);
       assertTrue(hint.contains("main:true"), hint);
       assertFalse(hint.contains("preview"), "a supplier document has no preview to open: " + hint);
     }

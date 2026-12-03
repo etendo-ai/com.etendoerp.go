@@ -85,6 +85,14 @@ class McpHowToToolTest {
   }
 
   @Test
+  @DisplayName("ETP-6568: the usage guide names the consolidated report and upload tools, not generate_*")
+  void theUsageGuideNamesTheConsolidatedTools() {
+    assertTrue(McpHowToTool.USAGE.contains("etendo_report"), McpHowToTool.USAGE);
+    assertTrue(McpHowToTool.USAGE.contains("etendo_request_upload"), McpHowToTool.USAGE);
+    assertFalse(McpHowToTool.USAGE.contains("generate_"), McpHowToTool.USAGE);
+  }
+
+  @Test
   @DisplayName("Flag off: which Etendo, how the tools are used and the app link; nothing about routines")
   void withoutTheFlagThereIsNoRoutinesPart() throws Exception {
     JSONObject body = body(McpHowToTool.handle(false,

@@ -100,6 +100,9 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * @covers com.etendoerp.go.mcp.McpDiscoverTool
  * @covers com.etendoerp.go.mcp.McpVectorSearchTool
  * @covers com.etendoerp.go.mcp.McpIndentResponse
+ * @covers com.etendoerp.go.mcp.McpReportTool
+ * @covers com.etendoerp.go.mcp.McpUploadTools
+ * @covers com.etendoerp.go.mcp.McpSupersededTools
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -1503,10 +1506,10 @@ class McpToolRouterRouteTest {
     /**
      * ETP-4257: etendo_list on a CALLABLE report (R) spec no longer surfaces the opaque
      * "Entity not found: header". End-to-end (route → handleList → shared guard) the error
-     * names the report type and points the agent at the concrete etendo_generate_ tool.
+     * names the report type and points the agent at etendo_report with that spec.
      */
     @Test
-    @DisplayName("etendo_list on a callable report (R) spec explains the generate tool")
+    @DisplayName("etendo_list on a callable report (R) spec points at etendo_report")
     void listOnReportSpecExplainsGenerateTool() throws Exception {
       SFSpec spec = mock(SFSpec.class);
       when(spec.getId()).thenReturn(SPEC_ID);
@@ -1529,8 +1532,8 @@ class McpToolRouterRouteTest {
         String text = contentText(result);
         assertTrue(text.contains("report type (R)"),
             "error must state the spec is a report type: " + text);
-        assertTrue(text.contains("etendo_generate_"),
-            "error must point at the generate tool: " + text);
+        assertTrue(text.contains("etendo_report with spec 'invoice-report'"),
+            "error must point at the report tool with the spec: " + text);
       }
     }
   }
@@ -2581,6 +2584,177 @@ class McpToolRouterRouteTest {
           .contains("\"rows\""));
     }
 
+    // ── ETP-6568: etendo_report, and the legacy generate_* names ─────────
+
+    /**
+     * The new tool runs the very handler the old name ran, with the same context and the same
+     * answer; the old name adds a second content item and leaves the first one untouched.
+     */
+    @Test
+    @DisplayName("etendo_report runs the same handler as generate_<report>; the old name adds supersededBy")
+    void reportToolRunsTheSameHandlerAsTheLegacyName() throws Exception {
+      NeoHandler handler = contractHandler(List.of(
+          NeoReportParam.required("dateFrom", NeoReportParam.TYPE_DATE, "Start.")));
+      SFEntity reportEntity = setupContractSpec();
+      SFSpec spec = McpToolRouterSupport.findActiveSpecByName("invoice-report");
+      JSONObject params = new JSONObject().put("dateFrom", "2026-01-01");
+      JSONObject viaReport = new JSONObject().put("spec", "invoice-report").put("parameters", params);
+      JSONObject viaLegacy = new JSONObject().put("parameters", new JSONObject(params.toString()));
+
+      JSONObject newResult;
+      JSONObject oldResult;
+      try (MockedStatic<NeoReportCallability> callability = mockStatic(NeoReportCallability.class)) {
+        offerReport(spec, handler, callability);
+        newResult = routeReportTool("etendo_report", handler, reportEntity, viaReport);
+        oldResult = routeReportTool("generate_invoice_report", handler, reportEntity, viaLegacy);
+      }
+
+      ArgumentCaptor<NeoContext> contexts = ArgumentCaptor.forClass(NeoContext.class);
+      verify(handler, times(2)).handle(contexts.capture());
+      NeoContext first = contexts.getAllValues().get(0);
+      NeoContext second = contexts.getAllValues().get(1);
+      assertEquals(first.getSpecName(), second.getSpecName());
+      assertEquals(first.getEntityName(), second.getEntityName());
+      assertEquals(first.getRequestBody().toString(), second.getRequestBody().toString());
+      assertTrue(first.isMcpOrigin() && second.isMcpOrigin());
+      assertEquals(1, newResult.getJSONArray("content").length(), "no note on the new tool");
+      assertEquals(2, oldResult.getJSONArray("content").length());
+      assertEquals(contentText(newResult), contentText(oldResult),
+          "the first item is the handler's answer, byte for byte");
+      JSONObject note = new JSONObject(
+          oldResult.getJSONArray("content").getJSONObject(1).getString("text"))
+          .getJSONObject("supersededBy");
+      assertEquals("etendo_report", note.getString("tool"));
+      assertEquals("invoice-report", note.getJSONObject("arguments").getString("spec"));
+    }
+
+    @Test
+    @DisplayName("etendo_report refuses a spec that is not a report, listing the reports the role can run")
+    void reportToolRefusesASpecThatIsNotAReport() throws Exception {
+      SFSpec window = mockSpec();
+      setupSpecLookup(window);
+      NeoHandler handler = contractHandler(List.of());
+      SFEntity reportEntity = setupContractSpec();
+      setupSpecLookup(window);
+
+      JSONObject result;
+      try (MockedStatic<McpReportTool> tool = mockStatic(McpReportTool.class,
+          org.mockito.Mockito.CALLS_REAL_METHODS)) {
+        tool.when(McpReportTool::reachableSpecNames).thenReturn(List.of("invoice-report", "tax-report"));
+        result = routeReportTool("etendo_report", handler, reportEntity,
+            new JSONObject().put("spec", SPEC_NAME));
+      }
+
+      assertTrue(result.getBoolean("isError"));
+      JSONObject body = new JSONObject(contentText(result));
+      assertEquals(404, body.getInt("status"));
+      assertEquals("not_found", body.getString("error"));
+      assertEquals("spec", body.getString("field"));
+      assertEquals("invoice-report", body.getJSONArray("available").getString(0));
+      assertEquals("tax-report", body.getJSONArray("available").getString(1));
+      verify(handler, never()).handle(any(NeoContext.class));
+    }
+
+    @Test
+    @DisplayName("etendo_report without spec is a 422 naming the argument")
+    void reportToolWithoutSpecIsRefused() throws Exception {
+      NeoHandler handler = contractHandler(List.of());
+      SFEntity reportEntity = setupContractSpec();
+
+      JSONObject result = routeReportTool("etendo_report", handler, reportEntity, new JSONObject());
+
+      assertTrue(result.getBoolean("isError"));
+      JSONObject body = new JSONObject(contentText(result));
+      assertEquals(422, body.getInt("status"));
+      assertEquals("spec", body.getString("field"));
+      verify(handler, never()).handle(any(NeoContext.class));
+    }
+
+    @Test
+    @DisplayName("etendo_report refuses missing and unknown parameters with the report's schema")
+    void reportToolRefusesBadParametersWithTheSchema() throws Exception {
+      NeoHandler handler = contractHandler(List.of(
+          NeoReportParam.required("dateFrom", NeoReportParam.TYPE_DATE, "Start."),
+          NeoReportParam.optional("showDetails", NeoReportParam.TYPE_BOOLEAN, "Rows.")));
+      SFEntity reportEntity = setupContractSpec();
+      SFSpec spec = McpToolRouterSupport.findActiveSpecByName("invoice-report");
+      // The agent misspelt dateFrom: it is both missing and unknown.
+      JSONObject args = new JSONObject().put("spec", "invoice-report")
+          .put("parameters", new JSONObject().put("datefrom", "2026-01-01"));
+
+      JSONObject result;
+      try (MockedStatic<NeoReportCallability> callability = mockStatic(NeoReportCallability.class)) {
+        offerReport(spec, handler, callability);
+        result = routeReportTool("etendo_report", handler, reportEntity, args);
+      }
+
+      assertTrue(result.getBoolean("isError"));
+      JSONObject body = new JSONObject(contentText(result));
+      assertEquals(422, body.getInt("status"));
+      assertEquals("validation_error", body.getString("error"));
+      assertEquals("dateFrom", body.getJSONArray("missingParameters").getString(0));
+      assertEquals("datefrom", body.getJSONArray("unknownParameters").getString(0));
+      JSONObject schema = body.getJSONObject("parameters");
+      assertEquals("object", schema.getString("type"));
+      assertTrue(schema.getJSONObject("properties").has("dateFrom"));
+      assertTrue(schema.getJSONObject("properties").has("showDetails"));
+      assertEquals("dateFrom", schema.getJSONArray("required").getString(0));
+      verify(handler, never()).handle(any(NeoContext.class));
+    }
+
+    /**
+     * The additive guarantee: the legacy name keeps ignoring a parameter the contract does not
+     * declare, as it always did. Only etendo_report refuses it.
+     */
+    @Test
+    @DisplayName("generate_<report> with an undeclared parameter still runs; with a missing one it keeps its 422 keys")
+    void legacyNameKeepsItsValidation() throws Exception {
+      NeoHandler handler = contractHandler(List.of(
+          NeoReportParam.required("dateFrom", NeoReportParam.TYPE_DATE, "Start.")));
+      SFEntity reportEntity = setupContractSpec();
+
+      JSONObject extra = new JSONObject().put("parameters",
+          new JSONObject().put("dateFrom", "2026-01-01").put("foo", 1));
+      JSONObject ran = routeReportTool("generate_invoice_report", handler, reportEntity, extra);
+
+      assertFalse(ran.has("isError") && ran.getBoolean("isError"), contentText(ran));
+      verify(handler).handle(any(NeoContext.class));
+      ArgumentCaptor<NeoContext> context = ArgumentCaptor.forClass(NeoContext.class);
+      verify(handler).handle(context.capture());
+      assertTrue(context.getValue().getRequestBody().has("foo"), "passed through, not dropped");
+
+      JSONObject missing = routeReportTool("generate_invoice_report", handler, reportEntity,
+          new JSONObject());
+      assertTrue(missing.getBoolean("isError"));
+      JSONObject body = new JSONObject(contentText(missing));
+      assertEquals(422, body.getInt("status"));
+      assertEquals("validation_error", body.getString("error"));
+      assertEquals("Missing required report parameters", body.getString("detail"));
+      assertEquals("dateFrom", body.getJSONArray("missingParameters").getString(0));
+      assertFalse(body.has("unknownParameters"));
+      // The schema is new, and additive: the old keys above are unchanged.
+      assertTrue(body.getJSONObject("parameters").getJSONObject("properties").has("dateFrom"));
+      // An error result of an old name is annotated too: the agent is about to retry it.
+      assertEquals(2, missing.getJSONArray("content").length());
+      assertEquals("etendo_report", new JSONObject(
+          missing.getJSONArray("content").getJSONObject(1).getString("text"))
+          .getJSONObject("supersededBy").getString("tool"));
+    }
+
+    private void offerReport(SFSpec spec, NeoHandler handler,
+        MockedStatic<NeoReportCallability> callability) {
+      accessMock.when(() -> NeoAccessUtils.hasReportSpecAccess(spec, "GET")).thenReturn(true);
+      callability.when(() -> NeoReportCallability.resolveReportContract(spec)).thenAnswer(inv ->
+          NeoReportCallability.contractOf(handler, "taxReportHandler"));
+      callability.when(() -> NeoReportCallability.contractOf(any(), anyString()))
+          .thenCallRealMethod();
+    }
+
+    private JSONObject routeReportTool(String tool, NeoHandler handler, SFEntity reportEntity,
+        JSONObject args) throws Exception {
+      return routeReportWith(tool, handler, reportEntity, args);
+    }
+
     /** A handler declaring the given parameters, JSON output, and a trivial successful run. */
     private NeoHandler contractHandler(List<NeoReportParam> params) throws Exception {
       JSONObject reportData = new JSONObject();
@@ -2605,6 +2779,11 @@ class McpToolRouterRouteTest {
 
     private JSONObject routeReportWith(NeoHandler handler, SFEntity reportEntity, JSONObject args)
         throws Exception {
+      return routeReportWith("generate_invoice_report", handler, reportEntity, args);
+    }
+
+    private JSONObject routeReportWith(String tool, NeoHandler handler, SFEntity reportEntity,
+        JSONObject args) throws Exception {
       try (MockedStatic<McpHookExecutor> hookMock = mockStatic(McpHookExecutor.class);
           MockedStatic<NeoHandlerLookup> lookupMock = mockStatic(NeoHandlerLookup.class)) {
         // ETP-5415: resolution moved onto NeoExtensionDispatcher, which for the MCP channel asks
@@ -2614,8 +2793,224 @@ class McpToolRouterRouteTest {
         lookupMock.when(() -> NeoHandlerLookup.hasCustomization(reportEntity)).thenReturn(true);
         hookMock.when(() -> McpHookExecutor.neoResponseToMcpResult(any()))
             .thenCallRealMethod();
-        return router.route("generate_invoice_report", args, REPORT_SCOPES);
+        return router.route(tool, args, REPORT_SCOPES);
       }
+    }
+  }
+
+  // ── Consolidated upload tools (ETP-6568) ─────────────────────────────────
+
+  @Nested
+  @DisplayName("route — etendo_request_upload / etendo_get_upload (ETP-6568)")
+  class UploadTests {
+
+    private JSONObject args(String... keyValues) throws Exception {
+      JSONObject args = new JSONObject();
+      for (int i = 0; i < keyValues.length; i += 2) {
+        args.put(keyValues[i], keyValues[i + 1]);
+      }
+      return args;
+    }
+
+    private JSONObject body(JSONObject result) throws Exception {
+      return new JSONObject(contentText(result));
+    }
+
+    private void assertRefused(JSONObject result, String field) throws Exception {
+      assertTrue(result.getBoolean("isError"), result.toString());
+      JSONObject body = body(result);
+      assertEquals(422, body.getInt("status"));
+      assertEquals("validation_error", body.getString("error"));
+      assertEquals(field, body.getString("field"));
+    }
+
+    @Test
+    @DisplayName("purpose image asks McpImageTools for a ticket and answers its body")
+    void purposeImageReturnsTheTicket() throws Exception {
+      try (MockedStatic<McpImageTools> images = mockStatic(McpImageTools.class)) {
+        images.when(() -> McpImageTools.requestUpload(any()))
+            .thenReturn(new JSONObject().put("token", "tok").put("uploadUrl", "http://u"));
+
+        JSONObject result = router.route("etendo_request_upload", args("purpose", "image",
+            "name", "logo.png"), WRITE_SCOPES);
+
+        assertFalse(result.has("isError"), result.toString());
+        assertEquals("tok", body(result).getString("token"));
+        images.verify(() -> McpImageTools.requestUpload(any()));
+        images.verify(() -> McpImageTools.uploadImage(any()), never());
+        assertEquals(1, result.getJSONArray("content").length(), "no supersededBy on the new tool");
+      }
+    }
+
+    @Test
+    @DisplayName("purpose image with data_base64 takes the inline path")
+    void purposeImageWithDataBase64UploadsInline() throws Exception {
+      try (MockedStatic<McpImageTools> images = mockStatic(McpImageTools.class)) {
+        images.when(() -> McpImageTools.uploadImage(any()))
+            .thenReturn(new JSONObject().put("imageId", "img"));
+
+        JSONObject result = router.route("etendo_request_upload", args("purpose", "image",
+            "data_base64", "AAAA"), WRITE_SCOPES);
+
+        assertEquals("img", body(result).getString("imageId"));
+        images.verify(() -> McpImageTools.requestUpload(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("purpose attachment reaches the attachment handler for that spec")
+    void purposeAttachmentReachesTheAttachmentHandler() throws Exception {
+      setupSpecLookup(mockSpec());
+      try (MockedStatic<McpAttachmentTools> attachments = mockStatic(McpAttachmentTools.class)) {
+        attachments.when(() -> McpAttachmentTools.handle(anyString(), any()))
+            .thenReturn(McpToolRouter.wrapAsTextContent(new JSONObject().put("uploadUrl", "http://a")));
+
+        JSONObject result = router.route("etendo_request_upload", args("purpose", "attachment",
+            "spec", SPEC_NAME, "id", "doc1", "name", "x.pdf"), WRITE_SCOPES);
+
+        assertEquals("http://a", body(result).getString("uploadUrl"));
+        attachments.verify(() -> McpAttachmentTools.handle(
+            eq(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD), any()));
+      }
+    }
+
+    @Test
+    @DisplayName("purpose invoice_extraction reaches the document-reading handler")
+    void purposeInvoiceExtractionReachesTheOcrHandler() throws Exception {
+      setupSpecLookup(mockSpec());
+      try (MockedStatic<McpOcrTools> ocr = mockStatic(McpOcrTools.class)) {
+        ocr.when(() -> McpOcrTools.handle(anyString(), any()))
+            .thenReturn(McpToolRouter.wrapAsTextContent(new JSONObject().put("stagedDocumentId", "s1")));
+
+        JSONObject result = router.route("etendo_request_upload", args("purpose",
+            "invoice_extraction", "spec", SPEC_NAME, "name", "f.pdf"), WRITE_SCOPES);
+
+        assertEquals("s1", body(result).getString("stagedDocumentId"));
+        ocr.verify(() -> McpOcrTools.handle(
+            eq(McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD), any()));
+      }
+    }
+
+    @Test
+    @DisplayName("a missing or unknown purpose is refused and nothing runs")
+    void missingOrUnknownPurposeIsRefused() throws Exception {
+      try (MockedStatic<McpImageTools> images = mockStatic(McpImageTools.class)) {
+        assertRefused(router.route("etendo_request_upload", args("name", "a.png"), WRITE_SCOPES),
+            "purpose");
+        JSONObject unknown = router.route("etendo_request_upload", args("purpose", "video"),
+            WRITE_SCOPES);
+        assertRefused(unknown, "purpose");
+        assertEquals("image", body(unknown).getJSONArray("available").getString(0));
+        assertEquals(3, body(unknown).getJSONArray("available").length());
+        images.verifyNoInteractions();
+      }
+    }
+
+    @Test
+    @DisplayName("an argument of another purpose is refused, data_base64 included")
+    void argumentOfAnotherPurposeIsRefused() throws Exception {
+      setupSpecLookup(mockSpec());
+      try (MockedStatic<McpImageTools> images = mockStatic(McpImageTools.class);
+          MockedStatic<McpAttachmentTools> attachments = mockStatic(McpAttachmentTools.class);
+          MockedStatic<McpOcrTools> ocr = mockStatic(McpOcrTools.class)) {
+        JSONObject idOnImage = router.route("etendo_request_upload",
+            args("purpose", "image", "id", "doc1"), WRITE_SCOPES);
+        assertRefused(idOnImage, "id");
+        assertEquals("data_base64", body(idOnImage).getJSONArray("available").getString(2));
+
+        assertRefused(router.route("etendo_request_upload", args("purpose", "attachment",
+            "spec", SPEC_NAME, "id", "d", "name", "x.pdf", "data_base64", "AAAA"), WRITE_SCOPES),
+            "data_base64");
+        assertRefused(router.route("etendo_request_upload", args("purpose", "invoice_extraction",
+            "spec", SPEC_NAME, "name", "f.pdf", "data_base64", "AAAA"), WRITE_SCOPES),
+            "data_base64");
+        assertRefused(router.route("etendo_request_upload", args("purpose", "invoice_extraction",
+            "spec", SPEC_NAME, "name", "f.pdf", "main", "true"), WRITE_SCOPES), "main");
+        images.verifyNoInteractions();
+        attachments.verifyNoInteractions();
+        ocr.verifyNoInteractions();
+      }
+    }
+
+    @Test
+    @DisplayName("a top-level argument no purpose declares is refused by the unknown-argument guard")
+    void unknownTopLevelArgumentIsRefused() throws Exception {
+      JSONObject result = router.route("etendo_request_upload",
+          args("purpose", "image", "colour", "red"), WRITE_SCOPES);
+
+      assertTrue(result.getBoolean("isError"));
+      assertEquals("unknown_argument", body(result).getString("error"));
+      assertRefusedAsUnknownOnGetUpload();
+    }
+
+    private void assertRefusedAsUnknownOnGetUpload() throws Exception {
+      JSONObject result = router.route("etendo_get_upload", args("token", "t", "id", "x"),
+          WRITE_SCOPES);
+      assertEquals("unknown_argument", body(result).getString("error"));
+    }
+
+    @Test
+    @DisplayName("etendo_get_upload looks up the image ticket")
+    void getUploadLooksUpTheTicket() throws Exception {
+      try (MockedStatic<McpImageTools> images = mockStatic(McpImageTools.class)) {
+        images.when(() -> McpImageTools.getUpload(any()))
+            .thenReturn(new JSONObject().put("status", "completed").put("imageId", "img"));
+
+        JSONObject result = router.route("etendo_get_upload", args("token", "tok"), WRITE_SCOPES);
+
+        assertEquals("completed", body(result).getString("status"));
+        assertEquals(1, result.getJSONArray("content").length());
+      }
+    }
+
+    @Test
+    @DisplayName("each old upload name still runs and says which purpose replaces it")
+    void oldUploadNamesStillRunWithASupersededNote() throws Exception {
+      setupSpecLookup(mockSpec());
+      try (MockedStatic<McpImageTools> images = mockStatic(McpImageTools.class);
+          MockedStatic<McpAttachmentTools> attachments = mockStatic(McpAttachmentTools.class);
+          MockedStatic<McpOcrTools> ocr = mockStatic(McpOcrTools.class)) {
+        images.when(() -> McpImageTools.requestUpload(any())).thenReturn(new JSONObject().put("token", "t"));
+        images.when(() -> McpImageTools.uploadImage(any())).thenReturn(new JSONObject().put("imageId", "i"));
+        images.when(() -> McpImageTools.getUpload(any())).thenReturn(new JSONObject().put("status", "pending"));
+        attachments.when(() -> McpAttachmentTools.handle(anyString(), any()))
+            .thenReturn(McpToolRouter.wrapAsTextContent(new JSONObject().put("uploadUrl", "u")));
+        ocr.when(() -> McpOcrTools.handle(anyString(), any()))
+            .thenReturn(McpToolRouter.wrapAsTextContent(new JSONObject().put("stagedDocumentId", "s")));
+
+        assertSuperseded(router.route("etendo_request_image_upload", args(), WRITE_SCOPES),
+            "etendo_request_upload", "purpose", "image");
+        assertSuperseded(router.route("etendo_upload_image", args("data_base64", "AAAA"), WRITE_SCOPES),
+            "etendo_request_upload", "purpose", "image");
+        assertSuperseded(router.route("etendo_get_image_upload", args("token", "tok"), WRITE_SCOPES),
+            "etendo_get_upload", "token", "tok");
+        assertSuperseded(router.route("etendo_request_attachment_upload", args("spec", SPEC_NAME,
+            "id", "d", "name", "x.pdf"), WRITE_SCOPES), "etendo_request_upload", "purpose",
+            "attachment");
+        assertSuperseded(router.route("etendo_request_document_extraction_upload", args("spec",
+            SPEC_NAME, "name", "f.pdf"), WRITE_SCOPES), "etendo_request_upload", "purpose",
+            "invoice_extraction");
+      }
+    }
+
+    @Test
+    @DisplayName("a refusal thrown before the old tool's handler is not annotated")
+    void aRoutingRefusalOfAnOldNameIsNotAnnotated() throws Exception {
+      JSONObject result = router.route("etendo_request_attachment_upload",
+          args("spec", SPEC_NAME, "id", "d", "colour", "red"), WRITE_SCOPES);
+
+      assertTrue(result.getBoolean("isError"));
+      assertEquals("unknown_argument", body(result).getString("error"));
+      assertEquals(1, result.getJSONArray("content").length());
+    }
+
+    private void assertSuperseded(JSONObject result, String tool, String argument, String value)
+        throws Exception {
+      assertEquals(2, result.getJSONArray("content").length(), result.toString());
+      JSONObject note = new JSONObject(result.getJSONArray("content").getJSONObject(1)
+          .getString("text")).getJSONObject("supersededBy");
+      assertEquals(tool, note.getString("tool"));
+      assertEquals(value, note.getJSONObject("arguments").getString(argument));
     }
   }
 

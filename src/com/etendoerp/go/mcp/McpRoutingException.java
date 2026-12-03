@@ -185,6 +185,26 @@ class McpRoutingException extends OBException {
    * @param specName the spec name that matched nothing
    * @return the exception to throw
    */
+  /**
+   * {@code etendo_report} named a spec that is not a report this role can run (ETP-6568): unknown,
+   * a window or process spec, a report without a handler, or one the role cannot reach. Those are
+   * deliberately indistinguishable. The list <em>is</em> carried, because the agent guessed a name
+   * and the reports it can run are a handful.
+   *
+   * @param specName  the name the caller sent
+   * @param available the names of the reports this role can run
+   * @return the exception to throw
+   */
+  static McpRoutingException unknownReport(String specName, List<String> available) {
+    return new McpRoutingException("'" + specName + "' is not a report this role can run",
+        McpConstants.STATUS_NOT_FOUND, McpConstants.ERROR_NOT_FOUND, McpConstants.PARAM_SPEC,
+        available, available.isEmpty()
+            ? "This role can run no report."
+            : "Retry etendo_report with one of the names in 'available'. Documents and master data "
+                + "are read with etendo_list / etendo_get, not with this tool.",
+        McpConstants.SEE_ALSO_READING);
+  }
+
   static McpRoutingException specNotFound(String specName) {
     return new McpRoutingException("Spec not found: " + specName,
         McpConstants.STATUS_NOT_FOUND, McpConstants.ERROR_NOT_FOUND, McpConstants.PARAM_SPEC,

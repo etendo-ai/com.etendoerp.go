@@ -146,8 +146,8 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
                 + "postings are used. Default: the organization's general ledger."),
         NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
             "Organization id to report on. Filters that organization AND every descendant in its "
-                + "org tree (unlike the exact-match orgId of generate_report_trial_balance / "
-                + "generate_report_journal_entries). Default: the session's current organization. "
+                + "org tree (unlike the exact-match orgId of the report-trial-balance / "
+                + "report-journal-entries reports). Default: the session's current organization. "
                 + "Pass an empty string to report on every organization of the client instead."),
         NeoReportParam.optional(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE, dateFromDescription),
         NeoReportParam.optional(PARAM_DATE_TO, NeoReportParam.TYPE_DATE, dateToDescription),

@@ -45,6 +45,23 @@ class McpAuthorizationServiceVectorTest {
     McpAuthorizationService.authorizeToolCall("generate_tax_report", Set.of("neo:*"));
   }
 
+  /**
+   * ETP-6568: the consolidated report tool asks for the report scope generate_* asked for, and the
+   * upload pair asks for write like the five tools it replaced; a read-only session gets neither.
+   */
+  @Test
+  void consolidatedReportAndUploadToolsAskForTheScopesOfTheToolsTheyReplaced() {
+    assertThrows(OBSecurityException.class, () -> McpAuthorizationService.authorizeToolCall(
+        McpConstants.TOOL_NEO_REPORT, Set.of("etendo:read")));
+    McpAuthorizationService.authorizeToolCall(McpConstants.TOOL_NEO_REPORT, Set.of("etendo:report"));
+    for (String upload : new String[] {McpConstants.TOOL_NEO_REQUEST_UPLOAD,
+        McpConstants.TOOL_NEO_GET_UPLOAD}) {
+      assertThrows(OBSecurityException.class, () -> McpAuthorizationService.authorizeToolCall(
+          upload, Set.of("etendo:read", "etendo:report")));
+      McpAuthorizationService.authorizeToolCall(upload, Set.of("etendo:write"));
+    }
+  }
+
   @Test
   void theRefusalNamesTheEtendoScope() {
     OBSecurityException e = assertThrows(OBSecurityException.class,

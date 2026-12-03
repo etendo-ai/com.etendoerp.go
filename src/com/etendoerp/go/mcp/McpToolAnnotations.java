@@ -61,6 +61,10 @@ final class McpToolAnnotations {
       McpConstants.TOOL_NEO_WIDGET,
       McpConstants.TOOL_NEO_VECTOR_SEARCH,
       McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD,
+      // ETP-6568: the report tool is read-only like every generate_* it replaced; the ticket lookup
+      // is the status lookup it replaced.
+      McpConstants.TOOL_NEO_REPORT,
+      McpConstants.TOOL_NEO_GET_UPLOAD,
       McpConstants.TOOL_NEO_LIST_ATTACHMENTS,
       McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
       // ETP-5715: changes nothing in the ERP (the reading is cached on a temporary staged file) and
@@ -94,6 +98,8 @@ final class McpToolAnnotations {
       McpConstants.TOOL_NEO_ROUTINE,
       // ETP-5715: not additive — main:true replaces (deletes) the document's previous main file.
       McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD,
+      // ETP-6568: the same reason, for purpose:"attachment" of the consolidated upload tool.
+      McpConstants.TOOL_NEO_REQUEST_UPLOAD,
       // ETP-5715: delivers a real email and records it; sending twice is two emails (or a refusal).
       McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL,
       McpConstants.TOOL_GENERATE_AMORTIZATION_PLAN);

@@ -407,6 +407,25 @@ public class McpUsageTenantQaTest {
         McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT));
   }
 
+  /**
+   * ETP-6568 — the consolidated tools get their own verbs; {@code etendo_report} shares the
+   * {@code report} bucket with the {@code generate_*} tools it replaced, and the old upload names
+   * keep the verb they had, so a dashboard stays comparable across the change.
+   */
+  @Test
+  public void consolidatedToolsAndTheirOldNamesKeepComparableVerbs() {
+    assertEquals("report", McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_REPORT));
+    assertEquals("report", McpUsageTelemetry.verbFor("generate_profit_loss"));
+    assertEquals("upload", McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_REQUEST_UPLOAD));
+    assertEquals("upload_status", McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_GET_UPLOAD));
+    assertEquals("attachment_upload",
+        McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD));
+    assertEquals("document_extraction_upload",
+        McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD));
+    // The image tools never had a verb of their own: they stay in the default bucket.
+    assertEquals("process", McpUsageTelemetry.verbFor(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD));
+  }
+
   /** ETP-6061 — etendo_whoami is counted as its own verb, not under the process default. */
   @Test
   public void whoamiHasItsOwnTelemetryVerb() {

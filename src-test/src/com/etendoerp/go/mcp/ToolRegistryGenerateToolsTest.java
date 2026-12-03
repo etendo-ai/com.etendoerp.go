@@ -75,6 +75,8 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * @covers com.etendoerp.go.mcp.McpIndentResponse
  * @covers com.etendoerp.go.mcp.McpNamedFilterCatalog
  * @covers com.etendoerp.go.mcp.McpImageToolDefinitions
+ * @covers com.etendoerp.go.mcp.McpReportTool
+ * @covers com.etendoerp.go.mcp.McpUploadTools
  * @covers com.etendoerp.go.mcp.McpAttachmentToolDefinitions
  */
 @ExtendWith(MockitoExtension.class)
@@ -211,6 +213,12 @@ class ToolRegistryGenerateToolsTest {
       NeoReportParam.optional("daysStep", NeoReportParam.TYPE_INTEGER, "Bucket width."),
       NeoReportParam.optional("showDetails", NeoReportParam.TYPE_BOOLEAN, "Per-document rows.")));
 
+  @SuppressWarnings("unchecked")
+  private static List<String> enumOf(McpToolDefinition tool, String property) {
+    Map<String, Object> properties = (Map<String, Object>) tool.getInputSchema().get("properties");
+    return (List<String>) ((Map<String, Object>) properties.get(property)).get("enum");
+  }
+
   private static Optional<NeoReportContract> declaredContract(List<NeoReportParam> params) {
     NeoHandler handler = new NeoHandler() {
       @Override
@@ -296,12 +304,13 @@ class ToolRegistryGenerateToolsTest {
 
       List<String> names = toolNames(tools);
       assertFalse(names.contains("etendo_discover"));
-      // Write scope alone still yields the three built-in image-upload tools (ETP-5184): they are
-      // type-driven rather than spec-driven, and they write an AD_Image row, which is exactly what
-      // neo:write grants. Nothing read-only survives here.
-      assertTrue(names.containsAll(List.of(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD,
-          McpConstants.TOOL_NEO_UPLOAD_IMAGE, McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD)), names.toString());
-      assertEquals(3, tools.size(), "nothing but the image-upload tools: " + names);
+      // Write scope alone still yields the two consolidated upload tools (ETP-6568, the image flow
+      // of ETP-5184 is type-driven rather than spec-driven, and it writes an AD_Image row, which is
+      // exactly what neo:write grants). Nothing read-only survives here, and the five old upload
+      // names are no longer published.
+      assertTrue(names.containsAll(List.of(McpConstants.TOOL_NEO_REQUEST_UPLOAD,
+          McpConstants.TOOL_NEO_GET_UPLOAD)), names.toString());
+      assertEquals(2, tools.size(), "nothing but the upload tools: " + names);
     }
 
     @Test
@@ -334,7 +343,8 @@ class ToolRegistryGenerateToolsTest {
         assertTrue(names.contains("etendo_list"));
         assertTrue(names.contains("etendo_create"));
         assertTrue(names.contains("complete_order"));
-        assertTrue(names.contains("generate_print_invoice"));
+        assertTrue(names.contains(McpConstants.TOOL_NEO_REPORT));
+        assertFalse(names.stream().anyMatch(n -> n.startsWith("generate_")), names.toString());
       }
     }
 
@@ -358,7 +368,7 @@ class ToolRegistryGenerateToolsTest {
 
         List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:*"));
         assertTrue(toolNames(tools).contains("complete_order"));
-        assertTrue(toolNames(tools).contains("generate_print_invoice"));
+        assertTrue(toolNames(tools).contains(McpConstants.TOOL_NEO_REPORT));
 
         for (McpToolDefinition tool : tools) {
           Map<String, Object> schema = tool.getInputSchema();
@@ -597,8 +607,8 @@ class ToolRegistryGenerateToolsTest {
 
       // No window specs => no CRUD/window tools. What remains is the read-scope baseline
       // (etendo_whoami + etendo_discover + docs + etendo_widget + etendo_vector_search +
-      // etendo_feedback) plus the three write-scope image-upload tools (ETP-5184), which are
-      // built-in and not gated on any spec.
+      // etendo_feedback) plus the two write-scope upload tools (ETP-6568), which are built-in and
+      // not gated on any spec: with no window spec only purpose "image" is on offer.
       assertFalse(names.contains("etendo_list"));
       assertFalse(names.contains("etendo_create"));
       assertFalse(names.contains("etendo_update"));
@@ -609,10 +619,12 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(names.contains(McpConstants.TOOL_NEO_WIDGET));
       assertTrue(names.contains(McpConstants.TOOL_NEO_VECTOR_SEARCH));
       assertTrue(names.contains(McpConstants.TOOL_NEO_FEEDBACK), names.toString());
-      assertTrue(names.contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD));
-      assertTrue(names.contains(McpConstants.TOOL_NEO_UPLOAD_IMAGE));
-      assertTrue(names.contains(McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD));
-      assertEquals(10, tools.size(), names.toString());
+      assertTrue(names.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD));
+      assertTrue(names.contains(McpConstants.TOOL_NEO_GET_UPLOAD));
+      assertEquals(List.of(McpConstants.PURPOSE_IMAGE), enumOf(tools.stream()
+          .filter(t -> McpConstants.TOOL_NEO_REQUEST_UPLOAD.equals(t.getName())).findFirst()
+          .orElseThrow(), McpConstants.PARAM_PURPOSE));
+      assertEquals(9, tools.size(), names.toString());
     }
   }
 
@@ -733,7 +745,7 @@ class ToolRegistryGenerateToolsTest {
 
     /**
      * A NEO-native callable report spec (backed by a NeoHandler) with neo:report scope
-     * emits a generate_* tool.
+     * emits the etendo_report tool, with that spec in its enum (ETP-6568).
      */
     @Test
     @DisplayName("callable report spec with neo:report scope generates tool")
@@ -748,7 +760,48 @@ class ToolRegistryGenerateToolsTest {
       List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
       List<String> names = toolNames(tools);
 
-      assertTrue(names.contains("generate_print_invoice"));
+      assertTrue(names.contains(McpConstants.TOOL_NEO_REPORT));
+      assertFalse(names.contains("generate_print_invoice"),
+          "the per-report tool is gone: the report is the spec argument of etendo_report");
+      assertEquals(List.of(SPEC_PRINT_INVOICE), enumOf(reportTool(tools), "spec"));
+    }
+
+    /**
+     * ETP-6568: the catalog does not grow with each report. Two callable reports are ONE tool whose
+     * spec enum holds both, in spec order, and whose description has one line per report with its
+     * required parameters; a report the role cannot reach stays out of the enum.
+     */
+    @Test
+    @DisplayName("several callable reports are one etendo_report tool with one catalog line each")
+    void severalReportsAreOneTool() {
+      SFSpec first = createReportSpec(SPEC_PRINT_INVOICE);
+      when(first.getProcess()).thenReturn(null);
+      SFSpec second = createReportSpec("aging-receivable");
+      when(second.getProcess()).thenReturn(null);
+      SFSpec denied = createReportSpec("balance-sheet");
+      when(denied.getProcess()).thenReturn(null);
+      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(first))
+          .thenReturn(NO_INPUT_CONTRACT);
+      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(second))
+          .thenReturn(RICH_CONTRACT);
+      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(denied))
+          .thenReturn(NO_INPUT_CONTRACT);
+      accessMock.when(() -> NeoAccessUtils.hasReportSpecAccess(denied, "GET")).thenReturn(false);
+      mockEmptyEntities();
+      mockSpecCriteria(List.of(first, second, denied));
+
+      List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
+
+      assertEquals(1, tools.stream().filter(t -> t.getName().equals(McpConstants.TOOL_NEO_REPORT))
+          .count());
+      McpToolDefinition tool = reportTool(tools);
+      assertEquals(List.of(SPEC_PRINT_INVOICE, "aging-receivable"), enumOf(tool, "spec"));
+      String description = tool.getDescription();
+      assertTrue(description.contains("\n- " + SPEC_PRINT_INVOICE + " [no required parameters]"),
+          description);
+      assertTrue(description.contains("\n- aging-receivable [dateFrom, dateTo]"), description);
+      assertFalse(description.contains("balance-sheet"), description);
+      assertTrue(description.contains("etendo_discover"), description);
     }
 
     /**
@@ -756,7 +809,7 @@ class ToolRegistryGenerateToolsTest {
      * neo:report scope — Jasper/AD_Process reports are never executed by Etendo Go (ETP-4255).
      */
     @Test
-    @DisplayName("non-callable report spec emits no generate_ tool")
+    @DisplayName("non-callable report spec emits no etendo_report tool")
     void nonCallableReportSpecEmitsNoTool() {
       SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
       when(spec.getProcess()).thenReturn(null);
@@ -766,8 +819,8 @@ class ToolRegistryGenerateToolsTest {
 
       List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
 
-      assertFalse(toolNames(tools).contains("generate_print_invoice"),
-          "Non-callable report specs must not produce a generate_* tool");
+      assertFalse(toolNames(tools).contains(McpConstants.TOOL_NEO_REPORT),
+          "Non-callable report specs must not produce an etendo_report tool");
     }
 
     /**
@@ -796,8 +849,8 @@ class ToolRegistryGenerateToolsTest {
 
       List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
 
-      assertFalse(toolNames(tools).contains("generate_print_invoice"),
-          "A report spec denied by hasReportSpecAccess must not produce a generate_* tool");
+      assertFalse(toolNames(tools).contains(McpConstants.TOOL_NEO_REPORT),
+          "A report spec denied by hasReportSpecAccess must not produce an etendo_report tool");
     }
 
     @Test
@@ -810,13 +863,13 @@ class ToolRegistryGenerateToolsTest {
 
       List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:read"));
 
-      assertFalse(toolNames(tools).contains("generate_print_invoice"));
+      assertFalse(toolNames(tools).contains(McpConstants.TOOL_NEO_REPORT));
     }
 
     @Test
-    @DisplayName("report tool includes format parameter")
+    @DisplayName("etendo_report takes spec, parameters and format; only spec is required")
     @SuppressWarnings("unchecked")
-    void reportToolIncludesFormatParam() {
+    void reportToolIncludesSpecParametersAndFormat() {
       SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
       when(spec.getProcess()).thenReturn(null);
       callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
@@ -824,15 +877,13 @@ class ToolRegistryGenerateToolsTest {
       mockEmptyEntities();
       mockSpecCriteria(List.of(spec));
 
-      List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
+      McpToolDefinition tool = reportTool(registry.generateTools(scopesOf("neo:report")));
 
-      McpToolDefinition tool = tools.stream()
-          .filter(t -> t.getName().startsWith("generate_"))
-          .findFirst()
-          .orElse(null);
-      assertNotNull(tool);
       Map<String, Object> props = (Map<String, Object>) tool.getInputSchema().get("properties");
-      assertTrue(props.containsKey("format"));
+      assertTrue(props.containsKey("spec") && props.containsKey("parameters")
+          && props.containsKey("format"), props.keySet().toString());
+      assertEquals(List.of("spec"), tool.getInputSchema().get("required"));
+      assertEquals(Set.of("spec", "parameters", "format", "_indentResponse"), props.keySet());
     }
 
     /**
@@ -840,21 +891,15 @@ class ToolRegistryGenerateToolsTest {
      * {@code {"type":"object"}} for all eight report tools, because the schema was built from
      * {@code ETGO_SF_FIELD} rows and every report spec has none — report inputs like
      * {@code dateFrom} are not AD columns of any table, so no amount of configuration could
-     * have filled them in. The handler's declaration is the only place they exist.
+     * have filled them in. The handler's declaration is the only place they exist. Since ETP-6568
+     * the typed schema is no longer in {@code tools/list}: {@link McpReportTool#parametersSchema}
+     * builds it for {@code etendo_discover} and the 422 of a bad call.
      */
     @Test
-    @DisplayName("report tool publishes the declared parameters, typed and named")
+    @DisplayName("the report parameter schema is typed and named from the declared contract")
     @SuppressWarnings("unchecked")
-    void reportToolPublishesDeclaredParameters() {
-      SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
-      when(spec.getProcess()).thenReturn(null);
-      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
-          .thenReturn(RICH_CONTRACT);
-      mockEmptyEntities();
-      mockSpecCriteria(List.of(spec));
-
-      Map<String, Object> parameters = reportParametersSchema(
-          registry.generateTools(scopesOf("neo:report")));
+    void reportParametersSchemaIsTypedAndNamed() {
+      Map<String, Object> parameters = McpReportTool.parametersSchema(RICH_CONTRACT.orElseThrow());
       Map<String, Object> props = (Map<String, Object>) parameters.get("properties");
 
       assertEquals(Set.of("dateFrom", "dateTo", "recOrPay", "daysStep", "showDetails"),
@@ -878,18 +923,11 @@ class ToolRegistryGenerateToolsTest {
     }
 
     @Test
-    @DisplayName("a report with no inputs publishes no properties and no required list")
+    @DisplayName("a report with no inputs has an empty properties map and no required list")
     @SuppressWarnings("unchecked")
-    void reportToolWithoutParametersPublishesEmptySchema() {
-      SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
-      when(spec.getProcess()).thenReturn(null);
-      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
-          .thenReturn(NO_INPUT_CONTRACT);
-      mockEmptyEntities();
-      mockSpecCriteria(List.of(spec));
-
-      Map<String, Object> parameters = reportParametersSchema(
-          registry.generateTools(scopesOf("neo:report")));
+    void reportWithoutParametersHasAnEmptySchema() {
+      Map<String, Object> parameters =
+          McpReportTool.parametersSchema(NO_INPUT_CONTRACT.orElseThrow());
 
       assertTrue(((Map<String, Object>) parameters.get("properties")).isEmpty());
       assertFalse(parameters.containsKey("required"),
@@ -897,86 +935,59 @@ class ToolRegistryGenerateToolsTest {
     }
 
     /**
-     * {@code format} used to be advertised as "pdf, xlsx, csv (default: pdf)" and never read —
-     * a request for a PDF was answered with JSON. It is now an enum of what is actually served.
+     * ETP-6568: the report's own parameters left the tool, so the agent can still find them without
+     * one tool per report only if the description points at the one place that has them.
      */
     @Test
-    @DisplayName("format is an enum of the formats the handler actually serves")
-    @SuppressWarnings("unchecked")
-    void formatEnumMatchesWhatIsServed() {
+    @DisplayName("the report tool does not carry per-report schemas or guidance, it points at discover")
+    void reportToolPointsAtDiscoverInsteadOfCarryingSchemas() {
       SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
       when(spec.getProcess()).thenReturn(null);
+      when(spec.getDescription()).thenReturn("Generates a PDF invoice");
+      when(spec.getAgentPrompt()).thenReturn("unitCost is the valuation cost.");
       callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
-          .thenReturn(NO_INPUT_CONTRACT);
+          .thenReturn(RICH_CONTRACT);
       mockEmptyEntities();
       mockSpecCriteria(List.of(spec));
 
-      List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
-      Map<String, Object> props = (Map<String, Object>) reportTool(tools)
-          .getInputSchema().get("properties");
-      Map<String, Object> format = (Map<String, Object>) props.get("format");
+      McpToolDefinition tool = reportTool(registry.generateTools(scopesOf("neo:report")));
 
-      assertEquals(List.of("json"), format.get("enum"));
-      assertTrue(((String) format.get("description")).contains("json"));
+      String description = tool.getDescription();
+      assertTrue(description.contains(McpConstants.TOOL_NEO_DISCOVER), description);
+      assertFalse(description.contains("unitCost"), "the guidance is served by discover");
+      assertFalse(description.contains("Bucket width"), "parameter schemas are served by discover");
+    }
+
+    /**
+     * ETP-6568: the {@code available} list of a refused etendo_report call uses the very gates the
+     * catalog uses, so it names the reports the role can run and nothing else.
+     */
+    @Test
+    @DisplayName("reachableSpecNames lists the callable, reachable reports only")
+    void reachableSpecNamesFollowsTheCatalogGates() {
+      SFSpec callable = createReportSpec(SPEC_PRINT_INVOICE);
+      SFSpec denied = createReportSpec("balance-sheet");
+      SFSpec noHandler = createReportSpec("tax-report");
+      SFSpec window = createWindowSpec(SPEC_SALES_ORDER);
+      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(callable))
+          .thenReturn(NO_INPUT_CONTRACT);
+      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(denied))
+          .thenReturn(NO_INPUT_CONTRACT);
+      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(noHandler))
+          .thenReturn(Optional.empty());
+      accessMock.when(() -> NeoAccessUtils.hasReportSpecAccess(denied, "GET")).thenReturn(false);
+      mockSpecCriteria(List.of(callable, denied, noHandler, window));
+
+      assertEquals(List.of(SPEC_PRINT_INVOICE), McpReportTool.reachableSpecNames());
     }
 
     private McpToolDefinition reportTool(List<McpToolDefinition> tools) {
       McpToolDefinition tool = tools.stream()
-          .filter(t -> t.getName().startsWith("generate_"))
+          .filter(t -> McpConstants.TOOL_NEO_REPORT.equals(t.getName()))
           .findFirst()
           .orElse(null);
       assertNotNull(tool);
       return tool;
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> reportParametersSchema(List<McpToolDefinition> tools) {
-      Map<String, Object> props = (Map<String, Object>) reportTool(tools)
-          .getInputSchema().get("properties");
-      return (Map<String, Object>) props.get("parameters");
-    }
-
-    @Test
-    @DisplayName("report tool description includes spec description when available")
-    void reportToolIncludesDescription() {
-      SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
-      when(spec.getProcess()).thenReturn(null);
-      when(spec.getDescription()).thenReturn("Generates a PDF invoice");
-      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
-          .thenReturn(NO_INPUT_CONTRACT);
-      mockEmptyEntities();
-      mockSpecCriteria(List.of(spec));
-
-      List<McpToolDefinition> tools = registry.generateTools(scopesOf("neo:report"));
-
-      McpToolDefinition tool = tools.stream()
-          .filter(t -> "generate_print_invoice".equals(t.getName()))
-          .findFirst()
-          .orElse(null);
-      assertNotNull(tool);
-      assertTrue(tool.getDescription().contains("Generates a PDF invoice"));
-    }
-
-    /** ETP-5852 (M-228): the report's own guidance reaches the agent with the tool. */
-    @Test
-    @DisplayName("report tool description carries the spec's agent prompt as its own sentence")
-    void reportToolCarriesAgentPrompt() {
-      SFSpec spec = createReportSpec(SPEC_PRINT_INVOICE);
-      when(spec.getProcess()).thenReturn(null);
-      when(spec.getDescription()).thenReturn("Report: Print Invoice");
-      when(spec.getAgentPrompt()).thenReturn("  unitCost is the valuation cost. ");
-      callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
-          .thenReturn(NO_INPUT_CONTRACT);
-      mockEmptyEntities();
-      mockSpecCriteria(List.of(spec));
-
-      McpToolDefinition tool = registry.generateTools(scopesOf("neo:report")).stream()
-          .filter(t -> "generate_print_invoice".equals(t.getName()))
-          .findFirst()
-          .orElseThrow();
-
-      assertTrue(tool.getDescription().endsWith(
-          "Report: Print Invoice. unitCost is the valuation cost."), tool.getDescription());
     }
   }
 
@@ -1018,7 +1029,8 @@ class ToolRegistryGenerateToolsTest {
         assertTrue(names.contains("etendo_list"));
         assertTrue(names.contains("etendo_create"));
         assertTrue(names.contains("complete_order"));
-        assertTrue(names.contains("generate_print_invoice"));
+        assertTrue(names.contains(McpConstants.TOOL_NEO_REPORT));
+        assertFalse(names.stream().anyMatch(n -> n.startsWith("generate_")), names.toString());
       }
     }
 
@@ -1078,13 +1090,49 @@ class ToolRegistryGenerateToolsTest {
       List<String> both = toolNames(registry.generateTools(scopesOf("neo:read", "neo:write")));
 
       assertTrue(readOnly.contains(McpConstants.TOOL_NEO_LIST_ATTACHMENTS), readOnly.toString());
-      assertFalse(readOnly.contains(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD));
+      assertFalse(readOnly.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD));
       assertFalse(readOnly.contains(McpConstants.TOOL_NEO_DELETE_ATTACHMENT));
       assertFalse(writeOnly.contains(McpConstants.TOOL_NEO_LIST_ATTACHMENTS), writeOnly.toString());
-      assertTrue(writeOnly.contains(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD));
+      assertTrue(writeOnly.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD));
       assertTrue(writeOnly.contains(McpConstants.TOOL_NEO_DELETE_ATTACHMENT));
       assertTrue(both.containsAll(List.of(McpConstants.TOOL_NEO_LIST_ATTACHMENTS,
-          McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD, McpConstants.TOOL_NEO_DELETE_ATTACHMENT)));
+          McpConstants.TOOL_NEO_REQUEST_UPLOAD, McpConstants.TOOL_NEO_DELETE_ATTACHMENT)));
+      // ETP-6568: the upload request is the one tool, and purpose "attachment" is offered because a
+      // window spec is reachable; the old per-flow names are not published any more.
+      for (List<String> names : List.of(writeOnly, both)) {
+        assertFalse(names.contains(McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD), names.toString());
+      }
+      McpToolDefinition upload = registry.generateTools(scopesOf("neo:write")).stream()
+          .filter(t -> McpConstants.TOOL_NEO_REQUEST_UPLOAD.equals(t.getName())).findFirst()
+          .orElseThrow();
+      assertTrue(enumOf(upload, McpConstants.PARAM_PURPOSE).contains(McpConstants.PURPOSE_ATTACHMENT));
+      assertEquals(List.of(SPEC_SALES_ORDER), enumOf(upload, "spec"));
+    }
+
+    /**
+     * ETP-6568: no old upload name is published to any session, and a read-only session gets neither
+     * of the two new upload tools.
+     */
+    @Test
+    @DisplayName("none of the five old upload tools is published; a read-only session gets no upload tool")
+    void oldUploadToolsAreNotPublished() {
+      SFSpec purchaseInvoice = createWindowSpec("purchase-invoice");
+      when(purchaseInvoice.getADWindow()).thenReturn(null);
+      mockSpecCriteria(List.of(purchaseInvoice));
+
+      List<String> everything = toolNames(registry.generateTools(scopesOf("neo:*")));
+      List<String> readOnly = toolNames(registry.generateTools(scopesOf("neo:read")));
+
+      for (String old : List.of(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD,
+          McpConstants.TOOL_NEO_UPLOAD_IMAGE, McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD,
+          McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD,
+          McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD)) {
+        assertFalse(everything.contains(old), old + " " + everything);
+      }
+      assertTrue(everything.containsAll(List.of(McpConstants.TOOL_NEO_REQUEST_UPLOAD,
+          McpConstants.TOOL_NEO_GET_UPLOAD)), everything.toString());
+      assertFalse(readOnly.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD), readOnly.toString());
+      assertFalse(readOnly.contains(McpConstants.TOOL_NEO_GET_UPLOAD), readOnly.toString());
     }
 
     /** ETP-5715: the PDF tool is a read: published to a read session, hidden from a write-only one. */
@@ -1145,11 +1193,12 @@ class ToolRegistryGenerateToolsTest {
       mockSpecCriteria(List.of(purchaseInvoice, salesOrder));
       List<String> writeOnly = toolNames(registry.generateTools(scopesOf("neo:write")));
       List<String> readOnly = toolNames(registry.generateTools(scopesOf("neo:read")));
-      assertTrue(writeOnly.contains(McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD),
-          writeOnly.toString());
       assertTrue(writeOnly.contains(McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT));
-      assertFalse(readOnly.contains(McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD),
-          readOnly.toString());
+      assertFalse(writeOnly.contains(McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD),
+          "published as purpose invoice_extraction since ETP-6568: " + writeOnly);
+      assertTrue(enumOf(uploadTool(), McpConstants.PARAM_PURPOSE)
+          .contains(McpConstants.PURPOSE_INVOICE_EXTRACTION));
+      assertFalse(readOnly.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD), readOnly.toString());
       assertFalse(readOnly.contains(McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT));
       com.etendoerp.go.mcp.McpToolDefinition extract = registry.generateTools(scopesOf("neo:write"))
           .stream().filter(t -> McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT.equals(t.getName()))
@@ -1158,15 +1207,18 @@ class ToolRegistryGenerateToolsTest {
 
       mockSpecCriteria(List.of(salesOrder));
       List<String> onlySales = toolNames(registry.generateTools(scopesOf("neo:write")));
-      assertFalse(onlySales.contains(McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD),
-          onlySales.toString());
+      assertFalse(enumOf(uploadTool(), McpConstants.PARAM_PURPOSE)
+          .contains(McpConstants.PURPOSE_INVOICE_EXTRACTION),
+          "no spec the OCR configuration declares, so purpose invoice_extraction is not offered");
+      assertTrue(enumOf(uploadTool(), McpConstants.PARAM_PURPOSE)
+          .contains(McpConstants.PURPOSE_ATTACHMENT));
       assertFalse(onlySales.contains(McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT));
     }
 
-    @SuppressWarnings("unchecked")
-    private List<String> enumOf(com.etendoerp.go.mcp.McpToolDefinition tool, String property) {
-      Map<String, Object> properties = (Map<String, Object>) tool.getInputSchema().get("properties");
-      return (List<String>) ((Map<String, Object>) properties.get(property)).get("enum");
+    private McpToolDefinition uploadTool() {
+      return registry.generateTools(scopesOf("neo:write")).stream()
+          .filter(t -> McpConstants.TOOL_NEO_REQUEST_UPLOAD.equals(t.getName())).findFirst()
+          .orElseThrow();
     }
 
     /** ETP-5715: they take the spec from the `spec` argument, so the router authorizes that spec. */
@@ -1195,6 +1247,31 @@ class ToolRegistryGenerateToolsTest {
       assertTrue(ToolRegistry.declaredArgumentNames(
           McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD).orElseThrow()
           .containsAll(List.of("spec", "name")));
+    }
+
+    /**
+     * ETP-6568: the three new tools are guarded against unknown arguments (IMP-40) by the same
+     * builders that publish them, and the report and upload tools address their spec by argument.
+     */
+    @Test
+    @DisplayName("the consolidated tools declare their arguments and resolve their spec from them")
+    void consolidatedToolsDeclareTheirArguments() throws Exception {
+      assertEquals(Set.of("spec", "parameters", "format"),
+          ToolRegistry.declaredArgumentNames(McpConstants.TOOL_NEO_REPORT).orElseThrow());
+      assertEquals(Set.of("purpose", "name", "mime_type", "data_base64", "spec", "id", "entity",
+          "main", "staged_document_id"),
+          ToolRegistry.declaredArgumentNames(McpConstants.TOOL_NEO_REQUEST_UPLOAD).orElseThrow());
+      assertEquals(Set.of("token"),
+          ToolRegistry.declaredArgumentNames(McpConstants.TOOL_NEO_GET_UPLOAD).orElseThrow());
+      org.codehaus.jettison.json.JSONObject arguments = new org.codehaus.jettison.json.JSONObject();
+      arguments.put("spec", "profit-loss");
+      assertEquals("profit-loss",
+          ToolRegistry.resolveSpecName(McpConstants.TOOL_NEO_REPORT, arguments));
+      // purpose image carries no spec: it must not read as an unknown spec.
+      assertEquals(null, ToolRegistry.resolveSpecName(McpConstants.TOOL_NEO_REQUEST_UPLOAD,
+          new org.codehaus.jettison.json.JSONObject().put("purpose", "image")));
+      // generate_* keeps deriving the spec from its name.
+      assertEquals("profit-loss", ToolRegistry.resolveSpecName("generate_profit_loss", null));
     }
 
     @Test
