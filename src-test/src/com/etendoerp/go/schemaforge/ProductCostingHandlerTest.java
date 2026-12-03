@@ -121,11 +121,12 @@ public class ProductCostingHandlerTest {
     return obContext;
   }
 
-  /** The minimal acceptable create body: a product and a cost. */
+  /** The minimal acceptable create body: a product, a cost and a start date. */
   private static JSONObject validBody() throws Exception {
     JSONObject body = new JSONObject();
     body.put("product", PRODUCT_ID);
     body.put("cost", "12.50");
+    body.put("startingDate", "2026-01-01");
     return body;
   }
 
@@ -188,6 +189,7 @@ public class ProductCostingHandlerTest {
     assertEquals("A cost line must belong to a product.", ProductCostingHandler.ERR_NO_PRODUCT);
     assertEquals("The cost is required.", ProductCostingHandler.ERR_COST_REQUIRED);
     assertEquals("The cost cannot be negative.", ProductCostingHandler.ERR_COST_NEGATIVE);
+    assertEquals("The start date is required.", ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
     assertEquals("The expiry date must be later than the start date.",
         ProductCostingHandler.ERR_INVALID_RANGE);
     assertEquals("This cost was calculated by the system and cannot be modified or deleted.",
@@ -212,6 +214,7 @@ public class ProductCostingHandlerTest {
     JSONObject body = new JSONObject();
     body.put("parentId", PRODUCT_ID);
     body.put("cost", "1");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body)));
   }
@@ -220,6 +223,7 @@ public class ProductCostingHandlerTest {
   public void testCreateResolvesTheProductFromParentIdInTheQueryString() throws Exception {
     JSONObject body = new JSONObject();
     body.put("cost", "1");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body, params("parentId", PRODUCT_ID))));
   }
@@ -230,6 +234,7 @@ public class ProductCostingHandlerTest {
     body.put("product", "   ");
     body.put("parentId", PRODUCT_ID);
     body.put("cost", "1");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body)));
   }
@@ -505,6 +510,7 @@ public class ProductCostingHandlerTest {
     JSONObject body = new JSONObject();
     body.put("product", PRODUCT_ID);
     body.put("cost", "0");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body)));
   }
@@ -536,9 +542,41 @@ public class ProductCostingHandlerTest {
     assertNull(handler.handle(postCtx(body)));
   }
 
-  /** An omitted start date leaves the range half-open; the defaulted 31-12-9999 expiry is fine. */
+  /**
+   * A cost line with no start date would be stored but never applied: the engine resolves a cost
+   * with {@code startingDate <= date}, which a NULL never satisfies. Create refuses it, as the
+   * public API documents ({@code cost} and {@code starting_date} are required on create).
+   */
   @Test
-  public void testCreateAcceptsALineWithNoStartDate() throws Exception {
+  public void testCreateRefusesALineWithNoStartDate() throws Exception {
+    JSONObject body = validBody();
+    body.remove("startingDate");
+
+    assertRefusal(handler.handle(postCtx(body)), 400,
+        ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
+  }
+
+  @Test
+  public void testCreateRefusesANullStartDate() throws Exception {
+    JSONObject body = validBody();
+    body.put("startingDate", JSONObject.NULL);
+
+    assertRefusal(handler.handle(postCtx(body)), 400,
+        ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
+  }
+
+  @Test
+  public void testCreateRefusesABlankStartDate() throws Exception {
+    JSONObject body = validBody();
+    body.put("startingDate", "   ");
+
+    assertRefusal(handler.handle(postCtx(body)), 400,
+        ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
+  }
+
+  /** With a start date, the defaulted 31-12-9999 expiry leaves the range valid. */
+  @Test
+  public void testCreateAcceptsALineWithAStartDateAndNoExpiry() throws Exception {
     JSONObject body = validBody();
 
     assertNull(handler.handle(postCtx(body)));
