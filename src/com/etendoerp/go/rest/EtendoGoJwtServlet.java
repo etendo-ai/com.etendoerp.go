@@ -81,6 +81,7 @@ import com.etendoerp.go.payment.TenantPaywallService;
 import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.payment.invoicing.PaymentLedger;
 import com.etendoerp.go.payment.HostedCheckoutService;
+import com.etendoerp.go.accounts.AccessPasses;
 import com.etendoerp.go.payment.CheckoutConfiguration;
 import com.etendoerp.go.payment.BillingEventStore;
 import com.etendoerp.go.payment.BillingOfferConfiguration;
@@ -227,6 +228,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private final StripePriceService stripePriceService;
 
   private static final String HASH_ALGORITHM = "SHA-256";
+  /** Joins an environment's quoted name to its client id in an exception message. */
+  private static final String CLIENT_LABEL = "' (client ";
   private static final int SALT_BYTES = 16;
   // Heartbeat cadence for the onboarding NDJSON stream. Must stay well below the
   // CloudFront/proxy origin-response (inter-byte) timeout — default 30s — so a slow
@@ -559,6 +562,8 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   SubscriptionService subscriptionService = new SubscriptionService();
   SubscriptionModelSwitch subscriptionModelSwitch = new SubscriptionModelSwitch();
   HostedCheckoutService hostedCheckoutService = new HostedCheckoutService();
+  /** ETP-6515 — access passes: a purchase without a card, and the environment it creates. */
+  AccessPasses accessPasses = new AccessPasses();
   PlanCatalogService planCatalogService = new PlanCatalogService();
   /** ETP-5053 — plan upgrades and downgrades; package-visible for tests. */
   PlanChangeService planChangeService = new PlanChangeService();
@@ -976,8 +981,10 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         }
       } else {
         // Paid, provisioning or provisioned purchases only: the once-per-account free trial.
-        boolean accountHasPaid = !checkoutRequestStore.findForAccount(account.getId(),
-            account.getEmail()).isEmpty();
+        // ETP-6515 — a purchase made with an access pass is not a payment.
+        boolean accountHasPaid = HostedCheckoutService.hasPaidWithoutPass(
+            checkoutRequestStore.findForAccount(account.getId(), account.getEmail()),
+            accessPasses, account.getId());
         for (Plan plan : planCatalogService.listPurchasablePlans()) {
           JSONObject item = buildPlanJson(plan, accountHasPaid);
           if (item != null) {
@@ -1276,6 +1283,14 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
                 recordDemoDataTransferSelection(body, requestId, selection);
               }).withLanguage(body.optString(FIELD_LANGUAGE, "es_ES"));
       String replaceId = StringUtils.trimToNull(body.optString(FIELD_REPLACE_PURCHASE_ID, ""));
+      // ETP-6515 — an internal account holding an access pass buys without a card: no Stripe
+      // session, the purchase is paid with the pass. Only for a new purchase, never for one that
+      // replaces an unpaid Stripe checkout.
+      String passId = replaceId == null ? accessPasses.usablePassId(account) : null;
+      if (passId != null) {
+        return hostedCheckoutService.createPassSession(account.getId(), account.getEmail(),
+            clientName, origin, planKey, options, passId);
+      }
       JSONObject result = replaceId == null
           ? hostedCheckoutService.createSession(account.getId(), account.getEmail(), clientName,
               origin, planKey, options)
@@ -5103,8 +5118,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    */
   void applyPaidUpgradeSideEffects(String clientId, String starOrgId, String clientName,
       String accountEmail, String paymentToken) {
+    // ETP-6515 — a purchase paid with an access pass: the environment is recorded as productive
+    // but not paying (its row opens canceled), so the pass, bound to it below, is what lets it in.
+    boolean passPurchase = accessPasses.isPassPurchase(paymentToken);
     PaymentRecord paymentRecord = recordPaymentAsSubscription(clientId, clientName, accountEmail,
-        paymentToken);
+        paymentToken, passPurchase);
     if (paymentRecord == PaymentRecord.SUBSCRIPTION) {
       // The subscription IS the record now, so the preference is retired rather than written.
       // ETP-5046-TRANSITIONAL-FALLBACK — remove this call in Phase F with the fallback itself.
@@ -5113,7 +5131,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-5046-TRANSITIONAL-FALLBACK — the preference path: the subscription model is off in
       // this environment, or the row could not be opened. Either way this preference is the sole
       // record that the tenant paid, and TenantPlanPreferenceFallback is what will read it back.
-      throw new OBException("Paid environment '" + clientName + "' (client " + clientId
+      throw new OBException("Paid environment '" + clientName + CLIENT_LABEL + clientId
           + ") for account " + maskEmail(accountEmail)
           + (paymentRecord == PaymentRecord.PREFERENCE_BY_MODEL
               // No subscription was attempted: the pre-ETP-5046 failure, in develop's words.
@@ -5121,9 +5139,19 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
               : " has neither a subscription nor the fallback plan marker '")
           + TenantPlanService.PLAN_PRODUCTIVE + "'");
     }
-    if (!tenantEnvironmentLifecycleService.markProductive(clientId)) {
-      throw new OBException("Paid environment '" + clientName + "' (client " + clientId
+    boolean marked = passPurchase
+        ? tenantEnvironmentLifecycleService.markProductive(clientId,
+            EnvironmentAccessPolicy.SubscriptionStatus.EXPIRED)
+        : tenantEnvironmentLifecycleService.markProductive(clientId);
+    if (!marked) {
+      throw new OBException("Paid environment '" + clientName + CLIENT_LABEL + clientId
           + ") could not be marked in the lifecycle projection");
+    }
+    if (passPurchase && !accessPasses.bindToEnvironment(paymentToken, clientId)) {
+      // The purchase was made with a pass, so without it the new environment would be blocked
+      // from its first login: fail the onboarding rather than hand over a locked environment.
+      throw new OBException("Environment '" + clientName + CLIENT_LABEL + clientId
+          + ") bought with a pass could not get its extended access");
     }
     // A tenant must not commit with a productive plan and an active demo override.
     revertTestModeForProductiveTenant(clientId);
@@ -5189,7 +5217,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    *     means the caller must write the preference
    */
   private PaymentRecord recordPaymentAsSubscription(String clientId, String clientName,
-      String accountEmail, String paymentToken) {
+      String accountEmail, String paymentToken, boolean passPurchase) {
     if (!subscriptionModelSwitch.isOn() && !tenantHasSubscriptionRow(clientId, clientName,
         accountEmail)) {
       log.info("The subscription model is off in this environment ({} is not '{}'); paid "
@@ -5198,7 +5226,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
           clientId, maskEmail(accountEmail), TenantPlanService.PREFERENCE_ATTRIBUTE);
       return PaymentRecord.PREFERENCE_BY_MODEL;
     }
-    return openSubscriptionBestEffort(clientId, clientName, accountEmail, paymentToken)
+    return openSubscriptionBestEffort(clientId, clientName, accountEmail, paymentToken, passPurchase)
         ? PaymentRecord.SUBSCRIPTION
         : PaymentRecord.PREFERENCE_AFTER_FAILED_SUBSCRIPTION;
   }
@@ -5262,7 +5290,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
    * @return {@code true} when the subscription row was opened, {@code false} on any failure
    */
   private boolean openSubscriptionBestEffort(String clientId, String clientName,
-      String accountEmail, String paymentToken) {
+      String accountEmail, String paymentToken, boolean passPurchase) {
     try {
       CheckoutRequest checkoutRequest = findCheckoutRequestPreservingContext(paymentToken,
           accountEmail);
@@ -5281,9 +5309,17 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       }
       // The price the checkout actually charged, which under the legacy price fallback is the
       // configured legacy price rather than anything on the (priceless) grandfathered plan.
-      subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
-          checkoutRequest.getStripeCustomer(), checkoutRequest.getStripeSubscription(),
-          checkoutRequest.getStripePrice());
+      // ETP-6515 — a pass purchase opens its row canceled: nothing at Stripe would ever
+      // close an active one, so it would let the environment in for ever. The extended access
+      // decides instead, until its date.
+      if (passPurchase) {
+        subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
+            null, null, checkoutRequest.getStripePrice(), SubscriptionService.STATUS_CANCELED);
+      } else {
+        subscriptionService.openSubscription(clientId, plan, checkoutRequest.getEtendoGoAccount(),
+            checkoutRequest.getStripeCustomer(), checkoutRequest.getStripeSubscription(),
+            checkoutRequest.getStripePrice());
+      }
       return true;
     } catch (RuntimeException e) {
       log.error("Paid environment '{}' (client {}) for account {} could not have its subscription "

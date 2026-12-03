@@ -38,6 +38,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.HttpBaseServlet;
 import org.openbravo.dal.core.OBContext;
 
+import com.etendoerp.go.accounts.AccessGrantAdmin;
 import com.etendoerp.go.accounts.AccountGroupService;
 import com.etendoerp.go.accounts.DemoExpiryService;
 import com.etendoerp.go.rest.AccountRegistrationService;
@@ -60,6 +61,12 @@ import com.etendoerp.go.rest.SignupAccountService;
  * GET    /groups/{key}/accounts              the members of a group
  * PUT    /groups/{key}/accounts/{accountId}  add an account to a group (idempotent)
  * DELETE /groups/{key}/accounts/{accountId}  take an account out of a group (idempotent)
+ * GET    /accounts?email=…                   find an account by email (ETP-6515)
+ * GET    /accounts/{id}/environments         its productive environments and demos, and their access
+ * PUT    /accounts/{id}/access-grants/{env}  grant or extend an environment's extended access
+ * DELETE /accounts/{id}/access-grants/{env}  revoke it (idempotent)
+ * PUT    /accounts/{id}/access-pass          grant the pass for a purchase without a card
+ * DELETE /accounts/{id}/access-pass          revoke the pending pass (idempotent)
  * </pre>
  *
  * <p>The ETP-6223 calls manage <b>any</b> account, whichever way it was created: their main use is
@@ -85,14 +92,17 @@ public class SignupApiServlet extends HttpBaseServlet {
   static final String PATH_CONFIG = "/config";
   static final String PATH_ACCOUNTS = "/accounts";
   /** {@code /accounts/{id}} and {@code /accounts/{id}/<action>}; ids are Etendo UUIDs. */
-  private static final Pattern ACCOUNT_PATH =
-      Pattern.compile("^/accounts/([0-9A-Fa-f]{32})(/login-link|/retry)?$");
+  private static final Pattern ACCOUNT_PATH = Pattern.compile("^/accounts/([0-9A-Fa-f]{32})"
+      + "(/login-link|/retry|/environments|/access-pass|/access-grants/([0-9A-Fa-f]{32}))?$");
   static final String PATH_GROUPS = "/groups";
   /** {@code /groups/{key}/accounts} and {@code /groups/{key}/accounts/{accountId}}. */
   private static final Pattern GROUP_ACCOUNTS_PATH =
       Pattern.compile("^/groups/([a-z0-9][a-z0-9_-]{0,59})/accounts(?:/([0-9A-Fa-f]{32}))?$");
   private static final String ACTION_LOGIN_LINK = "/login-link";
   private static final String ACTION_RETRY = "/retry";
+  private static final String ACTION_ENVIRONMENTS = "/environments";
+  private static final String ACTION_ACCESS_PASS = "/access-pass";
+  private static final String ACTION_ACCESS_GRANTS = "/access-grants/";
 
   static final String CODE_INVALID_API_KEY = "INVALID_API_KEY";
   static final String CODE_NOT_FOUND = "NOT_FOUND";
@@ -108,6 +118,11 @@ public class SignupApiServlet extends HttpBaseServlet {
   static final String CODE_ACCOUNT_HAS_NO_DEMO = "ACCOUNT_HAS_NO_DEMO";
   static final String CODE_GROUP_ALREADY_EXISTS = "GROUP_ALREADY_EXISTS";
   static final String CODE_GROUP_NOT_FOUND = "GROUP_NOT_FOUND";
+  static final String CODE_DOMAIN_NOT_ALLOWED = "DOMAIN_NOT_ALLOWED";
+  static final String CODE_EMAIL_NOT_VERIFIED = "EMAIL_NOT_VERIFIED";
+  static final String CODE_NOT_OWNED_PRODUCTIVE = "NOT_OWNED_PRODUCTIVE";
+  static final String CODE_GRANT_ALREADY_ACTIVE = "GRANT_ALREADY_ACTIVE";
+  static final String CODE_PASS_ALREADY_PENDING = "PASS_ALREADY_PENDING";
 
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
@@ -125,6 +140,8 @@ public class SignupApiServlet extends HttpBaseServlet {
   private final transient SignupAccountService signups;
   private final transient DemoExpiryService demoExpiry;
   private final transient AccountGroupService groups;
+  /** ETP-6515 — extended access; package-visible so a test replaces it. */
+  transient AccessGrantAdmin accessGrants = new AccessGrantAdmin();
 
   /** Creates the servlet wired to the runtime services. */
   public SignupApiServlet() {
@@ -175,8 +192,12 @@ public class SignupApiServlet extends HttpBaseServlet {
       return;
     }
     if (PATH_ACCOUNTS.equals(path)) {
-      requireMethod(METHOD_POST, method);
-      handleCreate(channel, request, response);
+      if (METHOD_GET.equals(method)) {
+        handleFindByEmail(request, response);
+      } else {
+        requireMethod(METHOD_POST, method);
+        handleCreate(channel, request, response);
+      }
       return;
     }
     if (PATH_GROUPS.equals(path)) {
@@ -193,6 +214,12 @@ public class SignupApiServlet extends HttpBaseServlet {
       routeGroupAccounts(method, groupAccounts.group(1), groupAccounts.group(2), response);
       return;
     }
+    routeAccount(method, path, request, response);
+  }
+
+  /** The calls under {@code /accounts/{id}}. */
+  private void routeAccount(String method, String path, HttpServletRequest request,
+      HttpServletResponse response) throws IOException, SignupException, JSONException {
     Matcher account = ACCOUNT_PATH.matcher(path);
     if (!account.matches()) {
       throw new SignupException(HttpServletResponse.SC_NOT_FOUND, CODE_NOT_FOUND, null,
@@ -200,6 +227,9 @@ public class SignupApiServlet extends HttpBaseServlet {
     }
     String accountId = account.group(1).toUpperCase();
     String action = StringUtils.defaultString(account.group(2));
+    if (routeAccessGrants(method, accountId, action, account.group(3), request, response)) {
+      return;
+    }
     if (action.isEmpty() && METHOD_PATCH.equals(method)) {
       handleDemoExpiry(accountId, request, response);
     } else if (action.isEmpty()) {
@@ -212,6 +242,132 @@ public class SignupApiServlet extends HttpBaseServlet {
       requireMethod(METHOD_POST, method);
       handleRetry(accountId, response);
     }
+  }
+
+  /**
+   * ETP-6515 — the extended access calls of an account.
+   *
+   * @return true when the path was one of them and was answered
+   */
+  private boolean routeAccessGrants(String method, String accountId, String action,
+      String clientId, HttpServletRequest request, HttpServletResponse response)
+      throws IOException, SignupException, JSONException {
+    if (ACTION_ENVIRONMENTS.equals(action)) {
+      requireMethod(METHOD_GET, method);
+      handleEnvironments(accountId, response);
+      return true;
+    }
+    if (ACTION_ACCESS_PASS.equals(action)) {
+      AccessGrantAdmin.Result result;
+      if (METHOD_PUT.equals(method)) {
+        result = accessGrants.putPass(accountId,
+            SignupAdminRequests.parseGrantedUntil(readOptionalBody(request)));
+      } else {
+        requireMethod(METHOD_DELETE, method);
+        result = accessGrants.revokePass(accountId);
+      }
+      writeGrantResult(response, accountId, null, result);
+      return true;
+    }
+    if (action.startsWith(ACTION_ACCESS_GRANTS)) {
+      String environment = clientId.toUpperCase();
+      AccessGrantAdmin.Result result;
+      if (METHOD_PUT.equals(method)) {
+        result = accessGrants.putGrant(accountId, environment,
+            SignupAdminRequests.parseGrantedUntil(readOptionalBody(request)));
+      } else {
+        requireMethod(METHOD_DELETE, method);
+        result = accessGrants.revokeGrant(accountId, environment);
+      }
+      writeGrantResult(response, accountId, environment, result);
+      return true;
+    }
+    return false;
+  }
+
+  /** {@code GET /accounts?email=…}: the active account with that email, whichever way created. */
+  private void handleFindByEmail(HttpServletRequest request, HttpServletResponse response)
+      throws IOException, SignupException, JSONException {
+    String email = StringUtils.trimToNull(request.getParameter(FIELD_EMAIL));
+    if (email == null) {
+      throw SignupRequest.badRequest(SignupRequest.CODE_REQUIRED_FIELD, FIELD_EMAIL,
+          "Missing required parameter: email");
+    }
+    String accountId = accessGrants.findAccountId(email);
+    if (accountId == null) {
+      throw anyAccountNotFound();
+    }
+    writeJson(response, HttpServletResponse.SC_OK, new JSONObject()
+        .put(FIELD_ACCOUNT_ID, accountId)
+        .put(FIELD_EMAIL, email));
+  }
+
+  /** {@code GET /accounts/{id}/environments}: its productives and running demos, and their access. */
+  private void handleEnvironments(String accountId, HttpServletResponse response)
+      throws IOException, SignupException, JSONException {
+    List<AccessGrantAdmin.EnvironmentView> environments = accessGrants.environments(accountId);
+    if (environments == null) {
+      throw anyAccountNotFound();
+    }
+    JSONArray list = new JSONArray();
+    for (AccessGrantAdmin.EnvironmentView environment : environments) {
+      list.put(new JSONObject()
+          .put("clientId", environment.clientId())
+          .put("name", environment.name())
+          .put("type", environment.type())
+          .put("origin", nullable(environment.origin()))
+          .put("subscriptionStatus", nullable(environment.subscriptionStatus()))
+          .put("accessState", nullable(environment.accessState()))
+          .put("accessGrant", SignupAdminRequests.grantJson(environment.accessGrant()))
+          .put("demoExpiresAt", environment.demoExpiresAt() == null ? JSONObject.NULL
+              : environment.demoExpiresAt().toString()));
+    }
+    writeJson(response, HttpServletResponse.SC_OK, new JSONObject()
+        .put(FIELD_ACCOUNT_ID, accountId)
+        .put("environments", list)
+        .put("accessPass", SignupAdminRequests.grantJson(accessGrants.pendingPass(accountId))));
+  }
+
+  private static void writeGrantResult(HttpServletResponse response, String accountId,
+      String clientId, AccessGrantAdmin.Result result)
+      throws IOException, SignupException, JSONException {
+    if (result.outcome() == AccessGrantAdmin.Outcome.ACCOUNT_NOT_FOUND) {
+      throw anyAccountNotFound();
+    }
+    if (result.outcome() == AccessGrantAdmin.Outcome.REFUSED) {
+      throw grantRefusal(result.refusal());
+    }
+    writeJson(response, HttpServletResponse.SC_OK, new JSONObject()
+        .put(FIELD_ACCOUNT_ID, accountId)
+        .put("clientId", nullable(clientId))
+        .put("accessGrant", SignupAdminRequests.grantJson(result.grant()))
+        .put("changed", result.changed()));
+  }
+
+  /** Translates the broken rule into the API's status and code. */
+  static SignupException grantRefusal(String refusal) {
+    switch (StringUtils.defaultString(refusal)) {
+      case "ETGO_AccessGrantDomainNotAllowed":
+        return new SignupException(HttpServletResponse.SC_FORBIDDEN, CODE_DOMAIN_NOT_ALLOWED,
+            null, "Extended access is only for accounts of the internal email domains");
+      case "ETGO_AccessGrantEmailNotVerified":
+        return conflict(CODE_EMAIL_NOT_VERIFIED, null, "The account has not verified its email");
+      case "ETGO_AccessGrantPastDate":
+        return SignupRequest.badRequest(SignupAdminRequests.CODE_INVALID_DATE,
+            SignupAdminRequests.FIELD_GRANTED_UNTIL, "grantedUntil cannot be before today");
+      case "ETGO_AccessGrantDuplicate":
+        return conflict(CODE_GRANT_ALREADY_ACTIVE, null,
+            "The environment already has an active extended access");
+      case "ETGO_AccessGrantDuplicatePass":
+        return conflict(CODE_PASS_ALREADY_PENDING, null, "The account already has a pending pass");
+      default:
+        return conflict(CODE_NOT_OWNED_PRODUCTIVE, null,
+            "The environment is not an active productive environment owned by the account");
+    }
+  }
+
+  private static Object nullable(Object value) {
+    return value == null ? JSONObject.NULL : value;
   }
 
   private static void requireMethod(String expected, String actual) throws SignupException {
