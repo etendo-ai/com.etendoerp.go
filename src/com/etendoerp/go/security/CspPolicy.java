@@ -30,6 +30,9 @@ import java.util.regex.Pattern;
  * automation (ETP-4573) consumes; a unit test fails when this class and that file differ.
  * {@code upgrade-insecure-requests} is deliberately absent: browsers ignore it in Report-Only and
  * it is added at enforcement (ETP-4574).
+ *
+ * <p>{@code img-src} allows one third-party origin, the Salt Edge bank-logo CDN
+ * ({@link #SALT_EDGE_LOGO_ORIGIN}); any other image host must be added here and in the JSON.
  */
 public final class CspPolicy {
 
@@ -44,10 +47,17 @@ public final class CspPolicy {
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
 
+  /**
+   * Salt Edge bank-logo CDN: the host of every stored {@code PSD2_PROVIDER.LOGO_URL}, rendered by
+   * the SPA as bank logos. Keep in sync with {@code FinancialAccountProviderEnricher}'s trusted
+   * logo hosts.
+   */
+  public static final String SALT_EDGE_LOGO_ORIGIN = "https://d1uuj3mi6rzwpm.cloudfront.net";
+
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
       "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
-      "img-src 'self' blob: data:", "frame-src 'self' blob:");
+      "img-src 'self' blob: data: " + SALT_EDGE_LOGO_ORIGIN, "frame-src 'self' blob:");
 
   private static final Pattern HTTPS_ORIGIN = Pattern.compile(
       "https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\\d{1,5})?");

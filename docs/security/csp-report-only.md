@@ -7,7 +7,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 ## Policy
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
-  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; frame-src 'self' blob:;
+  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data: https://d1uuj3mi6rzwpm.cloudfront.net; frame-src 'self' blob:;
   connect-src 'self' <AWS RUM> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
@@ -39,8 +39,12 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | SSO (Google) | identity verified server-side; no script/frame entry allowed | `INVENTORY_SSO` (Google sign-in hosts) |
 | Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
+| PSD2 bank logos (Salt Edge CDN, `PSD2_PROVIDER.LOGO_URL`) | `https://d1uuj3mi6rzwpm.cloudfront.net` in `img-src` only | none (allowed) |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |
 | Anything else | triage during soak | `UNEXPECTED` |
+
+A new third-party image host needs an entry in both `CspPolicy.BASELINE` and
+`csp-report-only.json`; the edge must re-apply the JSON for it to take effect.
 
 Not covered here: attaching the headers at the edge (ETP-4573) and the staging Playwright soak
 (login, SSO, OCR, attachments, telemetry), which needs a deployed staging with the header applied.

@@ -42,11 +42,29 @@ class CspPolicyTest {
   void baselineHasTheRequiredDirectives() {
     String csp = CspPolicy.reportOnlyValue("/sws/go/csp-report", List.of());
     for (String d : new String[] {"default-src 'self'", "object-src 'none'", "base-uri 'self'",
-        "form-action 'self'", "frame-ancestors 'none'", "img-src 'self' blob: data:",
+        "form-action 'self'", "frame-ancestors 'none'", "img-src 'self' blob: data: https://d1uuj3mi6rzwpm.cloudfront.net",
         "frame-src 'self' blob:", "report-uri /sws/go/csp-report", "report-to csp-endpoint"}) {
       assertTrue(csp.contains(d), d);
     }
     assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"));
+  }
+
+  @Test
+  void imgSrcAllowsOnlyTheSaltEdgeLogoCdn() {
+    String csp = CspPolicy.reportOnlyValue("/sws/go/csp-report", List.of());
+    List<String> imgDirectives = new ArrayList<>();
+    for (String directive : csp.split("; ")) {
+      if (directive.startsWith("img-src ")) {
+        imgDirectives.add(directive);
+      }
+    }
+    assertEquals(1, imgDirectives.size());
+    List<String> sources = List.of(imgDirectives.get(0).substring("img-src ".length()).split(" "));
+    assertEquals(List.of("'self'", "blob:", "data:", CspPolicy.SALT_EDGE_LOGO_ORIGIN), sources);
+    for (String source : sources) {
+      assertFalse(source.contains("*"), source);
+      assertFalse(source.startsWith("http:"), source);
+    }
   }
 
   @Test
