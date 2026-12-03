@@ -8078,6 +8078,28 @@ behaviour is unchanged. Channels as noted per field:
   flattened record has it at top level); REST puts it at the root of the body. `import-settings` builds
   its body with `okData` (`{"response":{"data":{"saved":true}}}`), so over REST `messages` sits at the
   root next to `response`, not inside it.
+  **`GET accounts` lists already-linked accounts, and `link` / `createAndLink` refuse them (ETP-6517).** Every row of `accounts` is
+  `{saltEdgeAccountId, name, currency, nature, iban, linked}` (boolean `linked`); `linkedAccountName` is present only when
+  `linked` is `true` (it may be `""` when that financial account has no name). The former `unlinked` filter stage and the
+  `emptyReason: allLinked` are removed: `accounts` is empty only when nothing is offered (`emptyReason`: `noAccounts` |
+  `typeMismatch` | `currencyMismatch`); the type filter runs first, then the currency filter (when a financial account is given).
+  "Already linked" means the same Salt Edge account id on another financial account (any organization), or the same IBAN
+  (normalized on both sides: trimmed, spaces removed, upper-case) on another **active** financial account of the **same
+  organization** that is actually linked to the bank (has a Salt Edge account id; a soft-disconnected account, the default
+  disconnect with `permanentDeletion=false`, keeps its id so it can be reconnected and STILL blocks, by id and by IBAN; only a
+  permanent disconnect, which clears the PSD2 fields, or an account that never was linked, e.g. created by hand with that IBAN,
+  does not block). The financial account being linked is excluded. The organization is the financial
+  account's own for `link` and the current organization for `createAndLink`. The lookup fails closed: a lookup error refuses
+  the link. `link` and `createAndLink` answer an already-linked account with **HTTP 400** and the message key
+  `psd2BankAccountAlreadyLinked` (`{0}` = name of the financial account that holds it; the text tells the user to remove the connection of that account, it no longer says "disconnect first"); `createAndLink` checks BEFORE creating
+  the account, so a refusal creates no financial account. The classic `AisConnectionCallback` selection page also hides IBAN
+  duplicates.
+  **Known limitations (ETP-6517).** The IBAN check compares the IBAN stored on the financial account
+  (`FIN_FinancialAccount.iban`), filled at link time only when the bank IBAN passes MOD-97 and its country matches the
+  account's. An account linked without a stored IBAN (validation failed, or the IBAN was edited by hand afterwards), a
+  Card-type account (no IBAN), or one whose bank returns no `extra.iban` is protected only by the Salt Edge account id; if
+  the bank is reconnected (new Salt Edge ids) such an account is not detected as a duplicate. There is no database
+  uniqueness constraint, so two simultaneous links can both pass the check.
   **`link` and `createAndLink` carry the same advisory (ETP-6151, flag `psd2-statement-import-settings` on).** All three write actions go through
   `FinancialAccountBankConnectionSupport#addFetchIntervalAdvisory`, so the top-level `messages` entry
   appears on the link / create response too (the SPA toasts it after the link). To let the SPA warn
