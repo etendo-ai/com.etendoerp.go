@@ -52,6 +52,8 @@ public class RemittanceLinesHandler implements NeoHandler {
 
   static final String MSG_READ_ONLY = "ETGO_RemittanceLinesReadOnly";
   static final String MSG_PROCESSED = RemittanceHeaderHandler.MSG_PROCESSED;
+  /** ETP-6516: the line's detail already has a payment; «Actualizar línea» re-links it first. */
+  static final String MSG_DUE_SETTLED = "ETGO_RemittanceLineDueSettled";
   private static final int SC_UNPROCESSABLE = 422;
 
   @Override
@@ -125,6 +127,14 @@ public class RemittanceLinesHandler implements NeoHandler {
       FIN_PaymentScheduleDetail due = line.getPaymentScheduleDetail();
       if (due == null) {
         return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceLineAmount.MSG_NOT_EDITABLE);
+      }
+      if (due.getPaymentDetails() != null) {
+        // ETP-6516: a payment was registered on the invoice after the line was added, so the
+        // detail's amount is no limit any more. Re-link the line first when part of the due is
+        // still free; with nothing free the line can carry nothing.
+        return RemittanceFileLineCheck.settledDueFreeAmount(due) != null
+            ? NeoMessageText.error(SC_UNPROCESSABLE, MSG_DUE_SETTLED)
+            : RemittanceLineAmount.invalid(BigDecimal.ZERO);
       }
       BigDecimal amount = RemittanceLineAmount.parse(values.opt(RemittanceLine.PROPERTY_AMOUNT));
       if (!RemittanceLineAmount.isValid(amount, due.getAmount())) {

@@ -34,6 +34,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.base.session.OBPropertiesProvider;
 
+import com.etendoerp.go.accounts.AccessPasses;
 import com.etendoerp.go.schemaforge.data.CheckoutRequest;
 import com.etendoerp.go.schemaforge.data.Plan;
 
@@ -49,6 +50,9 @@ import com.etendoerp.go.schemaforge.data.Plan;
  * <p>Two refusals must stay distinguishable, because they mean opposite things to the person on
  * the other end — "your request named something that is not for sale" versus "this deployment has
  * nothing to sell yet".
+ *
+ * <p>ETP-6515: a purchase paid with an access pass never reaches the provider, and does not spend
+ * the account's free trial.
  *
  * @covers com.etendoerp.go.payment.HostedCheckoutService
  */
@@ -71,6 +75,7 @@ class HostedCheckoutSessionPlanTest {
   private CheckoutRequestStore checkoutRequestStore;
   private StripeApiClient stripeApiClient;
   private StripePriceService stripePriceService;
+  private AccessPasses accessPasses;
 
   @BeforeEach
   void setUp() {
@@ -93,6 +98,8 @@ class HostedCheckoutSessionPlanTest {
     service.planCatalogService = planCatalogService;
     service.checkoutRequestStore = checkoutRequestStore;
     service.stripeApiClient = stripeApiClient;
+    accessPasses = mock(AccessPasses.class);
+    service.accessPasses = accessPasses;
   }
 
   @AfterEach
@@ -261,5 +268,112 @@ class HostedCheckoutSessionPlanTest {
     String paying = forms.getAllValues().get(1);
     assertFalse(paying.contains("trial_period_days"), paying);
     assertTrue(paying.contains("payment_method_collection=if_required"), paying);
+  }
+
+  // ===================== ETP-6515 — access pass =====================
+
+  private CheckoutRequest givenThePassRequestIsRecorded() {
+    CheckoutRequest recorded = mock(CheckoutRequest.class);
+    when(recorded.getId()).thenReturn("REQUEST-PK");
+    when(checkoutRequestStore.find(anyString(), anyString(), anyString())).thenReturn(recorded);
+    return recorded;
+  }
+
+  @Test
+  void aPassPurchaseIsPaidWithThePassAndNeverReachesTheProvider() throws Exception {
+    Plan plan = planWith(PRICE_ID);
+    when(planCatalogService.findPurchasablePlan(PLAN_KEY)).thenReturn(Optional.of(plan));
+    givenThePassRequestIsRecorded();
+    when(accessPasses.reserve("PASS-1", "REQUEST-PK")).thenReturn(true);
+
+    JSONObject result = service.createPassSession(ACCOUNT_ID, ACCOUNT_EMAIL, CLIENT_NAME,
+        ORIGIN, PLAN_KEY, HostedCheckoutService.SessionOptions.none(), "PASS-1");
+
+    String requestId = result.getString("requestId");
+    assertEquals("pass", result.getString("mode"));
+    assertEquals(ORIGIN + "/upgrade?checkout=success&requestId=" + requestId,
+        result.getString("checkoutUrl"));
+    verify(checkoutRequestStore).recordRequested(eq(requestId), eq(ACCOUNT_ID),
+        eq(ACCOUNT_EMAIL), eq(CLIENT_NAME), any(), eq(plan));
+    verify(checkoutRequestStore).recordPaid(requestId, null, null);
+    verify(stripeApiClient, never()).postForm(anyString(), anyString(), anyString());
+    verify(stripePriceService, never()).retrievePrice(anyString());
+  }
+
+  @Test
+  void aPassPurchaseWithoutAPlanKeyBuysTheGrandfatheredPlan() throws Exception {
+    Plan legacy = planWith(null);
+    when(planCatalogService.findPurchasablePlan(PlanCatalogService.LEGACY_PLAN_KEY))
+        .thenReturn(Optional.of(legacy));
+    givenThePassRequestIsRecorded();
+    when(accessPasses.reserve(anyString(), anyString())).thenReturn(true);
+
+    service.createPassSession(ACCOUNT_ID, ACCOUNT_EMAIL, CLIENT_NAME, ORIGIN, " ",
+        HostedCheckoutService.SessionOptions.none(), "PASS-1");
+
+    verify(checkoutRequestStore).recordRequested(anyString(), eq(ACCOUNT_ID), eq(ACCOUNT_EMAIL),
+        eq(CLIENT_NAME), any(), eq(legacy));
+  }
+
+  @Test
+  void aPassPurchaseOfAnUnknownPlanIsRefusedBeforeAnythingIsRecorded() {
+    when(planCatalogService.findPurchasablePlan("nope")).thenReturn(Optional.empty());
+
+    assertThrows(PlanNotAvailableException.class, () -> service.createPassSession(ACCOUNT_ID,
+        ACCOUNT_EMAIL, CLIENT_NAME, ORIGIN, "nope", HostedCheckoutService.SessionOptions.none(),
+        "PASS-1"));
+
+    verify(checkoutRequestStore, never()).recordRequested(anyString(), anyString(), anyString(),
+        anyString(), any(), any());
+  }
+
+  @Test
+  void aPassTakenByAnotherPurchaseIsNotPaidTwice() {
+    Plan plan = planWith(PRICE_ID);
+    when(planCatalogService.findPurchasablePlan(PLAN_KEY)).thenReturn(Optional.of(plan));
+    givenThePassRequestIsRecorded();
+    when(accessPasses.reserve(anyString(), anyString())).thenReturn(false);
+
+    assertThrows(IllegalStateException.class, () -> service.createPassSession(ACCOUNT_ID,
+        ACCOUNT_EMAIL, CLIENT_NAME, ORIGIN, PLAN_KEY, HostedCheckoutService.SessionOptions.none(),
+        "PASS-1"));
+
+    verify(checkoutRequestStore, never()).recordPaid(anyString(), any(), any());
+  }
+
+  @Test
+  void aPassPurchaseDoesNotSpendTheFreeTrial() throws Exception {
+    Plan plan = planWith(PRICE_ID);
+    when(planCatalogService.findPurchasablePlan(PLAN_KEY)).thenReturn(Optional.of(plan));
+    when(planCatalogService.hasProviderPrice(plan)).thenReturn(true);
+    givenTheProviderAccepts();
+    CheckoutRequest passRequest = mock(CheckoutRequest.class);
+    when(passRequest.getId()).thenReturn("PASS-PK");
+    when(checkoutRequestStore.findForAccount(ACCOUNT_ID, ACCOUNT_EMAIL))
+        .thenReturn(List.of(passRequest));
+    when(accessPasses.passRequestIds(ACCOUNT_ID)).thenReturn(java.util.Set.of("PASS-PK"));
+    when(service.promotionTerms.recordIntent(anyString(), any(), anyBoolean(), any()))
+        .thenAnswer(call -> CheckoutPromotionTerms.describe(call.getArgument(0), PRICE_ID, 2900,
+            "EUR", "month", call.getArgument(2)));
+
+    service.createSession(ACCOUNT_ID, ACCOUNT_EMAIL, CLIENT_NAME, ORIGIN, PLAN_KEY);
+
+    verify(service.promotionTerms).recordIntent(anyString(), any(), eq(true), any());
+  }
+
+  @Test
+  void aPaidPurchaseNextToAPassOneStillSpendsTheTrial() {
+    CheckoutRequest passRequest = mock(CheckoutRequest.class);
+    when(passRequest.getId()).thenReturn("PASS-PK");
+    CheckoutRequest paid = mock(CheckoutRequest.class);
+    when(paid.getId()).thenReturn("PAID-PK");
+    when(accessPasses.passRequestIds(ACCOUNT_ID)).thenReturn(java.util.Set.of("PASS-PK"));
+
+    assertTrue(HostedCheckoutService.hasPaidWithoutPass(List.of(passRequest, paid),
+        accessPasses, ACCOUNT_ID));
+    assertFalse(HostedCheckoutService.hasPaidWithoutPass(List.of(passRequest), accessPasses,
+        ACCOUNT_ID));
+    assertFalse(HostedCheckoutService.hasPaidWithoutPass(List.of(), accessPasses,
+        ACCOUNT_ID));
   }
 }

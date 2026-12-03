@@ -4,14 +4,17 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (676)
+# --- con mocks (682)
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest
 com.etendoerp.go.payment.MonthlySecondMonthPromotionServiceTest
 com.etendoerp.go.payment.PromotionRecoveryTest
+com.etendoerp.go.accounts.AccessGrantHandlerTest
+com.etendoerp.go.accounts.AccessGrantServiceTest
 com.etendoerp.go.accounts.AccountDemoExpiryHandlerTest
 com.etendoerp.go.accounts.AccountGroupKeyHandlerTest
+com.etendoerp.go.accounts.AccessPassesTest
 com.etendoerp.go.agentchat.AgentChatConversationsServletTest
 com.etendoerp.go.apps.AppsServletTest
 com.etendoerp.go.apps.JwtIssuerServiceTest
@@ -27,6 +30,7 @@ com.etendoerp.go.common.JwtAuthUtilsEnvironmentAccessTest
 com.etendoerp.go.common.JwtAuthUtilsTest
 com.etendoerp.go.common.NeoCurrencySymbolPositionsTest
 com.etendoerp.go.common.NeoFiscalTestModeServletTest
+com.etendoerp.go.common.NeoRequestContextFilterTest
 com.etendoerp.go.common.ProtocolErrorAdaptersTest
 com.etendoerp.go.common.PublicUrlResolverTest
 com.etendoerp.go.common.RequestTimingFilterTest
@@ -204,6 +208,7 @@ com.etendoerp.go.payment.DemoDataTransferServiceTest
 com.etendoerp.go.payment.DemoTrialNoticePlannerTest
 com.etendoerp.go.payment.DemoTrialNoticeServiceTest
 com.etendoerp.go.payment.EnvironmentAccessEnforcementFlagTest
+com.etendoerp.go.payment.EnvironmentAccessGrantsTest
 com.etendoerp.go.payment.EnvironmentAccessGuardTest
 com.etendoerp.go.payment.EnvironmentAccessPolicyTest
 com.etendoerp.go.payment.EnvironmentPlanCacheTest
@@ -684,7 +689,8 @@ com.etendoerp.go.usageevents.UsageEventTypesTest
 com.etendoerp.go.usageevents.UsageEventWriterJdbcTest
 com.etendoerp.go.usageevents.UsageEventWriterTest
 
-# --- integración (BD) (54)
+# --- integración (BD) (55)
+com.etendoerp.go.accounts.AccessGrantIntegrationTest
 com.etendoerp.go.accounts.AccountGroupServiceIntegrationTest
 com.etendoerp.go.accounts.DemoExpiryIntegrationTest
 com.etendoerp.go.hubspot.DalHubSpotOutboxStoreIntegrationTest
