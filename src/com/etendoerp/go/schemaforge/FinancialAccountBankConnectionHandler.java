@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -374,8 +375,10 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
 
   /**
    * Lists the bank accounts of a Salt Edge connection that can be linked: filtered by the
-   * Financial Account type, minus the ones already linked elsewhere, and — when an existing account
-   * is being connected — by its currency. When the list is not empty it also carries the bank's
+   * Financial Account type and — when an existing account is being connected — by its currency.
+   * Accounts already linked elsewhere (same Salt Edge id, or ETP-6517 same IBAN on another active
+   * account of the same organization) are NOT hidden: each row carries {@code linked} and
+   * {@code linkedAccountName}. When the list is not empty it also carries the bank's
    * {@code providerName}, {@code providerLogoUrl} and, ETP-6151, {@code maxFetchInterval}: the
    * whole days of history the provider declares ({@code PSD2_PROVIDER.MAX_FETCH_INTERVAL} resolved
    * by the connection's provider code, else the {@code max_fetch_interval} of the same Salt Edge
@@ -404,18 +407,22 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
 
     // ETP-5179. Each filtering stage keeps its own array instead of reassigning a single variable:
     // when the final list is empty, the stage that emptied it is the whole diagnosis the SPA needs
-    // to tell a currency mismatch apart from a wrong type or an already-linked account.
+    // to tell a currency mismatch apart from a wrong type.
     JSONArray fromBank = BankIntegrationUtils.getSaltEdgeAccountsForConnection(connectionId, apiKey);
     JSONArray typeFiltered = SaltEdgeAccountLinkHelper.filterAccountsByFAType(fromBank, faType);
-    JSONArray unlinked = SaltEdgeAccountLinkHelper.filterUnlinkedAccounts(typeFiltered,
-        finAcc != null ? finAcc.getId() : null);
-    JSONArray accounts = unlinked;
+    // ETP-6517: an account already linked (same Salt Edge id, or same IBAN on another active
+    // account of the same organization) is no longer hidden: it travels MARKED (linked +
+    // linkedAccountName) so the SPA can show it disabled and say which account holds it.
+    Map<String, String> linkedNames = SaltEdgeAccountLinkHelper.findLinkedAccountNames(typeFiltered,
+        finAcc != null ? finAcc.getId() : null,
+        FinancialAccountBankConnectionSupport.linkOrganization(finAcc));
+    JSONArray accounts = typeFiltered;
     if (finAcc != null) {
-      // Case 1: the FA already has a currency — only its matching accounts are linkable.
-      accounts = SaltEdgeAccountLinkHelper.filterAccountsByCurrency(unlinked, finAcc);
+      // Case 1: the FA already has a currency — only its matching accounts are offered.
+      accounts = SaltEdgeAccountLinkHelper.filterAccountsByCurrency(typeFiltered, finAcc);
     }
 
-    JSONArray out = FinancialAccountBankAccountsPayload.toAccountRows(accounts);
+    JSONArray out = FinancialAccountBankAccountsPayload.toAccountRows(accounts, linkedNames);
     JSONObject data = new JSONObject();
     data.put(KEY_ACCOUNTS, out);
     // Include the bank/provider name so the selection modal can show which bank these
@@ -428,8 +435,7 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
         FinancialAccountBankAccountsPayload.putProviderDisplay(data, providerCode, apiKey);
       }
     } else {
-      FinancialAccountBankAccountsPayload.putEmptyDiagnosis(data, fromBank, typeFiltered, unlinked,
-          finAcc);
+      FinancialAccountBankAccountsPayload.putEmptyDiagnosis(data, fromBank, typeFiltered, finAcc);
     }
     return FinancialAccountBankConnectionSupport.okData(data);
   }
@@ -609,6 +615,12 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     if (node == null) {
       return NeoResponse.error(404, "Selected bank account not found in the connection");
     }
+    // ETP-6517: refuse a bank account that is already linked, before anything is written.
+    NeoResponse alreadyLinked = FinancialAccountBankConnectionSupport.refusalIfAlreadyLinked(
+        saltEdgeAccountId, node, finAcc);
+    if (alreadyLinked != null) {
+      return alreadyLinked;
+    }
     JSONObject details = BankIntegrationUtils.getSaltEdgeConnectionDetails(connectionId, apiKey);
     if (settings != null) {
       settings.applyTo(finAcc);
@@ -669,6 +681,13 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     JSONObject node = FinancialAccountBankConnectionSupport.findAccountNode(accounts, saltEdgeAccountId);
     if (node == null) {
       return NeoResponse.error(404, "Selected bank account not found in the connection");
+    }
+    // ETP-6517: refuse a bank account that is already linked BEFORE the Financial Account is
+    // created, so a refusal never leaves an orphan account behind.
+    NeoResponse alreadyLinked = FinancialAccountBankConnectionSupport.refusalIfAlreadyLinked(
+        saltEdgeAccountId, node, null);
+    if (alreadyLinked != null) {
+      return alreadyLinked;
     }
 
     String currencyCode = node.optString(BankIntegrationConstants.CURRENCY_CODE, "");
