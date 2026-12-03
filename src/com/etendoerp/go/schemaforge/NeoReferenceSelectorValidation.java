@@ -467,6 +467,12 @@ public final class NeoReferenceSelectorValidation {
    * likely to have picked from the wider generic list; naming what is on offer ends the retry.
    * Structural: any customized selector, no entity named. Never throws — a refusal stays a refusal.
    * Public for the MCP required-field refusals ({@code McpWriteRequestSupport#attachCustomizedOptions}).
+   *
+   * @param sfEntity the entity whose SELECTOR customization serves the field
+   * @param key the field whose options are listed
+   * @param context the record's values the customization narrows the list by
+   * @return the offered options as {@code {id, label}} objects, or {@code null} when the entity
+   *     does not serve the field or its list cannot be read
    */
   public static JSONArray customizedOptions(SFEntity sfEntity, String key,
       Map<String, String> context) {

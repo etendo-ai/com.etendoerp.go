@@ -640,7 +640,7 @@ final class McpWriteRequestSupport {
       if (options == null || options.length() == 0) {
         return;
       }
-      error.put("field", name);
+      error.put(McpConstants.PARAM_FIELD, name);
       error.put("options", options);
       error.put(McpConstants.KEY_HINT, NeoReferenceSelectorValidation.withOptionsSentence(
           error.optString(McpConstants.KEY_HINT, ""), name));
@@ -1013,7 +1013,7 @@ final class McpWriteRequestSupport {
     error.put(McpConstants.KEY_DETAIL, "Field '" + inactive.fieldName() + "' was set to a record of"
         + " '" + inactive.targetEntityName() + "' that is inactive; the write was rejected rather"
         + " than silently accepted.");
-    error.put("field", inactive.fieldName());
+    error.put(McpConstants.PARAM_FIELD, inactive.fieldName());
     error.put(McpConstants.KEY_HINT, "Choose an active record for '" + inactive.fieldName()
         + "' — list or search the entity again; the inactive id is no longer a valid selection.");
     error.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);

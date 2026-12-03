@@ -43,6 +43,8 @@ final class McpSupersededReconciler {
 
   /** Key of the value the caller sent, in a {@code supersededDefaults}/{@code adjustedFields} entry. */
   private static final String KEY_SENT = "sent";
+  /** Key of the sentence that explains the {@code adjustedFields} report to the caller. */
+  private static final String KEY_ADJUSTED_FIELDS_HINT = "adjustedFieldsHint";
 
   private McpSupersededReconciler() {
   }
@@ -220,7 +222,7 @@ final class McpSupersededReconciler {
 
   private static void appendUnsentHint(JSONObject body) {
     try {
-      body.put("adjustedFieldsHint", body.optString("adjustedFieldsHint", "")
+      body.put(KEY_ADJUSTED_FIELDS_HINT, body.optString(KEY_ADJUSTED_FIELDS_HINT, "")
           + " An entry with \"sent\": null is a field you did not send that the same rule wrote; "
           + "\"previous\" is what the record held before.");
     } catch (JSONException ignored) {
@@ -338,7 +340,7 @@ final class McpSupersededReconciler {
   private static void putAdjustedReport(JSONObject body, JSONObject adjusted) {
     try {
       body.put("adjustedFields", adjusted);
-      body.put("adjustedFieldsHint", "For each field listed, the server changed the value you "
+      body.put(KEY_ADJUSTED_FIELDS_HINT, "For each field listed, the server changed the value you "
           + "sent before saving, by a rule of this record; \"persisted\" is what was "
           + "saved. Nothing to retry: send the persisted value next time to avoid the difference.");
     } catch (JSONException ignored) {

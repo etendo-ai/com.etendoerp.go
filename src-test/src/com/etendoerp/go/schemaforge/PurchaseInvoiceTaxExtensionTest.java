@@ -820,18 +820,24 @@ public class PurchaseInvoiceTaxExtensionTest {
 
   // ── a create without lineNo gets max(line) + 10 (live: /batch created a second line 10) ──
 
+  /** A tax line numbered {@code lineNo}, or {@code null} when there is none. */
+  private static InvoiceTax mockTaxLine(Long lineNo) {
+    if (lineNo == null) {
+      return null;
+    }
+    InvoiceTax row = mock(InvoiceTax.class);
+    when(row.getLineNo()).thenReturn(lineNo);
+    return row;
+  }
+
   /** The invoice's last tax line is {@code lineNos[i]} on the i-th read ({@code null}: none). */
   @SuppressWarnings("unchecked")
   private static org.openbravo.dal.service.OBQuery<InvoiceTax> mockLastTaxLine(Long... lineNos) {
     org.openbravo.dal.service.OBQuery<InvoiceTax> query =
         mock(org.openbravo.dal.service.OBQuery.class);
-    InvoiceTax[] rows = new InvoiceTax[lineNos.length];
-    for (int i = 0; i < lineNos.length; i++) {
-      if (lineNos[i] != null) {
-        rows[i] = mock(InvoiceTax.class);
-        when(rows[i].getLineNo()).thenReturn(lineNos[i]);
-      }
-    }
+    InvoiceTax[] rows = java.util.Arrays.stream(lineNos)
+        .map(PurchaseInvoiceTaxExtensionTest::mockTaxLine)
+        .toArray(InvoiceTax[]::new);
     if (rows.length == 1) {
       when(query.uniqueResult()).thenReturn(rows[0]);
     } else {
