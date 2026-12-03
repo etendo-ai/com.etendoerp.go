@@ -74,7 +74,7 @@ public class RequestTimingFilter implements Filter {
    */
   private static final long LLM_REQUEST_THRESHOLD_SECONDS = 60L;
 
-  private static final String SUPPORT_CONVERSATIONS_PATH = "/sws/support/conversations";
+  private static final String SUPPORT_CONVERSATIONS_PATH = "/sws/support/conversations"; // NOSONAR java:S1075 - route path, not a URL
 
   static final String REQUEST_ID_HEADER = "X-Request-Id";
   static final String MDC_KEY = "rid";
