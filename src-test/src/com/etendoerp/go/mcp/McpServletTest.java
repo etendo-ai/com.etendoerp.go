@@ -2228,6 +2228,43 @@ public class McpServletTest {
     assertNull("bound only for the request", McpUsageTelemetry.currentClient());
   }
 
+  // ── Copilot conversation key (ETP-6557) ─────────────────────────────────
+
+  /** The X-Etendo-Conversation header lands, trimmed, in the row; nothing leaks to the thread. */
+  @Test
+  public void toolsCallRowCarriesTheValidatedConversationKey() throws Exception {
+    when(request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)).thenReturn("  conv_123-AB ");
+
+    McpUsageRow row = recordedRowForToolsCall("client1", "org1", "org1", "client1", false);
+
+    assertEquals("conv_123-AB", row.conversationKey());
+    assertNull("bound only for the request", McpUsageTelemetry.currentConversationKey());
+    assertEquals("the write caller is restored", com.etendoerp.go.schemaforge.NeoWriteChannel
+        .Caller.NONE, com.etendoerp.go.schemaforge.NeoWriteChannel.currentCaller());
+  }
+
+  /** A malformed header is dropped, never stored; no header stores nothing. */
+  @Test
+  public void toolsCallRowDropsAMalformedConversationKey() throws Exception {
+    when(request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)).thenReturn("not allowed!");
+
+    assertNull(recordedRowForToolsCall("client1", "org1", "org1", "client1", false)
+        .conversationKey());
+  }
+
+  @Test
+  public void conversationKeyAcceptsOnlyTheAgreedShape() {
+    assertEquals("abc-DEF_09", McpUsageTelemetry.conversationKeyFrom(" abc-DEF_09 "));
+    assertEquals("a".repeat(60), McpUsageTelemetry.conversationKeyFrom("a".repeat(60)));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a".repeat(61)));
+    assertNull(McpUsageTelemetry.conversationKeyFrom(null));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("   "));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a b"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a/b"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a\nb"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("ñ"));
+  }
+
   @Test
   public void consecutiveModernCallsOfOneClientShareTheirSession() throws Exception {
     String first = recordedModernRow("claude-code-qa-2").sessionKey();

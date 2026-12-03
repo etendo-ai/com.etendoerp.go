@@ -117,6 +117,10 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="CONVERSATION_KEY" primaryKey="false" required="false" type="VARCHAR" size="60" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="AD_CLIENT" name="ETGO_MCP_USAGE_AD_CLIENT_FK">
         <reference local="AD_CLIENT_ID" foreign="AD_CLIENT_ID"/>
       </foreign-key>
@@ -132,6 +136,9 @@
       <index name="ETGO_MCP_USAGE_CLI_CREATED" unique="false">
         <index-column name="AD_CLIENT_ID"/>
         <index-column name="CREATED"/>
+      </index>
+      <index name="ETGO_MCP_USAGE_CONVERSATION" unique="false">
+        <index-column name="CONVERSATION_KEY"/>
       </index>
       <index name="ETGO_MCP_USAGE_SESSION" unique="false">
         <index-column name="SESSION_KEY"/>
