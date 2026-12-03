@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_UNAVAILABLE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.A_MISSING;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_ADDRESS_STATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_ID;
@@ -38,6 +39,7 @@ import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
@@ -86,6 +88,11 @@ final class InvoiceInboxLiveChecks {
    * @return the verdict
    */
   static InvoiceInboxValidator.Result verdict(JSONObject document, IncomingDocument row) {
+    try {
+      InvoiceInboxPaymentTerms.initialize(document, row);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not read invoice inbox payment terms", e);
+    }
     return InvoiceInboxValidator.validate(document, extraMissing(document, row));
   }
 
@@ -102,11 +109,15 @@ final class InvoiceInboxLiveChecks {
     if (header == null) {
       return missing;
     }
+    if (InvoiceInboxPaymentTerms.isMissing(header)) {
+      missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
+    }
     try {
       if (!vendorAddressUsable(header.optJSONObject(K_VENDOR))) {
         missing.add(VENDOR_ADDRESS);
       }
-      if (rateMissing(header, row)) {
+      if (StringUtils.isNotBlank(header.optString(K_CURRENCY_UNAVAILABLE, ""))
+          || rateMissing(header, row)) {
         missing.add(EXCHANGE_RATE);
       }
     } catch (RuntimeException e) {
@@ -178,8 +189,8 @@ final class InvoiceInboxLiveChecks {
   }
 
   /**
-   * The currency of the document: the one stored in the header, else the one derived now (vendor
-   * purchase price list, then organization, then client: what the worker, the SPA and
+   * The currency of the document: the one stored in the header, else the one derived now (organization,
+   * then client; the vendor and its price list infer nothing: what the worker, the SPA and
    * {@code PurchaseInvoiceOcrLookups#documentCurrency} agree on), so the column, the review answer and
    * the SPA banner use the same decimals. Total: {@code null} when it cannot be known.
    *

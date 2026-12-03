@@ -246,6 +246,40 @@ Real example: `EM_ETGO_Tbai_Status` depends on `TBAI_Config` this way (ETP-5216)
 organization that adopts TicketBAI later has its existing invoices reclassified automatically
 instead of keeping a stale "does not apply" forever.
 
+**Pattern 4 — multi-hop** (the source is several joins away from the target). The resolver is
+plain SQL, so it walks the joins itself; give every hop's source table its own dependency, each
+resolving back to the target. Real example, `C_Invoice.EM_ETGO_Remitted_Amt` (ETP-6247: invoice ←
+`fin_payment_schedule` ← `fin_payment_scheduledetail` → `fin_payment_detail` → `fin_payment`):
+
+```sql
+-- FIN_PAYMENT, UPDATE of Status (a payment enters or leaves REM_SENT)
+SELECT DISTINCT ps.c_invoice_id FROM fin_payment_detail pd
+  JOIN fin_payment_scheduledetail psd ON psd.fin_payment_detail_id = pd.fin_payment_detail_id
+  JOIN fin_payment_schedule ps ON ps.fin_payment_schedule_id = psd.fin_payment_schedule_invoice
+ WHERE pd.fin_payment_id = COALESCE(NEW.fin_payment_id, OLD.fin_payment_id)
+   AND ps.c_invoice_id IS NOT NULL
+-- FIN_PAYMENT_SCHEDULEDETAIL, INSERT/DELETE and UPDATE of the link, amount and installment
+SELECT DISTINCT ps.c_invoice_id FROM fin_payment_schedule ps
+ WHERE (ps.fin_payment_schedule_id = NEW.fin_payment_schedule_invoice
+     OR ps.fin_payment_schedule_id = OLD.fin_payment_schedule_invoice)
+   AND ps.c_invoice_id IS NOT NULL
+```
+
+**Declarative form — `TARGET_LINK_COLUMN_ID`.** When the source row carries the target's FK, set
+the FK column instead of writing a resolver: the generator renders it (`COALESCE(NEW.fk, OLD.fk)
+FROM dual` for an `IsParent = 'Y'` FK, the Pattern 2 `UNION` form otherwise), so `FROM dual` can
+never be forgotten. Real example, ETP-6148: `REM_Remittance.EM_Etgo_Line_Count` /
+`EM_Etgo_Total_Amt` each depend on `REM_RemittanceLine` with `TARGET_LINK_COLUMN_ID` =
+`REM_RemittanceLine.REM_Remittance_ID`, watching `IsActive` (and `Amount` for the total). The
+source table belongs to another module (`org.openbravo.module.remittance`), so GO declares it in
+`AD_MODULE_DEPENDENCY`.
+
+No dependency is needed on a middle table whose rows are never re-pointed on their own
+(`fin_payment_detail`: it is linked and unlinked through the schedule detail, which is watched).
+The target's own table needs none either here: the function reads no `C_Invoice` column, and a new
+invoice gets the physical default `0` (§5, the self-dependency gotcha, is about functions that do
+read the target row).
+
 ---
 
 ## 6. Chaining: `Computation_Sequence_Number`

@@ -221,7 +221,7 @@ public class McpResourceProvider {
     if ("W".equals(spec.getSpecType())) {
       Window window = spec.getADWindow();
       if (window != null) {
-        specObj.put("windowName", window.getName());
+        specObj.put("windowName", resourceWindowName(spec, window));
       }
     } else if ("P".equals(spec.getSpecType()) || "R".equals(spec.getSpecType())) {
       Process process = spec.getProcess();
@@ -237,6 +237,16 @@ public class McpResourceProvider {
 
     specObj.put("entityCount", McpToolRouterSupport.listVisibleEntities(spec.getId()).size());
     return specObj;
+  }
+
+  /**
+   * The {@code windowName} of a window spec resource: the AD window name, unless the customization
+   * of the spec's header entity names the window otherwise (ETP-6365, as {@code etendo_discover}).
+   */
+  private static String resourceWindowName(SFSpec spec, Window window) {
+    String customized = McpToolTitles.customizedWindowName(McpDiscoverTool.primaryEntity(
+        McpToolRouterSupport.listVisibleEntities(spec.getId())));
+    return customized != null ? customized : window.getName();
   }
 
   /**
@@ -257,7 +267,7 @@ public class McpResourceProvider {
     if ("W".equals(spec.getSpecType())) {
       Window window = spec.getADWindow();
       if (window != null) {
-        result.put("windowName", window.getName());
+        result.put("windowName", resourceWindowName(spec, window));
         result.put("windowId", window.getId());
       }
     } else if ("P".equals(spec.getSpecType()) || "R".equals(spec.getSpecType())) {

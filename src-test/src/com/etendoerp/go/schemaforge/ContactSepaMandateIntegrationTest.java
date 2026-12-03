@@ -48,7 +48,8 @@ import org.openbravo.model.common.businesspartner.BusinessPartner;
  * contacts {@code businessPartner} entity: the identifier takes the tax ID and the signature date
  * the creation date when the write leaves them empty, behind {@code sepa-remittances}. Only on
  * create, or on the update that makes the contact a customer or gives it its first tax ID; never a
- * backfill of an untouched contact, never a change of an identifier already set.
+ * backfill of an untouched contact, never a change of an identifier already set (an identifier
+ * sent empty is the exception: a contact with a tax ID gets it back in that same save, CP-7).
  *
  * <p>A DB test on purpose: the defaults are written into the request body before the generic
  * CRUD, so only a persisted row proves they survive the field filter and the insert.
@@ -234,19 +235,29 @@ public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
   }
 
   /**
-   * An explicit clear is respected for that save; with no marker column, the next save that does
-   * not send the key fills it again.
+   * CP-7 (ETP-6148, "Rellenar al guardar"): clearing the identifier of a contact WITH a tax ID is
+   * refilled from the tax ID in that same save, so a customer with a tax ID never keeps an empty
+   * mandate reference.
    */
   @Test
-  public void anExplicitClearStaysClearedInThatSave() throws Exception {
+  public void clearingTheIdentifierOfAContactWithATaxIdRefillsItInThatSave() throws Exception {
     String nif = randomNif();
     BusinessPartner bp = create(new JSONObject().put("taxID", nif));
 
     patch(bp, new JSONObject().put("obsepadMandateIdentifier", JSONObject.NULL));
-    assertNull("cleared in that save", storedMandateId(bp));
 
-    patch(bp, new JSONObject().put("name", bp.getName() + " renamed"));
-    assertEquals("the next save refills it", nif, storedMandateId(bp));
+    assertEquals("refilled from the tax ID in the same save", nif, storedMandateId(bp));
+  }
+
+  /** Without a tax ID there is nothing to refill from: the clear is kept. */
+  @Test
+  public void clearingTheIdentifierOfAContactWithoutATaxIdKeepsItCleared() throws Exception {
+    BusinessPartner bp = create(new JSONObject().put("obsepadMandateIdentifier", "MANDATE-NO-TAX"));
+    assertEquals("MANDATE-NO-TAX", storedMandateId(bp));
+
+    patch(bp, new JSONObject().put("obsepadMandateIdentifier", JSONObject.NULL));
+
+    assertNull("no tax ID: stays cleared", storedMandateId(bp));
   }
 
   /** With the flag off no save fills an empty mandate, not even one that gives the first CIF. */

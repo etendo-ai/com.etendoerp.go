@@ -1,0 +1,385 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.support;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.dal.core.OBContext;
+
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.schemaforge.data.SupportConversation;
+
+/**
+ * Copilot native support: escalate to a person.
+ *
+ * <p>{@code POST /sws/support/conversations/:chatId/escalate} — the Copilot hands the user to a person
+ * (Epic ETP-3504, fusion Copilot + ValerIA, phase F2). The core creates the Jira ticket itself and
+ * escalates it, so the Copilot needs one call. Only with {@link SupportFeatureFlags#copilotNativeSupport}
+ * on (else 404, as if the endpoint did not exist). Body: {@code {reason, kind?: "person" |
+ * "system_failure", context?, findings?, attachments?}}.
+ * <ul>
+ * <li>{@code chatId}: the Copilot chat's id as the support case id (see
+ * {@link SupportConversationsServlet#requestedConversationId}); the case is loaded or created for the
+ * user, without calling the ADK.</li>
+ * <li>Already escalated (ticket, human takeover, open): {@code 200 {ticket, alreadyEscalated:true}}.</li>
+ * <li>{@code system_failure} needs a real error in the context ({@link SupportJiraEscalation#systemFailureAllowed}),
+ * else {@code 400 {error:"not_a_system_failure"}}.</li>
+ * <li>The ticket cannot be created (Jira off or failing): {@code 503 {error:"ticket_unavailable"}} and
+ * NOTHING changes in the case — in particular no human takeover without a ticket.</li>
+ * <li>Otherwise the ticket is created (linked to the previous one of a reopened case), the Copilot
+ * conversation and an internal note posted, moved to "Work in progress" and assigned; the case keeps
+ * the ticket, the reporter and the takeover: {@code 200 {ticket, alreadyEscalated:false}}. A failure
+ * of any step after the creation is only logged.</li>
+ * <li>{@code attachments} (optional, {@code [{name, mimeType, data(base64)}]}, the chat's files): uploaded to
+ * the ticket last, within the same budget ({@link SupportJiraAttachments}: 10 files of 10 MB, images,
+ * PDF, Word, Excel, CSV, text; the rest is skipped and logged, never an error). They are also kept in
+ * Etendo as attachments of the case in the internal support panel ({@link SupportAttachmentStore}),
+ * whether or not the Jira upload works.</li>
+ * </ul>
+ * A case that has a ticket but is not under takeover (handed back to the bot) reuses its ticket instead
+ * of opening a second one; a closed case is reopened first.
+ */
+final class SupportEscalationEndpoint {
+
+  private static final Logger log = LogManager.getLogger(SupportEscalationEndpoint.class);
+
+  /** Longest reason accepted for an escalation; a longer one is cut. */
+  static final int MAX_ESCALATION_REASON = 500;
+  private static final String FIELD_REASON = "reason";
+  private static final String FIELD_KIND = "kind";
+  private static final String FIELD_TICKET = "ticket";
+  private static final String FIELD_FINDINGS = "findings";
+  private static final String FIELD_ALREADY_ESCALATED = "alreadyEscalated";
+  private static final String ERROR_NOT_A_SYSTEM_FAILURE = "not_a_system_failure";
+  private static final String ERROR_TICKET_UNAVAILABLE = "ticket_unavailable";
+  private static final String ERROR_ESCALATION_IN_PROGRESS = "escalation_in_progress";
+
+  private final SupportConversationStore store;
+  private final HttpServletRequest request;
+  private final HttpServletResponse response;
+  private final SupportConversationsServlet.AuthContext ctx;
+
+  SupportEscalationEndpoint(SupportConversationStore store, HttpServletRequest request,
+      HttpServletResponse response, SupportConversationsServlet.AuthContext ctx) {
+    this.store = store;
+    this.request = request;
+    this.response = response;
+    this.ctx = ctx;
+  }
+
+  /**
+   * Handles the escalation of the Copilot chat {@code rawChatId}.
+   *
+   * @param rawChatId the chat id as it came in the path
+   * @throws IOException if an error response cannot be written
+   */
+  void handle(String rawChatId) throws IOException {
+    OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
+    try {
+      String accountEmail = GoAccountResolver.currentAccountEmail();
+      if (!SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId)) {
+        SupportConversationsServlet.writeError(response, HttpServletResponse.SC_NOT_FOUND,
+            SupportConversationsServlet.MSG_UNKNOWN_ENDPOINT + "/conversations/escalate");
+        return;
+      }
+      String chatId = SupportConversationsServlet.requestedConversationId(rawChatId);
+      if (chatId == null) {
+        SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+            "chatId must be the Copilot chat id (32 hex characters)");
+        return;
+      }
+      JSONObject body = SupportRequestBody.parse(request, response,
+          SupportConversationsServlet.MAX_BODY_CHARS_WITH_FILES);
+      if (body == null) return;
+      String reason = SupportAppContext.cleanStr(body.opt(FIELD_REASON), MAX_ESCALATION_REASON);
+      if (reason == null) {
+        SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+            "Missing required field: reason");
+        return;
+      }
+      String kind = body.optString(FIELD_KIND, SupportJiraEscalation.KIND_PERSON).trim();
+      if (!isValidKind(kind)) {
+        SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+            "Field kind must be \"person\" or \"system_failure\"");
+        return;
+      }
+
+      // One escalation per chat at a time: two parallel requests for the same chat would both see "no
+      // ticket" and open two tickets (or collide on the case's primary key). The second one waits, then
+      // finds the first one's committed ticket and answers alreadyEscalated.
+      ReentrantLock lock = SupportConversationsServlet.escalationLock(chatId);
+      if (!tryAcquire(lock)) {
+        SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_CONFLICT,
+            new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_ESCALATION_IN_PROGRESS));
+        return;
+      }
+      try {
+        escalateLocked(chatId, body, reason, kind);
+      } finally {
+        lock.unlock();
+      }
+    } catch (Exception e) {
+      log.error("Error escalating conversation {}", rawChatId, e);
+      SupportConversationsServlet.writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          SupportConversationsServlet.MSG_INTERNAL_ERROR);
+    } finally {
+      store.restoreTenantContext(previous);
+    }
+  }
+
+  private static boolean isValidKind(String kind) {
+    return SupportJiraEscalation.KIND_PERSON.equals(kind)
+        || SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind);
+  }
+
+  /** Waits up to {@link SupportConversationsServlet#escalationLockWaitMs} for the lock; false if it was not got. */
+  private static boolean tryAcquire(ReentrantLock lock) {
+    try {
+      return lock.tryLock(SupportConversationsServlet.escalationLockWaitMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /** The escalation proper, with the chat's lock held. */
+  private void escalateLocked(String chatId, JSONObject body, String reason, String kind)
+      throws Exception {
+    SupportConversation conv = store.findConversation(chatId);
+    if (conv != null && !SupportConversationsServlet.belongsToUser(conv, ctx.userId)) {
+      SupportConversationsServlet.writeError(response, HttpServletResponse.SC_NOT_FOUND,
+          SupportConversationsServlet.MSG_CONVERSATION_NOT_FOUND);
+      return;
+    }
+    // The files the user attached in the chat (F4): validated here, uploaded to the ticket by the escalation.
+    List<SupportJiraAttachments.FileToUpload> files = SupportJiraAttachments.select(
+        body.optJSONArray(SupportConversationsServlet.FIELD_ATTACHMENTS));
+    if (isEscalatedToPerson(conv)) {
+      replyAlreadyEscalated(conv, files);
+      return;
+    }
+
+    JSONObject appContext = buildAppContext(body);
+    if (SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind)
+        && !SupportJiraEscalation.systemFailureAllowed(appContext)) {
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_BAD_REQUEST,
+          new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_NOT_A_SYSTEM_FAILURE));
+      return;
+    }
+    String userEmail = SupportIntegrationClient.getUserEmail(store, ctx.userId);
+    if (userEmail == null || userEmail.isEmpty()) {
+      // ValerIA refuses these too: a ticket without the customer as reporter reaches nobody.
+      log.warn("Escalation of {} refused: user {} has no email (set one in the user record)", chatId, ctx.userId);
+      SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+          "The user has no email to open a ticket with");
+      return;
+    }
+
+    SupportJiraEscalation.Request req = buildEscalationRequest(conv, chatId, ctx, reason, kind, userEmail,
+        appContext);
+    req.attachments = files;
+    // Right after the ticket exists, before comments, transition, assignment and files: the case holds
+    // the key and it is COMMITTED. Jira's webhooks about our own comments arrive within moments and look
+    // the case up by key; until then they would find nothing and be dropped.
+    final SupportConversation[] caseHolder = { conv };
+    final boolean[] linkedEarly = { false };
+    req.onTicketCreated = key -> {
+      caseHolder[0] = linkCaseToTicket(caseHolder[0], chatId, reason, key, null, new Date());
+      linkedEarly[0] = true;
+      store.commitAndStart();
+    };
+    SupportJiraEscalation.Result result = SupportJiraEscalation.escalate(req);
+    if (result == null) {
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_TICKET_UNAVAILABLE));
+      return;
+    }
+
+    caseHolder[0] = completeLink(caseHolder[0], linkedEarly[0], result, chatId, reason);
+    // Committed before the lock is released: a second escalation of this chat must see it escalated.
+    store.commitAndStart();
+    // After the ticket work, so the Jira time budget is untouched; whatever Jira did with the files,
+    // Etendo keeps them (the case is committed above, so a storage problem cannot undo the escalation).
+    if (storeFilesInEtendo(caseHolder[0], ctx, files) > 0) {
+      store.commitAndStart();
+    }
+    log.info("Support case {} escalated to a person: ticket {} ({})", chatId, result.ticketKey, kind);
+    SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
+        escalationResult(result.ticketKey, false));
+  }
+
+  /** Nothing to escalate, but files that arrive now still belong in Etendo (first: it does not
+   * depend on Jira) and on the ticket (both fail-soft). */
+  private void replyAlreadyEscalated(SupportConversation conv,
+      List<SupportJiraAttachments.FileToUpload> files) throws IOException, JSONException {
+    if (storeFilesInEtendo(conv, ctx, files) > 0) {
+      store.commitAndStart();
+    }
+    SupportJiraEscalation.uploadToTicket(conv.getJiraTicketKey(), files);
+    SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
+        escalationResult(conv.getJiraTicketKey(), true));
+  }
+
+  /** The app context sent by the front, plus the findings, validated together with the account's facts. */
+  private JSONObject buildAppContext(JSONObject body) throws JSONException {
+    String environment = SupportIntegrationClient.resolveEnvironment(request.getServerName());
+    JSONObject frontContext = body.optJSONObject(SupportAppContext.FIELD_CONTEXT);
+    JSONObject merged = frontContext == null ? new JSONObject() : new JSONObject(frontContext.toString());
+    JSONArray findings = body.optJSONArray(FIELD_FINDINGS);
+    if (findings != null) {
+      merged.put(FIELD_FINDINGS, findings);
+    }
+    return SupportAppContext.sanitizeWithAccount(merged,
+        SupportAppContext.resolveAccount(ctx.clientId, ctx.roleId, environment,
+            body.optString(SupportConversationsServlet.FIELD_LOCALE, null)));
+  }
+
+  /** Links the case to the ticket unless the early link (on creation) already did; commits nothing. */
+  private SupportConversation completeLink(SupportConversation current, boolean linkedEarly,
+      SupportJiraEscalation.Result result, String chatId, String reason) {
+    if (linkedEarly) {
+      // Already linked and committed; only what the escalation learned afterwards is left.
+      if (result.reporterAccountId != null) {
+        current.setJiraReporterAccountId(result.reporterAccountId);
+        store.saveConversation(current);
+      }
+      return current;
+    }
+    // An existing ticket was reused: this is the only link.
+    return linkCaseToTicket(current, chatId, reason, result.ticketKey, result.reporterAccountId, new Date());
+  }
+
+  /**
+   * Keeps the files the user attached in Etendo, as standard attachments of the case's record in the
+   * internal support panel ({@link SupportAttachmentStore}). Only called with the native support flag
+   * on. Never throws; the caller commits.
+   *
+   * @param conv the case
+   * @param ctx the authenticated identity (its organization is the fallback)
+   * @param files the files to keep
+   * @return how many files were stored
+   */
+  static int storeFilesInEtendo(SupportConversation conv, SupportConversationsServlet.AuthContext ctx,
+      List<SupportJiraAttachments.FileToUpload> files) {
+    if (files.isEmpty() || conv == null) {
+      return 0;
+    }
+    try {
+      String orgId = conv.getOrganization() != null && conv.getOrganization().getId() != null
+          ? conv.getOrganization().getId() : ctx.orgId;
+      return SupportAttachmentStore.store(conv.getId(), orgId, files);
+    } catch (RuntimeException e) {
+      log.warn("Attachments of case {} NOT stored in Etendo: {}", conv.getId(), e.toString());
+      return 0;
+    }
+  }
+
+  /**
+   * Links the case to its ticket and puts it under human takeover (creating the case when the chat has
+   * none, reopening it when closed), and saves it. Safe to run twice.
+   *
+   * @return the case (the new one when it had to be created)
+   */
+  private SupportConversation linkCaseToTicket(SupportConversation existing, String chatId,
+      String reason, String ticketKey, String reporterAccountId, Date now) {
+    SupportConversation conv = existing;
+    if (conv == null) {
+      conv = newEscalationConversation(chatId, reason, now);
+    } else if (SupportConversationsServlet.STATUS_CLOSED.equals(conv.getStatus())) {
+      SupportConversationSupport.applyReopenState(conv, now, true);
+    }
+    conv.setJiraTicketKey(ticketKey);
+    if (reporterAccountId != null) {
+      conv.setJiraReporterAccountId(reporterAccountId);
+    }
+    conv.setHumanTakeover(true);
+    conv.setLastMessage(reason.length() > 120 ? reason.substring(0, 120) + "…" : reason);
+    conv.setLastActivity(now);
+    store.saveConversation(conv);
+    return conv;
+  }
+
+  private static boolean isEscalatedToPerson(SupportConversation conv) {
+    return conv != null && conv.getJiraTicketKey() != null && !conv.getJiraTicketKey().isEmpty()
+        && Boolean.TRUE.equals(conv.isHumanTakeover())
+        && SupportConversationsServlet.STATUS_OPEN.equals(conv.getStatus());
+  }
+
+  private static JSONObject escalationResult(String ticket, boolean already) throws JSONException {
+    return new JSONObject().put(FIELD_TICKET, ticket).put(FIELD_ALREADY_ESCALATED, already);
+  }
+
+  /** What to ask Jira for: reuse the case's open ticket, or create one (linked to the previous, if any). */
+  private static SupportJiraEscalation.Request buildEscalationRequest(SupportConversation conv, String chatId,
+      SupportConversationsServlet.AuthContext ctx, String reason, String kind, String userEmail,
+      JSONObject appContext) throws JSONException {
+    SupportJiraEscalation.Request req = new SupportJiraEscalation.Request();
+    req.reporterEmail = userEmail;
+    req.reason = reason;
+    req.kind = kind;
+    JSONArray findings = appContext.optJSONArray(FIELD_FINDINGS);
+    for (int i = 0; findings != null && i < findings.length(); i++) {
+      req.findings.add(findings.optString(i));
+    }
+    String key = conv == null ? null : conv.getJiraTicketKey();
+    boolean hasKey = key != null && !key.isEmpty();
+    boolean closed = conv != null && SupportConversationsServlet.STATUS_CLOSED.equals(conv.getStatus());
+    if (hasKey && !closed) {
+      req.existingKey = key;
+    } else if (hasKey) {
+      req.previousKey = key;
+    } else if (conv != null && conv.getPreviousJiraTicketKey() != null
+        && !conv.getPreviousJiraTicketKey().isEmpty()) {
+      req.previousKey = conv.getPreviousJiraTicketKey();
+    }
+    if (req.existingKey == null) {
+      // The conversation goes only with a NEW ticket: an existing one already has its own thread.
+      req.transcript = new ArrayList<>(SupportCopilotTranscript.read(chatId, ctx.userId));
+    }
+    req.internalNote = SupportJiraEscalation.buildInternalNote(reason, appContext,
+        SupportJiraEscalation.Settings.fromRuntime().datadogUrl);
+    return req;
+  }
+
+  /** The support case of a Copilot chat, created like a new conversation is, without the ADK. */
+  private SupportConversation newEscalationConversation(String chatId, String reason, Date now) {
+    SupportConversation conv = store.newConversation();
+    conv.setNewOBObject(true);
+    conv.setId(chatId);
+    conv.setClient(store.findClient(ctx.clientId));
+    conv.setOrganization(store.findOrganization(ctx.orgId));
+    conv.setUser(store.findUser(ctx.userId));
+    conv.setSubject(reason.length() > 60 ? reason.substring(0, 60) + "…" : reason);
+    conv.setStatus(SupportConversationsServlet.STATUS_OPEN);
+    conv.setLastActivity(now);
+    return conv;
+  }
+}

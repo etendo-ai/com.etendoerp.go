@@ -19,6 +19,8 @@ package com.etendoerp.go.schemaforge;
 
 import java.util.Map;
 
+import org.codehaus.jettison.json.JSONObject;
+
 /**
  * Customization of sales-invoice/lines (ETP-5528): everything {@link InvoiceLineHandler} does, plus
  * the discounted price and the amounts of a written line — {@code lineNetAmount} and
@@ -75,12 +77,19 @@ public class SalesInvoiceLineHandler extends InvoiceLineHandler {
     SalesRectificativeLineLinkSupport.dropOrderLineOnRectificativeCopy(context, sourceInvoiceLineId);
     // Before the amounts: a line sent without a price takes the price list's (ETP-5881).
     InvoiceLineAmountSupport.setPriceFromPriceListOnCreate(context);
+    InvoiceLineAmountSupport.setPriceFromPriceListOnProductChange(context);
     response = InvoiceLineAmountSupport.deriveAmountsOnWrite(context);
     if (response != null) {
       return response;
     }
     SalesInvoiceShipmentLineResolver.bindPendingShipmentLineOnCreate(context, sourceInvoiceLineId);
     return SalesRectificativeLineLinkSupport.linkOnCreate(context, sourceInvoiceLineId);
+  }
+
+  /** Keeps the tax base equal to the final net on REST and batch writes (ETP-6481). */
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    InvoiceLineAmountSupport.taxableAmountFollowsNet(body);
   }
 
   /**

@@ -134,7 +134,6 @@ public class McpServletTest {
 
   @After
   public void tearDown() {
-    System.clearProperty(KILL_SWITCH_PROPERTY);
     System.clearProperty(PublicUrlResolver.MCP_PUBLIC_URL_PROPERTY);
     System.clearProperty(PublicUrlResolver.OAUTH2_PUBLIC_URL_PROPERTY);
     System.clearProperty(ENFORCEMENT_OFF_PROPERTY);
@@ -1016,6 +1015,8 @@ public class McpServletTest {
         McpProtocolVersion.LATEST, result.getString("protocolVersion"));
     assertTrue(result.has("capabilities"));
     assertTrue(result.has("serverInfo"));
+    assertEquals("ETP-6421: the handshake tells the client which Etendo this is",
+        McpHowToTool.INSTRUCTIONS, result.getString("instructions"));
 
     JSONObject serverInfo = result.getJSONObject("serverInfo");
     assertEquals("etendo-mcp", serverInfo.getString("name"));
@@ -1155,9 +1156,6 @@ public class McpServletTest {
   // ── Dual era (ETP-5640) ─────────────────────────────────────────────────
 
   private static final String MODERN = McpProtocolVersion.MODERN_LATEST;
-  private static final String KILL_SWITCH_PROPERTY =
-      "etendo.go.flags."
-          + com.etendoerp.go.featureflags.GoFeatureFlags.FLAG_MCP_MODERN_ERA_DISABLED;
 
   private static JSONObject modernMeta(String version) throws Exception {
     return new JSONObject()
@@ -1234,10 +1232,19 @@ public class McpServletTest {
   }
 
   @Test
+  public void authIdentityKeepsItsLanguageWhenTheClientIsResolved() {
+    McpServlet.AuthIdentity identity = new McpServlet.AuthIdentity("u", "r", "0", "o", "s")
+        .withLanguage("en_US");
+    assertEquals("en_US", identity.language);
+    assertEquals("en_US", identity.withClientId("c1").language);
+  }
+
+  @Test
   public void modernToolsListIsServedWithoutInitialize() throws Exception {
     try (MockedStatic<McpSessionManager> sessionMock = mockStatic(McpSessionManager.class)) {
       sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
           anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
           .thenReturn(new JSONObject().put("tools", new JSONArray()));
 
@@ -1255,6 +1262,72 @@ public class McpServletTest {
     }
   }
 
+  /** Posts a legacy-era {@code method} with the given Accept-Language and verifies the language
+   *  that reached {@code executeInContext}. */
+  private void postWithAcceptLanguage(String method, JSONObject params, String header,
+      String expectedLanguage) throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    when(request.getHeader("Accept-Language")).thenReturn(header);
+    JSONObject body = new JSONObject().put("jsonrpc", "2.0").put("id", 7).put("method", method);
+    if (params != null) {
+      body.put("params", params);
+    }
+    setRequestBody(body.toString());
+    try (MockedStatic<McpSessionManager> sessionMock = mockStatic(McpSessionManager.class)) {
+      sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
+          anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
+          org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
+          .thenReturn(new JSONObject().put("tools", new JSONArray()));
+
+      servlet.doPost(request, response);
+
+      sessionMock.verify(() -> McpSessionManager.executeInContext(eq("user1"), eq("role1"),
+          eq("client1"), eq("org1"), org.mockito.ArgumentMatchers.isNull(),
+          expectedLanguage == null ? org.mockito.ArgumentMatchers.isNull()
+              : eq(expectedLanguage),
+          org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()));
+    }
+  }
+
+  @Test
+  public void toolsListPassesTheNormalizedAcceptLanguage() throws Exception {
+    postWithAcceptLanguage("tools/list", null, "en-US,en;q=0.9", "en_US");
+  }
+
+  @Test
+  public void toolsListWithoutAcceptLanguagePassesNull() throws Exception {
+    postWithAcceptLanguage("tools/list", null, null, null);
+  }
+
+  @Test
+  public void toolsCallPassesTheNormalizedAcceptLanguage() throws Exception {
+    postWithAcceptLanguage("tools/call", new JSONObject().put("name", "etendo_unknown"),
+        "en-US,en;q=0.9", "en_US");
+  }
+
+  @Test
+  public void toolsCallWithoutAcceptLanguagePassesNull() throws Exception {
+    postWithAcceptLanguage("tools/call", new JSONObject().put("name", "etendo_unknown"),
+        null, null);
+  }
+
+  @Test
+  public void resourcesListPassesTheNormalizedAcceptLanguage() throws Exception {
+    postWithAcceptLanguage("resources/list", null, "en-US,en;q=0.9", "en_US");
+  }
+
+  @Test
+  public void resourcesReadPassesTheNormalizedAcceptLanguage() throws Exception {
+    postWithAcceptLanguage("resources/read", new JSONObject().put("uri", "etendo://x"),
+        "en-US,en;q=0.9", "en_US");
+  }
+
+  @Test
+  public void bareAcceptLanguagePassesNull() throws Exception {
+    postWithAcceptLanguage("tools/list", null, "en", null);
+  }
+
   @Test
   public void legacyToolsListIsNotDecorated() throws Exception {
     setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
@@ -1263,6 +1336,7 @@ public class McpServletTest {
     try (MockedStatic<McpSessionManager> sessionMock = mockStatic(McpSessionManager.class)) {
       sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
           anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
           .thenReturn(new JSONObject().put("tools", new JSONArray()));
 
@@ -1288,8 +1362,9 @@ public class McpServletTest {
                      "Access denied to spec 'secret'")))) {
       sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
           anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
-          .thenAnswer(inv -> ((Callable<?>) inv.getArgument(5)).call());
+          .thenAnswer(inv -> ((Callable<?>) inv.getArgument(6)).call());
 
       try (LogCapture logs = LogCapture.of(McpServlet.class)) {
         servlet.doPost(request, response);
@@ -1327,8 +1402,9 @@ public class McpServletTest {
                      java.util.List.of("header"))))) {
       sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
           anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
-          .thenAnswer(inv -> ((Callable<?>) inv.getArgument(5)).call());
+          .thenAnswer(inv -> ((Callable<?>) inv.getArgument(6)).call());
 
       try (LogCapture logs = LogCapture.of(McpServlet.class)) {
         servlet.doPost(request, response);
@@ -1419,27 +1495,6 @@ public class McpServletTest {
         .getJSONObject(McpModernResults.META_SERVER_INFO).getString("title"));
   }
 
-  /** K1: with the kill switch on, a modern request is served exactly as before the modern era. */
-  @Test
-  public void killSwitchServesModernRequestsUnderTheLegacyEra() throws Exception {
-    System.setProperty(KILL_SWITCH_PROPERTY, "true");
-
-    JSONObject answer = postModern("ping", null, MODERN);
-
-    verify(response).setStatus(HttpServletResponse.SC_OK);
-    assertEquals(0, answer.getJSONObject("result").length());
-  }
-
-  @Test
-  public void killSwitchKeepsAnUnsupportedModernVersionServed() throws Exception {
-    System.setProperty(KILL_SWITCH_PROPERTY, "true");
-
-    JSONObject answer = postModern("ping", null, "2027-01-01");
-
-    verify(response).setStatus(HttpServletResponse.SC_OK);
-    assertTrue(answer.has("result"));
-  }
-
   // ── server/discover and the compatibility matrix (ETP-5640) ─────────────
 
   @Test
@@ -1461,7 +1516,8 @@ public class McpServletTest {
     assertTrue(serverInfo.has("icons"));
     assertEquals(McpModernResults.DISCOVER_TTL_MS, result.getLong("ttlMs"));
     assertEquals("public", result.getString("cacheScope"));
-    assertFalse("no instructions, as initialize", result.has("instructions"));
+    assertEquals("same instructions as initialize", McpHowToTool.INSTRUCTIONS,
+        result.getString("instructions"));
     verify(response, never()).setHeader(eq(McpUsageTelemetry.HEADER_SESSION_ID), anyString());
   }
 
@@ -1477,6 +1533,7 @@ public class McpServletTest {
         discover.getJSONObject("capabilities").toString());
     assertEquals(init.getJSONObject("serverInfo").toString(), discover.getJSONObject("_meta")
         .getJSONObject(McpModernResults.META_SERVER_INFO).toString());
+    assertEquals(init.getString("instructions"), discover.getString("instructions"));
   }
 
   /**
@@ -1501,42 +1558,6 @@ public class McpServletTest {
     verify(response).setStatus(HttpServletResponse.SC_OK);
     assertTrue(new JSONObject(getResponseBody()).getJSONObject("result")
         .has("supportedVersions"));
-  }
-
-  /** K1: with the kill switch on, the probe gets exactly today's answer, so clients fall back. */
-  @Test
-  public void killSwitchAnswersDiscoverAsBefore() throws Exception {
-    System.setProperty(KILL_SWITCH_PROPERTY, "true");
-
-    try (LogCapture logs = LogCapture.of(McpServlet.class)) {
-      JSONObject answer = postModern(McpRequestEra.SERVER_DISCOVER, null, MODERN);
-
-      verify(response).setStatus(HttpServletResponse.SC_OK);
-      assertEquals(-32601, answer.getJSONObject("error").getInt("code"));
-      assertTrue(logs.messages(Level.ERROR).isEmpty());
-      assertTrue(logs.messages(Level.WARN).get(0).contains("'server/discover'"));
-    }
-  }
-
-  /**
-   * K1: with the kill switch on, the probe derives no modern session — an m- key that nothing
-   * uses afterwards would pollute the rollout evidence exactly when the era is rolled back — but
-   * the WARN still names the client from its _meta.
-   */
-  @Test
-  public void killSwitchProbeOpensNoModernSessionButNamesTheClient() throws Exception {
-    System.setProperty(KILL_SWITCH_PROPERTY, "true");
-
-    try (LogCapture servletLogs = LogCapture.of(McpServlet.class);
-        LogCapture telemetryLogs = LogCapture.of(McpUsageTelemetry.class)) {
-      postModern(McpRequestEra.SERVER_DISCOVER, null, MODERN);
-
-      assertTrue(telemetryLogs.messages(Level.INFO).toString(), telemetryLogs
-          .messages(Level.INFO).stream().noneMatch(line -> line.contains("modern session")));
-      String warn = servletLogs.messages(Level.WARN).get(0);
-      assertTrue(warn, warn.contains("client=claude-code"));
-      assertTrue(warn, warn.contains("session=none"));
-    }
   }
 
   /** Matrix — legacy client: initialize mints a session and the answer carries no modern field. */
@@ -1675,6 +1696,7 @@ public class McpServletTest {
       sessionMock.when(() -> McpSessionManager.executeInContext(
           eq("user1"), eq("role1"), eq("client1"), eq("org1"),
           org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
           .thenReturn(new JSONObject().put("tools", new org.codehaus.jettison.json.JSONArray()));
 
@@ -1683,6 +1705,7 @@ public class McpServletTest {
       sessionMock.verify(() -> McpSessionManager.executeInContext(
           eq("user1"), eq("role1"), eq("client1"), eq("org1"),
           org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()));
     }
   }
@@ -1750,7 +1773,7 @@ public class McpServletTest {
    * A client asking for a method we do not offer is not a server failure: no ERROR, no stack
    * trace, one WARN naming the method and the client, whose name comes from {@code params._meta}
    * when the client never ran {@code initialize}. (This used to be the {@code server/discover}
-   * probe; since ETP-5640 that is answered — see {@code killSwitchAnswersDiscoverAsBefore}.)
+   * probe; since ETP-5640 that is answered.)
    */
   @Test
   public void unknownMethodLogsOneWarnWithClientFromMetaAndNoError() throws Exception {
@@ -2205,6 +2228,43 @@ public class McpServletTest {
     assertNull("bound only for the request", McpUsageTelemetry.currentClient());
   }
 
+  // ── Copilot conversation key (ETP-6557) ─────────────────────────────────
+
+  /** The X-Etendo-Conversation header lands, trimmed, in the row; nothing leaks to the thread. */
+  @Test
+  public void toolsCallRowCarriesTheValidatedConversationKey() throws Exception {
+    when(request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)).thenReturn("  conv_123-AB ");
+
+    McpUsageRow row = recordedRowForToolsCall("client1", "org1", "org1", "client1", false);
+
+    assertEquals("conv_123-AB", row.conversationKey());
+    assertNull("bound only for the request", McpUsageTelemetry.currentConversationKey());
+    assertEquals("the write caller is restored", com.etendoerp.go.schemaforge.NeoWriteChannel
+        .Caller.NONE, com.etendoerp.go.schemaforge.NeoWriteChannel.currentCaller());
+  }
+
+  /** A malformed header is dropped, never stored; no header stores nothing. */
+  @Test
+  public void toolsCallRowDropsAMalformedConversationKey() throws Exception {
+    when(request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)).thenReturn("not allowed!");
+
+    assertNull(recordedRowForToolsCall("client1", "org1", "org1", "client1", false)
+        .conversationKey());
+  }
+
+  @Test
+  public void conversationKeyAcceptsOnlyTheAgreedShape() {
+    assertEquals("abc-DEF_09", McpUsageTelemetry.conversationKeyFrom(" abc-DEF_09 "));
+    assertEquals("a".repeat(60), McpUsageTelemetry.conversationKeyFrom("a".repeat(60)));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a".repeat(61)));
+    assertNull(McpUsageTelemetry.conversationKeyFrom(null));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("   "));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a b"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a/b"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a\nb"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("ñ"));
+  }
+
   @Test
   public void consecutiveModernCallsOfOneClientShareTheirSession() throws Exception {
     String first = recordedModernRow("claude-code-qa-2").sessionKey();
@@ -2212,20 +2272,6 @@ public class McpServletTest {
     String second = recordedModernRow("claude-code-qa-2").sessionKey();
 
     assertEquals(first, second);
-  }
-
-  /**
-   * With the kill switch on, the protocol is legacy: the row keeps the _meta client name, but no
-   * m- session is derived — the request carries no Mcp-Session-Id, so it has none.
-   */
-  @Test
-  public void killSwitchKeepsTheModernClientNameOnTheRow() throws Exception {
-    System.setProperty(KILL_SWITCH_PROPERTY, "true");
-
-    McpUsageRow row = recordedModernRow("claude-code-qa-3");
-
-    assertEquals("claude-code-qa-3", row.clientName());
-    assertNull(row.sessionKey());
   }
 
   @Test
@@ -2312,6 +2358,7 @@ public class McpServletTest {
     try (MockedStatic<McpSessionManager> sessionMock = mockStatic(McpSessionManager.class)) {
       sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
           anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
           .thenThrow(new org.openbravo.base.exception.OBSecurityException("Write access denied"));
 
@@ -2336,6 +2383,7 @@ public class McpServletTest {
     try (MockedStatic<McpSessionManager> sessionMock = mockStatic(McpSessionManager.class)) {
       sessionMock.when(() -> McpSessionManager.executeInContext(anyString(), anyString(),
           anyString(), anyString(), org.mockito.ArgumentMatchers.isNull(),
+          org.mockito.ArgumentMatchers.any(),
           org.mockito.ArgumentMatchers.<Callable<JSONObject>>any()))
           .thenThrow(new IllegalStateException("db down"));
 

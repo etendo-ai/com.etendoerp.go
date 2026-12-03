@@ -56,16 +56,25 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *   <li><b>Flag.</b> With {@code sepa-remittances} off every request (CRUD, defaults, selectors,
  *       callouts) answers 403 {@code feature_disabled}.</li>
  *   <li><b>Remittance account</b> ({@link #accountRefusal}): a Bank account
- *       ({@value #MSG_ACCOUNT_NOT_BANK}) with a valid IBAN for its country
+ *       ({@value #MSG_ACCOUNT_NOT_BANK}) in euros ({@value #MSG_ACCOUNT_NOT_EUR}, ETP-6247,
+ *       {@link RemittanceSepaProvisioning#isEurAccount}) with a valid IBAN for its country
  *       ({@value #MSG_ACCOUNT_IBAN_REQUIRED}, the same pair check as the account form,
  *       {@link FinancialAccountCountrySupport#validateIbanCountryPair}) that has the remittance
  *       payment methods linked ({@value #MSG_ACCOUNT_NOT_ALLOWED}). A Bank account gets those links
  *       when it is created with the {@code sepa-remittances} flag on
- *       ({@link FinancialAccountRemittanceSupport}); an older one has none (no backfill), and would
- *       only fail later, at «Procesar», in Classic's {@code checkPMSetup}, so it is neither offered
- *       nor accepted.</li>
- *   <li><b>Defaults</b> never prefill an account that is not a remittance account, an account
- *       without a valid IBAN included ({@link #afterHandle}).</li>
+ *       ({@link FinancialAccountRemittanceSupport}). An older one, created before the flag or with
+ *       it off (a <i>never-linked</i> Bank account, CP-16 of ETP-6148), is offered by both
+ *       selectors (pure reads) and gets the methods on the first header write that names it
+ *       ({@link #provisionIfNeverLinked}, before any entity of the write is loaded); if that fails
+ *       the write answers {@value #MSG_ACCOUNT_NOT_ALLOWED}. Flag-gated (the whole header is).
+ *       EUR only: an account in another currency is never offered, never provisioned, and refused
+ *       with {@value #MSG_ACCOUNT_NOT_EUR} by every write that sets the account or type, by
+ *       {@code prepareRemittanceAccount} / {@code sepaFileData}, and by {@code process} /
+ *       {@code confirm}. An account whose links were
+ *       deactivated when it left Bank is not re-provisioned.</li>
+ *   <li><b>Defaults</b> (ETP-6516) prefill no account, no type and no name: the user picks the
+ *       account and the type, and the name is only suggested as a placeholder
+ *       ({@code name$_placeholder}); a name left empty is filled on create ({@link #afterHandle}).</li>
  *   <li><b>Writes.</b> The account must be a remittance account (above, 422) and the type must be a
  *       provisioned remittance type whose payment method is actively linked to that account
  *       ({@code ETGO_RemittanceTypeNotAvailable}); a processed remittance cannot be
@@ -75,10 +84,11 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       generic create.</li>
  *   <li><b>Selectors</b>, served here rather than through a {@code SelectorContextPolicy}, which
  *       would leak into every financial-account selector of the instance: {@code financialAccount}
- *       offers the Bank accounts with the remittance payment methods, with or without a valid
- *       IBAN, each item marked {@code ibanValid} / {@code iban} ({@link #eligibilityRefusal});
+ *       offers the Bank accounts in euros with the remittance payment methods, with or without a
+ *       valid IBAN, each item marked {@code ibanValid} / {@code iban} ({@link #eligibilityRefusal});
  *       {@code remittanceType} only the provisioned types linked to the account the form already holds (request parameter
- *       {@value #PARAM_ACCOUNT}, the field's {@code dependsOn.filterKey}). No account, no types.</li>
+ *       {@value #PARAM_ACCOUNT}, the field's {@code dependsOn.filterKey}). No account, or an
+ *       account not in euros, no types.</li>
  *   <li><b>Callouts</b> are answered here and never reach Classic's. The header's only callout,
  *       {@code REM_RemittanceType_FinAccount} on the type, rebuilds the account combo from the
  *       type (the reverse of this window's order, where the type depends on the account) and sets
@@ -88,10 +98,10 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       cascade from touching the account for the same reason. The one answer given is the
  *       <b>name suggestion</b> ({@link RemittanceNameSuggestion}): a change of {@code dueDate} or
  *       {@code remittanceType} on a NEW remittance answers
- *       {@code updates.name = {value, suggested: true}} — «Cobros noviembre 2026» — unless the
- *       form's name is a name the user typed. {@code suggested} tells the SPA to apply it only to a
- *       name field the user never edited; an existing remittance (the form carries an {@code id})
- *       never gets one. Every other callout is answered empty.</li>
+ *       {@code updates["name$_placeholder"] = {value}} — «Cobros noviembre 2026» — a PLACEHOLDER
+ *       the SPA shows in the empty name field and never saves (ETP-6516; the name value is never
+ *       touched, so a typed name is never overwritten); an existing remittance (the form carries
+ *       an {@code id}) never gets one. Every other callout is answered empty.</li>
  *   <li><b>«Datos para el fichero SEPA»</b>: declared read action {@code sepaFileData}
  *       ({@link RemittanceSepaFileData}, {@link RemittanceSepaFileDataAction}) — the account's IBAN and the
  *       computed creditor identifier, for a saved or a new remittance. The IBAN the user types
@@ -99,17 +109,24 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       here.</li>
  *   <li><b>«Seleccionar desde factura»</b>: declared actions {@code availableDueItems} and
  *       {@code selectDueItems}, {@code syncDueItems} ({@link RemittanceDueItems}); 422 on a
- *       processed remittance.</li>
+ *       processed remittance. <b>«Actualizar línea»</b> (ETP-6516): {@code refreshLine}
+ *       ({@link RemittanceLineRefresh}) re-links a line whose detail received a payment to the
+ *       free part of its due.</li>
  *   <li><b>«Procesar»</b>: declared action {@code process} ({@link RemittanceProcessAction}),
  *       Classic's {@code REMRemittanceProcess}; 422 when already processed, without lines, or
  *       refused by REM. <b>«Reactivar»</b>: {@code reactivate}, the same process with action
  *       {@code R}; 422 when not processed, collected/paid/voided, or refused by REM.</li>
  *   <li><b>«Confirmar», «Enviada al banco», «Cobrada»</b> (ETP-6247): {@code confirm} processes the
  *       remittance WITHOUT the automatic settlement (payments Remitted, invoices unpaid, status
- *       {@code PR}) and stores its SEPA file; {@code markSent} ({@code PR -> SB}, informational) and
+ *       {@code PR}) and stores its SEPA file; {@code markSent} ({@code PR -> SB},
+ *       informational), its undo {@code markPendingSend} ({@code SB -> PR}) and
  *       {@code markCollected} (settles every payment on the due date, {@code CT}/{@code PT}) are
  *       {@link RemittanceStatusAction}. A remittance created through GO keeps
  *       {@code EM_Etar_Automaticprocess = N} until collected.</li>
+ *   <li><b>«Preparar cuenta»</b> (CP-16 of ETP-6148): declared write action
+ *       {@code prepareRemittanceAccount} ({@link RemittanceAccountPreparation}) sets up a
+ *       never-linked Bank account before the remittance is saved, so the type selector has types
+ *       to offer.</li>
  *   <li><b>Due date</b>: a new or changed {@code dueDate} earlier than today (server calendar day,
  *       JVM default time zone) is refused with 422 {@value #MSG_DUE_DATE_PAST}; an unchanged past
  *       date of an existing remittance is accepted ({@link RemittanceHeaderWrites}).</li>
@@ -118,7 +135,8 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  *       sends always wins; updates are never touched.</li>
  * </ul>
  *
- * <p>The handler keeps the hooks and the seams; the work is split by responsibility into
+ * <p>The handler keeps the hooks and the DAL seams; the account rules and their seams live in its
+ * base class {@link RemittanceAccountRules}, and the work is split by responsibility into
  * {@link RemittanceHeaderWrites} (writes), {@link RemittanceHeaderSelectors} (selectors),
  * {@link RemittanceNameCallout} (callouts and the suggested name),
  * {@link RemittanceSepaFileDataAction} ({@code sepaFileData}), {@link RemittanceHeaderActions}
@@ -127,7 +145,7 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * handler's package-private seams, so a test stubs them on the handler as before.
  */
 @NeoExtension(spec = "remittance", entity = "remittance")
-public class RemittanceHeaderHandler implements NeoHandler {
+public class RemittanceHeaderHandler extends RemittanceAccountRules implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(RemittanceHeaderHandler.class);
 
@@ -136,9 +154,8 @@ public class RemittanceHeaderHandler implements NeoHandler {
   static final String FIELD_NAME = "name";
   /** ETP-6247: the remittance's own IBAN ({@code REM_REMITTANCE.IBAN}, DAL {@code iBAN}). */
   static final String FIELD_IBAN = RemittanceIban.PROPERTY;
-  /** ETP-6247: the direct debit scheme and financed flag of a collection remittance. */
+  /** ETP-6247: the direct debit scheme of a collection remittance. */
   static final String FIELD_SCHEME = RemittanceSepaOptions.PROPERTY_SCHEME;
-  static final String FIELD_FINANCED = RemittanceSepaOptions.PROPERTY_FINANCED;
   /** ETP-6247: the remittance's own SEPA creditor identifier (DAL {@code creditorIdentifier}). */
   static final String FIELD_CREDITOR_ID = RemittanceCreditorId.REMITTANCE_PROPERTY;
   static final String MSG_SCHEME_INVALID = "ETGO_RemittanceSchemeInvalid";
@@ -156,8 +173,19 @@ public class RemittanceHeaderHandler implements NeoHandler {
 
   /** A Bank account with a valid IBAN but without the remittance payment methods. */
   static final String MSG_ACCOUNT_NOT_ALLOWED = "ETGO_RemittanceAccountNotAllowed";
-  static final String MSG_ACCOUNT_NOT_BANK = "ETGO_RemittanceAccountNotBank";
+  /**
+   * ETP-6516: a create without the account / without the type (422). Catalog-only
+   * ({@code neo_hints}), no {@code AD_MESSAGE} row.
+   */
+  static final String MSG_ACCOUNT_REQUIRED = "ETGO_RemittanceAccountRequired";
+  static final String MSG_TYPE_REQUIRED = "ETGO_RemittanceTypeRequired";
+  static final String MSG_ACCOUNT_NOT_BANK ="ETGO_RemittanceAccountNotBank";
   static final String MSG_ACCOUNT_IBAN_REQUIRED = "ETGO_RemittanceAccountIbanRequired";
+  /**
+   * ETP-6247: the account is not in euros, the only currency of a SEPA remittance account.
+   * Catalog-only ({@code neo_hints}), no {@code AD_MESSAGE} row.
+   */
+  static final String MSG_ACCOUNT_NOT_EUR = "ETGO_RemittanceAccountNotEur";
   /** {@code FIN_FINANCIAL_ACCOUNT.TYPE} of a bank account. */
   static final String TYPE_BANK = "B";
   static final String MSG_TYPE_NOT_AVAILABLE = "ETGO_RemittanceTypeNotAvailable";
@@ -205,10 +233,11 @@ public class RemittanceHeaderHandler implements NeoHandler {
   }
 
   /**
-   * DEFAULTS: never prefill an account that is not a remittance account. The account column has no
-   * AD default, so the generic resolver falls back to the first account it finds, which the
-   * account selector would not even offer; the default is dropped then, and the type with it,
-   * since the type depends on the account.
+   * DEFAULTS (ETP-6516): a new remittance starts with no account, no type and no name. The
+   * account and type columns have no AD default, so the generic resolver falls back to the first
+   * combo option it finds (Classic parity); this window drops both, and the type depends on the
+   * account anyway. A default name that is blank or has the shape of a suggestion is dropped too;
+   * its suggestion travels as {@code name$_placeholder} instead ({@link RemittanceNameCallout}).
    *
    * <p>CRUD (ETP-6247): nothing. A remittance created through GO keeps
    * {@code EM_Etar_Automaticprocess = N}: it is processed without the automatic settlement and
@@ -223,27 +252,50 @@ public class RemittanceHeaderHandler implements NeoHandler {
     JSONObject defaults = previous != null && previous.getBody() != null
         ? previous.getBody().optJSONObject("defaults")
         : null;
-    if (defaults == null || !defaults.has(FIELD_ACCOUNT)) {
+    if (defaults == null) {
       return null;
     }
     OBContext.setAdminMode(true);
     try {
-      String accountId = idOf(defaults.opt(FIELD_ACCOUNT));
-      FIN_FinancialAccount account = accountId != null ? loadAccount(accountId) : null;
-      if (accountId != null && account != null && eligibilityRefusal(account) == null) {
-        return null;
-      }
+      boolean changed = false;
+      // ETP-6516: a new remittance starts with NO account and NO type, whichever account the
+      // generic first-option fallback found, so the user chooses them (the type follows the
+      // account). The generic fallback itself is unchanged; this window overrides its answer.
       for (String key : List.of(FIELD_ACCOUNT, FIELD_TYPE)) {
-        defaults.remove(key);
-        defaults.remove(key + "$_identifier");
+        changed |= defaults.remove(key) != null;
+        changed |= defaults.remove(key + "$_identifier") != null;
       }
-      return NeoResponse.ok(previous.getBody());
-    } catch (RuntimeException e) {
-      log.warn("remittance defaults: could not check the default account: {}", e.getMessage());
+      changed |= dropSuggestedNameDefault(defaults);
+      String placeholder = RemittanceNameCallout.placeholderForDefaults(this,
+          RemittanceNameCallout.stringOf(defaults.opt(FIELD_DUE_DATE)));
+      if (placeholder != null) {
+        defaults.put(RemittanceNameCallout.NAME_PLACEHOLDER_KEY, placeholder);
+        changed = true;
+      }
+      return changed ? NeoResponse.ok(previous.getBody()) : null;
+    } catch (RuntimeException | JSONException e) {
+      log.warn("remittance defaults: could not adjust the defaults: {}", e.getMessage());
       return null;
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * ETP-6516: the name starts EMPTY (its suggestion is the placeholder). A default name that is
+   * blank or has the shape of a suggestion is dropped; any other default is left alone.
+   */
+  private static boolean dropSuggestedNameDefault(JSONObject defaults) {
+    Object name = defaults.opt(FIELD_NAME);
+    if (name == null) {
+      return false;
+    }
+    String text = RemittanceNameCallout.stringOf(name);
+    if (StringUtils.isNotBlank(text) && !RemittanceNameSuggestion.isSuggestion(text)) {
+      return false;
+    }
+    defaults.remove(FIELD_NAME);
+    return true;
   }
 
   /**
@@ -275,11 +327,13 @@ public class RemittanceHeaderHandler implements NeoHandler {
   public Map<String, NeoActionContract> actionContracts() {
     Map<String, NeoActionContract> contracts = new LinkedHashMap<>();
     RemittanceDueItems.addContracts(contracts);
+    RemittanceLineRefresh.addContract(contracts);
     RemittanceProcessAction.addContract(contracts);
     RemittanceSepaFileData.addContract(contracts);
     RemittanceFileAction.addContracts(contracts);
     RemittanceStatusAction.addContracts(contracts);
     RemittanceReturnAction.addContracts(contracts);
+    RemittanceAccountPreparation.addContract(contracts);
     return contracts;
   }
 
@@ -313,62 +367,14 @@ public class RemittanceHeaderHandler implements NeoHandler {
     return RemittanceDueItems.sync(remittance, params);
   }
 
+  /** Seam over {@link RemittanceLineRefresh#refresh}. */
+  NeoResponse refreshLine(Remittance remittance, JSONObject params) throws JSONException {
+    return RemittanceLineRefresh.refresh(remittance, params);
+  }
+
   @Override
   public Set<String> protectedCreateCalloutFields(NeoContext context) {
     return Set.of(FIELD_ACCOUNT);
-  }
-
-  /**
-   * Why {@code account} cannot hold a remittance, or {@code null} when it can: a Bank account
-   * ({@value #MSG_ACCOUNT_NOT_BANK}) with a valid IBAN for its country
-   * ({@value #MSG_ACCOUNT_IBAN_REQUIRED}) and the remittance payment methods linked
-   * ({@value #MSG_ACCOUNT_NOT_ALLOWED}). Checked in that order, cheapest first; the link check is
-   * the only query.
-   *
-   * @param account the financial account
-   * @return the {@code AD_MESSAGE} key of the refusal, or {@code null}
-   */
-  String accountRefusal(FIN_FinancialAccount account) {
-    return accountRefusal(account, false);
-  }
-
-  /**
-   * {@link #accountRefusal(FIN_FinancialAccount)}, skipping the IBAN rule when the remittance
-   * itself carries a valid IBAN (ETP-6247: its file uses its own, the account need not have one).
-   *
-   * @param account       the financial account
-   * @param remittanceHasIban whether the write gives the remittance a valid IBAN of its own
-   * @return the {@code AD_MESSAGE} key of the refusal, or {@code null}
-   */
-  String accountRefusal(FIN_FinancialAccount account, boolean remittanceHasIban) {
-    if (!TYPE_BANK.equals(account.getType())) {
-      return MSG_ACCOUNT_NOT_BANK;
-    }
-    if (!remittanceHasIban && !hasValidIban(account)) {
-      return MSG_ACCOUNT_IBAN_REQUIRED;
-    }
-    if (!hasRemittanceMethods(account)) {
-      return MSG_ACCOUNT_NOT_ALLOWED;
-    }
-    return null;
-  }
-
-  /**
-   * Why {@code account} cannot be chosen for a remittance at all, or {@code null} when it can: the
-   * account selector's rule, and the {@code sepaFileData} action's. A Bank account
-   * ({@value #MSG_ACCOUNT_NOT_BANK}) with the remittance payment methods linked
-   * ({@value #MSG_ACCOUNT_NOT_ALLOWED}); the IBAN is NOT required here, since the user can give the
-   * account one from the remittance header. Saving the remittance still needs it
-   * ({@link #accountRefusal}).
-   *
-   * @param account the financial account
-   * @return the {@code AD_MESSAGE} key of the refusal, or {@code null}
-   */
-  String eligibilityRefusal(FIN_FinancialAccount account) {
-    if (!TYPE_BANK.equals(account.getType())) {
-      return MSG_ACCOUNT_NOT_BANK;
-    }
-    return hasRemittanceMethods(account) ? null : MSG_ACCOUNT_NOT_ALLOWED;
   }
 
   /**
@@ -443,12 +449,14 @@ public class RemittanceHeaderHandler implements NeoHandler {
     return spec != null && NeoAccessHelper.hasWindowAccessForSpec(spec, "PUT");
   }
 
+  @Override
   FIN_FinancialAccount loadAccount(String id) {
     return TenantOwnership.loadOwned(FIN_FinancialAccount.class, id);
   }
 
-  boolean hasRemittanceMethods(FIN_FinancialAccount account) {
-    return RemittanceSepaProvisioning.hasRemittanceMethodLink(account);
+  /** Seam: rolls back a refused write, unless a batch owns the transaction (it rolls back all). */
+  void rollbackRefusedWrite() {
+    NeoErrorResponses.rollbackUnlessBatchOwned();
   }
 
   RemittanceType loadType(String id) {

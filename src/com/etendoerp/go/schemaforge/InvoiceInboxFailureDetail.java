@@ -57,6 +57,10 @@ final class InvoiceInboxFailureDetail {
   static final String TOTAL_MISMATCH = "total_mismatch";
   static final String STEP_FAILED = "step_failed";
   static final String SEARCH_KEY_EXISTS = "search_key_exists";
+  /** The chosen payment term does not generate the due date of the document (ETP-6360). */
+  static final String PAYMENT_TERM_MISMATCH = "payment_term_mismatch";
+  /** A step the server refused without any message: the step and the HTTP status are all there is. */
+  static final String STEP_REFUSED_STATUS = "step_refused_status";
   /** Text that arrives already built from outside: it cannot be an identifier. */
   static final String REFUSED = "refused";
 
@@ -65,6 +69,7 @@ final class InvoiceInboxFailureDetail {
   static final String STEP_HEADER = "header";
   static final String STEP_LINE = "line";
   static final String STEP_PRODUCT = "product";
+  static final String STEP_PAYMENT_TERM = "paymentTerm";
   static final String STEP_CREATION = "creation";
 
   static final String K_CODE = "code";
@@ -76,6 +81,7 @@ final class InvoiceInboxFailureDetail {
   static final String P_NAME = "name";
   static final String P_REASON = "reason";
   static final String P_MISSING = "missing";
+  static final String P_STATUS = "status";
   static final String P_MESSAGE = "message";
   static final String P_INVOICE = "invoice";
   static final String P_DOCUMENT = "document";
@@ -327,11 +333,16 @@ final class InvoiceInboxFailureDetail {
       case TOTAL_MISMATCH:
         return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_TOTAL_MISMATCH,
             P_INVOICE, string(params, P_INVOICE), P_DOCUMENT, string(params, P_DOCUMENT));
+      case PAYMENT_TERM_MISMATCH:
+        return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_PAYMENT_TERM_MISMATCH);
       case SEARCH_KEY_EXISTS:
         return stepText(params) + ": "
             + InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_SEARCH_KEY_EXISTS);
       case STEP_FAILED:
         return stepText(params) + ": " + string(params, P_REASON) + missingText(params);
+      case STEP_REFUSED_STATUS:
+        return "step " + string(params, P_STEP) + " was refused by the server (HTTP "
+            + string(params, P_STATUS) + ")";
       case REFUSED:
         return string(params, P_MESSAGE);
       default:
@@ -353,6 +364,8 @@ final class InvoiceInboxFailureDetail {
         return "line " + string(params, P_N);
       case STEP_PRODUCT:
         return "new product '" + string(params, P_NAME) + "'";
+      case STEP_PAYMENT_TERM:
+        return "new payment term";
       default:
         return STEP_CREATION;
     }

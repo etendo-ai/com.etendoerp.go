@@ -60,10 +60,12 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.currency.Currency;
+import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.FinAccPaymentMethod;
@@ -230,6 +232,138 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     }
   }
 
+  // ── ETP-6517: a bank account that is already linked is refused ─────────────
+
+  private static final String LINKED_FA_NAME = "Cuenta vieja";
+
+  /**
+   * link refuses a bank account that is already linked (same Salt Edge id, or same IBAN on another
+   * active account of the same organization): 400 naming the account that holds it, carrying the
+   * catalog key, and nothing is linked. The lookup excludes the account being linked and is scoped
+   * to ITS organization ({@code finAcc.getOrganization()}, matched by identity in the stub).
+   */
+  @Test
+  public void testLinkRefusesAnAlreadyLinkedBankAccountAndLinksNothing() throws Exception {
+    JSONObject body = linkBody();
+    FIN_FinancialAccount finAcc = mock(FIN_FinancialAccount.class);
+    Organization faOrg = mock(Organization.class);
+    when(finAcc.getId()).thenReturn(ACCOUNT_ID);
+    when(finAcc.getOrganization()).thenReturn(faOrg);
+    doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(new JSONArray().put(new JSONObject().put("id", SALT_EDGE_ACCOUNT_ID)));
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(
+          eq(SALT_EDGE_ACCOUNT_ID), any(), eq(ACCOUNT_ID), eq(faOrg))).thenReturn(LINKED_FA_NAME);
+
+      NeoResponse response = handler.handle(postContext(ACTION_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      assertTrue(errorMessageOf(response), errorMessageOf(response).contains(LINKED_FA_NAME));
+      assertEquals(FinancialAccountBankConnectionSupport.MSG_ACCOUNT_ALREADY_LINKED,
+          response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.linkAccountToFinancialAccount(any(), any(),
+          any(), any(), any()), never());
+    }
+  }
+
+  /** link fails CLOSED: when the already-linked lookup throws, nothing is linked (400, no link). */
+  @Test
+  public void testLinkFailsClosedWhenTheAlreadyLinkedLookupFails() throws Exception {
+    JSONObject body = linkBody();
+    FIN_FinancialAccount finAcc = mock(FIN_FinancialAccount.class);
+    when(finAcc.getId()).thenReturn(ACCOUNT_ID);
+    doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(new JSONArray().put(new JSONObject().put("id", SALT_EDGE_ACCOUNT_ID)));
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(any(), any(),
+          any(), any())).thenThrow(new OBException("lookup failed"));
+
+      NeoResponse response = handler.handle(postContext(ACTION_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      verify(handler).doRollbackAndClose();
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.linkAccountToFinancialAccount(any(), any(),
+          any(), any(), any()), never());
+    }
+  }
+
+  /**
+   * createAndLink refuses an already-linked bank account BEFORE creating the Financial Account, so
+   * a refusal leaves no orphan account behind. No account exists yet, so the lookup excludes none.
+   */
+  @Test
+  public void testCreateAndLinkRefusesAnAlreadyLinkedBankAccountWithoutCreatingAnAccount()
+      throws Exception {
+    JSONObject body = createAndLinkBody();
+    JSONArray nodes = new JSONArray().put(new JSONObject()
+        .put("id", SALT_EDGE_ACCOUNT_ID).put("name", "Ahorro").put("currency_code", "EUR"));
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<FinancialAccountSupport> support = mockStatic(FinancialAccountSupport.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(nodes);
+      // No account exists yet: scoped to the CURRENT organization, matched by identity.
+      Organization currentOrg = OBContext.getOBContext().getCurrentOrganization();
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(
+          eq(SALT_EDGE_ACCOUNT_ID), any(), isNull(), eq(currentOrg))).thenReturn(LINKED_FA_NAME);
+
+      NeoResponse response = handler.handle(postContext(ACTION_CREATE_AND_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      assertTrue(errorMessageOf(response), errorMessageOf(response).contains(LINKED_FA_NAME));
+      support.verify(() -> FinancialAccountSupport.createAccount(any(), any(), any(), any(), any()),
+          never());
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.linkAccountToFinancialAccount(any(), any(),
+          any(), any(), any()), never());
+    }
+  }
+
+  /** createAndLink fails CLOSED too: a failed lookup creates no account and links nothing. */
+  @Test
+  public void testCreateAndLinkFailsClosedWhenTheAlreadyLinkedLookupFails() throws Exception {
+    JSONObject body = createAndLinkBody();
+    JSONArray nodes = new JSONArray().put(new JSONObject()
+        .put("id", SALT_EDGE_ACCOUNT_ID).put("name", "Ahorro").put("currency_code", "EUR"));
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<FinancialAccountSupport> support = mockStatic(FinancialAccountSupport.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(nodes);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(any(), any(),
+          any(), any())).thenThrow(new OBException("lookup failed"));
+
+      NeoResponse response = handler.handle(postContext(ACTION_CREATE_AND_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      support.verify(() -> FinancialAccountSupport.createAccount(any(), any(), any(), any(), any()),
+          never());
+    }
+  }
+
   /** createAndLink with a missing required param is rejected with a 400. */
   @Test
   public void testCreateAndLinkMissingParamReturns400() throws Exception {
@@ -389,7 +523,7 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
   public void testCreateAndLinkProvisionsABankAccountForRemittancesBeforeLinkingIt()
       throws Exception {
     List<String> steps = new java.util.ArrayList<>();
-    FIN_FinancialAccount created = mock(FIN_FinancialAccount.class);
+    FIN_FinancialAccount created = accountIn("102");
 
     NeoResponse response = createAndLinkRecording("B", true, steps, created, null);
 
@@ -405,7 +539,7 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
   public void testCreateAndLinkSkipsTheSaltEdgeLinkWhenTheRemittanceProvisioningConflicts()
       throws Exception {
     List<String> steps = new java.util.ArrayList<>();
-    FIN_FinancialAccount created = mock(FIN_FinancialAccount.class);
+    FIN_FinancialAccount created = accountIn("102");
     Mockito.doNothing().when(handler.remittanceSupport).rollback();
     RuntimeException duplicate = new org.openbravo.base.exception.OBException("flush failed",
         new java.sql.SQLException("duplicate key value violates unique constraint", "23505"));
@@ -419,7 +553,10 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     verify(handler.remittanceSupport).rollback();
   }
 
-  /** A Card account, or the flag off, is linked to Salt Edge without remittance provisioning. */
+  /**
+   * A Card account, the flag off, or (ETP-6247) a Bank account not in euros, is linked to Salt
+   * Edge without remittance provisioning.
+   */
   @Test
   public void testCreateAndLinkNeverProvisionsACardAccountOrWithTheFlagOff() throws Exception {
     List<String> card = new java.util.ArrayList<>();
@@ -431,6 +568,21 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     assertEquals(201, createAndLinkRecording("B", false, flagOff,
         mock(FIN_FinancialAccount.class), null).getHttpStatus());
     assertEquals(List.of("saltEdgeLink"), flagOff);
+
+    // ETP-6247: SEPA remittances are EUR only; a Bank account in dollars is not provisioned.
+    List<String> dollars = new java.util.ArrayList<>();
+    assertEquals(201, createAndLinkRecording("B", true, dollars, accountIn("100"), null)
+        .getHttpStatus());
+    assertEquals(List.of("saltEdgeLink"), dollars);
+  }
+
+  /** A created account in the currency {@code currencyId}. */
+  private static FIN_FinancialAccount accountIn(String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    when(account.getCurrency()).thenReturn(currency);
+    return account;
   }
 
   /**

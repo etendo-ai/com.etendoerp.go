@@ -381,7 +381,7 @@ class ReportSelectorsServletTest {
     }
 
     @Test
-    @DisplayName("product query with selectedOrgId filter")
+    @DisplayName("product query with selectedOrgId scopes the stock by the org's natural tree (descendants AND parents, org 0 included)")
     void productWithOrgFilter() throws Exception {
       configureAuthenticatedGet("product");
       when(request.getParameter("selectedOrgId")).thenReturn("AABB1122CCDD3344");
@@ -389,6 +389,13 @@ class ReportSelectorsServletTest {
       servlet.doGet(request, response);
 
       verify(response).setStatus(HttpServletResponse.SC_OK);
+      // ETP-6417: GO onboarding warehouses and locators live in org '0', a parent of the user's org: descendants alone matched nothing.
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        assertTrue(q.contains("ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"), q);
+        assertTrue(q.contains("OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, m_product.ad_client_id) <> -1"), q);
+      }
     }
 
     @Test
@@ -437,6 +444,48 @@ class ReportSelectorsServletTest {
       verify(dataQuery).setParameterList("ids", Arrays.asList("AA11BB22"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "product", "product-all" })
+    @DisplayName("categoryIds narrows products with a bound IN list, several ids, never concatenated")
+    void productCategoryIdsAreBound(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(request.getParameter("categoryIds")).thenReturn("CA11BB22, CC33DD44,bad'id");
+
+      servlet.doGet(request, response);
+
+      verify(response).setStatus(HttpServletResponse.SC_OK);
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        assertTrue(q.contains("m_product.m_product_category_id IN (:categoryIds)"), q);
+        assertFalse(q.contains("CA11BB22"), q);
+        assertFalse(q.contains("bad'id"), q);
+      }
+      verify(countQuery).setParameterList("categoryIds", Arrays.asList("CA11BB22", "CC33DD44"));
+      verify(dataQuery).setParameterList("categoryIds", Arrays.asList("CA11BB22", "CC33DD44"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "product", "product-all" })
+    @DisplayName("absent, blank or fully invalid categoryIds apply no category filter and bind nothing")
+    void productWithoutCategoryIdsHasNoCategoryFilter(String type) throws Exception {
+      for (String value : new String[] { null, "", "   ", ",", "x';--" }) {
+        configureAuthenticatedGet(type);
+        when(request.getParameter("categoryIds")).thenReturn(value);
+
+        servlet.doGet(request, response);
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        verify(session, times(2)).createNativeQuery(sql.capture());
+        for (String q : sql.getAllValues()) {
+          assertFalse(q.contains("m_product_category_id IN"), type + " [" + value + "]: " + q);
+        }
+        clearInvocations(session);
+      }
+      verify(countQuery, never()).setParameterList(eq("categoryIds"), anyList());
+      verify(dataQuery, never()).setParameterList(eq("categoryIds"), anyList());
+    }
+
     @Test
     @DisplayName("warehouse query with selectedOrgId scopes by the warehouse's own org, not ad_org_warehouse")
     void warehouseWithOrgFilter() throws Exception {
@@ -451,6 +500,65 @@ class ReportSelectorsServletTest {
       }
       verify(countQuery).setParameter("selectedOrgId", "AABB1122CCDD3344");
       verify(dataQuery).setParameter("selectedOrgId", "AABB1122CCDD3344");
+    }
+
+    private String roleOrgPredicate(String type) {
+      switch (type) {
+        case "warehouse": return "m_warehouse.ad_org_id IN (:roleOrgIds)";
+        case "product": return "l.ad_org_id IN (:roleOrgIds)";
+        default: return "m_product.ad_org_id IN (:roleOrgIds)";
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "warehouse", "product", "product-all" })
+    @DisplayName("a role limited to one org binds only that org, and a client-supplied roleOrgIds is ignored")
+    void roleOrgPredicateIsBoundFromTheRoleNotFromTheRequest(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(obContext.getReadableOrganizations()).thenReturn(new String[]{ "A1B2C3" });
+      when(request.getParameter("roleOrgIds")).thenReturn("EVIL1,EVIL2,0");
+
+      servlet.doGet(request, response);
+
+      verify(response).setStatus(HttpServletResponse.SC_OK);
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        assertTrue(q.contains(roleOrgPredicate(type)), type + ": " + q);
+        assertFalse(q.contains("EVIL1"), q);
+      }
+      verify(request, never()).getParameter("roleOrgIds");
+      verify(countQuery).setParameterList("roleOrgIds", Arrays.asList("A1B2C3"));
+      verify(dataQuery).setParameterList("roleOrgIds", Arrays.asList("A1B2C3"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "warehouse", "product" })
+    @DisplayName("a selectedOrgId outside the role never widens the result: it is ANDed with the role orgs, never added to them")
+    void selectedOrgOutsideTheRoleNeverWidensTheRoleOrgs(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(obContext.getReadableOrganizations()).thenReturn(new String[]{ "A1B2C3" });
+      when(request.getParameter("selectedOrgId")).thenReturn("DEADBEEF0000AAAA");
+
+      servlet.doGet(request, response);
+
+      verify(response).setStatus(HttpServletResponse.SC_OK);
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        // Both predicates are present at once (AND): the role scope is not replaced by the selected org.
+        assertTrue(q.contains(roleOrgPredicate(type)), type + ": " + q);
+        assertTrue(q.contains(":selectedOrgId"), type + ": " + q);
+        assertFalse(q.contains("DEADBEEF0000AAAA"), q);
+      }
+      verify(countQuery).setParameter("selectedOrgId", "DEADBEEF0000AAAA");
+      verify(dataQuery).setParameter("selectedOrgId", "DEADBEEF0000AAAA");
+      // The role list stays exactly the readable orgs: the outside org is not appended to it.
+      verify(countQuery).setParameterList("roleOrgIds", Arrays.asList("A1B2C3"));
+      verify(dataQuery).setParameterList("roleOrgIds", Arrays.asList("A1B2C3"));
+      ArgumentCaptor<List<String>> bound = ArgumentCaptor.forClass(List.class);
+      verify(dataQuery, times(1)).setParameterList(eq("roleOrgIds"), bound.capture());
+      assertFalse(bound.getValue().contains("DEADBEEF0000AAAA"));
     }
 
     @Test
@@ -687,7 +795,7 @@ class ReportSelectorsServletTest {
     @Test
     @DisplayName("ids resolve inactive records too; the normal list keeps isactive='Y'")
     void idsIgnoreIsActiveButListKeepsIt() throws Exception {
-      for (String type : new String[] { "bpartner", "product" }) {
+      for (String type : new String[] { "bpartner", "product", "warehouse", "product-category" }) {
         configureAuthenticatedGet(type);
         when(request.getParameter("ids")).thenReturn("AA11BB22");
         servlet.doGet(request, response);
@@ -709,6 +817,53 @@ class ReportSelectorsServletTest {
       servlet.doGet(request, response);
 
       assertTrue(sqlRun().get(0).contains("m_product_id IN (:ids)"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "warehouse", "product-category" })
+    @DisplayName("warehouse and product-category ids bind IN (:ids), keep the client filter and return the rows")
+    void warehouseAndCategoryIdsAreBound(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(request.getParameter("ids")).thenReturn("AA11BB22, CC33DD44,bad'id");
+      when(countQuery.uniqueResult()).thenReturn(2);
+      when(dataQuery.list()).thenReturn(Arrays.asList(
+          new Object[]{ "AA11BB22", "Inactive one", "Inactive one" },
+          new Object[]{ "CC33DD44", "Other", "Other" }));
+
+      servlet.doGet(request, response);
+
+      verify(response).setStatus(HttpServletResponse.SC_OK);
+      String pk = type.equals("warehouse") ? "m_warehouse_id" : "m_product_category_id";
+      for (String sql : sqlRun()) {
+        assertTrue(sql.contains(pk + " IN (:ids)"), sql);
+        assertTrue(sql.contains("ad_client_id = :clientId"), sql);
+        assertFalse(sql.contains("AA11BB22"), sql);
+      }
+      verify(countQuery).setParameter("clientId", TEST_CLIENT_ID);
+      verify(dataQuery).setParameter("clientId", TEST_CLIENT_ID);
+      verify(dataQuery).setParameterList("ids", Arrays.asList("AA11BB22", "CC33DD44"));
+      verify(dataQuery).setMaxResults(2);
+      JSONArray items = new JSONObject(getResponseBody()).getJSONArray("items");
+      assertEquals(2, items.length());
+      assertEquals("AA11BB22", items.getJSONObject(0).getString("id"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "warehouse", "product-category" })
+    @DisplayName("a blank or invalid ids list on warehouse and product-category returns no rows, not the list")
+    void blankIdsOnWarehouseAndCategoryReturnNothing(String type) throws Exception {
+      for (String ids : new String[] { "", "   ", ",", "x'; DROP TABLE y;--" }) {
+        configureAuthenticatedGet(type);
+        when(request.getParameter("ids")).thenReturn(ids);
+        stringWriter.getBuffer().setLength(0);
+
+        servlet.doGet(request, response);
+
+        JSONObject json = new JSONObject(getResponseBody());
+        assertEquals(0, json.getJSONArray("items").length(), type + " [" + ids + "]");
+        assertEquals(0, json.getInt("totalCount"), type + " [" + ids + "]");
+      }
+      verify(session, never()).createNativeQuery(anyString());
     }
 
     @Test

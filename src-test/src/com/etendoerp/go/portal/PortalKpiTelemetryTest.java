@@ -37,6 +37,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -47,6 +48,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -74,6 +76,7 @@ import org.openbravo.model.common.order.Order;
 
 import com.etendoerp.go.schemaforge.QuotationDecisions;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -85,6 +88,8 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  * {@code setTelemetryService} seam and awaited with {@code timeout}. To prove that nothing was
  * emitted, a test emits a sentinel event afterwards and waits for it: the sender is one FIFO
  * thread, so once the sentinel arrived, anything emitted before it has arrived too.
+ * {@code internal} is read there from the {@link NeoInternalTenant} cache, seeded per tenant so no
+ * connection is ever opened.
  *
  * @covers com.etendoerp.go.portal.PortalKpiTelemetry
  */
@@ -94,12 +99,14 @@ public class PortalKpiTelemetryTest {
   private static final long WAIT_MS = 2_000L;
   private static final String CLIENT_ID = "CLIENT-1";
   private static final String SENTINEL_CLIENT = "SENTINEL";
+  private static final String INTERNAL_CLIENT = "CLIENT-INTERNAL";
   private static final String RECORD_ID = "INV-1";
   private static final String QUOTATION_ID = "Q-1";
   private static final String LINK_ID = "LINK-1";
   private static final String KEY_ACCOUNT = "account_id";
   private static final String KEY_TYPE = "type";
   private static final String KEY_DECISION = "decision";
+  private static final String KEY_INTERNAL = PortalKpiTelemetry.KEY_INTERNAL;
   private static final String KEY_SOURCE = "source";
   private static final String KEY_THIRD_PARTY = "third_party";
   private static final String DECISION_ID = "DEC-1";
@@ -127,7 +134,10 @@ public class PortalKpiTelemetryTest {
   private final Map<String, Map<String, Object>> statements = new HashMap<>();
 
   @Before
-  public void setUp() {
+  public void setUp() throws Exception {
+    seedInternal(CLIENT_ID, false);
+    seedInternal(SENTINEL_CLIENT, false);
+    seedInternal(INTERNAL_CLIENT, true);
     telemetry = mock(NeoTelemetryService.class);
     PortalKpiTelemetry.setTelemetryService(telemetry);
     obDal = mock(OBDal.class);
@@ -143,8 +153,11 @@ public class PortalKpiTelemetryTest {
   }
 
   @After
-  public void tearDown() {
+  public void tearDown() throws Exception {
     PortalKpiTelemetry.setTelemetryService(null);
+    Method reset = NeoInternalTenant.class.getDeclaredMethod("resetForTests");
+    reset.setAccessible(true);
+    reset.invoke(null);
     sessionHandlerStatic.close();
     obContext.close();
     obDalStatic.close();
@@ -182,11 +195,12 @@ public class PortalKpiTelemetryTest {
   @Test
   public void documentDownloadedEmitsOnlyWhenTheStampUpdatedARow() {
     PortalKpiTelemetry.documentDownloaded(new PortalSession(link(PortalLink.ORIGIN_SEND)),
-        PortalDocumentKind.QUOTATION, QUOTATION_ID);
+        PortalDocumentKind.QUOTATION, QUOTATION_ID, "download");
 
     Map<String, Object> properties =
         awaitEvent(NeoTelemetryEvents.BACKEND_PORTAL_DOCUMENT_DOWNLOADED);
     assertEquals("quotation", properties.get(KEY_TYPE));
+    assertEquals("download", properties.get("purpose"));
     Map<String, Object> params = onlyStatement("UPDATE etgo_portal_link");
     assertEquals(CLIENT_ID, params.get("client"));
     assertEquals(QUOTATION_ID, params.get("record"));
@@ -197,9 +211,11 @@ public class PortalKpiTelemetryTest {
   public void documentDownloadedEmitsNothingWhenNoRowWasStampedOrTheStampFailed() {
     PortalSession portal = new PortalSession(link(PortalLink.ORIGIN_SEND));
     stampAnswer = 0;
-    PortalKpiTelemetry.documentDownloaded(portal, PortalDocumentKind.INVOICE, RECORD_ID);
+    PortalKpiTelemetry.documentDownloaded(portal, PortalDocumentKind.INVOICE, RECORD_ID,
+        "preview");
     stampAnswer = new IllegalStateException("lock timeout");
-    PortalKpiTelemetry.documentDownloaded(portal, PortalDocumentKind.INVOICE, RECORD_ID);
+    PortalKpiTelemetry.documentDownloaded(portal, PortalDocumentKind.INVOICE, RECORD_ID,
+        "preview");
 
     assertNothingEmittedBeforeTheSentinel();
     // The failed stamp is rolled back, never left in the request's transaction.
@@ -355,9 +371,10 @@ public class PortalKpiTelemetryTest {
     PortalKpiTelemetry.appQuotationDecided(false, quotation());
     Map<String, Object> decided = awaitEvent(NeoTelemetryEvents.BACKEND_QUOTATION_DECIDED);
 
-    assertEquals(new HashSet<>(Arrays.asList(KEY_ACCOUNT, KEY_TYPE)), sent.keySet());
-    assertEquals(new HashSet<>(Arrays.asList(KEY_ACCOUNT, KEY_DECISION, KEY_SOURCE)),
-        decided.keySet());
+    assertEquals(new HashSet<>(Arrays.asList(KEY_ACCOUNT, KEY_TYPE, KEY_INTERNAL)),
+        sent.keySet());
+    assertEquals(new HashSet<>(Arrays.asList(KEY_ACCOUNT, KEY_DECISION, KEY_SOURCE,
+        KEY_INTERNAL)), decided.keySet());
     assertFalse(sent.containsValue(RECORD_ID) || sent.containsValue(LINK_ID));
     assertFalse(decided.containsValue(QUOTATION_ID));
   }
@@ -440,44 +457,6 @@ public class PortalKpiTelemetryTest {
   // ── ETP-6209: portal visits and portal emails ─────────────────────────────
 
   @Test
-  public void aVisitOpensOnlyAfterThirtyMinutesWithoutAValidMeOfTheSameLink() {
-    String linkId = uniqueLinkId();
-    long start = 1_000_000L;
-    long minute = TimeUnit.MINUTES.toMillis(1);
-
-    assertTrue("first", PortalKpiTelemetry.isNewVisit(linkId, start));
-    assertFalse("29 min later", PortalKpiTelemetry.isNewVisit(linkId, start + 29 * minute));
-    assertFalse("the window slid: 58 min after the first, 29 after the last",
-        PortalKpiTelemetry.isNewVisit(linkId, start + 58 * minute));
-    assertTrue("31 min without one", PortalKpiTelemetry.isNewVisit(linkId, start + 89 * minute));
-    for (String blank : new String[] { null, "", "  " }) {
-      assertFalse("blank id " + blank, PortalKpiTelemetry.isNewVisit(blank, start));
-    }
-  }
-
-  @Test
-  public void reachingTheCapSweepsTheLinksWhoseVisitEnded() throws Exception {
-    Map<String, Long> tracked = trackedOpens();
-    String prefix = uniqueLinkId() + "-";
-    long now = TimeUnit.HOURS.toMillis(2);
-    try {
-      for (int i = 0; i < 10_000; i++) {
-        tracked.put(prefix + i, 0L);
-      }
-      tracked.put(prefix + "recent", now - TimeUnit.MINUTES.toMillis(1));
-
-      assertTrue(PortalKpiTelemetry.isNewVisit(prefix + "new", now));
-
-      assertFalse("ended visits are swept", tracked.containsKey(prefix + 0));
-      assertFalse(tracked.containsKey(prefix + 9_999));
-      assertFalse("a visit still open is kept",
-          PortalKpiTelemetry.isNewVisit(prefix + "recent", now));
-    } finally {
-      tracked.keySet().removeIf(key -> key.startsWith(prefix));
-    }
-  }
-
-  @Test
   public void anOpenedVisitNamesTheEntryTypeTheOriginAndAStablePseudonymOfTheCustomer() {
     Invoice creditNote = creditNote();
     when(obDal.get(Invoice.class, RECORD_ID)).thenReturn(creditNote);
@@ -489,7 +468,7 @@ public class PortalKpiTelemetryTest {
           PortalDocumentKind.QUOTATION, "BP-2");
 
       assertEquals(new HashSet<>(Arrays.asList(KEY_ACCOUNT, KEY_THIRD_PARTY, "entry_doc_type",
-          "origin")), send.keySet());
+          "origin", "in_universe", KEY_INTERNAL)), send.keySet());
       assertEquals(CLIENT_ID, send.get(KEY_ACCOUNT));
       assertEquals("credit_note", send.get("entry_doc_type"));
       assertEquals("send", send.get("origin"));
@@ -513,7 +492,7 @@ public class PortalKpiTelemetryTest {
   @Test
   public void withoutTheSigningSecretAnOpenedVisitCarriesNoThirdParty() {
     withoutSigningSecret(() -> assertEquals(new HashSet<>(Arrays.asList(KEY_ACCOUNT,
-        "entry_doc_type", "origin")),
+        "entry_doc_type", "origin", "in_universe", KEY_INTERNAL)),
         opened(PortalLink.ORIGIN_SEND, PortalDocumentKind.ORDER, "BP-1").keySet()));
   }
 
@@ -536,6 +515,23 @@ public class PortalKpiTelemetryTest {
   }
 
   @Test
+  public void everyEventFlagsWhetherItsTenantIsInternal() {
+    PortalKpiTelemetry.decisionEmailSent(true, INTERNAL_CLIENT);
+    PortalKpiTelemetry.emitForTenant(NeoTelemetryEvents.BACKEND_PORTAL_OPENED,
+        new HashMap<>(), INTERNAL_CLIENT);
+    PortalKpiTelemetry.portalQuotationDecided(false, CLIENT_ID);
+
+    ArgumentCaptor<Map> properties = ArgumentCaptor.forClass(Map.class);
+    ArgumentCaptor<String> clients = ArgumentCaptor.forClass(String.class);
+    verify(telemetry, timeout(WAIT_MS).times(3)).emit(anyString(), properties.capture(),
+        clients.capture());
+    for (int i = 0; i < 3; i++) {
+      assertEquals(clients.getAllValues().get(i), INTERNAL_CLIENT.equals(
+          clients.getAllValues().get(i)), properties.getAllValues().get(i).get(KEY_INTERNAL));
+    }
+  }
+
+  @Test
   public void aDecisionOrSharedLinkEmailIsNotCountedAsAPortalEmail() {
     PortalKpiTelemetry.linkEmailSent(link(PortalLink.ORIGIN_DECISION));
     PortalKpiTelemetry.linkEmailSent(link(PortalLink.ORIGIN_SHARED));
@@ -555,7 +551,7 @@ public class PortalKpiTelemetryTest {
         false);
     NeoTelemetryService captured = mock(NeoTelemetryService.class);
     PortalKpiTelemetry.setTelemetryService(captured);
-    PortalKpiTelemetry.portalOpened(link);
+    PortalKpiTelemetry.portalOpened(link, null, true);
     return awaitEvent(captured, NeoTelemetryEvents.BACKEND_PORTAL_OPENED);
   }
 
@@ -568,9 +564,24 @@ public class PortalKpiTelemetryTest {
   }
 
   /** The tenant's account plus the given key/value pairs. */
+  private static void seedInternal(String clientId, boolean internal) throws Exception {
+    if (internal) {
+      ((Set<String>) internalCache("INTERNAL_TRUE")).add(clientId);
+    } else {
+      ((Map<String, Long>) internalCache("INTERNAL_UNTIL")).put(clientId, Long.MAX_VALUE);
+    }
+  }
+
+  private static Object internalCache(String name) throws Exception {
+    Field field = NeoInternalTenant.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(null);
+  }
+
   private static Map<String, Object> properties(String... pairs) {
     Map<String, Object> expected = new HashMap<>();
     expected.put(KEY_ACCOUNT, CLIENT_ID);
+    expected.put(KEY_INTERNAL, false);
     for (int i = 0; i < pairs.length; i += 2) {
       expected.put(pairs[i], pairs[i + 1]);
     }
@@ -580,12 +591,6 @@ public class PortalKpiTelemetryTest {
   /** A link id no other test used: the visit tracker is static and outlives a test. */
   private static String uniqueLinkId() {
     return "LINK-" + UUID.randomUUID();
-  }
-
-  private static Map<String, Long> trackedOpens() throws Exception {
-    Field field = PortalKpiTelemetry.class.getDeclaredField("LAST_OPEN");
-    field.setAccessible(true);
-    return (Map<String, Long>) field.get(null);
   }
 
   private static Invoice creditNote() {

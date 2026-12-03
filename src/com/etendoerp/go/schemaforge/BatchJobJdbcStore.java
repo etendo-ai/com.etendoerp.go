@@ -20,7 +20,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.UUID;
 
 import org.apache.logging.log4j.LogManager;
@@ -72,10 +74,13 @@ final class BatchJobJdbcStore implements BatchJobStore {
       "UPDATE etgo_batch_job SET cancel_requested = 'Y', updated = now() "
           + "WHERE etgo_batch_job_id = ? AND state IN ('QUEUED', 'RUNNING')";
 
+  /** ETP-6557: returns the swept rows, in {@link #SELECT_SQL} column order, for the usage event. */
   static final String SWEEP_SQL =
       "UPDATE etgo_batch_job SET state = 'INTERRUPTED', finished = now(), updated = now() "
           + "WHERE state IN ('QUEUED', 'RUNNING') "
-          + "AND heartbeat < now() - (? * interval '1 second')";
+          + "AND heartbeat < now() - (? * interval '1 second') "
+          + "RETURNING etgo_batch_job_id, ad_client_id, ad_org_id, owner_user_id, owner_role_id, "
+          + "channel, state, total_rows, total_ops, processed_rows, cancel_requested, result";
 
   static final String PURGE_SQL =
       "DELETE FROM etgo_batch_job WHERE state NOT IN ('QUEUED', 'RUNNING') "
@@ -208,8 +213,13 @@ final class BatchJobJdbcStore implements BatchJobStore {
   }
 
   @Override
-  public int sweepStale(int staleSeconds) {
-    return execute(SWEEP_SQL, statement -> statement.setInt(1, staleSeconds));
+  public List<JobRecord> sweepStale(int staleSeconds) {
+    return run(connection -> {
+      try (PreparedStatement statement = connection.prepareStatement(SWEEP_SQL)) {
+        statement.setInt(1, staleSeconds);
+        return readJobs(statement);
+      }
+    });
   }
 
   @Override
@@ -263,6 +273,17 @@ final class BatchJobJdbcStore implements BatchJobStore {
         return readFirstRow(statement, reader);
       }
     });
+  }
+
+  /** Reads every job row of an executed statement; the result set lives with its own try block. */
+  private static List<JobRecord> readJobs(PreparedStatement statement) throws SQLException {
+    List<JobRecord> jobs = new ArrayList<>();
+    try (ResultSet rs = statement.executeQuery()) {
+      while (rs.next()) {
+        jobs.add(readJob(rs));
+      }
+    }
+    return jobs;
   }
 
   /** Reads the first row of an executed query; the result set lives with its own try block. */

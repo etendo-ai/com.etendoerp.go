@@ -68,7 +68,11 @@ import org.openbravo.model.common.uom.UOM;
 import org.openbravo.model.financialmgmt.accounting.UserDimension1;
 import org.openbravo.model.financialmgmt.accounting.UserDimension2;
 
-/** Unit tests for {@link AccountingPackageCloner}. */
+/**
+ * Unit tests for {@link AccountingPackageCloner}.
+ *
+ * @covers com.etendoerp.go.onboarding.AccountingPackageCloner
+ */
 public class AccountingPackageClonerTest {
   private static final String SOURCE_ORG_ID = "SOURCE-ORG";
   private static final String TARGET_ORG_ID = "TARGET-ORG";
@@ -464,82 +468,6 @@ public class AccountingPackageClonerTest {
     }
   }
 
-  // -- cloneBusinessPartnerTaxCategories --------------------------------
-
-  @Test
-  public void testCloneBusinessPartnerTaxCategoriesReturnsEmptyMapWhenNoSource() throws Exception {
-    Organization sourceOrg = mock(Organization.class);
-    when(sourceOrg.getId()).thenReturn(SOURCE_ORG_ID);
-    Organization targetOrg = mock(Organization.class);
-    AccountingPackageCandidate candidate = new AccountingPackageCandidate(
-        sourceOrg, mock(AcctSchema.class), mock(Calendar.class));
-
-    OBDal obDal = mock(OBDal.class);
-    @SuppressWarnings("unchecked")
-    OBQuery<org.openbravo.model.common.businesspartner.TaxCategory> query = mock(OBQuery.class);
-    when(obDal.createQuery(
-        eq(org.openbravo.model.common.businesspartner.TaxCategory.class), anyString()))
-        .thenReturn(query);
-    when(query.list()).thenReturn(Collections.emptyList());
-
-    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class)) {
-      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
-
-      @SuppressWarnings("unchecked")
-      Map<String, org.openbravo.model.common.businesspartner.TaxCategory> result =
-          (Map<String, org.openbravo.model.common.businesspartner.TaxCategory>)
-              invokePrivateMethod("cloneBusinessPartnerTaxCategories",
-                  new Class<?>[] { AccountingPackageCandidate.class, Organization.class },
-                  candidate, targetOrg);
-
-      assertNotNull(result);
-      assertTrue(result.isEmpty());
-    }
-  }
-
-  @Test
-  public void testCloneBusinessPartnerTaxCategoriesClonesAndMaps() throws Exception {
-    Organization sourceOrg = mock(Organization.class);
-    when(sourceOrg.getId()).thenReturn(SOURCE_ORG_ID);
-    Organization targetOrg = mock(Organization.class);
-    when(targetOrg.getClient()).thenReturn(mock(org.openbravo.model.ad.system.Client.class));
-    AccountingPackageCandidate candidate = new AccountingPackageCandidate(
-        sourceOrg, mock(AcctSchema.class), mock(Calendar.class));
-
-    org.openbravo.model.common.businesspartner.TaxCategory sourceBPTaxCat =
-        mock(org.openbravo.model.common.businesspartner.TaxCategory.class);
-    when(sourceBPTaxCat.getId()).thenReturn("BPTC-1");
-    org.openbravo.model.common.businesspartner.TaxCategory clonedBPTaxCat =
-        mock(org.openbravo.model.common.businesspartner.TaxCategory.class);
-
-    OBDal obDal = mock(OBDal.class);
-    @SuppressWarnings("unchecked")
-    OBQuery<org.openbravo.model.common.businesspartner.TaxCategory> query = mock(OBQuery.class);
-    when(obDal.createQuery(
-        eq(org.openbravo.model.common.businesspartner.TaxCategory.class), anyString()))
-        .thenReturn(query);
-    when(query.list()).thenReturn(List.of(sourceBPTaxCat));
-
-    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
-         MockedStatic<DalUtil> dalUtilStatic = mockStatic(DalUtil.class)) {
-      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
-      dalUtilStatic.when(() -> DalUtil.copy(sourceBPTaxCat, false)).thenReturn(clonedBPTaxCat);
-
-      @SuppressWarnings("unchecked")
-      Map<String, org.openbravo.model.common.businesspartner.TaxCategory> result =
-          (Map<String, org.openbravo.model.common.businesspartner.TaxCategory>)
-              invokePrivateMethod("cloneBusinessPartnerTaxCategories",
-                  new Class<?>[] { AccountingPackageCandidate.class, Organization.class },
-                  candidate, targetOrg);
-
-      assertEquals(1, result.size());
-      assertSame(clonedBPTaxCat, result.get("BPTC-1"));
-      verify(clonedBPTaxCat).setClient(targetOrg.getClient());
-      verify(clonedBPTaxCat).setOrganization(targetOrg);
-      verify(obDal).save(clonedBPTaxCat);
-    }
-  }
-
   // -- cloneTaxes -------------------------------------------------------
 
   @Test
@@ -559,12 +487,6 @@ public class AccountingPackageClonerTest {
 
     org.openbravo.model.common.businesspartner.TaxCategory sourceBPTaxCat =
         mock(org.openbravo.model.common.businesspartner.TaxCategory.class);
-    when(sourceBPTaxCat.getId()).thenReturn("BPTC-1");
-    org.openbravo.model.common.businesspartner.TaxCategory clonedBPTaxCat =
-        mock(org.openbravo.model.common.businesspartner.TaxCategory.class);
-    Map<String, org.openbravo.model.common.businesspartner.TaxCategory> bpTaxCatMap =
-        new HashMap<>();
-    bpTaxCatMap.put("BPTC-1", clonedBPTaxCat);
 
     TaxRate sourceTax = mock(TaxRate.class);
     when(sourceTax.getId()).thenReturn("TAX-1");
@@ -586,14 +508,13 @@ public class AccountingPackageClonerTest {
       @SuppressWarnings("unchecked")
       Map<String, TaxRate> result = (Map<String, TaxRate>) invokePrivateMethod(
           "cloneTaxes",
-          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class,
-              Map.class },
-          candidate, targetOrg, taxCatMap, bpTaxCatMap);
+          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class },
+          candidate, targetOrg, taxCatMap);
 
       assertEquals(1, result.size());
       assertSame(clonedTax, result.get("TAX-1"));
       verify(clonedTax).setTaxCategory(clonedTaxCat);
-      verify(clonedTax).setBusinessPartnerTaxCategory(clonedBPTaxCat);
+      verify(clonedTax).setBusinessPartnerTaxCategory(sourceBPTaxCat);
       verify(clonedTax).setParentTaxRate(null);
       verify(clonedTax).setTaxBase(null);
       verify(obDal).save(clonedTax);
@@ -631,9 +552,8 @@ public class AccountingPackageClonerTest {
 
       invokePrivateMethod(
           "cloneTaxes",
-          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class,
-              Map.class },
-          candidate, targetOrg, new HashMap<>(), new HashMap<>());
+          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class },
+          candidate, targetOrg, new HashMap<>());
 
       verify(clonedTax).setTaxCategory(sourceTaxCat);
       verify(clonedTax).setBusinessPartnerTaxCategory(null);
@@ -668,12 +588,59 @@ public class AccountingPackageClonerTest {
 
       invokePrivateMethod(
           "cloneTaxes",
-          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class,
-              Map.class },
-          candidate, targetOrg, new HashMap<>(), new HashMap<>());
+          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class },
+          candidate, targetOrg, new HashMap<>());
 
       verify(clonedTax).setTaxCategory(null);
       verify(clonedTax).setBusinessPartnerTaxCategory(null);
+    }
+  }
+
+  /**
+   * ETP-6428: C_BP_TaxCategory is access level System/Client, so DAL refuses a copy in a non-'0'
+   * organization. A source tax pointing at a category the source organization owns (a tenant's own
+   * category, untouched by the R59 remap) must keep that reference, and no BP tax category may be
+   * copied or saved.
+   */
+  @Test
+  public void testCloneTaxesKeepsOrgOwnedBPTaxCategoryWithoutCloningIt() throws Exception {
+    Organization sourceOrg = mock(Organization.class);
+    when(sourceOrg.getId()).thenReturn(SOURCE_ORG_ID);
+    Organization targetOrg = mock(Organization.class);
+    when(targetOrg.getClient()).thenReturn(mock(org.openbravo.model.ad.system.Client.class));
+    AccountingPackageCandidate candidate = new AccountingPackageCandidate(
+        sourceOrg, mock(AcctSchema.class), mock(Calendar.class));
+
+    org.openbravo.model.common.businesspartner.TaxCategory orgOwnedBPTaxCat =
+        mock(org.openbravo.model.common.businesspartner.TaxCategory.class);
+    when(orgOwnedBPTaxCat.getOrganization()).thenReturn(sourceOrg);
+
+    TaxRate sourceTax = mock(TaxRate.class);
+    when(sourceTax.getId()).thenReturn("TAX-1");
+    when(sourceTax.getBusinessPartnerTaxCategory()).thenReturn(orgOwnedBPTaxCat);
+    TaxRate clonedTax = mock(TaxRate.class);
+
+    OBDal obDal = mock(OBDal.class);
+    @SuppressWarnings("unchecked")
+    OBQuery<TaxRate> query = mock(OBQuery.class);
+    when(obDal.createQuery(eq(TaxRate.class), anyString())).thenReturn(query);
+    when(query.list()).thenReturn(List.of(sourceTax));
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+         MockedStatic<DalUtil> dalUtilStatic = mockStatic(DalUtil.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(obDal);
+      dalUtilStatic.when(() -> DalUtil.copy(sourceTax, false)).thenReturn(clonedTax);
+
+      invokePrivateMethod(
+          "cloneTaxes",
+          new Class<?>[] { AccountingPackageCandidate.class, Organization.class, Map.class },
+          candidate, targetOrg, new HashMap<>());
+
+      verify(clonedTax).setBusinessPartnerTaxCategory(orgOwnedBPTaxCat);
+      dalUtilStatic.verify(() -> DalUtil.copy(orgOwnedBPTaxCat, false), never());
+      verify(obDal, never()).save(orgOwnedBPTaxCat);
+      verify(obDal, never()).createQuery(
+          eq(org.openbravo.model.common.businesspartner.TaxCategory.class), anyString());
     }
   }
 

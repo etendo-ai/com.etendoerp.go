@@ -99,6 +99,11 @@ public final class RemittanceSepaProvisioning {
   public static final String PARAM_SCHEME = "ETGO_SEPA_SCHEME";
   /** HQL parameter the {@link #activeRemittanceLinkExists} fragment binds the marker name to. */
   public static final String PARAM_MARKER = "marker";
+  /**
+   * ETP-6247: {@code C_Currency_ID} of the euro, the only currency of a SEPA remittance account
+   * ({@link #isEurAccount}); for HQL filters outside this package.
+   */
+  public static final String EUR_CURRENCY_ID = RemittanceFileReadiness.EUR_ID;
   /** HQL parameter names shared by the lookups of this class. */
   private static final String Q_CLIENT = "client";
   private static final String Q_ACCOUNT = "account";
@@ -131,6 +136,8 @@ public final class RemittanceSepaProvisioning {
   static final String REMITTANCE_TABLE_ID = "FF8080812E6C2859012E6D0271E1009D";
 
   private static final String ORG_STAR = "0";
+  /** {@code FIN_Financial_Account.Type} of a Bank account. */
+  static final String TYPE_BANK = "B";
   private static final String EXECUTION_AUTOMATIC = "A";
   private static final String EXECUTION_MANUAL = "M";
   /** The module's return method: deposit and withdrawal use of its reference data. */
@@ -139,7 +146,7 @@ public final class RemittanceSepaProvisioning {
   private static final String PARAM_TYPE_IN = "IN";
   private static final String INPUT_CHECK = "CHECK";
   private static final long SEQUENCE_START = 1000000L;
-  private static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
+  static final List<String> SCHEMES = Arrays.asList(SCHEME_CORE, SCHEME_SCT);
   private static final int MAX_NAME_ATTEMPTS = 20;
 
   private RemittanceSepaProvisioning() {
@@ -679,6 +686,35 @@ public final class RemittanceSepaProvisioning {
         + " where rl.account.id = " + accountAlias + ".id and rl.active = true"
         + " and rp.remittanceType.paymentMethod.id = rl.paymentMethod.id"
         + " and rp.name = :" + PARAM_MARKER + ")";
+  }
+
+  /**
+   * ETP-6247 — whether {@code account} is in euros ({@code C_Currency_ID}
+   * {@value RemittanceFileReadiness#EUR_ID}), the only currency a SEPA remittance account may have
+   * (product decision of 2026-11-30). The one predicate every remittance rule reads: the account
+   * selector (as HQL, {@code a.currency.id = :eur}), the header write and the
+   * {@code prepareRemittanceAccount} / {@code sepaFileData} refusals
+   * ({@link RemittanceHeaderHandler#eligibilityRefusal}), the lazy and the creation-time
+   * provisioning, the «Procesar» / «Confirmar» guard and the file readiness. No currency, or no
+   * account, is not euros.
+   *
+   * @param account the financial account, may be {@code null}
+   * @return whether its currency is the euro
+   */
+  public static boolean isEurAccount(FIN_FinancialAccount account) {
+    return account != null && account.getCurrency() != null
+        && isEurCurrency(account.getCurrency().getId());
+  }
+
+  /**
+   * ETP-6247 — whether {@code currencyId} is the euro ({@value #EUR_CURRENCY_ID}): the string form of
+   * {@link #isEurAccount}, for a caller that holds only the currency id (an account create body).
+   *
+   * @param currencyId a {@code C_Currency_ID}, may be {@code null}
+   * @return whether it is the euro; {@code null} is not
+   */
+  public static boolean isEurCurrency(String currencyId) {
+    return EUR_CURRENCY_ID.equals(currencyId);
   }
 
   /**

@@ -36,6 +36,22 @@ import org.junit.jupiter.api.Test;
 class InvoiceInboxFailureDetailTest {
 
   @Test
+  @DisplayName("step_refused_status stores the step and the status and parses back")
+  void stepRefusedStatusRoundTrip() {
+    InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(
+        InvoiceInboxFailureDetail.STEP_REFUSED_STATUS, "step", "vendorAddress", "status", 403);
+
+    Optional<InvoiceInboxFailureDetail.Detail> parsed =
+        InvoiceInboxFailureDetail.parse(built.stored());
+
+    assertTrue(parsed.isPresent());
+    assertEquals("step_refused_status", parsed.get().code());
+    assertEquals("vendorAddress", parsed.get().params().get("step"));
+    assertEquals(403, parsed.get().params().get("status"));
+    assertEquals("step vendorAddress was refused by the server (HTTP 403)", parsed.get().text());
+  }
+
+  @Test
   @DisplayName("build and parse round trip keeps the code, the params and the English text")
   void roundTrip() {
     InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(
@@ -141,5 +157,18 @@ class InvoiceInboxFailureDetailTest {
     assertEquals("no_file", parsed.get().code());
     assertTrue(parsed.get().params().isEmpty());
     assertTrue(parsed.get().text().contains("no longer available"));
+  }
+
+  @Test
+  @DisplayName("payment_term_mismatch is an identifier whose English text comes from the message catalog")
+  void paymentTermMismatchHasItsEnglishDefault() {
+    InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(
+        InvoiceInboxFailureDetail.PAYMENT_TERM_MISMATCH);
+
+    assertEquals("The payment term does not generate the selected due date.", built.text());
+    assertEquals("payment_term_mismatch",
+        InvoiceInboxFailureDetail.parse(built.stored()).orElseThrow().code());
+    assertEquals("new payment term", InvoiceInboxFailureDetail.stepText(
+        java.util.Map.of("step", InvoiceInboxFailureDetail.STEP_PAYMENT_TERM)));
   }
 }
