@@ -58,7 +58,6 @@
     "ProductAccountingHandler",
     "ProductCategoryAccountingHandler",
     "ProductCategoryDefaultHandler",
-    "ProductCostingHandler",
     "ProductDefaultsHandler",
     "ProductPriceHandler",
     "ProfitLossReportHandler",

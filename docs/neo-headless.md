@@ -3317,8 +3317,8 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   as `recordContext.financialAccount` (or `FIN_Financial_Account_ID`) and passes it on (ETP-5850;
   before, the key was dropped and the selector answered no types). Writes stay strict: saving with
   an account without a valid IBAN is
-  `422 ETGO_RemittanceAccountIbanRequired`. DEFAULTS keep the strict rule too and never prefill an
-  account that is not a remittance account, an IBAN-less one included. Interactive
+  `422 ETGO_RemittanceAccountIbanRequired`. DEFAULTS prefill no account and no type at all (ETP-6516, see
+  «DEFAULTS of a new remittance»). Interactive
   callouts never reach Classic's `REM_RemittanceType_FinAccount` (it runs type → account, the
   reverse of this window, and fails on a cleared type); the handler answers them itself.
 - **«Datos para el fichero SEPA»** — declared read action `sepaFileData` of the header
@@ -3577,17 +3577,28 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
   - **DEFAULTS** of a new contact prefill `obsepadMandateDate` with today (flag on, OBSEPAD
     installed); the identifier is not prefilled, the tax ID is not known when the form opens;
   - flag off: both keys are dropped from the write body (never persisted, never refused).
-- **Name suggestion.** On a new remittance, a callout for `dueDate` or `remittanceType` answers
-  `updates.name = {value, suggested: true}` with «Cobros noviembre 2026» (pay-in type), «Pagos
-  noviembre 2026» (pay-out type) or «Remesa noviembre 2026» (no type yet); English «Collections /
-  Payments / Remittance November 2026». Words from the `neo_hints` catalog
+- **Name suggestion (ETP-6516: a placeholder, not a value).** The name field of a new remittance
+  starts EMPTY and shows the suggestion as its grey placeholder. The suggestion travels under the
+  companion key `name$_placeholder` (display-only; the SPA never saves it, like `$_identifier`):
+  in the **DEFAULTS** response (`defaults["name$_placeholder"]`, from the default `dueDate`, no type
+  yet) and in a **callout** for `dueDate` or `remittanceType` on a new remittance
+  (`updates["name$_placeholder"] = {value}`). Never `updates.name`: the value of the name is not
+  written, so a typed name cannot be overwritten. Wording: «Cobros noviembre 2026» (pay-in type),
+  «Pagos noviembre 2026» (pay-out type) or «Remesa noviembre 2026» (no type yet); English
+  «Collections / Payments / Remittance November 2026». Words from the `neo_hints` catalog
   (`ETGO_RemittanceName{Collections,Payments,Generic}`), month from the JDK, both in the request
   language; at most 60 characters (`RemittanceNameSuggestion`). Not offered when the form carries an
-  `id` (an existing remittance keeps its name) or when its name is not itself a suggestion (a name
-  the user typed). `suggested: true` asks the SPA to apply it only to a name field the user never
-  edited in that form session, cleared included. Every other callout answers empty. A create
-  without a name but with a `dueDate` — REST, and MCP through `resolveServerCreateFields` — gets
-  the suggestion; a name the caller sends always wins, and updates are never touched.
+  `id` (an existing remittance keeps its name). Every other callout answers empty. A create
+  without a name but with a `dueDate` — REST, and MCP through `resolveServerCreateFields` — STORES
+  the suggestion, so a remittance never ends up without a name; a name the caller sends always wins,
+  and updates are never touched.
+- **DEFAULTS of a new remittance (ETP-6516).** `financialAccount` and `remittanceType` (and their
+  `$_identifier`) are dropped from the response, and so is a blank or suggestion-shaped `name`: the
+  generic first-combo-option fallback (`NeoMandatoryDefaultsService`/`NeoDefaultsService`, Classic
+  parity) is unchanged and other windows keep it; `RemittanceHeaderHandler#afterHandle` overrides its
+  answer for this entity only, through the DEFAULTS surface (every channel, REST and MCP
+  `etendo_defaults`). The dates keep their `@#Date@` defaults. The `remittanceType` selector adds `autoSelect: "single"` to its response (SPA: auto-select only when exactly one type is offered, so the user chooses among several), and a callout on `financialAccount` answers the generic `name$_placeholder` (the type is cleared).
+  **A create must choose both** (ETP-6516, every channel: REST single, batch, MCP): without `financialAccount` → 422 `ETGO_RemittanceAccountRequired`, without `remittanceType` → 422 `ETGO_RemittanceTypeRequired` (catalog-only `neo_hints`, no `AD_MESSAGE` row), refused first in `RemittanceHeaderWrites` so the generic first-combo-option injection never picks them. "Sent" is judged on the caller's own keys (`NeoContext.ATTR_CLIENT_PROVIDED_FIELDS` on MCP/batch, where defaults are injected before the pre-hook; the body on REST); blank or null counts as not sent. Updates that omit them are untouched.
 - **Lines** (`RemittanceLinesHandler`): `GET`, and `DELETE` while the remittance is not processed
   (the generic delete, which is all REM's `DeleteRemittanceLineActionHandler` does; a processed
   one is `422 ETGO_RemittanceProcessedNotEditable`, and `REM_REMITTANCELINE_TRG` refuses it too).
@@ -3670,6 +3681,23 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     `{created, updated, removed, message}`, counted in dues. Removal is explicit on purpose: the
     dialog is paginated and searchable, so "whatever is not in the list" would drop every due off
     the loaded page.
+  - `refreshLine` (POST; body `{lineId}`; ETP-6516; `RemittanceLineRefresh`) — refreshes a line (the ↺ arrow of «A remesar» in the SPA).
+    A payment registered on the invoice AFTER its line was added splits the due's schedule detail
+    (the paid 5.00 keeps the line, the rest, 9.52, is a new free detail). The line then points to a
+    paid detail: the file check says `ETGO_RemittanceFileLineDueSettled` (below), the inline «A remesar»
+    edit is refused (`ETGO_RemittanceLineDueSettled` while part of the due is free; amount invalid with max
+    0 when nothing is) and Classic would refuse to process («Out of range payment amount»). `syncDueItems`
+    cannot repair it: an included due sent with its current amount is left alone. `refreshLine`, in one
+    transaction: takes the amount the due has in this remittance (all its lines), caps it at the due's
+    free part (the candidate rules, `RemittanceDueItems.outstandingOf`: a part held by another unprocessed
+    remittance is not counted), removes those lines and adds the due back through the same
+    `REMSelectInvoicesAndOrders` run, which spreads the amount over the free details → `{refreshed, amount,
+    message}`. The new lines get new ids and go to the end of the line order. 422: `ETGO_RemittanceLineRefreshNotFound`
+    (the line is not in this remittance), `ETGO_RemittanceLineRefreshNoDue` (a line with no invoice due),
+    `ETGO_RemittanceLineRefreshNothingFree` (`{0}` = invoice; nothing is left to remit, the line can only
+    be removed), `ETGO_RemittanceProcessedNotEditable` (processed remittance), `ETGO_RemittanceDueItemsSelectionFailed`
+    and the taken-detail guard (both roll back). Same channels (REST, `etendo_action`, batch) and flag gate as
+    the other due-items actions; entity behavior stays inside the remittance customization.
   - **Taken-detail guard (CP-16, ETP-6247), both actions.** After REM wrote the lines, every line
     of the remittance must point to a FREE schedule detail: no payment linked
     (`paymentDetails is null`) and not held by another unprocessed remittance
@@ -3683,6 +3711,12 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     without a payment; 0 for a line whose own detail already has one), never against
     `FIN_PAYMENT_SCHEDULE.outstandingAmount`, which still counts what a confirmed but uncollected
     remittance holds (`ETGO_RemittanceFileLineAmountInvalid` with that free amount as the max).
+    **Due settled (ETP-6516):** when the line's own detail has a payment but the due still has a free
+    amount (`InvoiceRemittance.payableAmount ≠ 0`), the line problem is `ETGO_RemittanceFileLineDueSettled`
+    (`{1}` = invoice, `{2}` = the free amount; a `scope: line` problem with `lineId`, `lineIds`,
+    `invoiceId`, `documentNo` as the other amount problems) instead of `…AmountInvalid`; with nothing
+    free left the old message stays (the line can only be removed). The message points to the ↺ arrow of «A remesar»
+    on the line: the SPA has no button next to it, the arrow calls `refreshLine`.
     That free amount does NOT subtract the details held by another draft remittance (they have no
     payment yet); the taken-detail guard only catches a line on the very same detail another
     draft holds, not two drafts sharing a due's free amount through different details.
@@ -8953,8 +8987,8 @@ below (ETP-5639); it used to be a fixed `2024-11-05`. None of this is what a
 client lists the server as — that is the alias chosen at registration (`claude mcp add <alias>`,
 `[mcp_servers.<alias>]`), and Claude does not render `serverInfo.icons` for custom connectors today.
 
-`tools/list` gives every tool a `title` next to its `name`, in the language of the user the token
-belongs to (`OBContext` language — MCP carries no client locale). Only the title is localized; the
+`tools/list` gives every tool a `title` next to its `name`, in the request language (`Accept-Language`,
+else the user's default language, §4.12.45). Only the title is localized; the
 `description` is read by the model and stays in English. Resolution (`McpToolTitles`):
 
 | Tool kind | Title source |
@@ -10007,7 +10041,12 @@ row. Three things generalize to any handler in this position:
   standard cost with `get(0)` over an unordered criteria, so overlapping date ranges make the
   applied cost depend on the query plan. The handler closes the adjacent ranges — what
   `StandardAlgorithm#insertCost` itself does — best-effort, so tidying failures never turn a valid
-  save into an error.
+  save into an error. Since ETP-6504 it does the same after a `PATCH`/`PUT` of a manual row, which
+  `handle` first re-validates against the stored dates (a PATCH carries only what changes).
+  Ranges are only shortened, never extended.
+
+The handler is bound by `@NeoExtension(spec = "product", entity = "costing")` (ETP-6504); its
+`Java_Qualifier` was removed.
 
 The class javadoc in `ProductCostingHandler.java` carries the per-column rationale (which core
 class reads each flag, and what breaks if it is wrong); the user-facing behaviour is written up in
@@ -17394,8 +17433,8 @@ get a stored PDF (`storesFor`, default: completed `CO`; a quotation: any non-dra
 **Language — the same rule as the email.** A PDF the server renders through the MCP is printed in **Spanish (`es_ES`) by default**, the
 default of `etendo_send_document_email` (`McpDocumentEmailRequest.DEFAULT_LANGUAGE`, one constant): the eager render after `etendo_action` /
 `etendo_action_batch` and the render of `etendo_get_document_pdf` use it. `etendo_send_document_email` renders in **the email's own language**
-(`language`, `es_ES` when omitted), so an email and the PDF it carries always match. An MCP call carries no `Accept-Language`, so the
-context's language would have been the user's AD default (an `en_US` admin got an English PDF inside a Spanish email). **A stored PDF that is
+(`language`, `es_ES` when omitted), so an email and the PDF it carries always match. Without that fixed default the
+context's language would have been the call's request language or the user's AD default (§4.12.45; an `en_US` admin got an English PDF inside a Spanish email). **A stored PDF that is
 current is served as it is, whatever its language** — it is never re-rendered only to change language (kept simple on purpose).
 
 **Never two stores of one document.** A render queued or running in this JVM is joined, not duplicated (the agent's usual "Complete, then ask
@@ -17761,8 +17800,8 @@ the database) could be saved as `null` through the MCP, which the form never all
   ETP-5840 and ETP-5473 refusals: an `IsTranslated='Y'` `AD_MESSAGE_TRL` row of the request
   language, else `messages/neo_hints_<lang>.properties` (the versioned Spanish; `es_ES` and
   `es_AR` both read `neo_hints_es`), else the English `AD_MESSAGE` text. The request language is
-  the GO locale (`NeoLanguage.currentCode()`), which on MCP is the AD user's `default_ad_language`
-  (MCP clients send no `Accept-Language`): the user must be `es_ES` to read Spanish. Status, error
+  the GO locale (`NeoLanguage.currentCode()`), which on MCP is the call's valid `Accept-Language`,
+  else the AD user's `default_ad_language` (§4.12.45). Status, error
   code and `missingFields` are unchanged. Other 422 messages of `McpToolRouter` (for example the
   shared write preflight) are still English-only; this change localizes only this rule.
 - **What this newly refuses on every spec:** a GET-then-PUT echo of a mandatory field that is already
@@ -18086,6 +18125,34 @@ version), `ETGO_MCP_ROUTINE_VERSION` (parameters and steps per version, cascade-
 no DAL entity — so saving a routine or recording an execution never joins or rolls back with the steps' business
 transaction. A failure to record an execution is logged and the answer carries no `executionId`; the steps' outcome
 is unchanged. Executions are kept indefinitely for now.
+
+#### 4.12.45 Response language: `Accept-Language` on the MCP endpoint (ETP-6401)
+
+An MCP call is answered in the language of its `Accept-Language` header when that language is valid
+and active; otherwise in the AD user's default language (`AD_User.Default_AD_Language`). The header
+is applied to the call's `OBContext` before `NeoLanguage.captureRequestCode()`, so messages remapped
+from Classic follow it too. It covers `tools/list`, `tools/call`, `resources/list` and
+`resources/read`, per request: the previous language is restored in `finally`, so nothing persists
+across calls of the same `Mcp-Session-Id`. There is no per-call language argument.
+
+- **Accepted formats:** `en-US` and `en_US`. In a list (`en-US,en;q=0.9`) the **first** entry wins
+  and q-values are ignored (`NeoLanguage.fromAcceptLanguage`, the same validation `NeoLanguage` applies
+  on the REST surfaces, which pass the raw header and accept only `xx_YY`).
+- **Fallback:** an absent or blank header, a bare tag (`en`), `*`, malformed input, or an unknown or
+  inactive `xx_YY` code keeps the user's default language, silently. The header never fails a call.
+- **What is localized:** business validation messages (Classic/DAL messages, `NeoMessageText` hints)
+  and the tool titles of §4.12.15. **Router contract errors** (`McpRouterErrorBodies`,
+  `McpToolResponses`) stay in English with stable machine-readable codes; tool `description`s stay in
+  English; the PDF/email language keeps its own rule (§4.12.38, §4.12.39).
+- **External MCP clients** do not follow the Etendo UI locale (it lives only in the browser's
+  `localStorage`); only the embedded GO chat sends the header. Configure it on the server entry, e.g.
+  `claude mcp add --transport http <alias> <url> --header "Accept-Language: en-US"`, or
+  `"headers": {"Accept-Language": "en-US"}` in a JSON client config.
+- **QA:** user with `Default_AD_Language = es_ES`, server registered with `Accept-Language: en-US`;
+  make `etendo_update` fail a business validation (e.g. clear a required header field, §4.12.41) and
+  call `etendo_action` with an action not allowed in the document's state: the messages come back in
+  English. Without the header, or with `en` / `*`: Spanish. An unknown field keeps its English
+  contract error and stable code in every case.
 
 #### Classic process buttons with a scheduling bundle — verdict per button (ETP-5812)
 

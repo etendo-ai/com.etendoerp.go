@@ -49,6 +49,7 @@ import com.etendoerp.go.oauth2.OAuth2Filter;
 import com.etendoerp.go.payment.EnvironmentAccessGuard;
 import com.etendoerp.go.schemaforge.NeoPrintAfterComplete;
 import com.etendoerp.go.schemaforge.NeoWriteChannel;
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.etendoerp.go.schemaforge.NeoTenantWriteGuard;
 import com.etendoerp.go.session.GoLegacyBearer;
 import com.etendoerp.go.session.GoNeoAuth;
@@ -93,6 +94,8 @@ public class McpServlet extends HttpServlet {
   private static final String UNKNOWN_CLIENT = "unknown";
   /** Message prefix of a JSON-RPC "method not found". */
   private static final String METHOD_NOT_FOUND_PREFIX = "Method not found: ";
+  /** Request header naming the language the call's messages are answered in. */
+  private static final String HEADER_ACCEPT_LANGUAGE = "Accept-Language";
   /** The legacy-era liveness method, removed by MCP 2026-07-28. */
   private static final String PING = "ping";
   /** Where MCP 2026-07-28 requests carry the client's identity, under {@code params._meta}. */
@@ -177,6 +180,8 @@ public class McpServlet extends HttpServlet {
           ENVIRONMENT_UNVERIFIED);
       return;
     }
+    identity = identity.withLanguage(
+        NeoLanguage.fromAcceptLanguage(request.getHeader(HEADER_ACCEPT_LANGUAGE)));
     boolean accessAllowed;
     try {
       accessAllowed = isEnvironmentAccessAllowed(response, identity);
@@ -916,7 +921,7 @@ public class McpServlet extends HttpServlet {
   private JSONObject handleToolsList(AuthIdentity identity) throws Exception {
     return McpSessionManager.executeInContext(
         identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
+        identity.orgId, null, identity.language, () -> {
           OBContext.setAdminMode(true);
           try {
             ToolRegistry registry = new ToolRegistry();
@@ -972,7 +977,7 @@ public class McpServlet extends HttpServlet {
     try {
       return NeoTenantWriteGuard.call(() -> McpSessionManager.executeInContext(
           identity.userId, identity.roleId, identity.clientId,
-          identity.orgId, null, () -> {
+          identity.orgId, null, identity.language, () -> {
             OBContext.setAdminMode(true);
             try {
               McpToolRouter router = new McpToolRouter();
@@ -998,7 +1003,7 @@ public class McpServlet extends HttpServlet {
     McpAuthorizationService.authorizeResourceRead(scopes);
     return McpSessionManager.executeInContext(
         identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
+        identity.orgId, null, identity.language, () -> {
           OBContext.setAdminMode(true);
           try {
             McpResourceProvider provider = new McpResourceProvider();
@@ -1027,7 +1032,7 @@ public class McpServlet extends HttpServlet {
     McpAuthorizationService.authorizeResourceRead(scopes);
     return McpSessionManager.executeInContext(
         identity.userId, identity.roleId, identity.clientId,
-        identity.orgId, null, () -> {
+        identity.orgId, null, identity.language, () -> {
           OBContext.setAdminMode(true);
           try {
             McpResourceProvider provider = new McpResourceProvider();
@@ -1142,19 +1147,33 @@ public class McpServlet extends HttpServlet {
     final String clientId;
     final String orgId;
     final String scopes;
+    /** Request language ({@code xx_YY}) from {@code Accept-Language}; {@code null} when absent. */
+    final String language;
 
     AuthIdentity(String userId, String roleId, String clientId, String orgId, String scopes) {
+      this(userId, roleId, clientId, orgId, scopes, null);
+    }
+
+    AuthIdentity(String userId, String roleId, String clientId, String orgId, String scopes,
+        String language) {
       this.userId = userId;
       this.roleId = roleId;
       this.clientId = clientId;
       this.orgId = orgId;
       this.scopes = scopes;
+      this.language = language;
     }
 
     /** The same identity acting on {@code effectiveClientId}; {@code this} when it is unchanged. */
     AuthIdentity withClientId(String effectiveClientId) {
       return StringUtils.equals(clientId, effectiveClientId) ? this
-          : new AuthIdentity(userId, roleId, effectiveClientId, orgId, scopes);
+          : new AuthIdentity(userId, roleId, effectiveClientId, orgId, scopes, language);
+    }
+
+    /** The same identity answering in {@code requestLanguage}; {@code this} when it is unchanged. */
+    AuthIdentity withLanguage(String requestLanguage) {
+      return StringUtils.equals(language, requestLanguage) ? this
+          : new AuthIdentity(userId, roleId, clientId, orgId, scopes, requestLanguage);
     }
   }
 
