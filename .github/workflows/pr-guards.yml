@@ -1,0 +1,425 @@
+name: PR Guards
+
+# ETP-6570: the short, offline PR checks of this module in one workflow, one job per check. They
+# were seven workflows (branch-merge-policy, extension-guardrails, test-hygiene,
+# unit-test-classification, test-cells, xml-order-check, hooks-verification), each with its own
+# runner start and its own row in the PR. Every job keeps its former id and name, so the check
+# names, and the branch protection that requires `verify` on develop and main, do not change.
+#
+# Path filters moved from `on:` into the `changes` job, because a workflow can only filter all its
+# jobs at once. A job whose files did not change is skipped, and GitHub counts a skipped job as
+# passing.
+#
+# Every job runs on every event, `edited` included. `edited` is here for Branch Merge Policy, which
+# must re-run when a PR's base branch changes. A job skipped on that event would post a skipped
+# `verify` on the head commit, and a skipped required check passes: a title edit would then clear a
+# failed hooks check. Running all of them costs seconds and closes that hole.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+# An `edited` run gets its own group, as in etendo_schema_forge's pr-guards.yml: a title or base edit
+# does not cancel the run of the push that opened or updated the PR.
+concurrency:
+  group: pr-guards-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && 'edited' || 'code' }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      test-hygiene: ${{ steps.filter.outputs.test-hygiene }}
+      unit-test-classification: ${{ steps.filter.outputs.unit-test-classification }}
+      test-cells: ${{ steps.filter.outputs.test-cells }}
+      xml: ${{ steps.filter.outputs.xml }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Match the changed files against each check's paths
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The former `on.pull_request.paths` of each workflow, as regular expressions. A change to
+          # this workflow runs every check.
+          # The same three-dot diff GitHub's path filter uses. If it cannot be computed, run all.
+          if ! changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
+            echo "::warning::Could not diff $BASE_SHA...$HEAD_SHA; running every check."
+            changed='.github/workflows/pr-guards.yml'
+          fi
+          echo "Changed files:"; printf '%s\n' "$changed" | sed 's/^/  /'
+          match() {
+            if printf '%s\n' "$changed" | grep -Eq "$2|^\.github/workflows/pr-guards\.yml$"; then hit=true; else hit=false; fi
+            echo "$1=$hit" | tee -a "$GITHUB_OUTPUT"
+          }
+          match test-hygiene '^src-test/.*\.java$|^scripts/(check-test-hygiene|test_check_test_hygiene)\.py$'
+          match unit-test-classification '^src-test/.*\.java$|^build\.gradle$|^scripts/(check-unit-test-classification\.sh|check-diff-coverage\.py|test_check_diff_coverage\.py|test_git_conventions\.py|back-merge-main\.sh|test_back_merge_main\.py|sonar-base-branch\.sh|test_sonar_base_branch\.py|compare-sonar-coverage\.py|test_compare_sonar_coverage\.py|full-pipeline-pilot-report\.py|test_full_pipeline_pilot_report\.py|test_relevance\.py|test_post_rewrite\.py)$|^\.githooks/(lib/git-conventions\.sh|lib/relevance\.sh|lib/hooks-proof\.sh|post-rewrite)$'
+          match test-cells '^src-test/|^scripts/(check-test-cells|test_check_test_cells)\.py$'
+          match xml '^src-db/database/sourcedata/.*\.xml$'
+
+  # Restricts which source branch a PR may come from, based on its target:
+  #   -> main            only from hotfix/* or mergeblock/* (the daily cut)
+  #   -> develop         from anywhere (feature/*, fix/*, chore/*, epic/*, main back-merge)
+  #   -> anything else   from anywhere (unrestricted)
+  # ETP-5028: features go straight to develop. ETP-5695: the daily cut reaches main as
+  # mergeblock/ETP-XXXX (docs/branch-workflow.md § Daily Cut). ETP-5885: develop no longer reaches
+  # main directly; main is reachable only through a cut or a hotfix.
+  check-branch-policy:
+    name: Validate source branch for target
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate source branch is allowed for this target
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          echo "PR: $HEAD_REF -> $BASE_REF"
+          case "$BASE_REF" in
+            main)
+              case "$HEAD_REF" in
+                hotfix/*|mergeblock/*) ;;
+                *)
+                  echo "::error::'main' only accepts PRs from 'hotfix/*' or 'mergeblock/*' (got '$HEAD_REF'). Changes reach main through the daily cut (mergeblock/ETP-XXXX)."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            develop)
+              echo "'develop' accepts PRs from any branch — no restriction."
+              ;;
+            *)
+              echo "No source-branch restriction defined for target '$BASE_REF'."
+              ;;
+          esac
+          echo "OK — '$HEAD_REF' -> '$BASE_REF' is allowed."
+
+  # Verifies that every commit in the PR was created with the git hooks active (Hooks-Verified
+  # trailer, stamped by commit-msg after pre-commit passes). The pre-push only protects developers
+  # who have the hooks installed; this job catches the rest and cannot be bypassed with
+  # --no-verify. Required on develop and main as `verify`: keep the job id, and never put it
+  # behind a path filter.
+  verify:
+    if: github.base_ref == 'main' || github.base_ref == 'develop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Hooks-Verified trailer on all PR commits
+        env:
+          # Roll-out guard: only commits authored on/after this date are enforced,
+          # so existing history does not have to be rewritten.
+          HOOKS_ENFORCE_SINCE: '2026-07-30'
+        run: |
+          git fetch --no-tags origin "${{ github.base_ref }}"
+          ./scripts/verify-hooks-trailer.sh "origin/${{ github.base_ref }}" HEAD
+
+  # Keeps new customizations off the legacy Java_Qualifier binding (ETP-5588, see the
+  # neo-extension-migration skill in etendo_schema_forge):
+  #   - make extension-parity: the distinct Java_Qualifier count must equal EXTENSION_CEILING
+  #     (a migration lowers it in the same PR; nothing may raise it)
+  #   - scripts/check-extension-guardrails.py: no new @Named-only NeoHandler, no new direct
+  #     getJavaQualifier() read, no spec name in a generic service; the allowlist only shrinks.
+  # Offline: reads committed sources and src-db XML, no DB and no build.
+  extension-guardrails:
+    name: NeoExtension guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unit-test the guardrail scripts
+        run: python3 -m unittest discover -s scripts
+
+      - name: The qualifier count never rises
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Compared with the base branch's real count, not its EXTENSION_CEILING: before
+          # ETP-5588 the ceiling was not enforced and had fallen behind the data.
+          count() { python3 -c 'import re,sys; print(len(set(re.findall(r"<JAVA_QUALIFIER><!\[CDATA\[([^\]]*)\]\]>", sys.stdin.read()))))'; }
+          base=$(git show "$BASE_SHA:src-db/database/sourcedata/ETGO_SF_ENTITY.xml" | count)
+          head=$(count < src-db/database/sourcedata/ETGO_SF_ENTITY.xml)
+          echo "distinct Java_Qualifier base=$base head=$head"
+          if [ "$head" -gt "$base" ]; then
+            echo "::error::The distinct Java_Qualifier count rose from $base to $head. New customizations use @NeoExtension(spec, entity), not Java_Qualifier."
+            exit 1
+          fi
+
+      - name: Qualifier count equals the ceiling
+        run: make extension-parity
+
+      - name: No new legacy binding, qualifier read or spec literal
+        run: python3 scripts/check-extension-guardrails.py
+
+  # Reuse-first test protocol on the JUnit classes a PR adds or modifies
+  # (policy: etendo_schema_forge docs/testing/test-reuse-policy.md):
+  #   - missing `@covers <FQN>` in the test class Javadoc
+  #   - `@covers` naming a class that does not exist under src/
+  #   - a NEW test file named after a ticket (etp-?NNNN)
+  # Logic lives in scripts/check-test-hygiene.py so it can be unit-tested.
+  test-hygiene:
+    name: Validate changed test classes
+    needs: changes
+    if: needs.changes.outputs.test-hygiene == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # ROLLOUT (ETP-5511, see etendo_schema_forge docs/testing/test-reuse-policy.md): annotate-only from 2026-09-26.
+      # On 2026-10-10 flip this single switch to `block` so findings fail the job.
+      TEST_HYGIENE_MODE: annotate
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unit-test the hygiene script
+        run: python3 -m unittest discover -s scripts
+
+      - name: Check changed test classes
+        run: |
+          python3 scripts/check-test-hygiene.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+
+  # goTestUnit (build.gradle, ETP-5695) runs this module's Java tests with no database and picks
+  # them by name: every *IntegrationTest is left out. A test that reaches OBBaseTest/WeldBaseTest
+  # under any other name would run there and fail with a DAL stack trace that reads like broken
+  # infrastructure. scripts/check-unit-test-classification.sh turns that into an explicit error
+  # naming the class and its rename. The same job unit-tests the scripts and hook libraries the
+  # pre-push relies on, scripts/back-merge-main.sh and scripts/sonar-base-branch.sh.
+  unit-test-classification:
+    name: Keep DB-backed tests out of goTestUnit
+    needs: changes
+    if: needs.changes.outputs.unit-test-classification == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Unit-test the scripts
+        run: python3 -m unittest discover -s scripts
+
+      - name: Check the unit/integration split
+        run: bash scripts/check-unit-test-classification.sh
+
+  # Every JUnit test class under src-test/src must be in exactly one cell file (src-test/cells/).
+  # The per-cell report and the Datadog board read those files: a test of no cell reaches no team
+  # when it fails (ETP-6153). Same rules as `./gradlew goCellCheck`; the logic lives in
+  # scripts/check-test-cells.py so it can be unit-tested and run without the Etendo project.
+  test-cells:
+    name: Every test class has a cell
+    needs: changes
+    if: needs.changes.outputs.test-cells == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Unit-test the cell check
+        run: python3 -m unittest scripts/test_check_test_cells.py
+
+      - name: Check src-test/cells
+        run: python3 scripts/check-test-cells.py
+
+  # Sourcedata XML: records in ascending UUID order, the ETGO_SF_ENTITY and ETGO_SF_FIELD unique
+  # constraints, and no orphan entity or field. check-etgo-xml.sh runs the same checks locally.
+  check-xml-order:
+    name: Validate XML record ordering
+    needs: changes
+    if: needs.changes.outputs.xml == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check sourcedata XML record order
+        run: |
+          EXIT_CODE=0
+
+          for xml_file in src-db/database/sourcedata/*.xml; do
+            [ -f "$xml_file" ] || continue
+
+            # Extract record IDs from opening tags: <!--ID--><TABLE>
+            ids=$(grep -oE '<!--[A-Fa-f0-9]+--><[A-Z_]+>' "$xml_file" \
+                  | sed 's/<!--\([A-Fa-f0-9]*\)-->.*/\1/' \
+                  | tr '[:lower:]' '[:upper:]')
+
+            [ -z "$ids" ] && continue
+
+            sorted=$(echo "$ids" | sort)
+
+            if [ "$ids" != "$sorted" ]; then
+              echo "::error file=${xml_file}::Records are NOT in ascending UUID order"
+
+              # Show first out-of-order pair
+              prev=""
+              while IFS= read -r current; do
+                if [ -n "$prev" ] && [ "$(printf '%s\n%s' "$prev" "$current" | sort | head -1)" != "$prev" ]; then
+                  echo "  First violation: $prev should come before $current"
+                  break
+                fi
+                prev="$current"
+              done <<< "$ids"
+
+              EXIT_CODE=1
+            fi
+          done
+
+          if [ $EXIT_CODE -eq 0 ]; then
+            echo "All sourcedata XML files have correctly ordered records."
+          fi
+
+          exit $EXIT_CODE
+
+  check-xml-unique-constraints:
+    name: Validate XML unique constraints
+    needs: changes
+    if: needs.changes.outputs.xml == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check ETGO_SF_ENTITY unique constraint (ETGO_SF_SPEC_ID, NAME)
+        run: |
+          python3 - <<'PYEOF'
+          import xml.etree.ElementTree as ET
+          import sys
+
+          xml_file = "src-db/database/sourcedata/ETGO_SF_ENTITY.xml"
+          tree = ET.parse(xml_file)
+          root = tree.getroot()
+
+          seen = {}
+          errors = []
+
+          for entity in root.findall("ETGO_SF_ENTITY"):
+              eid   = (entity.findtext("ETGO_SF_ENTITY_ID") or "").strip()
+              spec  = (entity.findtext("ETGO_SF_SPEC_ID")   or "").strip()
+              name  = (entity.findtext("NAME")               or "").strip()
+              key   = (spec, name)
+
+              if key in seen:
+                  errors.append(
+                      f"Duplicate (ETGO_SF_SPEC_ID={spec}, NAME={name}): "
+                      f"IDs {seen[key]} and {eid}"
+                  )
+              else:
+                  seen[key] = eid
+
+          if errors:
+              print(f"::error file={xml_file}::Unique constraint violation in ETGO_SF_ENTITY")
+              for e in errors:
+                  print(f"  {e}")
+              sys.exit(1)
+          else:
+              print("ETGO_SF_ENTITY: no unique constraint violations found.")
+          PYEOF
+
+  check-xml-field-uniqueness:
+    name: Validate ETGO_SF_FIELD uniqueness (ENTITY_ID, AD_COLUMN_ID)
+    needs: changes
+    if: needs.changes.outputs.xml == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check ETGO_SF_FIELD unique constraint (ETGO_SF_ENTITY_ID, AD_COLUMN_ID)
+        run: |
+          python3 - <<'PYEOF'
+          import xml.etree.ElementTree as ET
+          import sys
+
+          xml_file = "src-db/database/sourcedata/ETGO_SF_FIELD.xml"
+          tree = ET.parse(xml_file)
+          root = tree.getroot()
+
+          seen = {}
+          errors = []
+
+          for field in root.findall("ETGO_SF_FIELD"):
+              fid    = (field.findtext("ETGO_SF_FIELD_ID")  or "").strip()
+              entity = (field.findtext("ETGO_SF_ENTITY_ID") or "").strip()
+              col    = (field.findtext("AD_COLUMN_ID")      or "").strip()
+              # Skip rows without a column (process params for some spec types)
+              if not col:
+                  continue
+              key = (entity, col)
+
+              if key in seen:
+                  errors.append(
+                      f"Duplicate (ETGO_SF_ENTITY_ID={entity}, AD_COLUMN_ID={col}): "
+                      f"IDs {seen[key]} and {fid}"
+                  )
+              else:
+                  seen[key] = fid
+
+          if errors:
+              print(f"::error file={xml_file}::Unique constraint violation in ETGO_SF_FIELD")
+              print("Each (entity, column) pair must map to a single field row.")
+              print("Duplicates make push-to-neo non-deterministic (Y/N flip across runs).")
+              for e in errors:
+                  print(f"  {e}")
+              sys.exit(1)
+          else:
+              print("ETGO_SF_FIELD: no unique constraint violations found.")
+          PYEOF
+
+  check-xml-orphans:
+    name: Validate XML referential integrity
+    needs: changes
+    if: needs.changes.outputs.xml == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check orphan entities and fields
+        run: |
+          python3 - <<'PYEOF'
+          import xml.etree.ElementTree as ET
+          import sys
+
+          def get_ids(filepath, tag, id_field):
+              root = ET.parse(filepath).getroot()
+              return {(e.findtext(id_field) or "").strip() for e in root.findall(tag)}
+
+          spec_ids   = get_ids("src-db/database/sourcedata/ETGO_SF_SPEC.xml",   "ETGO_SF_SPEC",   "ETGO_SF_SPEC_ID")
+          entity_ids = get_ids("src-db/database/sourcedata/ETGO_SF_ENTITY.xml", "ETGO_SF_ENTITY", "ETGO_SF_ENTITY_ID")
+
+          errors = []
+
+          for e in ET.parse("src-db/database/sourcedata/ETGO_SF_ENTITY.xml").getroot().findall("ETGO_SF_ENTITY"):
+              eid  = (e.findtext("ETGO_SF_ENTITY_ID") or "").strip()
+              spec = (e.findtext("ETGO_SF_SPEC_ID")   or "").strip()
+              if spec not in spec_ids:
+                  errors.append(f"ETGO_SF_ENTITY {eid} references missing ETGO_SF_SPEC_ID={spec}")
+
+          for f in ET.parse("src-db/database/sourcedata/ETGO_SF_FIELD.xml").getroot().findall("ETGO_SF_FIELD"):
+              fid    = (f.findtext("ETGO_SF_FIELD_ID")  or "").strip()
+              entity = (f.findtext("ETGO_SF_ENTITY_ID") or "").strip()
+              if entity not in entity_ids:
+                  errors.append(f"ETGO_SF_FIELD {fid} references missing ETGO_SF_ENTITY_ID={entity}")
+
+          if errors:
+              print("::error::Referential integrity violations in sourcedata XMLs")
+              for e in errors:
+                  print(f"  {e}")
+              sys.exit(1)
+          else:
+              print("No orphan records found.")
+          PYEOF

@@ -10,7 +10,7 @@ FAIL="\033[31m✘\033[0m"
 GLOBAL_EXIT=0
 
 # ── 1. Record order (UUID ascending) ────────────────────────────
-# Mirror the CI workflow (.github/workflows/xml-order-check.yml), which validates
+# Mirror the CI workflow (the XML jobs of .github/workflows/pr-guards.yml), which validates
 # ALL sourcedata XMLs — not just ETGO_*. This catches out-of-order records in
 # shared dictionary files such as AD_COLUMN.xml and AD_ELEMENT.xml too.
 echo "── Record order ──"

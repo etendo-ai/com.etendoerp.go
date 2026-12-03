@@ -9914,7 +9914,7 @@ contracts in discover, `protectedCreateCalloutFields`, the action surface of tab
 the report path — resolves through these, so an entity bound **only** by annotation behaves
 exactly as a qualifier-bound one on every surface.
 
-**Guardrails (CI, `.github/workflows/extension-guardrails.yml`).**
+**Guardrails (CI, the `extension-guardrails` job of `.github/workflows/pr-guards.yml`).**
 
 - `make extension-parity` is a ratchet: the distinct `Java_Qualifier` count must **equal**
   `EXTENSION_CEILING`. Migrating a handler lowers the ceiling in the same PR; the job also fails if
