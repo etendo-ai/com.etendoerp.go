@@ -87,6 +87,9 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  *       import with DUA ({@link PurchaseInvoiceImportDua#isImportDua}) is refused with 422
  *       {@code validation_error} (field {@code tax}): the check must be saved on the invoice
  *       first. Deleting a row left on an invoice unchecked later stays allowed.</li>
+ *   <li><b>Line number</b>: a create without a caller-sent {@code lineNo} gets max(line) + 10
+ *       over the invoice's tax lines (10 on the first), as the DEFAULTS post-hook proposes
+ *       ({@link #assignNextLineNo}).</li>
  * </ul>
  *
  * <p>Nothing here names another entity; it is the customization of
@@ -329,7 +332,31 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
       return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_DUA_REQUIRED);
     }
     applyComputedTaxAmount(invoice, existing, body);
+    if (create) {
+      assignNextLineNo(context, body, invoice.getId());
+    }
     return null;
+  }
+
+  /**
+   * A create without a caller-sent {@code lineNo} gets max(line) + 10 over the invoice's tax lines
+   * ({@link #nextTaxLineNo}), the same number the DEFAULTS post-hook proposes. Without it the
+   * generic default gave 10 whatever the invoice held: a {@code /batch} create duplicated an
+   * existing line 10. A {@code lineNo} the caller sent is kept; on MCP (single and {@code /batch})
+   * the defaults pass may already have put a generic one in the body, so the caller's key set
+   * ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}) decides. The read runs in the request's
+   * session: an earlier create of the same {@code /batch} was flushed by its own insert, so two
+   * rows in one batch get 10 and 20. Left as it is when the read fails.
+   */
+  static void assignNextLineNo(NeoContext context, JSONObject body, String invoiceId) {
+    if (body == null || invoiceId == null || callerSent(context, body, FIELD_LINE_NO)) {
+      return;
+    }
+    try {
+      body.put(FIELD_LINE_NO, nextTaxLineNo(invoiceId));
+    } catch (JSONException | RuntimeException e) {
+      // the generic default stands
+    }
   }
 
   /**
@@ -382,7 +409,8 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
   /**
    * The generic {@code lineNo} default ignores the invoice's existing tax lines (it proposed 10 on
    * an invoice with lines 10 and 20). Replaced by max(line) + 10 over the invoice's
-   * {@code C_InvoiceTax} rows, automatic ones included — the SPA's own {@code nextTaxLineNo} and
+   * {@code C_InvoiceTax} rows ({@link #nextTaxLineNo}, which a create without {@code lineNo} also
+   * gets: {@link #assignNextLineNo}), automatic ones included — the SPA's own {@code nextTaxLineNo} and
    * Classic's {@code MAX(LINE)+10}. Read with the caller's access; left as it is without a parent
    * or when the read fails. Keeps the type the default came with (text or number).
    */
@@ -391,13 +419,18 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
       return;
     }
     try {
-      Long max = maxTaxLineNo(invoiceId);
-      long next = (max == null ? 0L : max) + LINE_STEP;
+      long next = nextTaxLineNo(invoiceId);
       Object current = defaults.opt(FIELD_LINE_NO);
       defaults.put(FIELD_LINE_NO, current instanceof String ? String.valueOf(next) : next);
     } catch (JSONException | RuntimeException e) {
       // the generic default stands
     }
+  }
+
+  /** max(line) + 10 over the invoice's tax lines, or 10 when it has none. */
+  static long nextTaxLineNo(String invoiceId) {
+    Long max = maxTaxLineNo(invoiceId);
+    return (max == null ? 0L : max) + LINE_STEP;
   }
 
   /** The highest {@code Line} of the invoice's tax lines, or {@code null} when it has none. */
@@ -433,12 +466,22 @@ public class PurchaseInvoiceTaxExtension implements NeoHandler {
    * pre-hook runs first and the body is what the caller sent.
    */
   static boolean callerSentTax(NeoContext context, JSONObject body) {
-    if (body == null || !hasReference(body.opt(FIELD_TAX))) {
+    return body != null && hasReference(body.opt(FIELD_TAX))
+        && callerSent(context, body, FIELD_TAX);
+  }
+
+  /**
+   * Whether the caller itself sent a value for {@code field}: a present value in the body and,
+   * when the request carries it (MCP single and {@code /batch}), the field among the keys the
+   * caller sent ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}).
+   */
+  static boolean callerSent(NeoContext context, JSONObject body, String field) {
+    if (body == null || !isPresent(body.opt(field))) {
       return false;
     }
     Object provided = context == null ? null
         : context.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
-    return !(provided instanceof Collection) || ((Collection<?>) provided).contains(FIELD_TAX);
+    return !(provided instanceof Collection) || ((Collection<?>) provided).contains(field);
   }
 
   /** An update that names {@code tax} with no value would leave the row without one. */

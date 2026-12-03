@@ -105,6 +105,7 @@ public class PurchaseInvoiceTaxExtensionTest {
 
     // A draft, unsent purchase invoice without Múltiple DUA, with one manual tax row.
     invoice = mock(Invoice.class);
+    when(invoice.getId()).thenReturn(INVOICE_ID);
     when(invoice.getDocumentStatus()).thenReturn("DR");
     when(invoice.isProcessed()).thenReturn(false);
     when(invoice.isAeatsiiIssent()).thenReturn(false);
@@ -783,6 +784,113 @@ public class PurchaseInvoiceTaxExtensionTest {
 
     assertEquals(10L, numeric.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
     assertEquals("10", noParent.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+  }
+
+  // ── a create without lineNo gets max(line) + 10 (live: /batch created a second line 10) ──
+
+  /** The invoice's last tax line is {@code lineNos[i]} on the i-th read ({@code null}: none). */
+  @SuppressWarnings("unchecked")
+  private static org.openbravo.dal.service.OBQuery<InvoiceTax> mockLastTaxLine(Long... lineNos) {
+    org.openbravo.dal.service.OBQuery<InvoiceTax> query =
+        mock(org.openbravo.dal.service.OBQuery.class);
+    InvoiceTax[] rows = new InvoiceTax[lineNos.length];
+    for (int i = 0; i < lineNos.length; i++) {
+      if (lineNos[i] != null) {
+        rows[i] = mock(InvoiceTax.class);
+        when(rows[i].getLineNo()).thenReturn(lineNos[i]);
+      }
+    }
+    if (rows.length == 1) {
+      when(query.uniqueResult()).thenReturn(rows[0]);
+    } else {
+      when(query.uniqueResult()).thenReturn(rows[0],
+          java.util.Arrays.copyOfRange(rows, 1, rows.length));
+    }
+    when(OBDal.getInstance().createQuery(eq(InvoiceTax.class), anyString())).thenReturn(query);
+    return query;
+  }
+
+  @Test
+  public void aCreateWithoutLineNoGetsTheNextTaxLineNumber() throws Exception {
+    org.openbravo.dal.service.OBQuery<InvoiceTax> query = mockLastTaxLine(10L);
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+
+    assertNull(extension.handle(crud("POST", null, body)));
+
+    assertEquals(20L, body.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+    Mockito.verify(query).setNamedParameter("invoiceId", INVOICE_ID);
+  }
+
+  @Test
+  public void theFirstTaxRowCreatedWithoutLineNoIsLineTen() throws Exception {
+    mockLastTaxLine((Long) null);
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100);
+
+    assertNull(extension.handle(crud("POST", null, body)));
+
+    assertEquals(10L, body.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+  }
+
+  @Test
+  public void aLineNoTheCallerSentIsKept() throws Exception {
+    mockLastTaxLine(10L);
+    JSONObject body = newRow().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 100)
+        .put(PurchaseInvoiceTaxExtension.FIELD_LINE_NO, 50);
+
+    assertNull(extension.handle(crud("POST", null, body)));
+
+    assertEquals(50, body.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+  }
+
+  /**
+   * MCP {@code etendo_create} and MCP {@code /batch}: the defaults pass may already have put a
+   * generic {@code lineNo} in the body. Not a key the caller sent, so it is replaced.
+   */
+  @Test
+  public void aServerDefaultLineNoIsReplacedButACallerOneOnMcpIsKept() throws Exception {
+    mockLastTaxLine(10L);
+    JSONObject defaulted = newRow().put(PurchaseInvoiceTaxExtension.FIELD_LINE_NO, 10);
+    NeoContext create = crud("POST", null, defaulted);
+    create.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS,
+        java.util.Set.of(PurchaseInvoiceTaxExtension.FIELD_TAX));
+    JSONObject sent = newRow().put(PurchaseInvoiceTaxExtension.FIELD_LINE_NO, 10);
+    NeoContext createSent = crud("POST", null, sent);
+    createSent.setAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS, java.util.Set.of(
+        PurchaseInvoiceTaxExtension.FIELD_TAX, PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+
+    assertNull(extension.handle(create));
+    assertNull(extension.handle(createSent));
+
+    assertEquals(20L, defaulted.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+    assertEquals(10, sent.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+  }
+
+  /**
+   * Two tax creates in one {@code /batch}: the first row is flushed by its create, so the second
+   * create's in-session read sees it (modelled as the second read returning line 10).
+   */
+  @Test
+  public void twoCreatesInOneBatchGetTenAndTwenty() throws Exception {
+    mockLastTaxLine(null, 10L);
+    JSONObject first = newRow();
+    JSONObject second = newRow();
+
+    assertNull(extension.handle(crud("POST", null, first)));
+    assertNull(extension.handle(crud("POST", null, second)));
+
+    assertEquals(10L, first.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+    assertEquals(20L, second.get(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
+  }
+
+  /** An update never renumbers the row. */
+  @Test
+  public void anUpdateWithoutLineNoLeavesItAlone() throws Exception {
+    mockLastTaxLine(10L);
+    JSONObject body = new JSONObject().put(PurchaseInvoiceTaxExtension.FIELD_TAXABLE_AMOUNT, 5);
+
+    assertNull(extension.handle(crud("PATCH", TAX_ID, body)));
+
+    assertFalse(body.has(PurchaseInvoiceTaxExtension.FIELD_LINE_NO));
   }
 
   // ── import invoices only (FC1000070: a row saved while the check was on in the unsaved form) ─
