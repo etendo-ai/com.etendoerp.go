@@ -1789,6 +1789,8 @@ The service resolves `@param@` placeholders in OBUISEL HQL where clauses: `@AD_O
 
 **A resolved validation rule is one parenthesized group (ETP-5976).** `SelectorValidationResolver.resolveValidationSql` returns the rule as `( … )`. The same happens in Classic, where `ComboTableData` wraps the rule. The selector query ANDs the rule together with the OBUISEL where clause, the org filter and the search predicate, and none of those joins adds parentheses. So a rule with a top-level `OR` used to let a whole branch skip the search text and the org filter. One example is AD rule 800001, used on the header `C_Project_ID` of `C_Invoice`, `C_Order` and `M_InOut`: `status in (OP, OR) and (bp or purchase) or c_project_id = @c_project_id@`. Typing in the Project selector returned every open project. `splitTopLevelAnd` still splits the rule into AND-segments before they are resolved; only the joined result is wrapped. Do not wrap the segments that `resolveObuiselParams` re-joins: `SelectorAuxResolver` passes whole HQL statements through it. Covered by `SelectorValidationResolverTest` › `RuleGrouping`.
 
+**A rule variable compared with a Yes/No column is bound as a Boolean (ETP-6541).** Since ETP-6021 the HQL route binds rule variables as `:valParamN`. Hibernate types a parameter from the property it is compared with, so `M_PriceList.issopricelist = @isSOTrx@` bound as the String `"Y"` failed with `ClassCastException`: every `/defaults` of an order or invoice lost its price-list fallback, and so did the MCP lookups by name, which call the selector without a source entity (that is what keeps them off core `ComboTableData`). `SelectorValidationResolver.coerceBooleanParams` now binds `"Y"`/`"N"`/`"true"`/`"false"` as `Boolean` when every use of the parameter is a plain comparison with a boolean property of the target entity; any other value or property stays a bound String, so ETP-6021 still holds. Joined paths and `IN` lists are not coerced. Covered by `SelectorValidationResolverTest` › `BooleanParameterBinding` and `NeoSelectorServiceValuePagingIntegrationTest`. The selector error log now carries the exception text on its first line, because Datadog only receives that line.
+
 **Internal package split:**
 
 | Layer | Package / classes | Notes |
@@ -6286,9 +6288,31 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
 ```
 
 - **Window specs only.** Process (`P`) and report (`R`) specs never carry either key.
+- **Only windows the user can open (QA CP-10).** A `W` spec is also the API of windows the app
+  never opens on their own, and those carry neither key, so the agent never sends a person to a
+  page that does not exist (`McpDiscoverTool.opensAsWindow`). The real list is the SPA's menu
+  (`menu.json` plus its `apiOnlyWindows`), which the backend cannot read; the criterion is the
+  backend's own record of it, the window set the role permission matrix lists:
+  - a spec with an `AD_Window` opens when that window is **active and not in
+    `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS`** (`RoleAccessMatrix.isShownInUi`). That leaves out
+    `bp-location` (window 121 is inactive), `transaction-type` (only created inline from Match
+    Rule), `conversion-rate-downloader-log` (dropped from the menu, ETP-5068), and the Verifactu and
+    TicketBAI windows the Fiscal Monitor / Fiscal Configuration pages aggregate. Known gap:
+    `sii-config` and `sii-monitor` are those pages' representative windows in the matrix, so they
+    stay in the set and keep their links. A window GO stops showing goes into that set, which hides
+    it from the matrix and from these links at once;
+  - a spec with no `AD_Window` is a page the app builds itself (`not-posted-documents`,
+    `dashboard`) and opens; its name comes from the header customization's
+    `NeoHandler#windowDisplayName` (QA CP-12: `not-posted-documents` declares "Documentos no
+    contabilizados" / "Not Posted Documents").
+
+  The spec stays listed, with its entities, for the API.
 - `windowName` is the name of the spec's `AD_Window` in the **language of the token's user**
   (`OBContext` language), the same name the user sees in the app; the base name when no translation
-  exists. It never falls back to the process name (`McpToolTitles.windowNameForSpec`). The key is
+  exists. It never falls back to the process name (`McpToolTitles.windowNameForSpec`). This module
+  is not a translation module, so the Spanish names of its own windows (and of a window from a
+  module that ships no Spanish, like Remittance) are written by `EnsureWindowNameTranslationsScript`
+  on every `update.database` (QA CP-11: Invoice Inbox, Match Rule, Remittance). The key is
   omitted when the spec has no window or the lookup fails. **Exception (ETP-6365):** when the
   customization of the spec's header (level 0) entity declares another name
   (`NeoHandler#windowDisplayName`, empty by default) that name wins, here and in the

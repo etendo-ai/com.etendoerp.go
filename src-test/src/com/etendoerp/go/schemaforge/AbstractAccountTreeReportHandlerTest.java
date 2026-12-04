@@ -30,6 +30,7 @@ import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -464,6 +465,85 @@ class AbstractAccountTreeReportHandlerTest {
     } catch (Exception e) {
       return "Unexpected non-200 response, and the body could not be read either";
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Org filter (ETP-6147) — evaluated over the client's orgs, never per fact_acct line
+  // -------------------------------------------------------------------------
+
+  /** The SQL texts sent to {@code createNativeQuery} and the parameter names bound on them. */
+  static final class Captured {
+    final List<String> sql = new ArrayList<>();
+    final List<String> binds = new ArrayList<>();
+
+    /** The node query: the one that carries the {@code facts} CTE. */
+    String nodeSql() {
+      return sql.stream().filter(q -> q.contains("facts AS")).findFirst().orElseThrow();
+    }
+  }
+
+  /** Runs a POST on {@code handler} with no rows and captures what reached the native query. */
+  static Captured run(AbstractSqlReportHandler handler, JSONObject body) throws Exception {
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      NativeQuery<Object[]> query = stubHappyPathObContextAndDal(contextMock, obDalMock,
+          Collections.emptyList());
+      OBDal dal = OBDal.getInstance();
+      Year ref = mock(Year.class);
+      Client yearClient = dal.get(Year.class, "year1").getClient();
+      when(ref.getClient()).thenReturn(yearClient);
+      when(dal.get(Year.class, "year2")).thenReturn(ref);
+
+      NeoResponse response = handler.handle(context("POST", body));
+
+      assertEquals(200, response.getHttpStatus(), () -> describeFailure(response));
+      Captured captured = new Captured();
+      ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
+      verify(dal.getSession(), atLeastOnce()).createNativeQuery(sqlCaptor.capture());
+      captured.sql.addAll(sqlCaptor.getAllValues());
+      ArgumentCaptor<String> nameCaptor = ArgumentCaptor.forClass(String.class);
+      verify(query, atLeastOnce()).setParameter(nameCaptor.capture(), any());
+      captured.binds.addAll(nameCaptor.getAllValues());
+      return captured;
+    }
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("handlers")
+  @DisplayName("a non-blank orgId filters by the client's orgs, never ad_isorgincluded per fact line")
+  void orgFilterIsEvaluatedOverOrgsNotFactLines(AbstractAccountTreeReportHandler handler)
+      throws Exception {
+    Captured c = run(handler, new JSONObject().put("yearId", "year1").put("orgId", "sessionOrgId1"));
+
+    String sql = c.nodeSql();
+    assertTrue(sql.contains("fa.ad_org_id IN (SELECT o.ad_org_id FROM ad_org o "
+        + "WHERE o.ad_client_id IN (:clientId, '0') "
+        + "AND ad_isorgincluded(o.ad_org_id, :orgId, :clientId) <> -1)"), sql);
+    assertFalse(sql.contains("ad_isorgincluded(fa."), sql);
+    assertTrue(c.binds.contains("orgId"));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("handlers")
+  @DisplayName("a blank orgId applies no org filter and binds no orgId")
+  void blankOrgIdHasNoOrgFilter(AbstractAccountTreeReportHandler handler) throws Exception {
+    Captured c = run(handler, new JSONObject().put("yearId", "year1").put("orgId", "")
+        .put("acctSchemaId", "schemaId1"));
+
+    assertFalse(c.nodeSql().contains("ad_isorgincluded"), c.nodeSql());
+    assertFalse(c.binds.contains("orgId"));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("handlers")
+  @DisplayName("the facts CTE is MATERIALIZED, never inlined")
+  void factsCteIsMaterialized(AbstractAccountTreeReportHandler handler) throws Exception {
+    String sql = run(handler, new JSONObject().put("yearId", "year1")).nodeSql();
+
+    assertTrue(sql.contains("facts AS MATERIALIZED ("), sql);
+    assertFalse(sql.contains("facts AS ("), sql);
   }
 
   /**

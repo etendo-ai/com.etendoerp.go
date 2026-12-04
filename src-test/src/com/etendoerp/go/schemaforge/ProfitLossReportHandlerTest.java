@@ -319,4 +319,69 @@ class ProfitLossReportHandlerTest {
         "positional COL_* mapping relies on these coming last");
     assertTrue(cols.indexOf("ev.showvaluecond") < cols.indexOf("ev.issummary"));
   }
+
+  // -------------------------------------------------------------------------
+  // facts period bound (ETP-6147)
+  // -------------------------------------------------------------------------
+
+  /** The WHERE of the {@code facts} CTE: between the schema filter and the GROUP BY. */
+  private static String factsWhere(String sql) {
+    int from = sql.indexOf("fa.c_acctschema_id = :acctSchemaId", sql.indexOf("facts AS"));
+    return sql.substring(from, sql.indexOf("GROUP BY fa.account_id", from));
+  }
+
+  private static final String MAIN_YEAR = "fa.dateacct BETWEEN (SELECT MIN(p.startdate) "
+      + "FROM c_period p WHERE p.c_year_id = :yearId) AND "
+      + "(SELECT MAX(p.enddate) FROM c_period p WHERE p.c_year_id = :yearId)";
+
+  @Test
+  @DisplayName("facts is MATERIALIZED")
+  void factsIsMaterialized() {
+    String sql = handler.factsCtes(handler.amountCase("yearId", false, null, false, null), "0", "");
+
+    assertTrue(sql.startsWith("facts AS MATERIALIZED ("), sql);
+    assertFalse(sql.contains("facts AS ("), sql);
+  }
+
+  @Test
+  @DisplayName("without compareTo the facts WHERE is bounded by the main period only")
+  void factsWhereIsBoundedByMainPeriod() throws Exception {
+    String where = factsWhere(AbstractAccountTreeReportHandlerTest.run(handler,
+        new JSONObject().put("yearId", "year1")).nodeSql());
+
+    assertTrue(where.contains("AND (" + MAIN_YEAR + ")"), where);
+    assertFalse(where.contains("referenceYearId"), where);
+  }
+
+  @Test
+  @DisplayName("with compareTo the facts WHERE accepts the main OR the reference period")
+  void factsWhereIsBoundedByMainOrReferencePeriod() throws Exception {
+    String where = factsWhere(AbstractAccountTreeReportHandlerTest.run(handler, new JSONObject()
+        .put("yearId", "year1").put("compareTo", true).put("referenceYearId", "year2")).nodeSql());
+
+    assertTrue(where.contains("AND ((" + MAIN_YEAR + ") OR ("), where);
+    assertTrue(where.contains("c_period p WHERE p.c_year_id = :referenceYearId"), where);
+  }
+
+  @Test
+  @DisplayName("with dates only the facts WHERE is bounded by the date binds")
+  void factsWhereIsBoundedByDatesOnly() throws Exception {
+    String where = factsWhere(AbstractAccountTreeReportHandlerTest.run(handler, new JSONObject()
+        .put("dateFrom", "2026-07-01").put("dateTo", "2026-09-30")).nodeSql());
+
+    assertTrue(where.contains("AND (fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo)"), where);
+    assertFalse(where.contains("c_period"), where);
+  }
+
+  @Test
+  @DisplayName("a breakdown slice is bounded by its own date binds in the facts WHERE")
+  void factsWhereOfABreakdownSliceIsBoundedByDates() throws Exception {
+    AbstractAccountTreeReportHandlerTest.Captured c = AbstractAccountTreeReportHandlerTest.run(
+        handler, new JSONObject().put("dateFrom", "2026-07-01").put("dateTo", "2026-08-31")
+            .put("breakdown", "month"));
+
+    String where = factsWhere(c.nodeSql());
+    assertTrue(where.matches("(?s).*AND \\(fa\\.dateacct >= :\\w+ AND fa\\.dateacct <= :\\w+\\) .*"),
+        where);
+  }
 }
