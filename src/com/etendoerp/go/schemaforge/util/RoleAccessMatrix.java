@@ -198,8 +198,9 @@ public final class RoleAccessMatrix {
    * <p>ETP-4802: only the matrices' legacy row id, derived from {@link GoFeature#FISCAL_MODELS}.
    * The fiscal gates ({@code NeoAttachmentAuthorizer}, {@code AbstractFiscalHandler},
    * {@code NeoBuiltInEndpointHandler}) decide through {@code GoFeatureAccess}. The
-   * role-template grant data ({@code TemplateRoleWindowAccess} and its modulescript copy) keeps
-   * the literal id by design.
+   * role-template grant data ({@code TemplateRoleWindowAccess}) derives its id from the same
+   * feature; only the modulescripts ({@code EnsureSystemRoleTemplatesScript}, {@code
+   * SeedGoAccessScript}) keep the literal id.
    */
   public static final String TAX_MODELS_PROXY_WINDOW_ID = GoFeature.FISCAL_MODELS.legacyId;
 
