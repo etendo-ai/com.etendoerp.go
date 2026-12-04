@@ -1144,7 +1144,11 @@ answer in one place, `NeoErrorResponses`:
 
 **Classified by what failed, never by its text.** The decision reads the exception: its type, the
 SQLState of the last `SQLException` in the cause chain (causes and `getNextException`), and whether
-it carries an AD message key. The message text is only displayed, never matched.
+it carries an AD message key. The message text is only displayed, never matched — with one
+exception: a `P0001` whose primary line is exactly `deadlock detected`, or starts with
+`could not serialize access due to `, is a deadlock/serialization failure that a PL/pgSQL function
+rethrew (`WHEN OTHERS … RAISE EXCEPTION '%', SQLERRM` loses the original `40P01`/`40001`), so it is
+`retryable_conflict` (ETP-6604). It needs an English server `lc_messages`; a localised server keeps `422`.
 
 | what failed | status | `error.code` | `error.message` |
 |---|---|---|---|
@@ -1156,7 +1160,7 @@ it carries an AD message key. The message text is only displayed, never matched.
 | FK violation on any other verb, Hibernate `TransientObjectException`, an unknown id in the body (core's import-set error keyed `id`, recognised by its fixed `New object … refered to but not present in the import set` template — core's body has no category, and `id` alone also carries invalid property paths) | `400` | `unknown_reference` | generic, **byte-identical for a missing and a foreign id** |
 | check violation (`23514`), data exception (class `22`) | `422` | `invalid_value` | translated constraint or AD message, generic if unavailable |
 | `OBSecurityException` / `SecurityException` | `403` | `forbidden` | generic |
-| deadlock (`40P01`), serialization failure (`40001`) | `409` | `retryable_conflict` | generic — retry |
+| deadlock (`40P01`), serialization failure (`40001`), or a `P0001` whose primary line is PostgreSQL's deadlock / serialization text (a PL/pgSQL function rethrew it) | `409` | `retryable_conflict` | generic — retry. follow-up: Investigate the C_OrderLine insert deadlock on concurrent sales order line creation |
 | statement timeout (`57014`), connection (class `08`), resources (class `53`), shutdown (`57P0x`) | `503` | `service_unavailable` | generic — retry later |
 | anything else (a plain `OBException` without a key, NPE, unknown SQLState, …) | `500` | `server_error` | sanitized: no SQL, no row dump, no object references |
 
