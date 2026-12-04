@@ -54,8 +54,9 @@ write path, and only then seeded:
 - **`TemplateAccessPropagationService#sweepRoles`** is native SQL, so it snapshots the six classic
   grants of the roles before the sweep and mirrors the differences after it (this is the path of
   template propagation, `UserRoleCompositionService` and overlap reconciliation).
-- **`EnsureSystemRoleTemplatesScript`** keeps managing the four templates' classic grants (they are
-  now declared through `GoFeature`, see `TemplateRoleWindowAccess#featureGrantsByRoleId`);
+- **`EnsureSystemRoleTemplatesScript`** keeps managing the four templates' classic grants (their
+  GO rows are not driven by that declaration: `TemplateRoleWindowAccess#featureGrantsByRoleId` only
+  feeds a test that checks it against the mirror, and the rows come from the seed below);
   **`SeedGoAccessScript`** (module script, every `update.database`, idempotent) mirrors the four
   templates exactly and seeds one row, at the same tier, for every other active role whose classic
   grant resolves today. It inserts with `ON CONFLICT DO NOTHING` on the unique index, so it never
@@ -97,7 +98,11 @@ compatible, so deploying it first is safe.
   widens that grant, and today it does not narrow it either: the page blocks only on `none` and the
   SII Monitor write path does not call `GoFeatureAccess`, so a read-only row is informational until
   that enforcement is added (tracked with the fallback-retirement follow-up, which must also close
-  the flush-ordering gap noted in `GoAccessLegacyMirrorObserverIntegrationTest`). A role with a row
+  the flush-ordering gap noted in `GoAccessLegacyMirrorObserverIntegrationTest`: when a role and its
+  grants are saved in one flush the role is not yet in `ad_role`, the observer's upsert inserts
+  nothing and the role has no GO row until the next `update.database` seed, so "a row for every
+  role that holds a legacy grant" is not strictly true; the legacy fallback hides it today and
+  closing it is a precondition of retiring that fallback). A role with a row
   and no SII Monitor grant does not get the feature (published `windowAccess["fiscal-monitor"]`
   is absent, so the page and the sidebar entry stay hidden).
 
