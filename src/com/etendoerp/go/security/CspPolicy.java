@@ -31,8 +31,8 @@ import java.util.regex.Pattern;
  * {@code upgrade-insecure-requests} is deliberately absent: browsers ignore it in Report-Only and
  * it is added at enforcement (ETP-4574).
  *
- * <p>{@code connect-src} also carries the fixed origins the marketing GTM container contacts
- * (Google Analytics, HubSpot), see {@link #ANALYTICS_CONNECT_ORIGINS}.
+ * <p>{@code img-src} includes {@link #HUBSPOT_TRACKING_ORIGIN} for the tracking pixel.
+ * {@code connect-src} includes {@link #ANALYTICS_CONNECT_ORIGINS} for Google Analytics and HubSpot.
  */
 public final class CspPolicy {
 
@@ -46,6 +46,12 @@ public final class CspPolicy {
   public static final String REPORTING_GROUP = "csp-endpoint";
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
+  /**
+   * HubSpot tracking pixel ({@code __ptq.gif}) requested by the HubSpot code that the Google Tag
+   * Manager container loads on {@code app.etendo.ai} only (ETP-6363). Exact https origin, images
+   * only: it is never added to {@code connect-src}.
+   */
+  public static final String HUBSPOT_TRACKING_ORIGIN = "https://track.hubspot.com";
 
   /**
    * Origins the GTM container (ETP-6363; {@code schema_forge/tools/app-shell/src/lib/marketing/gtm.js})
@@ -60,7 +66,7 @@ public final class CspPolicy {
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
       "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
-      "img-src 'self' blob: data:", "frame-src 'self' blob:");
+      "img-src 'self' blob: data: " + HUBSPOT_TRACKING_ORIGIN, "frame-src 'self' blob:");
 
   private static final Pattern HTTPS_ORIGIN = Pattern.compile(
       "https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\\d{1,5})?");

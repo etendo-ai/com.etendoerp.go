@@ -991,6 +991,10 @@ public class McpToolRouter {
       errorObj.put("missingFields", missingFields);
       errorObj.put("hint", "Provide these fields in the request, or use etendo_selectors to find valid values for foreignKey fields");
       errorObj.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+      // ETP-6284: one missing field whose selector the entity serves itself is named, with the
+      // values on offer, as the entity's own refusal names it (structural, no entity named).
+      McpRefusalOptions.attachCustomizedOptions(errorObj, sfEntity, filteredBody,
+          parentIdValue);
       return wrapAsErrorContent(errorObj);
     }
 
@@ -1218,12 +1222,18 @@ public class McpToolRouter {
     JSONObject clearedError = McpWriteRequestSupport.rejectClearedMandatoryFields(filteredBody,
         adTab, dalEntity, SYSTEM_COLUMNS, SELECTOR_REFS, sfEntity, NeoLanguage.currentCode());
     if (clearedError != null) {
+      // ETP-6284: same naming of the field and its offered values as the create pre-check.
+      McpRefusalOptions.attachCustomizedOptions(clearedError, sfEntity, filteredBody, null);
       return wrapAsErrorContent(clearedError);
     }
 
     // Run the entity's NeoHandler pre-hook (parity with the REST CRUD path).
     // ETP-5415: routed through NeoExtensionDispatcher so this write is traced. Resolution and the
     // pre-hook contract are unchanged — any non-null response still short-circuits.
+    // ETP-6284: the caller's values as the pre-hook receives them (keys it sent only, not the
+    // callout re-fire's), to report what it rewrites as adjustedFields, as etendo_create does.
+    JSONObject updatePreHookValues = McpSupersededReconciler.snapshotCallerValues(filteredBody,
+        callerSentValues);
     NeoContext hookCtx = McpHookExecutor.buildHookContext(specName, entityName, HTTP_METHOD_PUT, recordId, filteredBody, adTab, sfEntity);
     hookCtx.setAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES, callerSentValues);
     NeoExtensionRequest extensionRequest = NeoExtensionRequest.builder()
@@ -1295,6 +1305,8 @@ public class McpToolRouter {
     // etendo_create answer with.
     McpRecordUrls.addRecordUrl(flat, specName, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
+    McpSupersededReconciler.reportUpdateAdjustments(flat, updatePreHookValues, filteredBody,
+        hookCtx);
     McpWriteRequestSupport.reportServerOwnedFields(flat, serverOwnedFields);
     return wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }

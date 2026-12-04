@@ -199,6 +199,21 @@ class CspReportSanitizerTest {
   }
 
   @Test
+  void classifiesMarketingHosts() throws Exception {
+    JSONObject pixel = CspReportSanitizer.sanitize(legacy(
+        "https://track.hubspot.com/__ptq.gif?k=1&a=2", "https://app.etendo.ai/product/x", "img-src"))
+        .orElseThrow();
+    assertEquals("INVENTORY_MARKETING", pixel.getString("classification"));
+    assertEquals("https://track.hubspot.com/__ptq.gif", pixel.getString("blockedUri"));
+    assertEquals("INVENTORY_MARKETING", CspReportSanitizer.sanitize(legacy(
+        "https://www.googletagmanager.com/gtm.js?id=GTM-X", "https://app.etendo.ai/", "script-src-elem"))
+        .orElseThrow().getString("classification"));
+    assertEquals("UNEXPECTED", CspReportSanitizer.sanitize(legacy(
+        "https://track.hubspot.com.evil.test/__ptq.gif", "https://app.etendo.ai/", "img-src"))
+        .orElseThrow().getString("classification"));
+  }
+
+  @Test
   void normalizesAndBoundsTheDirective() throws Exception {
     assertEquals("script-src-elem", CspReportSanitizer.sanitize(
         legacy("inline", "https://go.test/", "SCRIPT-SRC-ELEM 'self' https://x.test/?t=1"))
