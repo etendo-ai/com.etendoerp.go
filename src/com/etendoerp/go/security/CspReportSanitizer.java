@@ -44,6 +44,12 @@ public final class CspReportSanitizer {
   /** Hosts of the Google sign-in flow; the SPA verifies identity server-side, so none is allowed. */
   private static final Set<String> SSO_HOSTS = Set.of("accounts.google.com", "apis.google.com",
       "www.gstatic.com");
+  /**
+   * Hosts of the marketing tag (Google Tag Manager + HubSpot, ETP-6363). Labelling only: the policy
+   * allows just the HubSpot pixel origin in {@code img-src}.
+   */
+  private static final Set<String> MARKETING_HOSTS = Set.of("track.hubspot.com",
+      "www.googletagmanager.com", "js.hs-scripts.com", "js.hs-analytics.net", "js.hs-banner.com");
   private static final Set<String> PREVIEW_DIRECTIVES = Set.of("frame-src", "img-src",
       "object-src", "media-src", "child-src");
   private static final Set<String> EXTENSION_SCHEMES = Set.of("chrome-extension", "moz-extension",
@@ -184,6 +190,9 @@ public final class CspReportSanitizer {
     }
     if (SSO_HOSTS.contains(host)) {
       return "INVENTORY_SSO";
+    }
+    if (MARKETING_HOSTS.contains(host)) {
+      return "INVENTORY_MARKETING";
     }
     boolean preview = PREVIEW_DIRECTIVES.contains(directive)
         && (blocked.equals("data") || (!host.isEmpty() && host.equals(host(document))));
