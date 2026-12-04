@@ -50,6 +50,23 @@ class CspPolicyTest {
   }
 
   @Test
+  void imgSrcAllowsOnlySelfBlobDataAndTheMarketingPixelOrigins() {
+    String img = null;
+    for (String d : CspPolicy.reportOnlyValue("/r", List.of()).split("; ")) {
+      if (d.startsWith("img-src ")) {
+        img = d;
+      }
+    }
+    List<String> expected = new ArrayList<>(List.of("'self'", "blob:", "data:"));
+    expected.addAll(CspPolicy.MARKETING_IMG_ORIGINS);
+    assertEquals("img-src " + String.join(" ", expected), img);
+    assertTrue(CspPolicy.MARKETING_IMG_ORIGINS.contains("https://track.hubspot.com"));
+    for (String origin : CspPolicy.MARKETING_IMG_ORIGINS) {
+      assertTrue(origin.matches("https://[A-Za-z0-9.-]+(:\\d{1,5})?"), origin);
+    }
+  }
+
+  @Test
   void omitsUpgradeInsecureRequestsInReportOnly() {
     assertFalse(CspPolicy.reportOnlyValue("/r", List.of()).contains("upgrade-insecure-requests"));
   }

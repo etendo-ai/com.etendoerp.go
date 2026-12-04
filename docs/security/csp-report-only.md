@@ -7,7 +7,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 ## Policy
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
-  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; frame-src 'self' blob:;
+  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data: <marketing pixel>; frame-src 'self' blob:;
   connect-src 'self' <AWS RUM> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
@@ -39,6 +39,7 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | SSO (Google) | identity verified server-side; no script/frame entry allowed | `INVENTORY_SSO` (Google sign-in hosts) |
 | Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
+| Marketing: HubSpot pixels (`__ptq.gif`, `__ptc.gif`) loaded by the GTM container on the production host (ETP-6363) | `https://track.hubspot.com` in `img-src` (`CspPolicy.MARKETING_IMG_ORIGINS`); new origins are added one by one, never a wildcard. Google Ads `ga-audiences` pixels (`www.google.<ccTLD>`) are not allowed | `INVENTORY_MARKETING` |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |
 | Anything else | triage during soak | `UNEXPECTED` |
 

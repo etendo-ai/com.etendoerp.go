@@ -145,6 +145,8 @@ traffic** — not from assumptions. Normative rules:
   permissive policy.
 - **AWS RUM is hardcoded** to `https://dataplane.rum.eu-west-3.amazonaws.com` (`schema_forge/tools/app-shell/src/lib/rum.js:71`) — a
   stable `connect-src` entry.
+- **Marketing pixels** (GTM container, ETP-6363): `https://track.hubspot.com` is a fixed `img-src`
+  entry (`CspPolicy.MARKETING_IMG_ORIGINS`, ETP-6547), exact origin only.
 - **Mixpanel** is opt-in via `VITE_MIXPANEL_ENABLED`; enumerate its endpoint during report-only.
 - **Google SSO** — the identity flow is verified server-side (`EtendoGoGoogleIdentityVerifier`) and no
   Google Identity Services script was found in `schema_forge/tools/app-shell/src`. Whether a

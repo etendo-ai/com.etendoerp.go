@@ -44,10 +44,20 @@ public final class CspPolicy {
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
 
+  /**
+   * Exact https origins of the marketing tracking pixels (HubSpot {@code __ptq.gif} and
+   * {@code __ptc.gif}) requested by the GTM container that app-shell {@code lib/marketing/gtm.js}
+   * installs on the production host (ETP-6363). No wildcards or paths; each new origin of the
+   * marketing container is added here one by one (ETP-6547). Must be declared before
+   * {@link #BASELINE}, which uses it.
+   */
+  public static final List<String> MARKETING_IMG_ORIGINS = List.of("https://track.hubspot.com");
+
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
       "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
-      "img-src 'self' blob: data:", "frame-src 'self' blob:");
+      "img-src 'self' blob: data: " + String.join(" ", MARKETING_IMG_ORIGINS),
+      "frame-src 'self' blob:");
 
   private static final Pattern HTTPS_ORIGIN = Pattern.compile(
       "https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\\d{1,5})?");

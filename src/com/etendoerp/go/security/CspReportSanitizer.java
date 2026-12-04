@@ -41,6 +41,9 @@ public final class CspReportSanitizer {
   static final String REDACTED = "[redacted]";
 
   private static final Set<String> TELEMETRY_HOSTS = Set.of("dataplane.rum.eu-west-3.amazonaws.com");
+  /** Hosts of the marketing pixels allowed in {@code img-src}, derived from the policy. */
+  private static final Set<String> MARKETING_HOSTS = CspPolicy.MARKETING_IMG_ORIGINS.stream()
+      .map(o -> URI.create(o).getHost()).collect(Collectors.toUnmodifiableSet());
   /** Hosts of the Google sign-in flow; the SPA verifies identity server-side, so none is allowed. */
   private static final Set<String> SSO_HOSTS = Set.of("accounts.google.com", "apis.google.com",
       "www.gstatic.com");
@@ -184,6 +187,9 @@ public final class CspReportSanitizer {
     }
     if (SSO_HOSTS.contains(host)) {
       return "INVENTORY_SSO";
+    }
+    if (MARKETING_HOSTS.contains(host)) {
+      return "INVENTORY_MARKETING";
     }
     boolean preview = PREVIEW_DIRECTIVES.contains(directive)
         && (blocked.equals("data") || (!host.isEmpty() && host.equals(host(document))));
