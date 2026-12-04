@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Optional;
 import java.util.Properties;
 
 import org.junit.After;
@@ -37,6 +38,7 @@ import org.openbravo.base.session.OBPropertiesProvider;
 import org.openbravo.model.ad.utility.Image;
 
 import com.etendoerp.go.common.CompanyLogoResolver;
+import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
 
 /**
@@ -201,10 +203,10 @@ public class PortalLogoReferenceTest {
   public void findPathNeedsNoAppBaseUrlWhileFindDoes() {
     System.clearProperty(DocumentDownloadTokenService.PROP_DOWNLOAD_BASE_URL);
     try (MockedStatic<CompanyLogoResolver> resolver = mockStatic(CompanyLogoResolver.class);
-        MockedStatic<com.etendoerp.go.common.PublicUrlResolver> urls =
-            mockStatic(com.etendoerp.go.common.PublicUrlResolver.class)) {
+        MockedStatic<PublicUrlResolver> urls =
+            mockStatic(PublicUrlResolver.class)) {
       resolveTo(resolver, ORG_ID, PNG);
-      urls.when(com.etendoerp.go.common.PublicUrlResolver::resolveConfiguredAppBaseUrl)
+      urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl)
           .thenReturn(null);
 
       assertTrue(PortalLogoReference.findPath(CLIENT_ID, ORG_ID).isPresent());
@@ -222,7 +224,7 @@ public class PortalLogoReferenceTest {
       resolveTo(resolver, ORG_ID, PNG);
       System.clearProperty(DocumentDownloadTokenService.PROP_TOKEN_SECRET);
 
-      assertEquals(java.util.Optional.empty(), PortalLogoReference.findPath(CLIENT_ID, ORG_ID));
+      assertEquals(Optional.empty(), PortalLogoReference.findPath(CLIENT_ID, ORG_ID));
     }
   }
 

@@ -800,8 +800,9 @@ final class EtendoGoJwtDalHelper {
   }
 
   /** The company logo path, or JSON null: a logo must never fail the environment list. */
-  private static Object safeLogoPath(String clientId, String orgId) {
+  private static Object safeLogoPath(String clientId, Organization organization) {
     try {
+      String orgId = organization != null ? organization.getId() : null;
       return PortalLogoReference.findPath(clientId, orgId).<Object>map(path -> path)
           .orElse(JSONObject.NULL);
     } catch (RuntimeException e) {
@@ -872,7 +873,7 @@ final class EtendoGoJwtDalHelper {
     env.put(FIELD_ORG_ID, organization != null ? organization.getId() : JSONObject.NULL);
     env.put(FIELD_ORG_NAME, organization != null ? organization.getName() : JSONObject.NULL);
     env.put(FIELD_LOGO_URL,
-        safeLogoPath(client.getId(), organization != null ? organization.getId() : null));
+        safeLogoPath(client.getId(), organization));
     env.put(FIELD_ADMIN_USER_ID, environmentUser.getId());
     env.put(FIELD_ADMIN_USER, environmentUser.getUsername());
     env.put(FIELD_ADMIN_USER_NAME, environmentUser.getName());
