@@ -45,11 +45,13 @@ public final class CspReportSanitizer {
   private static final Set<String> SSO_HOSTS = Set.of("accounts.google.com", "apis.google.com",
       "www.gstatic.com");
   /**
-   * Hosts of the marketing tag (Google Tag Manager + HubSpot, ETP-6363). Labelling only: the policy
-   * allows just the HubSpot pixel origin in {@code img-src}.
+   * Hosts used to classify Google Tag Manager, GA4 and HubSpot reports (ETP-6363).
+   * {@link CspPolicy} defines the origins allowed by each directive.
    */
   private static final Set<String> MARKETING_HOSTS = Set.of("track.hubspot.com",
-      "www.googletagmanager.com", "js.hs-scripts.com", "js.hs-analytics.net", "js.hs-banner.com");
+      "www.googletagmanager.com", "js.hs-scripts.com", "js.hs-analytics.net", "js.hs-banner.com",
+      "www.google-analytics.com", "region1.google-analytics.com", "analytics.google.com",
+      "region1.analytics.google.com");
   private static final Set<String> PREVIEW_DIRECTIVES = Set.of("frame-src", "img-src",
       "object-src", "media-src", "child-src");
   private static final Set<String> EXTENSION_SCHEMES = Set.of("chrome-extension", "moz-extension",

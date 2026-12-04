@@ -199,6 +199,15 @@ class CspReportSanitizerTest {
     assertEquals("UNEXPECTED", CspReportSanitizer.sanitize(legacy(
         "https://track.hubspot.com.evil.test/__ptq.gif", "https://app.etendo.ai/", "img-src"))
         .orElseThrow().getString("classification"));
+    assertEquals("INVENTORY_MARKETING", CspReportSanitizer.sanitize(legacy(
+        "https://analytics.google.com/g/collect", "https://app.etendo.ai/first-steps",
+        "connect-src")).orElseThrow().getString("classification"));
+    assertEquals("INVENTORY_SSO", CspReportSanitizer.sanitize(legacy(
+        "https://accounts.google.com/gsi/client", "https://go.test/", "script-src"))
+        .orElseThrow().getString("classification"));
+    assertEquals("UNEXPECTED", CspReportSanitizer.sanitize(legacy(
+        "https://evil.test/x.js", "https://go.test/", "connect-src")).orElseThrow()
+        .getString("classification"));
   }
 
   @Test
