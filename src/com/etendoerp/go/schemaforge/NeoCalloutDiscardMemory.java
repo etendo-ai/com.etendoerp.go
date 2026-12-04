@@ -66,6 +66,8 @@ final class NeoCalloutDiscardMemory {
   /**
    * A copy of this memory's decisions with no skip counts (ETP-6540): the starting point of the next
    * row of an async job, so what the committed rows learned is reused without being counted twice.
+   *
+   * @return a new memory holding the same decisions and no skip counts
    */
   NeoCalloutDiscardMemory copyDecisions() {
     NeoCalloutDiscardMemory copy = new NeoCalloutDiscardMemory();
@@ -77,6 +79,11 @@ final class NeoCalloutDiscardMemory {
    * Adds what a row of an async job did to this job-level memory (ETP-6540). The row's skip counts
    * always count (they happened); its decisions only when {@code includeDecisions}, i.e. when the
    * row committed. A key already decided here keeps its decision (the first outcome per key wins).
+   *
+   * @param row
+   *          the memory of the row that just ended
+   * @param includeDecisions
+   *          whether the row committed, so its decisions may be kept
    */
   void absorb(NeoCalloutDiscardMemory row, boolean includeDecisions) {
     if (includeDecisions) {

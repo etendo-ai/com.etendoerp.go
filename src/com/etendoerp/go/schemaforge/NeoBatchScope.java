@@ -41,7 +41,7 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * parameter — the same reason {@link BatchService} keeps its transaction claim in a
  * {@link ThreadLocal}. This class follows that precedent: {@link BatchService} opens the scope
  * before the first operation and closes it in a {@code finally}, so nothing here can outlive the
- * request or leak into the next one served by the pooled thread. Outside a batch
+ * request (or, for an async job, the job) or leak into the next one served by the pooled thread. Outside a batch
  * {@link #current()} is {@code null} and every reader behaves exactly as before.</p>
  *
  * <p>One exception, ETP-6540: the rows of an asynchronous job each run their own scope, and a
@@ -215,6 +215,10 @@ public final class NeoBatchScope {
   /**
    * Whether a memo answer may cross a row boundary: only a value that does not belong to a DAL
    * session. Decided on the value actually stored, never on its key.
+   *
+   * @param value
+   *          the answer a memo loader produced, possibly {@code null}
+   * @return whether the answer is safe to reuse in the session of another row
    * follow-up: Carry DAL-bound batch memo answers across the rows of an async job
    */
   static boolean isCarriable(Object value) {

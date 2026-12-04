@@ -552,8 +552,8 @@ public class BatchServiceTest {
 
   /**
    * ETP-6540: inside an async job a row that committed hands its carriable memo answers to the next
-   * rows. Removing {@code markCommitted()} from executeBatch, or calling it before the commit,
-   * breaks this test or the next one.
+   * rows. This guards that {@code markCommitted()} exists in executeBatch at all; that it runs only
+   * after the commit is guarded by {@link #aRowWhoseCommitFailsLeavesNothingInTheJob}.
    */
   @Test
   public void aCommittedRowLeavesItsMemoAnswersInTheJob() throws Exception {
@@ -570,6 +570,30 @@ public class BatchServiceTest {
       // The answer was learned while committing, i.e. before markCommitted: it is carried only
       // because the row is marked committed once commitAndClose returned.
       assertEquals("answer", job.memoAnswers().get("ns|key|1"));
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /**
+   * ETP-6540: the commit gate. {@code markCommitted()} must run only after {@code commitAndClose()}
+   * returned, so a row whose commit throws hands nothing on, even what it memoized.
+   */
+  @Test
+  public void aRowWhoseCommitFailsLeavesNothingInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    doAnswer(invocation -> {
+      NeoBatchScope.memoize("ns|key|1", () -> "answer");
+      throw new IllegalStateException("commit failed");
+    }).when(obDal).commitAndClose();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(job.memoAnswers().isEmpty());
     } finally {
       NeoBatchScope.closeJob(job);
     }
