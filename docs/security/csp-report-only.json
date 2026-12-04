@@ -12,7 +12,7 @@
     "frame-ancestors 'none'",
     "img-src 'self' blob: data:",
     "frame-src 'self' blob:",
-    "connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"
+    "connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com https://www.googletagmanager.com https://www.google-analytics.com https://region1.google-analytics.com https://analytics.google.com https://region1.analytics.google.com"
   ],
   "deploymentConnectSources": "validated https origins appended to connect-src at render time (e.g. host of VITE_SENTRY_DSN); never hardcoded",
   "omitted": ["upgrade-insecure-requests (ignored in Report-Only; added at enforcement, ETP-4574)"],
