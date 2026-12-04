@@ -179,6 +179,15 @@ at `error` level when a request takes longer than its threshold:
   `rating`, `close`, `reopen`, `escalate`, `jira-webhook`, `internal/*` and every GET keep 10 s.
   A 10-60 s chat turn is therefore not reported; to follow that latency use the ADK line below or a
   Datadog monitor, not this error.
+- **120 s** for `POST <context>/sws/go/onboarding` (with or without a trailing `/`, ETP-6482). It
+  provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
+  so the general threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
+  `/onboarding/first-steps`) and other methods keep 10 s. The per-step timing of onboarding is in
+  `docs/onboarding-flow.md` → *Performance observability*.
+
+A new long-running endpoint gets its own explicit entry in the filter, with its reason here; do not
+raise the general threshold, which would hide slow CRUD/NEO calls. The line is observational: the
+request always continues unchanged, and the line carries the threshold it was compared against.
 
 `SupportIntegrationClient.sendToAdk` logs each ADK call as `ADK /run for session <id> took N ms (status S)`
 (`info`), and a timeout as `ADK /run timed out after N ms for session <id>` (`warn`); only the duration
