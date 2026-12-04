@@ -224,7 +224,7 @@ public class ToolRegistryTest {
   @Test
   @SuppressWarnings("unchecked")
   public void testBuildBatchToolSchema() {
-    McpToolDefinition tool = new ToolRegistry().buildBatchTool();
+    McpToolDefinition tool = new ToolRegistry().buildBatchTool(false);
 
     assertEquals("etendo_batch", tool.getName());
     assertNotNull(tool.getDescription());
@@ -290,7 +290,7 @@ public class ToolRegistryTest {
     for (String key : List.of("steps", "params", "return", "mode", "confirm")) {
       assertFalse(key + " must not be declared with the flag off", offProps.containsKey(key));
     }
-    assertEquals(off, new ToolRegistry().buildBatchTool().getInputSchema());
+    assertEquals(off, new ToolRegistry().buildBatchTool(false).getInputSchema());
 
     McpToolDefinition on = new ToolRegistry().buildBatchTool(true);
     Map<String, Object> onProps = (Map<String, Object>) on.getInputSchema().get("properties");

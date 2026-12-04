@@ -1123,15 +1123,10 @@ public class ToolRegistry {
    * all-or-nothing, which is worse than saying nothing: an agent that believes a failed batch
    * wrote nothing has no reason to look for the records it left behind, and one such orphan
    * survived five days in this project's own benchmark evidence.</p>
-   */
-  McpToolDefinition buildBatchTool() {
-    return buildBatchTool(false);
-  }
-
-  /**
-   * As {@link #buildBatchTool()}, optionally with the {@code steps} form (ETP-6567): every verb as
-   * a step, {@code params}, {@code return}, {@code mode} and {@code confirm}. With
-   * {@code withSteps} false the input schema is exactly the one of before the form existed.
+   *
+   * <p>ETP-6567: optionally with the {@code steps} form: every verb as a step, {@code params},
+   * {@code return}, {@code mode} and {@code confirm}. With {@code withSteps} false the input
+   * schema is exactly the one of before the form existed.</p>
    *
    * @param withSteps whether the account has the {@code mcp-batch-steps} flag
    */
