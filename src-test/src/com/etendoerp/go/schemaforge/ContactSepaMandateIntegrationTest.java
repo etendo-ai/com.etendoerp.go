@@ -96,7 +96,7 @@ public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
    * ({@code BusinessPartner-EM_Etgo_Identifier}); the sample client of the test context has none,
    * so one is added for it here, rolled back with the rest.
    */
-  private static void ensureContactIdentifierSequence() {
+  static void ensureContactIdentifierSequence() {
     Client client = OBContext.getOBContext().getCurrentClient();
     Long existing = OBDal.getInstance().getSession().createQuery(
         "select count(s.id) from ADSequence as s where s.client.id = :client"

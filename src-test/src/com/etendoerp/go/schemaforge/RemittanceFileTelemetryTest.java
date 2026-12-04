@@ -40,6 +40,7 @@ import org.mockito.Mockito;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.module.remittance.Remittance;
 
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -62,35 +63,112 @@ class RemittanceFileTelemetryTest {
   private static final String CLIENT_ID = "CLIENT-1";
 
   @AfterEach
-  void tearDown() {
+  void tearDown() throws Exception {
     RemittanceFileTelemetry.setTelemetryService(null);
+    resetInternal();
   }
 
   @Test
   void thePropertiesOfACollectionCarryTheRoleGroups() {
     Map<String, Object> properties = RemittanceFileTelemetry.properties("CLIENT-1", true, 7,
-        "ui", List.of("finance"));
+        "ui", List.of("finance"), "B2B");
 
     assertEquals(List.of("account_id", "direction", "invoice_count", "channel", "flag_enabled",
-        "role_groups"), List.copyOf(properties.keySet()));
+        "role_groups", "scheme"), List.copyOf(properties.keySet()));
     assertEquals("CLIENT-1", properties.get("account_id"));
     assertEquals("AR", properties.get("direction"));
     assertEquals(7, properties.get("invoice_count"));
     assertEquals("ui", properties.get("channel"));
     assertEquals(true, properties.get("flag_enabled"));
     assertEquals(List.of("finance"), properties.get("role_groups"));
+    assertEquals("B2B", properties.get("scheme"));
     assertFalse(properties.containsKey("is_regeneration"), "there is nothing to regenerate");
   }
 
   @Test
   void aPaymentIsApAndAnEmptyRoleGroupsIsLeftOff() {
     Map<String, Object> properties = RemittanceFileTelemetry.properties("CLIENT-1", false, 0,
-        "mcp", List.of());
+        "mcp", List.of(), "SCT");
 
     assertEquals("AP", properties.get("direction"));
+    assertEquals("SCT", properties.get("scheme"));
     assertFalse(properties.containsKey("role_groups"));
-    assertFalse(RemittanceFileTelemetry.properties("C", true, 1, "ui", null)
+    assertFalse(RemittanceFileTelemetry.properties("C", true, 1, "ui", null, "CORE")
         .containsKey("role_groups"));
+  }
+
+  @Test
+  void theSchemeIsOmittedWhenUnknown() {
+    assertFalse(RemittanceFileTelemetry.properties("C", true, 1, "ui", null, null)
+        .containsKey("scheme"));
+  }
+
+  /** A payment is SCT; a collection carries the remittance's CORE/B2B; unreadable is omitted. */
+  @Test
+  void theSchemeSentIsDerivedFromTheRemittance() throws Exception {
+    assertEquals("SCT", emittedProperties(remittanceWithScheme(null), false, false).get("scheme"));
+    assertEquals("CORE", emittedProperties(remittanceWithScheme("CORE"), true, false)
+        .get("scheme"));
+    assertEquals("B2B", emittedProperties(remittanceWithScheme("B2B"), true, false)
+        .get("scheme"));
+    Remittance unreadable = remittanceWithScheme(null);
+    when(unreadable.get("directDebitScheme")).thenThrow(new IllegalStateException("boom"));
+    assertFalse(emittedProperties(unreadable, true, false).containsKey("scheme"));
+  }
+
+  /** {@code internal} is resolved on the sender thread, from the tenant cache, as sent. */
+  @Test
+  void internalIsResolvedAsTheTenantCacheSays() throws Exception {
+    assertEquals(true, emittedProperties(remittanceWithScheme("CORE"), true, true)
+        .get("internal"));
+    assertEquals(false, emittedProperties(remittanceWithScheme("CORE"), true, false)
+        .get("internal"));
+  }
+
+  private static Remittance remittanceWithScheme(String scheme) {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT_ID);
+    Remittance remittance = mock(Remittance.class);
+    when(remittance.getClient()).thenReturn(client);
+    when(remittance.get("directDebitScheme")).thenReturn(scheme);
+    return remittance;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> emittedProperties(Remittance remittance, boolean collection,
+      boolean internal) throws Exception {
+    resetInternal();
+    if (internal) {
+      ((java.util.Set<String>) internalField("INTERNAL_TRUE")).add(CLIENT_ID);
+    } else {
+      ((Map<String, Long>) internalField("INTERNAL_UNTIL")).put(CLIENT_ID, Long.MAX_VALUE);
+    }
+    NeoTelemetryService service = mock(NeoTelemetryService.class);
+    RemittanceFileTelemetry.setTelemetryService(service);
+    AtomicReference<Map<String, Object>> sent = new AtomicReference<>();
+    doAnswer(invocation -> {
+      sent.set(new java.util.LinkedHashMap<>((Map<String, Object>) invocation.getArgument(1)));
+      return null;
+    }).when(service).emit(eq(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED), anyMap(),
+        eq(CLIENT_ID));
+
+    RemittanceFileTelemetry.fileDownloaded(remittance, collection, 1);
+
+    verify(service, timeout(2000)).emit(eq(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED),
+        anyMap(), eq(CLIENT_ID));
+    return sent.get();
+  }
+
+  private static Object internalField(String name) throws Exception {
+    java.lang.reflect.Field field = NeoInternalTenant.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(null);
+  }
+
+  private static void resetInternal() throws Exception {
+    java.lang.reflect.Method reset = NeoInternalTenant.class.getDeclaredMethod("resetForTests");
+    reset.setAccessible(true);
+    reset.invoke(null);
   }
 
   /** Telemetry is best effort: a remittance that cannot be read never fails the download. */

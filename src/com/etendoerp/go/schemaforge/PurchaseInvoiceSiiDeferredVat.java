@@ -71,7 +71,8 @@ final class PurchaseInvoiceSiiDeferredVat {
           + "Melilla), i.e. its supplier is outside the EU or in Canarias, Ceuta or Melilla: "
           + "{deferredVat}. "
           + "Independent of SII. When true, each import tax needs a compensatory manual "
-          + "tax row (the matching '=0%' import tax, base = minus that tax's base, tax amount 0). "
+          + "tax row (the matching '=0%' import tax, base and tax amount = minus that tax's "
+          + "base and tax amount). "
           + "Read-only; works on a draft.")
       .withIdDescription("the id of the purchase invoice")
       .withHttpMethod("GET");

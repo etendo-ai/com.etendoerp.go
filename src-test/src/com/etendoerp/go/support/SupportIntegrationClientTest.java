@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -36,8 +37,11 @@ import java.lang.reflect.Modifier;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -654,6 +658,56 @@ class SupportIntegrationClientTest {
       when(client.send(any(HttpRequest.class), any())).thenThrow(new IOException("timeout"));
       assertNull(SupportIntegrationClient.sendToAdk(client, ADK, "user1", "session1", "hello", null,
           null));
+    }
+
+    @Test
+    @DisplayName("sendToAdk answers null when /run times out, and the request carries the configured timeout")
+    void sendToAdkTimeoutAnswersNullWithTheConfiguredLimit() throws Exception {
+      when(client.send(any(HttpRequest.class), any())).thenThrow(new HttpTimeoutException("timed out"));
+
+      assertNull(SupportIntegrationClient.sendToAdk(client, ADK, "user1", "session1", "hello", null,
+          null));
+
+      assertEquals(Optional.of(Duration.ofSeconds(SupportIntegrationClient.ADK_RUN_TIMEOUT_SECONDS)),
+          sentRequest().timeout());
+    }
+
+    @Test
+    @DisplayName("sendToAdk recreates the session on a 404 and retries /run once")
+    void sendToAdkRetriesOnceAfterA404() throws Exception {
+      HttpResponse<String> notFound = mockResponse(404, "missing");
+      HttpResponse<String> ok = mockResponse(200, "[{\"content\":{\"role\":\"model\",\"parts\":"
+          + "[{\"text\":\"Hola\"}]}}]");
+      doReturn(notFound).doReturn(ok).when(client).send(any(HttpRequest.class), any());
+      AtomicInteger recreated = new AtomicInteger();
+
+      String reply = SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, ADK), "user1", "session1", "hello", null,
+          null, recreated::incrementAndGet);
+
+      assertEquals("Hola", reply);
+      assertEquals(1, recreated.get());
+      verify(client, times(2)).send(any(HttpRequest.class), any());
+    }
+
+    @SuppressWarnings("unchecked")
+    private HttpResponse<String> mockResponse(int status, String body) {
+      HttpResponse<String> response = mock(HttpResponse.class);
+      when(response.statusCode()).thenReturn(status);
+      when(response.body()).thenReturn(body);
+      return response;
+    }
+
+    @Test
+    @DisplayName("parseRunTimeoutSeconds accepts a positive number and falls back to 120 otherwise")
+    void parseRunTimeoutSecondsFallsBackTo120() {
+      assertEquals(30L, SupportIntegrationClient.parseRunTimeoutSeconds("30"));
+      assertEquals(45L, SupportIntegrationClient.parseRunTimeoutSeconds(" 45 "));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds("abc"));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds("0"));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds("-5"));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds(""));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds(null));
     }
 
     @Test

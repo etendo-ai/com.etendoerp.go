@@ -145,6 +145,10 @@ traffic** — not from assumptions. Normative rules:
   permissive policy.
 - **AWS RUM is hardcoded** to `https://dataplane.rum.eu-west-3.amazonaws.com` (`schema_forge/tools/app-shell/src/lib/rum.js:71`) — a
   stable `connect-src` entry.
+- **Marketing** uses the exact Google and HubSpot origins in `CspPolicy.MARKETING_CONNECT_ORIGINS`
+  for connections. The HubSpot pixel origin (`https://track.hubspot.com`) is image-only.
+- **Bank logos** use the exact Salt Edge CDN origin (`https://d1uuj3mi6rzwpm.cloudfront.net`) in
+  `img-src`, matching the backend's trusted provider logo host.
 - **Mixpanel** is opt-in via `VITE_MIXPANEL_ENABLED`; enumerate its endpoint during report-only.
 - **Google SSO** — the identity flow is verified server-side (`EtendoGoGoogleIdentityVerifier`) and no
   Google Identity Services script was found in `schema_forge/tools/app-shell/src`. Whether a

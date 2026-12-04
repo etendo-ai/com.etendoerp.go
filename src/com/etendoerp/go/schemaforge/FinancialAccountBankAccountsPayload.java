@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Map;
+
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -40,6 +42,9 @@ final class FinancialAccountBankAccountsPayload {
   static final String KEY_SALT_EDGE_ACCOUNT_ID = "saltEdgeAccountId";
   static final String KEY_NAME = "name";
   static final String KEY_MAX_FETCH_INTERVAL = "maxFetchInterval";
+  // ETP-6517: present on EVERY row so the SPA reads a boolean, never an absent key.
+  private static final String KEY_LINKED = "linked";
+  private static final String KEY_LINKED_ACCOUNT_NAME = "linkedAccountName";
   private static final String KEY_IBAN = "iban";
   private static final String KEY_CURRENCY = "currency";
   private static final String KEY_NATURE = "nature";
@@ -56,7 +61,6 @@ final class FinancialAccountBankAccountsPayload {
   private static final String KEY_ACCOUNT_CURRENCY = "accountCurrency";
   private static final String REASON_NO_ACCOUNTS = "noAccounts";
   private static final String REASON_TYPE_MISMATCH = "typeMismatch";
-  private static final String REASON_ALL_LINKED = "allLinked";
   private static final String REASON_CURRENCY_MISMATCH = "currencyMismatch";
 
   private FinancialAccountBankAccountsPayload() {
@@ -65,13 +69,18 @@ final class FinancialAccountBankAccountsPayload {
   /**
    * Maps the Salt Edge accounts that survived the filters to the rows the SPA selection modal
    * renders: {@code saltEdgeAccountId}, {@code name}, {@code currency}, {@code nature} and
-   * {@code iban}, each defaulting to an empty string. Entries that are not JSON objects are skipped.
+   * {@code iban}, each defaulting to an empty string, plus {@code linked} (boolean) and, only when
+   * linked, {@code linkedAccountName} (ETP-6517: the Financial Account that already holds the bank
+   * account; possibly empty when it has no name or the lookup failed). Entries that are not JSON
+   * objects are skipped.
    *
-   * @param accounts the filtered Salt Edge accounts
+   * @param accounts    the filtered Salt Edge accounts
+   * @param linkedNames already-linked Salt Edge account id to conflicting account name
    * @return one row per account, in the same order
    * @throws JSONException never in practice
    */
-  static JSONArray toAccountRows(JSONArray accounts) throws JSONException {
+  static JSONArray toAccountRows(JSONArray accounts, Map<String, String> linkedNames)
+      throws JSONException {
     JSONArray out = new JSONArray();
     for (int i = 0; i < accounts.length(); i++) {
       JSONObject node = accounts.optJSONObject(i);
@@ -79,11 +88,17 @@ final class FinancialAccountBankAccountsPayload {
         continue;
       }
       JSONObject row = new JSONObject();
-      row.put(KEY_SALT_EDGE_ACCOUNT_ID, node.optString(BankIntegrationConstants.ID, ""));
+      String accountId = node.optString(BankIntegrationConstants.ID, "");
+      row.put(KEY_SALT_EDGE_ACCOUNT_ID, accountId);
       row.put(KEY_NAME, node.optString(BankIntegrationConstants.NAME, ""));
       row.put(KEY_CURRENCY, node.optString(BankIntegrationConstants.CURRENCY_CODE, ""));
       row.put(KEY_NATURE, node.optString(BankIntegrationConstants.NATURE, ""));
       row.put(KEY_IBAN, FinancialAccountBankConnectionSupport.ibanOf(node));
+      boolean linked = linkedNames.containsKey(accountId);
+      row.put(KEY_LINKED, linked);
+      if (linked) {
+        row.put(KEY_LINKED_ACCOUNT_NAME, StringUtils.defaultString(linkedNames.get(accountId)));
+      }
       out.put(row);
     }
     return out;
@@ -119,6 +134,8 @@ final class FinancialAccountBankAccountsPayload {
   /**
    * Explains an empty {@code accounts} list by naming the FIRST filtering stage that emptied it,
    * so the SPA can raise a toast that states the actual cause instead of one generic message.
+   * Since ETP-6517 an already-linked account no longer empties the list (it is returned marked),
+   * so there is no "all linked" stage any more.
    *
    * <p>The reason is a code, not a sentence — see {@link #KEY_EMPTY_REASON} for why the wording is
    * left to the SPA. {@link #KEY_ACCOUNT_CURRENCY} is added only for a currency mismatch, where the
@@ -130,12 +147,11 @@ final class FinancialAccountBankAccountsPayload {
    * @param data           response payload being built
    * @param fromBank       accounts as the bank returned them, before any filtering
    * @param typeFiltered   accounts left after the Financial Account type filter
-   * @param unlinked       accounts left after discarding the ones already linked elsewhere
    * @param finAcc         the Financial Account being connected, or {@code null} in the create flow
    */
   static void putEmptyDiagnosis(JSONObject data, JSONArray fromBank, JSONArray typeFiltered,
-      JSONArray unlinked, FIN_FinancialAccount finAcc) throws JSONException {
-    String reason = emptyReasonOf(fromBank, typeFiltered, unlinked);
+      FIN_FinancialAccount finAcc) throws JSONException {
+    String reason = emptyReasonOf(fromBank, typeFiltered);
     data.put(KEY_EMPTY_REASON, reason);
     if (!REASON_CURRENCY_MISMATCH.equals(reason)) {
       return;
@@ -150,16 +166,12 @@ final class FinancialAccountBankAccountsPayload {
   }
 
   /** The first filtering stage that emptied the list; the currency filter is the last resort. */
-  private static String emptyReasonOf(JSONArray fromBank, JSONArray typeFiltered,
-      JSONArray unlinked) {
+  private static String emptyReasonOf(JSONArray fromBank, JSONArray typeFiltered) {
     if (fromBank.length() == 0) {
       return REASON_NO_ACCOUNTS;
     }
     if (typeFiltered.length() == 0) {
       return REASON_TYPE_MISMATCH;
-    }
-    if (unlinked.length() == 0) {
-      return REASON_ALL_LINKED;
     }
     return REASON_CURRENCY_MISMATCH;
   }

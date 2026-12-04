@@ -246,6 +246,11 @@ public class SalesOrderHeaderHandler extends AbstractOrderHeaderHandler {
     if (ownSelector != null) {
       return ownSelector;
     }
+    // ETP-6413: a processed order's project / cost center are locked, as in the window.
+    NeoResponse dimensionsLocked = ProcessedOrderDimensionFence.checkHeader(context);
+    if (dimensionsLocked != null) {
+      return dimensionsLocked;
+    }
     // ETP-5704: Reactivate is refused when the order has linked shipments or invoices — the rule
     // the SPA already applies by hiding the action, now enforced for every channel.
     NeoResponse reactivationRefusal = OrderReactivationGuard.refuseIfLinkedDocuments(context);
