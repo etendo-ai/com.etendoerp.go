@@ -115,8 +115,10 @@ final class McpStepConditions {
         return compare(actual, operand) >= 0;
       case "lt":
         return compare(actual, operand) < 0;
-      default:
+      case "lte":
         return compare(actual, operand) <= 0;
+      default:
+        throw new IllegalArgumentException("Unsupported operator '" + key + "'.");
     }
   }
 

@@ -3125,6 +3125,64 @@ class McpToolRouterRouteTest {
       }
     }
 
+    private JSONObject planOf(String id, String tool, JSONObject args) throws Exception {
+      JSONObject step = new JSONObject().put("id", id).put("tool", tool).put("args", args);
+      return new JSONObject().put("steps", new JSONArray().put(step)).put("mode", "plan");
+    }
+
+    @Test
+    @DisplayName("a step whose tool needs a scope the caller lacks refuses the whole plan")
+    void stepWithoutScopeRefused() throws Exception {
+      authMock.when(() -> McpAuthorizationService.authorizeToolCall(eq("etendo_delete"), any()))
+          .thenThrow(new org.openbravo.base.exception.OBSecurityException("scope"));
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+
+        JSONObject result = router.route("etendo_batch", planOf("d", "etendo_delete",
+            new JSONObject().put("spec", SPEC_NAME).put("id", "X")), READ_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        assertTrue(result.toString().contains("not allowed"), result.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("a step naming a spec the role cannot access is refused with the right access")
+    void stepWithForbiddenSpecRefused() throws Exception {
+      SFSpec spec = mockSpec();
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_NAME))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"))
+          .thenReturn(false);
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+
+        JSONObject result = router.route("etendo_batch", planOf("c", "etendo_create",
+            new JSONObject().put("spec", SPEC_NAME).put("entity", ENTITY_NAME)
+                .put("body", new JSONObject())), WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        assertTrue(result.toString().contains("Access denied"), result.toString());
+        supportMock.verify(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"));
+      }
+    }
+
+    @Test
+    @DisplayName("a '$param.' spec is not checked statically")
+    void parameterSpecNotCheckedStatically() throws Exception {
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+
+        router.route("etendo_batch", planOf("c", "etendo_create",
+            new JSONObject().put("spec", "$param.s").put("entity", ENTITY_NAME)
+                .put("body", new JSONObject())).put("params",
+                    new JSONObject().put("s", SPEC_NAME)), WRITE_SCOPES);
+
+        supportMock.verify(() -> McpToolRouterSupport.findActiveSpecByName(anyString()),
+            org.mockito.Mockito.never());
+      }
+    }
+
     @Test
     @DisplayName("with the flag on 'operations' plus 'mode' is refused, not run for real")
     void operationsWithStepsOnlyKeyRefused() throws Exception {

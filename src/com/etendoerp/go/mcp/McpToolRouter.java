@@ -262,21 +262,7 @@ public class McpToolRouter {
             if (!McpConstants.batchToolEnabled()) {
               return wrapAsErrorContent(McpRouterErrorBodies.batchDisabled());
             }
-            // ETP-6567: the 'steps' form. Only reachable with the flag on: with it off the
-            // unknown-argument guard above has already refused 'steps'.
-            if (arguments != null && arguments.has(McpBatchSteps.PARAM_STEPS)
-                && McpBatchStepsFlag.isEnabled()) {
-              return McpBatchSteps.route(arguments,
-                  (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes),
-                  (stepTool, stepArgs) -> checkBatchStep(stepTool, stepArgs, scopes));
-            }
-            // ETP-6567: keys only the steps form reads must not be dropped by the operations form.
-            JSONObject stepsOnlyKey = arguments == null ? null
-                : McpBatchSteps.rejectStepsOnlyKeys(arguments);
-            if (stepsOnlyKey != null && McpBatchStepsFlag.isEnabled()) {
-              return stepsOnlyKey;
-            }
-            return handleBatch(arguments);
+            return routeBatch(arguments, scopes);
           case McpConstants.TOOL_NEO_JOB_STATUS:
           case McpConstants.TOOL_NEO_JOB_CANCEL:
             if (!McpConstants.batchToolEnabled()) {
@@ -1902,6 +1888,22 @@ public class McpToolRouter {
   }
 
   // ── etendo_batch ─────────────────────────────────────────────────────────
+
+  /**
+   * The flag-gated dispatch of {@code etendo_batch} (ETP-6567): the 'steps' form when the flag is
+   * on, a refusal for keys only that form reads, otherwise the operations form.
+   */
+  private JSONObject routeBatch(JSONObject arguments, Set<String> scopes) {
+    boolean stepsFlag = McpBatchStepsFlag.isEnabled();
+    if (stepsFlag && arguments != null && arguments.has(McpBatchSteps.PARAM_STEPS)) {
+      return McpBatchSteps.route(arguments,
+          (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes),
+          (stepTool, stepArgs) -> checkBatchStep(stepTool, stepArgs, scopes));
+    }
+    JSONObject stepsOnlyKey = stepsFlag && arguments != null
+        ? McpBatchSteps.rejectStepsOnlyKeys(arguments) : null;
+    return stepsOnlyKey != null ? stepsOnlyKey : handleBatch(arguments);
+  }
 
   /**
    * The static check of a step of {@code etendo_batch} 'steps' (ETP-6567): the scope of its tool
