@@ -11,9 +11,10 @@ name: PR Guards
 # passing.
 #
 # Every job runs on every event, `edited` included. `edited` is here for Branch Merge Policy, which
-# must re-run when a PR's base branch changes. A job skipped on that event would post a skipped
-# `verify` on the head commit, and a skipped required check passes: a title edit would then clear a
-# failed hooks check. Running all of them costs seconds and closes that hole.
+# must re-run when a PR's base branch changes, and for Git conventions, which checks the title. A
+# job skipped on that event would post a skipped `verify` on the head commit, and a skipped required
+# check passes: a title edit would then clear a failed hooks check. Running all of them costs
+# seconds and closes that hole.
 
 on:
   pull_request:
@@ -101,6 +102,31 @@ jobs:
               ;;
           esac
           echo "OK — '$HEAD_REF' -> '$BASE_REF' is allowed."
+
+  # The Etendo conventions Git Police enforced, without its container or bot token (ETP-6619):
+  # branch name, PR title and every non-merge commit message, by the rules of
+  # .githooks/lib/git-conventions.sh that the commit-msg and pre-push hooks also apply. It fails the
+  # check, never closes the PR. Runs on `edited`, so fixing the title clears it. Required on develop
+  # and main as `Git conventions`: keep the job name, and never put it behind a path filter.
+  git-conventions:
+    name: Git conventions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unit-test the conventions
+        run: python3 -m unittest scripts/test_git_conventions.py
+
+      - name: Check the branch, title and commits
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          ./scripts/check-git-conventions.sh "origin/$BASE_REF" HEAD "$HEAD_REF" "$BASE_REF" "$PR_TITLE"
 
   # Verifies that every commit in the PR was created with the git hooks active (Hooks-Verified
   # trailer, stamped by commit-msg after pre-commit passes). The pre-push only protects developers
