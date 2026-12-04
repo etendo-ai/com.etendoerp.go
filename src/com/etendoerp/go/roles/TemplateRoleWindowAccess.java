@@ -317,12 +317,12 @@ public final class TemplateRoleWindowAccess {
         full("138"),                                          // Categoría de impuesto — Tax Category
         full("192"),                                          // Categoría de contacto — Business Partner Category
         full("6FEBA130CDE24CC09041FFA6117ADFA9"),             // Registro descarga tipos de cambio — Conversion Rate Downloader Log
-        full(GoFeature.FISCAL_MONITOR.legacyId),              // SII Monitor — proxies "Monitor Fiscal" (ETP-5116)
-        full(GoFeature.FISCAL_MODELS.legacyId),              // Tax Report — proxies "Modelos Fiscales" (ETP-5116)
+        full(GoFeature.FISCAL_MONITOR.legacyId),               // SII Monitor — proxies "Monitor Fiscal" (ETP-5116)
+        full(GoFeature.FISCAL_MODELS.legacyId),                // Tax Report — proxies "Modelos Fiscales" (ETP-5116)
         full("C1D3A2A017AC4B82B9FEE6F4D2A0C55A"),              // SII Configuration — "Configuración fiscal" (ETP-5116)
         full("C327DE215AC945F69363905840118177"),              // TBAI Configuration — "Configuración fiscal" (ETP-5116)
         full("27A453FA86974745977672F1A8DCCEFF"),              // Verifactu Configuration — "Configuración fiscal" (ETP-5116)
-        full(GoFeature.FINANCIAL_REPORTS.legacyId),              // Informes financieros — Financial Reports (ETP-5116, Financiero-only)
+        full(GoFeature.FINANCIAL_REPORTS.legacyId),            // Informes financieros — Financial Reports (ETP-5116, Financiero-only)
         full(INVENTORY_STOCK_REPORT_WINDOW_ID),              // Informes de inventario — Inventory Stock Report (ETP-5116)
         full(INVOICE_INBOX_WINDOW_ID),                       // Bandeja de facturas — Invoice Inbox (ETP-6047)
         full(REMITTANCE_WINDOW_ID));                         // Remesas — Remittance (ETP-6148, Financiero-only)
