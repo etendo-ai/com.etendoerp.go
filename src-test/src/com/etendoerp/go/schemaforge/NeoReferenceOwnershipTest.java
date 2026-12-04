@@ -438,6 +438,15 @@ public class NeoReferenceOwnershipTest {
         .contains("(key: " + FOREIGN_HEADER_ID + "_" + HEADER + ")"));
   }
 
+  /**
+   * ETP-6284: an unknown parent is refused too, before any customization runs — a purchase-invoice
+   * tax line created with an unknown {@code ?parentId=} answers this 400, not the extension's own.
+   */
+  @Test
+  public void testRefusesAnUnknownParent() throws Exception {
+    assertNotNull(NeoReferenceOwnership.refuseUnownedReferences(lineTab, null, "H-UNKNOWN"));
+  }
+
   /** The caller's own parent is accepted. */
   @Test
   public void testAcceptsAnOwnParent() throws Exception {

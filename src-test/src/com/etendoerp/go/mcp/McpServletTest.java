@@ -1845,6 +1845,26 @@ public class McpServletTest {
     }
   }
 
+  /**
+   * ETP-4558: a body over the JSON cap of NEO is refused before it is read or parsed: JSON-RPC
+   * invalid request {@code -32600}, HTTP 400, a message that names only the limit.
+   */
+  @Test
+  public void doPostOversizedBodyIsRefusedBeforeReading() throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    when(request.getContentLengthLong())
+        .thenReturn(com.etendoerp.go.schemaforge.NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L);
+
+    servlet.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    verify(request, never()).getReader();
+    JSONObject rpc = new JSONObject(getResponseBody());
+    assertEquals(McpServlet.JSON_RPC_INVALID_REQUEST, rpc.getJSONObject("error").getInt("code"));
+    assertEquals("Request body too large (limit 16 MB)",
+        rpc.getJSONObject("error").getString("message"));
+  }
+
   @Test
   public void doPostInitializeWithStringIdReturnsStringId() throws Exception {
     setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");

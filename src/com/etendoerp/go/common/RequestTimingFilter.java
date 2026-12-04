@@ -38,7 +38,8 @@ import org.apache.logging.log4j.ThreadContext;
 /**
  * Measures wall-clock time for every Etendo GO HTTP request and emits a single
  * informational {@code log.error} when a request takes longer than
- * {@link #SLOW_REQUEST_THRESHOLD_SECONDS}. The log line identifies the HTTP method and
+ * {@link #SLOW_REQUEST_THRESHOLD_SECONDS}, or {@link #LLM_REQUEST_THRESHOLD_SECONDS} for the
+ * LLM-backed support chat routes (see {@link #isLlmBackedRequest}). The log line identifies the HTTP method and
  * the full URL (with query string) so slow endpoints can be spotted without enabling
  * per-class debug logging.
  *
@@ -72,6 +73,15 @@ public class RequestTimingFilter implements Filter {
   private static final long SLOW_REQUEST_THRESHOLD_SECONDS = 10L;
 
   /**
+   * Slow-request threshold, in SECONDS, for the requests that wait on an LLM turn (ValerIA support
+   * chat: create a conversation, send a message). The 10 s threshold is sized for a normal CRUD
+   * call; a turn depends on the external ADK's inference time, so its normal budget is longer.
+   */
+  private static final long LLM_REQUEST_THRESHOLD_SECONDS = 60L;
+
+  private static final String SUPPORT_CONVERSATIONS_PATH = "/sws/support/conversations"; // NOSONAR java:S1075 - route path, not a URL
+
+  /**
    * Slow-request threshold of the onboarding stream, in SECONDS (ETP-6482). Production runs take
    * 14-30 s; this is the single knob for what counts as an abnormal one.
    */
@@ -86,28 +96,45 @@ public class RequestTimingFilter implements Filter {
   private static final Pattern AMZN_ROOT = Pattern.compile("Root=([A-Za-z0-9-]{8,64})");
 
   private final long thresholdMillis;
+  private final long llmThresholdMillis;
   private final long onboardingThresholdMillis;
+  /** The lowest threshold in force: a request faster than this is never inspected. */
+  private final long minThresholdMillis;
 
   /** Production constructor used by the servlet container (no-arg). */
   public RequestTimingFilter() {
-    this(SLOW_REQUEST_THRESHOLD_SECONDS * 1000L, ONBOARDING_THRESHOLD_SECONDS * 1000L);
+    this(SLOW_REQUEST_THRESHOLD_SECONDS * 1000L, LLM_REQUEST_THRESHOLD_SECONDS * 1000L,
+        ONBOARDING_THRESHOLD_SECONDS * 1000L);
   }
 
   /** One threshold for every request (package-private, milliseconds) so tests need not wait. */
   RequestTimingFilter(long thresholdMillis) {
-    this(thresholdMillis, thresholdMillis);
+    this(thresholdMillis, thresholdMillis, thresholdMillis);
   }
 
-  /** Separate onboarding threshold (package-private, milliseconds). */
-  RequestTimingFilter(long thresholdMillis, long onboardingThresholdMillis) {
+  /**
+   * General and LLM thresholds injectable (package-private, milliseconds); the onboarding stream
+   * keeps the general one.
+   */
+  RequestTimingFilter(long thresholdMillis, long llmThresholdMillis) {
+    this(thresholdMillis, llmThresholdMillis, thresholdMillis);
+  }
+
+  /** Every threshold injectable (package-private, milliseconds). */
+  RequestTimingFilter(long thresholdMillis, long llmThresholdMillis,
+      long onboardingThresholdMillis) {
     this.thresholdMillis = thresholdMillis;
+    this.llmThresholdMillis = llmThresholdMillis;
     this.onboardingThresholdMillis = onboardingThresholdMillis;
+    this.minThresholdMillis = Math.min(thresholdMillis,
+        Math.min(llmThresholdMillis, onboardingThresholdMillis));
   }
 
   @Override
   public void init(FilterConfig filterConfig) throws ServletException {
-    log.info("RequestTimingFilter initialized (slow-request threshold = {} s, onboarding = {} s)",
-        thresholdMillis / 1000L, onboardingThresholdMillis / 1000L);
+    log.info("RequestTimingFilter initialized (slow-request threshold = {} s, LLM threshold = {} s,"
+        + " onboarding = {} s)", thresholdMillis / 1000L, llmThresholdMillis / 1000L,
+        onboardingThresholdMillis / 1000L);
   }
 
   @Override
@@ -127,8 +154,7 @@ public class RequestTimingFilter implements Filter {
     } finally {
       long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
       // The request is only inspected once it is slower than the lowest threshold in force.
-      if (elapsedMillis > Math.min(thresholdMillis, onboardingThresholdMillis)
-          && request instanceof HttpServletRequest) {
+      if (elapsedMillis > minThresholdMillis && request instanceof HttpServletRequest) {
         HttpServletRequest httpReq = (HttpServletRequest) request;
         String method = httpReq.getMethod();
         String uri = httpReq.getRequestURI();
@@ -149,20 +175,49 @@ public class RequestTimingFilter implements Filter {
   }
 
   /**
-   * The slow-request threshold for this request: the onboarding one for
-   * {@code POST <context>/sws/go/onboarding} (with or without a trailing slash, as
-   * {@code EtendoGoJwtServlet} matches it), the default otherwise. Never throws: it runs in the
+   * The slow-request threshold for this request: the onboarding one for the onboarding stream
+   * (see {@link #isOnboardingStream}), the LLM one for the support-chat turns (see
+   * {@link #isLlmBackedRequest}), the general one otherwise. Never throws: it runs in the
    * {@code finally} of {@link #doFilter}.
    */
   long thresholdMillisFor(String method, String uri, String contextPath) {
+    if (isOnboardingStream(method, uri, contextPath)) {
+      return onboardingThresholdMillis;
+    }
+    if (isLlmBackedRequest(method, uri)) {
+      return llmThresholdMillis;
+    }
+    return thresholdMillis;
+  }
+
+  /**
+   * True only for {@code POST <context>/sws/go/onboarding}, with or without a trailing slash, as
+   * {@code EtendoGoJwtServlet} matches it. Sub-paths ({@code /draft}, {@code /first-steps}) and
+   * other methods are not the stream.
+   */
+  private static boolean isOnboardingStream(String method, String uri, String contextPath) {
     if (uri == null || !"POST".equalsIgnoreCase(method)) {
-      return thresholdMillis;
+      return false;
     }
     String path = contextPath != null && uri.startsWith(contextPath)
         ? uri.substring(contextPath.length()) : uri;
-    boolean onboarding = ONBOARDING_STREAM_PATH.equals(path)
-        || (ONBOARDING_STREAM_PATH + "/").equals(path);
-    return onboarding ? onboardingThresholdMillis : thresholdMillis;
+    return ONBOARDING_STREAM_PATH.equals(path) || (ONBOARDING_STREAM_PATH + "/").equals(path);
+  }
+
+  /**
+   * True only for the two support-chat POSTs that wait on an LLM turn: create a conversation
+   * ({@code POST .../sws/support/conversations}) and send a message
+   * ({@code POST .../sws/support/conversations/{id}/messages}). Rating, close, reopen, escalate,
+   * the Jira webhook, internal routes and every GET keep the general threshold.
+   */
+  static boolean isLlmBackedRequest(String method, String uri) {
+    if (!"POST".equals(method) || uri == null) {
+      return false;
+    }
+    if (uri.endsWith(SUPPORT_CONVERSATIONS_PATH) || uri.endsWith(SUPPORT_CONVERSATIONS_PATH + "/")) {
+      return true;
+    }
+    return uri.contains(SUPPORT_CONVERSATIONS_PATH + "/") && uri.endsWith("/messages");
   }
 
   /** The front's id if well-formed, else the ALB trace root, else a new UUID. */

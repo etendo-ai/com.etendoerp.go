@@ -20,8 +20,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
-import javax.inject.Named;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONObject;
@@ -30,6 +28,7 @@ import org.openbravo.base.exception.OBException;
 import com.etendoerp.go.schemaforge.AbstractPersonNameHandler;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.supportaccess.SupportAccessGuard;
 import com.etendoerp.go.supportaccess.SupportUserExclusion;
@@ -75,13 +74,18 @@ import com.etendoerp.go.supportaccess.SupportUserExclusion;
  *       longer gets a silent autofill.</li>
  * </ul>
  *
- * <p>Registered via {@code JAVA_QUALIFIER = 'contactHandler'} on the ETGO_SF_ENTITY
- * record for the contacts spec's {@code contact} entity.
+ * <p><b>Name required on create (ETP-6455).</b> {@code AD_User.Name} is not submitted by callers,
+ * so the pre-flight validator never checks it. A {@code POST} that still has a blank name after the
+ * derivation (no name and no first or last name) is refused here with the same
+ * {@code MISSING_REQUIRED_FIELDS ["name"]} 400 the database fallback produced, before any SQL
+ * reaches Hibernate. {@code PATCH}/{@code PUT} are never refused by this check.
+ *
+ * <p>Bound by {@link NeoExtension} to the contacts spec's {@code contact} entity.
  *
  * @see com.etendoerp.go.schemaforge.BusinessPartnerHandler the sibling hook that derives the
  *     same way for {@code C_BPartner}
  */
-@Named("contactHandler")
+@NeoExtension(spec = "contacts", entity = "contact")
 public class ContactHandler extends AbstractPersonNameHandler {
 
   private static final Logger log = LogManager.getLogger(ContactHandler.class);
@@ -170,7 +174,11 @@ public class ContactHandler extends AbstractPersonNameHandler {
       log.error("ContactHandler: error in handle()", e);
       throw new OBException("Error processing Contact name derivation", e);
     }
-    return null;
+    NeoResponse missingName = missingNameOnCreate(ctx, body);
+    if (missingName != null) {
+      log.debug("ContactHandler: create refused, no name and no name parts");
+    }
+    return missingName;
   }
 
 }

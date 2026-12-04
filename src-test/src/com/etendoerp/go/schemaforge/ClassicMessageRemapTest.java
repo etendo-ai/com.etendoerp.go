@@ -455,6 +455,28 @@ public class ClassicMessageRemapTest {
   }
 
   /**
+   * ETP-6284 (QA CP-21b): the SII completion check of a purchase invoice
+   * ({@code AEATSII_NULL_FIELD_PUR}, raised by {@code AEATSII_C_INVOICE_POST_EP}) names no field
+   * in Classic; GO answers its own text, from {@code neo_hints_es} and {@code neo_hints_en}, naming
+   * the SIF tab fields to fill.
+   */
+  @Test
+  public void theSiiPurchaseCompletionCheckIsAnsweredWithTheGoTextInBothLanguages() {
+    String classic = "SII fields needed if accounting registry date is after in SII system date.";
+    ClassicMessageRemap.setTextsForTest(Map.of("AEATSII_NULL_FIELD_PUR", List.of(classic)));
+
+    assertEquals("Faltan datos del SII para confirmar la factura: revisa en la pestaña SIF Tipo "
+        + "factura, Descripción SII, Fecha registro contable y Fecha operación. Son obligatorios "
+        + "cuando la Fecha registro contable (o, si está vacía, la fecha de la factura) es igual o "
+        + "posterior a la Fecha incorporación al SII.",
+        ClassicMessageRemap.remapText(classic, "es_ES"));
+    assertEquals("SII data is missing to complete the invoice: check Invoice type, SII "
+        + "description, Accounting register date and Operation date in the SIF tab. They are "
+        + "required when the Accounting register date (or, if empty, the invoice date) is on or "
+        + "after the SII enrollment date.", ClassicMessageRemap.remapText(classic, "en_US"));
+  }
+
+  /**
    * VERI*FACTU country vs. Residence Country Tax ID Key check: the GO text names the dropdown
    * labels the user sees («Pasaporte» / «No Censado»), never the raw codes 07 / 03, in both
    * languages.

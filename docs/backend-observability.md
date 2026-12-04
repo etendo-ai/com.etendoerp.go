@@ -168,6 +168,35 @@ the existing `backend_*` telemetry event of each operation, emitted after commit
 `docs/ops/feature-usage-and-correlation.md` for dashboards, sampling, forwarding and APM
 prerequisites.
 
+## Slow request log (`RequestTimingFilter`)
+
+`RequestTimingFilter` (`@WebFilter /*`) logs `Slow Etendo GO request: <method> <url> took N ms (threshold T ms)`
+at `error` level when a request takes longer than its threshold:
+
+- **10 s** for every route (the budget of a normal CRUD call).
+- **60 s** for the two ValerIA support-chat POSTs that wait on an LLM turn through the external ADK:
+  `POST .../sws/support/conversations` and `POST .../sws/support/conversations/{id}/messages`.
+  `rating`, `close`, `reopen`, `escalate`, `jira-webhook`, `internal/*` and every GET keep 10 s.
+  A 10-60 s chat turn is therefore not reported; to follow that latency use the ADK line below or a
+  Datadog monitor, not this error.
+- **120 s** for `POST <context>/sws/go/onboarding` (with or without a trailing `/`, ETP-6482). It
+  provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
+  so the general threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
+  `/onboarding/first-steps`) and other methods keep 10 s. The per-step timing of onboarding is in
+  `docs/onboarding-flow.md` → *Performance observability*.
+
+A new long-running endpoint gets its own explicit entry in the filter, with its reason here; do not
+raise the general threshold, which would hide slow CRUD/NEO calls. The line is observational: the
+request always continues unchanged, and the line carries the threshold it was compared against.
+
+`SupportIntegrationClient.sendToAdk` logs each ADK call as `ADK /run for session <id> took N ms (status S)`
+(`info`), and a timeout as `ADK /run timed out after N ms for session <id>` (`warn`); only the duration
+and the session id are logged. A timeout still returns no reply, so the conversation stores the stub reply.
+
+The `/run` timeout is 120 s by default. Set `support.adk.runTimeoutSeconds` (Etendo.properties) or
+`ETGO_SUPPORT_ADK_RUN_TIMEOUT_SECONDS` to change it; a non-numeric or non-positive value falls back to 120 s
+with a warning. It is read once at startup, so changing it needs a Tomcat restart.
+
 ## Payload Safety
 
 Payloads are allowlisted before reaching the sink.
@@ -254,26 +283,6 @@ element drops the whole property:
 The denylist always wins. Do not pass secrets, raw URLs, document numbers,
 record ids, names, labels, OAuth values, authorization values, or user-entered
 free text.
-
-## Slow request log (`RequestTimingFilter`)
-
-`RequestTimingFilter` (`@WebFilter /*`) measures every request and writes one ERROR line when it
-takes longer than its threshold:
-
-```text
-Slow Etendo GO request: <METHOD> <uri[?query]> took <n> ms (threshold <t> ms)
-```
-
-- Default threshold: 10 s.
-- `POST <context>/sws/go/onboarding` (with or without a trailing `/`): 120 s (ETP-6482). It
-  provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
-  so the global threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
-  `/onboarding/first-steps`) and other methods keep the default.
-- A new long-running endpoint gets an explicit entry in the filter, with its reason here; do not
-  raise the global threshold, which would hide slow CRUD/NEO calls.
-- The line is observational: the request always continues unchanged. The log line carries the
-  threshold it was compared against. The per-step timing of onboarding is in
-  `docs/onboarding-flow.md` → *Performance observability*.
 
 ## NEO Write Timing
 
@@ -741,7 +750,9 @@ afterwards would still have emitted it. A download is refused inside a batch (42
 | `invoice_count` | distinct invoices of the remittance's active lines |
 | `channel` | `ui` or `mcp` (`NeoWriteChannel`, as the bounce KPIs) |
 | `flag_enabled` | always `true` |
+| `scheme` | `CORE` or `B2B` (collection: `REM_REMITTANCE.DD_SCHEME`, `CORE` when unset) or `SCT` (payment); omitted when it cannot be read |
 | `role_groups` | list, see *Payload Safety*; omitted when no role can be read |
+| `internal` | boolean, tenant owner on an internal e-mail domain (`NeoInternalTenant`); read on the sender thread, `false` when it cannot be read, as the other KPI events |
 | `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity (see *Common identity on every event*), captured on the request thread before the send is handed to the sender thread; the remittance KPI counts distinct `ad_user_id` |
 
 No record id, document number, amount or name.

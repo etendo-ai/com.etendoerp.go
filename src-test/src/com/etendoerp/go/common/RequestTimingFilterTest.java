@@ -19,6 +19,7 @@ package com.etendoerp.go.common;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -92,6 +93,73 @@ class RequestTimingFilterTest {
     verify(httpRequest, never()).getRequestURI();
     verify(httpResponse).setHeader(eq("X-Request-Id"), anyString());
     verifyNoMoreInteractions(httpResponse);
+  }
+
+  @Test
+  @DisplayName("isLlmBackedRequest: only the two support-chat POSTs wait on an LLM turn")
+  void isLlmBackedRequestMatchesOnlyTheChatPosts() {
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/conversations"));
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/conversations/"));
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/messages"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("GET", "/etendo/sws/support/conversations"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("GET",
+        "/etendo/sws/support/conversations/abc/messages"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/rating"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/close"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/escalate"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/jira-webhook"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/go/onboarding"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest(null, null));
+  }
+
+  @Test
+  @DisplayName("A slow LLM-backed chat request under the LLM threshold is not reported")
+  void llmRequestUnderTheLlmThresholdIsNotReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations/abc/messages");
+
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+    // getQueryString() is read only when the log line is built, so it stands for "not logged".
+    verify(httpRequest, never()).getQueryString();
+  }
+
+  @Test
+  @DisplayName("Non-LLM routes keep the general threshold, even when the LLM one is far higher")
+  void otherRoutesKeepTheGeneralThreshold() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+    verify(httpRequest).getQueryString();
+  }
+
+  @Test
+  @DisplayName("Support-chat GET and rating POST keep the general threshold")
+  void chatReadsAndRatingKeepTheGeneralThreshold() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("GET");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations");
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+    verify(httpRequest, times(1)).getQueryString();
+
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations/abc/rating");
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+    verify(httpRequest, times(2)).getQueryString();
+  }
+
+  @Test
+  @DisplayName("An LLM-backed request over the LLM threshold is still reported")
+  void llmRequestOverTheLlmThresholdIsReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations");
+
+    new RequestTimingFilter(ALWAYS_SLOW, ALWAYS_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+    verify(httpRequest).getQueryString();
   }
 
   @Test
@@ -182,6 +250,7 @@ class RequestTimingFilterTest {
 
   private static final long DEFAULT_MS = 10_000L;
   private static final long ONBOARDING_MS = 120_000L;
+  private static final long LLM_MS = 60_000L;
 
   @Test
   @DisplayName("POST /sws/go/onboarding is compared against the onboarding threshold")
@@ -219,12 +288,23 @@ class RequestTimingFilterTest {
   }
 
   @Test
+  @DisplayName("The support-chat turns keep the LLM threshold next to the onboarding one")
+  void supportChatKeepsLlmThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(LLM_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/support/conversations", "/etendo"));
+    assertEquals(LLM_MS, filter.thresholdMillisFor("POST",
+        "/etendo/sws/support/conversations/abc/messages", "/etendo"));
+  }
+
+  @Test
   @DisplayName("An onboarding run under its own threshold is not reported even if the default is exceeded")
   void onboardingBelowOwnThresholdIsNotReported() throws Exception {
     when(httpRequest.getMethod()).thenReturn("POST");
     when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
     when(httpRequest.getContextPath()).thenReturn("/etendo");
-    RequestTimingFilter filter = new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW);
+    RequestTimingFilter filter = new RequestTimingFilter(ALWAYS_SLOW, ALWAYS_SLOW, NEVER_SLOW);
 
     filter.doFilter(httpRequest, httpResponse, chain);
 
@@ -238,7 +318,7 @@ class RequestTimingFilterTest {
     when(httpRequest.getMethod()).thenReturn("POST");
     when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
     when(httpRequest.getContextPath()).thenReturn("/etendo");
-    RequestTimingFilter filter = new RequestTimingFilter(NEVER_SLOW, ALWAYS_SLOW);
+    RequestTimingFilter filter = new RequestTimingFilter(NEVER_SLOW, NEVER_SLOW, ALWAYS_SLOW);
 
     filter.doFilter(httpRequest, httpResponse, chain);
 
