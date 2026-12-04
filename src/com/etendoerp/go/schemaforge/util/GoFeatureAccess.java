@@ -126,6 +126,11 @@ public final class GoFeatureAccess {
     if (granted == null) {
       return Optional.empty();
     }
+    if (feature.sharesRealWindow) {
+      // The real window's own API check stays on its classic grant: a row may only narrow it.
+      return RoleAccessMatrix.FULL.equals(granted) || !NeoAccessHelper.isWriteMethod(httpMethod)
+          ? Optional.empty() : Optional.of(Boolean.FALSE);
+    }
     return Optional.of(
         !NeoAccessHelper.isWriteMethod(httpMethod) || RoleAccessMatrix.FULL.equals(granted));
   }
@@ -159,7 +164,11 @@ public final class GoFeatureAccess {
     }
     for (GoFeature feature : GoFeature.values()) {
       String tier = admin ? RoleAccessMatrix.FULL : granted.get(feature.id);
-      if (tier == null) {
+      if (feature.sharesRealWindow && !admin) {
+        // A row only narrows the real window's classic grant, never widens it.
+        String classic = legacy.get(feature.legacyId);
+        tier = RoleAccessMatrix.READ_ONLY.equals(tier) && classic != null ? tier : classic;
+      } else if (tier == null) {
         tier = legacy.get(feature.legacyId);
       }
       if (tier != null) {

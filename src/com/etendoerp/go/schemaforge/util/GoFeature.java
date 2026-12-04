@@ -82,9 +82,9 @@ public enum GoFeature {
    * "Monitor fiscal"). The window-keyed SPA surfaces (roles matrix, the legacy-id keys of the
    * window access map) are keyed by that window id, so a GO Access row of this feature is NOT
    * overlaid there: it would change the tier of the real window while the real window's own access
-   * check stays on its classic grant. The feature is still addressed by its own id: the Fiscal
-   * Monitor page guard reads {@code windowAccess["fiscal-monitor"]} (ETP-4802), which does honour the
-   * row, as do the {@link GoFeatureAccess} gates.
+   * check stays on its classic grant. So a row of this feature can only narrow the classic grant
+   * (read-only row: no writes), never widen it: {@link GoFeatureAccess} and the published
+   * {@code windowAccess["fiscal-monitor"]} tier both require the classic grant of the real window.
    */
   public final boolean sharesRealWindow;
   /** {@code AD_Table_ID}s the feature writes attachments through. */

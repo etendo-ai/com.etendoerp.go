@@ -89,9 +89,13 @@ public class GoFeatureAccessTest {
       assertDecision(feature, Map.of(), RoleAccessMatrix.FULL, true, true);
       // read-only row: read allowed, write denied, whatever the legacy grant is
       for (String legacy : List.of(NONE, RoleAccessMatrix.READ_ONLY, RoleAccessMatrix.FULL)) {
-        assertDecision(feature, Map.of(feature.id, RoleAccessMatrix.READ_ONLY), legacy, true,
+        // a feature sharing a real window is only narrowed by its row: the classic grant must exist
+        boolean classic = feature.sharesRealWindow ? !NONE.equals(legacy) : true;
+        boolean classicFull = feature.sharesRealWindow ? RoleAccessMatrix.FULL.equals(legacy) : true;
+        assertDecision(feature, Map.of(feature.id, RoleAccessMatrix.READ_ONLY), legacy, classic,
             false);
-        assertDecision(feature, Map.of(feature.id, RoleAccessMatrix.FULL), legacy, true, true);
+        assertDecision(feature, Map.of(feature.id, RoleAccessMatrix.FULL), legacy, classic,
+            classicFull);
       }
       // a row of another feature does not grant this one
       GoFeature other = feature == GoFeature.SMART_SCAN ? GoFeature.FISCAL_MODELS
@@ -113,7 +117,11 @@ public class GoFeatureAccessTest {
         assertArrayEquals(feature.id + "/" + legacy + " with a row at the legacy tier",
             Arrays.copyOf(before, compared),
             Arrays.copyOf(decisions(feature, seeded, legacy), compared));
-        // the legacy fallback can later be dropped without changing the decision
+        // the legacy fallback can later be dropped without changing the decision (not for a
+        // feature sharing a real window, whose classic grant stays the API's gate)
+        if (feature.sharesRealWindow) {
+          continue;
+        }
         assertArrayEquals(feature.id + "/" + legacy + " without legacy",
             Arrays.copyOf(before, compared),
             Arrays.copyOf(decisions(feature, seeded, NONE), compared));
@@ -293,6 +301,38 @@ public class GoFeatureAccessTest {
       assertEquals(GoFeature.values().length, tiers.size());
       assertTrue(tiers.values().stream().allMatch(RoleAccessMatrix.FULL::equals));
       assertTrue(GoFeatureAccess.effectiveTiers(null).isEmpty());
+    }
+  }
+
+  @Test
+  public void aFiscalMonitorRowOnlyNarrowsTheRealWindowGrant() {
+    try (Env env = new Env(Map.of(GoFeature.FISCAL_MONITOR.id, RoleAccessMatrix.FULL), NONE);
+        MockedStatic<RoleAccessMatrix> matrix = mockStatic(RoleAccessMatrix.class)) {
+      env.helper.when(() -> NeoAccessHelper.isAdminOrClientAdmin(env.role)).thenReturn(false);
+      matrix.when(() -> RoleAccessMatrix.resolveWindowTierMap(any(Role.class), any()))
+          .thenReturn(Map.of());
+      matrix.when(() -> RoleAccessMatrix.resolveProcessTierMap(any(Role.class), anyString()))
+          .thenReturn(Map.of());
+
+      // a row alone (no classic SII Monitor grant) neither widens the API nor the published map
+      assertFalse(GoFeatureAccess.hasAccess(env.role, GoFeature.FISCAL_MONITOR, "GET"));
+      assertFalse(GoFeatureAccess.effectiveTiers(env.role).containsKey(GoFeature.FISCAL_MONITOR.id));
+    }
+    try (Env env = new Env(Map.of(GoFeature.FISCAL_MONITOR.id, RoleAccessMatrix.READ_ONLY), NONE);
+        MockedStatic<RoleAccessMatrix> matrix = mockStatic(RoleAccessMatrix.class)) {
+      env.helper.when(() -> NeoAccessHelper.isAdminOrClientAdmin(env.role)).thenReturn(false);
+      env.helper.when(() -> NeoAccessHelper.hasWindowAccess(any(Role.class), anyString(),
+          anyString())).thenReturn(true);
+      matrix.when(() -> RoleAccessMatrix.resolveWindowTierMap(any(Role.class), any()))
+          .thenReturn(Map.of(GoFeature.FISCAL_MONITOR.legacyId, RoleAccessMatrix.FULL));
+      matrix.when(() -> RoleAccessMatrix.resolveProcessTierMap(any(Role.class), anyString()))
+          .thenReturn(Map.of());
+
+      // a read-only row narrows a full classic grant
+      assertTrue(GoFeatureAccess.hasAccess(env.role, GoFeature.FISCAL_MONITOR, "GET"));
+      assertFalse(GoFeatureAccess.hasAccess(env.role, GoFeature.FISCAL_MONITOR, "POST"));
+      assertEquals(RoleAccessMatrix.READ_ONLY,
+          GoFeatureAccess.effectiveTiers(env.role).get(GoFeature.FISCAL_MONITOR.id));
     }
   }
 

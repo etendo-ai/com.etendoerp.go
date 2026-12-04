@@ -92,8 +92,11 @@ compatible, so deploying it first is safe.
 
 - An inactive GO Access row is ignored (the legacy grant decides again).
 - Fiscal Monitor: its anchor is the real SII Monitor window, so its row is not overlaid on the
-  window-keyed surfaces (it would change SII Monitor's tier); it governs the `fiscal-monitor`
-  feature access, which the Fiscal Monitor page guard now reads.
+  window-keyed surfaces (it would change SII Monitor's tier). Because the page's data comes from
+  the real SII Monitor window, whose API check stays on its classic grant, a `fiscal-monitor` row can
+  only narrow that grant (a read-only row removes writes); it never widens it. A role with a row
+  and no SII Monitor grant does not get the feature (published `windowAccess["fiscal-monitor"]`
+  is absent, so the page and the sidebar entry stay hidden).
 
 ## Deferred (listed in the PR "Design decision" section)
 
