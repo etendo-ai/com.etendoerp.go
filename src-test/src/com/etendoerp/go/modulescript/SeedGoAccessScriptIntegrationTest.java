@@ -270,7 +270,9 @@ public class SeedGoAccessScriptIntegrationTest extends OBBaseTest {
   }
 
   private static String string(String sql) {
-    return (String) OBDal.getInstance().getSession().createNativeQuery(sql).getSingleResult();
+    // char(1) columns come back as Character
+    return String.valueOf(
+        OBDal.getInstance().getSession().createNativeQuery(sql).getSingleResult());
   }
 
   private static int count(String sql) {
