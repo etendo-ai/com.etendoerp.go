@@ -42,11 +42,26 @@ class CspPolicyTest {
   void baselineHasTheRequiredDirectives() {
     String csp = CspPolicy.reportOnlyValue("/sws/go/csp-report", List.of());
     for (String d : new String[] {"default-src 'self'", "object-src 'none'", "base-uri 'self'",
-        "form-action 'self'", "frame-ancestors 'none'", "img-src 'self' blob: data:",
+        "form-action 'self'", "frame-ancestors 'none'", "img-src 'self' blob: data: https://track.hubspot.com",
         "frame-src 'self' blob:", "report-uri /sws/go/csp-report", "report-to csp-endpoint"}) {
       assertTrue(csp.contains(d), d);
     }
     assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"));
+  }
+
+  @Test
+  void hubSpotPixelOriginIsAllowedInImgSrcOnly() {
+    String csp = CspPolicy.reportOnlyValue("/r", List.of());
+    String img = null;
+    for (String d : csp.split("; ")) {
+      if (d.startsWith("img-src ")) {
+        img = d;
+      } else {
+        assertFalse(d.contains(CspPolicy.HUBSPOT_TRACKING_ORIGIN), d);
+      }
+    }
+    assertEquals("img-src 'self' blob: data: " + CspPolicy.HUBSPOT_TRACKING_ORIGIN, img);
+    assertFalse(img.contains("*"));
   }
 
   @Test

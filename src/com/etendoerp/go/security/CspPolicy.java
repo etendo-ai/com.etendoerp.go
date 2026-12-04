@@ -29,7 +29,8 @@ import java.util.regex.Pattern;
  * <p>The same policy is versioned in {@code docs/security/csp-report-only.json}, which the edge
  * automation (ETP-4573) consumes; a unit test fails when this class and that file differ.
  * {@code upgrade-insecure-requests} is deliberately absent: browsers ignore it in Report-Only and
- * it is added at enforcement (ETP-4574).
+ * it is added at enforcement (ETP-4574). {@code img-src} carries the single marketing origin
+ * {@link #HUBSPOT_TRACKING_ORIGIN}; every other marketing origin is measured in the soak, not allowed.
  */
 public final class CspPolicy {
 
@@ -43,11 +44,17 @@ public final class CspPolicy {
   public static final String REPORTING_GROUP = "csp-endpoint";
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
+  /**
+   * HubSpot tracking pixel ({@code __ptq.gif}) requested by the HubSpot code that the Google Tag
+   * Manager container loads on {@code app.etendo.ai} only (ETP-6363). Exact https origin, images
+   * only: it is never added to {@code connect-src}.
+   */
+  public static final String HUBSPOT_TRACKING_ORIGIN = "https://track.hubspot.com";
 
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
       "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
-      "img-src 'self' blob: data:", "frame-src 'self' blob:");
+      "img-src 'self' blob: data: " + HUBSPOT_TRACKING_ORIGIN, "frame-src 'self' blob:");
 
   private static final Pattern HTTPS_ORIGIN = Pattern.compile(
       "https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\\d{1,5})?");
