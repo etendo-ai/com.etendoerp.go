@@ -17,10 +17,12 @@
 
 package com.etendoerp.go.support;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -67,6 +69,30 @@ final class SupportIntegrationClient {
   private static final String ADK_BASE_URL = ConfigPropertyReader.readConfigValue(
       "support.adk.url", "ETGO_SUPPORT_ADK_URL", "");
   private static final String ADK_APP_NAME = "agent";
+
+  private static final long DEFAULT_ADK_RUN_TIMEOUT_SECONDS = 120L;
+  /** Timeout of the ADK {@code /run} call, read once at class load (changing it needs a restart). */
+  static final long ADK_RUN_TIMEOUT_SECONDS = parseRunTimeoutSeconds(ConfigPropertyReader.readConfigValue(
+      "support.adk.runTimeoutSeconds", "ETGO_SUPPORT_ADK_RUN_TIMEOUT_SECONDS",
+      String.valueOf(DEFAULT_ADK_RUN_TIMEOUT_SECONDS)));
+
+  /** A number of seconds greater than zero, else {@value #DEFAULT_ADK_RUN_TIMEOUT_SECONDS} with a warning. */
+  static long parseRunTimeoutSeconds(String raw) {
+    if (raw == null || raw.trim().isEmpty()) {
+      return DEFAULT_ADK_RUN_TIMEOUT_SECONDS;
+    }
+    try {
+      long seconds = Long.parseLong(raw.trim());
+      if (seconds > 0) {
+        return seconds;
+      }
+    } catch (NumberFormatException e) {
+      // falls through to the warning below
+    }
+    log.warn("Invalid support.adk.runTimeoutSeconds '{}': using {} s", raw,
+        DEFAULT_ADK_RUN_TIMEOUT_SECONDS);
+    return DEFAULT_ADK_RUN_TIMEOUT_SECONDS;
+  }
 
   private static final String DEFAULT_ENVIRONMENT_NAME = "development";
 
@@ -123,8 +149,18 @@ final class SupportIntegrationClient {
 
   static void createAdkSession(String userId, String sessionId, String locale, String userEmail,
       String clientId, String environment) {
-    createAdkSession(new AdkEndpoint(HTTP_CLIENT, ADK_BASE_URL), userId, sessionId, locale,
-        userEmail, clientId, environment);
+    createAdkSession(userId, sessionId, locale, userEmail, clientId, environment, null);
+  }
+
+  /**
+   * Same, also seeding ValerIA's per-account feature flags ({@code flags}, see
+   * {@link SupportFeatureFlags#valeriaFlags}): she has no flag client, so the core evaluates them
+   * and hands her the result once, with the rest of the initial state.
+   */
+  static void createAdkSession(String userId, String sessionId, String locale, String userEmail,
+      String clientId, String environment, JSONObject flags) {
+    createAdkSession(new AdkEndpoint(HTTP_CLIENT, ADK_BASE_URL), userId, sessionId,
+        new SessionSeed(locale, userEmail, clientId, environment, flags));
   }
 
   /**
@@ -140,7 +176,28 @@ final class SupportIntegrationClient {
    * answers for, instead of the shared client and the configured {@code support.adk.url}. */
   static void createAdkSession(AdkEndpoint adk, String userId, String sessionId,
       String locale, String userEmail, String clientId, String environment) {
+    createAdkSession(adk, userId, sessionId, new SessionSeed(locale, userEmail, clientId, environment, null));
+  }
+
+  /**
+   * What an ADK session starts with.
+   *
+   * @param locale      the user's locale
+   * @param userEmail   the end user's email (the ticket's reporter); may be null or empty
+   * @param clientId    the tenant id; may be null or empty
+   * @param environment the environment name; may be null or empty
+   * @param flags       ValerIA's per-account feature flags; may be null or empty
+   */
+  record SessionSeed(String locale, String userEmail, String clientId, String environment, JSONObject flags) {
+  }
+
+  /** Same as the 7-arg variant, also seeding ValerIA's per-account feature flags ({@code seed.flags()}). */
+  static void createAdkSession(AdkEndpoint adk, String userId, String sessionId, SessionSeed seed) {
     HttpClient client = adk.client();
+    String locale = seed.locale();
+    String userEmail = seed.userEmail();
+    String clientId = seed.clientId();
+    String environment = seed.environment();
     String url = adk.baseUrl() + "/apps/" + ADK_APP_NAME + "/users/" + userId + "/sessions/" + sessionId;
     try {
       // The body IS the initial state dict directly — NOT wrapped in a "state" key.
@@ -150,16 +207,7 @@ final class SupportIntegrationClient {
       // also how the Jira ticket's Reporter ends up being the real end user instead
       // of the default reporter fallback (jira_client.py's raiseOnBehalfOf reads
       // state["user_email"]).
-      JSONObject state = new JSONObject().put("locale", locale);
-      if (userEmail != null && !userEmail.isEmpty()) {
-        state.put("user_email", userEmail);
-      }
-      if (clientId != null && !clientId.isEmpty()) {
-        state.put("client_id", clientId);
-      }
-      if (environment != null && !environment.isEmpty()) {
-        state.put("environment", environment);
-      }
+      JSONObject state = buildSessionState(locale, userEmail, clientId, environment, seed.flags());
       String body = state.toString();
       HttpRequest req = HttpRequest.newBuilder()
           .uri(URI.create(url))
@@ -178,19 +226,57 @@ final class SupportIntegrationClient {
     }
   }
 
+  /** The ADK session's initial state (the request body), flags included when given. */
+  static JSONObject buildSessionState(String locale, String userEmail, String clientId,
+      String environment, JSONObject flags) throws org.codehaus.jettison.json.JSONException {
+      JSONObject state = new JSONObject().put("locale", locale);
+      if (userEmail != null && !userEmail.isEmpty()) {
+        state.put("user_email", userEmail);
+      }
+      if (clientId != null && !clientId.isEmpty()) {
+        state.put("client_id", clientId);
+      }
+      if (environment != null && !environment.isEmpty()) {
+        state.put("environment", environment);
+      }
+      if (flags != null && flags.length() > 0) {
+        state.put("flags", flags);
+      }
+    return state;
+  }
+
   static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments) {
     return sendToAdk(userId, sessionId, text, attachments, null);
   }
 
   static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments,
       JSONObject stateDelta) {
-    return sendToAdk(HTTP_CLIENT, ADK_BASE_URL, userId, sessionId, text, attachments, stateDelta);
+    return sendToAdk(userId, sessionId, text, attachments, stateDelta, null);
+  }
+
+  /**
+   * Same as the 5-arg variant, but when the ADK answers 404 to /run (session not found: an old
+   * conversation whose ADK session is gone) it runs {@code recreateSession} and retries the same
+   * request ONCE. Any other non-200 status keeps returning null.
+   */
+  static String sendToAdk(String userId, String sessionId, String text, JSONArray attachments,
+      JSONObject stateDelta, Runnable recreateSession) {
+    return sendToAdk(new AdkEndpoint(HTTP_CLIENT, ADK_BASE_URL), userId, sessionId, text, attachments,
+        stateDelta, recreateSession);
   }
 
   /** Package-private: tests pass a stub {@code client} and the {@code adkBaseUrl} it answers for,
    * instead of the shared client and the configured {@code support.adk.url}. */
   static String sendToAdk(HttpClient client, String adkBaseUrl, String userId, String sessionId,
       String text, JSONArray attachments, JSONObject stateDelta) {
+    return sendToAdk(new AdkEndpoint(client, adkBaseUrl), userId, sessionId, text, attachments, stateDelta, null);
+  }
+
+  /** Same as the 7-arg variant, with the {@code recreateSession} retry on a 404 (see above). */
+  static String sendToAdk(AdkEndpoint adk, String userId, String sessionId,
+      String text, JSONArray attachments, JSONObject stateDelta, Runnable recreateSession) {
+    HttpClient client = adk.client();
+    String adkBaseUrl = adk.baseUrl();
     try {
       JSONArray parts = new JSONArray();
       parts.put(new JSONObject().put("text", text));
@@ -209,9 +295,14 @@ final class SupportIntegrationClient {
           .uri(URI.create(adkBaseUrl + "/run"))
           .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
           .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-          .timeout(Duration.ofSeconds(120))
+          .timeout(Duration.ofSeconds(ADK_RUN_TIMEOUT_SECONDS))
           .build();
-      HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+      HttpResponse<String> resp = timedRun(client, req, sessionId);
+      if (resp.statusCode() == 404 && recreateSession != null) {
+        log.info("ADK session {} not found (404); recreating it and retrying /run once", sessionId);
+        recreateSession.run();
+        resp = timedRun(client, req, sessionId);
+      }
       if (resp.statusCode() != 200) {
         log.warn("ADK /run returned {}: {}", resp.statusCode(), resp.body());
         return null;
@@ -225,9 +316,27 @@ final class SupportIntegrationClient {
       Thread.currentThread().interrupt();
       log.warn("ADK /run failed: {}", e.getMessage());
       return null;
+    } catch (HttpTimeoutException e) {
+      return null; // already logged, with its duration, by timedRun
     } catch (Exception e) {
       log.warn("ADK /run failed: {}", e.getMessage());
       return null;
+    }
+  }
+
+  /** Sends {@code /run} and logs how long the ADK took (duration and session id only, no payload). */
+  private static HttpResponse<String> timedRun(HttpClient client, HttpRequest req, String sessionId)
+      throws IOException, InterruptedException {
+    long startNanos = System.nanoTime();
+    try {
+      HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+      log.info("ADK /run for session {} took {} ms (status {})", sessionId,
+          (System.nanoTime() - startNanos) / 1_000_000L, resp.statusCode());
+      return resp;
+    } catch (HttpTimeoutException e) {
+      log.warn("ADK /run timed out after {} ms for session {}",
+          (System.nanoTime() - startNanos) / 1_000_000L, sessionId);
+      throw e;
     }
   }
 

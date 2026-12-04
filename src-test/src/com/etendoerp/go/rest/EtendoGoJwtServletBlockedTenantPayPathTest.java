@@ -201,6 +201,8 @@ class EtendoGoJwtServletBlockedTenantPayPathTest {
 
   @BeforeEach
   void setUp() throws Exception {
+    // ETP-6515 — the real passes read ETGO_ENV_ACCESS_GRANT; no spec here holds a pass.
+    servlet.accessPasses = mock(com.etendoerp.go.accounts.AccessPasses.class);
     servlet.tenantEnvironmentLifecycleService = lifecycle;
     servlet.checkoutRequestStore = requestStore;
     servlet.stripeCustomerPortalService = portalService;

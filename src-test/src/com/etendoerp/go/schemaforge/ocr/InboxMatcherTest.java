@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -49,6 +50,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  *
  * @covers com.etendoerp.go.schemaforge.ocr.InboxMatcher
  * @covers com.etendoerp.go.schemaforge.ocr.InboxDocument
+ * @covers com.etendoerp.go.schemaforge.ocr.InvoiceInboxPaymentEvidence
  */
 class InboxMatcherTest {
 
@@ -110,6 +112,107 @@ class InboxMatcherTest {
       out.add(array.getString(i));
     }
     return out;
+  }
+
+  @Test
+  void choosesTheEarliestPrintedDeadlineRegardlessOfOcrOrder() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_terms_raw", "Two installments")
+        .put("payment_deadlines", new JSONArray()
+            .put(new JSONObject().put("date", "2026-12-29"))
+            .put(new JSONObject().put("date", "2026-11-29")));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 30));
+
+    assertEquals("Two installments", evidence.raw());
+    assertEquals(LocalDate.of(2026, 11, 29), evidence.dueDate());
+    assertTrue(evidence.mixed());
+  }
+
+  @Test
+  void explicitDateWinsOverConflictingRelativeDaysOnTheSameDeadline() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30").put("days", 10)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 30));
+
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+    assertFalse(evidence.mixed());
+  }
+
+  @Test
+  void resolvesRelativeInstallmentsAgainstTheInvoiceDate() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("days", 60))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 30));
+
+    assertEquals(LocalDate.of(2026, 11, 29), evidence.dueDate());
+    assertTrue(evidence.mixed());
+  }
+
+  @Test
+  void aPrintedAndARelativeInstallmentAreAMixedScheduleWhateverTheirExpression()
+      throws JSONException {
+    // 2026-10-31 + 60 days is 2026-12-30: the dated entry is the earliest, the 60-day one is kept
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30").put("days", 30))
+        .put(new JSONObject().put("days", 60)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 31));
+
+    assertTrue(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void theEarliestDeadlineIsChosenAcrossPrintedAndRelativeInstallments() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-12-31"))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 31));
+
+    assertTrue(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void aPrintedAndARelativeEntryThatResolveToTheSameDateAreOneInstallment() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30"))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 31));
+
+    assertFalse(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void anInstallmentThatCannotBeResolvedStillMakesTheScheduleMixed() throws JSONException {
+    // no invoice date: the 30-day entry cannot be dated, but it is a second installment
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30"))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, null);
+
+    assertTrue(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void preservesMixedEvidenceEvenWhenDeadlinesCannotBeResolved() throws JSONException {
+    JSONObject extraction = new JSONObject().put("mixed_payment_schedule", true)
+        .put("payment_deadlines", new JSONArray()
+            .put(new JSONObject().put("date", "2026-02-30"))
+            .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, null);
+
+    assertNull(evidence.dueDate());
+    assertTrue(evidence.mixed());
+  }
+
+  @Test
+  void absentPaymentEvidenceDoesNotInferAnyDeadline() throws JSONException {
+    var evidence = InvoiceInboxPaymentEvidence.read(new JSONObject(), LocalDate.of(2026, 10, 30));
+
+    assertNull(evidence.dueDate());
+    assertFalse(evidence.mixed());
   }
 
   // ---------------------------------------------------------------- new-product defaults (ETP-6051)

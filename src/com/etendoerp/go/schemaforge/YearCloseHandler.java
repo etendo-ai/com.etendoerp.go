@@ -17,28 +17,38 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.util.NeoMessageTranslator.safeParseTranslation;
+
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.LinkedHashMap;
 import java.util.List;
-
-import javax.inject.Named;
+import java.util.Map;
+import java.util.UUID;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.hibernate.criterion.Restrictions;
+import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.secureApp.VariablesSecureApp;
 import org.openbravo.dal.core.OBContext;
-import org.openbravo.dal.service.OBCriteria;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.ad_actionButton.CreateRegFactAcct;
 import org.openbravo.erpCommon.ad_actionButton.DropRegFactAcct;
 import org.openbravo.erpCommon.utility.AccDefUtility;
 import org.openbravo.erpCommon.utility.OBError;
+import org.openbravo.model.ad.process.ProcessInstance;
+import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.calendar.Calendar;
 import org.openbravo.model.financialmgmt.calendar.Period;
+import org.openbravo.model.financialmgmt.calendar.PeriodControl;
+import org.openbravo.model.financialmgmt.calendar.PeriodControlLog;
 import org.openbravo.model.financialmgmt.calendar.Year;
+import org.openbravo.service.db.CallProcess;
 import org.openbravo.service.db.DalConnectionProvider;
+
+import com.etendoerp.go.onboarding.FiscalCalendarSupport;
 
 /**
  * NeoHandler for the {@code year} entity's Close Year / Undo Close Year actions (C_Year records).
@@ -87,10 +97,18 @@ import org.openbravo.service.db.DalConnectionProvider;
  * trade-off given no less-fragile officially-supported entry point exists for these two legacy
  * processes.
  *
- * <p>Registered via {@code JAVA_QUALIFIER = 'year-close'} on the {@code year} ETGO_SF_ENTITY
- * record for the {@code calendar} spec.
+ * <h2>Close semantics (ETP-6065)</h2>
+ *
+ * <p>Close Year first closes every open period of the year (a {@code C_PeriodControl_Log} run
+ * through {@code C_PERIOD_PROCESS}, like {@link PeriodOpenCloseHandler}), then runs Classic's
+ * {@code CreateRegFactAcct}. The two steps are not atomic (Classic commits on its own connection),
+ * so when Classic fails the controls this call closed are set back to open. Undo has no period
+ * guard, as in Classic; it only resyncs {@code C_Period.OpenClose} afterwards.
+ *
+ * <p><b>Binding.</b> {@link NeoExtension} only (ETP-5588): the {@code year} ETGO_SF_ENTITY row of
+ * the {@code fiscal-calendar} spec carries no {@code Java_Qualifier}.
  */
-@Named("year-close")
+@NeoExtension(spec = "fiscal-calendar", entity = "year")
 public class YearCloseHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(YearCloseHandler.class);
@@ -106,8 +124,16 @@ public class YearCloseHandler implements NeoHandler {
   private static final int MIN_FISCAL_YEAR = 1900;
   private static final int MAX_FISCAL_YEAR = 2999;
 
-  private static final String STATUS_CLOSED = "C";
-  private static final String STATUS_PERMANENTLY_CLOSED = "P";
+  private static final String ACTION_CLOSE = "C";
+  private static final String PROCESS_167_ID = "167";
+  private static final String STATUS_NEVER_OPENED = "N";
+  private static final String FAILED_PREFIX = " failed: ";
+  // C_PERIOD_PROCESS close flips every control of the year that is not P (so N ones too).
+  private static final String CLOSABLE_CONTROLS_HQL = "select pc.id, pc.periodStatus from "
+      + PeriodControl.ENTITY_NAME + " pc where pc.period.year.id = :yearId "
+      + "and pc.periodStatus not in ('C', 'P')";
+  private static final String RESTORE_CONTROLS_HQL = "update " + PeriodControl.ENTITY_NAME
+      + " set periodStatus = :status, openClose = :openClose where id in (:ids)";
 
   private final FiscalYearPeriodsHandler fiscalYearPeriodsHandler = new FiscalYearPeriodsHandler();
 
@@ -145,22 +171,21 @@ public class YearCloseHandler implements NeoHandler {
           return NeoResponse.error(404, "Year not found: " + yearId);
         }
 
-        if (!allPeriodsClosed(year)) {
-          return NeoResponse.error(409,
-              "All periods must be Closed or Permanently Closed before running " + action);
+        if (ACTION_CLOSE_YEAR.equals(action)) {
+          return closeYear(year);
         }
-
-        OBError result = ACTION_CLOSE_YEAR.equals(action)
-            ? invokeCreateRegFactAcct(year)
-            : invokeDropRegFactAcct(year);
-
+        OBError result = invokeDropRegFactAcct(year);
+        if (!isError(result)) {
+          // Classic's undo sets every control of the year to C and never resyncs OpenClose.
+          normalizePeriodControls(year);
+        }
         return translateResult(result, action);
       } finally {
         OBContext.restorePreviousMode();
       }
     } catch (Exception e) {
       log.error("Error executing {} for year {}", action, yearId, e);
-      return NeoResponse.error(500, action + " failed: " + e.getMessage());
+      return NeoResponse.error(500, action + FAILED_PREFIX + e.getMessage());
     }
   }
 
@@ -271,23 +296,144 @@ public class YearCloseHandler implements NeoHandler {
   }
 
   /**
-   * Server-side guard mirroring the client-side {@code CloseYearConfirmModal} check — the real
-   * enforcement point, since the legacy servlets' own validation (if any) is undocumented and
-   * must not be trusted alone. Checks {@link Period#getOpenClose()} (the {@code C_Period.OpenClose}
-   * column both {@link PeriodOpenCloseHandler} and the classic UI read/write) rather than the
-   * {@code periodControl} entity's aggregate {@code Status} column (which has no corresponding DAL
-   * property on {@link Period} at all — it is exposed only on the {@code C_PeriodControl}-shaped
-   * tab, not modeled as a plain persisted field).
+   * Closes the open periods of the year, then runs Classic's close. The period close is committed
+   * before Classic runs (Classic works on its own connection and updates the same control rows, so
+   * holding their locks would self-deadlock). On a Classic error or exception the controls closed
+   * here (and only those) are restored to their previous status.
    */
-  private boolean allPeriodsClosed(Year year) {
-    OBCriteria<Period> criteria = OBDal.getInstance().createCriteria(Period.class);
-    criteria.add(Restrictions.eq(Period.PROPERTY_YEAR, year));
-    List<Period> periods = criteria.list();
+  private NeoResponse closeYear(Year year) {
+    String yearId = year.getId();
+    Map<String, String> snapshot = closableControls(year);
+    try {
+      closeOpenPeriods(year, snapshot);
+    } catch (Exception e) {
+      log.error("Closing the periods of year {} failed", yearId, e);
+      rollback();
+      // Nothing was committed: no period stays closed.
+      return NeoResponse.error(500, ACTION_CLOSE_YEAR + FAILED_PREFIX + e.getMessage());
+    }
+    OBError result;
+    try {
+      result = invokeCreateRegFactAcct(year);
+    } catch (Exception e) {
+      log.error("Classic close failed for year {}", yearId, e);
+      return NeoResponse.error(500, ACTION_CLOSE_YEAR + FAILED_PREFIX + e.getMessage()
+          + revertNote(restoreControls(year, snapshot)));
+    }
+    if (isError(result)) {
+      boolean restored = restoreControls(year, snapshot);
+      return NeoResponse.error(400, safeParseTranslation(result.getMessage())
+          + revertNote(restored));
+    }
+    return translateResult(result, ACTION_CLOSE_YEAR);
+  }
+
+  private static boolean isError(OBError result) {
+    return result != null && "Error".equals(result.getType());
+  }
+
+  /** The period close is committed by then, so a failed restore really leaves periods closed. */
+  private static String revertNote(boolean restored) {
+    return restored ? "" : " (some periods stayed closed)";
+  }
+
+  /** Id to status of the year's controls the close will flip (O and N; C and P are skipped). */
+  Map<String, String> closableControls(Year year) {
+    @SuppressWarnings("unchecked")
+    List<Object[]> rows = OBDal.getInstance().getSession().createQuery(CLOSABLE_CONTROLS_HQL)
+        .setParameter("yearId", year.getId()).list();
+    Map<String, String> snapshot = new LinkedHashMap<>();
+    for (Object[] row : rows) {
+      snapshot.put((String) row[0], (String) row[1]);
+    }
+    return snapshot;
+  }
+
+  /**
+   * Runs {@code C_PERIOD_PROCESS} (167) in close mode with {@code C_PeriodControl_Log.C_Period_ID}
+   * NULL and {@code PeriodNo} = the year's last period: it closes every open period up to it in
+   * every org under the log's org and skips the permanently closed ones. The process only
+   * recomputes {@code C_Period.OpenClose} for a non-null period, hence the normalize.
+   */
+  void closeOpenPeriods(Year year, Map<String, String> snapshot) {
+    if (snapshot.isEmpty()) {
+      return;
+    }
+    Period last = lastPeriod(year);
+    PeriodControlLog logEntry = OBProvider.getInstance().get(PeriodControlLog.class);
+    logEntry.setNewOBObject(true);
+    logEntry.setId(UUID.randomUUID().toString().toUpperCase().replace("-", ""));
+    logEntry.setClient(last.getClient());
+    logEntry.setOrganization(last.getOrganization());
+    logEntry.setActive(true);
+    logEntry.setCascade(true);
+    logEntry.setYear(year);
+    logEntry.setCalendar(year.getCalendar());
+    logEntry.setPeriodNo(last);
+    logEntry.setPeriodAction(ACTION_CLOSE);
+    OBDal.getInstance().save(logEntry);
+    OBDal.getInstance().flush();
+
+    Process process167 = OBDal.getInstance().get(Process.class, PROCESS_167_ID);
+    if (process167 == null) {
+      throw new IllegalStateException("AD Process 167 (C_Period_Process) not found");
+    }
+    ProcessInstance pInstance = CallProcess.getInstance().call(process167, logEntry.getId(), null);
+    OBDal.getInstance().getSession().refresh(pInstance);
+    if (pInstance.getResult() == null || pInstance.getResult() == 0L) {
+      throw new IllegalStateException(safeParseTranslation(pInstance.getErrorMsg()));
+    }
+    normalizePeriodControls(year);
+    commit();
+  }
+
+  /** Commits the DAL transaction and keeps the session (Classic runs on its own connection). */
+  void commit() {
+    OBDal.getInstance().flush();
+    SessionHandler.getInstance().commitAndStart();
+  }
+
+  void rollback() {
+    OBDal.getInstance().rollbackAndClose();
+  }
+
+  private Period lastPeriod(Year year) {
+    List<Period> periods = OBDal.getInstance().createQuery(Period.class,
+        "as p where p.year.id = :yearId order by p.startingDate desc")
+        .setNamedParameter("yearId", year.getId()).setMaxResult(1).list();
     if (periods.isEmpty()) {
+      throw new IllegalStateException("The year has no periods");
+    }
+    return periods.get(0);
+  }
+
+  /**
+   * Sets exactly the snapshot's controls back to their previous status (O or N) with the
+   * {@code OpenClose} Classic holds for it (O: C, N: O), resyncs the period flags and commits.
+   * Returns false (after logging) if that fails.
+   */
+  boolean restoreControls(Year year, Map<String, String> snapshot) {
+    try {
+      Map<String, List<String>> byStatus = new LinkedHashMap<>();
+      snapshot.forEach((id, status) ->
+          byStatus.computeIfAbsent(status, k -> new java.util.ArrayList<>()).add(id));
+      for (Map.Entry<String, List<String>> e : byStatus.entrySet()) {
+        OBDal.getInstance().getSession().createQuery(RESTORE_CONTROLS_HQL)
+            .setParameter("status", e.getKey())
+            .setParameter("openClose", STATUS_NEVER_OPENED.equals(e.getKey()) ? "O" : "C")
+            .setParameterList("ids", e.getValue()).executeUpdate();
+      }
+      normalizePeriodControls(year);
+      commit();
+      return true;
+    } catch (Exception e) {
+      log.error("Could not restore the periods of year {} after a failed close", year.getId(), e);
       return false;
     }
-    return periods.stream().allMatch(p -> STATUS_CLOSED.equals(p.getOpenClose())
-        || STATUS_PERMANENTLY_CLOSED.equals(p.getOpenClose()));
+  }
+
+  void normalizePeriodControls(Year year) {
+    FiscalCalendarSupport.normalizePeriodControls(year.getCalendar().getId());
   }
 
   // Package-private (not private) so tests can override with a canned result instead of
@@ -365,7 +511,7 @@ public class YearCloseHandler implements NeoHandler {
       return NeoResponse.error(500, action + " failed: no result returned");
     }
     if ("Error".equals(result.getType())) {
-      return NeoResponse.error(400, result.getMessage());
+      return NeoResponse.error(400, safeParseTranslation(result.getMessage()));
     }
     return NeoResponse.ok(successBody(result.getMessage()));
   }

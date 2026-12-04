@@ -30,6 +30,7 @@ com.etendoerp.go.schemaforge.InvoiceInboxEditGateTest
 com.etendoerp.go.schemaforge.InvoiceInboxFailureDetailTest
 com.etendoerp.go.schemaforge.InvoiceInboxFlagTest
 com.etendoerp.go.schemaforge.InvoiceInboxHeaderHandlerTest
+com.etendoerp.go.schemaforge.InvoiceInboxHeaderTermDefaultTest
 com.etendoerp.go.schemaforge.InvoiceInboxIntakeTest
 com.etendoerp.go.schemaforge.InvoiceInboxLinePricingTest
 com.etendoerp.go.schemaforge.InvoiceInboxLiveChecksTest
@@ -47,6 +48,7 @@ com.etendoerp.go.schemaforge.PaymentDetailsHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTest
+com.etendoerp.go.schemaforge.PurchaseInvoicePaymentTermSelectorTest
 com.etendoerp.go.schemaforge.PurchaseOrderHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentLineHandlerTest
@@ -66,7 +68,7 @@ com.etendoerp.go.schemaforge.ocr.OcrUnitMatcherTest
 com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheckTest
 com.etendoerp.go.schemaforge.ocr.TaxIdNormalizerTest
 
-# --- integración (BD) (15)
+# --- integración (BD) (16)
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerNegativeQuantityIntegrationTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerGrossAmountIntegrationTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerNegativeQuantityIntegrationTest
@@ -82,3 +84,4 @@ com.etendoerp.go.schemaforge.InvoiceInboxWorkStoreIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsProductDefaultsIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTaxCurrencyIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsVendorTaxIdIntegrationTest
+com.etendoerp.go.schemaforge.webhooks.SFListMenuInvoiceInboxIntegrationTest

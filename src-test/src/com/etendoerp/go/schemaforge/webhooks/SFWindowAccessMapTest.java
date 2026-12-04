@@ -640,6 +640,38 @@ class SFWindowAccessMapTest {
         }
     }
 
+    /**
+     * The support flags target by tenant too (Epic ETP-3504): the capabilities are evaluated with the client of
+     * the request, as the support servlet does, so the browser and the servlet cannot disagree.
+     */
+    @Test
+    @DisplayName("The unified-support and native-support capabilities are evaluated with the request's client id")
+    void testSupportCapabilitiesAreTargetedOnTheRequestClient() throws Exception {
+        givenRestrictedRole("role-support-target");
+        stubWindowAccessRows(Collections.emptyList());
+        stubShowAcctFieldsQuery(Collections.singletonList("N"));
+        org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+        when(client.getId()).thenReturn("CLIENT-9");
+        when(mockContext.getCurrentClient()).thenReturn(client);
+
+        try (MockedStatic<com.etendoerp.go.support.SupportFeatureFlags> support =
+                 mockStatic(com.etendoerp.go.support.SupportFeatureFlags.class);
+             MockedStatic<GoAccountResolver> resolver = mockStatic(GoAccountResolver.class)) {
+            resolver.when(GoAccountResolver::currentAccountEmail).thenReturn("owner@example.com");
+            support.when(() -> com.etendoerp.go.support.SupportFeatureFlags.unifiedSupportCopilot(any(), any()))
+                    .thenReturn(true);
+
+            webhook.get(parameters, responseVars);
+
+            support.verify(() -> com.etendoerp.go.support.SupportFeatureFlags.unifiedSupportCopilot(
+                    "owner@example.com", "CLIENT-9"));
+            support.verify(() -> com.etendoerp.go.support.SupportFeatureFlags.copilotNativeSupport(
+                    "owner@example.com", "CLIENT-9"));
+            assertTrue(new JSONObject(responseVars.get(RESULT)).getJSONObject("capabilities")
+                    .getBoolean("unifiedSupportCopilot"));
+        }
+    }
+
     /** Admin bypass: productMovements still follows the flag (it is not folded into the blanket trues). */
     @Test
     @DisplayName("Admin bypass resolves productMovements from the flag, on and off")

@@ -53,6 +53,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -1841,6 +1843,142 @@ class BusinessPartnerHandlerTest {
     assertNull(handler.afterHandle(ctx));
   }
 
+  // ── afterHandle() — CALLOUT: non-column keys ──────────────────────────────
+
+  /**
+   * Builds a callout response body ({@code updates}/{@code combos}) as
+   * {@code NeoCalloutService} emits it for the Payment Method callout, which adds the
+   * non-column {@code ismulticurrencyenabled} key next to the real field updates.
+   */
+  private static JSONObject buildPaymentMethodCalloutBody() throws Exception {
+    JSONObject updates = new JSONObject();
+    updates.put("ismulticurrencyenabled", new JSONObject().put("value", "N"));
+    updates.put("account", new JSONObject().put("value", "ACC_ID"));
+    JSONObject body = new JSONObject();
+    body.put("updates", updates);
+    body.put("combos", new JSONObject());
+    return body;
+  }
+
+  /**
+   * The Payment Method callout returns {@code ismulticurrencyenabled}, which is not a column of
+   * {@code C_BPartner}: applied to the form it never matches the saved record, so the form stays
+   * dirty forever. The CALLOUT post-hook must drop it and keep every real update.
+   */
+  @Test
+  void testAfterHandleCalloutStripsNonColumnMultiCurrencyKey() throws Exception {
+    JSONObject body = buildPaymentMethodCalloutBody();
+    NeoResponse prevResult = NeoResponse.ok(body);
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(prevResult);
+
+    NeoResponse result = handler.afterHandle(ctx);
+
+    assertNotNull(result);
+    JSONObject updates = result.getBody().getJSONObject("updates");
+    assertFalse(updates.has("ismulticurrencyenabled"));
+    assertEquals("ACC_ID", updates.getJSONObject("account").getString("value"));
+  }
+
+  /** The same non-column key is dropped when the callout reports it as a combo. */
+  @Test
+  void testAfterHandleCalloutStripsNonColumnKeyFromCombos() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("updates", new JSONObject().put("account", new JSONObject().put("value", "ACC_ID")));
+    body.put("combos", new JSONObject().put("ismulticurrencyenabled",
+        new JSONObject().put("selected", "N")));
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    NeoResponse result = handler.afterHandle(ctx);
+
+    assertNotNull(result);
+    assertFalse(result.getBody().getJSONObject("combos").has("ismulticurrencyenabled"));
+    assertTrue(result.getBody().getJSONObject("updates").has("account"));
+  }
+
+  /** A callout response without the non-column key is left as it is: no replacement. */
+  @Test
+  void testAfterHandleCalloutWithoutNonColumnKeyReturnsNull() throws Exception {
+    JSONObject body = new JSONObject();
+    body.put("updates", new JSONObject().put("account", new JSONObject().put("value", "ACC_ID")));
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    assertNull(handler.afterHandle(ctx));
+    assertTrue(body.getJSONObject("updates").has("account"));
+  }
+
+  /**
+   * A callout is a POST, but it is not a save: the write-path post-processing (the post-create
+   * searchKey sync and the VIES toast) must never run on it, even if the callout body happened
+   * to carry a {@code response.data} record shaped like a saved partner.
+   */
+  @Test
+  void testAfterHandleCalloutSkipsWritePathPostProcessing() throws Exception {
+    JSONObject body = buildViesBody("2", "V");
+    body.put("updates", new JSONObject());
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    try (MockedStatic<OBMessageUtils> mMsg = mockStatic(OBMessageUtils.class);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      mMsg.when(() -> OBMessageUtils.messageBD(anyString())).thenReturn("msg");
+
+      assertNull(handler.afterHandle(ctx));
+      assertFalse(body.has("messages"));
+      mDal.verifyNoInteractions();
+    }
+  }
+
+  /**
+   * The CALLOUT branch is keyed on the endpoint type, so a CRUD POST keeps its write-path
+   * post-processing (here, the VIES toast) exactly as before.
+   */
+  @Test
+  void testAfterHandleCrudPostStillInjectsViesMessage() throws Exception {
+    JSONObject body = buildViesBody("2", "V");
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(body));
+
+    try (MockedStatic<OBMessageUtils> mMsg = mockStatic(OBMessageUtils.class);
+        MockedStatic<OBDal> mDal = mockStatic(OBDal.class)) {
+      mMsg.when(() -> OBMessageUtils.messageBD(anyString())).thenReturn("msg");
+      OBDal obDal = mock(OBDal.class);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      mDal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false);
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      assertNotNull(result);
+      assertEquals(1, body.getJSONArray("messages").length());
+    }
+  }
+
+  /**
+   * {@code handle()} on a callout: the hook context carries no request body, so the pre-hook
+   * must fall through to the default callout service without touching anything.
+   */
+  @Test
+  void testHandleCalloutFallsThrough() {
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CALLOUT);
+    when(ctx.getHttpMethod()).thenReturn("POST");
+    when(ctx.getRequestBody()).thenReturn(null);
+
+    assertNull(handler.handle(ctx));
+  }
+
   // ── afterHandle() — injectViesMessage: guard paths ──────────────────────
 
   /**
@@ -2886,6 +3024,50 @@ class BusinessPartnerHandlerTest {
     assertEquals("The phone number can only contain digits and the + ( ) - . characters, up to 15 characters.",
         errors.getString("etgoPhone"));
     assertEquals(errors.getString("etgoPhone"), result.getBody().getJSONObject("error").getString("message"));
+  }
+
+  /** ETP-6225: spaces never count against the 15-character cap and are not stored. */
+  @ParameterizedTest
+  @CsvSource({
+      "'+34 910 565 400', +34910565400",
+      "'912 345 678', 912345678",
+      "'+34 (910) 565-400', +34(910)565-400",
+      "' 653 120 012 ', 653120012",
+  })
+  void testHandlePostStoresThePhoneWithoutWhitespace(String typed, String stored) throws Exception {
+    JSONObject section = new JSONObject().put("name", "Cliente SL").put("etgoPhone", typed);
+    try (MockedStatic<GoFeatureFlags> flag = contactTypeFlag(false)) {
+      assertNull(handlePost(new JSONObject().put("data", section)));
+    }
+    assertEquals(stored, section.getString("etgoPhone"));
+  }
+
+  /** ETP-6225: the leading apostrophe survives the stripping, so the phone is still refused. */
+  @Test
+  void testStripPhoneWhitespaceKeepsTheApostropheAndIgnoresNonStrings() throws Exception {
+    JSONObject quoted = new JSONObject().put("etgoPhone", "'+34 910 565 400");
+    ContactPhoneText.stripWhitespace(quoted);
+    assertEquals("'+34910565400", quoted.getString("etgoPhone"));
+
+    JSONObject cleared = new JSONObject().put("etgoPhone", JSONObject.NULL);
+    ContactPhoneText.stripWhitespace(cleared);
+    assertTrue(cleared.isNull("etgoPhone"));
+
+    JSONObject untouched = new JSONObject().put("name", "x");
+    ContactPhoneText.stripWhitespace(untouched);
+    assertFalse(untouched.has("etgoPhone"));
+  }
+
+  /**
+   * ETP-6225: still too long once the spaces are gone (16 characters). Note the ticket's CP7 value,
+   * "+34 910 565 400 123", is exactly 15 once stripped, so it is accepted.
+   */
+  @Test
+  void testPhoneOverFifteenCharactersWithoutSpacesIsRefused() throws Exception {
+    NeoResponse result = handlePost(new JSONObject().put("etgoPhone", "+34 910 565 400 1234"));
+
+    assertNotNull(result);
+    assertEquals(400, result.getHttpStatus());
   }
 
   @Test

@@ -50,3 +50,7 @@ com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicyTest
 com.etendoerp.go.schemaforge.util.PostingAccountCombinationsTest
 com.etendoerp.go.schemaforge.util.PostingAccountGuardTest
 com.etendoerp.go.schemaforge.webhooks.SFAcctProcessMonitorTest
+
+# --- integración (BD) (2)
+com.etendoerp.go.schemaforge.YearCloseHandlerPeriodControlsIntegrationTest
+com.etendoerp.go.schemaforge.ClosingEntryPredicatesIntegrationTest

@@ -122,6 +122,17 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * checks the field name and falls through ({@code null}) for every other selector field this
  * entity exposes, so no other column or window is affected.
  *
+ * <p>On CALLOUT ({@code afterHandle()}, ETP-5673): drops {@code ismulticurrencyenabled} from the
+ * callout response through {@link ContactsCalloutSupport#stripNonColumnCalloutKeys}. Core's Payment
+ * Method callout ({@code SE_PaymentMethod_FinAccount}, on {@code paymentMethod} and
+ * {@code pOPaymentMethod}) always returns that key, which is not a column of {@code C_BPartner};
+ * applied to the form it never matches the saved record, so the form stayed dirty forever. A
+ * callout is a POST, so this branch also returns before the write-path post-processing (post-create
+ * searchKey sync, VIES toast), which never applied to a callout. {@code handle()} needs no branch:
+ * the callout hook context carries no request body, so it already falls through. The
+ * {@code customer} and {@code vendorCreditor} entities get the same strip from
+ * {@code ContactCustomerTabHandler} and {@code ContactVendorTabHandler}.
+ *
  * <p>On POST/PATCH/PUT, {@code handle()} also applies the customer's SEPA mandate rules (ETP-6148,
  * see {@link ContactSepaMandateDefaults}): behind the {@code sepa-remittances} flag, a customer
  * created with a blank mandate stores its tax ID as identifier and today as signature date, and
@@ -205,7 +216,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
   // incoming value identical to what is already persisted is never re-validated either — so a
   // dirty legacy value does not block unrelated edits to the same record.
   private static final String FIELD_WEB = "etgoWeb";
-  private static final String FIELD_PHONE = "etgoPhone";
+  private static final String FIELD_PHONE = ContactPhoneText.FIELD_PHONE;
   private static final Pattern EMAIL_PATTERN =
       Pattern.compile("^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$", Pattern.CASE_INSENSITIVE);
   private static final Pattern DOMAIN_LABEL_PATTERN =
@@ -591,6 +602,7 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (!touchesAny) {
       return null;
     }
+    ContactPhoneText.stripWhitespace(body);
     String[] persisted = null;
     if (!"POST".equals(method)) {
       String recordId = ctx.getRecordId();
@@ -608,8 +620,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
     if (webError != null) {
       return webError;
     }
-    return validateFormatField(body, FIELD_PHONE, persisted != null ? persisted[2] : null,
-        BusinessPartnerHandler::isPlausiblePhone, ERR_PHONE_FORMAT);
+    // The persisted phone is compared without whitespace too, so a legacy "+34 910 565 400"
+    // re-sent unchanged by an edit form still counts as unchanged once the incoming copy is stripped.
+    String persistedPhone = persisted != null ? ContactPhoneText.withoutWhitespace(persisted[2]) : null;
+    return validateFormatField(body, FIELD_PHONE, persistedPhone, BusinessPartnerHandler::isPlausiblePhone,
+        ERR_PHONE_FORMAT);
   }
 
   /**
@@ -763,6 +778,11 @@ public class BusinessPartnerHandler extends AbstractPersonNameHandler {
 
   @Override
   public NeoResponse afterHandle(NeoContext ctx) {
+    if (ctx.getEndpointType() == NeoEndpointType.CALLOUT) {
+      // A callout is a POST but never a save: the write-path post-processing below must not run on
+      // it. The only callout post-processing is the non-column key strip (ETP-5673).
+      return ContactsCalloutSupport.stripNonColumnCalloutKeys(ctx);
+    }
     if (ctx.getEndpointType() == NeoEndpointType.DEFAULTS) {
       return prefillSepaMandateDefaults(ctx);
     }

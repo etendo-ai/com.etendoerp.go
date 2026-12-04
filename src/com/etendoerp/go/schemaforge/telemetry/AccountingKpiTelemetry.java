@@ -44,7 +44,6 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.database.ExternalConnectionPool;
 
-import com.etendoerp.go.common.ConfigPropertyReader;
 import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
 
 /**
@@ -76,15 +75,17 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  * outside a request (async batch worker, Etendo Classic, background posting) is seen on the
  * tenant's NEXT NEO write and carries that write's {@code source}/{@code operation}.</p>
  *
- * <p><b>{@code internal}</b> is {@code true} when the tenant owner's e-mail domain is in
- * {@value #PROP_INTERNAL_DOMAINS} (default {@value #DEFAULT_INTERNAL_DOMAINS}). The owner is the
- * earliest-created active user of the tenant with an e-mail. The address is read on the sender
- * thread, reduced to a boolean, cached per tenant, and never leaves the server.</p>
+ * <p><b>{@code internal}</b> is {@code true} when the tenant owner's e-mail domain is one of the
+ * configured internal domains — the rule and its per-tenant cache live in
+ * {@link NeoInternalTenant}. The address is read on the sender thread, reduced to a boolean, and
+ * never leaves the server.</p>
  *
- * <p>No personal data: only the tenant id as {@code account_id}.</p>
+ * <p>No personal data: only internal ids, never a name or an e-mail.</p>
  *
- * <p>Follow-up ETP-6072: add {@code tenant_type} when it lands. Follow-up ETP-6228: add
- * {@code ad_client_id} when the common identity lands.</p>
+ * <p>The common identity ({@code ad_client_id}, {@code etgo_account_id}, {@code tenant_type}, and
+ * the session's {@code ad_user_id} when the event happens under the session's client) is added by
+ * {@link NeoTelemetryIdentity} (ETP-6228, ETP-6072); {@code account_id} is still sent during the
+ * transition. These KPIs aggregate by environment, not by user.</p>
  */
 public final class AccountingKpiTelemetry {
 
@@ -121,9 +122,6 @@ public final class AccountingKpiTelemetry {
   static final String MARKER_FIRST_DOC = "ETGO_KpiFirstDocSent";
   static final String REVIEW_REQUIRED_ATTRIBUTE = "ETGO_CalendarReviewRequired";
 
-  static final String PROP_INTERNAL_DOMAINS = "etendo.go.kpi.internal.email.domains";
-  static final String ENV_INTERNAL_DOMAINS = "ETGO_KPI_INTERNAL_EMAIL_DOMAINS";
-  static final String DEFAULT_INTERNAL_DOMAINS = "etendo.software,etendo.ai,smfconsulting.es";
 
   /**
    * The period-controlled document tables: every one has {@code Processed} and {@code Posted}
@@ -160,10 +158,6 @@ public final class AccountingKpiTelemetry {
   static final long PROBE_DELAY_SECONDS = 5L;
   private static volatile long probeDelayMillis = TimeUnit.SECONDS.toMillis(PROBE_DELAY_SECONDS);
   private static final java.util.concurrent.ScheduledThreadPoolExecutor DELAYER = buildDelayer();
-  /** Tenant to expiry (epoch ms) of its cached {@code internal} answer; {@code true} never expires. */
-  private static final Map<String, Long> INTERNAL_UNTIL = new ConcurrentHashMap<>();
-  private static final Set<String> INTERNAL_TRUE = ConcurrentHashMap.newKeySet();
-  static final long INTERNAL_FALSE_TTL_MS = 3_600_000L;
   private static final String PROP_SOURCE = "source";
 
   private static final ThreadLocal<RestRequest> REST_REQUEST = new ThreadLocal<>();
@@ -473,8 +467,7 @@ public final class AccountingKpiTelemetry {
 
   private static void emit(String event, String clientId, Map<String, Object> props) {
     try {
-      if (INTERNAL_TRUE.contains(clientId) || System.currentTimeMillis()
-          < INTERNAL_UNTIL.getOrDefault(clientId, 0L)) {
+      if (NeoInternalTenant.isCached(clientId)) {
         emit(event, clientId, props, null);
         return;
       }
@@ -489,7 +482,7 @@ public final class AccountingKpiTelemetry {
   private static void emit(String event, String clientId, Map<String, Object> props,
       Connection conn) {
     props.put("account_id", clientId);
-    props.put("internal", isInternal(conn, clientId));
+    props.put("internal", NeoInternalTenant.isInternal(conn, clientId));
     telemetry().emit(event, props, clientId);
   }
 
@@ -552,69 +545,8 @@ public final class AccountingKpiTelemetry {
     }
   }
 
-  /** Owner e-mail domain in the configured list; cached per tenant, the address is not kept. */
-  private static boolean isInternal(Connection conn, String clientId) {
-    if (INTERNAL_TRUE.contains(clientId)) {
-      return true;
-    }
-    if (System.currentTimeMillis() < INTERNAL_UNTIL.getOrDefault(clientId, 0L)) {
-      return false;
-    }
-    boolean internal = false;
-    if (conn != null) {
-      try (PreparedStatement ps = conn.prepareStatement("SELECT email FROM ad_user WHERE ad_client_id = ?"
-          + " AND isactive = 'Y' AND email IS NOT NULL ORDER BY created, ad_user_id LIMIT 1")) {
-        ps.setString(1, clientId);
-        try (ResultSet rs = ps.executeQuery()) {
-          internal = rs.next() && isInternalDomain(rs.getString(1));
-        }
-      } catch (SQLException e) {
-        log.debug("Accounting KPI telemetry: could not read the owner: {}", e.getMessage());
-        return false; // not cached: try again next time
-      }
-      if (internal) {
-        INTERNAL_TRUE.add(clientId);
-      } else {
-        // a tenant with no e-mail user yet may get one: re-read after the TTL
-        INTERNAL_UNTIL.put(clientId, System.currentTimeMillis() + INTERNAL_FALSE_TTL_MS);
-      }
-    }
-    return internal;
-  }
-
-  static boolean isInternalDomain(String email) {
-    String domain = StringUtils.lowerCase(StringUtils.substringAfterLast(StringUtils.trimToEmpty(email), "@"),
-        Locale.ROOT);
-    if (domain.isEmpty()) {
-      return false;
-    }
-    String configured = ConfigPropertyReader.readConfigValue(PROP_INTERNAL_DOMAINS,
-        ENV_INTERNAL_DOMAINS, DEFAULT_INTERNAL_DOMAINS);
-    for (String candidate : StringUtils.split(StringUtils.lowerCase(configured, Locale.ROOT), ",")) {
-      if (domain.equals(candidate.trim())) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   private static Connection openConnection() throws SQLException {
-    ExternalConnectionPool pool = ExternalConnectionPool.getInstance();
-    if (pool == null) {
-      return null;
-    }
-    Connection conn = pool.getConnection();
-    try {
-      conn.setAutoCommit(true);
-    } catch (SQLException | RuntimeException e) {
-      try {
-        conn.close();
-      } catch (SQLException ignored) {
-        // the original failure is the one that matters
-      }
-      throw e;
-    }
-    return conn;
+    return NeoInternalTenant.openPoolConnection();
   }
 
   // ── Refusal detection ────────────────────────────────────────────────────────────────────────
@@ -702,8 +634,7 @@ public final class AccountingKpiTelemetry {
     PROBE_LAST.clear();
     NOT_REQUIRED_UNTIL.clear();
     FIRST_DOC_DONE.clear();
-    INTERNAL_UNTIL.clear();
-    INTERNAL_TRUE.clear();
+    NeoInternalTenant.resetForTests();
     probeDelayMillis = TimeUnit.SECONDS.toMillis(PROBE_DELAY_SECONDS);
   }
 

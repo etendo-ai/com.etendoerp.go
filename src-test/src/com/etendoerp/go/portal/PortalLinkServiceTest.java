@@ -111,6 +111,12 @@ public class PortalLinkServiceTest {
 
   private final List<PortalLink> renewalEmails = new ArrayList<>();
   private String renewalStatus = TransactionalEmailService.STATUS_SENT;
+  /**
+   * The customer's addresses as {@link PortalLinkDal#findCustomerEmails} answers them: by default
+   * every recipient of the test link ({@link #TO}, {@link #CC}), so a renewal goes to all of them.
+   */
+  private List<String> customerEmails =
+      Arrays.asList("billing@customer.test", "ap@customer.test", "boss@customer.test");
 
   @Before
   public void setUp() {
@@ -133,6 +139,9 @@ public class PortalLinkServiceTest {
     when(businessPartner.isCustomerBlocking()).thenReturn(false);
     when(obDal.get(BusinessPartner.class, BP_ID)).thenReturn(businessPartner);
     guard = mock(EnvironmentAccessGuard.class);
+    // Read on every call, so a test changes the customer's addresses by reassigning the field.
+    dal.when(() -> PortalLinkDal.findCustomerEmails(CLIENT_ID, BP_ID))
+        .thenAnswer(inv -> customerEmails);
   }
 
   @After
@@ -583,6 +592,85 @@ public class PortalLinkServiceTest {
         eq(BP_ID), any(Date.class)));
   }
 
+  /**
+   * A renewal goes only to the link's recipients that are the customer's own addresses now. When
+   * some were left out, every renewed outcome says so (sent now, cool-down, the email service's
+   * duplicate and throttle answers); a failed send stays FAILED.
+   */
+  @Test
+  public void renewReportsARenewalToOnlySomeOfTheRecipientsAsPartial() {
+    List<String> all = customerEmails;
+    // Only billing@ is still the customer's: ap@ (To) and boss@ (CC) are left out.
+    List<String> onlyBilling = Collections.singletonList("billing@customer.test");
+    // Columns: the customer's addresses, earlier renewals inside the cool-down, email status,
+    // outcome.
+    Object[][] cases = {
+        { all, 0, TransactionalEmailService.STATUS_SENT, PortalLinkService.RenewalOutcome.SENT },
+        { onlyBilling, 0, TransactionalEmailService.STATUS_SENT,
+            PortalLinkService.RenewalOutcome.SENT_PARTIAL },
+        { onlyBilling, 1, TransactionalEmailService.STATUS_SENT,
+            PortalLinkService.RenewalOutcome.RECENTLY_SENT_PARTIAL },
+        { onlyBilling, 0, TransactionalEmailService.STATUS_DUPLICATE,
+            PortalLinkService.RenewalOutcome.RECENTLY_SENT_PARTIAL },
+        { onlyBilling, 0, TransactionalEmailService.STATUS_THROTTLED,
+            PortalLinkService.RenewalOutcome.RECENTLY_SENT_PARTIAL },
+        { onlyBilling, 0, TransactionalEmailService.STATUS_PROVIDER_FAILED,
+            PortalLinkService.RenewalOutcome.FAILED },
+    };
+    for (Object[] c : cases) {
+      @SuppressWarnings("unchecked")
+      List<String> emails = (List<String>) c[0];
+      int earlierRenewals = (Integer) c[1];
+      customerEmails = emails;
+      dal.when(() -> PortalLinkDal.countRenewalsOf(eq(LINK_ID), any(Date.class)))
+          .thenReturn(earlierRenewals);
+      present(expiredLink());
+      renewalStatus = (String) c[2];
+      renewalEmails.clear();
+
+      assertEquals(Arrays.toString(c), c[3], service().renew(TOKEN));
+      assertEquals("an email is attempted unless the cool-down holds: " + Arrays.toString(c),
+          earlierRenewals == 0 ? 1 : 0, renewalEmails.size());
+    }
+  }
+
+  /**
+   * A link sent to none of the customer's addresses is never renewed: nothing is sent, the row is
+   * not locked and no limit is read, since nothing would be serialized; the refusal is recorded.
+   */
+  @Test
+  public void renewRefusesWithoutLockingALinkSentToNoneOfTheCustomersAddresses() {
+    customerEmails = Collections.singletonList("someone@else.test");
+    PortalLink expired = expiredLink();
+    present(expired);
+
+    assertEquals(PortalLinkService.RenewalOutcome.NOT_RENEWABLE, service().renew(TOKEN));
+
+    events.verify(() -> PortalUsageEvents.renewalRefused(expired, "RECIPIENT_NOT_CONTACT"));
+    assertTrue("nothing must be sent", renewalEmails.isEmpty());
+    dal.verify(() -> PortalLinkDal.lockForRenewal(anyString()), never());
+    dal.verify(() -> PortalLinkDal.countRenewalsOf(anyString(), any(Date.class)), never());
+  }
+
+  /**
+   * The recipients are checked after the closures and the expiry: a closed customer is still told
+   * "unavailable" and an unexpired link "not expired", whoever the link was sent to.
+   */
+  @Test
+  public void renewAnswersClosedAndNotExpiredBeforeLookingAtTheRecipients() {
+    customerEmails = Collections.singletonList("someone@else.test");
+    present(sentLink(NOW.plus(Duration.ofHours(1)), true));
+    assertEquals(PortalLinkService.RenewalOutcome.NOT_EXPIRED, service().renew(TOKEN));
+
+    closeFor(Closure.BLOCKED);
+    present(expiredLink());
+    assertEquals(PortalLinkService.RenewalOutcome.UNAVAILABLE, service().renew(TOKEN));
+
+    dal.verify(() -> PortalLinkDal.findCustomerEmails(anyString(), anyString()), never());
+    events.verify(() -> PortalUsageEvents.renewalRefused(any(), eq("RECIPIENT_NOT_CONTACT")),
+        never());
+  }
+
   @Test
   public void mintRenewalChainsToTheExpiredLinkAndKeepsItsRecipientsAndLanguage() {
     BaseOBObject row = mock(BaseOBObject.class);
@@ -613,6 +701,58 @@ public class PortalLinkServiceTest {
       assertEquals("en_US", renewal.language);
       assertEquals(RECORD_ID, renewal.recordId);
       assertEquals(PortalDocumentKind.INVOICE, renewal.kind);
+    }
+  }
+
+  /**
+   * The renewed link records the recipients its email actually goes to, so a later renewal of it
+   * goes to the same people; with none qualifying nothing is minted.
+   */
+  @Test
+  public void mintRenewalRecordsOnlyTheQualifyingRecipients() {
+    BaseOBObject row = mock(BaseOBObject.class);
+    dal.when(() -> PortalLinkDal.findById(LINK_ID)).thenReturn(row);
+    dal.when(() -> PortalLinkDal.toLink(row)).thenReturn(expiredLink());
+    Client client = mock(Client.class);
+    when(obDal.get(eq(Client.class), anyString())).thenReturn(client);
+    List<String> none = Collections.emptyList();
+    // Columns: the customer's addresses, the renewal's To and CC (null: nothing is minted).
+    Object[][] cases = {
+        // ap@ is left out; billing@ stays in To and boss@ in CC.
+        { Arrays.asList("billing@customer.test", "boss@customer.test"),
+            Collections.singletonList("billing@customer.test"),
+            Collections.singletonList("boss@customer.test") },
+        // No To qualifies: the qualifying CC becomes the To.
+        { Collections.singletonList("boss@customer.test"),
+            Collections.singletonList("boss@customer.test"), none },
+        { Collections.singletonList("someone@else.test"), null, null },
+    };
+
+    try (MockedStatic<PortalLinkPolicy> policy = mockStatic(PortalLinkPolicy.class);
+        MockedStatic<SequenceIdData> ids = mockStatic(SequenceIdData.class)) {
+      policy.when(() -> PortalLinkPolicy.buildLink(any(), anyString()))
+          .thenAnswer(inv -> Optional.of(URL_PREFIX + inv.getArgument(1)));
+      ids.when(SequenceIdData::getUUID).thenReturn("LINK-2");
+      for (Object[] c : cases) {
+        @SuppressWarnings("unchecked")
+        List<String> emails = (List<String>) c[0];
+        customerEmails = emails;
+        dal.clearInvocations();
+
+        Optional<PortalLinkService.MintedLink> minted = service().mintRenewal(LINK_ID);
+
+        if (c[1] == null) {
+          assertFalse(emails.toString(), minted.isPresent());
+          dal.verify(() -> PortalLinkDal.insertPending(any()), never());
+          continue;
+        }
+        assertTrue(emails.toString(), minted.isPresent());
+        ArgumentCaptor<PortalLinkDal.NewLink> captor =
+            ArgumentCaptor.forClass(PortalLinkDal.NewLink.class);
+        dal.verify(() -> PortalLinkDal.insertPending(captor.capture()));
+        assertEquals(emails.toString(), c[1], captor.getValue().recipientsTo);
+        assertEquals(emails.toString(), c[2], captor.getValue().recipientsCc);
+      }
     }
   }
 

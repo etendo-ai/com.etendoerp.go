@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_GET_REM_TOTAL_AMT">
+    <function name="ETGO_GET_REM_TOTAL_AMT" type="NUMERIC" volatility="STABLE">
+      <parameter name="p_rem_remittance_id" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[v_amt NUMBER;
+BEGIN
+  -- ETP-6148 (CP-8). Total of a remittance for its list: the sum of the amounts of
+  -- its active lines (REM_REMITTANCELINE.AMOUNT), the same total readiness reports.
+  -- Stored computed column REM_REMITTANCE.EM_ETGO_TOTAL_AMT.
+  --
+  -- TOTAL FUNCTION. Refresh_Mode = 'S' runs this inside the business transaction,
+  -- so ANY exception raised here rolls back the save that changed a remittance line.
+  -- Every edge case below resolves to a value.
+
+  -- Edge case 1 - null target id: nothing remitted.
+  IF p_rem_remittance_id IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  -- Edge case 2 - no lines, or the remittance was deleted between enqueue and
+  -- recompute: SUM over zero rows is NULL, folded to 0 below. Plain SELECT INTO
+  -- (never INTO STRICT). A sum is deterministic, so a recompute never reports
+  -- phantom drift in ad_scd_check.
+  SELECT SUM(rl.amount)
+    INTO v_amt
+    FROM rem_remittanceline rl
+   WHERE rl.rem_remittance_id = p_rem_remittance_id
+     AND rl.isactive = 'Y';
+
+  RETURN COALESCE(v_amt, 0);
+
+-- Belt and braces: nothing above should raise, but an unforeseen runtime error
+-- must not block the line save that enqueued this remittance.
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN 0;
+END ETGO_GET_REM_TOTAL_AMT
+]]></body>
+    </function>
+  </database>

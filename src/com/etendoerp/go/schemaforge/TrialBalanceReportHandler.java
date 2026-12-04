@@ -87,6 +87,23 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
 
   private static final String PARAM_OPENING_ENTRY_AMOUNT = "openingEntryAmount";
+  private static final String PARAM_INCLUDE_CLOSING_ENTRIES = "includeClosingEntries";
+
+  /** Opening: everything before dateFrom, plus the O entry on dateFrom when the toggle is on. */
+  static final String OPENING_PREDICATE = "(fa.dateacct < :dateFrom OR (fa.dateacct = :dateFrom "
+      + "AND fa.factaccttype = 'O' AND :openingEntryAmount = true))";
+
+  /**
+   * Activity: in [dateFrom, dateTo], excluding the O entry already counted in the opening, and
+   * excluding O/R/C entries unless the O is on dateFrom or {@code includeClosingEntries} is on
+   * (then R/C count, except those dated on or after dateTo). Mirrors report-contract.json.
+   */
+  static final String ACTIVITY_PREDICATE = "(fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
+      + "AND NOT (fa.dateacct = :dateFrom AND fa.factaccttype = 'O' AND :openingEntryAmount = true) "
+      + "AND (NOT (fa.factaccttype = 'O' OR fa.factaccttype IN ('R', 'C')) "
+      + "OR (fa.dateacct = :dateFrom AND fa.factaccttype = 'O') "
+      + "OR (:includeClosingEntries = true AND (fa.factaccttype NOT IN ('R', 'C') "
+      + "OR fa.dateacct < :dateTo))))";
 
   private static final String LEVEL_SUBACCOUNT = "S";
 
@@ -173,7 +190,13 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
         NeoReportParam.optional(PARAM_OPENING_ENTRY_AMOUNT, NeoReportParam.TYPE_BOOLEAN,
             "Whether an opening-entry posting (factaccttype='O') dated exactly on dateFrom "
                 + "counts toward the opening balance instead of the period activity (default: "
-                + "true).")));
+                + "true)."),
+        NeoReportParam.optional(PARAM_INCLUDE_CLOSING_ENTRIES, NeoReportParam.TYPE_BOOLEAN,
+            "Whether opening (O), regularization (R) and closing (C) entries inside the range "
+                + "count as period movements (R and C only when dated before dateTo). Default: "
+                + "false, as in Classic: they are left out of the debit/credit columns (an O "
+                + "entry on dateFrom still follows openingEntryAmount) and the closing balance "
+                + "is opening + debit - credit).")));
   }
 
   @Override
@@ -236,20 +259,22 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
     }
 
     boolean openingEntryAmount = body.optBoolean(PARAM_OPENING_ENTRY_AMOUNT, true);
+    boolean includeClosingEntries = body.optBoolean(PARAM_INCLUDE_CLOSING_ENTRIES, false);
 
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
 
     LedgerFilters filters = LedgerFilters.fromRequest(body, clientId, orgId, acctSchemaId,
         dateFrom, dateTo);
 
-    List<Object[]> rawRows = queryFineGrainRows(filters, openingEntryAmount, accountLevel);
+    List<Object[]> rawRows = queryFineGrainRows(filters, openingEntryAmount,
+        includeClosingEntries, accountLevel);
 
     List<TrialBalanceFolding.Row> foldingRows = toFoldingRows(rawRows, groupBy);
     List<TrialBalanceFolding.FoldedRow> folded = TrialBalanceFolding.fold(foldingRows, grouped);
 
     JSONArray data = buildDataArray(folded, grouped);
     return reportResponse(data, data.length(),
-        buildMeta(filters, accountLevel, groupBy, openingEntryAmount));
+        buildMeta(filters, accountLevel, groupBy, openingEntryAmount, includeClosingEntries));
   }
 
   // -------------------------------------------------------------------------
@@ -269,7 +294,7 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
    */
   @SuppressWarnings("unchecked")
   private List<Object[]> queryFineGrainRows(LedgerFilters f, boolean openingEntryAmount,
-      String accountLevel) {
+      boolean includeClosingEntries, String accountLevel) {
     StringBuilder sql = new StringBuilder(
         "WITH RECURSIVE acct_tree AS ( "
             + "  SELECT n.node_id, n.parent_id FROM ad_treenode n "
@@ -286,17 +311,14 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
             + "    p.m_product_id AS product_id, p.name AS productname, "
             + "    pj.c_project_id AS project_id, pj.name AS projectname, "
             + "    cc.c_costcenter_id AS costcenter_id, cc.name AS costcentername, "
-            + "    COALESCE(SUM(CASE WHEN fa.dateacct < :dateFrom "
-            + "        OR (fa.dateacct = :dateFrom AND fa.factaccttype = 'O' AND :openingEntryAmount = true) "
+            + "    COALESCE(SUM(CASE WHEN " + OPENING_PREDICATE
             + "      THEN fa.amtacctdr - fa.amtacctcr ELSE 0 END), 0) AS opening_balance, "
-            + "    COALESCE(SUM(CASE WHEN fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
-            + "        AND NOT (fa.dateacct = :dateFrom AND fa.factaccttype = 'O' AND :openingEntryAmount = true) "
+            + "    COALESCE(SUM(CASE WHEN " + ACTIVITY_PREDICATE
             + "      THEN fa.amtacctdr ELSE 0 END), 0) AS activity_debit, "
-            + "    COALESCE(SUM(CASE WHEN fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
-            + "        AND NOT (fa.dateacct = :dateFrom AND fa.factaccttype = 'O' AND :openingEntryAmount = true) "
+            + "    COALESCE(SUM(CASE WHEN " + ACTIVITY_PREDICATE
             + "      THEN fa.amtacctcr ELSE 0 END), 0) AS activity_credit, "
-            + "    COALESCE(SUM(CASE WHEN fa.dateacct <= :dateTo THEN fa.amtacctdr - fa.amtacctcr "
-            + "      ELSE 0 END), 0) AS closing_balance "
+            + "    COALESCE(SUM(CASE WHEN " + OPENING_PREDICATE + " OR " + ACTIVITY_PREDICATE
+            + "      THEN fa.amtacctdr - fa.amtacctcr ELSE 0 END), 0) AS closing_balance "
             + "  FROM fact_acct fa "
             + "  JOIN c_elementvalue lev ON lev.c_elementvalue_id = fa.account_id "
             + "  LEFT JOIN c_bpartner bp ON bp.c_bpartner_id = fa.c_bpartner_id "
@@ -304,7 +326,6 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
             + "  LEFT JOIN c_project pj ON pj.c_project_id = fa.c_project_id "
             + "  LEFT JOIN c_costcenter cc ON cc.c_costcenter_id = fa.c_costcenter_id "
             + "  WHERE fa.ad_client_id = :clientId "
-            + "    AND fa.factaccttype NOT IN ('R', 'C') "
             + "    AND fa.dateacct <= :dateTo "
             + "    AND fa.c_acctschema_id = :acctSchemaId ");
 
@@ -347,6 +368,7 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
     query.setParameter(PARAM_DATE_FROM, Date.valueOf(f.dateFrom));
     query.setParameter(PARAM_DATE_TO, Date.valueOf(f.dateTo));
     query.setParameter(PARAM_OPENING_ENTRY_AMOUNT, openingEntryAmount);
+    query.setParameter(PARAM_INCLUDE_CLOSING_ENTRIES, includeClosingEntries);
     query.setParameter(PARAM_ACCOUNT_LEVEL, accountLevel);
     f.bindDimensions(query);
     f.bindAccountRange(query);
@@ -439,12 +461,13 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
   }
 
   private static JSONObject buildMeta(LedgerFilters f, String accountLevel, String groupBy,
-      boolean openingEntryAmount) throws Exception {
+      boolean openingEntryAmount, boolean includeClosingEntries) throws Exception {
     JSONObject meta = new JSONObject();
     f.putScopeMeta(meta);
     meta.put(PARAM_ACCOUNT_LEVEL, accountLevel);
     meta.put(PARAM_GROUP_BY, groupBy);
     meta.put(PARAM_OPENING_ENTRY_AMOUNT, openingEntryAmount);
+    meta.put(PARAM_INCLUDE_CLOSING_ENTRIES, includeClosingEntries);
     f.putFilterMeta(meta);
     return meta;
   }

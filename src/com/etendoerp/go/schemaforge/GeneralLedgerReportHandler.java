@@ -72,13 +72,11 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  * reports on every organization of the client, and an OMITTED {@code orgId} defaults to the
  * session's current organization.
  *
- * <p><b>{@code factaccttype} scope.</b> Faithful to the contract's own main-query filter,
- * {@code fa.factaccttype NOT IN ('R', 'C')} — P&amp;L closing and period-closing entries are
- * excluded, matching what "Libro Mayor" shows a user (their effect is already folded into the
- * accounts they close, not reported again as separate movements). The contract's own
- * {@code openingQuery} carries NO {@code factaccttype} filter at all (it opens with every entry
- * type before {@code dateFrom}), which this handler reproduces exactly — see
- * {@link #buildOpeningRows}.
+ * <p><b>{@code factaccttype} scope.</b> As in Classic's Libro Mayor and, since ETP-6065, in the
+ * contract's {@code query}: every entry type is listed, regularization (R), closing (C) and
+ * opening (O) included, in the movements ({@link #buildLineRows}, {@link #buildAccountTotals}
+ * and the account count). The contract's {@code openingQuery} has no {@code factaccttype} filter
+ * either (it opens with every entry type before {@code dateFrom}), see {@link #buildOpeningRows}.
  *
  * <p><b>Multi-value id parameters.</b> Faithful to how the Node engines' {@code applyPlaceholders}
  * substitutes a multi-select parameter into an {@code IN (...)} clause (see
@@ -401,7 +399,6 @@ public class GeneralLedgerReportHandler extends AbstractSqlReportHandler {
             + "  LEFT JOIN c_project pj ON pj.c_project_id = fa.c_project_id "
             + "  LEFT JOIN c_costcenter cc ON cc.c_costcenter_id = fa.c_costcenter_id "
             + "  WHERE fa.ad_client_id = :clientId "
-            + "    AND fa.factaccttype NOT IN ('R', 'C') "
             + "    AND fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
             + "    AND fa.c_acctschema_id = :acctSchemaId ");
     appendCommonWhere(sql, f);
@@ -487,7 +484,6 @@ public class GeneralLedgerReportHandler extends AbstractSqlReportHandler {
             + "LEFT JOIN c_project pj ON pj.c_project_id = fa.c_project_id "
             + "LEFT JOIN c_costcenter cc ON cc.c_costcenter_id = fa.c_costcenter_id "
             + "WHERE fa.ad_client_id = :clientId "
-            + "  AND fa.factaccttype NOT IN ('R', 'C') "
             + "  AND fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
             + "  AND fa.c_acctschema_id = :acctSchemaId "
             + "  AND ev.value IN (:accountValues) ");
@@ -571,7 +567,6 @@ public class GeneralLedgerReportHandler extends AbstractSqlReportHandler {
         "SELECT COUNT(DISTINCT ev.value) FROM fact_acct fa "
             + "JOIN c_elementvalue ev ON ev.c_elementvalue_id = fa.account_id "
             + "WHERE fa.ad_client_id = :clientId "
-            + "  AND fa.factaccttype NOT IN ('R', 'C') "
             + "  AND fa.dateacct >= :dateFrom AND fa.dateacct <= :dateTo "
             + "  AND fa.c_acctschema_id = :acctSchemaId ");
     appendCommonWhere(sql, f);

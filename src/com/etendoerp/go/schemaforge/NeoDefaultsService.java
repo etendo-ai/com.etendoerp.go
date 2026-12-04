@@ -334,7 +334,8 @@ public class NeoDefaultsService {
     return resolveFirstComboOption(column, ctx, parentId);
   }
 
-  private static void applyDefaultWithComboFallback(FieldDefaultRequest request, SFField sfField,
+  // Package-private: NeoSingleFieldDefault resolves one field with the very same fallback chain.
+  static void applyDefaultWithComboFallback(FieldDefaultRequest request, SFField sfField,
       Object resolvedValue, JSONObject defaults, String propertyName, Entity dalEntity) throws JSONException {
     Column adColumn = request.adColumn;
     // ETP-5277: the combo-preselection fallback below runs under the admin-mode block that
