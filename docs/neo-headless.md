@@ -6288,9 +6288,31 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
 ```
 
 - **Window specs only.** Process (`P`) and report (`R`) specs never carry either key.
+- **Only windows the user can open (QA CP-10).** A `W` spec is also the API of windows the app
+  never opens on their own, and those carry neither key, so the agent never sends a person to a
+  page that does not exist (`McpDiscoverTool.opensAsWindow`). The real list is the SPA's menu
+  (`menu.json` plus its `apiOnlyWindows`), which the backend cannot read; the criterion is the
+  backend's own record of it, the window set the role permission matrix lists:
+  - a spec with an `AD_Window` opens when that window is **active and not in
+    `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS`** (`RoleAccessMatrix.isShownInUi`). That leaves out
+    `bp-location` (window 121 is inactive), `transaction-type` (only created inline from Match
+    Rule), `conversion-rate-downloader-log` (dropped from the menu, ETP-5068), and the Verifactu and
+    TicketBAI windows the Fiscal Monitor / Fiscal Configuration pages aggregate. Known gap:
+    `sii-config` and `sii-monitor` are those pages' representative windows in the matrix, so they
+    stay in the set and keep their links. A window GO stops showing goes into that set, which hides
+    it from the matrix and from these links at once;
+  - a spec with no `AD_Window` is a page the app builds itself (`not-posted-documents`,
+    `dashboard`) and opens; its name comes from the header customization's
+    `NeoHandler#windowDisplayName` (QA CP-12: `not-posted-documents` declares "Documentos no
+    contabilizados" / "Not Posted Documents").
+
+  The spec stays listed, with its entities, for the API.
 - `windowName` is the name of the spec's `AD_Window` in the **language of the token's user**
   (`OBContext` language), the same name the user sees in the app; the base name when no translation
-  exists. It never falls back to the process name (`McpToolTitles.windowNameForSpec`). The key is
+  exists. It never falls back to the process name (`McpToolTitles.windowNameForSpec`). This module
+  is not a translation module, so the Spanish names of its own windows (and of a window from a
+  module that ships no Spanish, like Remittance) are written by `EnsureWindowNameTranslationsScript`
+  on every `update.database` (QA CP-11: Invoice Inbox, Match Rule, Remittance). The key is
   omitted when the spec has no window or the lookup fails. **Exception (ETP-6365):** when the
   customization of the spec's header (level 0) entity declares another name
   (`NeoHandler#windowDisplayName`, empty by default) that name wins, here and in the
