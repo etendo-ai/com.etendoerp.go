@@ -50,7 +50,8 @@ import org.codehaus.jettison.json.JSONObject;
  * key decides it, and a key once seen producing a kept output is never marked skippable later.
  * The residual assumption — the callout's set of output fields does not depend on any other
  * field of the body — is what makes this an optimisation for bulk writes of uniform rows and why
- * it is confined to a batch: it is never consulted outside one, and dies with the request.</p>
+ * it is confined to a batch: it is never consulted outside one, and dies with the request (or with the async job whose
+ * committed rows it spans).</p>
  *
  * <p>Generic: nothing here, nor in the code that consults it, names a callout or an entity.</p>
  */
