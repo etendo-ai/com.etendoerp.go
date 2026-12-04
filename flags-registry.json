@@ -1118,7 +1118,9 @@
       "id": "custom-fields",
       "flagKey": "custom-fields",
       "symbols": [
-        "FLAG_CUSTOM_FIELDS"
+        "FLAG_CUSTOM_FIELDS",
+        "CustomFieldsFlag",
+        "ETGO_CustomFieldsDisabled"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1131,10 +1133,18 @@
         "src/com/etendoerp/go/attributes/AttributeTenantWriteGuard.java",
         "src/com/etendoerp/go/attributes/AttributeValueEventHandler.java",
         "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
-        "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java"
+        "src/com/etendoerp/go/attributes/CustomFieldsFlag.java",
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java"
       ],
       "testSpecs": {
         "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldsFlagTest.java",
+            "expected": true,
+            "note": "To write (tester-go), copy SepaRemittancesFlagTest: isEnabled(email, clientId) publishes the targeting key, Email and lowercase email plus clientId through GoFeatureFlags into a capturing provider; targeted account true, other false; blank or null email -> clientId only, default false; isEnabled() passes GoAccountResolver.currentAccountEmail() and the OBContext tenant; no OBContext -> null client id, no throw; unset, non-boolean and failing provider read false; local property arm true/false. Plus: featureDisabled() is 403 feature_disabled with messageKeys [ETGO_CustomFieldsDisabled]; refusalForListParameters answers null without evaluating the flag when no attr* parameter is present (null context, null/empty params, unrelated params) and refuses each of attrGrid, attrFilters, attrFilterDef/Min/Max/Prefix/Eq, attrSortDef, attrSortDir when off, null when on."
+          },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",
             "note": "PoC (ETP-5977): parsing of attrFilters / attrSortDef / attrSortDir."

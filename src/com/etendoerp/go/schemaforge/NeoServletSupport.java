@@ -20,6 +20,7 @@ import com.etendoerp.go.auth.EnvironmentAuthOutcome;
 import com.etendoerp.go.auth.EnvironmentRequestAuthenticator;
 import com.etendoerp.go.auth.SurfacePolicy;
 import com.etendoerp.go.attributes.AttributeGridPayload;
+import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAuditTokenRefresh;
 import com.etendoerp.go.schemaforge.util.NeoHandlerResolutionCache;
@@ -122,6 +123,11 @@ class NeoServletSupport {
    */
   static NeoResponse handleWithDefaultStep(String javaQualifier, NeoContext context,
       Function<NeoContext, NeoResponse> defaultStep, NeoExtensionChannel channel) {
+    // ETP-6587 toggle point of the custom-fields flag: attribute list parameters on any spec.
+    NeoResponse customFieldsRefusal = CustomFieldsFlag.refusalForListParameters(context);
+    if (customFieldsRefusal != null) {
+      return customFieldsRefusal;
+    }
     try {
       NeoExtensionRequest request = NeoExtensionRequest.builder()
           .qualifier(javaQualifier)

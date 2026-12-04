@@ -194,6 +194,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `sii-import-dua` | `etendo.go.flags.sii-import-dua` | `ETGO_FLAG_SII_IMPORT_DUA` | absent ⇒ **`false`** (no imports with DUA: turning `etgoImportDua` on, purchase-invoice tax-line writes and `siiDeferredVat` refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled`, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
@@ -841,6 +842,74 @@ the flag gate from `InvoiceInboxHeaderHandler` (the handler stays: it serves `di
 `InvoiceInboxFlag.java` and its test, delete `FLAG_INVOICE_INBOX` from `GoFeatureFlags`, remove this
 section and the configuration-table row, and delete the hosted setting. Keep the registry feature
 entry in `etendo_schema_forge`.
+
+### `custom-fields` (ETP-6587) — backend-only, per account, off by default
+
+Gates the **behaviour** of custom fields (etendo-ai/etendo-ai#12, built on the ETP-5977
+configurable-attributes PoC), never its schema. Positive polarity: `true` = custom fields are
+enabled. Default and every failure = `false`. The `ETGO_ATTR_*` tables, their AD rows and the
+`attribute-definition` spec ship unconditionally.
+
+**What it gates** (403 `feature_disabled`, `messageKeys = [ETGO_CustomFieldsDisabled]`, a
+catalog-only key in `neo_hints_{en,es}.properties`):
+- every request on the `attribute-definition` spec, on every surface and channel (REST single and
+  batch, MCP): reads, creates, updates and deletes of `attributeDefinition` (including
+  `?attributeTargets=true` and `?attrTable=`), `attributeValue` and `enumOption`;
+- any NEO CRUD request of **any** spec that carries one of the attribute list parameters `attrGrid`,
+  `attrFilters`, `attrFilterDef`, `attrFilterMin`, `attrFilterMax`, `attrFilterPrefix`,
+  `attrFilterEq`, `attrSortDef` or `attrSortDir`. Presence is enough, whatever the value: the
+  parameters are refused, never silently ignored. A request without them is untouched and does not
+  even evaluate the flag;
+- `SFWindowAccessMap`, which publishes `capabilities.customFields` (per account, outside the admin
+  branch, `false` on any error) for the Settings entry (ETP-6589), the tab (ETP-6590) and the grid
+  columns (ETP-6591). The SPA never evaluates the flag and has no key for it.
+
+**The toggle points.** All call `CustomFieldsFlag`, never the key:
+- `AttributeDefinitionReadHandler`, `AttributeValueHandler` and `AttributeEnumOptionHandler`
+  (`com.etendoerp.go.schemaforge.handlers`), the `@NeoExtension(spec = "attribute-definition", ...)`
+  customizations of the spec's three entities, return `CustomFieldsFlag.refusalIfDisabled()` from
+  `handle`. The pre-hook short-circuits on `>= 400`, so nothing of the spec is served while off.
+- The same three classes return `CustomFieldsFlag.readPredicatesIfDisabled()` from
+  `readPredicates`: off, an always-false predicate. It exists for the `?_distinct=<field>` value
+  fetch, which `NeoCrudHandler` serves without running the pre-hooks; off, it answers an empty
+  value list instead of leaking definition names.
+- `NeoServletSupport.handleWithDefaultStep`, the one shared call:
+  `CustomFieldsFlag.refusalForListParameters(context)`. It names no spec or entity.
+
+**Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
+(ETP-5785), so a write on the spec with the flag off is refused by the preflight first when it
+fails one of its checks: `404 Record not found` for a PUT/DELETE of a row that is not there, `400
+unknown_reference` for an unknown reference, and `422 REFERENCE_NOT_ALLOWED` on a `POST` of a
+definition, because the `table` selector it is checked against is itself behind the gate. A write
+that passes the preflight gets the `403 feature_disabled`. Nothing is persisted either way; the
+answers differ only in the status.
+- `SFWindowAccessMap`: `CustomFieldsFlag.isEnabledFor(accountEmail)`.
+
+**The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
+`GoFeatureFlags.FLAG_CUSTOM_FIELDS`, with the same shape as `InvoiceInboxFlag`: `isEnabled()` (request
+account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant), `isEnabled(email,
+clientId)` for callers that do not run as the account owner, and `isEnabledFor(email)` for
+`SFWindowAccessMap`. It caches nothing. Evaluate it at request entry only.
+
+**Targeting.** Per account on the hosted arms: `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)`
+plus `clientId`. Write Datadog rules on the lowercase `email` attribute only, against lowercase
+values. With no resolvable account the context carries `clientId` only and the default stays off.
+
+**Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
+`-Detendo.go.flags.custom-fields=true`, or `ETGO_FLAG_CUSTOM_FIELDS=true` in Tomcat's environment),
+with no Datadog/ConfigCat arm selected, then restart Tomcat.
+
+**Rollout prerequisite:** before targeting anyone on a shared environment, create the
+`custom-fields` **boolean** setting in Datadog Experimental/Production with default `false`, then add
+rules on the lowercase `email` attribute (ETP-6592). An undefined key resolves to `false`.
+
+**Retirement (TTL 2027-03-31, placeholder until ETP-6592 plans the alpha):** custom fields then ship
+to everyone. Unwrap the toggle points (the `refusalIfDisabled` call of the three handlers, deleting
+`AttributeValueHandler` and `AttributeEnumOptionHandler` if they do nothing else, the
+`refusalForListParameters` call in `NeoServletSupport`, the `SFWindowAccessMap` capability), delete
+`CustomFieldsFlag.java`, its test and the `ETGO_CustomFieldsDisabled` catalog key, delete
+`FLAG_CUSTOM_FIELDS` from `GoFeatureFlags`, remove this section and the configuration-table row, and
+delete the hosted setting. Keep the registry feature entry in `etendo_schema_forge`.
 
 ### `sepa-remittances` (ETP-6148) — backend-only, per account, off by default
 

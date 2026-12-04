@@ -32,6 +32,7 @@ import org.codehaus.jettison.json.JSONObject;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
+import com.etendoerp.go.attributes.CustomFieldsFlag;
 import org.openbravo.base.model.Entity;
 
 import com.etendoerp.go.schemaforge.NeoContext;
@@ -51,9 +52,14 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
   static final String TABLE_PARAM = "attrTable";
   static final String TARGETS_PARAM = "attributeTargets";
 
+  /**
+   * Gate of the {@code custom-fields} flag for {@code attributeDefinition}: every surface and channel
+   * of the entity, including {@code ?attributeTargets=true}, answers 403 {@code feature_disabled}
+   * while it is off.
+   */
   @Override
   public NeoResponse handle(NeoContext context) {
-    return null;
+    return CustomFieldsFlag.refusalIfDisabled();
   }
 
   @Override
@@ -120,7 +126,9 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
   }
 
   /**
-   * Restricts the definition list to the active definitions of {@code ?attrTable=}.
+   * Restricts the definition list to the active definitions of {@code ?attrTable=}. While the
+   * {@code custom-fields} flag is off it matches no row ({@link CustomFieldsFlag#readPredicatesIfDisabled}),
+   * which closes the {@code ?_distinct=} fetch the pre-hook does not reach.
    *
    * <p>The table id is spliced as a literal: {@link NeoHandler#readPredicates} has no bind-parameter
    * mechanism (each predicate is HQL text ANDed verbatim into core's where clause). It is safe because the
@@ -129,6 +137,10 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
    */
   @Override
   public List<String> readPredicates(NeoContext context) {
+    List<String> disabled = CustomFieldsFlag.readPredicatesIfDisabled();
+    if (!disabled.isEmpty()) {
+      return disabled;
+    }
     String tableId = context.getQueryParams() == null ? null : context.getQueryParams().get(TABLE_PARAM);
     if (StringUtils.isBlank(tableId)) {
       return List.of();
