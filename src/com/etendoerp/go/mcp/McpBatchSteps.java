@@ -169,7 +169,7 @@ final class McpBatchSteps {
     String hash = planHash(args.opt(PARAM_STEPS), args.opt(PARAM_PARAMS), args.opt(PARAM_RETURN));
     checkSteps(steps, checker);
     if (MODE_PLAN.equals(mode) || (mode == null && !irreversible.isEmpty())) {
-      return plan(steps, irreversible, hash);
+      return plan(steps, irreversible, hash, values);
     }
     if (MODE_RUN.equals(mode) && !irreversible.isEmpty()
         && !hash.equals(args.optString(PARAM_CONFIRM, null))) {
@@ -245,14 +245,14 @@ final class McpBatchSteps {
   // ── Plan ────────────────────────────────────────────────────────────────
 
   private static JSONObject plan(List<McpRoutineSteps.Step> steps, List<String> irreversible,
-      String hash) {
+      String hash, Map<String, Object> values) {
     try {
       JSONArray described = new JSONArray();
       int writes = 0;
       int maxCalls = 0;
       for (McpRoutineSteps.Step step : steps) {
         boolean write = WRITES.contains(step.tool);
-        int calls = callsOf(step);
+        int calls = callsOf(step, values);
         maxCalls += calls;
         writes += write ? calls : 0;
         JSONObject entry = new JSONObject();
@@ -294,12 +294,19 @@ final class McpBatchSteps {
   }
 
   /** Tool calls a step makes: one, or one per item of a literal or {@code $param} list; the cap for a {@code $ref} list. */
-  private static int callsOf(McpRoutineSteps.Step step) {
+  private static int callsOf(McpRoutineSteps.Step step, Map<String, Object> values) {
     if (step.forEach == null) {
       return 1;
     }
     if (step.forEach instanceof JSONArray) {
       return ((JSONArray) step.forEach).length();
+    }
+    if (step.forEach instanceof String
+        && ((String) step.forEach).startsWith(McpRoutineSteps.PARAM_PREFIX)) {
+      Object list = values.get(((String) step.forEach).substring(McpRoutineSteps.PARAM_PREFIX.length()));
+      if (list instanceof JSONArray) {
+        return ((JSONArray) list).length();
+      }
     }
     return MAX_FOR_EACH_ITEMS;
   }

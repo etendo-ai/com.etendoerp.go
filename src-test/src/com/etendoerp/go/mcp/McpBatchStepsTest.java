@@ -21,6 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -40,6 +43,8 @@ import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.schemaforge.BatchJobService;
 import com.etendoerp.go.schemaforge.BatchService;
 
@@ -53,6 +58,7 @@ import com.etendoerp.go.schemaforge.BatchService;
  *
  * @covers com.etendoerp.go.mcp.McpBatchSteps
  * @covers com.etendoerp.go.mcp.McpRoutineSteps
+ * @covers com.etendoerp.go.mcp.McpBatchStepsFlag
  */
 class McpBatchStepsTest {
 
@@ -402,6 +408,59 @@ class McpBatchStepsTest {
   private static JSONObject irreversible() throws Exception {
     return steps(step("so", "etendo_create", obj()), step("done", "etendo_action",
         obj().put("id", "$ref:so")));
+  }
+
+  @Test
+  @DisplayName("the plan counts a $param list by its length, not by the forEach cap")
+  void planCountsParamList() throws Exception {
+    JSONObject flow = steps(step("c", "etendo_create", obj().put("p", "$item"))
+        .put("forEach", "$param.products")).put("params",
+        obj().put("products", new JSONArray().put("a").put("b").put("c"))).put("mode", "plan");
+
+    JSONObject plan = bodyOf(run(flow, numbering()));
+
+    assertEquals(3, plan.getInt("writes"));
+    assertEquals(3, plan.getInt("maxCalls"));
+    assertEquals(3, plan.getJSONArray("steps").getJSONObject(0).getInt("maxCalls"));
+  }
+
+  @Test
+  @DisplayName("a confirmed run routes a delete and an email with their own arguments")
+  void confirmedRunRoutesDeleteAndEmail() throws Exception {
+    JSONObject flow = steps(
+        step("del", "etendo_delete", obj().put("spec", "sales-order").put("id", "X1")),
+        step("mail", "etendo_send_document_email", obj().put("spec", "sales-order").put("id", "X2")));
+    String confirm = bodyOf(run(flow, numbering())).getString("confirm");
+    assertTrue(events.isEmpty());
+
+    JSONObject ok = run(flow.put("mode", "run").put("confirm", confirm), numbering());
+
+    assertFalse(ok.optBoolean("isError", false), ok.toString());
+    assertEquals(List.of("etendo_delete", "commit", "etendo_send_document_email", "commit"), events);
+    assertEquals("X1", calls.get(0).getString("id"));
+    assertEquals("X2", calls.get(1).getString("id"));
+  }
+
+  @Test
+  @DisplayName("the flag is evaluated for the request account and reads false when evaluation fails")
+  void flagEvaluatesPerAccount() {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("on@example.com");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_MCP_BATCH_STEPS), any()))
+          .thenReturn(false);
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_MCP_BATCH_STEPS),
+          argThat(ctx -> ctx != null && "on@example.com".equals(ctx.getTargetingKey()))))
+          .thenReturn(true);
+      assertTrue(McpBatchStepsFlag.isEnabled());
+
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("off@example.com");
+      assertFalse(McpBatchStepsFlag.isEnabled());
+
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_MCP_BATCH_STEPS), any()))
+          .thenThrow(new IllegalStateException("control plane down"));
+      assertFalse(McpBatchStepsFlag.isEnabled());
+    }
   }
 
   @Test

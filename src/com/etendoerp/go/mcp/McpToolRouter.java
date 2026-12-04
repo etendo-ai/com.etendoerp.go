@@ -1898,6 +1898,25 @@ public class McpToolRouter {
   // ── etendo_batch ─────────────────────────────────────────────────────────
 
   /**
+   * The static check of a step of {@code etendo_batch} 'steps' (ETP-6567): the scope of its tool
+   * and, when the step names its spec literally, the role's access to it. Run before anything
+   * runs; each step is checked again, for real, when it is routed.
+   */
+  private void checkBatchStep(String stepTool, JSONObject stepArgs, Set<String> scopes)
+      throws Exception { // NOSONAR java:S112 — authorizeSpecAccess declares it
+    McpAuthorizationService.authorizeToolCall(stepTool, scopes);
+    Object spec = stepArgs == null ? null : stepArgs.opt("spec");
+    if (spec instanceof String && !((String) spec).startsWith("$")) {
+      OBContext.setAdminMode();
+      try {
+        authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
+      } finally {
+        OBContext.restorePreviousMode();
+      }
+    }
+  }
+
+  /**
    * Execute a transactional batch of create operations across specs.
    * Delegates to {@link BatchService#executeBatch(JSONArray,
    * BatchService.OperationPreprocessor)} which owns the OBDal transaction lifecycle and returns a
@@ -1912,25 +1931,6 @@ public class McpToolRouter {
    * this method returns — the only remaining step is
    * {@code OBContext.restorePreviousMode()} in the {@code finally} block.</p>
    */
-  /**
-   * The static check of a step of {@code etendo_batch} 'steps' (ETP-6567): the scope of its tool
-   * and, when the step names its spec literally, the role's access to it. Run before anything
-   * runs; each step is checked again, for real, when it is routed.
-   */
-  private void checkBatchStep(String stepTool, JSONObject stepArgs, Set<String> scopes)
-      throws Exception {
-    McpAuthorizationService.authorizeToolCall(stepTool, scopes);
-    Object spec = stepArgs == null ? null : stepArgs.opt("spec");
-    if (spec instanceof String && !((String) spec).startsWith("$")) {
-      OBContext.setAdminMode();
-      try {
-        authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
-      } finally {
-        OBContext.restorePreviousMode();
-      }
-    }
-  }
-
   JSONObject handleBatch(JSONObject args) {
     if (args == null) {
       return wrapAsErrorContent("operations must be a non-empty array");

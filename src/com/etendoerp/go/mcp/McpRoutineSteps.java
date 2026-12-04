@@ -359,10 +359,7 @@ final class McpRoutineSteps {
     }
     String tool = json.optString(STEP_TOOL, null);
     if (tool == null || !profile.tools.test(tool)) {
-      throw refusal(profile, FIELD_STEPS, STEP + id + "' calls '" + tool + "', which "
-          + (profile == ROUTINE ? "a routine" : "etendo_batch") + " cannot run. A step may call "
-          + (profile == ROUTINE ? STEP_TOOLS.toString() : BATCH_STEP_TOOLS + " or a report tool "
-              + "(" + McpConstants.GENERATE_PREFIX + "<spec>)") + ".");
+      throw refusal(profile, FIELD_STEPS, toolRefusal(profile, id, tool));
     }
     Object stepArgs = json.opt(STEP_ARGS);
     if (!(stepArgs instanceof JSONObject)) {
@@ -373,19 +370,51 @@ final class McpRoutineSteps {
     if (returnResult != null && !(returnResult instanceof Boolean)) {
       throw refusal(profile, FIELD_STEPS, STEP + id + "': 'returnResult' must be true or false.");
     }
+    checkAdvancedKeys(json, id, profile);
+    return new Step(index, id, tool, (JSONObject) stepArgs, Boolean.TRUE.equals(returnResult),
+        json.opt(STEP_FOR_EACH), (JSONObject) json.opt(STEP_WHEN));
+  }
+
+  /** The refusal text of a step whose tool the profile cannot run. */
+  private static String toolRefusal(Profile profile, String id, String tool) {
+    String who = "etendo_batch";
+    String allowed = BATCH_STEP_TOOLS + " or a report tool (" + McpConstants.GENERATE_PREFIX
+        + "<spec>)";
+    if (profile == ROUTINE) {
+      who = "a routine";
+      allowed = STEP_TOOLS.toString();
+    }
+    return STEP + id + "' calls '" + tool + "', which " + who + " cannot run. A step may call "
+        + allowed + ".";
+  }
+
+  /** Shape check of a step's {@code forEach} and {@code when}. */
+  private static void checkAdvancedKeys(JSONObject json, String id, Profile profile)
+      throws Refusal {
     Object forEach = json.opt(STEP_FOR_EACH);
-    if (forEach != null && !(forEach instanceof JSONArray)
-        && !(forEach instanceof String && isReference((String) forEach))) {
+    boolean forEachOk = forEach == null || forEach instanceof JSONArray
+        || (forEach instanceof String && isReference((String) forEach));
+    if (!forEachOk) {
       throw refusal(profile, FIELD_STEPS, STEP + id + "': 'forEach' must be an array or a "
           + "reference to one ($ref:<step>.<path>, $param.<name>).");
     }
     Object when = json.opt(STEP_WHEN);
-    if (when != null && !(when instanceof JSONObject && ((JSONObject) when).length() > 0)) {
+    boolean whenOk = when == null || (when instanceof JSONObject && ((JSONObject) when).length() > 0);
+    if (!whenOk) {
       throw refusal(profile, FIELD_STEPS, STEP + id + "': 'when' must be an object "
           + "{<reference>: <condition>}.");
     }
-    return new Step(index, id, tool, (JSONObject) stepArgs, Boolean.TRUE.equals(returnResult),
-        forEach, (JSONObject) when);
+  }
+
+  /** A deep copy: {@code resolve} works on copies so the step as sent stays intact. */
+  private static Object copyOf(Object source) throws JSONException {
+    if (source instanceof JSONObject) {
+      return new JSONObject(source.toString());
+    }
+    if (source instanceof JSONArray) {
+      return new JSONArray(source.toString());
+    }
+    return source;
   }
 
   private static boolean isReference(String text) {
@@ -450,17 +479,22 @@ final class McpRoutineSteps {
     }
   }
 
+  private static String undeclaredHint(Set<String> declared, Profile profile) {
+    if (!declared.isEmpty()) {
+      return ". Declared: " + declared + ".";
+    }
+    return profile == ROUTINE
+        ? ": inline steps take no parameters (save the routine to declare them)."
+        : ": send it in 'params'.";
+  }
+
   private static void checkString(String text, Step step, Set<String> earlier,
       Set<String> declared, Set<String> used, Profile profile) throws Refusal {
     if (text.startsWith(PARAM_PREFIX)) {
       String name = text.substring(PARAM_PREFIX.length());
       if (!declared.contains(name)) {
         throw refusal(profile, FIELD_STEPS, STEP + step.id + USES + text + "', which is not a "
-            + "declared parameter" + (declared.isEmpty()
-                ? (profile == ROUTINE
-                    ? ": inline steps take no parameters (save the routine to declare them)."
-                    : ": send it in 'params'.")
-                : ". Declared: " + declared + "."));
+            + "declared parameter" + undeclaredHint(declared, profile));
       }
       used.add(name);
     } else if (text.startsWith(REF_PREFIX) && !earlier.contains(targetOf(text))) {
@@ -491,7 +525,7 @@ final class McpRoutineSteps {
    * As {@link #run(List, Map, StepRunner)} for the given {@link Profile}.
    *
    * @param profile    what the steps are allowed to be
-   * @param pipelineId a generated id carried by the answer and every log line, or {@code null}
+   * @param pipelineId a generated id carried by the answer and the log lines of the call, or {@code null}
    * @param returnSpec the {@code return} projection, or {@code null} for the default answer
    */
   static Outcome run(List<Step> steps, Map<String, Object> params, StepRunner runner,
@@ -582,8 +616,7 @@ final class McpRoutineSteps {
     Ctx noItem = new Ctx(state, step, null, false);
     Object source;
     try {
-      source = resolve(step.forEach instanceof JSONArray
-          ? new JSONArray(step.forEach.toString()) : step.forEach, noItem);
+      source = resolve(copyOf(step.forEach), noItem);
     } catch (JSONException e) {
       throw refusal(state.profile, FIELD_STEPS, STEP + step.id + "': its forEach could not be "
           + "read: " + e.getMessage() + ".");
@@ -631,23 +664,22 @@ final class McpRoutineSteps {
     }
   }
 
+  private static Object resolvedCondition(Step step, String key, Ctx ctx) throws Refusal {
+    try {
+      return resolve(copyOf(step.when.opt(key)), ctx);
+    } catch (JSONException e) {
+      throw refusal(ctx.run.profile, FIELD_STEPS, STEP + step.id + "': its when could not be "
+          + "read: " + e.getMessage() + ".");
+    }
+  }
+
   /** Evaluates a step's {@code when} against the current context. */
   private static boolean holds(Step step, Ctx ctx) throws Refusal {
     Iterator<?> keys = step.when.keys();
     while (keys.hasNext()) {
       String key = String.valueOf(keys.next());
       Object actual = resolveText(key, ctx);
-      Object condition;
-      try {
-        Object source = step.when.opt(key);
-        // resolve works on a fresh copy: the step's own condition must stay as sent
-        Object copy = source instanceof JSONObject ? new JSONObject(source.toString())
-            : source instanceof JSONArray ? new JSONArray(source.toString()) : source;
-        condition = resolve(copy, ctx);
-      } catch (JSONException e) {
-        throw refusal(ctx.run.profile, FIELD_STEPS, STEP + step.id + "': its when could not be "
-            + "read: " + e.getMessage() + ".");
-      }
+      Object condition = resolvedCondition(step, key, ctx);
       try {
         if (!McpStepConditions.matches(actual == ABSENT ? null : actual, condition)) {
           return false;
