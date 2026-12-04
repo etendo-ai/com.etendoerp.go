@@ -276,6 +276,40 @@ public class ToolRegistryTest {
     assertTrue(String.valueOf(async.get("description")).contains("etendo_job_status"));
   }
 
+  /**
+   * ETP-6567: with the {@code mcp-batch-steps} flag off the input schema of {@code etendo_batch} is
+   * the one of before the steps form existed; with it on the form is declared and {@code operations}
+   * is no longer the only way in.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testBatchToolDeclaresStepsOnlyWithItsFlag() {
+    Map<String, Object> off = new ToolRegistry().buildBatchTool(false).getInputSchema();
+    Map<String, Object> offProps = (Map<String, Object>) off.get("properties");
+    assertEquals(List.of("operations"), off.get("required"));
+    for (String key : List.of("steps", "params", "return", "mode", "confirm")) {
+      assertFalse(key + " must not be declared with the flag off", offProps.containsKey(key));
+    }
+    assertEquals(off, new ToolRegistry().buildBatchTool().getInputSchema());
+
+    McpToolDefinition on = new ToolRegistry().buildBatchTool(true);
+    Map<String, Object> onProps = (Map<String, Object>) on.getInputSchema().get("properties");
+    for (String key : List.of("operations", "steps", "params", "return", "mode", "confirm")) {
+      assertNotNull(key + " must be declared with the flag on", onProps.get(key));
+    }
+    assertFalse("one of operations/steps is required, checked in code",
+        on.getInputSchema().containsKey("required"));
+    Map<String, Object> steps = (Map<String, Object>) onProps.get("steps");
+    Map<String, Object> item = (Map<String, Object>) steps.get("items");
+    Map<String, Object> itemProps = (Map<String, Object>) item.get("properties");
+    for (String key : List.of("id", "tool", "args", "forEach", "when", "returnResult")) {
+      assertNotNull(key, itemProps.get(key));
+    }
+    assertEquals(List.of("id", "tool", "args"), item.get("required"));
+    assertTrue(on.getDescription().contains("'steps'"));
+    assertFalse(new ToolRegistry().buildBatchTool(false).getDescription().contains("'steps'"));
+  }
+
   /** ETP-5677: the job tools address a job, not a spec, and require a jobId. */
   @Test
   @SuppressWarnings("unchecked")

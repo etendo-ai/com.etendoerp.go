@@ -100,6 +100,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * @covers com.etendoerp.go.mcp.McpDiscoverTool
  * @covers com.etendoerp.go.mcp.McpVectorSearchTool
  * @covers com.etendoerp.go.mcp.McpIndentResponse
+ * @covers com.etendoerp.go.mcp.McpBatchStepsFlag
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -3076,6 +3077,86 @@ class McpToolRouterRouteTest {
         assertFalse(result.optBoolean("isError", false), result.toString());
         assertTrue(result.getJSONArray("content").getJSONObject(0).getString("text")
             .contains("examples"));
+      }
+    }
+  }
+
+  // ── etendo_batch steps (ETP-6567) ───────────────────────────────────────
+
+  @Nested
+  @DisplayName("route — etendo_batch steps behind its flag")
+  class BatchStepsFlagTests {
+
+    private JSONObject stepsArgs() throws Exception {
+      JSONObject step = new JSONObject().put("id", "a").put("tool", "etendo_get")
+          .put("args", new JSONObject());
+      return new JSONObject().put("steps", new JSONArray().put(step));
+    }
+
+    @Test
+    @DisplayName("with the flag off 'steps' is an unknown argument and nothing runs")
+    void stepsRefusedWhileFlagOff() throws Exception {
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class);
+          MockedStatic<McpBatchSteps> steps = mockStatic(McpBatchSteps.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(false);
+
+        JSONObject result = router.route("etendo_batch", stepsArgs(), WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        JSONObject envelope = new JSONObject(
+            result.getJSONArray("content").getJSONObject(0).getString("text"));
+        assertEquals("unknown_argument", envelope.getString("error"));
+        assertEquals("steps", envelope.getString("field"));
+        steps.verify(() -> McpBatchSteps.route(any(), any(), any()), org.mockito.Mockito.never());
+      }
+    }
+
+    @Test
+    @DisplayName("with the flag on a call carrying 'steps' is answered by the steps form")
+    void stepsRoutedWhileFlagOn() throws Exception {
+      JSONObject sentinel = McpToolRouter.wrapAsTextContent(new JSONObject().put("ran", false));
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class);
+          MockedStatic<McpBatchSteps> steps = mockStatic(McpBatchSteps.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+        steps.when(() -> McpBatchSteps.route(any(), any(), any())).thenReturn(sentinel);
+
+        JSONObject result = router.route("etendo_batch", stepsArgs(), WRITE_SCOPES);
+
+        assertEquals(sentinel, result);
+      }
+    }
+
+    @Test
+    @DisplayName("with the flag on a call with 'operations' still reaches the operations form")
+    void operationsStillReachBatchService() throws Exception {
+      JSONObject op = new JSONObject().put("id", "op1").put("spec", SPEC_NAME)
+          .put("entity", ENTITY_NAME).put("body", new JSONObject());
+      JSONObject args = new JSONObject().put("operations", new JSONArray().put(op))
+          .put("async", false);
+      SFSpec spec = mockSpec();
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_NAME))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "POST"))
+          .thenReturn(true);
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class);
+          MockedStatic<McpBatchSteps> steps = mockStatic(McpBatchSteps.class);
+          MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+              mockStatic(com.etendoerp.go.schemaforge.BatchService.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+        com.etendoerp.go.schemaforge.BatchService mockBatch =
+            mock(com.etendoerp.go.schemaforge.BatchService.class);
+        batchMock.when(com.etendoerp.go.schemaforge.BatchService::forBatchOnly)
+            .thenReturn(mockBatch);
+        when(mockBatch.executeBatch(any(), any(), org.mockito.ArgumentMatchers.anyBoolean(),
+            org.mockito.ArgumentMatchers.anyBoolean()))
+            .thenReturn(new JSONObject().put("committed", true));
+
+        JSONObject result = router.route("etendo_batch", args, WRITE_SCOPES);
+
+        assertFalse(result.optBoolean("isError", false), result.toString());
+        steps.verify(() -> McpBatchSteps.route(any(), any(), any()), org.mockito.Mockito.never());
+        org.mockito.Mockito.verify(mockBatch).executeBatch(any(), any(),
+            org.mockito.ArgumentMatchers.anyBoolean(), org.mockito.ArgumentMatchers.anyBoolean());
       }
     }
   }

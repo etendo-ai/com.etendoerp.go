@@ -862,6 +862,21 @@
       ]
     },
     {
+      "id": "mcp-batch-steps",
+      "flagKey": "mcp-batch-steps",
+      "symbols": [
+        "FLAG_MCP_BATCH_STEPS",
+        "ETGO_FLAG_MCP_BATCH_STEPS",
+        "etendo.go.flags.mcp-batch-steps",
+        "McpBatchStepsFlag"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/mcp/McpBatchSteps.java",
+        "src/com/etendoerp/go/mcp/McpStepConditions.java",
+        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java"
+      ]
+    },
+    {
       "id": "onboarding-tenant-pool",
       "flagKey": "onboarding-tenant-pool"
     },

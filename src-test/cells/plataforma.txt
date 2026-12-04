@@ -5,6 +5,8 @@
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
 # --- con mocks (688)
+com.etendoerp.go.mcp.McpBatchStepsTest
+com.etendoerp.go.mcp.McpStepConditionsTest
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest

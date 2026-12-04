@@ -106,7 +106,9 @@ final class McpToolAnnotations {
    * else, so they stay closed-world.
    */
   static final Set<String> OPEN_WORLD = Set.of(McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL,
-      McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT);
+      McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT,
+      // ETP-6567: a step of its 'steps' form may send an email.
+      McpConstants.TOOL_NEO_BATCH);
 
   private McpToolAnnotations() {
   }
