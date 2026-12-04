@@ -1113,6 +1113,51 @@
         ],
         "e2e": []
       }
+    },
+    {
+      "id": "custom-fields",
+      "flagKey": "custom-fields",
+      "symbols": [
+        "FLAG_CUSTOM_FIELDS"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/attributes/AttributeCategorizer.java",
+        "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
+        "src/com/etendoerp/go/attributes/AttributeGridPayload.java",
+        "src/com/etendoerp/go/attributes/AttributeListHql.java",
+        "src/com/etendoerp/go/attributes/AttributeListQuery.java",
+        "src/com/etendoerp/go/attributes/AttributeListRequest.java",
+        "src/com/etendoerp/go/attributes/AttributeOptionEventHandler.java",
+        "src/com/etendoerp/go/attributes/AttributeTargetResolver.java",
+        "src/com/etendoerp/go/attributes/AttributeTenantWriteGuard.java",
+        "src/com/etendoerp/go/attributes/AttributeValueEventHandler.java",
+        "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",
+            "note": "PoC (ETP-5977): parsing of attrFilters / attrSortDef / attrSortDir."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/ConfigurableAttributeRulesTest.java",
+            "note": "PoC (ETP-5977): value rules per type (T/N/D/L)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeTenantWriteGuardIntegrationTest.java",
+            "note": "PoC (ETP-5977), integration: writes refused across tenants."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/ProductAttributeQueryIntegrationTest.java",
+            "note": "PoC (ETP-5977), integration: list filter and sort by an attribute value."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/ProductAttributeValueRulesIntegrationTest.java",
+            "note": "PoC (ETP-5977), integration: value persistence rules."
+          }
+        ]
+      }
     }
   ]
 }
