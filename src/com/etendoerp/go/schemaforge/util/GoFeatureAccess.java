@@ -151,31 +151,41 @@ public final class GoFeatureAccess {
     }
     boolean admin = NeoAccessHelper.isAdminOrClientAdmin(role);
     Map<String, String> granted = admin ? Collections.emptyMap() : grantedTiers(role);
-    Map<String, String> legacy = new HashMap<>();
-    if (!admin) {
-      Set<String> windowIds = new HashSet<>();
-      for (GoFeature feature : GoFeature.withLegacyKind(GoFeature.LegacyKind.WINDOW)) {
-        windowIds.add(feature.legacyId);
-      }
-      legacy.putAll(RoleAccessMatrix.resolveWindowTierMap(role, windowIds));
-      for (GoFeature feature : GoFeature.withLegacyKind(GoFeature.LegacyKind.OBUIAPP_PROCESS)) {
-        legacy.putAll(RoleAccessMatrix.resolveProcessTierMap(role, feature.legacyId));
-      }
-    }
+    Map<String, String> legacy = admin ? Collections.emptyMap() : legacyTiers(role);
     for (GoFeature feature : GoFeature.values()) {
-      String tier = admin ? RoleAccessMatrix.FULL : granted.get(feature.id);
-      if (feature.sharesRealWindow && !admin) {
-        // A row only narrows the real window's classic grant, never widens it.
-        String classic = legacy.get(feature.legacyId);
-        tier = RoleAccessMatrix.READ_ONLY.equals(tier) && classic != null ? tier : classic;
-      } else if (tier == null) {
-        tier = legacy.get(feature.legacyId);
-      }
+      String tier = admin ? RoleAccessMatrix.FULL : resolveTier(feature, granted, legacy);
       if (tier != null) {
         tiers.put(feature.id, tier);
       }
     }
     return tiers;
+  }
+
+  /** The classic tiers of every feature's legacy record, one query per record kind. */
+  private static Map<String, String> legacyTiers(Role role) {
+    Set<String> windowIds = new HashSet<>();
+    for (GoFeature feature : GoFeature.withLegacyKind(GoFeature.LegacyKind.WINDOW)) {
+      windowIds.add(feature.legacyId);
+    }
+    Map<String, String> legacy = new HashMap<>(RoleAccessMatrix.resolveWindowTierMap(role, windowIds));
+    for (GoFeature feature : GoFeature.withLegacyKind(GoFeature.LegacyKind.OBUIAPP_PROCESS)) {
+      legacy.putAll(RoleAccessMatrix.resolveProcessTierMap(role, feature.legacyId));
+    }
+    return legacy;
+  }
+
+  /**
+   * The tier of a non-admin role for one feature: the GO Access row, else the classic tier; a
+   * feature sharing a real window keeps the classic grant as its ceiling (a row only narrows it).
+   */
+  private static String resolveTier(GoFeature feature, Map<String, String> granted,
+      Map<String, String> legacy) {
+    String row = granted.get(feature.id);
+    String classic = legacy.get(feature.legacyId);
+    if (feature.sharesRealWindow) {
+      return classic != null && RoleAccessMatrix.READ_ONLY.equals(row) ? row : classic;
+    }
+    return row != null ? row : classic;
   }
 
   /**
