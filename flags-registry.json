@@ -561,7 +561,9 @@
         "etendo.go.flags.bank-bounce-suggestions",
         "BankBounceSuggestionsFlag",
         "StatementLineFilter",
-        "BankBounceKpiTelemetry"
+        "BankBounceKpiTelemetry",
+        "BankBounceAi",
+        "BankBounceAiQuestions"
       ],
       "paths": [
         "src/com/etendoerp/go/schemaforge/BankBounceSuggestionsFlag.java",
@@ -572,7 +574,9 @@
         "src/com/etendoerp/go/schemaforge/BankBouncePairService.java",
         "src/com/etendoerp/go/schemaforge/BankBounceErrors.java",
         "src/com/etendoerp/go/schemaforge/StatementLineFilter.java",
-        "src/com/etendoerp/go/schemaforge/BankBounceKpiTelemetry.java"
+        "src/com/etendoerp/go/schemaforge/BankBounceKpiTelemetry.java",
+        "src/com/etendoerp/go/schemaforge/BankBounceAi.java",
+        "src/com/etendoerp/go/schemaforge/BankBounceAiQuestions.java"
       ],
       "testSpecs": {
         "unit": [
@@ -615,6 +619,16 @@
             "path": "src-test/src/com/etendoerp/go/schemaforge/ReconciliationHandlerTest.java",
             "expected": true,
             "note": "Folded into the existing ReconciliationHandlerTest (reuse-first; replaces the provisional AutoMatchSupportDiscardedLinesTest.java, never created). Gated by the flag since option 2, covered (ETP-5581): with the flag on, pendingLines leaves hook-excluded (discarded) lines out of lines, total and the state counts and reports counts.discarded, and status=discarded lists only them, state discarded, with bounceLink (counterpart, signal, confidence, discardedAt) or null for a line discarded alone; with the flag off they are plain pending lines in lines, total and the counts, there is no counts.discarded and status=discarded is ignored; flag off adds no counts.bounce, bouncePair or kind and runs no detection; loadPendingLines appends (flag on) the hooks' AUTO_MATCH_CANDIDATES HQL condition and parameters to an OBQuery that keeps the client/org/active filter, and adds none without a hook or an owned account (the two earlier loadPendingLines tests rewritten from OBCriteria to OBQuery). The 409 LINE_DISCARDED before any write is in ReconciliationRefusedWriteTest (reconcileGroup, prepareGroup), ReconciliationDifferenceSupportTest (reconcileDifference) and ReconciliationLineTargetSupportTest (the heal in resolveForMatch)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/BankBounceAiTest.java",
+            "expected": true,
+            "note": "Covered (ETP-6359): the stateful half of the AI second layer (BankBounceAi) over its seams, no gateway or database. Gate: flag off, an MCP call, a REST/MCP batch operation, only high pairs, no pair, a review pair the response did not offer and no configured key (cached answers not served either) never call the model and leave the answer byte-identical; an unreadable configuration is not a failure. Cache: one decide() per miss and the second autoMatch served from the cache, the exact bounceAiAssessments contract, a null recommendation, the question built from the nominal pair, changed text or new line ids and another model or tenant are a miss, 24-hour assessment life, an invalid answer cached as no assessment for an hour without pausing other calls. Render: only what was offered (fewer candidates, dropped best candidate, plain review pair never recommended), groups/groupKey/confidence/order untouched, two rejections recommended the same outflow get no entry. Call: the DAL connection is released before decide(), the DAL reference is part of the question and key, one flight per key for concurrent autoMatch, and the back-off, concurrency slots, daily cap, the production decider against a local server and the cache readers the KPI uses."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/BankBounceAiQuestionsTest.java",
+            "expected": true,
+            "note": "Covered (ETP-6359): the pure half of the AI second layer (BankBounceAiQuestions), in its nested groups: Components (grouping of nominal pairs into questions, candidate cap, offered bounce ids), Prompt (the question text and the calibration guidance), Sanitize (hostile line text), Key (the cache key of a question, model and client), Validation (the model answer: sum, options, no partial result) and Rule (the rule applied to a valid answer)."
           }
         ],
         "e2e": []
