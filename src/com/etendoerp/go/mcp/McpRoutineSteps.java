@@ -75,7 +75,7 @@ final class McpRoutineSteps {
   /** The current item of a {@code forEach}: {@code $item} or {@code $item.<path>}. */
   static final String ITEM_REF = "$item";
   /** Path segment that maps the rest of the path over every element of an array. */
-  private static final String STAR = "*";
+  static final String STAR = "*";
 
   /** Items a single {@code forEach} may iterate. */
   static final int MAX_FOR_EACH_ITEMS = 100;
@@ -150,15 +150,15 @@ final class McpRoutineSteps {
   static final String KEY_RESULT = "result";
   private static final String KEY_RECORD_ID = "recordId";
   private static final String KEY_DATA = "data";
-  private static final String FIELD_STEPS = "steps";
-  private static final String STEP = "Step '";
-  private static final String USES = "' uses '";
+  static final String FIELD_STEPS = "steps";
+  static final String STEP = "Step '";
+  static final String USES = "' uses '";
 
   private static final Pattern STEP_ID_PATTERN = Pattern.compile("[A-Za-z][A-Za-z0-9_-]{0,39}");
-  private static final Pattern INDEX_PATTERN = Pattern.compile("\\d+");
+  static final Pattern INDEX_PATTERN = Pattern.compile("\\d+");
 
   /** Marks an optional parameter that was not sent: the key holding it is dropped. */
-  private static final Object ABSENT = new Object();
+  static final Object ABSENT = new Object();
 
   private McpRoutineSteps() {
   }
@@ -237,12 +237,12 @@ final class McpRoutineSteps {
   }
 
   /** What a successful step left for the steps after it. */
-  private static final class Done {
-    private final Step step;
-    private final JSONObject body;
-    private final Object recordId;
+  static final class Done {
+    final Step step;
+    final JSONObject body;
+    final Object recordId;
     /** The step did not run: its {@code when} was false. */
-    private final boolean skipped;
+    final boolean skipped;
     /** A {@code forEach} that stopped at a failing item: only the iterations that committed. */
     private final boolean partial;
 
@@ -421,7 +421,7 @@ final class McpRoutineSteps {
     return text.startsWith(REF_PREFIX) || text.startsWith(PARAM_PREFIX) || isItemRef(text);
   }
 
-  private static boolean isItemRef(String text) {
+  static boolean isItemRef(String text) {
     return text.equals(ITEM_REF) || text.startsWith(ITEM_REF + ".")
         || text.startsWith(ITEM_REF + "[");
   }
@@ -555,7 +555,7 @@ final class McpRoutineSteps {
   }
 
   /** The state of one run: what is done, how many calls were made, where it stopped. */
-  private static final class Run {
+  static final class Run {
     final Profile profile;
     final Map<String, Object> params;
     final StepRunner runner;
@@ -576,7 +576,7 @@ final class McpRoutineSteps {
   }
 
   /** What a reference or condition is resolved against. */
-  private static final class Ctx {
+  static final class Ctx {
     final Run run;
     final Step step;
     final Object item;
@@ -616,7 +616,7 @@ final class McpRoutineSteps {
     Ctx noItem = new Ctx(state, step, null, false);
     Object source;
     try {
-      source = resolve(copyOf(step.forEach), noItem);
+      source = McpStepReferences.resolve(copyOf(step.forEach), noItem);
     } catch (JSONException e) {
       throw refusal(state.profile, FIELD_STEPS, STEP + step.id + "': its forEach could not be "
           + "read: " + e.getMessage() + ".");
@@ -666,7 +666,7 @@ final class McpRoutineSteps {
 
   private static Object resolvedCondition(Step step, String key, Ctx ctx) throws Refusal {
     try {
-      return resolve(copyOf(step.when.opt(key)), ctx);
+      return McpStepReferences.resolve(copyOf(step.when.opt(key)), ctx);
     } catch (JSONException e) {
       throw refusal(ctx.run.profile, FIELD_STEPS, STEP + step.id + "': its when could not be "
           + "read: " + e.getMessage() + ".");
@@ -678,7 +678,7 @@ final class McpRoutineSteps {
     Iterator<?> keys = step.when.keys();
     while (keys.hasNext()) {
       String key = String.valueOf(keys.next());
-      Object actual = resolveText(key, ctx);
+      Object actual = McpStepReferences.resolveText(key, ctx);
       Object condition = resolvedCondition(step, key, ctx);
       try {
         if (!McpStepConditions.matches(actual == ABSENT ? null : actual, condition)) {
@@ -706,7 +706,7 @@ final class McpRoutineSteps {
     }
     JSONObject resolved;
     try {
-      resolved = (JSONObject) resolve(new JSONObject(step.args.toString()), ctx);
+      resolved = (JSONObject) McpStepReferences.resolve(new JSONObject(step.args.toString()), ctx);
     } catch (JSONException e) {
       throw refusal(state.profile, STEP_ARGS, STEP + step.id + "': its args could not be read: "
           + e.getMessage() + ".");
@@ -760,154 +760,6 @@ final class McpRoutineSteps {
     return rest.substring(0, end);
   }
 
-  /**
-   * Replaces every reference and parameter in {@code value} (a fresh copy). A key whose value is
-   * an optional parameter that was not sent is dropped, as if the step never had it.
-   */
-  private static Object resolve(Object value, Ctx ctx) throws JSONException, Refusal {
-    if (value instanceof JSONObject) {
-      return resolveObject((JSONObject) value, ctx);
-    }
-    if (value instanceof JSONArray) {
-      return resolveArray((JSONArray) value, ctx);
-    }
-    if (value instanceof String) {
-      return resolveText((String) value, ctx);
-    }
-    return value;
-  }
-
-  private static JSONObject resolveObject(JSONObject object, Ctx ctx)
-      throws JSONException, Refusal {
-    List<String> keys = new ArrayList<>();
-    Iterator<?> it = object.keys();
-    while (it.hasNext()) {
-      keys.add(String.valueOf(it.next()));
-    }
-    for (String key : keys) {
-      Object resolved = resolve(object.get(key), ctx);
-      if (resolved == ABSENT) {
-        object.remove(key);
-      } else {
-        object.put(key, resolved);
-      }
-    }
-    return object;
-  }
-
-  private static JSONArray resolveArray(JSONArray source, Ctx ctx) throws JSONException, Refusal {
-    JSONArray array = new JSONArray();
-    for (int i = 0; i < source.length(); i++) {
-      Object resolved = resolve(source.get(i), ctx);
-      if (resolved != ABSENT) {
-        array.put(resolved);
-      }
-    }
-    return array;
-  }
-
-  private static Object resolveText(String text, Ctx ctx) throws Refusal {
-    if (text.startsWith(REF_PREFIX)) {
-      return valueOf(text, ctx);
-    }
-    if (text.startsWith(PARAM_PREFIX)) {
-      String name = text.substring(PARAM_PREFIX.length());
-      return ctx.run.params.containsKey(name) ? ctx.run.params.get(name) : ABSENT;
-    }
-    if (ctx.run.profile.advanced && ctx.hasItem && isItemRef(text)) {
-      return itemValue(text, ctx);
-    }
-    return text;
-  }
-
-  /** {@code $item} is the current item, {@code $item.<path>} a value of it. */
-  private static Object itemValue(String reference, Ctx ctx) throws Refusal {
-    String path = reference.substring(ITEM_REF.length());
-    if (path.isEmpty()) {
-      return ctx.item == null ? JSONObject.NULL : ctx.item;
-    }
-    Object found = walk(ctx.item, segments(path), 0, true);
-    if (found instanceof Missing) {
-      throw refusal(ctx.run.profile, FIELD_STEPS, STEP + ctx.step.id + USES + reference
-          + "', but the item has nothing at '" + ((Missing) found).segment + "'.");
-    }
-    return found;
-  }
-
-  /**
-   * The value a reference names: {@code $ref:<id>} is the step's record id, {@code
-   * $ref:<id>.<path>} a value of its result. Path segments are keys, {@code [n]} or {@code .n}
-   * array positions; in {@code etendo_batch} {@code [*]} maps the rest of the path over an array.
-   */
-  private static Object valueOf(String reference, Ctx ctx) throws Refusal {
-    String target = targetOf(reference);
-    Done source = ctx.run.done.get(target);
-    Profile profile = ctx.run.profile;
-    if (source == null) {
-      throw refusal(profile, FIELD_STEPS, STEP + ctx.step.id + USES + reference + "', but step '"
-          + target + "' has not run.");
-    }
-    if (source.skipped) {
-      throw refusal(profile, FIELD_STEPS, STEP + ctx.step.id + USES + reference + "', but step '"
-          + target + "' was skipped (its 'when' was false), so it has no result.");
-    }
-    String path = reference.substring(REF_PREFIX.length() + target.length());
-    if (path.isEmpty()) {
-      if (source.recordId == null) {
-        throw refusal(profile, FIELD_STEPS, STEP + ctx.step.id + USES + reference + "', but step '"
-            + target + "' (" + source.step.tool + ") returned no record id (data.id). Name the "
-            + "value with a path, e.g. '" + reference + ".data[0].id'.");
-      }
-      return source.recordId;
-    }
-    Object found = walk(source.body, segments(path), 0, profile.advanced);
-    if (found instanceof Missing) {
-      throw refusal(profile, FIELD_STEPS, STEP + ctx.step.id + USES + reference + "', but the "
-          + "result of step '" + target + "' has nothing at '" + ((Missing) found).segment
-          + "'. Steps before it are done; check that result and send the rest again.");
-    }
-    return found;
-  }
-
-  /** A path segment that led nowhere. */
-  private static final class Missing {
-    final String segment;
-
-    Missing(String segment) {
-      this.segment = segment;
-    }
-  }
-
-  /**
-   * Follows {@code segs} from {@code from}. With {@code star}, a {@code *} over an array maps the
-   * rest of the path over its elements and collects the values found (elements that lack it are
-   * left out, so a skipped iteration does not break the path).
-   *
-   * @return the value, or a {@link Missing} naming the segment that was not there
-   */
-  private static Object walk(Object start, List<String> segs, int from, boolean star) {
-    Object current = start;
-    for (int i = from; i < segs.size(); i++) {
-      String seg = segs.get(i);
-      if (star && STAR.equals(seg) && current instanceof JSONArray) {
-        JSONArray in = (JSONArray) current;
-        JSONArray out = new JSONArray();
-        for (int k = 0; k < in.length(); k++) {
-          Object value = walk(in.opt(k), segs, i + 1, true);
-          if (!(value instanceof Missing) && value != null && value != JSONObject.NULL) {
-            out.put(value);
-          }
-        }
-        return out;
-      }
-      current = child(current, seg);
-      if (current == null) {
-        return new Missing(seg);
-      }
-    }
-    return current;
-  }
-
   /** Splits {@code .data[0].id} or {@code .data.0.id} into {@code data, 0, id}. */
   static List<String> segments(String path) {
     List<String> segments = new ArrayList<>();
@@ -917,18 +769,6 @@ final class McpRoutineSteps {
       }
     }
     return segments;
-  }
-
-  private static Object child(Object parent, String segment) {
-    if (parent instanceof JSONObject) {
-      Object value = ((JSONObject) parent).opt(segment);
-      return value == JSONObject.NULL ? null : value;
-    }
-    if (parent instanceof JSONArray && INDEX_PATTERN.matcher(segment).matches()) {
-      Object value = ((JSONArray) parent).opt(Integer.parseInt(segment));
-      return value == JSONObject.NULL ? null : value;
-    }
-    return null;
   }
 
   // ── Answers ─────────────────────────────────────────────────────────────
@@ -964,7 +804,7 @@ final class McpRoutineSteps {
       List<Step> steps) throws JSONException {
     Step last = steps.get(steps.size() - 1);
     try {
-      Object projected = resolve(new JSONObject(returnSpec.toString()),
+      Object projected = McpStepReferences.resolve(new JSONObject(returnSpec.toString()),
           new Ctx(state, last, null, false));
       body.put(KEY_RESULT, projected);
     } catch (Refusal e) {

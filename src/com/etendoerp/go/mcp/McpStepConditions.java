@@ -79,7 +79,7 @@ final class McpStepConditions {
   static boolean matches(Object actual, Object condition) {
     validate(condition);
     if (!isOperatorObject(condition)) {
-      return equal(actual, condition);
+      return sameValue(actual, condition);
     }
     JSONObject object = (JSONObject) condition;
     Iterator<?> keys = object.keys();
@@ -103,7 +103,7 @@ final class McpStepConditions {
       case McpBusinessFilters.OP_IN: {
         JSONArray values = (JSONArray) operand;
         for (int i = 0; i < values.length(); i++) {
-          if (equal(actual, values.opt(i))) {
+          if (sameValue(actual, values.opt(i))) {
             return true;
           }
         }
@@ -149,7 +149,7 @@ final class McpStepConditions {
     return null;
   }
 
-  private static boolean equal(Object a, Object b) {
+  private static boolean sameValue(Object a, Object b) {
     if (isNull(a) || isNull(b)) {
       return isNull(a) && isNull(b);
     }

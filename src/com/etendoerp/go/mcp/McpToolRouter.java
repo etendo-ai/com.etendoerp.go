@@ -1898,30 +1898,25 @@ public class McpToolRouter {
     if (stepsFlag && arguments != null && arguments.has(McpBatchSteps.PARAM_STEPS)) {
       return McpBatchSteps.route(arguments,
           (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes),
-          (stepTool, stepArgs) -> checkBatchStep(stepTool, stepArgs, scopes));
+          (stepTool, stepArgs) -> {
+            // The static check of a step, before anything runs: the scope of its tool and, when
+            // it names its spec literally, the role's access to it. Each step is checked again,
+            // for real, when it is routed.
+            McpAuthorizationService.authorizeToolCall(stepTool, scopes);
+            Object spec = stepArgs == null ? null : stepArgs.opt("spec");
+            if (spec instanceof String && !((String) spec).startsWith("$")) {
+              OBContext.setAdminMode();
+              try {
+                authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
+              } finally {
+                OBContext.restorePreviousMode();
+              }
+            }
+          });
     }
     JSONObject stepsOnlyKey = stepsFlag && arguments != null
         ? McpBatchSteps.rejectStepsOnlyKeys(arguments) : null;
     return stepsOnlyKey != null ? stepsOnlyKey : handleBatch(arguments);
-  }
-
-  /**
-   * The static check of a step of {@code etendo_batch} 'steps' (ETP-6567): the scope of its tool
-   * and, when the step names its spec literally, the role's access to it. Run before anything
-   * runs; each step is checked again, for real, when it is routed.
-   */
-  private void checkBatchStep(String stepTool, JSONObject stepArgs, Set<String> scopes)
-      throws Exception { // NOSONAR java:S112 — authorizeSpecAccess declares it
-    McpAuthorizationService.authorizeToolCall(stepTool, scopes);
-    Object spec = stepArgs == null ? null : stepArgs.opt("spec");
-    if (spec instanceof String && !((String) spec).startsWith("$")) {
-      OBContext.setAdminMode();
-      try {
-        authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
-      } finally {
-        OBContext.restorePreviousMode();
-      }
-    }
   }
 
   /**
@@ -2515,15 +2510,6 @@ public class McpToolRouter {
     error.put(McpConstants.KEY_HINT, "These are declared in this tool's parameters schema, with their expected "
         + "types and accepted values.");
     return error;
-  }
-
-  /**
-   * Read-tier ({@code GET}) spec authorization. Prefer
-   * {@link #authorizeSpecAccess(String, String)} whenever the caller knows the
-   * MCP tool's write intent.
-   */
-  private void authorizeSpecAccess(String specName) throws Exception {
-    authorizeSpecAccess(specName, HTTP_METHOD_GET);
   }
 
   /**

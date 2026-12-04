@@ -1209,7 +1209,7 @@ public class ToolRegistry {
             + "batches that must be all-or-nothing."));
 
     if (withSteps) {
-      addBatchStepsProps(props);
+      McpBatchStepsSchema.addProps(props);
     }
 
     return new McpToolDefinition(
@@ -1235,69 +1235,8 @@ public class ToolRegistry {
             + "error:{status,error,detail,seeAlso}} on failure, where 'error' is a stable code "
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
             + "and 'persisted' is non-empty only in the process-commit case above."
-            + (withSteps ? BATCH_STEPS_DESCRIPTION : ""),
+            + (withSteps ? McpBatchStepsSchema.DESCRIPTION : ""),
         buildObjectSchema(props, withSteps ? List.of() : List.of("operations")));
-  }
-
-  /** The paragraph of the {@code etendo_batch} description that introduces the steps form. */
-  private static final String BATCH_STEPS_DESCRIPTION = " ALTERNATIVELY send 'steps' instead of "
-      + "'operations' (never both): a flow of any MCP verbs (list, get, create, update, delete, "
-      + "action, selectors, defaults, generate_<report>, etendo_get_document_pdf, "
-      + "etendo_send_document_email), at most " + McpRoutineSteps.MAX_STEPS + " steps. It is NOT "
-      + "atomic: each step commits when it succeeds and the first failure stops the call "
-      + "(failedAt, completed, pending). Use 'operations' with async:false when pure creates must "
-      + "be all-or-nothing. Later steps use '$ref:<id>' (the record id) or '$ref:<id>.<path>' "
-      + "(e.g. $ref:so.data.id, $ref:lines.data[*].id for every element), '$param.<name>' from "
-      + "'params', 'forEach' (an array or a reference to one; '$item' / '$item.<path>' is the "
-      + "current item) and 'when' ({<reference>: value or {gt|gte|lt|lte|between|contains|in}}; "
-      + "a false 'when' skips the step). 'return' ({name: reference}) answers only those values. "
-      + "If a step is delete, etendo_action or an email, a call without 'mode' only returns a "
-      + "plan and a 'confirm' value: nothing runs until you send the same steps with mode:'run' "
-      + "and that confirm. At most " + McpRoutineSteps.MAX_FOR_EACH_ITEMS + " items per forEach "
-      + "and " + McpRoutineSteps.MAX_CALLS + " tool calls in total.";
-
-  /** Adds the arguments of the steps form (ETP-6567) to the {@code etendo_batch} schema. */
-  private static void addBatchStepsProps(Map<String, Object> props) {
-    Map<String, Object> stepProps = new LinkedHashMap<>();
-    stepProps.put(McpRoutineSteps.STEP_ID, stringProp("This step's name, unique in the call, "
-        + "letters, digits, '_' or '-', starting with a letter. Later steps refer to its result "
-        + "as '$ref:<id>'."));
-    stepProps.put(McpRoutineSteps.STEP_TOOL, stringProp("The tool this step calls (etendo_list, "
-        + "etendo_get, etendo_create, etendo_update, etendo_delete, etendo_action, "
-        + "etendo_selectors, etendo_defaults, generate_<report>, etendo_get_document_pdf, "
-        + "etendo_send_document_email)."));
-    stepProps.put(McpRoutineSteps.STEP_ARGS, objectProp("The arguments of that tool, exactly as "
-        + "the tool takes them on its own. Strings '$ref:...', '$param.<name>' and '$item...' "
-        + "are replaced before the call."));
-    // an array or a string reference to one, so no 'type' is declared
-    Map<String, Object> forEach = new LinkedHashMap<>();
-    forEach.put(McpConstants.KEY_DESCRIPTION, "Optional. Run the step once per item: a literal "
-        + "array, or a string reference to one (e.g. '$ref:products.data' or '$param.ids'). "
-        + "Inside 'args' and 'when', '$item' is the item and '$item.<path>' a value of it. The "
-        + "step's result is {data:[each result], count}.");
-    stepProps.put(McpRoutineSteps.STEP_FOR_EACH, forEach);
-    stepProps.put(McpRoutineSteps.STEP_WHEN, objectProp("Optional. {<reference>: <condition>}, "
-        + "all must hold or the step is skipped. A condition is an exact value or "
-        + "{gt|gte|lt|lte: v}, {between:[a,b]}, {contains:'text'}, {in:[...]}, like an etendo_list "
-        + "filter."));
-    stepProps.put(McpRoutineSteps.STEP_RETURN_RESULT, booleanProp("Optional. true returns this "
-        + "step's full result in the answer (without 'return', the last step's is returned)."));
-    Map<String, Object> steps = objectArrayProp("The steps of a flow, run in this order, at "
-        + "most " + McpRoutineSteps.MAX_STEPS + ". Use instead of 'operations'.", stepProps,
-        List.of(McpRoutineSteps.STEP_ID, McpRoutineSteps.STEP_TOOL, McpRoutineSteps.STEP_ARGS));
-    steps.put("maxItems", McpRoutineSteps.MAX_STEPS);
-    props.put(McpBatchSteps.PARAM_STEPS, steps);
-    props.put(McpBatchSteps.PARAM_PARAMS, objectProp("steps form: values for '$param.<name>' in "
-        + "the steps; every one sent must be used."));
-    props.put(McpBatchSteps.PARAM_RETURN, objectProp("steps form: the answer's 'result', "
-        + "{<name>: <reference>} (e.g. {orderId:'$ref:so'}). Without it the answer carries the "
-        + "last step's result."));
-    props.put(McpBatchSteps.PARAM_MODE, enumProp("steps form: 'plan' only returns the plan; "
-        + "'run' runs it. Without it a flow with a delete, etendo_action or email step returns "
-        + "the plan, any other runs at once.", McpBatchSteps.MODES));
-    props.put(McpBatchSteps.PARAM_CONFIRM, stringProp("steps form: with mode:'run' on a flow "
-        + "that has an irreversible step, the 'confirm' value of the plan answer for exactly "
-        + "these steps, params and return."));
   }
 
   // ── Async batch job tools (ETP-5677) ───────────────────────────────────
