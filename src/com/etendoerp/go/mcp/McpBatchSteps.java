@@ -128,6 +128,25 @@ final class McpBatchSteps {
     }
   }
 
+  /**
+   * The refusal of a call that has no {@code steps} but carries a key only the steps form reads
+   * ({@code params}, {@code return}, {@code mode}, {@code confirm}). Without it the operations form
+   * would drop the key and write for real, e.g. {@code operations} plus {@code mode:"plan"}.
+   *
+   * @param args the tool arguments of a call without {@code steps}
+   * @return the error content, or {@code null} when no such key is present
+   */
+  static JSONObject rejectStepsOnlyKeys(JSONObject args) {
+    for (String key : List.of(PARAM_PARAMS, PARAM_RETURN, PARAM_MODE, PARAM_CONFIRM)) {
+      if (args.has(key)) {
+        return McpToolRouter.wrapAsErrorContent(refusal(key, "'" + key + "' belongs to the "
+            + "'steps' form and the 'operations' form would ignore it. Send 'steps' (see the "
+            + "tool description) or remove it.").body());
+      }
+    }
+    return null;
+  }
+
   /** A run that stopped at a failing step; its body is the failure answer. */
   private static final class StepsFailed extends Exception {
     private static final long serialVersionUID = 1L;
@@ -338,28 +357,9 @@ final class McpBatchSteps {
 
   private static void canonical(Object value, StringBuilder out) {
     if (value instanceof JSONObject) {
-      JSONObject object = (JSONObject) value;
-      TreeSet<String> keys = new TreeSet<>();
-      Iterator<?> it = object.keys();
-      while (it.hasNext()) {
-        keys.add(String.valueOf(it.next()));
-      }
-      out.append('{');
-      boolean first = true;
-      for (String key : keys) {
-        out.append(first ? "" : ",").append(JSONObject.quote(key)).append(':');
-        canonical(object.opt(key), out);
-        first = false;
-      }
-      out.append('}');
+      canonicalObject((JSONObject) value, out);
     } else if (value instanceof JSONArray) {
-      JSONArray array = (JSONArray) value;
-      out.append('[');
-      for (int i = 0; i < array.length(); i++) {
-        out.append(i == 0 ? "" : ",");
-        canonical(array.opt(i), out);
-      }
-      out.append(']');
+      canonicalArray((JSONArray) value, out);
     } else if (value == null || value == JSONObject.NULL) {
       out.append("null");
     } else if (value instanceof String) {
@@ -367,6 +367,34 @@ final class McpBatchSteps {
     } else {
       out.append(value);
     }
+  }
+
+  private static void canonicalObject(JSONObject object, StringBuilder out) {
+    TreeSet<String> keys = new TreeSet<>();
+    Iterator<?> it = object.keys();
+    while (it.hasNext()) {
+      keys.add(String.valueOf(it.next()));
+    }
+    out.append('{');
+    for (String key : keys) {
+      if (out.charAt(out.length() - 1) != '{') {
+        out.append(',');
+      }
+      out.append(JSONObject.quote(key)).append(':');
+      canonical(object.opt(key), out);
+    }
+    out.append('}');
+  }
+
+  private static void canonicalArray(JSONArray array, StringBuilder out) {
+    out.append('[');
+    for (int i = 0; i < array.length(); i++) {
+      if (i > 0) {
+        out.append(',');
+      }
+      canonical(array.opt(i), out);
+    }
+    out.append(']');
   }
 
   private static McpRoutineSteps.Refusal refusal(String field, String detail) {

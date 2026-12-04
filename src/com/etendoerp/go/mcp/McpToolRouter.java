@@ -270,6 +270,12 @@ public class McpToolRouter {
                   (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes),
                   (stepTool, stepArgs) -> checkBatchStep(stepTool, stepArgs, scopes));
             }
+            // ETP-6567: keys only the steps form reads must not be dropped by the operations form.
+            JSONObject stepsOnlyKey = arguments == null ? null
+                : McpBatchSteps.rejectStepsOnlyKeys(arguments);
+            if (stepsOnlyKey != null && McpBatchStepsFlag.isEnabled()) {
+              return stepsOnlyKey;
+            }
             return handleBatch(arguments);
           case McpConstants.TOOL_NEO_JOB_STATUS:
           case McpConstants.TOOL_NEO_JOB_CANCEL:

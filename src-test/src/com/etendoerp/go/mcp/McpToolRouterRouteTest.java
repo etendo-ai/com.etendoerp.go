@@ -100,7 +100,6 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * @covers com.etendoerp.go.mcp.McpDiscoverTool
  * @covers com.etendoerp.go.mcp.McpVectorSearchTool
  * @covers com.etendoerp.go.mcp.McpIndentResponse
- * @covers com.etendoerp.go.mcp.McpBatchStepsFlag
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -3123,6 +3122,26 @@ class McpToolRouterRouteTest {
         JSONObject result = router.route("etendo_batch", stepsArgs(), WRITE_SCOPES);
 
         assertEquals(sentinel, result);
+      }
+    }
+
+    @Test
+    @DisplayName("with the flag on 'operations' plus 'mode' is refused, not run for real")
+    void operationsWithStepsOnlyKeyRefused() throws Exception {
+      JSONObject op = new JSONObject().put("id", "op1").put("spec", SPEC_NAME)
+          .put("entity", ENTITY_NAME).put("body", new JSONObject());
+      JSONObject args = new JSONObject().put("operations", new JSONArray().put(op))
+          .put("mode", "plan");
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class);
+          MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+              mockStatic(com.etendoerp.go.schemaforge.BatchService.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+
+        JSONObject result = router.route("etendo_batch", args, WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        assertTrue(result.toString().contains("mode"), result.toString());
+        batchMock.verifyNoInteractions();
       }
     }
 
