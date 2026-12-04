@@ -251,7 +251,8 @@ public final class CompletedInvoiceWriteFence {
     }
   }
 
-  private static boolean isUpdate(NeoContext context) {
+  /** A CRUD {@code PUT}/{@code PATCH} of one record with a body; shared with the order fence. */
+  static boolean isUpdate(NeoContext context) {
     if (context == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())) {
       return false;
     }

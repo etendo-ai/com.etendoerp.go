@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.mcp;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.List;
@@ -48,6 +47,7 @@ import com.etendoerp.go.oauth2.ApiScopes;
 import com.etendoerp.go.oauth2.OAuth2Filter;
 import com.etendoerp.go.payment.EnvironmentAccessGuard;
 import com.etendoerp.go.schemaforge.NeoPrintAfterComplete;
+import com.etendoerp.go.schemaforge.NeoRequestBodyParser;
 import com.etendoerp.go.schemaforge.NeoWriteChannel;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.etendoerp.go.schemaforge.NeoTenantWriteGuard;
@@ -86,6 +86,8 @@ public class McpServlet extends HttpServlet {
   private static final String CONTENT_TYPE_JSON = "application/json;charset=UTF-8";
   /** JSON-RPC 2.0: the body is not valid JSON. */
   static final int JSON_RPC_PARSE_ERROR = -32700;
+  /** JSON-RPC 2.0: the JSON sent is not a valid request object (here: a body over the cap). */
+  static final int JSON_RPC_INVALID_REQUEST = -32600;
   /** JSON-RPC 2.0: the method does not exist or is not available. */
   static final int JSON_RPC_METHOD_NOT_FOUND = -32601;
   /** JSON-RPC 2.0: internal JSON-RPC error. */
@@ -201,7 +203,6 @@ public class McpServlet extends HttpServlet {
 
     response.setContentType(CONTENT_TYPE_JSON);
 
-    String body = readRequestBody(request);
     // Telemetry only (B1): started before parsing so the measured duration is the whole call, and
     // read here because nothing downstream sees the raw request.
     long startedAtNanos = System.nanoTime();
@@ -210,21 +211,27 @@ public class McpServlet extends HttpServlet {
     String method = null;
     McpRequestEra.Classification era = McpRequestEra.Classification.legacy();
 
+    String body;
     JSONObject rpcMessage;
     try {
+      body = NeoRequestBodyParser.readRequestLines(request);
       rpcMessage = BoundedJsonParser.parseObject(body);
     } catch (MalformedJsonException e) {
-      // The client's error, not ours: JSON-RPC parse error, and no id can be read from the body.
-      // Answered before any telemetry thread-local is bound, so there is nothing to clear.
-      writeRpcError(response, null, JSON_RPC_PARSE_ERROR, "Parse error",
-          HttpServletResponse.SC_BAD_REQUEST, null);
+      // The client's error, not ours: a body over the cap (ETP-4558) or not JSON, and no id can be
+      // read from it. Answered before any telemetry thread-local is bound: nothing to clear.
+      writeBodyRefusal(response, e);
       return;
     }
 
     McpUsageTelemetry.setCurrentSessionKey(
         StringUtils.trimToNull(request.getHeader(McpUsageTelemetry.HEADER_SESSION_ID)));
+    // ETP-6557: the agent chat conversation the Etendo copilot says this call belongs to.
+    McpUsageTelemetry.setCurrentConversationKey(McpUsageTelemetry.conversationKeyFrom(
+        request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)));
     // ETP-5791: label the writes this call makes as MCP (telemetry only). Restored in the finally.
     String previousChannel = NeoWriteChannel.enter(NeoWriteChannel.MCP);
+    // ETP-6557: no caller until admit() knows the client; restored in the finally.
+    NeoWriteChannel.Caller previousCaller = NeoWriteChannel.enterCaller(null);
     NeoPrintAfterComplete.Deferral printRenders = null;
     try {
       // ETP-6013: server-side PDF renders queued by this call wait until its work is done.
@@ -242,6 +249,11 @@ public class McpServlet extends HttpServlet {
       if (!admit(request, response, identity, id, method, callParams, era)) {
         return; // 400 already written
       }
+
+      // ETP-6557: the client is known now (handshake or the request's _meta): label the writes.
+      NeoWriteChannel.enterCaller(new NeoWriteChannel.Caller(
+          McpUsageTelemetry.clientFor(McpUsageTelemetry.currentSessionKey()).getName(),
+          McpUsageTelemetry.currentConversationKey()));
 
       // Dispatch the method
       JSONObject result = dispatchMethod(identity, method, callParams, response, era.isModern());
@@ -289,9 +301,11 @@ public class McpServlet extends HttpServlet {
       // Servlet threads are pooled: a leaked session key would attribute one client's calls to
       // another client's session — and a leaked tenant would attribute it to another company.
       McpUsageTelemetry.clearCurrentSessionKey();
+      McpUsageTelemetry.clearCurrentConversationKey();
       McpUsageTelemetry.clearCurrentClient();
       McpUsageTelemetry.clearCurrentTenant();
       NeoWriteChannel.restore(previousChannel);
+      NeoWriteChannel.restoreCaller(previousCaller);
       closeQuietly(printRenders);
     }
   }
@@ -553,6 +567,7 @@ public class McpServlet extends HttpServlet {
           .respBytes(call.respBytes())
           .clientName(client.getName())
           .clientVersion(client.getVersion())
+          .conversationKey(McpUsageTelemetry.currentConversationKey())
           .rowType(isFeedback ? McpUsageRow.ROW_TYPE_FEEDBACK : McpUsageRow.ROW_TYPE_TOOL_CALL)
           .payload(payload)
           .build();
@@ -1069,15 +1084,19 @@ public class McpServlet extends HttpServlet {
 
   // ── Utility methods ─────────────────────────────────────────────────────
 
-  private String readRequestBody(HttpServletRequest request) throws IOException {
-    StringBuilder sb = new StringBuilder();
-    try (BufferedReader reader = request.getReader()) {
-      String line;
-      while ((line = reader.readLine()) != null) {
-        sb.append(line);
-      }
+  /**
+   * Answers a body that cannot be read as a JSON-RPC message, with HTTP 400: one over the cap is an
+   * invalid request ({@code -32600}) naming only the limit, anything else a parse error.
+   */
+  private void writeBodyRefusal(HttpServletResponse response, MalformedJsonException e)
+      throws IOException {
+    if (e instanceof NeoRequestBodyParser.BodyTooLargeException) {
+      writeRpcError(response, null, JSON_RPC_INVALID_REQUEST, e.getMessage(),
+          HttpServletResponse.SC_BAD_REQUEST, null);
+    } else {
+      writeRpcError(response, null, JSON_RPC_PARSE_ERROR, "Parse error",
+          HttpServletResponse.SC_BAD_REQUEST, null);
     }
-    return sb.toString();
   }
 
   private Set<String> parseScopes(String scopes) {

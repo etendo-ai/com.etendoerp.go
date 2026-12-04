@@ -135,7 +135,9 @@ must still name the `ETGO_Account` lookup table's test-account flag in Mixpanel.
 
 `backend_write_operation_completed` is emitted by NEO CRUD for write methods
 only: `POST`, `PUT`, `PATCH`, and `DELETE`. `GET` requests are not emitted to
-avoid high-volume read telemetry.
+avoid high-volume read telemetry. Since ETP-6557 it carries `channel` (`rest`, `mcp`, `rest_batch`,
+`mcp_batch`, from `NeoWriteChannel`). The authoritative per-write record, every channel included,
+is the `neo.write.completed` usage event (`neo-headless.md` 4.15).
 
 ## Feature context and request correlation (ETP-5646)
 
@@ -166,6 +168,26 @@ the existing `backend_*` telemetry event of each operation, emitted after commit
 `docs/ops/feature-usage-and-correlation.md` for dashboards, sampling, forwarding and APM
 prerequisites.
 
+## Slow request log (`RequestTimingFilter`)
+
+`RequestTimingFilter` (`@WebFilter /*`) logs `Slow Etendo GO request: <method> <url> took N ms (threshold T ms)`
+at `error` level when a request takes longer than its threshold:
+
+- **10 s** for every route (the budget of a normal CRUD call).
+- **60 s** for the two ValerIA support-chat POSTs that wait on an LLM turn through the external ADK:
+  `POST .../sws/support/conversations` and `POST .../sws/support/conversations/{id}/messages`.
+  `rating`, `close`, `reopen`, `escalate`, `jira-webhook`, `internal/*` and every GET keep 10 s.
+  A 10-60 s chat turn is therefore not reported; to follow that latency use the ADK line below or a
+  Datadog monitor, not this error.
+
+`SupportIntegrationClient.sendToAdk` logs each ADK call as `ADK /run for session <id> took N ms (status S)`
+(`info`), and a timeout as `ADK /run timed out after N ms for session <id>` (`warn`); only the duration
+and the session id are logged. A timeout still returns no reply, so the conversation stores the stub reply.
+
+The `/run` timeout is 120 s by default. Set `support.adk.runTimeoutSeconds` (Etendo.properties) or
+`ETGO_SUPPORT_ADK_RUN_TIMEOUT_SECONDS` to change it; a non-numeric or non-positive value falls back to 120 s
+with a warning. It is read once at startup, so changing it needs a Tomcat restart.
+
 ## Payload Safety
 
 Payloads are allowlisted before reaching the sink.
@@ -180,6 +202,8 @@ Allowed low-cardinality keys:
 - `change_origin`
 - `change_trigger`
 - `channel`
+- `conversationKey` (ETP-6557: the copilot conversation of a `backend_mcp_tool_call_completed`,
+  an opaque id validated as `[A-Za-z0-9_-]{1,60}`)
 - `confidence` (ETP-5581)
 - `currency` — an ISO code, three upper-case letters or digits; any other value is dropped (ETP-6365)
 - `currency_origin` — only `manual` or `auto` (ETP-6365)
@@ -717,7 +741,9 @@ afterwards would still have emitted it. A download is refused inside a batch (42
 | `invoice_count` | distinct invoices of the remittance's active lines |
 | `channel` | `ui` or `mcp` (`NeoWriteChannel`, as the bounce KPIs) |
 | `flag_enabled` | always `true` |
+| `scheme` | `CORE` or `B2B` (collection: `REM_REMITTANCE.DD_SCHEME`, `CORE` when unset) or `SCT` (payment); omitted when it cannot be read |
 | `role_groups` | list, see *Payload Safety*; omitted when no role can be read |
+| `internal` | boolean, tenant owner on an internal e-mail domain (`NeoInternalTenant`); read on the sender thread, `false` when it cannot be read, as the other KPI events |
 | `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity (see *Common identity on every event*), captured on the request thread before the send is handed to the sender thread; the remittance KPI counts distinct `ad_user_id` |
 
 No record id, document number, amount or name.

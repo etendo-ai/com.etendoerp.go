@@ -24,6 +24,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.NeoServlet.NeoPathInfo;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -99,10 +100,24 @@ class NeoSubEndpointDispatcher {
     // ETP-5840: like the defaults sub-endpoint (ETP-5680), the hooks see the query string, so a
     // GET action such as currencyOptions can take an input (`date`) without reading the servlet
     // request. Structural: every action gets it; one that reads nothing is unaffected.
-    return handleHookedSubEndpoint(new HookedSubEndpointRequest(spec, pathInfo.entityName,
+    HookedSubEndpointRequest hooked = new HookedSubEndpointRequest(spec, pathInfo.entityName,
         NeoEndpointType.ACTION, pathInfo.actionName, method, actionParams,
         () -> servlet.buttonHandler.handleButtonAction(pathInfo, method, request, actionEntity))
-        .withQueryParams(servlet.extractQueryParams(request)), response);
+        .withQueryParams(servlet.extractQueryParams(request));
+    if (!"POST".equals(method)) {
+      return handleHookedSubEndpoint(hooked, response);
+    }
+    // ETP-6557: running an action is a business write; listing them (GET) is not.
+    long startedAt = System.nanoTime();
+    NeoResponse result = null;
+    try {
+      result = servlet.hookDispatcher.dispatchWithHooks(hooked);
+    } finally {
+      NeoWriteUsage.recordResponse(pathInfo.specName, pathInfo.entityName,
+          NeoWriteUsage.ACTION_ACTION, result, pathInfo.recordId, startedAt);
+    }
+    servlet.writeResponse(response, result);
+    return true;
   }
 
   private boolean handleEvaluateDisplaySubEndpoint(SFSpec spec, NeoPathInfo pathInfo, String method,
@@ -167,6 +182,10 @@ class NeoSubEndpointDispatcher {
       String bodyStr = NeoRequestBodyParser.readRequestBody(request);
       request.setAttribute(NeoServlet.ACTION_REQUEST_BODY_ATTR, bodyStr);
       return new ActionDispatchParams(pathInfo.recordId, NeoRequestBodyParser.parseOptionalJsonObject(bodyStr));
+    } catch (MalformedJsonException e) {
+      // ETP-4558: an oversized body (e.g. a bank statement above the cap) answers REQUEST_TOO_LARGE.
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
+      return null;
     } catch (Exception e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Invalid JSON body: " + e.getMessage());

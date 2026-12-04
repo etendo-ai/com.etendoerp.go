@@ -7,7 +7,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 ## Policy
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
-  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; frame-src 'self' blob:;
+  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data: https://track.hubspot.com; frame-src 'self' blob:;
   connect-src 'self' <AWS RUM> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
@@ -37,6 +37,7 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | Telemetry: Sentry/GlitchTip | origin from validated `VITE_SENTRY_DSN`, passed at render time | `UNEXPECTED` until configured |
 | Telemetry: Mixpanel (opt-in) | endpoint measured during soak | `UNEXPECTED` until added |
 | SSO (Google) | identity verified server-side; no script/frame entry allowed | `INVENTORY_SSO` (Google sign-in hosts) |
+| Marketing: GTM + HubSpot (ETP-6363, `app.etendo.ai` only) | `img-src` allows only `https://track.hubspot.com` (pixel `__ptq.gif`); GTM/HubSpot scripts and connections (`www.googletagmanager.com`, `js.hs-*`, regional `track-eu1`) are measured in the soak, not allowed | `INVENTORY_MARKETING` |
 | Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |

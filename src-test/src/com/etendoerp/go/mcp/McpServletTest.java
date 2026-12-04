@@ -1845,6 +1845,26 @@ public class McpServletTest {
     }
   }
 
+  /**
+   * ETP-4558: a body over the JSON cap of NEO is refused before it is read or parsed: JSON-RPC
+   * invalid request {@code -32600}, HTTP 400, a message that names only the limit.
+   */
+  @Test
+  public void doPostOversizedBodyIsRefusedBeforeReading() throws Exception {
+    setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
+    when(request.getContentLengthLong())
+        .thenReturn(com.etendoerp.go.schemaforge.NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L);
+
+    servlet.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    verify(request, never()).getReader();
+    JSONObject rpc = new JSONObject(getResponseBody());
+    assertEquals(McpServlet.JSON_RPC_INVALID_REQUEST, rpc.getJSONObject("error").getInt("code"));
+    assertEquals("Request body too large (limit 16 MB)",
+        rpc.getJSONObject("error").getString("message"));
+  }
+
   @Test
   public void doPostInitializeWithStringIdReturnsStringId() throws Exception {
     setOAuth2FilterAttributes("user1", "role1", "client1", "org1", "neo:read");
@@ -2226,6 +2246,43 @@ public class McpServletTest {
     assertTrue(row.sessionKey(), row.sessionKey().startsWith(
         McpUsageTelemetry.MODERN_SESSION_PREFIX));
     assertNull("bound only for the request", McpUsageTelemetry.currentClient());
+  }
+
+  // ── Copilot conversation key (ETP-6557) ─────────────────────────────────
+
+  /** The X-Etendo-Conversation header lands, trimmed, in the row; nothing leaks to the thread. */
+  @Test
+  public void toolsCallRowCarriesTheValidatedConversationKey() throws Exception {
+    when(request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)).thenReturn("  conv_123-AB ");
+
+    McpUsageRow row = recordedRowForToolsCall("client1", "org1", "org1", "client1", false);
+
+    assertEquals("conv_123-AB", row.conversationKey());
+    assertNull("bound only for the request", McpUsageTelemetry.currentConversationKey());
+    assertEquals("the write caller is restored", com.etendoerp.go.schemaforge.NeoWriteChannel
+        .Caller.NONE, com.etendoerp.go.schemaforge.NeoWriteChannel.currentCaller());
+  }
+
+  /** A malformed header is dropped, never stored; no header stores nothing. */
+  @Test
+  public void toolsCallRowDropsAMalformedConversationKey() throws Exception {
+    when(request.getHeader(McpUsageTelemetry.HEADER_CONVERSATION)).thenReturn("not allowed!");
+
+    assertNull(recordedRowForToolsCall("client1", "org1", "org1", "client1", false)
+        .conversationKey());
+  }
+
+  @Test
+  public void conversationKeyAcceptsOnlyTheAgreedShape() {
+    assertEquals("abc-DEF_09", McpUsageTelemetry.conversationKeyFrom(" abc-DEF_09 "));
+    assertEquals("a".repeat(60), McpUsageTelemetry.conversationKeyFrom("a".repeat(60)));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a".repeat(61)));
+    assertNull(McpUsageTelemetry.conversationKeyFrom(null));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("   "));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a b"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a/b"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("a\nb"));
+    assertNull(McpUsageTelemetry.conversationKeyFrom("ñ"));
   }
 
   @Test

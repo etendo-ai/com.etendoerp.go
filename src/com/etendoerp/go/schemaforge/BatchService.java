@@ -221,8 +221,8 @@ public class BatchService {
   public static final String PARAM_SKIP_REDUNDANT_CALLOUTS = "_skipRedundantCallouts";
   private static final String FIELD_PARENT_ID = "parentId";
   private static final String FIELD_ID = "id";
-  private static final String FIELD_ENTITY = "entity";
-  private static final String FIELD_SPEC = "spec";
+  static final String FIELD_ENTITY = "entity";
+  static final String FIELD_SPEC = "spec";
   private static final String FIELD_BODY = "body";
   private static final String FIELD_PARENT_REF = "parentRef";
   /** Operation method: absent or {@code POST} creates, {@value #METHOD_DELETE} removes (ETP-6143). */
@@ -285,8 +285,8 @@ public class BatchService {
       }
       body = BoundedJsonParser.parseObject(raw);
     } catch (JSONException e) {
-      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
-          "Invalid JSON body: " + e.getMessage());
+      // ETP-4558: an oversized body answers the stable REQUEST_TOO_LARGE.
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
       return;
     }
 
@@ -499,6 +499,8 @@ public class BatchService {
           // ETP-5782: a refusal classified mid-batch could not be translated on the batch's
           // aborted session; now that it is rolled back, AD message keys resolve.
           NeoErrorResponses.retranslateBatchFailure(failure);
+          // ETP-6557: the rolled-back operations wrote nothing; the refused one is the error.
+          BatchWriteUsage.recordBatchWrites(operations, opResults, failure);
           return failure;
         }
       }
@@ -511,6 +513,8 @@ public class BatchService {
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope
       // closed in the finally drops whatever was queued.
       NeoBatchScope.runAfterCommitActions();
+      // ETP-6557: one business write event per operation, now that they are durable.
+      BatchWriteUsage.recordBatchWrites(operations, opResults, null);
       JSONObject ok = new JSONObject();
       ok.put(FIELD_COMMITTED, true);
       ok.put(KEY_OPERATIONS, opResults);
@@ -526,8 +530,11 @@ public class BatchService {
       // forward e.getMessage() verbatim.
       NeoResponse classified = NeoErrorResponses.fromException(e, "POST", "[BATCH] batch",
           MSG_BATCH_FAILED);
-      return failureBody(-1, null, classified.getHttpStatus(), BatchRefusals.messageOf(classified),
-          BatchRefusals.detailOf(classified), tracker.durable());
+      JSONObject failed = failureBody(-1, null, classified.getHttpStatus(),
+          BatchRefusals.messageOf(classified), BatchRefusals.detailOf(classified),
+          tracker.durable());
+      BatchWriteUsage.recordBatchWrites(operations, opResults, failed);
+      return failed;
     } finally {
       // Nested so the transaction claim is released whatever closing the scope does: a claim left
       // on the pooled thread would stop the next, unrelated request from ever committing.
@@ -1207,7 +1214,7 @@ public class BatchService {
     return status >= 200 && status < 300;
   }
 
-  private static String extractRecordId(JSONObject responseBody) {
+  static String extractRecordId(JSONObject responseBody) {
     if (responseBody == null) {
       return null;
     }

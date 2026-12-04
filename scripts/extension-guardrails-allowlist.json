@@ -10,7 +10,6 @@
     "BusinessPartnerCategoryAccountingHandler",
     "CashCloseHandler",
     "ChartOfAccountsHandler",
-    "ContactHandler",
     "ContactsBpStatsHandler",
     "ContactsBpTrendHandler",
     "CorrectInvoiceHandler",

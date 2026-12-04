@@ -18,7 +18,6 @@
 package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -51,6 +50,7 @@ import org.openbravo.service.json.DefaultJsonDataService;
 import org.openbravo.service.json.JsonConstants;
 
 import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
@@ -231,12 +231,14 @@ class NeoCrudHandler {
 
   /**
    * Reads the HTTP request body, parses it as JSON, and returns a new NeoContext with the body
-   * attached. Returns null and sends a 400 error response if the body is malformed.
+   * attached. Returns null and sends a 400 error response if the body is malformed or larger than
+   * {@link NeoRequestBodyParser#MAX_JSON_BODY_BYTES} (ETP-4558: read through the capped reader, so
+   * a REST write is bounded before anything else looks at it).
    */
   private NeoContext parseAndAttachRequestBody(NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) throws IOException {
     try {
-      String bodyStr = new String(request.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      String bodyStr = NeoRequestBodyParser.readRequestBody(request);
       if (StringUtils.isBlank(bodyStr)) {
         return neoContext;
       }
@@ -252,6 +254,9 @@ class NeoCrudHandler {
           .obContext(neoContext.getObContext())
           .endpointType(neoContext.getEndpointType())
           .build();
+    } catch (MalformedJsonException e) {
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
+      return null;
     } catch (Exception e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Invalid JSON body: " + e.getMessage());
@@ -295,8 +300,18 @@ class NeoCrudHandler {
   private NeoResponse dispatchCrudRequest(SFEntity entity, NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) {
     if (NeoTelemetryService.isWriteMethod(neoContext.getHttpMethod())) {
-      return telemetryService.measureBackendOperation(neoContext,
-          () -> dispatchCrudRequestInternal(entity, neoContext, request, response));
+      long startedAt = System.nanoTime();
+      NeoResponse result = null;
+      try {
+        result = telemetryService.measureBackendOperation(neoContext,
+            () -> dispatchCrudRequestInternal(entity, neoContext, request, response));
+        return result;
+      } finally {
+        // ETP-6557: one business write event per REST write; a thrown write records an error.
+        NeoWriteUsage.recordResponse(neoContext.getSpecName(), neoContext.getEntityName(),
+            NeoWriteUsage.actionForMethod(neoContext.getHttpMethod()), result,
+            neoContext.getRecordId(), startedAt);
+      }
     }
     return dispatchCrudRequestInternal(entity, neoContext, request, response);
   }
