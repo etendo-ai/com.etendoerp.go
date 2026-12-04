@@ -239,6 +239,43 @@ class McpRoutineToolTest {
   }
 
   @Test
+  @DisplayName("the routine profile is unchanged by ETP-6567: no forEach or when, delete and email still refused")
+  void routineProfileUnchanged() throws Exception {
+    JSONObject forEach = handle(exec(step("a", "etendo_create", new JSONObject())
+        .put("forEach", new JSONArray())), scripted());
+    JSONObject when = handle(exec(step("a", "etendo_create", new JSONObject())
+        .put("when", new JSONObject())), scripted());
+    JSONObject email = handle(exec(step("a", "etendo_send_document_email", new JSONObject())),
+        scripted());
+    JSONObject report = handle(exec(step("a", "generate_sales_order_report", new JSONObject())),
+        scripted());
+
+    for (JSONObject refused : List.of(forEach, when, email, report)) {
+      assertTrue(refused.getBoolean("isError"));
+      assertEquals("etendo_routine", bodyOf(refused).getString("tool"));
+    }
+    assertTrue(bodyOf(forEach).getString("detail").contains("unknown key 'forEach'"));
+    assertTrue(bodyOf(when).getString("detail").contains("unknown key 'when'"));
+    assertTrue(bodyOf(email).getString("detail").contains("a routine cannot run"));
+    assertTrue(events.isEmpty());
+  }
+
+  @Test
+  @DisplayName("a [*] or $item written in a routine stays a literal path or text, as before ETP-6567")
+  void routineKeepsStarAndItemLiteral() throws Exception {
+    JSONObject result = handle(exec(
+        step("l", "etendo_list", new JSONObject()),
+        step("u", "etendo_update", new JSONObject().put("x", "$item").put("ids",
+            "$ref:l.data[*].id"))), scripted(
+        McpToolRouter.wrapAsTextContent(new JSONObject().put("data",
+            new JSONArray().put(new JSONObject().put("id", "A")))), created("U")));
+
+    assertTrue(result.getBoolean("isError"));
+    assertEquals(List.of("etendo_list", "commit"), events);
+    assertTrue(bodyOf(result).getJSONObject("stepError").getString("detail").contains("'*'"));
+  }
+
+  @Test
   @DisplayName("more than the maximum number of steps is refused before anything runs")
   void tooManyStepsRefused() throws Exception {
     JSONObject[] steps = new JSONObject[McpRoutineSteps.MAX_STEPS + 1];
