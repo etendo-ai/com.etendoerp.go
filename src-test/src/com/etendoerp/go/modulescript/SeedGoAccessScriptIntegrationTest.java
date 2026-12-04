@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
@@ -280,6 +281,7 @@ public class SeedGoAccessScriptIntegrationTest extends OBBaseTest {
   @SuppressWarnings("unchecked")
   private static List<String> strings(String sql) {
     NativeQuery<?> query = OBDal.getInstance().getSession().createNativeQuery(sql);
-    return (List<String>) query.list();
+    // char(1) columns come back as Character, so stringify every value
+    return ((List<Object>) query.list()).stream().map(String::valueOf).collect(Collectors.toList());
   }
 }
