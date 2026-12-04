@@ -514,11 +514,12 @@ public class BatchJobServiceTest {
   public void aFinishedJobNoLongerCountsAsActiveWhenItsStatusSaysDone() throws Exception {
     fill(ALICE, BatchJobService.MAX_ACTIVE_PER_USER);
     assertEquals(429, submitStatus(ALICE));
-    String[] done = new String[1];
-    store.jobs.keySet().stream().findFirst().ifPresent(k -> done[0] = k);
+    List<String> ids = new ArrayList<>(store.jobs.keySet());
     executor.runAll();
 
-    assertTrue(status(ALICE, done[0]).getBoolean("done"));
+    for (String id : ids) {
+      assertTrue(status(ALICE, id).getBoolean("done"));
+    }
     assertEquals("the same state field feeds both", 0,
         store.countActiveForUser(ALICE.clientId(), ALICE.userId()));
     assertEquals(-1, submitStatus(ALICE));

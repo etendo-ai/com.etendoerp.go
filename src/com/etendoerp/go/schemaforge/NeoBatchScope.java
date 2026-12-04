@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,6 +43,11 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * before the first operation and closes it in a {@code finally}, so nothing here can outlive the
  * request or leak into the next one served by the pooled thread. Outside a batch
  * {@link #current()} is {@code null} and every reader behaves exactly as before.</p>
+ *
+ * <p>One exception, ETP-6540: the rows of an asynchronous job each run their own scope, and a
+ * {@link JobCarry} opened by {@link BatchJobService} lets the <em>committed</em> rows hand their
+ * callout-discard decisions and session-independent memo answers to the next row. The carry dies
+ * with the job ({@link #closeJob}), never with a row.</p>
  *
  * <p>What it holds is generic: the request's options ({@code _onlyReturnIds},
  * {@code _skipRedundantCallouts}), the per-batch callout-discard memory, a lookup memo
@@ -202,7 +208,7 @@ public final class NeoBatchScope {
 
     /** @return the memo answers carried so far, for tests */
     Map<String, Object> memoAnswers() {
-      return java.util.Collections.unmodifiableMap(new HashMap<>(memo));
+      return Collections.unmodifiableMap(new HashMap<>(memo));
     }
   }
 

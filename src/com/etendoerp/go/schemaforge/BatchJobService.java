@@ -73,6 +73,12 @@ import com.etendoerp.go.usageevents.UsageEventTypes;
  * heartbeat every {@value #HEARTBEAT_INTERVAL_SECONDS} s; a QUEUED/RUNNING job whose heartbeat is
  * older than {@value #STALE_SECONDS} s belongs to a dead node and is reported {@code INTERRUPTED}.
  * Which node answers a poll is irrelevant, so a load balancer cannot flip a live job.</p>
+ *
+ * <p><b>Shared batch state (ETP-6540).</b> The rows of one job run on one worker thread, so
+ * {@link #execute} opens a {@link NeoBatchScope.JobCarry} around them: what the committed rows
+ * learned (callout-discard decisions, session-independent lookup answers) seeds the next row, as it
+ * does inside a synchronous batch. A row that fails or rolls back hands nothing on, so rows stay
+ * independent for correctness.</p>
  */
 public final class BatchJobService {
 
@@ -576,14 +582,22 @@ public final class BatchJobService {
       }
     } finally {
       held.remove(jobId);
-      try {
-        NeoBatchScope.closeJob(carry);
-      } finally {
-        if (bound) {
-          // Per job, not only per row: the pool thread is reused for another user's job next.
-          binder.rollback();
-          binder.unbind();
-        }
+      releaseWorker(carry, bound);
+    }
+  }
+
+  /**
+   * Per-job cleanup of the pooled worker thread: the job's shared batch state goes first, then the
+   * session is rolled back and the user unbound. Each step must run even when the one before it
+   * throws, because the thread is reused for another user's job next.
+   */
+  private void releaseWorker(NeoBatchScope.JobCarry carry, boolean bound) {
+    try {
+      NeoBatchScope.closeJob(carry);
+    } finally {
+      if (bound) {
+        binder.rollback();
+        binder.unbind();
       }
     }
   }

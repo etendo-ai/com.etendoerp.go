@@ -28,6 +28,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -545,6 +546,66 @@ public class BatchServiceTest {
         assertEquals("commit blew up", expected.getMessage());
       }
 
+      assertNull(NeoBatchScope.current());
+    }
+  }
+
+  /**
+   * ETP-6540: inside an async job a row that committed hands its carriable memo answers to the next
+   * rows. Removing {@code markCommitted()} from executeBatch, or calling it before the commit,
+   * breaks this test or the next one.
+   */
+  @Test
+  public void aCommittedRowLeavesItsMemoAnswersInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    doAnswer(invocation -> NeoBatchScope.memoize("ns|key|1", () -> "answer")).when(obDal)
+        .commitAndClose();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertTrue(result.getBoolean("committed"));
+      // The answer was learned while committing, i.e. before markCommitted: it is carried only
+      // because the row is marked committed once commitAndClose returned.
+      assertEquals("answer", job.memoAnswers().get("ns|key|1"));
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /** ETP-6540: a row refused and rolled back hands nothing on, even what it had memoized. */
+  @Test
+  public void aRolledBackRowLeavesNothingInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    doAnswer(invocation -> NeoBatchScope.memoize("ns|key|1", () -> "answer")).when(obDal)
+        .rollbackAndClose();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      JSONArray ops = new JSONArray().put(new JSONObject().put("id", "op1"));
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(ops, null, true);
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(job.memoAnswers().isEmpty());
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /** ETP-6540: outside a job nothing is carried and the scope still closes. */
+  @Test
+  public void aCommittedRowOutsideAJobCarriesNothing() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertTrue(result.getBoolean("committed"));
+      assertNull(NeoBatchScope.currentJob());
       assertNull(NeoBatchScope.current());
     }
   }

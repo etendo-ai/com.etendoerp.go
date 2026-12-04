@@ -29,6 +29,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.hibernate.Session;
@@ -54,6 +57,7 @@ public class NeoBatchScopeTest {
     while (NeoBatchScope.current() != null) {
       NeoBatchScope.close(null);
     }
+    NeoBatchScope.closeJob(null);
   }
 
   @Test
@@ -390,7 +394,7 @@ public class NeoBatchScopeTest {
 
   // ── async job carry: the rows of one job share what the committed rows learned ──
 
-  private static final java.util.Set<String> NONE = java.util.Set.of();
+  private static final Set<String> NONE = Set.of();
 
   /** Runs one row of a job: opens a scope, runs {@code body}, closes it. */
   private static void row(boolean commit, Runnable body) {
@@ -509,9 +513,9 @@ public class NeoBatchScopeTest {
     assertTrue(NeoBatchScope.isCarriable("s"));
     assertTrue(NeoBatchScope.isCarriable(Boolean.TRUE));
     assertTrue(NeoBatchScope.isCarriable(3));
-    assertTrue(NeoBatchScope.isCarriable(java.util.concurrent.TimeUnit.SECONDS));
+    assertTrue(NeoBatchScope.isCarriable(TimeUnit.SECONDS));
     assertFalse(NeoBatchScope.isCarriable(new Object()));
-    assertFalse(NeoBatchScope.isCarriable(new java.util.ArrayList<String>()));
+    assertFalse(NeoBatchScope.isCarriable(new ArrayList<String>()));
 
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
@@ -530,7 +534,7 @@ public class NeoBatchScopeTest {
             return new Object();
           });
         });
-        assertEquals(java.util.Set.of("a.Owner|str|1", "a.Owner|nil|1"), job.memoAnswers().keySet());
+        assertEquals(Set.of("a.Owner|str|1", "a.Owner|nil|1"), job.memoAnswers().keySet());
         row(true, () -> {
           NeoBatchScope.memoize("a.Owner|str|1", () -> "other");
           NeoBatchScope.memoize("a.Owner|nil|1", () -> "other");
