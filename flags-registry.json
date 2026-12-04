@@ -873,7 +873,9 @@
       "paths": [
         "src/com/etendoerp/go/mcp/McpBatchSteps.java",
         "src/com/etendoerp/go/mcp/McpStepConditions.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java"
+        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java",
+        "src/com/etendoerp/go/mcp/McpBatchStepsSchema.java",
+        "src/com/etendoerp/go/mcp/McpStepReferences.java"
       ]
     },
     {

@@ -18489,7 +18489,7 @@ first failure rolls back only itself and stops the call. The failure answer is `
 error, detail, failedAt:{id,index,tool,item?}, stepError, completed, pending, hint}`; when the failing step is a
 `forEach`, `completed` also lists it with `partial:true`, the iterations already committed and their
 `recordIds`, and `failedAt.item` is the index of the failing item. Use `operations` with `async:false` when pure
-creates must be all-or-nothing. Every answer and every log line of a call carry a generated `pipelineId`.
+creates must be all-or-nothing. The answer and the engine's summary and stop log lines of a call carry a generated `pipelineId`.
 
 Example — an order with three lines, completed (two calls: the plan, then the run):
 

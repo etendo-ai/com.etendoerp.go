@@ -18,6 +18,7 @@ package com.etendoerp.go.mcp;
 
 import java.math.BigDecimal;
 import java.util.Iterator;
+import java.util.Locale;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -99,7 +100,7 @@ final class McpStepConditions {
         return compare(actual, range.opt(0)) >= 0 && compare(actual, range.opt(1)) <= 0;
       }
       case McpBusinessFilters.OP_CONTAINS:
-        return text(actual).toLowerCase().contains(text(operand).toLowerCase());
+        return text(actual).toLowerCase(Locale.ROOT).contains(text(operand).toLowerCase(Locale.ROOT));
       case McpBusinessFilters.OP_IN: {
         JSONArray values = (JSONArray) operand;
         for (int i = 0; i < values.length(); i++) {

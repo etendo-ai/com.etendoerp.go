@@ -3204,6 +3204,23 @@ class McpToolRouterRouteTest {
     }
 
     @Test
+    @DisplayName("with the flag on a call with neither 'steps' nor 'operations' is refused")
+    void callWithoutStepsNorOperationsRefused() throws Exception {
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class);
+          MockedStatic<com.etendoerp.go.schemaforge.BatchService> batchMock =
+              mockStatic(com.etendoerp.go.schemaforge.BatchService.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+
+        JSONObject result = router.route("etendo_batch", new JSONObject().put("async", false),
+            WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        assertTrue(result.toString().contains("operations"), result.toString());
+        batchMock.verifyNoInteractions();
+      }
+    }
+
+    @Test
     @DisplayName("with the flag on a call with 'operations' still reaches the operations form")
     void operationsStillReachBatchService() throws Exception {
       JSONObject op = new JSONObject().put("id", "op1").put("spec", SPEC_NAME)

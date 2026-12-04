@@ -918,7 +918,7 @@ final class McpRoutineSteps {
       body.put(McpConstants.KEY_HINT, profile == ROUTINE
           ? "Correct what 'detail' names. {mode:'help'} shows the format of a routine with "
               + "complete examples."
-          : "Correct what 'detail' names; nothing was run.");
+          : "Correct what 'detail' names.");
     } catch (JSONException e) {
       throw new McpToolException("Error building a refusal", e);
     }
