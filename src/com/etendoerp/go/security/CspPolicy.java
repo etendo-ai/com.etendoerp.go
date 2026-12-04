@@ -43,11 +43,17 @@ public final class CspPolicy {
   public static final String REPORTING_GROUP = "csp-endpoint";
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
+  /**
+   * HubSpot tracking pixel, loaded by marketing's GTM container (app-shell
+   * {@code lib/marketing/gtm.js}, ETP-6363). The only third-party image origin, exact, never a
+   * wildcard.
+   */
+  public static final String HUBSPOT_TRACKING_ORIGIN = "https://track.hubspot.com";
 
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
       "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
-      "img-src 'self' blob: data:", "frame-src 'self' blob:");
+      "img-src 'self' blob: data: " + HUBSPOT_TRACKING_ORIGIN, "frame-src 'self' blob:");
 
   private static final Pattern HTTPS_ORIGIN = Pattern.compile(
       "https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\\d{1,5})?");

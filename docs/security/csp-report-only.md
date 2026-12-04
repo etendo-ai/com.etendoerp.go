@@ -7,7 +7,8 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 ## Policy
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
-  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; frame-src 'self' blob:;
+  form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data: https://track.hubspot.com;
+  frame-src 'self' blob:;
   connect-src 'self' <AWS RUM> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
@@ -39,8 +40,13 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | SSO (Google) | identity verified server-side; no script/frame entry allowed | `INVENTORY_SSO` (Google sign-in hosts) |
 | Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
+| Marketing: GTM → HubSpot tracking pixel (`track.hubspot.com/__ptq.gif`) | `img-src` entry (hardcoded, exact origin only, ETP-6580) | allowed (no report expected) |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |
 | Anything else | triage during soak | `UNEXPECTED` |
+
+The other hosts of the GTM container (`www.googletagmanager.com` script, HubSpot and Google Analytics
+scripts and `connect-src` endpoints) are not enumerated yet: inventory them in the report-only soak
+before enforcement (ETP-4574). Marketing can change the container without a code review.
 
 Not covered here: attaching the headers at the edge (ETP-4573) and the staging Playwright soak
 (login, SSO, OCR, attachments, telemetry), which needs a deployed staging with the header applied.
