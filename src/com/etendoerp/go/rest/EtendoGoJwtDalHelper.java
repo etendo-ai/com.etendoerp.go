@@ -49,6 +49,7 @@ import com.etendoerp.go.payment.EnvironmentPlanCache;
 import com.etendoerp.go.payment.SubscriptionService;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.payment.TenantPlanService;
+import com.etendoerp.go.portal.PortalLogoReference;
 import com.etendoerp.go.terms.TermsAndConditionsService;
 import com.etendoerp.go.usage.quota.EnvironmentQuotaReport;
 import com.etendoerp.go.usage.quota.QuotaEvaluator;
@@ -84,6 +85,7 @@ final class EtendoGoJwtDalHelper {
   private static final String FIELD_CLIENT_NAME = "clientName";
   private static final String FIELD_ORG_ID = "orgId";
   private static final String FIELD_ORG_NAME = "orgName";
+  private static final String FIELD_LOGO_URL = "logoUrl";
   private static final String FIELD_ADMIN_USER_ID = "adminUserId";
   private static final String FIELD_ADMIN_USER = "adminUser";
   private static final String FIELD_ADMIN_USER_NAME = "adminUserName";
@@ -797,6 +799,17 @@ final class EtendoGoJwtDalHelper {
     }
   }
 
+  /** The company logo path, or JSON null: a logo must never fail the environment list. */
+  private static Object safeLogoPath(String clientId, String orgId) {
+    try {
+      return PortalLogoReference.findPath(clientId, orgId).<Object>map(path -> path)
+          .orElse(JSONObject.NULL);
+    } catch (RuntimeException e) {
+      log.warn("Could not resolve the company logo of client {}; reporting none", clientId, e);
+      return JSONObject.NULL;
+    }
+  }
+
   /** Built on first use, so loading this class wires no quota service. */
   private static final class QuotaEvaluatorHolder {
     private static final QuotaEvaluator INSTANCE = QuotaEvaluator.forReports();
@@ -846,7 +859,8 @@ final class EtendoGoJwtDalHelper {
    * @param environmentUser the tenant's admin user linked to the account
    * @param planCache the per-request plan cache, never null
    * @param quotaReport the per-request quota report (ETP-5051 §4b), never null
-   * @return the environment object
+   * @return the environment object. {@code logoUrl} (ETP-6610, additive) is the company logo as a
+   *     path relative to the Etendo context, meant for the SPA, or JSON null when there is none
    * @throws JSONException when the object cannot be built
    */
   static JSONObject buildEnvironmentJson(Client client, Organization organization,
@@ -857,6 +871,8 @@ final class EtendoGoJwtDalHelper {
     env.put(FIELD_CLIENT_NAME, client.getName());
     env.put(FIELD_ORG_ID, organization != null ? organization.getId() : JSONObject.NULL);
     env.put(FIELD_ORG_NAME, organization != null ? organization.getName() : JSONObject.NULL);
+    env.put(FIELD_LOGO_URL,
+        safeLogoPath(client.getId(), organization != null ? organization.getId() : null));
     env.put(FIELD_ADMIN_USER_ID, environmentUser.getId());
     env.put(FIELD_ADMIN_USER, environmentUser.getUsername());
     env.put(FIELD_ADMIN_USER_NAME, environmentUser.getName());

@@ -67,6 +67,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.etendoerp.go.payment.EnvironmentPlanCache;
+import com.etendoerp.go.portal.PortalLogoReference;
 import com.etendoerp.go.payment.TenantEnvironmentLifecycleService;
 import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.schemaforge.data.Account;
@@ -844,9 +845,14 @@ class EtendoGoJwtDalHelperTest {
     // the same JVM (OBBaseTest.initializeDisabledTestCases -> Paths.get(null)).
     private MockedStatic<com.etendoerp.go.common.ConfigPropertyReader> configMock;
     private MockedStatic<org.openbravo.base.session.OBPropertiesProvider> propertiesMock;
+    // ETP-6610: the logo path is resolved from the AD image; default to "no logo".
+    private MockedStatic<PortalLogoReference> logoMock;
 
     @BeforeEach
     void isolateOwnerLookup() {
+      logoMock = mockStatic(PortalLogoReference.class);
+      logoMock.when(() -> PortalLogoReference.findPath(any(), any()))
+          .thenReturn(java.util.Optional.empty());
       ownerSupportMock = mockStatic(OwnerSupport.class);
       // buildEnvironmentJson reaches TenantEnvironmentLifecycleService.resolve/evaluateAccess,
       // which read runtime configuration (GoRuntimeProperties -> OBPropertiesProvider). The FIRST
@@ -873,12 +879,68 @@ class EtendoGoJwtDalHelperTest {
       obContextMock.close();
       configMock.close();
       propertiesMock.close();
+      logoMock.close();
     }
 
     @Mock private Client client;
     @Mock private Organization organization;
     @Mock private User environmentUser;
     @Mock private OBQuery<Preference> preferenceQuery;
+
+    private void givenEnvironmentIdentity() {
+      when(client.getId()).thenReturn("C-1");
+      when(client.getName()).thenReturn("Test Client");
+      when(environmentUser.getId()).thenReturn("U-1");
+      when(environmentUser.getUsername()).thenReturn("admin@test.com");
+      when(environmentUser.getName()).thenReturn("Admin User");
+    }
+
+    @Test
+    @DisplayName("logoUrl is the same-origin logo path of the client and organization")
+    void logoUrlCarriesTheLogoPath() throws Exception {
+      givenEnvironmentIdentity();
+      when(organization.getId()).thenReturn("O-1");
+      logoMock.when(() -> PortalLogoReference.findPath("C-1", "O-1"))
+          .thenReturn(java.util.Optional.of("/sws/portal/public-logo/abc.def"));
+      logoMock.when(() -> PortalLogoReference.findPath("C-1", null))
+          .thenReturn(java.util.Optional.of("/sws/portal/public-logo/noorg.sig"));
+
+      JSONObject withOrg = EtendoGoJwtDalHelper.buildEnvironmentJson(client, organization,
+          environmentUser, EnvironmentPlanCache.empty());
+      JSONObject withoutOrg = EtendoGoJwtDalHelper.buildEnvironmentJson(client, null,
+          environmentUser, EnvironmentPlanCache.empty());
+
+      assertEquals("/sws/portal/public-logo/abc.def", withOrg.getString("logoUrl"));
+      assertEquals("/sws/portal/public-logo/noorg.sig", withoutOrg.getString("logoUrl"));
+    }
+
+    @Test
+    @DisplayName("logoUrl is JSON null when the company has no servable logo")
+    void logoUrlIsNullWithoutLogo() throws Exception {
+      givenEnvironmentIdentity();
+
+      JSONObject result = EtendoGoJwtDalHelper.buildEnvironmentJson(client, null, environmentUser,
+          EnvironmentPlanCache.empty());
+
+      assertTrue(result.has("logoUrl"));
+      assertTrue(result.isNull("logoUrl"));
+    }
+
+    @Test
+    @DisplayName("a failing logo lookup never fails the environment: logoUrl is null")
+    void logoFailureDoesNotBreakTheEnvironment() throws Exception {
+      givenEnvironmentIdentity();
+      logoMock.when(() -> PortalLogoReference.findPath(any(), any()))
+          .thenThrow(new IllegalStateException("boom"));
+
+      JSONObject result = EtendoGoJwtDalHelper.buildEnvironmentJson(client, null, environmentUser,
+          EnvironmentPlanCache.empty());
+
+      assertTrue(result.isNull("logoUrl"));
+      assertEquals("C-1", result.getString("clientId"));
+      assertEquals("Test Client", result.getString("clientName"));
+      assertTrue(result.has("plan"));
+    }
 
     @Test
     @DisplayName("builds JSON with all fields when org is non-null")
@@ -927,7 +989,7 @@ class EtendoGoJwtDalHelperTest {
     }
 
     @Test
-    @DisplayName("all fifteen fields are populated")
+    @DisplayName("all sixteen fields are populated")
     void allTwelveFieldsPopulated() throws Exception {
       when(client.getId()).thenReturn("C-2");
       when(client.getName()).thenReturn("Client Two");
@@ -942,9 +1004,10 @@ class EtendoGoJwtDalHelperTest {
 
       // Seven original fields, the plan badge (ETP-4686), the plan key (ETP-5046), the
       // relationship marker, the ownership flag (ETP-5743), the demo-association flag
-      // (ETP-5548), accessEnforced, quotas and renewalAt (ETP-5051). Lifecycle fields are
+      // (ETP-5548), accessEnforced, quotas and renewalAt (ETP-5051), and logoUrl (ETP-6610).
+      // Lifecycle fields are
       // conditional and absent here.
-      assertEquals(15, result.length());
+      assertEquals(16, result.length());
       // No subscription, so nothing renews: present, and JSON null.
       assertTrue(result.isNull("renewalAt"), result.toString());
       // The four-argument form evaluates no quota: quotas is always present, and empty.
