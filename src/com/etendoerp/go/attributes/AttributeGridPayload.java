@@ -38,9 +38,11 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
- * Adds definitions and attribute values to a paginated NEO list response for the AD table in its context.
+ * Adds definitions and attribute values to a paginated NEO list response for the window (spec) in its context.
+ * Only the header list of a window that accepts custom fields gets a grid ({@link CustomFieldTargets}).
  */
 public final class AttributeGridPayload {
 
@@ -94,7 +96,11 @@ public final class AttributeGridPayload {
         }
       }
 
-      List<ETGOAttrDef> definitions = definitions(targetTable, clients, orgs);
+      if (!CustomFieldTargets.isHeaderRequest(context)) {
+        return CustomFieldTargets.windowNotAllowed(400);
+      }
+      SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
+      List<ETGOAttrDef> definitions = definitions(targetSpec, clients, orgs);
       List<String> definitionIds = definitions.stream().map(ETGOAttrDef::getId)
           .collect(Collectors.toList());
       Set<String> readableIds = AttributeTargetResolver.readableRecordIds(targetTable, recordIds, clients, orgs);
@@ -106,6 +112,7 @@ public final class AttributeGridPayload {
       attachValues(rows, recordIds, definitionIds, clients, orgs);
 
       JSONObject grid = new JSONObject();
+      grid.put("spec", targetSpec.getName());
       grid.put("tableId", targetTable.getId());
       grid.put("tableName", targetTable.getDBTableName());
       grid.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
@@ -118,20 +125,21 @@ public final class AttributeGridPayload {
     }
   }
 
-  private static List<ETGOAttrDef> definitions(Table targetTable, List<String> clients, List<String> orgs) {
-    if (clients.isEmpty() || orgs.isEmpty()) {
+  /** The active definitions of the request's window (spec), never of another window on the same table. */
+  private static List<ETGOAttrDef> definitions(SFSpec targetSpec, List<String> clients, List<String> orgs) {
+    if (targetSpec == null || clients.isEmpty() || orgs.isEmpty()) {
       return List.of();
     }
     Query<ETGOAttrDef> query = OBDal.getInstance().getSession().createQuery(
-        "select d from ETGO_AttrDef d where d.active = true and d.client.id in (:clients)"
-            + " and d.organization.id in (:orgs) order by d.sequenceNumber, d.name, d.id",
+        "select d from ETGO_AttrDef d where d.active = true and d." + ETGOAttrDef.PROPERTY_SPEC + ".id = :spec"
+            + " and d.client.id in (:clients) and d.organization.id in (:orgs)"
+            + " order by d.sequenceNumber, d.name, d.id",
         ETGOAttrDef.class);
+    query.setParameter("spec", targetSpec.getId());
     query.setParameterList("clients", clients);
     query.setParameterList("orgs", orgs);
     query.setHibernateFlushMode(FlushMode.MANUAL);
     return query.list().stream()
-        .filter(definition -> definition.getTable() != null && targetTable != null
-            && targetTable.getId().equals(definition.getTable().getId()))
         .filter(definition -> ConfigurableAttributeRules.isSupportedType(definition.getDataType()))
         .collect(Collectors.toList());
   }

@@ -57,18 +57,25 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="ETGO_SF_SPEC_ID" primaryKey="false" required="true" type="VARCHAR" size="32" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="AD_CLIENT" name="ETGO_ATTR_DEF_CLIENT_FK">
         <reference local="AD_CLIENT_ID" foreign="AD_CLIENT_ID"/>
       </foreign-key>
       <foreign-key foreignTable="AD_ORG" name="ETGO_ATTR_DEF_ORG_FK">
         <reference local="AD_ORG_ID" foreign="AD_ORG_ID"/>
       </foreign-key>
+      <foreign-key foreignTable="ETGO_SF_SPEC" name="ETGO_ATTR_DEF_SPEC_FK">
+        <reference local="ETGO_SF_SPEC_ID" foreign="ETGO_SF_SPEC_ID"/>
+      </foreign-key>
       <foreign-key foreignTable="AD_TABLE" name="ETGO_ATTR_DEF_TABLE_FK">
         <reference local="AD_TABLE_ID" foreign="AD_TABLE_ID"/>
       </foreign-key>
       <unique name="ETGO_ATTR_DEF_UQ">
         <unique-column name="AD_CLIENT_ID"/>
-        <unique-column name="AD_TABLE_ID"/>
+        <unique-column name="ETGO_SF_SPEC_ID"/>
         <unique-column name="VALUE"/>
       </unique>
       <check name="ETGO_ATTR_DEF_ACT_CHK"><![CDATA[ISACTIVE IN ('Y', 'N')]]></check>

@@ -34,7 +34,6 @@ import org.openbravo.base.provider.OBProvider;
 import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
-import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 import org.openbravo.base.weld.test.WeldBaseTest;
@@ -200,11 +199,11 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   }
 
   @Test
-  public void aDefinitionCanTargetBusinessPartner() {
+  public void aDefinitionOfContactsDerivesTheBusinessPartnerTable() {
     ETGOAttrDef def = OBProvider.getInstance().get(ETGOAttrDef.class);
     def.setSearchKey(MARK + "_BPARTNER_" + UUID.randomUUID().toString().substring(0, 6));
     def.setName(def.getSearchKey());
-    def.setTable(OBDal.getInstance().get(Table.class, "291")); // C_BPartner
+    def.setSpec(CustomFieldTargets.spec("contacts")); // the table is derived, never set
     def.setDataType("T");
     def.setMandatory(false);
     OBDal.getInstance().save(def);
@@ -292,7 +291,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     ETGOAttrDef d = OBProvider.getInstance().get(ETGOAttrDef.class);
     d.setSearchKey(MARK + "_" + code + "_" + UUID.randomUUID().toString().substring(0, 6));
     d.setName(d.getSearchKey());
-    d.setTable(OBDal.getInstance().get(Table.class, "208"));
+    d.setSpec(CustomFieldTargets.spec("product"));
     d.setDataType(type);
     d.setMandatory(false);
     OBDal.getInstance().save(d);

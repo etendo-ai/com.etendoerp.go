@@ -18,21 +18,20 @@
 package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.List;
-import java.util.LinkedHashMap;
-import java.util.Map;
 
 import org.apache.commons.lang3.StringUtils;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
-import org.hibernate.criterion.Order;
-import org.hibernate.criterion.Restrictions;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
+import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 import org.openbravo.base.model.Entity;
 
 import com.etendoerp.go.schemaforge.NeoContext;
@@ -42,24 +41,49 @@ import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
- * Lets the client learn at runtime which attributes apply to a target table (ETP-5977): every active
- * definition of the table applies to every record of it ({@code ?attrTable=}), and
- * {@code ?attributeTargets=true} lists the tables that can carry attributes.
+ * Lets the client learn at runtime which custom fields apply to a window (ETP-5977, ETP-6587): a definition belongs
+ * to the window (NEO spec) it was created in, and applies to every record of that window ({@code ?attrSpec=}).
+ * {@code ?attributeTargets=true} lists the windows that accept custom fields ({@link CustomFieldTargets}), one row
+ * per window, so a table shared by several windows ({@code C_Order}) appears once per window.
  */
 @NeoExtension(spec = "attribute-definition", entity = "attributeDefinition")
 public class AttributeDefinitionReadHandler implements NeoHandler {
 
-  static final String TABLE_PARAM = "attrTable";
+  static final String SPEC_PARAM = "attrSpec";
   static final String TARGETS_PARAM = "attributeTargets";
+  /** API name of the definition's window ({@code ETGO_SF_Spec_ID}). */
+  static final String SPEC_FIELD = "spec";
 
   /**
    * Gate of the {@code custom-fields} flag for {@code attributeDefinition}: every surface and channel
    * of the entity, including {@code ?attributeTargets=true}, answers 403 {@code feature_disabled}
-   * while it is off.
+   * while it is off. With the flag on, a write naming a window that does not accept custom fields is
+   * refused with 422 {@code custom_fields_window_not_allowed} (the definition event handler enforces
+   * the same rule as a backstop for every write path), and {@code ?attrSpec=} naming such a window
+   * with 400.
    */
   @Override
   public NeoResponse handle(NeoContext context) {
-    return CustomFieldsFlag.refusalIfDisabled();
+    NeoResponse disabled = CustomFieldsFlag.refusalIfDisabled();
+    if (disabled != null) {
+      return disabled;
+    }
+    if (context == null) {
+      return null;
+    }
+    String attrSpec = context.getQueryParams() == null ? null : context.getQueryParams().get(SPEC_PARAM);
+    if (StringUtils.isNotBlank(attrSpec) && !CustomFieldTargets.isAllowed(attrSpec)) {
+      return CustomFieldTargets.windowNotAllowed(400);
+    }
+    if (context.getRequestBody() == null || "GET".equals(context.getHttpMethod())
+        || !context.getRequestBody().has(SPEC_FIELD)) {
+      return null;
+    }
+    Object value = context.getRequestBody().opt(SPEC_FIELD);
+    String specId = value instanceof JSONObject ? ((JSONObject) value).optString("id", null)
+        : value == null || JSONObject.NULL.equals(value) ? null : String.valueOf(value);
+    SFSpec spec = StringUtils.isBlank(specId) ? null : OBDal.getInstance().get(SFSpec.class, specId);
+    return CustomFieldTargets.isAllowed(spec) ? null : CustomFieldTargets.windowNotAllowed(422);
   }
 
   @Override
@@ -71,45 +95,31 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
       return null;
     }
     try {
-      Map<String, SFEntity> targets = new LinkedHashMap<>();
-      var candidates = OBDal.getInstance().createCriteria(SFEntity.class);
-      candidates.add(Restrictions.eq(SFEntity.PROPERTY_ISACTIVE, true));
-      candidates.add(Restrictions.eq(SFEntity.PROPERTY_ISINCLUDED, true));
-      candidates.add(Restrictions.eq(SFEntity.PROPERTY_GET, true));
-      candidates.addOrder(Order.asc("name"));
-      for (SFEntity candidate : candidates.list()) {
-        if (candidate.getADTab() == null || candidate.getADTab().getTable() == null
-            || candidate.getETGOSFSpec() == null || candidate.getETGOSFSpec().getADWindow() == null
-            || StringUtils.isBlank(candidate.getName())
-            || StringUtils.isBlank(candidate.getETGOSFSpec().getName())
-            || !NeoAccessHelper.hasWindowAccess(candidate.getETGOSFSpec().getADWindow().getId(), "GET")) {
+      JSONArray rows = new JSONArray();
+      for (String specName : CustomFieldTargets.allowedSpecs()) {
+        SFSpec spec = CustomFieldTargets.spec(specName);
+        SFEntity header = CustomFieldTargets.header(spec);
+        if (header == null || spec.getADWindow() == null
+            || !NeoAccessHelper.hasWindowAccess(spec.getADWindow().getId(), "GET")) {
           continue;
         }
-        Table table = candidate.getADTab().getTable();
+        Table table = header.getADTab().getTable();
+        Entity dalEntity;
         try {
-          AttributeTargetResolver.entity(table);
+          dalEntity = AttributeTargetResolver.entity(table);
         } catch (RuntimeException unsupported) {
           continue;
         }
-        targets.putIfAbsent(table.getId(), candidate);
-      }
-      JSONArray rows = new JSONArray();
-      for (Map.Entry<String, SFEntity> target : targets.entrySet()) {
-        SFEntity entity = target.getValue();
-        Table table = entity.getADTab().getTable();
-        Entity dalEntity = AttributeTargetResolver.entity(table);
         String tableName = StringUtils.firstNonBlank(table.getDBTableName(), dalEntity.getTableName(),
             dalEntity.getName(), table.getId());
-        String label = StringUtils.firstNonBlank(table.getName(), dalEntity.getName(), tableName);
-        String specName = entity.getETGOSFSpec().getName();
-        String entityName = StringUtils.firstNonBlank(entity.getName(), dalEntity.getName());
         JSONObject row = new JSONObject();
+        row.put("spec", specName);
+        row.put("specId", spec.getId());
+        row.put("entity", header.getName());
         row.put("tableId", table.getId());
         row.put("tableName", tableName);
-        row.put("label", label);
-        row.put("spec", specName);
-        row.put("entity", entityName);
-        row.put("url", "/sws/neo/" + specName + "/" + entityName);
+        row.put("label", StringUtils.firstNonBlank(spec.getADWindow().getIdentifier(), specName));
+        row.put("url", "/sws/neo/" + specName + "/" + header.getName());
         row.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
             .findIdentifierProperty(dalEntity));
         rows.put(row);
@@ -126,14 +136,14 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
   }
 
   /**
-   * Restricts the definition list to the active definitions of {@code ?attrTable=}. While the
+   * Restricts the definition list to the active definitions of the window {@code ?attrSpec=<spec name>}. While the
    * {@code custom-fields} flag is off it matches no row ({@link CustomFieldsFlag#readPredicatesIfDisabled}),
    * which closes the {@code ?_distinct=} fetch the pre-hook does not reach.
    *
-   * <p>The table id is spliced as a literal: {@link NeoHandler#readPredicates} has no bind-parameter
+   * <p>The spec id is spliced as a literal: {@link NeoHandler#readPredicates} has no bind-parameter
    * mechanism (each predicate is HQL text ANDed verbatim into core's where clause). It is safe because the
-   * request value is first checked against the AD id alphabet and then replaced by the id of the
-   * {@link Table} the DAL actually loaded, which must resolve to a supported target entity.</p>
+   * request value must name an allowed window and is then replaced by the id of the {@link SFSpec} the DAL
+   * actually loaded.</p>
    */
   @Override
   public List<String> readPredicates(NeoContext context) {
@@ -141,16 +151,15 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     if (!disabled.isEmpty()) {
       return disabled;
     }
-    String tableId = context.getQueryParams() == null ? null : context.getQueryParams().get(TABLE_PARAM);
-    if (StringUtils.isBlank(tableId)) {
+    String specName = context.getQueryParams() == null ? null : context.getQueryParams().get(SPEC_PARAM);
+    if (StringUtils.isBlank(specName)) {
       return List.of();
     }
-    if (!tableId.matches("[A-Za-z0-9_-]{1,32}")) {
-      throw new IllegalArgumentException(TABLE_PARAM + " is not a valid AD table id");
+    SFSpec spec = CustomFieldTargets.isAllowed(specName) ? CustomFieldTargets.spec(specName) : null;
+    if (spec == null) {
+      throw new IllegalArgumentException(SPEC_PARAM + " is not a window that accepts custom fields");
     }
-    Table targetTable = OBDal.getInstance().get(Table.class, tableId);
-    AttributeTargetResolver.entity(targetTable);
-    String tableIdLiteral = targetTable.getId().replace("'", "''");
-    return List.of("e.active = true and e.table.id = '" + tableIdLiteral + "'");
+    String specIdLiteral = spec.getId().replace("'", "''");
+    return List.of("e.active = true and e." + ETGOAttrDef.PROPERTY_SPEC + ".id = '" + specIdLiteral + "'");
   }
 }

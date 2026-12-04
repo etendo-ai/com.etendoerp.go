@@ -31,7 +31,9 @@ import org.openbravo.model.ad.datamodel.Table;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoListPage;
+import com.etendoerp.go.schemaforge.NeoReadPredicates;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
  * Filter and sort a NEO entity list by an attribute value (ETP-5977, H9): the DAL side. Parsing is
@@ -56,11 +58,17 @@ public final class AttributeListQuery {
     if (!AttributeListRequest.applies(q)) {
       return null;
     }
+    if (!CustomFieldTargets.isHeaderRequest(context)) {
+      throw new IllegalArgumentException("Custom fields are not available for this window");
+    }
     Table targetTable = context.getAdTab() == null ? null : context.getAdTab().getTable();
     Entity targetEntity = AttributeTargetResolver.entity(targetTable);
-    AttributeListRequest request = AttributeListRequest.parse(q, id -> definition(id, targetTable));
+    SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
+    AttributeListRequest request = AttributeListRequest.parse(q, id -> definition(id, targetSpec));
     OBContext obContext = OBContext.getOBContext();
-    AttributeListHql hql = AttributeListHql.build(request, targetEntity.getName(), readPredicate,
+    // The page must hold only this window's rows: its header-tab filter joins the entity's own predicate.
+    String windowPredicate = NeoReadPredicates.and(CustomFieldTargets.windowFilter(context.getAdTab()), readPredicate);
+    AttributeListHql hql = AttributeListHql.build(request, targetEntity.getName(), windowPredicate,
         Arrays.asList(obContext.getReadableClients()), Arrays.asList(obContext.getReadableOrganizations()));
 
     int start = parseInt(q.get("_startRow"), 0);
@@ -86,11 +94,12 @@ public final class AttributeListQuery {
     return new NeoListPage(page, total);
   }
 
-  /** The definition must be active, target the current AD table and belong to a readable client. */
-  private static AttributeListRequest.Definition definition(String id, Table targetTable) {
+  /** The definition must be active, belong to the request's window (spec) and to a readable client. */
+  private static AttributeListRequest.Definition definition(String id, SFSpec targetSpec) {
     ETGOAttrDef def = OBDal.getInstance().get(ETGOAttrDef.class, id);
     boolean usable = def != null && def.isActive()
-        && def.getTable() != null && targetTable != null && def.getTable().getId().equals(targetTable.getId())
+        && def.getSpec() != null && targetSpec != null
+        && def.getSpec().getId().equals(targetSpec.getId())
         && Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(def.getClient().getId());
     if (!usable) {
       throw new IllegalArgumentException("The attribute definition is not an active definition of this client");

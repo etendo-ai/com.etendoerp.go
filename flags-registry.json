@@ -1120,7 +1120,9 @@
       "symbols": [
         "FLAG_CUSTOM_FIELDS",
         "CustomFieldsFlag",
-        "ETGO_CustomFieldsDisabled"
+        "ETGO_CustomFieldsDisabled",
+        "ETGO_CustomFieldsWindowNotAllowed",
+        "ETGO_CustomFieldsRecordOutsideWindow"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1133,6 +1135,7 @@
         "src/com/etendoerp/go/attributes/AttributeTenantWriteGuard.java",
         "src/com/etendoerp/go/attributes/AttributeValueEventHandler.java",
         "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
+        "src/com/etendoerp/go/attributes/CustomFieldTargets.java",
         "src/com/etendoerp/go/attributes/CustomFieldsFlag.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",

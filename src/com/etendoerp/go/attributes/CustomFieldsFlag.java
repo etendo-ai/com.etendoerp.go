@@ -127,14 +127,20 @@ public final class CustomFieldsFlag {
    * when the request carries one of {@link #LIST_PARAMETERS}.
    *
    * @param context the NEO request; {@code null} or a request without query parameters is untouched
+   * <p>With the flag on, the parameters are accepted only on the header list of a window that
+   * accepts custom fields ({@link CustomFieldTargets#refusalUnlessHeaderRequest}); anywhere else they
+   * are refused rather than ignored.</p>
+   *
    * @return {@link #featureDisabled()} when the request carries an attribute list parameter and the
-   *     flag is off, otherwise {@code null}
+   *     flag is off, the window refusal when the list is not an allowed window's header, otherwise
+   *     {@code null}
    */
   public static NeoResponse refusalForListParameters(NeoContext context) {
     if (context == null || !carriesListParameter(context.getQueryParams())) {
       return null;
     }
-    return refusalIfDisabled();
+    NeoResponse disabled = refusalIfDisabled();
+    return disabled != null ? disabled : CustomFieldTargets.refusalUnlessHeaderRequest(context);
   }
 
   /**

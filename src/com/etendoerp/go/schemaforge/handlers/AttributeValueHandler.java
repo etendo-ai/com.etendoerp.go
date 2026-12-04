@@ -19,6 +19,9 @@ package com.etendoerp.go.schemaforge.handlers;
 
 import java.util.List;
 
+import org.codehaus.jettison.json.JSONObject;
+
+import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoExtension;
@@ -37,9 +40,27 @@ import com.etendoerp.go.schemaforge.NeoResponse;
 @NeoExtension(spec = "attribute-definition", entity = "attributeValue")
 public class AttributeValueHandler implements NeoHandler {
 
+  /**
+   * Off: 403 {@code feature_disabled}. On: a create or update naming a record outside the definition's window
+   * answers 422 {@code custom_field_record_outside_window} ({@link CustomFieldTargets#refusalIfRecordOutsideWindow}).
+   */
   @Override
   public NeoResponse handle(NeoContext context) {
-    return CustomFieldsFlag.refusalIfDisabled();
+    NeoResponse disabled = CustomFieldsFlag.refusalIfDisabled();
+    if (disabled != null || context == null || context.getRequestBody() == null
+        || "GET".equals(context.getHttpMethod()) || "DELETE".equals(context.getHttpMethod())) {
+      return disabled;
+    }
+    JSONObject body = context.getRequestBody();
+    return CustomFieldTargets.refusalIfRecordOutsideWindow(idOf(body.opt("attributeDefinition")),
+        idOf(body.opt("recordId")));
+  }
+
+  private static String idOf(Object value) {
+    if (value instanceof JSONObject) {
+      return ((JSONObject) value).optString("id", null);
+    }
+    return value == null || JSONObject.NULL.equals(value) ? null : String.valueOf(value);
   }
 
   /**

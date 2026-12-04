@@ -854,7 +854,7 @@ enabled. Default and every failure = `false`. The `ETGO_ATTR_*` tables, their AD
 catalog-only key in `neo_hints_{en,es}.properties`):
 - every request on the `attribute-definition` spec, on every surface and channel (REST single and
   batch, MCP): reads, creates, updates and deletes of `attributeDefinition` (including
-  `?attributeTargets=true` and `?attrTable=`), `attributeValue` and `enumOption`;
+  `?attributeTargets=true` and `?attrSpec=`), `attributeValue` and `enumOption`;
 - any NEO CRUD request of **any** spec that carries one of the attribute list parameters `attrGrid`,
   `attrFilters`, `attrFilterDef`, `attrFilterMin`, `attrFilterMax`, `attrFilterPrefix`,
   `attrFilterEq`, `attrSortDef` or `attrSortDir`. Presence is enough, whatever the value: the

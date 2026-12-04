@@ -38,10 +38,12 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
- * Definition-side rules of ETP-5977: a definition targets a supported DAL table with a supported type, its type and
- * target cannot change once values exist. A definition applies to every record of its target table.
+ * Definition-side rules of ETP-5977/ETP-6587: a definition belongs to a window (NEO spec) that accepts custom
+ * fields ({@link CustomFieldTargets}); its AD table is derived from that window's header and never taken from the
+ * request. Its type and window cannot change once values exist. It applies to every record of its window.
  */
 public class AttributeDefinitionEventHandler extends EntityPersistenceEventObserver {
 
@@ -112,19 +114,26 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
       return;
     }
     Entity entity = event.getTargetInstance().getEntity();
-    Table table = (Table) event.getCurrentState(entity.getProperty(ETGOAttrDef.PROPERTY_TABLE));
-    String type = (String) event.getCurrentState(entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE));
+    Property specProp = entity.getProperty(ETGOAttrDef.PROPERTY_SPEC);
+    Property tableProp = entity.getProperty(ETGOAttrDef.PROPERTY_TABLE);
+    SFSpec spec = (SFSpec) event.getCurrentState(specProp);
+    if (!CustomFieldTargets.isAllowed(spec)) {
+      throw new OBException("Custom fields are not available for this window");
+    }
+    // The table is derived from the window, never taken from the request.
+    Table table = CustomFieldTargets.table(spec);
     AttributeTargetResolver.entity(table);
+    event.setCurrentState(tableProp, table);
+    String type = (String) event.getCurrentState(entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE));
     fail(ConfigurableAttributeRules.checkDefinitionType(type));
     if (update) {
       EntityUpdateEvent u = (EntityUpdateEvent) event;
       Property typeProp = entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE);
-      Property tableProp = entity.getProperty(ETGOAttrDef.PROPERTY_TABLE);
       boolean typeChanged = !type.equals(u.getPreviousState(typeProp));
-      Object previousTable = u.getPreviousState(tableProp);
-      boolean tableChanged = previousTable != null && !table.getId().equals(((Table) previousTable).getId());
-      if ((typeChanged || tableChanged) && hasValues(event.getTargetInstance().getId().toString())) {
-        throw new OBException("The type and target of an attribute definition cannot change once it has values");
+      Object previousSpec = u.getPreviousState(specProp);
+      boolean specChanged = previousSpec != null && !spec.getId().equals(((SFSpec) previousSpec).getId());
+      if ((typeChanged || specChanged) && hasValues(event.getTargetInstance().getId().toString())) {
+        throw new OBException("The type and window of an attribute definition cannot change once it has values");
       }
     }
   }

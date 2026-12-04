@@ -42,17 +42,25 @@ public final class AttributeTargetResolver {
     return entity;
   }
 
-  /** Resolve a record and require both readable tenant ownership and an active row when applicable. */
-  public static BaseOBObject record(Table table, String recordId, String clientId, List<String> readableOrgs) {
+  /**
+   * Resolve a record and require readable tenant ownership, an active row when applicable and, when given, that the
+   * record belongs to the window: {@code windowFilter} is the window's header-tab HQL where clause over alias
+   * {@code e} (server metadata, never request text), see {@link CustomFieldTargets#windowFilter}.
+   */
+  public static BaseOBObject record(Table table, String recordId, String clientId, List<String> readableOrgs,
+      String windowFilter) {
     if (StringUtils.isBlank(recordId) || recordId.length() > 32 || clientId == null || readableOrgs == null
         || readableOrgs.isEmpty()) {
       return null;
     }
     Entity entity = entity(table);
-    String hql = "select r from " + entity.getName() + " r where r.id = :id and r.client.id = :client"
-        + " and r.organization.id in (:orgs)";
+    String hql = "select e from " + entity.getName() + " e where e.id = :id and e.client.id = :client"
+        + " and e.organization.id in (:orgs)";
     if (entity.getProperty("active") != null) {
-      hql += " and r.active = true";
+      hql += " and e.active = true";
+    }
+    if (StringUtils.isNotBlank(windowFilter)) {
+      hql += " and (" + windowFilter + ")";
     }
     Query<BaseOBObject> query = OBDal.getInstance().getSession().createQuery(hql, BaseOBObject.class);
     query.setParameter("id", recordId);

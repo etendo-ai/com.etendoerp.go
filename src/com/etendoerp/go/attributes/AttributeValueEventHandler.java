@@ -42,8 +42,8 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 
 /**
  * Enforces the value-side rules on the generic record-value entity: the definition's AD table resolves to a
- * tenant-owned DAL entity, the target record belongs to the same client, and the value column matches the
- * definition type. A value whose definition was deactivated stays in the table but cannot be written again.
+ * tenant-owned DAL entity, the target record belongs to the same client and to the definition's window (its
+ * header-tab where clause, ETP-6587), and the value column matches the definition type. A value whose definition was deactivated stays in the table but cannot be written again.
  */
 public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
 
@@ -73,14 +73,16 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     }
     Entity entity = event.getTargetInstance().getEntity();
     ETGOAttrDef def = (ETGOAttrDef) event.getCurrentState(entity.getProperty("attributeDefinition"));
-    if (def == null || def.getTable() == null) {
+    if (def == null || def.getTable() == null || def.getSpec() == null) {
       throw new OBException("An active attribute definition is required");
     }
     String recordId = (String) event.getCurrentState(entity.getProperty("recordId"));
     BaseOBObject record = AttributeTargetResolver.record(def.getTable(), recordId,
-        def.getClient().getId(), AttributeTargetResolver.readableOrganizations());
+        def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
+        CustomFieldTargets.windowFilter(def.getSpec()));
     if (record == null) {
-      throw new OBException("The target record does not exist within the definition client and readable organizations");
+      throw new OBException("The target record does not belong to the window of this custom field"
+          + " within the definition client and readable organizations");
     }
     Client valueClient = (Client) event.getCurrentState(entity.getProperty("client"));
     Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
