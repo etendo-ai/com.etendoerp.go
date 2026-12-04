@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.attributes;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -113,8 +115,8 @@ public final class AttributeListHql {
       String valueProperty = definition.isNumber() ? "numberValue"
           : definition.isDate() ? "dateValue" : "textValue";
       cond.add("f" + suffix + "." + valueProperty + " = :feq" + suffix);
-      Object value = definition.isNumber() ? new java.math.BigDecimal(filter.getEquals().trim())
-          : definition.isDate() ? java.time.LocalDate.parse(filter.getEquals()) : filter.getEquals();
+      Object value = definition.isNumber() ? new BigDecimal(filter.getEquals().trim())
+          : definition.isDate() ? LocalDate.parse(filter.getEquals()) : filter.getEquals();
       binds.put("feq" + suffix, value);
     }
     String alias = "f" + suffix;

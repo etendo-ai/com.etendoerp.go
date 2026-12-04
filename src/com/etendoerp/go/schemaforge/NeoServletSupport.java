@@ -19,7 +19,6 @@ import org.openbravo.dal.service.OBDal;
 import com.etendoerp.go.auth.EnvironmentAuthOutcome;
 import com.etendoerp.go.auth.EnvironmentRequestAuthenticator;
 import com.etendoerp.go.auth.SurfacePolicy;
-import com.etendoerp.go.attributes.AttributeGridPayload;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAuditTokenRefresh;
@@ -152,7 +151,7 @@ class NeoServletSupport {
         NeoResponse result = defaultStep.apply(context);
         // Core serialises `updated` to the second; the refresh re-stamps it with milliseconds.
         NeoAuditTokenRefresh.refreshInResponse(context, result);
-        return attachAttributeGrid(context, result);
+        return enrichList(context, result);
       }
 
       NeoResponse preResult = preDispatch.response();
@@ -241,14 +240,13 @@ class NeoServletSupport {
         .response();
     NeoResponse effective = afterResult != null ? afterResult : previousResult;
     NeoAuditTokenRefresh.refreshInResponse(context, effective);
-    return attachAttributeGrid(context, effective);
+    return enrichList(context, effective);
   }
 
-  /** Structural NEO list enrichment requested explicitly by the attributes workbench. */
-  private static NeoResponse attachAttributeGrid(NeoContext context, NeoResponse response) {
-    if (context != null && "GET".equals(context.getHttpMethod()) && !context.isReadById()
-        && AttributeGridPayload.requested(context)) {
-      return AttributeGridPayload.attach(context, response);
+  /** A REST list {@code GET} goes through the {@link NeoListContributor}s; anything else is untouched. */
+  private static NeoResponse enrichList(NeoContext context, NeoResponse response) {
+    if (context != null && "GET".equals(context.getHttpMethod()) && !context.isReadById()) {
+      return NeoListContributors.enrichList(context, response);
     }
     return response;
   }

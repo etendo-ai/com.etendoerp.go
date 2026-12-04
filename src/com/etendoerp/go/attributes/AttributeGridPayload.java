@@ -12,7 +12,10 @@
 
 package com.etendoerp.go.attributes;
 
+import java.sql.Timestamp;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -236,20 +239,28 @@ public final class AttributeGridPayload {
       Object numberValue = value.get("numberValue");
       Object dateValue = value.get("dateValue");
       Object attributeRawValue = numberValue != null ? numberValue
-          : dateValue != null ? calendarDate((java.util.Date) dateValue) : value.get("textValue");
+          : dateValue != null ? calendarDate((Date) dateValue) : value.get("textValue");
       attributeValue.put("value", attributeRawValue == null ? JSONObject.NULL : attributeRawValue);
       attributeValue.put("id", value.getId());
-      java.util.Date updated = (java.util.Date) value.get("updated");
+      Date updated = (Date) value.get("updated");
       attributeValue.put("updated", updated == null ? JSONObject.NULL
           : JsonUtils.convertToCorrectXSDFormat(JsonUtils.createDateTimeFormat().format(updated)));
       attributes.put(attributeDefinition.getId(), attributeValue);
     }
   }
 
-  private static String calendarDate(java.util.Date value) {
+  /**
+   * The calendar day a stored date value denotes, in the server zone the writer used: a {@code Timestamp} at local
+   * midnight must not be read back through UTC, which moves the day back east of UTC.
+   */
+  static String calendarDate(Date value) {
     if (value instanceof java.sql.Date) {
       return ((java.sql.Date) value).toLocalDate().toString();
     }
-    return java.time.Instant.ofEpochMilli(value.getTime()).atZone(java.time.ZoneOffset.UTC).toLocalDate().toString();
+    if (value instanceof Timestamp) {
+      return ((Timestamp) value).toLocalDateTime().toLocalDate().toString();
+    }
+    return value.toInstant().atZone(ZoneId.systemDefault()).toLocalDate().toString();
   }
+
 }

@@ -91,13 +91,27 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   clause, so the page and its count hold only that window's rows.
 - `attrGrid` and the filter/sort parameters are accepted only on the header list of an allowed window; anywhere else
   (another spec, a child tab) the request answers 400 `custom_fields_window_not_allowed`.
+- The list's own criteria do not combine with the custom-field filter/sort yet: `attrFilters`, `attrFilterDef` or
+  `attrSortDef` together with the list's `criteria` or `_sortBy` answer 400
+  `custom_fields_with_list_criteria` (`messageKeys: [ETGO_CustomFieldsWithListCriteria]`) instead of silently dropping
+  one side. `_summary` with any custom-field parameter is refused the same way. ETP-6591 makes them combine.
+- `?_distinct=<field>` (the filter dropdown values) is served before the custom-field parameters are read, so it
+  ignores them: its values are never narrowed by a custom-field filter.
+- A dependent parameter sent without the one it qualifies is an orphan and answers 400
+  `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsOrphanParameter]`): `attrSortDir` without
+  `attrSortDef`, `attrFilterMin/Max/Prefix/Eq` without `attrFilterDef`, or `attrFilters` mixed with the single-filter
+  form.
+- The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
 
 ## Implementation and proof
 
 `AttributeTargetResolver` is the only business-record resolver. It accepts only AD tables mapped to DAL entities with
 `id`, `client` and `organization` properties; HQL entity names are obtained from `ModelProvider`, never from request
-text. The shared REST list path activates for attribute filter/sort parameters, and grid enrichment activates only for
-an explicit list `attrGrid=true` request.
+text. Shared NEO code reaches the feature only through the generic, CDI-discovered `NeoListContributor` hook:
+`CustomFieldsListContributor` answers the list page when attribute filter/sort parameters are present (an entity's own
+`NeoHandler#listPage` wins) and enriches the list response only for an explicit `attrGrid=true` request. Only the
+REST list `GET` reaches it: the batch endpoint carries writes and deletes, never a list, so there is no batch path to
+diverge.
 
 Product remains the original regression fixture. The integration suite also exercises a `BusinessPartner` definition,
 generic value create/read/update/delete, and the same attribute filter/sort HQL against the `BusinessPartner` DAL entity.

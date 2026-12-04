@@ -184,11 +184,25 @@ public class CustomFieldsFlagTest {
   }
 
   @Test
-  public void everyListParameterPassesOnTheHeaderListOfAnAllowedWindowWhenOn() {
+  public void everyStandaloneListParameterPassesOnTheHeaderListOfAnAllowedWindowWhenOn() {
     on = true;
-    for (String parameter : CustomFieldsFlag.LIST_PARAMETERS) {
+    for (String parameter : new String[] { "attrGrid", "attrFilters", "attrFilterDef", "attrSortDef" }) {
       assertNull(parameter, CustomFieldsFlag.refusalForListParameters(
           context("sales-order", "header", params(parameter, "x"))));
+    }
+  }
+
+  @Test
+  public void whenOnADependentListParameterSentAloneIsRefusedAsAnOrphan() throws Exception {
+    on = true;
+    for (String parameter : new String[] { "attrSortDir", "attrFilterMin", "attrFilterMax", "attrFilterPrefix",
+        "attrFilterEq" }) {
+      NeoResponse response = CustomFieldsFlag.refusalForListParameters(
+          context("sales-order", "header", params(parameter, "x")));
+
+      assertNotNull(parameter, response);
+      assertEquals(parameter, 400, response.getHttpStatus());
+      assertEquals(parameter, "custom_fields_orphan_parameter", errorCode(response));
     }
   }
 

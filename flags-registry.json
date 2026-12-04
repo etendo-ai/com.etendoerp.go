@@ -1122,7 +1122,12 @@
         "CustomFieldsFlag",
         "ETGO_CustomFieldsDisabled",
         "ETGO_CustomFieldsWindowNotAllowed",
-        "ETGO_CustomFieldsRecordOutsideWindow"
+        "ETGO_CustomFieldsRecordOutsideWindow",
+        "customFields",
+        "CUSTOM_FIELDS",
+        "ETGO_CustomFieldsOrphanParameter",
+        "ETGO_CustomFieldsWithListCriteria",
+        "CustomFieldsListContributor"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1137,6 +1142,7 @@
         "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
         "src/com/etendoerp/go/attributes/CustomFieldTargets.java",
         "src/com/etendoerp/go/attributes/CustomFieldsFlag.java",
+        "src/com/etendoerp/go/attributes/CustomFieldsListContributor.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java"
@@ -1145,7 +1151,7 @@
         "unit": [
           {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldsFlagTest.java",
-            "note": "Mockito over GoFeatureFlags: isEnabled(email, clientId) publishes the custom-fields key with the Email, lowercase email and clientId attributes; blank or null email omits the email; no OBContext or a failing one gives no client id and never throws; featureDisabled() is 403 feature_disabled with messageKeys [ETGO_CustomFieldsDisabled]; refusalIfDisabled and readPredicatesIfDisabled follow the flag; refusalForListParameters answers null without evaluating the flag when no attr* parameter is present, refuses each of the nine list parameters when off, passes them on an allowed header list when on and answers 400 custom_fields_window_not_allowed on a non-allowed spec or a child entity. The provider-level arms (local property, per-account rule) are GoFeatureFlags own and covered by its tests."
+            "note": "Mockito over GoFeatureFlags: isEnabled(email, clientId) publishes the custom-fields key with the Email, lowercase email and clientId attributes; blank or null email omits the email; no OBContext or a failing one gives no client id and never throws; featureDisabled() is 403 feature_disabled with messageKeys [ETGO_CustomFieldsDisabled]; refusalIfDisabled and readPredicatesIfDisabled follow the flag; refusalForListParameters answers null without evaluating the flag when no attr* parameter is present, refuses each of the nine list parameters when off, passes each standalone one (attrGrid, attrFilters, attrFilterDef, attrSortDef) on an allowed header list when on, refuses a dependent one sent alone (attrSortDir, attrFilterMin/Max/Prefix/Eq) with 400 custom_fields_orphan_parameter and answers 400 custom_fields_window_not_allowed on a non-allowed spec or a child entity. The provider-level arms (local property, per-account rule) are GoFeatureFlags own and covered by its tests."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",

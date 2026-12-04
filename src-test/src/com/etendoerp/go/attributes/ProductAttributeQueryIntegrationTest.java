@@ -47,14 +47,15 @@ import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
-import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoListPage;
-import com.etendoerp.go.schemaforge.ProductDefaultsHandler;
+import com.etendoerp.go.schemaforge.NeoExtensionChannel;
+import com.etendoerp.go.schemaforge.NeoReadPredicates;
+import com.etendoerp.go.schemaforge.data.SFEntity;
 
 /**
  * ETP-5977 POC, H7 and H8: filtering and sorting Product by an attribute in plain HQL, with pagination. Creates a
@@ -225,7 +226,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void businessPartnerSupportsGenericValueCrudAndAttributeFilterSort() {
-    String definitionId = newDefinitionForTable("291", "bp-text", "T");
+    String definitionId = newDefinitionForSpec("contacts", "bp-text", "T");
     String first = newBusinessPartner("BP_A");
     String second = newBusinessPartner("BP_B");
     newValue(first, definitionId, marker + "_A", null);
@@ -290,13 +291,17 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         "_startRow", "0",
         "_endRow", "9",
         "_noCount", "false");
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
     NeoContext context = NeoContext.builder()
         .specName("product")
-        .entityName("Product")
+        .entityName(header.getName())
+        .sfEntity(header)
+        .adTab(header.getADTab())
         .queryParams(params)
         .build();
 
-    NeoListPage page = new ProductDefaultsHandler().listPage(context);
+    NeoListPage page = new CustomFieldsListContributor().listPage(context,
+        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
 
     List<String> expectedIds = nativeIds("select v.record_id from etgo_attr_record_value v"
         + " where v.etgo_attr_def_id = '" + defNumber + "' and v.value_number between 100 and 110"
@@ -329,7 +334,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
     definition.setSearchKey(marker + "_" + code);
     definition.setName(marker + "_" + code);
-    definition.setTable(OBDal.getInstance().get(Table.class, "208"));
+    definition.setSpec(CustomFieldTargets.spec("product")); // the table (M_Product) is derived
     definition.setDataType(type);
     definition.setMandatory(false);
     definition.setSequenceNumber(BigDecimal.valueOf(sequence));
@@ -337,12 +342,12 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     return definition.getId();
   }
 
-  private String newDefinitionForTable(String tableId, String code, String type) {
+  private String newDefinitionForSpec(String specName, String code, String type) {
     com.etendoerp.go.schemaforge.data.ETGOAttrDef definition = OBProvider.getInstance()
         .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
     definition.setSearchKey(marker + "_" + code);
     definition.setName(marker + "_" + code);
-    definition.setTable(OBDal.getInstance().get(Table.class, tableId));
+    definition.setSpec(CustomFieldTargets.spec(specName));
     definition.setDataType(type);
     definition.setMandatory(false);
     OBDal.getInstance().save(definition);

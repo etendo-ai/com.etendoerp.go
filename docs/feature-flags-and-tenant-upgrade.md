@@ -874,7 +874,10 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   fetch, which `NeoCrudHandler` serves without running the pre-hooks; off, it answers an empty
   value list instead of leaking definition names.
 - `NeoServletSupport.handleWithDefaultStep`, the one shared call:
-  `CustomFieldsFlag.refusalForListParameters(context)`. It names no spec or entity.
+  `CustomFieldsFlag.refusalForListParameters(context)`. It names no spec or entity. When on, the
+  same call also refuses parameters the list would ignore (orphans, a combination with `criteria`
+  or `_sortBy`; see `product-attributes.md`). The feature's list page and grid are reached through
+  the generic `NeoListContributor` hook, not a direct call.
 
 **Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
 (ETP-5785), so a write on the spec with the flag off is refused by the preflight first when it

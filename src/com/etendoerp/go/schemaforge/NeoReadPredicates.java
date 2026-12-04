@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.schemaforge;
 
-import com.etendoerp.go.attributes.AttributeListQuery;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -112,16 +111,9 @@ public final class NeoReadPredicates {
     if (context == null || context.getRecordId() != null) {
       return null;
     }
-    NeoHandler customization = NeoExtensionDispatcher.resolveOnly(NeoExtensionRequest.builder()
-        .qualifier(context.getSfEntity() != null ? context.getSfEntity().getJavaQualifier() : null)
-        .specName(context.getSpecName())
-        .entityName(context.getEntityName())
-        .surface(NeoExtensionSurface.READ)
-        .channel(NeoExtensionChannel.REST_SINGLE)
-        .context(context)
-        .build());
+    NeoHandler customization = customization(context, NeoExtensionChannel.REST_SINGLE);
     NeoListPage customized = customization == null ? null : customization.listPage(context);
-    return customized != null ? customized : AttributeListQuery.page(context,
+    return customized != null ? customized : NeoListContributors.listPage(context,
         resolve(context, NeoExtensionChannel.REST_SINGLE));
   }
 

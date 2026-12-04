@@ -18,6 +18,7 @@
 package com.etendoerp.go.attributes;
 
 import java.math.BigDecimal;
+import java.util.Arrays;
 import java.util.Date;
 
 import javax.enterprise.event.Observes;
@@ -92,12 +93,12 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       throw new OBException("The attribute value, definition and target record must belong to the same client");
     }
     if (valueOrganization == null
-        || !java.util.Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
+        || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
             .contains(valueOrganization.getId())) {
       throw new OBException("The attribute value is outside the readable organizations");
     }
     if (update) {
-    rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));
+      rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));
       rejectIfChanged((EntityUpdateEvent) event,
           entity.getProperty("attributeDefinition"));
     }
@@ -118,7 +119,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       option.setParameter("definition", def.getId());
       option.setParameter("value", optionValue);
       option.setParameter("client", def.getClient().getId());
-      option.setParameterList("orgs", java.util.Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+      option.setParameterList("orgs", Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
       option.setHibernateFlushMode(FlushMode.MANUAL);
       if (option.uniqueResult() == 0) {
         throw new OBException("The selected enum value is not an active option of this attribute");

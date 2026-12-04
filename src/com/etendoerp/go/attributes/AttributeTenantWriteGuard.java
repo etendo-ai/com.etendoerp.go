@@ -42,9 +42,9 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
  * of client A deleted a client B record (observed on these entities and on a core one,
  * {@code ProductCategory}). A {@code PUT} that carries the record's {@code updated} token changed a client B
  * record too. Reads by id are filtered by core's queries and are not affected.
- * The guard sits in the DAL, not in a NEO handler, so it also covers the batch and MCP channels and
- * does not depend on whether NEO dispatches a customization for the entity: a REST CRUD request only
- * runs one when the Spec entity has a {@code Java_Qualifier}, which these do not (and must not) have.
+ * The guard sits in the DAL, not in a NEO handler, so it covers every write path (REST single, batch,
+ * MCP and direct DAL code) whatever customization NEO dispatches: the entities' {@code @NeoExtension}
+ * handlers gate the {@code custom-fields} flag, not tenant ownership.
  */
 public class AttributeTenantWriteGuard extends EntityPersistenceEventObserver {
 

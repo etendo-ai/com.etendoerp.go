@@ -27,6 +27,10 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.schemaforge.NeoErrorResponses;
+import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.NeoResponse;
+
 /** Parses and validates attribute filter/sort query parameters without accessing the DAL. */
 public final class AttributeListRequest {
 
@@ -39,6 +43,19 @@ public final class AttributeListRequest {
   static final String SORT_DEF = "attrSortDef";
   static final String SORT_DIR = "attrSortDir";
   private static final int MAX_FILTERS = 20;
+
+  /** {@code error.code} of an attribute list parameter sent without the one it depends on. */
+  public static final String CODE_ORPHAN_PARAMETER = "custom_fields_orphan_parameter";
+  /** Message key of that refusal ({@code neo_hints_*.properties}). */
+  public static final String MSG_ORPHAN_PARAMETER = "ETGO_CustomFieldsOrphanParameter";
+  /** {@code error.code} of an attribute filter/sort combined with the list's own criteria, sort or value fetch. */
+  public static final String CODE_WITH_LIST_CRITERIA = "custom_fields_with_list_criteria";
+  /** Message key of that refusal ({@code neo_hints_*.properties}). */
+  public static final String MSG_WITH_LIST_CRITERIA = "ETGO_CustomFieldsWithListCriteria";
+
+  /** The list's own filter/sort/value-fetch parameters an attribute filter or sort cannot be combined with yet. */
+  static final List<String> LIST_CRITERIA_PARAMETERS = List.of("criteria", "_sortBy", "_distinct", "_summary");
+  private static final List<String> FILTER_SATELLITES = List.of(FILTER_MIN, FILTER_MAX, FILTER_PREFIX, FILTER_EQ);
 
   /** A definition the caller has already checked (exists, active, targets the current table, readable client). */
   public static final class Definition {
@@ -104,6 +121,44 @@ public final class AttributeListRequest {
   public static boolean applies(Map<String, String> params) {
     return params != null && (params.containsKey(FILTERS) || params.containsKey(FILTER_DEF)
         || params.containsKey(SORT_DEF));
+  }
+
+  /**
+   * The refusal of attribute list parameters that would otherwise be silently ignored or give a wrong page.
+   * <ul>
+   *   <li>400 {@code custom_fields_orphan_parameter}: {@code attrSortDir} without {@code attrSortDef}; an
+   *       {@code attrFilterMin/Max/Prefix/Eq} without {@code attrFilterDef}; the single-filter parameters together
+   *       with {@code attrFilters} (only one form is read).</li>
+   *   <li>400 {@code custom_fields_with_list_criteria}: an attribute filter or sort together with the list's own
+   *       {@code criteria} or {@code _sortBy} (the attribute page does not apply them yet, ETP-6591), or any
+   *       attribute parameter on a {@code _distinct} / {@code _summary} fetch, which never reads them. The REST
+   *       {@code _distinct} fetch is answered before this check runs, so there it only guards other callers.</li>
+   * </ul>
+   *
+   * @param params the request query parameters; may be {@code null}
+   * @return the 400 response, or {@code null} when the parameters are consistent
+   */
+  public static NeoResponse refusal(Map<String, String> params) {
+    if (params == null || params.isEmpty()) {
+      return null;
+    }
+    boolean satellites = FILTER_SATELLITES.stream().anyMatch(params::containsKey);
+    boolean orphan = (params.containsKey(SORT_DIR) && !params.containsKey(SORT_DEF))
+        || (satellites && !params.containsKey(FILTER_DEF))
+        || (params.containsKey(FILTERS) && (params.containsKey(FILTER_DEF) || satellites));
+    if (orphan) {
+      return error(CODE_ORPHAN_PARAMETER, MSG_ORPHAN_PARAMETER);
+    }
+    boolean valueFetch = params.containsKey("_distinct") || params.containsKey("_summary");
+    boolean listCriteria = params.containsKey("criteria") || params.containsKey("_sortBy");
+    if (valueFetch || (applies(params) && listCriteria)) {
+      return error(CODE_WITH_LIST_CRITERIA, MSG_WITH_LIST_CRITERIA);
+    }
+    return null;
+  }
+
+  private static NeoResponse error(String code, String key) {
+    return NeoErrorResponses.toResponse(400, code, NeoMessageText.text(key), List.of(key));
   }
 
   public static AttributeListRequest parse(Map<String, String> params,
