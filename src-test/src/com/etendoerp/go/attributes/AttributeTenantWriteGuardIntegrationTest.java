@@ -37,7 +37,6 @@ import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
-import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
 import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
@@ -61,21 +60,20 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
   private final String marker = "ETP5977TG_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
   private String bValue;
   private String bDefinition;
-  private String bScope;
   private String aValue;
 
   @Before
   public void setUpFixtures() {
     asClientB();
     String bCategory = newCategory("B_CATEGORY");
-    String bDef = newDefinition("B_DEFINITION", bCategory);
+    String bDef = newDefinition("B_DEFINITION");
     String bProduct = newProduct("B_PRODUCT", bCategory, CLIENT_B);
     newValue(bProduct, bDef);
     OBDal.getInstance().commitAndClose();
 
     asClientA();
     String aCategory = newCategory("A_CATEGORY");
-    String aDef = newDefinition("A_DEFINITION", aCategory);
+    String aDef = newDefinition("A_DEFINITION");
     String aProduct = newProduct("A_PRODUCT", aCategory, CLIENT_A);
     newValue(aProduct, aDef);
     OBDal.getInstance().commitAndClose();
@@ -85,8 +83,6 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
         + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
     bDefinition = one("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_B
         + "' and value like '" + marker + "_B_DEFINITION'");
-    bScope = one("select etgo_attr_def_category_id from etgo_attr_def_category where etgo_attr_def_id = '"
-        + bDefinition + "'");
     aValue = one("select etgo_attr_record_value_id from etgo_attr_record_value where ad_client_id = '" + CLIENT_A
         + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
   }
@@ -97,8 +93,6 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     leaveAdminMode();
     asClientA();
     exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
-        + marker + "%')");
-    exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
         + marker + "%')");
     exec("delete from etgo_attr_def where value like '" + marker + "%'");
     exec("delete from m_product where value like '" + marker + "%'");
@@ -129,15 +123,6 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     ETGOAttrDef d = OBDal.getInstance().get(ETGOAttrDef.class, bDefinition);
     assertRefused(() -> {
       d.setName("renamed");
-      OBDal.getInstance().flush();
-    });
-  }
-
-  @Test
-  public void deletingACategoryScopeOfAnotherClientIsRefused() {
-    ETGOAttrDefCategory s = OBDal.getInstance().get(ETGOAttrDefCategory.class, bScope);
-    assertRefused(() -> {
-      OBDal.getInstance().remove(s);
       OBDal.getInstance().flush();
     });
   }
@@ -175,7 +160,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     return category.getId();
   }
 
-  private String newDefinition(String suffix, String categoryId) {
+  private String newDefinition(String suffix) {
     ETGOAttrDef definition = OBProvider.getInstance().get(ETGOAttrDef.class);
     definition.setSearchKey(marker + "_" + suffix);
     definition.setName(marker + "_" + suffix);
@@ -183,11 +168,6 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     definition.setDataType("T");
     definition.setMandatory(false);
     OBDal.getInstance().save(definition);
-
-    ETGOAttrDefCategory scope = OBProvider.getInstance().get(ETGOAttrDefCategory.class);
-    scope.setAttributeDefinition(definition);
-    scope.set("categorizerValueID", OBDal.getInstance().get(ProductCategory.class, categoryId).getId());
-    OBDal.getInstance().save(scope);
     OBDal.getInstance().flush();
     return definition.getId();
   }

@@ -95,10 +95,9 @@ public final class AttributeListQuery {
     if (!usable) {
       throw new IllegalArgumentException("The attribute definition is not an active definition of this client");
     }
-    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(def.getTable());
     String dataType = def.getDataType();
     return new AttributeListRequest.Definition(def.getId(), "N".equals(dataType), "D".equals(dataType),
-        "L".equals(dataType), categorizer == null ? null : categorizer.getSourceProperty());
+        "L".equals(dataType));
   }
 
   private static int parseInt(String value, int fallback) {

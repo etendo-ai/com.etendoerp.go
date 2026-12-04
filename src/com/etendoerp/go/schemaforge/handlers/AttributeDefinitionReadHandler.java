@@ -22,9 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import org.apache.commons.lang3.StringUtils;
-import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
-import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.model.ad.datamodel.Table;
 import org.hibernate.criterion.Order;
 import org.hibernate.criterion.Restrictions;
@@ -36,7 +34,6 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
 import org.openbravo.base.model.Entity;
 
-import com.etendoerp.go.attributes.AttributeCategorizer;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtension;
@@ -44,13 +41,13 @@ import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
- * Lets the client learn at runtime which attributes apply to a configured table/categorizer value (ETP-5977).
- * A definition with no scope rows is global; a scoped definition is returned only for a matching value.
+ * Lets the client learn at runtime which attributes apply to a target table (ETP-5977): every active
+ * definition of the table applies to every record of it ({@code ?attrTable=}), and
+ * {@code ?attributeTargets=true} lists the tables that can carry attributes.
  */
 @NeoExtension(spec = "attribute-definition", entity = "attributeDefinition")
 public class AttributeDefinitionReadHandler implements NeoHandler {
 
-  static final String PARAM = "attrValue";
   static final String TABLE_PARAM = "attrTable";
   static final String TARGETS_PARAM = "attributeTargets";
 
@@ -109,8 +106,6 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
         row.put("url", "/sws/neo/" + specName + "/" + entityName);
         row.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
             .findIdentifierProperty(dalEntity));
-        AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(table);
-        row.put("categorizer", categorizer == null ? JSONObject.NULL : categorizer.getColumn().getName());
         rows.put(row);
       }
       JSONObject body = new JSONObject();
@@ -124,10 +119,17 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     }
   }
 
+  /**
+   * Restricts the definition list to the active definitions of {@code ?attrTable=}.
+   *
+   * <p>The table id is spliced as a literal: {@link NeoHandler#readPredicates} has no bind-parameter
+   * mechanism (each predicate is HQL text ANDed verbatim into core's where clause). It is safe because the
+   * request value is first checked against the AD id alphabet and then replaced by the id of the
+   * {@link Table} the DAL actually loaded, which must resolve to a supported target entity.</p>
+   */
   @Override
   public List<String> readPredicates(NeoContext context) {
     String tableId = context.getQueryParams() == null ? null : context.getQueryParams().get(TABLE_PARAM);
-    String category = context.getQueryParams() == null ? null : context.getQueryParams().get(PARAM);
     if (StringUtils.isBlank(tableId)) {
       return List.of();
     }
@@ -137,25 +139,6 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     Table targetTable = OBDal.getInstance().get(Table.class, tableId);
     AttributeTargetResolver.entity(targetTable);
     String tableIdLiteral = targetTable.getId().replace("'", "''");
-    if (StringUtils.isBlank(category)) {
-      return List.of("e.active = true and e.table.id = '" + tableIdLiteral + "'");
-    }
-    if (!category.matches("[A-Za-z0-9_-]{1,32}")) {
-      throw new IllegalArgumentException(PARAM + " is not a valid categorizer value id");
-    }
-    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(targetTable);
-    if (categorizer == null) {
-      throw new IllegalArgumentException(PARAM + " cannot be used because this table has no configured categorizer");
-    }
-    BaseOBObject value = AttributeCategorizer.value(categorizer, category,
-        OBContext.getOBContext().getCurrentClient().getId());
-    if (value == null) {
-      throw new IllegalArgumentException(PARAM + " does not name a categorizer value of this client");
-    }
-    String resolvedValueId = value.getId().toString().replace("'", "''");
-    return List.of("e.active = true and e.table.id = '" + tableIdLiteral + "' and ((e.global = true and not exists (select 1 from ETGO_AttrDefCategory c"
-        + " where c.attributeDefinition = e)) or exists (select 1 from ETGO_AttrDefCategory c where c.attributeDefinition = e"
-        + " and c.client.id = c.attributeDefinition.client.id"
-        + " and c.categorizerValueID = '" + resolvedValueId + "' and c.active = true))");
+    return List.of("e.active = true and e.table.id = '" + tableIdLiteral + "'");
   }
 }

@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -118,8 +119,6 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     leaveAdminMode();
     asClientA();
     exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
-        + marker + "%')");
-    exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
         + marker + "%')");
     exec("delete from etgo_attr_def where value like '" + marker + "%'");
     exec("delete from c_bpartner where value like '" + marker + "%'");
@@ -226,7 +225,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void businessPartnerSupportsGenericValueCrudAndAttributeFilterSort() {
-    String definitionId = newGlobalDefinitionForTable("291", "bp-text", "T");
+    String definitionId = newDefinitionForTable("291", "bp-text", "T");
     String first = newBusinessPartner("BP_A");
     String second = newBusinessPartner("BP_B");
     newValue(first, definitionId, marker + "_A", null);
@@ -244,7 +243,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     Map<String, String> params = Map.of("attrFilters", "[{\"definitionId\":\"" + definitionId
         + "\",\"prefix\":\"" + marker + "_\"}]", "attrSortDef", definitionId);
     AttributeListRequest request = AttributeListRequest.parse(params,
-        id -> new AttributeListRequest.Definition(id, false, false, false, null));
+        id -> new AttributeListRequest.Definition(id, false, false, false));
     AttributeListHql hql = AttributeListHql.build(request, "BusinessPartner", null,
         List.of(CLIENT_A), Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
     org.hibernate.query.Query<String> page = OBDal.getInstance().getSession()
@@ -263,7 +262,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   // ---- H4 / H6 read queries (captured for the SQL timing) ----
 
   @Test
-  public void valuesOfOneProductAndDefinitionsOfOneCategoryAreCaptured() throws IOException {
+  public void valuesOfOneProductAndDefinitionsOfOneTableAreCaptured() throws IOException {
     OBQuery<com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue> values = OBDal.getInstance().createQuery(
         com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class,
         "as v where v.recordId = :p order by v.attributeDefinition.sequenceNumber");
@@ -273,11 +272,11 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
     OBQuery<com.etendoerp.go.schemaforge.data.ETGOAttrDef> defs = OBDal.getInstance().createQuery(
         com.etendoerp.go.schemaforge.data.ETGOAttrDef.class,
-        "as d where d.active = true and exists (select 1 from ETGO_AttrDefCategory c where c.attributeDefinition = d"
-            + " and c.categorizerValueID = :c and c.active = true) order by d.sequenceNumber");
-    defs.setNamedParameter("c", sampleCategory);
+        "as d where d.active = true and d.table.id = :t and d.searchKey like :m order by d.sequenceNumber");
+    defs.setNamedParameter("t", "208");
+    defs.setNamedParameter("m", marker + "%");
     assertEquals(8, defs.list().size());
-    capture("h6-definitions-of-category", defs.createQuery(), false);
+    capture("h6-definitions-of-table", defs.createQuery(), false);
   }
 
   @Test
@@ -335,16 +334,10 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     definition.setMandatory(false);
     definition.setSequenceNumber(BigDecimal.valueOf(sequence));
     OBDal.getInstance().save(definition);
-
-    com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory scope = OBProvider.getInstance()
-        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory.class);
-    scope.setAttributeDefinition(definition);
-    scope.set("categorizerValueID", OBDal.getInstance().get(ProductCategory.class, sampleCategory).getId());
-    OBDal.getInstance().save(scope);
     return definition.getId();
   }
 
-  private String newGlobalDefinitionForTable(String tableId, String code, String type) {
+  private String newDefinitionForTable(String tableId, String code, String type) {
     com.etendoerp.go.schemaforge.data.ETGOAttrDef definition = OBProvider.getInstance()
         .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
     definition.setSearchKey(marker + "_" + code);
@@ -352,7 +345,6 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     definition.setTable(OBDal.getInstance().get(Table.class, tableId));
     definition.setDataType(type);
     definition.setMandatory(false);
-    definition.setGlobal(true);
     OBDal.getInstance().save(definition);
     return definition.getId();
   }

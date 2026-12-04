@@ -72,10 +72,8 @@ public final class AttributeListHql {
     String join = "";
     String order = " order by e.id";
     if (request.getSortDefinition() != null) {
-      AttributeListRequest.Definition sortDefinition = request.getSortDefinition();
       join = " left join ETGO_Attr_Record_Value v with v.recordId = e.id and v.attributeDefinition.id = :sortDef"
-          + " and v.client.id = e.client.id and v.organization.id in (:orgs) and "
-          + scopePredicate(sortDefinition, "e", "sortScopeDef", binds);
+          + " and v.client.id = e.client.id and v.organization.id in (:orgs)";
       binds.put("sortDef", request.getSortDefinition().getId());
       String column = request.getSortDefinition().isNumber() ? "v.numberValue"
           : request.getSortDefinition().isDate() ? "v.dateValue" : "v.textValue";
@@ -122,24 +120,7 @@ public final class AttributeListHql {
     String alias = "f" + suffix;
     return "exists (select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
         + " and " + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:orgs) and "
-        + alias + ".attributeDefinition.id = :" + definitionBind + " and " + String.join(" and ", cond) + ") and "
-        + scopePredicate(definition, "e", "filterScopeDef" + suffix, binds);
-  }
-
-  private static String scopePredicate(AttributeListRequest.Definition definition, String rowAlias,
-      String definitionBind, Map<String, Object> binds) {
-    binds.put(definitionBind, definition.getId());
-    String scopeBase = "select 1 from ETGO_AttrDefCategory s where s.attributeDefinition.id = :"
-        + definitionBind + " and s.client.id = s.attributeDefinition.client.id";
-    String noScopes = "(exists (select 1 from ETGO_AttrDef d where d.id = :" + definitionBind
-        + " and d.global = true) and not exists (" + scopeBase + "))";
-    if (StringUtils.isBlank(definition.getCategorizerProperty())) {
-      return noScopes;
-    }
-    String matchingScope = "exists (" + scopeBase + " and s.active = true"
-        + " and s.categorizerValueID = "
-        + rowAlias + "." + definition.getCategorizerProperty() + ".id)";
-    return "(" + noScopes + " or " + matchingScope + ")";
+        + alias + ".attributeDefinition.id = :" + definitionBind + " and " + String.join(" and ", cond) + ")";
   }
 
   static String escapeLike(String value) {

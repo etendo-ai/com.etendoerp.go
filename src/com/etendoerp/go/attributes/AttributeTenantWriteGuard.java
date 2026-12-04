@@ -32,7 +32,6 @@ import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
-import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 
 /**
@@ -55,8 +54,8 @@ public class AttributeTenantWriteGuard extends EntityPersistenceEventObserver {
   protected Entity[] getObservedEntities() {
     if (entities == null) {
       ModelProvider mp = ModelProvider.getInstance();
-      entities = new Entity[] { mp.getEntity(ETGOAttrDef.ENTITY_NAME), mp.getEntity(ETGOAttrDefCategory.ENTITY_NAME),
-          mp.getEntity(ETGOAttrDefOption.ENTITY_NAME), mp.getEntity("ETGO_Attr_Record_Value") };
+      entities = new Entity[] { mp.getEntity(ETGOAttrDef.ENTITY_NAME), mp.getEntity(ETGOAttrDefOption.ENTITY_NAME),
+          mp.getEntity("ETGO_Attr_Record_Value") };
     }
     return entities;
   }

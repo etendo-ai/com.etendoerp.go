@@ -46,29 +46,22 @@ public final class AttributeListRequest {
     private final boolean number;
     private final boolean date;
     private final boolean enumeration;
-    private final String categorizerProperty;
 
     public Definition(String id, boolean number) {
-      this(id, number, null);
+      this(id, number, false, false);
     }
 
-    public Definition(String id, boolean number, String categorizerProperty) {
-      this(id, number, false, false, categorizerProperty);
-    }
-
-    public Definition(String id, boolean number, boolean date, boolean enumeration, String categorizerProperty) {
+    public Definition(String id, boolean number, boolean date, boolean enumeration) {
       this.id = id;
       this.number = number;
       this.date = date;
       this.enumeration = enumeration;
-      this.categorizerProperty = categorizerProperty;
     }
 
     public String getId() { return id; }
     public boolean isNumber() { return number; }
     public boolean isDate() { return date; }
     public boolean isEnumeration() { return enumeration; }
-    public String getCategorizerProperty() { return categorizerProperty; }
   }
 
   /** A single AND-ed filter condition. */

@@ -36,15 +36,12 @@ import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
-import org.openbravo.base.structure.BaseOBObject;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
-import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
 
 /**
  * Definition-side rules of ETP-5977: a definition targets a supported DAL table with a supported type, its type and
- * target cannot change once values exist, and a scope value must resolve through the table categorizer
- * and belong to the definition's client.
+ * target cannot change once values exist. A definition applies to every record of its target table.
  */
 public class AttributeDefinitionEventHandler extends EntityPersistenceEventObserver {
 
@@ -56,7 +53,7 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
   protected Entity[] getObservedEntities() {
     if (entities == null) {
       ModelProvider mp = ModelProvider.getInstance();
-      entities = new Entity[] { mp.getEntity(ETGOAttrDef.ENTITY_NAME), mp.getEntity(ETGOAttrDefCategory.ENTITY_NAME) };
+      entities = new Entity[] { mp.getEntity(ETGOAttrDef.ENTITY_NAME) };
     }
     return entities;
   }
@@ -79,10 +76,6 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
    */
   public void onDelete(@Observes @Priority(RUN_BEFORE_UNPRIORITIZED_GUARDS) EntityDeleteEvent event) {
     if (!isValidEvent(event)) {
-      return;
-    }
-    if (event.getTargetInstance() instanceof ETGOAttrDefCategory) {
-      demoteGlobalWhenDeletingLastScope((ETGOAttrDefCategory) event.getTargetInstance());
       return;
     }
     if (!(event.getTargetInstance() instanceof ETGOAttrDef)) {
@@ -118,22 +111,11 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     if (!isValidEvent(event)) {
       return;
     }
-    if (ETGOAttrDefCategory.ENTITY_NAME.equals(event.getTargetInstance().getEntity().getName())) {
-      validateScope((ETGOAttrDefCategory) event.getTargetInstance());
-      return;
-    }
     Entity entity = event.getTargetInstance().getEntity();
     Table table = (Table) event.getCurrentState(entity.getProperty(ETGOAttrDef.PROPERTY_TABLE));
     String type = (String) event.getCurrentState(entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE));
     AttributeTargetResolver.entity(table);
     fail(ConfigurableAttributeRules.checkDefinitionType(type));
-    ETGOAttrDef definition = (ETGOAttrDef) event.getTargetInstance();
-    if (definition.isGlobal() && hasScopes(definition.getId())) {
-      // Legacy definitions may still carry the default global flag after the field is added.
-      // Existing scope rows take precedence and normalize the flag on the next write.
-      event.setCurrentState(entity.getProperty("global"), false);
-      definition.setGlobal(false);
-    }
     if (update) {
       EntityUpdateEvent u = (EntityUpdateEvent) event;
       Property typeProp = entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE);
@@ -145,79 +127,6 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
         throw new OBException("The type and target of an attribute definition cannot change once it has values");
       }
     }
-  }
-
-  private static void validateScope(ETGOAttrDefCategory scope) {
-    ETGOAttrDef definition = scope.getAttributeDefinition();
-    String valueId = scope.getCategorizerValueID();
-    if (!definition.getClient().getId().equals(scope.getClient().getId())) {
-      throw new OBException("The scope row must belong to the definition client");
-    }
-    markScoped(definition);
-    if (scope.getOrganization() == null
-        || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
-            .contains(scope.getOrganization().getId())) {
-      throw new OBException("The scope row is outside the readable organizations");
-    }
-    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(definition.getTable());
-    if (categorizer == null) {
-      throw new OBException("This target table has no configured categorizer; only global definitions are allowed");
-    }
-    BaseOBObject value = AttributeCategorizer.value(categorizer, valueId, definition.getClient().getId());
-    if (value == null) {
-      throw new OBException("The scope value does not exist for the definition client");
-    }
-    if (!definition.getClient().getId().equals(((BaseOBObject) value.get("client")).getId().toString())) {
-      throw new OBException("The categorizer value belongs to another client than the attribute definition");
-    }
-    String duplicateHql =
-        "select count(c.id) from ETGO_AttrDefCategory c where c.attributeDefinition.id = :definition"
-            + " and c.categorizerValueID = :value";
-    boolean hasScopeId = scope.getId() != null;
-    if (hasScopeId) {
-      duplicateHql += " and c.id <> :scope";
-    }
-    Query<Long> duplicate = OBDal.getInstance().getSession().createQuery(duplicateHql, Long.class);
-    duplicate.setParameter("definition", definition.getId());
-    if (hasScopeId) {
-      duplicate.setParameter("scope", scope.getId());
-    }
-    duplicate.setParameter("value", valueId);
-    duplicate.setHibernateFlushMode(FlushMode.MANUAL);
-    if (duplicate.uniqueResult() > 0) {
-      throw new OBException("This categorizer value is already scoped to the definition");
-    }
-  }
-
-  private static void demoteGlobalWhenDeletingLastScope(ETGOAttrDefCategory scope) {
-    ETGOAttrDef definition = scope.getAttributeDefinition();
-    Query<Long> remaining = OBDal.getInstance().getSession().createQuery(
-        "select count(c.id) from ETGO_AttrDefCategory c where c.attributeDefinition.id = :definition"
-            + " and c.id <> :scope",
-        Long.class);
-    remaining.setParameter("definition", definition.getId());
-    remaining.setParameter("scope", scope.getId());
-    remaining.setHibernateFlushMode(FlushMode.MANUAL);
-    if (remaining.uniqueResult() == 0) {
-      markScoped(definition);
-    }
-  }
-
-  private static void markScoped(ETGOAttrDef definition) {
-    definition.setGlobal(false);
-    Query<?> update = OBDal.getInstance().getSession().createQuery(
-        "update ETGO_AttrDef d set d.global = false where d.id = :definition");
-    update.setParameter("definition", definition.getId());
-    update.setHibernateFlushMode(FlushMode.MANUAL);
-    update.executeUpdate();
-  }
-
-  private static boolean hasScopes(String definitionId) {
-    Query<Long> q = OBDal.getInstance().getSession().createQuery(
-        "select count(c.id) from ETGO_AttrDefCategory c where c.attributeDefinition.id = :definition", Long.class);
-    q.setParameter("definition", definitionId);
-    q.setHibernateFlushMode(FlushMode.MANUAL);
-    return q.uniqueResult() > 0;
   }
 
   private static boolean hasValues(String definitionId) {

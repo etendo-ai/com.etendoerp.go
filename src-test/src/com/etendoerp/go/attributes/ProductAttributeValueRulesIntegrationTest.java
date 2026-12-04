@@ -40,7 +40,6 @@ import org.openbravo.model.common.plm.ProductCategory;
 import org.openbravo.base.weld.test.WeldBaseTest;
 
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
-import com.etendoerp.go.schemaforge.data.ETGOAttrDefCategory;
 import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
@@ -67,7 +66,6 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   private static final String MARK = "ETP5977IT";
 
   private String catWine;
-  private String catElec;
   private String defText;
   private String defNum;
 
@@ -76,9 +74,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     cleanUp();
     asClientA();
     catWine = newCategory(MARK + "-WINE");
-    catElec = newCategory(MARK + "-ELEC");
-    defText = newDefinition("t", "T", catWine);
-    defNum = newDefinition("n", "N", catWine);
+    defText = newDefinition("t", "T");
+    defNum = newDefinition("n", "N");
     commit();
   }
 
@@ -88,7 +85,6 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     leaveAdminMode();
     exec("delete from etgo_attr_record_value where record_id in (select m_product_id from m_product where value like '" + MARK + "%')");
     exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
-    exec("delete from etgo_attr_def_category where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
     exec("delete from etgo_attr_def where value like '" + MARK + "%'");
     exec("delete from m_product where value like '" + MARK + "%'");
     exec("delete from m_product_category where value like '" + MARK + "%'");
@@ -192,19 +188,11 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   }
 
   @Test
-  public void aDefinitionNotScopedToTheProductCategoryIsRejected() {
-    String product = newProduct("P8", catElec);
-    commit();
-    assertRejected("does not apply to the category", () -> newValue(product, defText, "red", null));
-  }
-
-  @Test
   public void aDefinitionFromAnotherClientIsRejected() {
     String product = newProduct("P9", catWine);
     commit();
     asClientB();
-    String foreignCat = newCategory(MARK + "-B");
-    String foreignDef = newDefinition("tb", "T", foreignCat);
+    String foreignDef = newDefinition("tb", "T");
     commit();
     asClientA();
     // The DAL read filter would hide the client B definition from a client A session; the handler must still refuse it.
@@ -219,7 +207,6 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     def.setTable(OBDal.getInstance().get(Table.class, "291")); // C_BPartner
     def.setDataType("T");
     def.setMandatory(false);
-    def.setGlobal(true);
     OBDal.getInstance().save(def);
     OBDal.getInstance().flush();
     assertEquals("291", def.getTable().getId());
@@ -253,36 +240,6 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     ETGOAttrDef def = OBDal.getInstance().get(ETGOAttrDef.class, defNum);
     def.setDataType("T");
     commit();
-  }
-
-  @Test
-  public void removingACategoryFromTheScopeKeepsValuesAndRefusesNewWrites() {
-    String product = newProduct("P13", catWine);
-    String keep = newValue(product, defText, "red", null);
-    String other = newProduct("P14", catWine);
-    commit();
-    exec("delete from etgo_attr_def_category where etgo_attr_def_id = '" + defText + "'");
-    OBDal.getInstance().getSession().clear();
-
-    assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + keep + "'"));
-    assertRejected("does not apply to the category", () -> newValue(other, defText, "white", null));
-    ETGOAttrRecordValue kept = OBDal.getInstance().get(ETGOAttrRecordValue.class, keep);
-    kept.setTextValue("changed");
-    assertRejected("does not apply to the category", () -> OBDal.getInstance().flush());
-  }
-
-  @Test
-  public void movingAProductToAnotherCategoryKeepsItsValuesWriteProtected() {
-    String product = newProduct("P15", catWine);
-    String value = newValue(product, defText, "red", null);
-    commit();
-    exec("update m_product set m_product_category_id = '" + catElec + "' where m_product_id = '" + product + "'");
-    OBDal.getInstance().getSession().clear();
-
-    assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + value + "'"));
-    ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
-    v.setTextValue("changed");
-    assertRejected("does not apply to the category", () -> OBDal.getInstance().flush());
   }
 
   @Test
@@ -331,7 +288,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     return c.getId();
   }
 
-  private String newDefinition(String code, String type, String category) {
+  private String newDefinition(String code, String type) {
     ETGOAttrDef d = OBProvider.getInstance().get(ETGOAttrDef.class);
     d.setSearchKey(MARK + "_" + code + "_" + UUID.randomUUID().toString().substring(0, 6));
     d.setName(d.getSearchKey());
@@ -339,10 +296,6 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     d.setDataType(type);
     d.setMandatory(false);
     OBDal.getInstance().save(d);
-    ETGOAttrDefCategory s = OBProvider.getInstance().get(ETGOAttrDefCategory.class);
-    s.setAttributeDefinition(d);
-    s.set("categorizerValueID", OBDal.getInstance().get(ProductCategory.class, category).getId());
-    OBDal.getInstance().save(s);
     return d.getId();
   }
 

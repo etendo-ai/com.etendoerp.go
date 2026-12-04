@@ -42,9 +42,8 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 
 /**
  * Enforces the value-side rules on the generic record-value entity: the definition's AD table resolves to a
- * tenant-owned DAL entity, the target record belongs to the same client and configured categorizer scope,
- * and the value column matches the definition type. A value whose definition lost its scope
- * or was deactivated stays in the table but cannot be written again.
+ * tenant-owned DAL entity, the target record belongs to the same client, and the value column matches the
+ * definition type. A value whose definition was deactivated stays in the table but cannot be written again.
  */
 public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
 
@@ -103,9 +102,6 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     if (!def.isActive()) {
       throw new OBException("The attribute definition '" + def.getSearchKey() + "' is not active");
     }
-    if (!isScopedTo(def, record)) {
-      throw new OBException("The attribute '" + def.getSearchKey() + "' does not apply to this record's categorizer value");
-    }
     fail(ConfigurableAttributeRules.checkValueColumns(def.getDataType(),
         (String) event.getCurrentState(entity.getProperty("textValue")),
         (BigDecimal) event.getCurrentState(entity.getProperty("numberValue")),
@@ -143,28 +139,6 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       return ((BaseOBObject) value).getId().toString();
     }
     return value == null ? null : String.valueOf(value);
-  }
-
-  private static boolean isScopedTo(ETGOAttrDef def, BaseOBObject record) {
-    Query<Object[]> q = OBDal.getInstance().getSession().createQuery(
-        "select c.categorizerValueID, c.active from ETGO_AttrDefCategory c"
-            + " where c.attributeDefinition.id = :d and c.client.id = c.attributeDefinition.client.id", Object[].class);
-    q.setParameter("d", def.getId());
-    q.setHibernateFlushMode(FlushMode.MANUAL);
-    java.util.List<Object[]> scopes = q.list();
-    if (scopes.isEmpty()) {
-      return Boolean.TRUE.equals(def.isGlobal());
-    }
-    AttributeCategorizer.Config categorizer = AttributeCategorizer.forTable(def.getTable());
-    if (categorizer == null) {
-      return false;
-    }
-    Object current = record.get(categorizer.getSourceProperty());
-    String currentId = current instanceof BaseOBObject ? ((BaseOBObject) current).getId().toString() : null;
-    if (currentId == null) {
-      return false;
-    }
-    return scopes.stream().anyMatch(scope -> Boolean.TRUE.equals(scope[1]) && currentId.equals(scope[0]));
   }
 
   private static void fail(String message) {
