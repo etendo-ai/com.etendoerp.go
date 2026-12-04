@@ -126,11 +126,11 @@ class McpImageToolsTest {
   class ToolDescriptions {
 
     @Test
-    @DisplayName("etendo_request_image_upload advertises itself as the cheap path")
+    @DisplayName("purpose:image without data_base64 advertises itself as the cheap path")
     void requestToolNamesTheCheapPath() {
       String description = McpImageToolDefinitions.REQUEST_IMAGE_UPLOAD_DESCRIPTION;
       assertTrue(description.contains("curl"), description);
-      assertTrue(description.contains(McpConstants.TOOL_NEO_UPLOAD_IMAGE),
+      assertTrue(description.contains(McpImageTools.PARAM_DATA_BASE64),
           "it must tell the agent what it is cheaper than: " + description);
       assertTrue(description.contains("never pass through the conversation"), description);
       assertTrue(description.contains("etendo_update"),
@@ -138,12 +138,13 @@ class McpImageToolsTest {
     }
 
     @Test
-    @DisplayName("etendo_upload_image states the cap and routes over-cap callers to the cheap path")
+    @DisplayName("purpose:image with data_base64 states the cap, the image-only rule and the alternative")
     void uploadToolStatesTheCapAndTheAlternative() {
       String description = McpImageToolDefinitions.UPLOAD_IMAGE_DESCRIPTION;
       assertTrue(description.contains("256 KB"),
           "the cap in the description must match the enforced one: " + description);
-      assertTrue(description.contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD), description);
+      assertTrue(description.contains("omit " + McpImageTools.PARAM_DATA_BASE64), description);
+      assertTrue(description.contains("Only the image purpose accepts"), description);
       assertTrue(description.contains("image/png") && description.contains("image/jpeg"),
           "the allowlist belongs in the description: " + description);
     }
@@ -156,11 +157,12 @@ class McpImageToolsTest {
     }
 
     @Test
-    @DisplayName("etendo_get_image_upload explains it is only for a lost PUT response")
+    @DisplayName("etendo_get_upload explains it is only for a lost PUT response and only for images")
     void statusToolExplainsItself() {
       String description = McpImageToolDefinitions.GET_IMAGE_UPLOAD_DESCRIPTION;
-      assertTrue(description.contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD), description);
+      assertTrue(description.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD), description);
       assertTrue(description.contains("imageId"), description);
+      assertTrue(description.contains(McpConstants.TOOL_NEO_LIST_ATTACHMENTS), description);
     }
   }
 
@@ -357,7 +359,7 @@ class McpImageToolsTest {
     }
 
     @Test
-    @DisplayName("over the 256 KB cap the error names etendo_request_image_upload")
+    @DisplayName("over the 256 KB cap the error names etendo_request_upload")
     void overCapNamesTheCheapPath() throws Exception {
       String oversized = "A".repeat(
           (McpConstants.IMAGE_BASE64_MAX_BYTES + 4096) / 3 * 4);
@@ -367,7 +369,7 @@ class McpImageToolsTest {
 
       assertEquals(McpConstants.ERROR_VALIDATION, result.getString(McpConstants.KEY_ERROR));
       assertTrue(result.getString(McpConstants.KEY_DETAIL)
-              .contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD),
+              .contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD),
           "assert the message, not just the status: " + result.getString(McpConstants.KEY_DETAIL));
       assertEquals(McpImageTools.OVER_CAP_ADVICE, result.getString(McpConstants.KEY_HINT));
     }
@@ -464,7 +466,7 @@ class McpImageToolsTest {
       assertEquals(McpConstants.ERROR_NOT_FOUND, result.getString(McpConstants.KEY_ERROR));
       assertEquals(McpConstants.STATUS_NOT_FOUND, result.getInt(McpConstants.KEY_STATUS));
       assertTrue(result.getString(McpConstants.KEY_HINT)
-          .contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD));
+          .contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD));
     }
 
     @Test
@@ -509,6 +511,9 @@ class McpImageToolsTest {
       assertTrue(ToolRegistry.isCrudTool(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD));
       assertTrue(ToolRegistry.isCrudTool(McpConstants.TOOL_NEO_UPLOAD_IMAGE));
       assertTrue(ToolRegistry.isCrudTool(McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD));
+      // ETP-6568: the consolidated pair never derives a spec from its name either.
+      assertTrue(ToolRegistry.isCrudTool(McpConstants.TOOL_NEO_REQUEST_UPLOAD));
+      assertTrue(ToolRegistry.isCrudTool(McpConstants.TOOL_NEO_GET_UPLOAD));
     }
 
     @Test
@@ -518,6 +523,10 @@ class McpImageToolsTest {
           McpConstants.TOOL_NEO_UPLOAD_IMAGE, new JSONObject()));
       assertEquals(null, ToolRegistry.resolveSpecName(
           McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD, null));
+      // purpose:image carries no spec: a missing one must not read as an unknown spec.
+      assertEquals(null, ToolRegistry.resolveSpecName(McpConstants.TOOL_NEO_REQUEST_UPLOAD,
+          new JSONObject()));
+      assertEquals(null, ToolRegistry.resolveSpecName(McpConstants.TOOL_NEO_GET_UPLOAD, null));
     }
   }
 }

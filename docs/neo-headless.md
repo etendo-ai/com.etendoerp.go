@@ -201,9 +201,9 @@ OAuth2 tokens (MCP clients, API keys, `client_credentials`) carry these scopes:
 | Scope | Grants |
 |-------|--------|
 | `etendo:read` | REST `GET`/`HEAD`; MCP read tools and resources |
-| `etendo:write` | REST writes **except** action routes and process specs (below); MCP write tools (`etendo_create`, `etendo_update`, `etendo_delete`, image upload) |
+| `etendo:write` | REST writes **except** action routes and process specs (below); MCP write tools (`etendo_create`, `etendo_update`, `etendo_delete`, `etendo_request_upload` and `etendo_get_upload`, ETP-6568) |
 | `etendo:process` | REST action routes `POST /{spec}/{entity}/{id}/action/{name}` and `POST` on a process spec; MCP `etendo_action` and per-spec process tools (ETP-5783: same scope as the REST action route) |
-| `etendo:report` | MCP `generate_*` report tools |
+| `etendo:report` | MCP `etendo_report` (ETP-6568; the legacy `generate_*` names, no longer listed, still ask for it) |
 | `etendo:*` | everything above |
 
 **Deprecated aliases.** The scopes were called `neo:read`, `neo:write`, `neo:process`,
@@ -4690,8 +4690,8 @@ record (complete, cancel, post, …), not the full editable/read-only column lis
 
 Some actions have no AD button column behind them: they are served by a `NeoHandler` on a spec
 whose routes are its own. The first one is **`bank-reconciliation`** (`ReconciliationHandler`), a
-report spec (`SPEC_TYPE=R`) the SPA drives through `?action=` query routes. Its `generate_*` tool
-stays retired (IMP-19: it is not a report generator); its actions are published instead.
+report spec (`SPEC_TYPE=R`) the SPA drives through `?action=` query routes. It is not offered in
+the `etendo_report` spec enum (it used to get no `generate_*` tool either) and stays retired (IMP-19: it is not a report generator); its actions are published instead.
 
 - **Declaration.** `NeoHandler#actionContracts()` returns `Map<String, NeoActionContract>` (empty by
   default). `NeoActionContract` (`schemaforge/util`) carries the name, a description, whether it
@@ -7712,7 +7712,7 @@ Other MCP-only refusals declared in §4.12.6:
 | context of a read's pre-phase (ETP-5852) | n/a | `McpHookExecutor#runReadProvider` marks it `mcpOrigin`, like every other MCP hook context |
 | journal entries of a sales invoice (ETP-5852, M-81) | neither invoice window shows an accounting tab | `sales-invoice/accounting` is published read-only like `purchase-invoice/accounting` (`FactAcctHandler`, `parentId` = the invoice); `renderTab:false`, so the app is unchanged |
 | a user's roles (ETP-5852, M-201) | the Users window's role chips (`SFUserRoleAssignments`) | read-only declared action `user/user` → `roles`: `{userId, administrator, roles:[{id,name}]}` (applied template roles + client admin), administrators only (403 otherwise); assigning stays in the app (`UserRolesReadAction`) |
-| a report spec's `AGENT_PROMPT` (ETP-5852, M-228) | n/a | appended to the `generate_<report>` tool description, as a window's reaches `etendo_discover` (`ToolRegistry#buildReportTool`) |
+| a report spec's `AGENT_PROMPT` (ETP-5852, M-228) | n/a | in the report's `etendo_discover({spec})` entry (`agentPrompt`), as a window's does. Until ETP-6568 it was appended to the `generate_<report>` tool description; the one `etendo_report` tool carries no per-report text, only one catalog line per report (§4.12.46) |
 | organization signing certificate status (ETP-5852, M-170) | the fiscal configuration's expiry warning (`GET /sws/neo/certificate`) | read-only declared action `organization/organization` → `certificate`: `{exists, validTo, daysLeft}`, never the file or its password; an organization outside the role's readable organizations answers 404 (`OrganizationCertificateAction`, `@NeoExtension`; both read `NeoCertificateHelper#activeCertificateExpiry`, and both return `validTo` as ISO `yyyy-MM-dd` — the REST endpoint returned a localized `dd/MM/yyyy` until ETP-6053, which the browser read month-first; the day is the calendar day of the stored instant in the server's default timezone on both paths, so servers in different zones can differ by one day at a UTC-midnight edge — decided and kept, pinned by `NeoCertificateHelperTest`) |
 | billing preferences sent on a contact create (ETP-5852, M-106) — `priceList`, `paymentTerms`, `paymentMethod`, `account`, `customerBlocking` and their purchase twins | cleared by `BusinessPartnerHandler` (the form fills them after the contact exists) | a value the agent itself sent is kept, the defaults pass's are still cleared; the handler declares them in `NeoHandler#createUnsetFields`, so `view:"create"` no longer marks them `serverDefaulted` and `etendo_defaults` no longer offers them (`McpServerResolvedFields#unsetOnCreate`, `McpDefaultsView#withoutExcluded`) |
 | `etendo_defaults` on a field the agent surface excludes, e.g. `goods-receipt/goodsReceiptLine.operativeUOM` (field `MCP_CONFIG` `included:false`) (ETP-5852, M-119) | served with every included field | dropped, with its `$_identifier` (`McpDefaultsView#withoutExcluded`): a field the agent may not send is not a default to offer |
@@ -9067,7 +9067,8 @@ else the user's default language, §4.12.45). Only the title is localized; the
 | Tool kind | Title source |
 |---|---|
 | Fixed (`etendo_list`, `docs`, ...) | `mcp/messages/mcp_titles_<lang>.properties` (`en`, `es`), English fallback |
-| Process (`complete_order`) and report (`generate_*`) | Translated name of the spec's AD_Process, else its AD_Window |
+| Process (`complete_order`) | Translated name of the spec's AD_Process, else its AD_Window |
+| `etendo_report`, `etendo_request_upload`, `etendo_get_upload` (ETP-6568) | the `mcp_titles_{en,es}.properties` catalog, like every fixed tool; the catalog line of each report carries the translated name of its spec |
 | Anything else | The name humanized, `neo_` prefix dropped |
 
 A title never mentions `neo`. A new fixed tool needs a `title.<tool name>` key in **both** catalogs
@@ -9147,7 +9148,7 @@ contract to the field descriptor in `etendo_schema`, `formState` and the create 
   "type": "image",
   "format": "etendo-image-id",
   "valueType": "string",
-  "hint": "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send a URL here ... call etendo_request_image_upload ... or etendo_upload_image for an image under 256 KB ... Then write the returned imageId to this field with etendo_update."
+  "hint": "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send a URL here ... call etendo_request_upload with purpose:'image' ... or the same call with data_base64 for an image under 256 KB ... Then write the returned imageId to this field with etendo_update."
 }
 ```
 
@@ -9173,7 +9174,12 @@ elicitation — i.e. it formalizes the ticket pattern. Server-side fetching of a
 considered and **rejected**: it would make the ERP an outbound HTTP client. The ticket is inbound,
 the same direction as every other NEO call.
 
-#### `etendo_request_image_upload` — the primary path (~50 tokens)
+> **Legacy names (ETP-6568).** The image flow is published as `etendo_request_upload {purpose:"image"}`
+> (the ticket; with `data_base64` the inline fallback) and `etendo_get_upload {token}`. The former
+> `etendo_request_image_upload`, `etendo_upload_image` and `etendo_get_image_upload` still run, with a
+> `supersededBy` note, and are the same code (`McpImageTools`). See §4.12.46.
+
+#### `etendo_request_upload {purpose:"image"}` — the primary path (~50 tokens)
 
 | Param | Required | Notes |
 |---|---|---|
@@ -9217,7 +9223,7 @@ an expired one. If Etendo GO ever runs multi-node, or behind a load balancer tha
 client to a node, that class must be replaced by a small AD table; the class Javadoc states the
 condition and the replacement.
 
-#### `etendo_upload_image` — the base64 fallback
+#### `etendo_request_upload {purpose:"image", data_base64}` — the base64 fallback
 
 | Param | Required | Notes |
 |---|---|---|
@@ -9227,10 +9233,10 @@ condition and the replacement.
 
 **Hard limit: 256 KB decoded** — deliberately far below the servlet's 10 MB, so nobody discovers
 the token cost by paying it. Over the cap the call is rejected with a message naming
-`etendo_request_image_upload`. Type is sniffed from magic bytes and cross-checked against a supplied
+`etendo_request_upload` (without `data_base64`). Type is sniffed from magic bytes and cross-checked against a supplied
 `mime_type`, so a lying `mime_type` cannot store an arbitrary blob.
 
-#### `etendo_get_image_upload`
+#### `etendo_get_upload`
 
 Takes the `token` and returns `{ status: "pending" | "completed", expiresAt }` plus `imageId` once
 completed — for an agent that did not see the PUT's own output. Read-only, same token.
@@ -12126,7 +12132,8 @@ resolved via whichever mechanism its own NEO handler actually gates on:
 `balance-sheet` (ETP-5483 slice 4), `profit-loss` (ETP-5483 slice 5) and `report-general-ledger`
 (ETP-5483 slice 6, the last one) are the five rows that ALSO have their own `ETGO_SF_SPEC`/
 `ETGO_SF_ENTITY` row and their own MCP report tool —
-`generate_report_trial_balance` (`TrialBalanceReportHandler`, `@Named(
+`generate_report_trial_balance` (since ETP-6568 read every `generate_<x>` of this section as `etendo_report`
+with `spec:"<x with dashes>"`; the old names still run) (`TrialBalanceReportHandler`, `@Named(
 "trialBalanceReportHandler")`), `generate_report_journal_entries` (`JournalEntriesReportHandler`,
 `@Named("journalEntriesReportHandler")`), `generate_balance_sheet` (`BalanceSheetReportHandler`,
 `@Named("balanceSheetReportHandler")`), `generate_profit_loss` (`ProfitLossReportHandler`,
@@ -15100,10 +15107,10 @@ hand links to the user and reach nobody else, so they stay closed-world.
 
 | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` |
 |---|---|---|---|
-| `etendo_list`, `etendo_get`, `etendo_schema`, `etendo_discover`, `etendo_selectors`, `etendo_defaults`, `docs`, `etendo_widget`, `etendo_vector_search`, `etendo_get_image_upload`, `etendo_list_attachments`, `etendo_get_document_pdf`, `etendo_extract_invoice_document`, `etendo_job_status`, `etendo_whoami`, `etendo_how_to`, every `generate_*` report | true | false | true |
+| `etendo_list`, `etendo_get`, `etendo_schema`, `etendo_discover`, `etendo_selectors`, `etendo_defaults`, `docs`, `etendo_widget`, `etendo_vector_search`, `etendo_get_image_upload`, `etendo_get_upload`, `etendo_list_attachments`, `etendo_get_document_pdf`, `etendo_extract_invoice_document`, `etendo_job_status`, `etendo_whoami`, `etendo_how_to`, `etendo_report`, every legacy `generate_*` report | true | false | true |
 | `etendo_create`, `etendo_request_image_upload`, `etendo_upload_image`, `etendo_feedback`, `etendo_request_document_extraction_upload` | false | false | false |
 | `etendo_delete`, `etendo_delete_attachment` | false | true | true |
-| `etendo_update`, `etendo_batch`, `etendo_job_cancel`, `etendo_action`, `etendo_action_batch`, `etendo_routine` (its steps may update and complete documents), `etendo_request_attachment_upload` (`main:true` replaces the previous main file), `etendo_send_document_email` (two calls are two emails), `etendo_generate_amortization_plan`, every process tool (`complete_order` …) | false | true (conservative) | false |
+| `etendo_update`, `etendo_batch`, `etendo_job_cancel`, `etendo_action`, `etendo_action_batch`, `etendo_routine` (its steps may update and complete documents), `etendo_request_attachment_upload` and `etendo_request_upload` (`main:true` of `purpose:"attachment"` replaces the previous main file), `etendo_send_document_email` (two calls are two emails), `etendo_generate_amortization_plan`, every process tool (`complete_order` …) | false | true (conservative) | false |
 
 Fixed in code (`McpToolAnnotations`), with **no `MCP_CONFIG` override**: annotations are per tool,
 and the shared `etendo_update` / `etendo_batch` / `etendo_action` serve every entity, so a per-entity setting
@@ -17273,6 +17280,9 @@ new accounting write nobody asked for. The note tells the agent to post again if
 
 #### 4.12.37 Attachments of a document: `etendo_request_attachment_upload`, `etendo_list_attachments`, `etendo_delete_attachment` (ETP-5715)
 
+> **ETP-6568.** The upload request is published as `etendo_request_upload {purpose:"attachment", spec, id, name, …}`;
+> `etendo_request_attachment_upload` below still runs, with a `supersededBy` note. Same handler, same checks (§4.12.46).
+
 Three MCP tools that do what the SPA's **Adjuntos** tab does, on the document itself and in **any status** (the SPA also
 attaches to completed documents). Piece A of ETP-5715 stage 2; obtaining the document's PDF and emailing it reuse this.
 
@@ -17770,6 +17780,9 @@ the ETP-5715 prompts SQL (guarded by the previous value of each row).
 `McpToolTitlesTest`, `McpAuthorizationServiceVectorTest`, `McpUsageTenantQaTest`, `McpAttachmentToolsTest`.
 
 #### 4.12.40 Creating a purchase invoice from a supplier's document (PDF or image): `etendo_request_document_extraction_upload`, `etendo_extract_invoice_document` (ETP-5715)
+
+> **ETP-6568.** The staging request is published as `etendo_request_upload {purpose:"invoice_extraction", spec, name}`;
+> `etendo_request_document_extraction_upload` below still runs, with a `supersededBy` note (§4.12.46).
 
 Piece E of ETP-5715 stage 2: the application's purchase-invoice **"Subir factura" → "Extraer y completar"**, for an agent, **with mandatory human
 supervision**. It reuses piece A (§4.12.37: the upload link, `NeoAttachmentStore`, `NeoAttachmentTarget`). Nothing is created by these tools:
@@ -18379,3 +18392,57 @@ documentation describe Etendo Classic.
   - Telemetry verb `how_to`.
 - Nothing reaches a claude.ai/desktop model that answers without searching any tool; the connector's
   display name, chosen by the user, is the only text it sees up front.
+
+#### 4.12.46 One report tool and one upload tool pair (ETP-6568, etendo-ai#51 part C)
+
+The catalog used to grow with each report (`generate_<report>`, nine of them on the F&B role, about 28 K
+characters of schema) and with each upload flow (five tools). It now holds:
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `etendo_report {spec, parameters, format}` | `etendo:report` | runs the report `spec`. The `spec` enum holds exactly the specs that used to get a `generate_*` tool: same access gate (`hasReportSpecAccess`) and same contract gate (`NeoReportCallability.resolveReportContract`), both in `McpReportTool#entryFor`. A new report adds an enum value, not a tool |
+| `etendo_request_upload {purpose, …}` | `etendo:write` | `purpose` picks the flow, see below |
+| `etendo_get_upload {token}` | `etendo:write` | looks up an **image** upload ticket (the pair of `purpose:"image"`) |
+
+**Reports.** The run is unchanged (`McpToolRouter#handleReport`). The per-report schema left `tools/list`:
+the description has one line per report (`spec - title [required parameters]`); the full schema comes from
+`etendo_discover({spec})` (`reportTool:"etendo_report"`, `reportArguments:{spec}`, `reportParameters` — the
+JSON schema of the parameters —, `formats`, plus the spec's `description` and `agentPrompt`) and from the
+422 of a bad call. All three read `McpReportTool#parametersSchema`, so they cannot drift (IMP-19).
+A call to `etendo_report` is refused with a 422 `validation_error` carrying `parameters` when it misses
+a required parameter (`missingParameters`) **or names one the report's contract does not declare**
+(`unknownParameters`); the per-report schema is no longer where the agent reads the names, so a misspelt
+one must not be dropped in silence (the IMP-40 rule, one level down). A `spec` that is not a report this role can run
+(unknown, a window, a report without a handler, or one the role cannot reach) is a 404 `not_found` with
+`available`, the reports it can run.
+
+**Uploads.** `purpose` is `image`, `attachment` or `invoice_extraction`, and each one is offered in the
+schema only when the session can serve it: `image` always; `attachment` when a window spec is reachable;
+`invoice_extraction` when `OcrConfig` declares a reachable spec. `McpUploadTools` is a dispatcher with
+no upload logic of its own:
+
+| `purpose` | Arguments | Handler | Checks kept as they were |
+|---|---|---|---|
+| `image` | `name`, `mime_type`; `data_base64` for the inline fallback (≤ 256 KB) | `McpImageTools.requestUpload` / `uploadImage` | ticket per session, magic-byte check |
+| `attachment` | `spec`, `id`, `entity`, `name`, `main`, `staged_document_id` | `McpAttachmentTools` | write tier, tenant and record check (`NeoAttachmentTarget`) |
+| `invoice_extraction` | `spec`, `name` | `McpOcrTools` | OCR spec allow-list |
+
+An argument that does not belong to the chosen purpose is refused with a 422 listing the arguments the
+purpose accepts. **Inline `data_base64` exists for `image` only**: attachments and staged invoices
+accept the presigned PUT only (a scope decision of ETP-6568; an inline path for them would be new upload
+logic). `etendo_get_upload` knows image tickets only: an attachment upload is checked with
+`etendo_list_attachments`, a staged invoice with `etendo_extract_invoice_document`.
+
+**Old names.** The nine `generate_*` names and the five upload names are no longer in `tools/list` but
+still run exactly as before (an undeclared report parameter sent to a `generate_*` name is still
+ignored), and their result gets a second `text` content item
+`{"supersededBy":{"tool":…,"arguments":{…},"hint":…}}` (`McpSupersededTools`; the first item is the
+handler's answer, untouched). An error result from the handler is annotated too; a refusal thrown before
+the handler (unknown argument, spec access) is not. They are not refused with `tool_renamed` (ETP-5602)
+because prompts and test suites still call them; refusing them is a follow-up once usage telemetry
+shows no more old-name calls.
+
+**Telemetry and annotations.** `etendo_report` counts as `report` (with the `generate_*` calls),
+`etendo_request_upload` as `upload`, `etendo_get_upload` as `upload_status`
+(`docs/mcp-usage-telemetry.md`). `etendo_report` and `etendo_get_upload` are read-only;
+`etendo_request_upload` is not additive (`main:true` replaces the previous main attachment).
