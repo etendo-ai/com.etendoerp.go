@@ -70,9 +70,9 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     try {
       Map<String, SFEntity> targets = new LinkedHashMap<>();
       var candidates = OBDal.getInstance().createCriteria(SFEntity.class);
-      candidates.add(Restrictions.eq("active", true));
-      candidates.add(Restrictions.eq("included", true));
-      candidates.add(Restrictions.eq("get", true));
+      candidates.add(Restrictions.eq(SFEntity.PROPERTY_ISACTIVE, true));
+      candidates.add(Restrictions.eq(SFEntity.PROPERTY_ISINCLUDED, true));
+      candidates.add(Restrictions.eq(SFEntity.PROPERTY_GET, true));
       candidates.addOrder(Order.asc("name"));
       for (SFEntity candidate : candidates.list()) {
         if (candidate.getADTab() == null || candidate.getADTab().getTable() == null
