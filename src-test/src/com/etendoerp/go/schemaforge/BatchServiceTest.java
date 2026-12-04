@@ -819,6 +819,8 @@ public class BatchServiceTest {
 
     try (MockedStatic<NeoRequestBodyParser> bodies = mockStatic(NeoRequestBodyParser.class);
          MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
+      bodies.when(() -> NeoRequestBodyParser.sendInvalidBody(any(), any(), any()))
+          .thenCallRealMethod();
       for (String body : (Iterable<String>) BoundedJsonParserTest.stackBreakingBodies()
           .filter(b -> b.length() < 100)::iterator) {
         HttpServletResponse response = mock(HttpServletResponse.class);

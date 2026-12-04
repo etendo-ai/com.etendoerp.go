@@ -817,13 +817,12 @@ public class McpToolRouter {
     // unmappable link on its own and attach the record to a parent nobody chose.
     McpWriteRequestSupport.requireApplicableParent(sfEntity,
         fields.optString(McpConstants.PARAM_PARENT_ID, null));
-    // ETP-5785: the parent must be a row of the caller's client or of System. Checked before the
-    // selector context, the defaults pass or resolveParentFK read it.
-    JSONObject unownedParent = McpWriteRequestSupport.refuseUnownedReferences(adTab, null,
-        fields.optString(McpConstants.PARAM_PARENT_ID, null),
-        NeoCrudHelper.snapshotBodyFields(fields));
-    if (unownedParent != null) {
-      return wrapAsErrorContent(unownedParent);
+    // ETP-4558 + ETP-5785: the declared field constraints (the same check REST and every batch
+    // create run in NeoWritePreflight), then the parent's ownership — both before the selector
+    // context, the defaults pass, resolveParentFK or any customization read the request.
+    JSONObject createRefusal = McpWritePreflight.createRefusal(sfEntity, adTab, fields);
+    if (createRefusal != null) {
+      return createRefusal;
     }
 
     String dalEntityName = adTab.getTable().getName();
@@ -1125,9 +1124,12 @@ public class McpToolRouter {
     if (targetRefusal != null) {
       return McpHookExecutor.neoResponseToMcpResult(targetRefusal);
     }
-    JSONObject updateOutOfScope = McpSpecScope.refusalFor(specName, entityName, adTab, recordId);
-    if (updateOutOfScope != null) {
-      return wrapAsErrorContent(updateOutOfScope);
+    // ETP-4558: the declared field constraints, after the target guard (a caller who cannot write
+    // the row never learns its constraints), on the fields as the agent sent them.
+    JSONObject updateRefusal = McpWritePreflight.updateRefusal(specName, entityName, sfEntity, adTab,
+        recordId, fields);
+    if (updateRefusal != null) {
+      return updateRefusal;
     }
 
 

@@ -44,6 +44,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceType;
 
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
@@ -407,13 +408,14 @@ public class RemittanceHeaderHandler extends RemittanceAccountRules implements N
     if (request == null) {
       return null;
     }
-    String raw = NeoRequestBodyParser.readRequestBody(request);
-    if (StringUtils.isBlank(raw)) {
-      return null;
-    }
     try {
+      String raw = NeoRequestBodyParser.readRequestBody(request);
+      if (StringUtils.isBlank(raw)) {
+        return null;
+      }
       return NeoRequestBodyParser.parseJsonObjectSafely(raw);
-    } catch (Exception e) {
+    } catch (MalformedJsonException e) {
+      // Oversized or malformed: no body. An IOException still propagates, as it always did.
       return null;
     }
   }
