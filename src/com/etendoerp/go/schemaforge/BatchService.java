@@ -285,8 +285,8 @@ public class BatchService {
       }
       body = BoundedJsonParser.parseObject(raw);
     } catch (JSONException e) {
-      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
-          "Invalid JSON body: " + e.getMessage());
+      // ETP-4558: an oversized body answers the stable REQUEST_TOO_LARGE.
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
       return;
     }
 
