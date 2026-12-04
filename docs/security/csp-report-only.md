@@ -8,7 +8,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
   form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data:; frame-src 'self' blob:;
-  connect-src 'self' <AWS RUM> <deployment origins>; report-uri /sws/go/csp-report;
+  connect-src 'self' <AWS RUM> <GA4> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
 - `Permissions-Policy: camera=(), geolocation=(), microphone=()`.
@@ -36,6 +36,7 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | Telemetry: AWS RUM | `connect-src` entry (hardcoded) | `INVENTORY_TELEMETRY` if reported |
 | Telemetry: Sentry/GlitchTip | origin from validated `VITE_SENTRY_DSN`, passed at render time | `UNEXPECTED` until configured |
 | Telemetry: Mixpanel (opt-in) | endpoint measured during soak | `UNEXPECTED` until added |
+| Marketing: GTM / Google Analytics 4 (only app.etendo.ai, ETP-6363) | `connect-src` GA4 origins (hardcoded); the GTM script is not allowed (no `script-src`) | `INVENTORY_MARKETING` |
 | SSO (Google) | identity verified server-side; no script/frame entry allowed | `INVENTORY_SSO` (Google sign-in hosts) |
 | Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |

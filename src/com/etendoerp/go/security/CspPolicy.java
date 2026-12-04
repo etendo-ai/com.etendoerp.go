@@ -22,7 +22,8 @@ import java.util.regex.Pattern;
 
 /**
  * Builds the Content-Security-Policy-Report-Only value and exposes the Permissions-Policy value
- * (ADR-0002 D3/D4). The baseline is the strictest start; each extra {@code connect-src} origin
+ * (ADR-0002 D3/D4). The baseline is the strictest start; {@code connect-src} also carries the
+ * hardcoded AWS RUM and marketing analytics (GA4 via GTM) origins; each extra {@code connect-src} origin
  * must come from validated deployment configuration and anything invalid fails closed instead of
  * producing a permissive policy.
  *
@@ -43,6 +44,13 @@ public final class CspPolicy {
   public static final String REPORTING_GROUP = "csp-endpoint";
   /** Hardcoded AWS RUM data plane (app-shell {@code lib/rum.js}). */
   public static final String AWS_RUM_ORIGIN = "https://dataplane.rum.eu-west-3.amazonaws.com";
+  /**
+   * Google Analytics 4 collection endpoints, loaded by marketing's GTM container (app-shell
+   * {@code lib/marketing/gtm.js}, ETP-6363). Listed one by one: wildcards are never allowed.
+   */
+  public static final List<String> MARKETING_ANALYTICS_ORIGINS = List.of(
+      "https://www.google-analytics.com", "https://region1.google-analytics.com",
+      "https://analytics.google.com", "https://region1.analytics.google.com");
 
   /** Directives that do not depend on the deployment, in emission order. */
   static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
@@ -72,6 +80,7 @@ public final class CspPolicy {
     List<String> connect = new ArrayList<>();
     connect.add("'self'");
     connect.add(AWS_RUM_ORIGIN);
+    connect.addAll(MARKETING_ANALYTICS_ORIGINS);
     for (String origin : extraConnectOrigins) {
       if (origin == null || !HTTPS_ORIGIN.matcher(origin).matches()) {
         throw new IllegalArgumentException("Invalid CSP connect-src origin: " + origin);

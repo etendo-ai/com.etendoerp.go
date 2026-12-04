@@ -171,6 +171,22 @@ class CspReportSanitizerTest {
   }
 
   @Test
+  void classifiesMarketingAnalytics() throws Exception {
+    assertEquals("INVENTORY_MARKETING", CspReportSanitizer.sanitize(legacy(
+        "https://region1.google-analytics.com/g/collect?v=2&tid=G-X", "https://app.etendo.ai/",
+        "connect-src")).orElseThrow().getString("classification"));
+    assertEquals("INVENTORY_MARKETING", CspReportSanitizer.sanitize(legacy(
+        "https://www.googletagmanager.com/gtm.js?id=GTM-N8JMRDH9", "https://app.etendo.ai/",
+        "script-src")).orElseThrow().getString("classification"));
+    assertEquals("UNEXPECTED", CspReportSanitizer.sanitize(legacy(
+        "https://google-analytics.com.evil.test/x", "https://app.etendo.ai/", "connect-src"))
+        .orElseThrow().getString("classification"));
+    assertEquals("UNEXPECTED", CspReportSanitizer.sanitize(legacy(
+        "https://evil.test/x", "https://app.etendo.ai/", "connect-src"))
+        .orElseThrow().getString("classification"));
+  }
+
+  @Test
   void classifiesPreviewAndSso() throws Exception {
     assertEquals("INVENTORY_PREVIEW", CspReportSanitizer.sanitize(
         legacy("https://go.test/attachments/x.pdf", "https://go.test/app", "frame-src"))

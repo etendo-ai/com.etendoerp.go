@@ -46,7 +46,29 @@ class CspPolicyTest {
         "frame-src 'self' blob:", "report-uri /sws/go/csp-report", "report-to csp-endpoint"}) {
       assertTrue(csp.contains(d), d);
     }
-    assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"));
+    assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"
+        + " https://www.google-analytics.com https://region1.google-analytics.com"
+        + " https://analytics.google.com https://region1.analytics.google.com;"));
+  }
+
+  @Test
+  void connectSrcAllowsMarketingAnalyticsOrigins() {
+    String csp = CspPolicy.reportOnlyValue("/r", List.of("https://glitchtip.example.com"));
+    List<String> tokens = new ArrayList<>();
+    for (String d : csp.split("; ")) {
+      if (d.startsWith("connect-src ")) {
+        tokens = List.of(d.split(" "));
+      }
+    }
+    int rum = tokens.indexOf(CspPolicy.AWS_RUM_ORIGIN);
+    int deployment = tokens.indexOf("https://glitchtip.example.com");
+    assertTrue(rum > 0);
+    assertEquals(4, CspPolicy.MARKETING_ANALYTICS_ORIGINS.size());
+    for (String origin : CspPolicy.MARKETING_ANALYTICS_ORIGINS) {
+      int i = tokens.indexOf(origin);
+      assertTrue(i > rum && i < deployment, origin);
+      assertTrue(origin.matches("https://[a-z0-9.-]+") && !origin.contains("*"), origin);
+    }
   }
 
   @Test

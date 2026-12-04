@@ -19,6 +19,8 @@ package com.etendoerp.go.security;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
@@ -41,6 +43,18 @@ public final class CspReportSanitizer {
   static final String REDACTED = "[redacted]";
 
   private static final Set<String> TELEMETRY_HOSTS = Set.of("dataplane.rum.eu-west-3.amazonaws.com");
+  /** GA4 collection hosts (from {@link CspPolicy}) plus the GTM script host; exact match only. */
+  private static final Set<String> MARKETING_HOSTS;
+
+  static {
+    Set<String> hosts = new HashSet<>();
+    for (String origin : CspPolicy.MARKETING_ANALYTICS_ORIGINS) {
+      hosts.add(URI.create(origin).getHost());
+    }
+    hosts.add("www.googletagmanager.com");
+    MARKETING_HOSTS = Collections.unmodifiableSet(hosts);
+  }
+
   /** Hosts of the Google sign-in flow; the SPA verifies identity server-side, so none is allowed. */
   private static final Set<String> SSO_HOSTS = Set.of("accounts.google.com", "apis.google.com",
       "www.gstatic.com");
@@ -181,6 +195,9 @@ public final class CspReportSanitizer {
     String host = host(blocked);
     if (TELEMETRY_HOSTS.contains(host)) {
       return "INVENTORY_TELEMETRY";
+    }
+    if (MARKETING_HOSTS.contains(host)) {
+      return "INVENTORY_MARKETING";
     }
     if (SSO_HOSTS.contains(host)) {
       return "INVENTORY_SSO";
