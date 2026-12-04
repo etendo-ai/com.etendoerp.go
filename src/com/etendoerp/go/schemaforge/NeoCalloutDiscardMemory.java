@@ -64,6 +64,28 @@ final class NeoCalloutDiscardMemory {
   private final Map<String, Integer> skips = new LinkedHashMap<>();
 
   /**
+   * A copy of this memory's decisions with no skip counts (ETP-6540): the starting point of the next
+   * row of an async job, so what the committed rows learned is reused without being counted twice.
+   */
+  NeoCalloutDiscardMemory copyDecisions() {
+    NeoCalloutDiscardMemory copy = new NeoCalloutDiscardMemory();
+    copy.decisions.putAll(decisions);
+    return copy;
+  }
+
+  /**
+   * Adds what a row of an async job did to this job-level memory (ETP-6540). The row's skip counts
+   * always count (they happened); its decisions only when {@code includeDecisions}, i.e. when the
+   * row committed. A key already decided here keeps its decision (the first outcome per key wins).
+   */
+  void absorb(NeoCalloutDiscardMemory row, boolean includeDecisions) {
+    if (includeDecisions) {
+      row.decisions.forEach(decisions::putIfAbsent);
+    }
+    row.skips.forEach((key, count) -> skips.merge(key, count, Integer::sum));
+  }
+
+  /**
    * Builds the memory key for one callout invocation.
    *
    * @param tabId       the tab whose callout runs

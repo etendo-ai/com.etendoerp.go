@@ -1089,7 +1089,7 @@ Inside one batch request, `NeoCalloutDiscardMemory` (held by `NeoBatchScope`, op
 - a row that leaves one of the kept fields blank, or triggers with another value, has another key
   and runs the callout;
 - the memory exists only when the request opted in and the kill switch is off; it dies with the
-  request (`finally`), is never consulted outside `/sws/neo/batch` and `etendo_batch`, and is wired only into the create cascade (`NeoCrudHandler#executePostCalloutCascade`)
+  request (`finally`) — or, for an async job, with the job whose committed rows it spans (§4.3.7, ETP-6540) — is never consulted outside `/sws/neo/batch` and `etendo_batch`, and is wired only into the create cascade (`NeoCrudHandler#executePostCalloutCascade`)
   — not the `/defaults` endpoint, not the interactive callout, not `executeCalloutsForTriggerFields`.
 
 Logged as `[NEO-PERF] batch callout skip learned key=… outputs=…` when a key becomes skippable, and
@@ -1924,6 +1924,19 @@ nothing), so each record is deleted in its own transaction, a record in use fail
 `processedRows` / `totalRows` give the progress. The SPA's grid "Delete selected" uses this path for two
 or more rows (`useBulkRowDelete`): one request instead of one `DELETE` per row, paced by the job workers
 rather than by the browser.
+
+**Per-job batch state (ETP-6540).** Each row of an async job is its own `executeBatch` (own scope, own
+Hibernate session, own commit), which used to make every row pay the "first row" cost the synchronous
+batch pays once. `BatchJobService.execute` now opens a `NeoBatchScope.JobCarry` around the row loop
+(closed in the same `finally` as `unbind()`, so a pooled thread never keeps it). A row starts from what
+the **committed** rows of the job learned: the callout-discard decisions, the memo answers that do not
+belong to a DAL session (`null`, `String`, `Boolean`, `Number`, `Enum`, decided on the stored value) and
+the kill-switch answer (read once per job). A row that is refused, throws or fails to commit contributes
+nothing but its counters (`BatchService` calls `NeoBatchScope.markCommitted()` right after the commit).
+DAL objects (`SFSpec`, `SFEntity`) are still reloaded per row. A synchronous batch is unchanged. The
+`[NEO-PERF] batch callout skip…` and `batch memo … loadMs=` summaries are logged once per job, and each
+job ends with `[NEO-PERF] batch job id=… rows=… ops=… run=…ms store=…ms` (row execution vs
+`readControl`+`flush` store traffic). The SPA polls a job every 500 ms (`JOB_POLL_INTERVAL_MS`).
 
 #### Failure body: `message` + `messageKeys` (ETP-5316)
 

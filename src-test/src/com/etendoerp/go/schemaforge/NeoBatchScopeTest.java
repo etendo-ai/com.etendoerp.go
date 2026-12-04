@@ -387,4 +387,209 @@ public class NeoBatchScopeTest {
     assertEquals("a.Owner|spec", NeoBatchScope.namespaceOf("a.Owner|spec"));
     assertEquals("plain", NeoBatchScope.namespaceOf("plain"));
   }
+
+  // ── async job carry: the rows of one job share what the committed rows learned ──
+
+  private static final java.util.Set<String> NONE = java.util.Set.of();
+
+  /** Runs one row of a job: opens a scope, runs {@code body}, closes it. */
+  private static void row(boolean commit, Runnable body) {
+    NeoBatchScope previous = NeoBatchScope.open(true, true);
+    try {
+      body.run();
+      if (commit) {
+        NeoBatchScope.markCommitted();
+      }
+    } finally {
+      NeoBatchScope.close(previous);
+    }
+  }
+
+  private static boolean skipsKey(String key) {
+    return NeoBatchScope.currentCalloutDiscardMemory().shouldSkip(key);
+  }
+
+  @Test
+  public void testCommittedRowsOfOneJobShareTheCalloutDiscardDecisions() {
+    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(false);
+      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+      try {
+        String key = NeoCalloutDiscardMemory.keyFor("T", "f", "v", NONE);
+        row(true, () -> {
+          assertFalse(skipsKey(key));
+          NeoBatchScope.currentCalloutDiscardMemory().recordOutcome(key, NONE, NONE, false);
+        });
+        row(true, () -> assertTrue("row 2 reuses what row 1 learned", skipsKey(key)));
+      } finally {
+        NeoBatchScope.closeJob(job);
+      }
+      assertNull(NeoBatchScope.currentJob());
+      NeoBatchScope.JobCarry next = NeoBatchScope.openJob();
+      try {
+        String key = NeoCalloutDiscardMemory.keyFor("T", "f", "v", NONE);
+        row(true, () -> assertFalse("a new job starts empty", skipsKey(key)));
+      } finally {
+        NeoBatchScope.closeJob(next);
+      }
+    }
+  }
+
+  @Test
+  public void testARowThatFailsHandsNothingToTheNextRows() {
+    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(false);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      AtomicInteger loads = new AtomicInteger();
+      String key = NeoCalloutDiscardMemory.keyFor("T", "f", "v", NONE);
+      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+      try {
+        row(true, () -> NeoBatchScope.memoize("a.Owner|k|committed", () -> "ok"));
+        row(false, () -> {
+          NeoBatchScope.memoize("a.Owner|k|failed", () -> {
+            loads.incrementAndGet();
+            return "rolled-back";
+          });
+          NeoBatchScope.currentCalloutDiscardMemory().recordOutcome(key, NONE, NONE, false);
+        });
+        row(true, () -> {
+          assertEquals("committed answer is a hit", "ok",
+              NeoBatchScope.memoize("a.Owner|k|committed", () -> "reloaded"));
+          NeoBatchScope.memoize("a.Owner|k|failed", () -> {
+            loads.incrementAndGet();
+            return "again";
+          });
+          assertFalse("the failed row's decision is dropped", skipsKey(key));
+        });
+        assertEquals("the failed row's answer is reloaded", 2, loads.get());
+      } finally {
+        NeoBatchScope.closeJob(job);
+      }
+    }
+  }
+
+  @Test
+  public void testTheKillSwitchIsEvaluatedOncePerJobAndOnMeansNoMemory() {
+    try (MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
+      AtomicInteger reads = new AtomicInteger();
+      flags.when(() -> GoFeatureFlags.isEnabled(
+          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenAnswer(i -> {
+            reads.incrementAndGet();
+            return false;
+          });
+      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+      try {
+        for (int i = 0; i < 3; i++) {
+          row(true, () -> assertNotNull(NeoBatchScope.currentCalloutDiscardMemory()));
+        }
+      } finally {
+        NeoBatchScope.closeJob(job);
+      }
+      assertEquals(1, reads.get());
+
+      flags.when(() -> GoFeatureFlags.isEnabled(
+          eq(GoFeatureFlags.FLAG_BATCH_CALLOUT_SKIP_DISABLED), any())).thenReturn(true);
+      NeoBatchScope.JobCarry off = NeoBatchScope.openJob();
+      try {
+        for (int i = 0; i < 2; i++) {
+          row(true, () -> assertNull(NeoBatchScope.currentCalloutDiscardMemory()));
+        }
+      } finally {
+        NeoBatchScope.closeJob(off);
+      }
+    }
+  }
+
+  @Test
+  public void testOnlySessionIndependentValuesAreCarriedAcrossRows() {
+    assertTrue(NeoBatchScope.isCarriable(null));
+    assertTrue(NeoBatchScope.isCarriable("s"));
+    assertTrue(NeoBatchScope.isCarriable(Boolean.TRUE));
+    assertTrue(NeoBatchScope.isCarriable(3));
+    assertTrue(NeoBatchScope.isCarriable(java.util.concurrent.TimeUnit.SECONDS));
+    assertFalse(NeoBatchScope.isCarriable(new Object()));
+    assertFalse(NeoBatchScope.isCarriable(new java.util.ArrayList<String>()));
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(false);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class), mock(Session.class));
+      AtomicInteger objectLoads = new AtomicInteger();
+      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+      try {
+        row(true, () -> {
+          NeoBatchScope.memoize("a.Owner|str|1", () -> "id");
+          NeoBatchScope.memoize("a.Owner|nil|1", () -> null);
+          NeoBatchScope.memoize("a.Owner|obj|1", () -> {
+            objectLoads.incrementAndGet();
+            return new Object();
+          });
+        });
+        assertEquals(java.util.Set.of("a.Owner|str|1", "a.Owner|nil|1"), job.memoAnswers().keySet());
+        row(true, () -> {
+          NeoBatchScope.memoize("a.Owner|str|1", () -> "other");
+          NeoBatchScope.memoize("a.Owner|nil|1", () -> "other");
+          NeoBatchScope.memoize("a.Owner|obj|1", () -> {
+            objectLoads.incrementAndGet();
+            return new Object();
+          });
+        });
+        assertEquals("the object is a miss in the next row", 2, objectLoads.get());
+      } finally {
+        NeoBatchScope.closeJob(job);
+      }
+    }
+  }
+
+  @Test
+  public void testMemoizeReportsLoadTimeOnMissesOnly() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      NeoBatchScope previous = NeoBatchScope.open(false);
+      try {
+        NeoBatchScope.memoize("a.Owner|slow|x", () -> {
+          try {
+            Thread.sleep(20);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return 1;
+        });
+        int loadAfterMiss = NeoBatchScope.currentMemoStats().get("a.Owner|slow")[2];
+        assertTrue(loadAfterMiss >= 10);
+        NeoBatchScope.memoize("a.Owner|slow|x", () -> 2);
+        assertEquals("a hit adds no load time", loadAfterMiss,
+            NeoBatchScope.currentMemoStats().get("a.Owner|slow")[2]);
+      } finally {
+        NeoBatchScope.close(previous);
+      }
+    }
+  }
+
+  @Test
+  public void testASynchronousScopeIgnoresMarkCommittedAndCloseJobClearsTheThread() {
+    NeoBatchScope previous = NeoBatchScope.open(false);
+    try {
+      NeoBatchScope.markCommitted();
+      assertNull(NeoBatchScope.currentJob());
+    } finally {
+      NeoBatchScope.close(previous);
+    }
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    assertNotNull(NeoBatchScope.currentJob());
+    try {
+      throw new IllegalStateException("a row threw");
+    } catch (IllegalStateException expected) {
+      NeoBatchScope.closeJob(job);
+    }
+    assertNull(NeoBatchScope.currentJob());
+    NeoBatchScope.closeJob(null);
+  }
 }

@@ -508,6 +508,8 @@ public class BatchService {
       // so a subsequent rollbackQuietly would log a misleading "no session" error.
       commitAttempted = true;
       OBDal.getInstance().commitAndClose();
+      // ETP-6540: durable; inside an async job this row may now hand what it learned to the next ones.
+      NeoBatchScope.markCommitted();
       log.info("[BATCH] committed {} operation(s)", opResults.length());
       // ETP-5791: side effects deferred until the batch is durable (see
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope

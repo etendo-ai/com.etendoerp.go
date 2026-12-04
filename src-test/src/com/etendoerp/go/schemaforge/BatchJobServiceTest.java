@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -444,6 +445,83 @@ public class BatchJobServiceTest {
     });
     executor.runAll();
     assertFalse(status(ALICE, id).getJSONArray("rows").getJSONObject(0).getBoolean("safeToResend"));
+  }
+
+  /** A runner that records the job state open on the worker thread while it runs a row. */
+  private static BatchJobService.RowRunner recordingCarry(List<NeoBatchScope.JobCarry> seen) {
+    return rowOps -> {
+      seen.add(NeoBatchScope.currentJob());
+      return committing(new ArrayList<>()).run(rowOps);
+    };
+  }
+
+  @Test
+  public void aJobOpensOneCarryAroundAllItsRowsAndRemovesItAtTheEnd() throws Exception {
+    List<NeoBatchScope.JobCarry> seen = new ArrayList<>();
+    submit(ALICE, rows(3), recordingCarry(seen));
+    executor.runAll();
+
+    assertEquals(3, seen.size());
+    assertNotNull(seen.get(0));
+    assertSame(seen.get(0), seen.get(1));
+    assertSame(seen.get(0), seen.get(2));
+    assertNull("nothing stays on the pooled thread", NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aJobWhoseRunnerThrowsStillRemovesItsCarry() throws Exception {
+    List<NeoBatchScope.JobCarry> seen = new ArrayList<>();
+    submit(ALICE, rows(2), rowOps -> {
+      seen.add(NeoBatchScope.currentJob());
+      throw new IllegalStateException("boom");
+    });
+    executor.runAll();
+
+    assertEquals(2, seen.size());
+    assertSame("a throwing row does not end the carry", seen.get(0), seen.get(1));
+    assertNull(NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aJobCancelledBetweenRowsRemovesItsCarry() throws Exception {
+    String[] holder = new String[1];
+    List<NeoBatchScope.JobCarry> seen = new ArrayList<>();
+    holder[0] = submit(ALICE, rows(3), rowOps -> {
+      seen.add(NeoBatchScope.currentJob());
+      service.cancel(ALICE, holder[0]);
+      return committing(new ArrayList<>()).run(rowOps);
+    });
+    executor.runAll();
+
+    assertEquals("CANCELLED", status(ALICE, holder[0]).getString("state"));
+    assertEquals(1, seen.size());
+    assertNull(NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aJobWhoseUnbindThrowsStillRemovesItsCarry() throws Exception {
+    binder.failUnbind = true;
+    submit(ALICE, rows(1), committing(new ArrayList<>()));
+    try {
+      executor.runAll();
+    } catch (IllegalStateException expected) {
+      // the executor surfaces the worker's escaped exception; the carry must be gone anyway
+    }
+    assertNull(NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aFinishedJobNoLongerCountsAsActiveWhenItsStatusSaysDone() throws Exception {
+    fill(ALICE, BatchJobService.MAX_ACTIVE_PER_USER);
+    assertEquals(429, submitStatus(ALICE));
+    String[] done = new String[1];
+    store.jobs.keySet().stream().findFirst().ifPresent(k -> done[0] = k);
+    executor.runAll();
+
+    assertTrue(status(ALICE, done[0]).getBoolean("done"));
+    assertEquals("the same state field feeds both", 0,
+        store.countActiveForUser(ALICE.clientId(), ALICE.userId()));
+    assertEquals(-1, submitStatus(ALICE));
   }
 
   @Test
@@ -989,6 +1067,7 @@ public class BatchJobServiceTest {
     int unbinds;
     int rollbacks;
     boolean failBind;
+    boolean failUnbind;
     Owner lastOwner;
 
     @Override
@@ -1008,6 +1087,9 @@ public class BatchJobServiceTest {
     @Override
     public void unbind() {
       unbinds++;
+      if (failUnbind) {
+        throw new IllegalStateException("cannot unbind");
+      }
     }
   }
 
