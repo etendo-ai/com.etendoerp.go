@@ -22,6 +22,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mockStatic;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
@@ -29,6 +31,10 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.Test;
+import org.mockito.MockedStatic;
+
+import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
  * Parsing and shape checks of the attribute part of a Product list request, and the HQL built from it (ETP-5977, H9).
@@ -159,5 +165,73 @@ public class AttributeListRequestTest {
   @Test
   public void likeWildcardsInAPrefixAreEscaped() {
     assertEquals("a!%b!_c!!", AttributeListHql.escapeLike("a%b_c!"));
+  }
+
+  // ---- refusal of inconsistent list parameters ----
+
+  private static String refusalCode(String... kv) throws Exception {
+    NeoResponse response = AttributeListRequest.refusal(params(kv));
+    return response == null ? null : response.getBody().getJSONObject("error").getString("code");
+  }
+
+  @Test
+  public void everyOrphanParameterIsRefused() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+      for (String[] kv : new String[][] { { "attrSortDir", "desc" }, { "attrFilterEq", "x" },
+          { "attrFilterMin", "1" }, { "attrFilterMax", "1" }, { "attrFilterPrefix", "x" },
+          { "attrFilters", "[]", "attrFilterDef", NUM }, { "attrFilters", "[]", "attrFilterMin", "1" } }) {
+        assertEquals(String.join(",", kv), "custom_fields_orphan_parameter", refusalCode(kv));
+      }
+    }
+  }
+
+  @Test
+  public void aWellFormedRequestIsNotRefused() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+
+      assertNull(AttributeListRequest.refusal(null));
+      assertNull(AttributeListRequest.refusal(params()));
+      assertNull(refusalCode("attrSortDef", NUM, "attrSortDir", "desc"));
+      assertNull(refusalCode("attrFilterDef", NUM, "attrFilterMin", "1"));
+      assertNull(refusalCode("attrFilters", "[]"));
+    }
+  }
+
+  @Test
+  public void listCriteriaCombinedWithAnAttributeFilterOrSortIsRefused() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+      for (String list : new String[] { "criteria", "_sortBy" }) {
+        for (String[] attr : new String[][] { { "attrFilters", "[]" }, { "attrFilterDef", NUM, "attrFilterMin", "1" },
+            { "attrSortDef", NUM } }) {
+          String[] kv = new String[attr.length + 2];
+          System.arraycopy(attr, 0, kv, 0, attr.length);
+          kv[attr.length] = list;
+          kv[attr.length + 1] = "x";
+          assertEquals(list + " + " + attr[0], "custom_fields_with_list_criteria", refusalCode(kv));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void aSummaryFetchIsRefused() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+
+      assertEquals("custom_fields_with_list_criteria", refusalCode("_summary", "x"));
+      assertEquals("custom_fields_with_list_criteria", refusalCode("_summary", "x", "attrSortDef", NUM));
+    }
+  }
+
+  @Test
+  public void theGridPayloadWithListCriteriaPasses() throws Exception {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+
+      assertNull(refusalCode("attrGrid", "true", "criteria", "x", "_sortBy", "name"));
+    }
   }
 }
