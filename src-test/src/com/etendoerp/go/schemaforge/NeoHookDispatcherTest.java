@@ -18,39 +18,60 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+
+import javax.enterprise.inject.spi.Bean;
+import javax.enterprise.inject.spi.BeanManager;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoAuditTokenRefresh;
+import com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler;
+import com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
+import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 
 /**
  * Unit tests for {@link NeoHookDispatcher}.
  * Verifies hook resolution, chain execution, and error handling.
  *
+ * <p>The contacts cases build {@link NeoExtensionIndex} for real from the handlers' own
+ * {@link NeoExtension} annotations; only {@link WeldUtils}'s bean manager is mocked.
+ *
  * @covers com.etendoerp.go.schemaforge.NeoHookDispatcher
  * @covers com.etendoerp.go.schemaforge.NeoSubEndpointDispatcher
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler
+ * @covers com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler
+ * @covers com.etendoerp.go.schemaforge.util.NeoExtensionIndex
  */
 class NeoHookDispatcherTest {
 
@@ -475,6 +496,98 @@ class NeoHookDispatcherTest {
       guard.verify(() -> NeoActionRecordGuard.refusalFor(Mockito.any(), Mockito.any()), never());
     }
   }
+
+  // ── @NeoExtension contacts customizations: index binding and CALLOUT post-hook ──
+
+  /**
+   * Both contacts payment-method customizations are bound by annotation; the deployment also
+   * holds {@link BusinessPartnerHandler}, bound to {@code contacts/businessPartner}, which must not
+   * claim either pair. If this binding broke, their {@code afterHandle} would silently never run.
+   */
+  @ParameterizedTest(name = "contacts/{0}")
+  @CsvSource({
+      "customer, com.etendoerp.go.schemaforge.handlers.ContactCustomerTabHandler",
+      "vendorCreditor, com.etendoerp.go.schemaforge.handlers.ContactVendorTabHandler"
+  })
+  @DisplayName("NeoExtensionIndex resolves each contacts entity to its @NeoExtension handler")
+  void indexResolvesContactsCustomizations(String entityName, String expectedClass) {
+    NeoExtensionIndex.invalidate();
+    BeanManager bm = contactsBeanManager();
+    try (MockedStatic<WeldUtils> weld = Mockito.mockStatic(WeldUtils.class)) {
+      weld.when(WeldUtils::getStaticInstanceBeanManager).thenReturn(bm);
+
+      NeoHandler resolved = NeoExtensionIndex.resolve("contacts", entityName, null);
+
+      assertNotNull(resolved, "contacts/" + entityName + " must resolve by annotation");
+      assertEquals(expectedClass, resolved.getClass().getName());
+    } finally {
+      NeoExtensionIndex.invalidate();
+    }
+  }
+
+  /**
+   * A CALLOUT on a contacts entity with no {@code Java_Qualifier} reaches the annotated handler's
+   * {@code afterHandle} with the callout response as its previous result, and the dispatcher
+   * returns it without the non-column {@code ismulticurrencyenabled} key — every other update and
+   * combo is kept.
+   */
+  @ParameterizedTest(name = "contacts/{0}")
+  @CsvSource({ "customer, paymentMethod", "vendorCreditor, pOPaymentMethod" })
+  @DisplayName("CALLOUT on contacts strips ismulticurrencyenabled through the annotated handler")
+  void calloutStripsNonColumnKeyThroughAnnotatedHandler(String entityName, String field)
+      throws Exception {
+    SFEntity entity = mock(SFEntity.class);
+    when(entity.getJavaQualifier()).thenReturn(null);
+    when(spec.getName()).thenReturn("contacts");
+    when(servlet.findEntity("spec-id-1", entityName)).thenReturn(entity);
+
+    JSONObject calloutBody = new JSONObject()
+        .put("updates", new JSONObject()
+            .put("ismulticurrencyenabled", "N")
+            .put("account", "FINACC-1"))
+        .put("combos", new JSONObject().put("account", "[]"));
+    NeoResponse calloutResponse = NeoResponse.ok(calloutBody);
+
+    NeoExtensionIndex.invalidate();
+    NeoResponse result;
+    BeanManager bm = contactsBeanManager();
+    try (MockedStatic<WeldUtils> weld = Mockito.mockStatic(WeldUtils.class)) {
+      weld.when(WeldUtils::getStaticInstanceBeanManager).thenReturn(bm);
+
+      result = dispatcher.dispatchWithHooks(spec, entityName, NeoEndpointType.CALLOUT, field,
+          "POST", () -> calloutResponse);
+    } finally {
+      NeoExtensionIndex.invalidate();
+    }
+
+    assertSame(calloutResponse, result, "the post-hook refines the callout response in place");
+    JSONObject updates = result.getBody().getJSONObject("updates");
+    assertFalse(updates.has("ismulticurrencyenabled"), "non-column key must be dropped");
+    assertEquals("FINACC-1", updates.getString("account"));
+    assertEquals("[]", result.getBody().getJSONObject("combos").getString("account"));
+    servletSupportStatic.verify(() -> NeoServletSupport.lookupHandler(anyString()), never());
+  }
+
+  /** A bean manager deploying the two contacts customizations plus the qualifier-bound one. */
+  private static BeanManager contactsBeanManager() {
+    BeanManager bm = mock(BeanManager.class);
+    Set<Bean<?>> beans = new LinkedHashSet<>();
+    beans.add(deployedBean(bm, new ContactCustomerTabHandler()));
+    beans.add(deployedBean(bm, new ContactVendorTabHandler()));
+    beans.add(deployedBean(bm, new BusinessPartnerHandler()));
+    when(bm.getBeans(NeoHandler.class, WeldUtils.ANY_LITERAL)).thenReturn(beans);
+    return bm;
+  }
+
+  /** A CDI bean for {@code instance}: its declared class, and the instance as its reference. */
+  @SuppressWarnings({ "rawtypes", "unchecked" })
+  private static Bean<?> deployedBean(BeanManager bm, NeoHandler instance) {
+    Bean bean = mock(Bean.class);
+    doReturn(instance.getClass()).when(bean).getBeanClass();
+    doReturn(instance).when(bm).getReference(same(bean), eq(NeoHandler.class), any());
+    return bean;
+  }
+
   // ── ETP-5680: the hook context of a sub-endpoint carries the request's query string ──
 
   @Test

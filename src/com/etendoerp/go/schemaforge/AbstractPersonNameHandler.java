@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 
 import org.apache.commons.lang3.StringUtils;
 import org.codehaus.jettison.json.JSONObject;
@@ -123,6 +124,26 @@ public abstract class AbstractPersonNameHandler implements NeoHandler {
     if (StringUtils.isNotBlank(derived)) {
       body.put(FIELD_NAME, truncateToMaxNameLength(derived));
     }
+  }
+
+  /**
+   * Refuses a {@code POST} whose name is still blank once {@link #deriveName} has run: no name and
+   * no usable first or last name. The entity's name column is mandatory and nothing else fills it,
+   * so without this the insert reaches the database and fails there, logging a Hibernate SQL ERROR
+   * for what is only a caller error. The response is the same 400 the not-null fallback returns.
+   * Opt-in: only subclasses that call it are affected.
+   *
+   * @param ctx the request context, read for the HTTP method
+   * @param body the request body, after {@link #deriveName}
+   * @return the {@code MISSING_REQUIRED_FIELDS} response, or {@code null} when the request may go on
+   */
+  protected final NeoResponse missingNameOnCreate(NeoContext ctx, JSONObject body) {
+    if (!METHOD_POST.equals(ctx.getHttpMethod())
+        || (!body.isNull(FIELD_NAME) && StringUtils.isNotBlank(trimmedField(body, FIELD_NAME)))) {
+      return null;
+    }
+    return NeoCrudHandler.buildMissingRequiredFieldsResponse(List.of(FIELD_NAME),
+        "Missing required fields");
   }
 
   /**

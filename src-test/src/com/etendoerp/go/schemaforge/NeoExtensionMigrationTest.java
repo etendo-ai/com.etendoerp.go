@@ -69,6 +69,7 @@ import org.openbravo.model.ad.access.Role;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.handlers.ContactHandler;
 import com.etendoerp.go.schemaforge.handlers.PaymentInReactivateHandler;
 import com.etendoerp.go.schemaforge.handlers.PaymentOutReactivateHandler;
 import com.etendoerp.go.schemaforge.handlers.ReactivatePaymentHandler;
@@ -146,6 +147,7 @@ class NeoExtensionMigrationTest {
       new Binding(ReconciliationHandler.class, "bank-reconciliation", "bank-reconciliation"),
       new Binding(BankStatementsHandler.class, "bank-statements", "bank-statements"),
       new Binding(BusinessPartnerHandler.class, "contacts", "businessPartner"),
+      new Binding(ContactHandler.class, "contacts", "contact"),
       new Binding(ContactsLocationAddressHandler.class, "contacts", "locationAddress"),
       // ETP-6148 / ETP-6154: the bank connection report spec, its row's qualifier removed.
       new Binding(FinancialAccountBankConnectionHandler.class, "financial-account-bank-connection",
