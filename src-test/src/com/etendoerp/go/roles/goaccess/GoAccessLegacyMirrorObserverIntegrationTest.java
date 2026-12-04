@@ -113,10 +113,6 @@ public class GoAccessLegacyMirrorObserverIntegrationTest extends WeldBaseTest {
     assertNull(goAccess(role, PROCESS_FEATURE));
   }
 
-  private Role role() {
-    return role(true);
-  }
-
   /**
    * A role and its grant saved in one transaction with a single flush: the role is not in the
    * database yet when the observer runs, so the mirror (which never flushes inside the event)
@@ -131,6 +127,10 @@ public class GoAccessLegacyMirrorObserverIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().refresh(access);
     assertEquals(role.getId(), access.getRole().getId());
     assertEquals(true, access.isActive());
+  }
+
+  private Role role() {
+    return role(true);
   }
 
   private Role role(boolean flush) {
