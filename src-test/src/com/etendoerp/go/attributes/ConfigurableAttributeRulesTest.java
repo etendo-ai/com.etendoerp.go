@@ -35,20 +35,21 @@ import org.junit.Test;
 public class ConfigurableAttributeRulesTest {
 
   @Test
-  public void textAndNumberAreTheSupportedTypes() {
-    assertTrue(ConfigurableAttributeRules.isSupportedType("T"));
-    assertTrue(ConfigurableAttributeRules.isSupportedType("N"));
+  public void textNumberDateAndEnumAreTheSupportedTypes() {
+    for (String type : new String[] { "T", "N", "D", "L" }) {
+      assertTrue(type, ConfigurableAttributeRules.isSupportedType(type));
+      assertNull(type, ConfigurableAttributeRules.checkDefinitionType(type));
+    }
   }
 
   @Test
   public void reservedAndUnknownTypesAreRefused() {
-    for (String type : new String[] { "D", "L", "R", "X", "", null }) {
+    for (String type : new String[] { "R", "X", "", null }) {
       assertFalse(String.valueOf(type), ConfigurableAttributeRules.isSupportedType(type));
       assertNotNull(ConfigurableAttributeRules.checkDefinitionType(type));
     }
   }
 
-  @Test
   @Test
   public void aTextDefinitionNeedsExactlyATextValue() {
     assertNull(ConfigurableAttributeRules.checkValueColumns("T", "red", null));
@@ -65,10 +66,23 @@ public class ConfigurableAttributeRulesTest {
   }
 
   @Test
+  public void aDateDefinitionNeedsExactlyADateValue() {
+    assertNull(ConfigurableAttributeRules.checkValueColumns("D", null, null, new java.util.Date()));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("D", null, null, null).contains("date value"));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("D", "x", null, null).contains("date value"));
+  }
+
+  @Test
+  public void anEnumDefinitionNeedsATextValue() {
+    assertNull(ConfigurableAttributeRules.checkValueColumns("L", "OPT", null));
+    assertTrue(ConfigurableAttributeRules.checkValueColumns("L", null, BigDecimal.ONE).contains("text value"));
+  }
+
+  @Test
   public void bothValueColumnsSetIsRefusedWhateverTheType() {
-    assertEquals("Only one of text value and number value may be set",
+    assertEquals("Only one typed value column may be set",
         ConfigurableAttributeRules.checkValueColumns("T", "x", BigDecimal.ONE));
-    assertEquals("Only one of text value and number value may be set",
+    assertEquals("Only one typed value column may be set",
         ConfigurableAttributeRules.checkValueColumns("N", "x", BigDecimal.ONE));
   }
 

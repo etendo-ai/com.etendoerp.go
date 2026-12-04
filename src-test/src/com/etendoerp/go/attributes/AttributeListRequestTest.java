@@ -84,9 +84,12 @@ public class AttributeListRequestTest {
   @Test
   public void aNumericRangeIsParsedToDecimals() {
     AttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "100", "attrFilterMax", "110.5");
-    assertEquals(new BigDecimal("100"), r.getMin());
-    assertEquals(new BigDecimal("110.5"), r.getMax());
-    assertNull(r.getPrefix());
+    assertEquals(1, r.getFilters().size());
+    AttributeListRequest.Filter filter = r.getFilters().get(0);
+    assertEquals(NUM, filter.getDefinition().getId());
+    assertEquals(new BigDecimal("100"), filter.getMinNumber());
+    assertEquals(new BigDecimal("110.5"), filter.getMaxNumber());
+    assertNull(filter.getPrefix());
   }
 
   @Test
@@ -112,12 +115,12 @@ public class AttributeListRequestTest {
   @Test
   public void aFilterParameterOfTheWrongTypeIsRefused() {
     assertInvalid("text attributes only", "attrFilterDef", NUM, "attrFilterPrefix", "x");
-    assertInvalid("numeric attributes only", "attrFilterDef", TXT, "attrFilterMin", "1");
+    assertInvalid("numeric or date attributes only", "attrFilterDef", TXT, "attrFilterMin", "1");
   }
 
   @Test
   public void aFilterDefinitionWithoutAConditionIsRefused() {
-    assertInvalid("needs attrFilterMin", "attrFilterDef", NUM);
+    assertInvalid("needs min, max, prefix or equals", "attrFilterDef", NUM);
   }
 
   @Test
@@ -126,10 +129,10 @@ public class AttributeListRequestTest {
         "attrSortDir", "desc");
     AttributeListHql hql = AttributeListHql.build(r, "Product", "e.x = 1", List.of("C"), List.of("O"));
     assertFalse(hql.getIdsHql(), hql.getIdsHql().contains("x' or"));
-    assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("f.textValue like :fprefix escape '!'"));
+    assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("f0.textValue like :fprefix0 escape '!'"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("v.attributeDefinition.id = :sortDef"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().endsWith("order by v.numberValue desc nulls last, e.id"));
-    assertEquals("x' or '1'='1%", hql.getIdsBinds().get("fprefix"));
+    assertEquals("x' or '1'='1%", hql.getIdsBinds().get("fprefix0"));
     assertEquals(NUM, hql.getIdsBinds().get("sortDef"));
   }
 
@@ -137,8 +140,8 @@ public class AttributeListRequestTest {
   public void theCountQueryHasTheFilterButNeitherJoinNorOrder() {
     AttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "1", "attrSortDef", NUM);
     AttributeListHql hql = AttributeListHql.build(r, "BusinessPartner", null, List.of("C"), List.of("O"));
-    assertTrue(hql.getCountHql(), hql.getCountHql().startsWith("select count(e.id) from Product e where "));
-    assertTrue(hql.getCountHql(), hql.getCountHql().contains("f.numberValue >= :fmin"));
+    assertTrue(hql.getCountHql(), hql.getCountHql().startsWith("select count(e.id) from BusinessPartner e where "));
+    assertTrue(hql.getCountHql(), hql.getCountHql().contains("f0.numberValue >= :fmin0"));
     assertFalse(hql.getCountHql(), hql.getCountHql().contains("left join"));
     assertFalse(hql.getCountHql(), hql.getCountHql().contains("order by"));
     assertFalse(hql.getCountBinds().containsKey("sortDef"));

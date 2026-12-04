@@ -49,7 +49,11 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
  * <p>Fixtures are committed (the cascade and FK checks need real commits) and removed by marker in
  * {@link #cleanUp()} with native SQL.
  *
+ * <p>It also pins the window rule of ETP-6587: both order windows share {@code C_Order}, and a value written for a
+ * definition of one must be refused for a record of the other.
+ *
  * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
+ * @covers com.etendoerp.go.attributes.CustomFieldTargets
  * @covers com.etendoerp.go.attributes.AttributeDefinitionEventHandler
  * @covers com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue
  */
@@ -183,7 +187,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   public void bothValueColumnsSetIsRejected() {
     String product = newProduct("P7", catWine);
     commit();
-    assertRejected("Only one of", () -> newValue(product, defNum, "x", BigDecimal.ONE));
+    assertRejected("Only one typed value", () -> newValue(product, defNum, "x", BigDecimal.ONE));
   }
 
   @Test
@@ -195,7 +199,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     commit();
     asClientA();
     // The DAL read filter would hide the client B definition from a client A session; the handler must still refuse it.
-    assertRejected("another client", () -> newValue(product, foreignDef, "x", null));
+    assertRejected("does not belong to the window of this custom field",
+        () -> newValue(product, foreignDef, "x", null));
   }
 
   @Test
@@ -209,6 +214,44 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().save(def);
     OBDal.getInstance().flush();
     assertEquals("291", def.getTable().getId());
+  }
+
+  @Test
+  public void aSalesOrderDefinitionAcceptsASalesOrderValue() {
+    String salesDefinition = newDefinition("so", "T", "sales-order");
+    String salesOrder = existingOrder(true);
+    commit();
+
+    String value = newValue(salesOrder, salesDefinition, "ok", null);
+    commit();
+
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + value + "'"));
+  }
+
+  @Test
+  public void aSalesOrderDefinitionRefusesAValueForAPurchaseOrder() {
+    String salesDefinition = newDefinition("so", "T", "sales-order");
+    String purchaseOrder = existingOrder(false);
+    commit();
+
+    assertRejected("does not belong to the window of this custom field",
+        () -> newValue(purchaseOrder, salesDefinition, "nope", null));
+  }
+
+  @Test
+  public void aPurchaseOrderDefinitionRefusesAValueForASalesOrderAndAcceptsOneForAPurchaseOrder() {
+    String purchaseDefinition = newDefinition("po", "T", "purchase-order");
+    String salesOrder = existingOrder(true);
+    String purchaseOrder = existingOrder(false);
+    commit();
+
+    assertRejected("does not belong to the window of this custom field",
+        () -> newValue(salesOrder, purchaseDefinition, "nope", null));
+    newValue(purchaseOrder, purchaseDefinition, "ok", null);
+    commit();
+
+    assertEquals(1L, count("select count(*) from etgo_attr_record_value where record_id = '" + purchaseOrder
+        + "' and etgo_attr_def_id = '" + purchaseDefinition + "'"));
   }
 
   @Test
@@ -288,10 +331,14 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   }
 
   private String newDefinition(String code, String type) {
+    return newDefinition(code, type, "product");
+  }
+
+  private String newDefinition(String code, String type, String spec) {
     ETGOAttrDef d = OBProvider.getInstance().get(ETGOAttrDef.class);
     d.setSearchKey(MARK + "_" + code + "_" + UUID.randomUUID().toString().substring(0, 6));
     d.setName(d.getSearchKey());
-    d.setSpec(CustomFieldTargets.spec("product"));
+    d.setSpec(CustomFieldTargets.spec(spec));
     d.setDataType(type);
     d.setMandatory(false);
     OBDal.getInstance().save(d);
@@ -309,6 +356,25 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     p.setProductCategory(OBDal.getInstance().get(ProductCategory.class, category));
     OBDal.getInstance().save(p);
     return p.getId();
+  }
+
+  /**
+   * A standard (non-return) order of client A that the window of the requested side owns: the sales order window
+   * lists {@code salesTransaction = true}, the purchase order window {@code salesTransaction = false}, both over
+   * the same C_Order table. Existing sample data is used because an order cannot be copied without its lifecycle.
+   */
+  private String existingOrder(boolean sales) {
+    String where = sales
+        ? "o.salesTransaction = true and o.transactionDocument.return = false"
+            + " and o.transactionDocument.sOSubType not like 'OB'"
+        : "o.salesTransaction = false and o.transactionDocument.return = false";
+    String id = OBDal.getInstance().getSession()
+        .createQuery("select o.id from Order o where o.client.id = :c and o.organization.id in (:orgs) and " + where
+            + " order by o.id", String.class)
+        .setParameter("c", CLIENT_A)
+        .setParameterList("orgs", AttributeTargetResolver.readableOrganizations()).setMaxResults(1).uniqueResult();
+    assertTrue("the sample data has a " + (sales ? "sales" : "purchase") + " order in client A", id != null);
+    return id;
   }
 
   private String newValue(String product, String def, String text, BigDecimal number) {
