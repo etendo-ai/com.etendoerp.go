@@ -43,6 +43,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import javax.servlet.http.HttpServletRequest;
 
@@ -90,9 +91,12 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *       and the {@code followUp} annotation written by {@code afterHandle()} (ETP-5576).</li>
  *   <li>{@code afterHandle()} on a CRUD write — the TicketBAI / VERI*FACTU rectificative defaults
  *       are applied to the written invoice and echoed in the write response (ETP-5747).</li>
+ *   <li>{@code handle()} on a CRUD write — {@link VerifactuInvTypeGuard} refuses a VERI*FACTU
+ *       invoice type GO does not offer (ETP-6419).</li>
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.VerifactuInvTypeGuard
  */
 public class SalesInvoiceHeaderHandlerTest {
 
@@ -1278,14 +1282,20 @@ public class SalesInvoiceHeaderHandlerTest {
   private static final String VF_INV_TYPE = "etvfacInvType";
 
   /** A CRUD write of {@code etvfacInvType = value} on {@code recordId} (null = create). */
-  private static NeoContext invTypeWriteCtx(String method, String recordId, String value)
+  private static NeoContext invTypeWriteCtx(String method, String recordId, Object value)
       throws JSONException {
+    return invTypeWriteBodyCtx(method, recordId, new JSONObject().put(VF_INV_TYPE, value));
+  }
+
+  /** A CRUD write of {@code body} on {@code recordId} (null = create). */
+  private static NeoContext invTypeWriteBodyCtx(String method, String recordId,
+      JSONObject body) {
     return NeoContext.builder()
         .specName("sales-invoice").entityName("header")
         .httpMethod(method)
         .endpointType(NeoEndpointType.CRUD)
         .recordId(recordId)
-        .requestBody(new JSONObject().put(VF_INV_TYPE, value))
+        .requestBody(body)
         .build();
   }
 
@@ -1295,6 +1305,22 @@ public class SalesInvoiceHeaderHandlerTest {
    */
   private static NeoResponse handleInvTypeWrite(NeoContext ctx, String storedInvType)
       throws Exception {
+    return handleInvTypeWriteStubbed(ctx, dal -> {
+      Invoice stored = mock(Invoice.class);
+      when(stored.getEtvfacInvType()).thenReturn(storedInvType);
+      when(stored.isProcessed()).thenReturn(false);
+      if (ctx.getRecordId() != null) {
+        when(dal.get(Invoice.class, ctx.getRecordId())).thenReturn(stored);
+      }
+    });
+  }
+
+  /**
+   * Runs {@code handle()} with the stored invoice read stubbed by {@code stubStored}, and checks
+   * nothing was saved through the DAL.
+   */
+  private static NeoResponse handleInvTypeWriteStubbed(NeoContext ctx,
+      Consumer<OBDal> stubStored) throws Exception {
     SalesInvoiceHeaderHandler handler = handlerWithTotalDiscountMock(
         mock(TotalDiscountService.class));
     try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
@@ -1302,12 +1328,7 @@ public class SalesInvoiceHeaderHandlerTest {
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
-      Invoice stored = mock(Invoice.class);
-      when(stored.getEtvfacInvType()).thenReturn(storedInvType);
-      when(stored.isProcessed()).thenReturn(false);
-      if (ctx.getRecordId() != null) {
-        when(dal.get(Invoice.class, ctx.getRecordId())).thenReturn(stored);
-      }
+      stubStored.accept(dal);
       NeoResponse result = handler.handle(ctx);
       Mockito.verify(dal, Mockito.never()).save(any());
       return result;
@@ -1366,6 +1387,75 @@ public class SalesInvoiceHeaderHandlerTest {
       NeoResponse create = handleInvTypeWrite(invTypeWriteCtx("POST", null, code), null);
       assertTrue(code + " on create", create == null || create.getHttpStatus() != 422);
     }
+  }
+
+  private static void assertInvTypeNotRefused(String why, NeoResponse result) {
+    assertTrue(why, result == null || result.getHttpStatus() != 422);
+  }
+
+  /**
+   * ETP-6419: when the stored invoice is not found, an F3 on PATCH counts as a change and is
+   * refused — the guard fails closed.
+   */
+  @Test
+  public void handle_updateSettingF3WhenStoredInvoiceMissing_isRefused() throws Exception {
+    NeoContext ctx = invTypeWriteCtx("PATCH", "inv-gone", "F3");
+    assertInvTypeRefused(handleInvTypeWriteStubbed(ctx,
+        dal -> when(dal.get(Invoice.class, "inv-gone")).thenReturn(null)));
+  }
+
+  /** ETP-6419: when reading the stored invoice throws, an F3 on PATCH is still refused. */
+  @Test
+  public void handle_updateSettingF3WhenStoredInvoiceReadFails_isRefused() throws Exception {
+    NeoContext ctx = invTypeWriteCtx("PATCH", "inv-broken", "F3");
+    assertInvTypeRefused(handleInvTypeWriteStubbed(ctx,
+        dal -> when(dal.get(Invoice.class, "inv-broken"))
+            .thenThrow(new RuntimeException("read failed"))));
+  }
+
+  /** ETP-6419: a reference object {@code {id:"F3"}} names F3 just like the plain string. */
+  @Test
+  public void handle_createWithVerifactuInvTypeF3AsReferenceObject_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, new JSONObject().put("id", "F3")), null));
+  }
+
+  /** ETP-6419: surrounding whitespace does not hide F3 on a create. */
+  @Test
+  public void handle_createWithPaddedVerifactuInvTypeF3_isRefused() throws Exception {
+    NeoResponse result = handleInvTypeWrite(invTypeWriteCtx("POST", null, " F3 "), null);
+    assertInvTypeRefused(result);
+    assertEquals("F3", result.getBody().getJSONObject("messageParams").getString("value"));
+  }
+
+  /** ETP-6419: echoing a stored F3 padded or as a reference object is not a change. */
+  @Test
+  public void handle_updateEchoingStoredF3PaddedOrAsReference_isNotRefused() throws Exception {
+    assertInvTypeNotRefused("padded echo",
+        handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-f3", " F3 "), "F3"));
+    assertInvTypeNotRefused("reference-object echo", handleInvTypeWrite(
+        invTypeWriteCtx("PATCH", "inv-f3", new JSONObject().put("id", "F3")), "F3"));
+  }
+
+  /** ETP-6419: clearing the field (null, JSON null, blank) or omitting it is not refused. */
+  @Test
+  public void handle_writeWithBlankOrMissingVerifactuInvType_isNotRefused() throws Exception {
+    assertInvTypeNotRefused("JSON null", handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, JSONObject.NULL), null));
+    assertInvTypeNotRefused("null", handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, null), null));
+    assertInvTypeNotRefused("blank", handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, ""), null));
+    assertInvTypeNotRefused("missing", handleInvTypeWrite(
+        invTypeWriteBodyCtx("POST", null, new JSONObject().put("description", "x")), null));
+    assertInvTypeNotRefused("JSON null on update", handleInvTypeWrite(
+        invTypeWriteCtx("PATCH", "inv-clear", JSONObject.NULL), "F1"));
+  }
+
+  /** ETP-6419: the match is case-sensitive, so a lowercase {@code f3} is not an offered code. */
+  @Test
+  public void handle_createWithLowercaseVerifactuInvTypeF3_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("POST", null, "f3"), null));
   }
 
   /**
