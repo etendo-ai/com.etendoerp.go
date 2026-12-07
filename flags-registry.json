@@ -952,6 +952,7 @@
     {
       "id": "dynamic-tax-report",
       "flagKey": "dynamic-tax-report",
+      "$notGatedComment": "Not gated, ships whatever the flag says: the @NeoExtension migration of TaxReportHandler (its one visible effect: the MCP resource attribute reportHandler, McpResourceProvider via NeoReportCallability.reportHandlerName, changes from taxReportHandler to TaxReportHandler, as in ETP-5581), the doc_base_type / doc_is_rectificative query columns (unused off), and the tax-category selector plus the tax / tax-category ids lookups of ReportSelectorsServlet. So 'byte for byte when off' holds for the report answer and reportParameters(), not for that resource attribute.",
       "symbols": [
         "FLAG_DYNAMIC_TAX_REPORT",
         "ETGO_FLAG_DYNAMIC_TAX_REPORT",

@@ -1016,6 +1016,12 @@ rules on the lowercase `email` attribute. Locally `etendo.go.flags.dynamic-tax-r
   the Tax Report on the dynamic layout when it is `true` and on the old viewer otherwise. The SPA
   never evaluates the flag and has no key for it.
 
+**Not gated** (ships with ETP-6618 whatever the flag says): the `@NeoExtension` migration of
+`TaxReportHandler`, whose one visible effect is that the MCP resource attribute `reportHandler`
+changes from `taxReportHandler` to `TaxReportHandler` (as in ETP-5581); the `doc_base_type` /
+`doc_is_rectificative` columns of the query (unused while off); the `tax-category` selector and the
+`tax` / `tax-category` `ids` lookups of `ReportSelectorsServlet`.
+
 **Independent** of `dynamic-reports` and `dynamic-balance-reports` (SPA flags): toggling those
 changes no Tax Report behaviour, and this one changes no Finance report. Full answer shape:
 `docs/neo-headless.md` (*Tax Report dynamic view*). **Retire:** keep the view branch, delete

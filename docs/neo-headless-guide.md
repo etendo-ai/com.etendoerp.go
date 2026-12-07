@@ -940,7 +940,7 @@ El `recordId` de la URL se inyecta automaticamente como `inpRecordId` en los par
 >   en runtime por Etendo Go.
 >
 > **Comportamiento actual (NEO-native-handlers-only):** un spec `R` es invocable solo si
-> esta respaldado por un `NeoHandler` (bean CDI por `ETGO_SF_ENTITY.Java_Qualifier`) que
+> esta respaldado por un `NeoHandler` (por `@NeoExtension(spec, entity)` o, legado, por `ETGO_SF_ENTITY.Java_Qualifier` + `@Named`) que
 > devuelve datos en JSON. Handlers disponibles: `agingReportHandler` (`aging-receivable`),
 > `inventoryStockReportHandler` (`inventory-stock-report`), `TaxReportHandler` (por `@NeoExtension` desde ETP-6618)
 > (`tax-report`). Un `R` **sin** handler NEO-native no es invocable: GET y POST devuelven

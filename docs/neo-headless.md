@@ -12420,6 +12420,10 @@ set and `reconcileStandaloneClassicProcessAccess` no longer exists, so a re-run 
 (`@NeoExtension(spec = "tax-report", entity = "tax-report")` since ETP-6618; the row's
 `JAVA_QUALIFIER` `taxReportHandler` was cleared) asks `TaxReportFlag` once per request. **Off**, the
 answer and `reportParameters()` are exactly the pre-ETP-6618 ones (`bpNameType` declared and read).
+The one change that does NOT depend on the flag comes from the migration, not from the view: the
+`reportHandler` attribute MCP publishes for the spec (`McpResourceProvider`, from
+`NeoReportCallability.reportHandlerName`) changes from `taxReportHandler` to `TaxReportHandler`, the
+same visible change ETP-5581 describes (§5.3.a). Nothing in the SPA or the artifacts reads it.
 **On**, for REST (`POST /sws/neo/tax-report`) and MCP (`generate_tax_report`) alike, because both
 reach the same handler:
 
@@ -12457,8 +12461,11 @@ reach the same handler:
   Factura rectificativa de compra. Rectificative = `C_DocType.EM_Etsg_Isrectificative = 'Y'`
   (module `com.etendoerp.sif.general`, OPTIONAL: the SELECT reads the column only when
   `RectificativeSupport.isColumnPresent()`, else the literal `'N'`, so the report never fails on an
-  instance without it) or a legacy `ARC` / `APC` base type. Rectificatives already carry negative
-  amounts, so they subtract.
+  instance without it) or a legacy `ARC` / `APC` base type.
+- **Amounts are not sign-normalised.** Rectificatives subtract only because GO and SIF store them
+  with negative amounts. A legacy or Classic credit memo (`ARC` / `APC`) stored with positive
+  amounts is still named rectificative but ADDS to every total and KPI, exactly as in the classic
+  `purchase` / `sales` sections. Known limit, kept on purpose (no logic change in ETP-6618).
 - `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
   `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
 
