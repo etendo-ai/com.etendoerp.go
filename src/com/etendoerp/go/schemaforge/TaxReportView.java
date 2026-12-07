@@ -492,10 +492,10 @@ final class TaxReportView {
   }
 
   /**
-   * The rows with every credit memo ({@code DocBaseType} ARC / APC) signed the way Etendo core's
-   * {@code C_INVOICE_V} signs it ({@code multiplier = -1} when the base type ends in {@code C}):
-   * base, tax and total are negated, so a credit memo stored with positive amounts (legacy /
-   * Classic) subtracts. Every other row is kept as stored: GO / SIF rectificatives (ARI / API with
+   * The rows with every credit memo ({@code DocBaseType} ARC / APC) counted negative: base, tax and
+   * total become {@code -abs(value)} (by magnitude, as {@code Fiscal303SourcesSupport} treats
+   * corrective lines), so a credit memo subtracts whether it was stored positive (legacy / Classic)
+   * or already negative. Every other row is kept as stored: GO / SIF rectificatives (ARI / API with
    * {@code EM_Etsg_Isrectificative}) are already stored negative. Returns copies, never mutates the
    * rows the classic sections read; {@code null} stays {@code null} (a side not asked for).
    */
@@ -512,6 +512,10 @@ final class TaxReportView {
 
   private static boolean isCreditMemo(TaxRow r) {
     return DOC_BASE_AR_CREDIT_MEMO.equals(r.docBaseType) || DOC_BASE_AP_CREDIT_MEMO.equals(r.docBaseType);
+  }
+
+  private static BigDecimal negativeMagnitude(BigDecimal v) {
+    return v == null ? null : v.abs().negate();
   }
 
   private static TaxRow negatedCopy(TaxRow r) {
@@ -533,9 +537,9 @@ final class TaxReportView {
     c.docIsRectificative = r.docIsRectificative;
     c.docDate = r.docDate;
     c.acctDate = r.acctDate;
-    c.taxBaseAmt = r.taxBaseAmt == null ? null : r.taxBaseAmt.negate();
-    c.taxAmt = r.taxAmt == null ? null : r.taxAmt.negate();
-    c.totalAmt = r.totalAmt == null ? null : r.totalAmt.negate();
+    c.taxBaseAmt = negativeMagnitude(r.taxBaseAmt);
+    c.taxAmt = negativeMagnitude(r.taxAmt);
+    c.totalAmt = negativeMagnitude(r.totalAmt);
     return c;
   }
 

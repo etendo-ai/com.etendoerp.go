@@ -12464,9 +12464,10 @@ reach the same handler:
   instance without it) or a legacy `ARC` / `APC` base type.
 - **Signs.** GO / SIF rectificatives (`ARI` / `API` with `EM_Etsg_Isrectificative`) are stored
   negative and are used as stored. Credit memos (`ARC` / `APC`, legacy or Classic documents stored
-  with positive amounts) are signed in the view only, following Etendo core's `C_INVOICE_V`
-  convention (`multiplier = -1` for a base type ending in `C`): `TaxReportView.creditMemoSigned`
-  negates their base, tax and total before grouping, so they subtract in every group, side total,
+  with positive amounts) are signed in the view only, by magnitude (as `Fiscal303SourcesSupport`
+  treats corrective lines): `TaxReportView.creditMemoSigned` turns their base, tax and total into
+  `-abs(value)` before grouping, so a credit memo subtracts whether it was stored positive or
+  already negative, in every group, side total,
   KPI and `difference`, and in the export (core `buildRenderTaxes` reads this answer). The classic
   `purchase` / `sales` sections are NOT changed and still add them, so **for a period containing
   ARC / APC documents the view's totals intentionally differ from the classic sections**.
