@@ -942,7 +942,7 @@ El `recordId` de la URL se inyecta automaticamente como `inpRecordId` en los par
 > **Comportamiento actual (NEO-native-handlers-only):** un spec `R` es invocable solo si
 > esta respaldado por un `NeoHandler` (bean CDI por `ETGO_SF_ENTITY.Java_Qualifier`) que
 > devuelve datos en JSON. Handlers disponibles: `agingReportHandler` (`aging-receivable`),
-> `inventoryStockReportHandler` (`inventory-stock-report`), `taxReportHandler`
+> `inventoryStockReportHandler` (`inventory-stock-report`), `TaxReportHandler` (por `@NeoExtension` desde ETP-6618)
 > (`tax-report`). Un `R` **sin** handler NEO-native no es invocable: GET y POST devuelven
 > **HTTP 200** con `{name, type:"report", callable:false, status:"not_configured_for_report_generation", message}`,
 > identico a `etendo_discover` y a la herramienta de reporte de MCP. La integracion de jsreport

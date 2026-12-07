@@ -12416,6 +12416,50 @@ own button-derived desired set — the end state is correct, it just isn't a str
 set and `reconcileStandaloneClassicProcessAccess` no longer exists, so a re-run is a strict no-op
 (see §8d.1).
 
+**Tax Report dynamic view (ETP-6618, flag `dynamic-tax-report`).** `TaxReportHandler`
+(`@NeoExtension(spec = "tax-report", entity = "tax-report")` since ETP-6618; the row's
+`JAVA_QUALIFIER` `taxReportHandler` was cleared) asks `TaxReportFlag` once per request. **Off**, the
+answer and `reportParameters()` are exactly the pre-ETP-6618 ones (`bpNameType` declared and read).
+**On**, for REST (`POST /sws/neo/tax-report`) and MCP (`generate_tax_report`) alike, because both
+reach the same handler:
+
+- `reportParameters()` drops `bpNameType` (the contact is always the Razón Social,
+  `c_bpartner.name`; a `bpNameType` sent anyway is ignored) and adds `groupBy` (`tax` default |
+  `category` | `rateContact`), `taxIds` and `taxCategoryIds` (comma-separated ids or a JSON array;
+  empty = all; the legacy single `taxId` keeps filtering in SQL), `search` (document number,
+  contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
+  total containing it), `sort` (`date` — the `dateType` date — | `amount` — tax base) and
+  `sortDirection` (`asc` | `desc`).
+- `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
+  before anything is grouped, so `data.purchase`/`data.sales` (unchanged shape), the groups, the
+  side totals and the KPIs all describe the same rows.
+- `data.view` is added, built by `TaxReportView`:
+  `{groupBy, sort, sortDirection, search, taxIds, taxCategoryIds, sides, kpis}`. `sides` holds one
+  entry per side the `transactionType` asks for (`purchase` then `sales`), each
+  `{side, taxBaseAmt, taxAmt, totalAmt, invoiceCount, contactCount, groups}`. A group is
+  `{key, level, id, label, rate, taxBaseAmt, taxAmt, totalAmt, invoiceCount, contactCount}` plus
+  `groups` (next level) or `invoices` (last level); `level` is `tax`, `category`, `rate` or
+  `contact` (the contact level also carries `bpTaxId`; `rate` is `null` when the group mixes
+  rates). Levels: `tax` = tax > invoice; `category` = category > tax > invoice;
+  `rateContact` = rate > contact > tax > invoice. `key` is the path (`sales|rate:21|contact:<id>`)
+  that the SPA's expanded state and the export's `expandedGroups` use. An invoice leaf is one
+  invoice x tax row: `{invoiceId, docNo, docType, docBaseType, isRectificative, docDate,
+  acctDate, bPartnerId, bPartner, bpTaxId, bpCountry, bpRegion, taxId, taxName, rate, taxBaseAmt,
+  taxAmt, totalAmt}`. Totals are the sums of the same rows the old sections sum, so every
+  grouping gives the same side totals; `totalAmt` keeps today's meaning (the invoice total,
+  repeated on each of its taxes).
+- `kpis` is `[{id, type: amount|count, value}]` by `transactionType`: `S` → `taxBase`,
+  `outputTax`, `invoiceCount`, `contactCount`; `P` → `taxBase`, `inputTax`, `invoiceCount`,
+  `contactCount`; `B` → `outputTax`, `inputTax`, `difference` (output − input, indicative only,
+  not the Modelo 303 result), `invoiceCount` (distinct invoices of both sides).
+- `docType` is the Etendo name in the request language (`neo_hints_<lang>` catalog keys
+  `ETGO_TaxReportDoc*`): Factura de venta / Factura rectificativa de venta / Factura de compra /
+  Factura rectificativa de compra. Rectificative = `C_DocType.EM_Etsg_Isrectificative = 'Y'`
+  (module `com.etendoerp.sif.general`, a declared dependency since ETP-6618) or a legacy `ARC` /
+  `APC` base type. Rectificatives already carry negative amounts, so they subtract.
+- `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
+  `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
+
 ---
 
 ## 8d. Compose User Roles From Templates (SFAssignUserRoles Webhook, ETP-4852)

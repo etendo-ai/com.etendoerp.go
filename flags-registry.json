@@ -950,6 +950,43 @@
       }
     },
     {
+      "id": "dynamic-tax-report",
+      "flagKey": "dynamic-tax-report",
+      "symbols": [
+        "FLAG_DYNAMIC_TAX_REPORT",
+        "ETGO_FLAG_DYNAMIC_TAX_REPORT",
+        "etendo.go.flags.dynamic-tax-report",
+        "TaxReportFlag",
+        "TaxReportView",
+        "dynamicTaxReport"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/schemaforge/TaxReportFlag.java",
+        "src/com/etendoerp/go/schemaforge/TaxReportView.java",
+        "src/com/etendoerp/go/schemaforge/TaxReportHandler.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "expected": true,
+            "note": "Extension (tester-go): TaxReportFlag joins the table of per-account flags (targeted account on, any other off; no OBContext, no account, failed lookup, unset, non-boolean and failing provider read off)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/TaxReportHandlerTest.java",
+            "expected": true,
+            "note": "Extension (tester-go), seam dynamicViewEnabled(): flag off, the answer has no data.view and reportParameters() is the pre-ETP-6618 list (bpNameType included, no view params) and a bpNameType=legal request still reads name2; flag on, data.view per groupBy (tax / category / rateContact) with group totals equal to the old detail / summaryByCategory / summaryByRate totals for the same rows, taxIds / taxCategoryIds / search / sort applied, KPIs per transactionType (S, P, B with difference = output - input), docType names for the four kinds (ARC/APC and EM_Etsg_Isrectificative = Y are rectificative), bpNameType ignored (c_bpartner.name) and not declared."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
+            "expected": true,
+            "note": "Extension (tester-go): capabilities.dynamicTaxReport on and off for a restricted role and the admin branch (explicit false when off), evaluated with the request account email, same shape as the currencyConversionV2 cases."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "unified-support-copilot",
       "flagKey": "unified-support-copilot",
       "symbols": [
