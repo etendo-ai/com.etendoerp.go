@@ -12979,6 +12979,21 @@ Ventas only the Receivables schedule; Compras only the Payables one).
 granted FULL to Compras and Financiero (Purchasing 14 / Finance 34 grants), because the bulk upload
 (section 4.6b) is a `POST` gated by `NeoAccessHelper#hasWindowAccess`.
 
+**Monitor fiscal is gated by three windows (ETP-6479):** the SII Monitor proxy grant
+(`FEF76C3E0F104F06A89AAD15A4A4A35C`) only lets Finance open the page. The page also reads the
+`tbai-facturas-enviadas` spec (TBAI Facturas Enviadas, `71F24BF89DE748B483BE87594747D6FB`, module
+`com.smf.ticketbai`) and the `monitor-verifactu` spec (Monitor Verifactu,
+`F4675DAB02134762B66881DAE4672AD0`, module `com.etendoerp.verifactu`), and NEO checks the window
+behind each spec, so a Finance-only user got 403 on every TicketBAI call while SII returned 200.
+Both windows are now granted FULL to Financiero only (Finance 37 grants, 77 in total, 45 distinct
+windows). The Roles overview is unchanged: both ids stay in `UI_EXCLUDED_WINDOW_IDS`, so they add no
+row, and "Fiscal Monitor" still resolves through SII Monitor. The FULL grant on Monitor Verifactu
+also derives its button process ("Corregir Factura") for Finance through `reconcileProcessAccess`.
+`EnsureSystemRoleTemplatesScript#reconcileWindowAccess` skips a grant whose window is not
+installed (SII and Verifactu are not dependencies of this module) instead of failing the
+`AD_Window` foreign key; the grant lands on the first `update.database` after the module is
+installed.
+
 **Still open (ETP-4877, unchanged by ETP-4878):** the ~21 existing tenants still holding
 per-client duplicated role copies are untouched by this mechanism (a migration, not a runtime
 fallback).
