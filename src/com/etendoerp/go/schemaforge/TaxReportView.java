@@ -95,6 +95,10 @@ final class TaxReportView {
   private static final String DATE_TYPE_OPERATION = "operation";
   /** The invoice-date value the MCP declared before ETP-6618; read as {@code operation}. */
   private static final String DATE_TYPE_INVOICED_LEGACY = "invoiced";
+  /** The {@code dateType} values declared with the flag on. */
+  static final List<String> DATE_TYPES = List.of(DATE_TYPE_ACCT, DATE_TYPE_OPERATION);
+  /** The {@code dateType} request key. */
+  static final String PARAM_DATE_TYPE = "dateType";
 
   /** The status of a refused {@code groupBy} / {@code sort} / {@code sortDirection}. */
   private static final int INVALID_OPTION_STATUS = 400;
@@ -274,7 +278,7 @@ final class TaxReportView {
           "Which invoice date the period filters on: 'acct' the accounting date, 'operation' the "
               + "invoice (operation) date (default: acct). The older 'invoiced' is read as "
               + "'operation'.",
-          List.of(DATE_TYPE_ACCT, DATE_TYPE_OPERATION));
+          DATE_TYPES);
     }
     return NeoReportParam.options(name,
         "Which invoice date the period filters on: 'acct' the accounting date, 'invoiced' the "
@@ -283,7 +287,7 @@ final class TaxReportView {
   }
 
   /**
-   * The {@code dateType} as the report reads it: blank is {@code acct}, the legacy
+   * The {@code dateType} as the report reads it (trimmed): blank is {@code acct}, the legacy
    * {@code invoiced} is {@code operation}; anything else is kept (and, not being {@code acct},
    * filters on the invoice date, as it always did).
    *
@@ -291,17 +295,20 @@ final class TaxReportView {
    * @return the value the report reads
    */
   static String normalizeDateType(String raw) {
-    if (raw == null || raw.isBlank()) {
+    String value = raw == null ? "" : raw.trim();
+    if (value.isEmpty()) {
       return DATE_TYPE_ACCT;
     }
-    return DATE_TYPE_INVOICED_LEGACY.equals(raw) ? DATE_TYPE_OPERATION : raw;
+    return DATE_TYPE_INVOICED_LEGACY.equals(value) ? DATE_TYPE_OPERATION : value;
   }
 
   /**
-   * ETP-6618: refuses a {@code groupBy}, {@code sort} or {@code sortDirection} outside its declared
-   * values (blank = the default, accepted), with a 400 naming the field and the accepted values, so
-   * a caller (an agent through {@code generate_tax_report}) can correct it. The MCP flattens the
-   * nested {@code error} into its {@code detail} / {@code field} / {@code allowedValues} envelope.
+   * ETP-6618: refuses a {@code groupBy}, {@code sort}, {@code sortDirection} or {@code dateType}
+   * outside its declared values (blank = the default, accepted; the legacy {@code dateType}
+   * {@code invoiced} is accepted and read as {@code operation}), with a 400 naming the field and the
+   * accepted values, so a caller (an agent through {@code generate_tax_report}) can correct it. The
+   * MCP flattens the nested {@code error} into its {@code detail} / {@code field} /
+   * {@code allowedValues} envelope.
    *
    * @param body the request body
    * @return the refusal, or {@code null} when every option is valid
@@ -311,21 +318,29 @@ final class TaxReportView {
     closed.put(PARAM_GROUP_BY, GROUPINGS);
     closed.put(PARAM_SORT, SORTS);
     closed.put(PARAM_SORT_DIRECTION, DIRECTIONS);
+    closed.put(PARAM_DATE_TYPE, DATE_TYPES);
     for (Map.Entry<String, List<String>> e : closed.entrySet()) {
       String value = body.optString(e.getKey(), "").trim();
-      if (!value.isEmpty() && !e.getValue().contains(value)) {
-        JSONObject error = new JSONObject();
-        error.put("message", "Invalid value '" + value + "' for " + e.getKey() + ". Accepted values: "
-            + String.join(", ", e.getValue()) + ".");
-        error.put("status", INVALID_OPTION_STATUS);
-        error.put("field", e.getKey());
-        error.put("allowedValues", new JSONArray(e.getValue()));
-        JSONObject wrapper = new JSONObject();
-        wrapper.put("error", error);
-        return NeoResponse.error(INVALID_OPTION_STATUS, wrapper);
+      // normalizeDateType maps the legacy 'invoiced' onto 'operation'; the other values pass as sent.
+      String read = PARAM_DATE_TYPE.equals(e.getKey()) ? normalizeDateType(value) : value;
+      if (!value.isEmpty() && !e.getValue().contains(read)) {
+        return invalidOption(e.getKey(), value, e.getValue());
       }
     }
     return null;
+  }
+
+  private static NeoResponse invalidOption(String field, String value, List<String> allowed)
+      throws JSONException {
+    JSONObject error = new JSONObject();
+    error.put("message", "Invalid value '" + value + "' for " + field + ". Accepted values: "
+        + String.join(", ", allowed) + ".");
+    error.put("status", INVALID_OPTION_STATUS);
+    error.put("field", field);
+    error.put("allowedValues", new JSONArray(allowed));
+    JSONObject wrapper = new JSONObject();
+    wrapper.put("error", error);
+    return NeoResponse.error(INVALID_OPTION_STATUS, wrapper);
   }
 
   // ---------------------------------------------------------------------------------------------

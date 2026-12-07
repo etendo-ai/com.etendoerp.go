@@ -173,13 +173,14 @@ class TaxReportHandlerTest {
   }
 
   /**
-   * With the dynamic view on, an unknown {@code groupBy} / {@code sort} / {@code sortDirection} is
-   * refused with a 400 naming the field and its accepted values, before any query runs.
+   * With the dynamic view on, an unknown {@code groupBy} / {@code sort} / {@code sortDirection} /
+   * {@code dateType} is refused with a 400 naming the field and its accepted values, before any
+   * query runs. The legacy {@code dateType} {@code invoiced} is not refused (next test).
    */
   @Test
   void testDynamicViewRefusesAnUnknownOptionWithItsAcceptedValues() throws Exception {
     String[][] cases = { { "groupBy", "bogus", "tax" }, { "sort", "bogus", "date" },
-        { "sortDirection", "up", "asc" } };
+        { "sortDirection", "up", "asc" }, { "dateType", "bogus", "operation" } };
     for (String[] c : cases) {
       JSONObject body = buildValidBody("B", false, false);
       body.put(c[0], c[1]);
