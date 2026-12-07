@@ -644,6 +644,8 @@ public class EnsureSystemRoleTemplatesScript extends ModuleScript {
     for (WindowGrant grant : grants) {
       desiredWindowIds.add(grant.getWindowId());
       if (!exists(cp, "SELECT 1 FROM AD_Window WHERE AD_Window_ID = ?", grant.getWindowId())) {
+        log4j.info("Skipped template grant for role " + roleId + ": AD_Window "
+            + grant.getWindowId() + " is not installed");
         continue;
       }
       upsertWindowAccess(cp, roleId, grant.getWindowId(), grant.isReadOnly());
