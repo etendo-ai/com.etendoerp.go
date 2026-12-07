@@ -1273,6 +1273,101 @@ public class SalesInvoiceHeaderHandlerTest {
     }
   }
 
+  // ── VERI*FACTU invoice type: a write may only set a code GO offers ────────────
+
+  private static final String VF_INV_TYPE = "etvfacInvType";
+
+  /** A CRUD write of {@code etvfacInvType = value} on {@code recordId} (null = create). */
+  private static NeoContext invTypeWriteCtx(String method, String recordId, String value)
+      throws JSONException {
+    return NeoContext.builder()
+        .specName("sales-invoice").entityName("header")
+        .httpMethod(method)
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId(recordId)
+        .requestBody(new JSONObject().put(VF_INV_TYPE, value))
+        .build();
+  }
+
+  /**
+   * Runs {@code handle()} against a stored draft whose {@code etvfacInvType} is
+   * {@code storedInvType}, and checks nothing was saved through the DAL.
+   */
+  private static NeoResponse handleInvTypeWrite(NeoContext ctx, String storedInvType)
+      throws Exception {
+    SalesInvoiceHeaderHandler handler = handlerWithTotalDiscountMock(
+        mock(TotalDiscountService.class));
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Invoice stored = mock(Invoice.class);
+      when(stored.getEtvfacInvType()).thenReturn(storedInvType);
+      when(stored.isProcessed()).thenReturn(false);
+      if (ctx.getRecordId() != null) {
+        when(dal.get(Invoice.class, ctx.getRecordId())).thenReturn(stored);
+      }
+      NeoResponse result = handler.handle(ctx);
+      Mockito.verify(dal, Mockito.never()).save(any());
+      return result;
+    }
+  }
+
+  private static void assertInvTypeRefused(NeoResponse result) throws JSONException {
+    assertNotNull("a VERI*FACTU type GO does not offer must be refused", result);
+    assertEquals(422, result.getHttpStatus());
+    JSONObject body = result.getBody();
+    assertFalse(body.getBoolean("success"));
+    assertEquals(VerifactuInvTypeGuard.MSG_INV_TYPE_NOT_OFFERED,
+        body.getJSONArray("messageKeys").getString(0));
+    String message = body.getString("message");
+    assertTrue(message, message.contains(VF_INV_TYPE));
+    for (String code : List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5")) {
+      assertTrue(message, message.contains(code));
+    }
+  }
+
+  /** ETP-6419: an update that changes etvfacInvType to F3 (never offered by the UI) is refused. */
+  @Test
+  public void handle_updateSettingVerifactuInvTypeF3_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-f3", "F3"), "F1"));
+  }
+
+  /** ETP-6419: same rule on PUT (REST full update), with a code outside any VERI*FACTU list. */
+  @Test
+  public void handle_putSettingUnknownVerifactuInvType_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("PUT", "inv-xx", "XX"), "F1"));
+  }
+
+  /** ETP-6419: a create that sets etvfacInvType to F3 is refused. */
+  @Test
+  public void handle_createWithVerifactuInvTypeF3_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("POST", null, "F3"), null));
+  }
+
+  /**
+   * ETP-6419: a draft that already holds F3 (created in Classic) stays editable — echoing the
+   * unchanged value is not a change, so it is not refused.
+   */
+  @Test
+  public void handle_updateEchoingStoredVerifactuInvTypeF3_isNotRefused() throws Exception {
+    NeoResponse result = handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-f3-echo", "F3"), "F3");
+    assertTrue("an unchanged F3 must not be refused",
+        result == null || result.getHttpStatus() != 422);
+  }
+
+  /** ETP-6419: every code GO offers (F1, F2, R1-R5) is accepted, on update and on create. */
+  @Test
+  public void handle_writeWithOfferedVerifactuInvType_isNotRefused() throws Exception {
+    for (String code : List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5")) {
+      NeoResponse update = handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-ok", code), "F3");
+      assertTrue(code + " on update", update == null || update.getHttpStatus() != 422);
+      NeoResponse create = handleInvTypeWrite(invTypeWriteCtx("POST", null, code), null);
+      assertTrue(code + " on create", create == null || create.getHttpStatus() != 422);
+    }
+  }
+
   /**
    * ACTION-shape completion request (POST /action/documentAction with
    * {@code fieldValues.documentAction=CO} — the shape sent by the draft-mode confirm button) must
