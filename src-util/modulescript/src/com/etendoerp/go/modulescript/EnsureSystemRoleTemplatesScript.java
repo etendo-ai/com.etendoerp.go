@@ -104,7 +104,12 @@ import org.openbravo.modulescript.ModuleScript;
  * Purchasing and Finance: Sales 12, Purchasing 14, Finance 34, Inventory 14, 42 distinct windows
  * (74 grants). ETP-6148 then added the Classic "Remittance" window
  * ({@code FF8080812E71F7C7012E71FD0499001B}, FULL) to Finance only: Finance 35, 43 distinct windows
- * (75 grants).
+ * (75 grants). ETP-6479 then added TBAI Facturas Enviadas
+ * ({@code 71F24BF89DE748B483BE87594747D6FB}) and Monitor Verifactu
+ * ({@code F4675DAB02134762B66881DAE4672AD0}), FULL, to Finance only: "Monitor fiscal" is gated by
+ * SII Monitor + TBAI Facturas Enviadas + Monitor Verifactu, because the page reads the
+ * {@code tbai-facturas-enviadas} and {@code monitor-verifactu} specs too, and NEO checks the window
+ * behind each one. Finance 37, 45 distinct windows (77 grants).
  * "Asientos manuales" resolves to the
  * <b>Simple G/L Journal</b> window ({@code B917E8A7B0864ACEA9D941E3B7494E53}), not the classic
  * {@code G/L Journal} (window {@code 132}, which literally carries the ES label "Asientos
@@ -386,7 +391,7 @@ public class EnsureSystemRoleTemplatesScript extends ModuleScript {
   }
 
   /**
-   * Finance ("Financiero") column of the ETP-4878 matrix — 35 grants: 25 from the original ticket
+   * Finance ("Financiero") column of the ETP-4878 matrix — 37 grants: 25 from the original ticket
    * matrix (27 minus the two ETP-5116 over-grants removed below — Categoría del producto /
    * Product Category and Inventario físico / Physical Inventory, neither of which Financiero
    * should have access to), plus {@code 107} (Receipt-Invoice Link, ETP-5075 — see {@link
@@ -399,7 +404,10 @@ public class EnsureSystemRoleTemplatesScript extends ModuleScript {
    * Report ({@code 6346B88619F948F9A42224BDB0B239FA}, shared with Compras/Almacén, NOT Ventas —
    * see class javadoc), and 1 more grant from ETP-6047: "Invoice Inbox" ({@code
    * 81AC659E93504927B459E0CAE80CE923}, FULL, shared with Compras), and 1 more from ETP-6148: the
-   * Classic "Remittance" window ({@code FF8080812E71F7C7012E71FD0499001B}, FULL, Finance-only).
+   * Classic "Remittance" window ({@code FF8080812E71F7C7012E71FD0499001B}, FULL, Finance-only),
+   * and 2 more from ETP-6479: TBAI Facturas Enviadas ({@code 71F24BF89DE748B483BE87594747D6FB})
+   * and Monitor Verifactu ({@code F4675DAB02134762B66881DAE4672AD0}), FULL, Finance-only — with
+   * SII Monitor, the three windows that gate "Monitor fiscal" (see the class javadoc).
    * Inlined copy of {@code TemplateRoleWindowAccess#financeGrants()}.
    */
   private static List<WindowGrant> financeGrants() {
@@ -431,6 +439,8 @@ public class EnsureSystemRoleTemplatesScript extends ModuleScript {
         full("192"),                                          // Categoría de contacto — Business Partner Category
         full("6FEBA130CDE24CC09041FFA6117ADFA9"),             // Registro descarga tipos de cambio — Conversion Rate Downloader Log
         full("FEF76C3E0F104F06A89AAD15A4A4A35C"),              // SII Monitor — proxies "Monitor Fiscal" (ETP-5116)
+        full("71F24BF89DE748B483BE87594747D6FB"),              // TBAI Facturas Enviadas — "Monitor Fiscal" TicketBAI tab (ETP-6479)
+        full("F4675DAB02134762B66881DAE4672AD0"),              // Monitor Verifactu — "Monitor Fiscal" VERI*FACTU tab (ETP-6479)
         full("3E8FEA1EA7404D979306C9EE7FD2E7E8"),              // Tax Report — proxies "Modelos Fiscales" (ETP-5116)
         full("C1D3A2A017AC4B82B9FEE6F4D2A0C55A"),              // SII Configuration — "Configuración fiscal" (ETP-5116)
         full("C327DE215AC945F69363905840118177"),              // TBAI Configuration — "Configuración fiscal" (ETP-5116)
@@ -620,12 +630,22 @@ public class EnsureSystemRoleTemplatesScript extends ModuleScript {
    * changes to the personal roles that inherit the template. That propagation is done at runtime
    * by {@code TemplateRoleAccessStartup} and {@code TemplateAccessPropagationService}
    * (ETP-5565).</p>
+   *
+   * <p><b>ETP-6479 — a grant on a window that is not installed is skipped, not inserted.</b>
+   * Several Finance grants point at windows of optional fiscal modules that this module does not
+   * declare as dependencies (SII, Verifactu). Inserting {@code AD_Window_Access} for an absent
+   * window fails the {@code AD_Window} foreign key and, through {@code handleError}, the whole
+   * {@code update.database}. The grant is applied on the first run after the module is installed.
+   * The window stays in the desired set, so the skip never deactivates anything.</p>
    */
   private void reconcileWindowAccess(ConnectionProvider cp, String roleId, List<WindowGrant> grants)
       throws Exception {
     Set<String> desiredWindowIds = new HashSet<>();
     for (WindowGrant grant : grants) {
       desiredWindowIds.add(grant.getWindowId());
+      if (!exists(cp, "SELECT 1 FROM AD_Window WHERE AD_Window_ID = ?", grant.getWindowId())) {
+        continue;
+      }
       upsertWindowAccess(cp, roleId, grant.getWindowId(), grant.isReadOnly());
     }
     removeStaleWindowAccess(cp, roleId, desiredWindowIds);
