@@ -286,6 +286,12 @@ the targeting key to its user *identifier* and only an attribute named exactly `
 one written against Identifier. Publishing only the targeting key is the trap: the obvious rule would
 match nobody, and a flag that silently resolves false is indistinguishable from one deliberately off.
 
+`GoAccountResolver.currentAccountEmail()` resolves the request account identity through the
+request's default DAL session. This lets the lookup share the connection already held by
+the request, including when the read-only pool uses the same datasource. A missing active account
+produces an empty identity. A database error in this read is subject to the request transaction
+rollback rules.
+
 **There is no local per-account mechanism, and that is a decision rather than a gap.** An earlier
 iteration of ETP-5267 added an `etendo.go.flags.<key>.emails` allowlist to
 `PropertiesFeatureProvider` and it was removed the same day, for two reasons:

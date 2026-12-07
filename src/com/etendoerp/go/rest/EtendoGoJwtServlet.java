@@ -6045,23 +6045,61 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     log.info("[ONBOARDING-PERF] phase=onboarding_residual mode={} correlationId={} clientId={} "
         + "elapsedMs={}", mode, correlationId, clientId,
         elapsedMillis(residualStartedAt));
+    // ETP-6482: each post-commit step is timed in a finally, so a failing step shows its time too.
+    // Timing only: the order and the exception handling of the steps are unchanged.
     // Before completeCommittedOnboarding and the sample data, which needs a demo's open periods.
-    applyInitialPeriodStateBestEffort(clientId);
+    long stepStartedAt = System.nanoTime();
+    try {
+      applyInitialPeriodStateBestEffort(clientId);
+    } finally {
+      logPerfPhase("initial_period_state", mode, correlationId, clientId, stepStartedAt);
+    }
     // ETP-5791: on both paths, after the commit, so the flag is read when the tenant is handed over.
-    applyDefaultContactCategoryBestEffort(clientId, accountEmail);
-    completeCommittedOnboarding(accountId, accountEmail, onboardingRequest, clientId, paidUpgrade,
-        preparation.provisioningClaim, demoSourceClientId);
+    stepStartedAt = System.nanoTime();
+    try {
+      applyDefaultContactCategoryBestEffort(clientId, accountEmail);
+    } finally {
+      logPerfPhase("default_contact_category", mode, correlationId, clientId, stepStartedAt);
+    }
+    stepStartedAt = System.nanoTime();
+    try {
+      completeCommittedOnboarding(accountId, accountEmail, onboardingRequest, clientId,
+          paidUpgrade, preparation.provisioningClaim, demoSourceClientId);
+    } finally {
+      logPerfPhase("complete_committed", mode, correlationId, clientId, stepStartedAt);
+    }
     if (paidUpgrade) {
       // ETP-5047: after the checkout is closed, never before — see the method.
-      fillSubscriptionPeriodBestEffort(clientId);
+      stepStartedAt = System.nanoTime();
+      try {
+        fillSubscriptionPeriodBestEffort(clientId);
+      } finally {
+        logPerfPhase("subscription_period", mode, correlationId, clientId, stepStartedAt);
+      }
     }
     // ETP-5426: after the commit (a failure here can no longer undo the tenant) and before the
     // costing schedule is activated (so the background costing never races the import).
-    importSampleDataBestEffort(writer, clientId, orgId, adminContext, onboardingRequest,
-        paidUpgrade);
+    stepStartedAt = System.nanoTime();
+    try {
+      importSampleDataBestEffort(writer, clientId, orgId, adminContext, onboardingRequest,
+          paidUpgrade);
+    } finally {
+      logPerfPhase("sample_data", mode, correlationId, clientId, stepStartedAt);
+    }
     // ETP-6148: after the sample data, the only source of a new tenant's bank account.
-    applyRemittanceSetupBestEffort(clientId, accountEmail);
-    onboardingCostingScheduleService.activateSchedule(clientId);
+    stepStartedAt = System.nanoTime();
+    try {
+      applyRemittanceSetupBestEffort(clientId, accountEmail);
+    } finally {
+      logPerfPhase("remittance_setup", mode, correlationId, clientId, stepStartedAt);
+    }
+    stepStartedAt = System.nanoTime();
+    try {
+      onboardingCostingScheduleService.activateSchedule(clientId);
+    } finally {
+      logPerfPhase("costing_schedule", mode, correlationId, clientId, stepStartedAt);
+    }
+    logPerfPhase("onboarding_total", mode, correlationId, clientId, onboardingStartedAt);
     sendProgress(writer, "finalize", PROGRESS_IN_PROGRESS, "Finalizing setup...");
     sendProgress(writer, "finalize", "done", "Environment ready");
     sendFinalResult(writer, true, "Environment created successfully");
@@ -6321,6 +6359,13 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
         ? pooledTenantClaimService.claim(sink, claimRequest, correlationId)
         : pooledTenantClaimService.claim(sink, claimRequest, correlationId, fixtureClientId,
             request.paymentToken);
+  }
+
+  /** ETP-6482: one {@code [ONBOARDING-PERF]} line for a post-commit onboarding step. */
+  private static void logPerfPhase(String phase, String mode, String correlationId,
+      String clientId, long startedAt) {
+    log.info("[ONBOARDING-PERF] phase={} mode={} correlationId={} clientId={} elapsedMs={}",
+        phase, mode, correlationId, clientId, elapsedMillis(startedAt));
   }
 
   private static long elapsedMillis(long startedAt) {
