@@ -334,8 +334,12 @@ final class TaxReportView {
    * @return the block
    * @throws JSONException never in practice (Jettison's checked exception)
    */
-  static JSONObject build(List<TaxRow> purchaseRows, List<TaxRow> salesRows, Options o,
+  static JSONObject build(List<TaxRow> purchaseRawRows, List<TaxRow> salesRawRows, Options o,
       DocTypeLabels labels) throws JSONException {
+    // Credit memos count negative here (groups, sides, KPIs, Diferencia, and so the export). The
+    // classic purchase / sales sections were already built from the stored rows, untouched.
+    List<TaxRow> purchaseRows = creditMemoSigned(purchaseRawRows);
+    List<TaxRow> salesRows = creditMemoSigned(salesRawRows);
     JSONObject view = new JSONObject();
     view.put(PARAM_GROUP_BY, o.groupBy);
     view.put(PARAM_SORT, o.sort);
@@ -488,13 +492,60 @@ final class TaxReportView {
   }
 
   /**
+   * The rows with every credit memo ({@code DocBaseType} ARC / APC) signed the way Etendo core's
+   * {@code C_INVOICE_V} signs it ({@code multiplier = -1} when the base type ends in {@code C}):
+   * base, tax and total are negated, so a credit memo stored with positive amounts (legacy /
+   * Classic) subtracts. Every other row is kept as stored: GO / SIF rectificatives (ARI / API with
+   * {@code EM_Etsg_Isrectificative}) are already stored negative. Returns copies, never mutates the
+   * rows the classic sections read; {@code null} stays {@code null} (a side not asked for).
+   */
+  static List<TaxRow> creditMemoSigned(List<TaxRow> rows) {
+    if (rows == null) {
+      return null; // NOSONAR java:S1168 -- null means "side not requested", read by build()
+    }
+    List<TaxRow> out = new ArrayList<>(rows.size());
+    for (TaxRow r : rows) {
+      out.add(isCreditMemo(r) ? negatedCopy(r) : r);
+    }
+    return out;
+  }
+
+  private static boolean isCreditMemo(TaxRow r) {
+    return DOC_BASE_AR_CREDIT_MEMO.equals(r.docBaseType) || DOC_BASE_AP_CREDIT_MEMO.equals(r.docBaseType);
+  }
+
+  private static TaxRow negatedCopy(TaxRow r) {
+    TaxRow c = new TaxRow();
+    c.taxId = r.taxId;
+    c.taxName = r.taxName;
+    c.rate = r.rate;
+    c.taxCategoryId = r.taxCategoryId;
+    c.taxCategoryName = r.taxCategoryName;
+    c.bPartnerId = r.bPartnerId;
+    c.bPartner = r.bPartner;
+    c.bpTaxId = r.bpTaxId;
+    c.bpCountry = r.bpCountry;
+    c.bpRegion = r.bpRegion;
+    c.invoiceId = r.invoiceId;
+    c.docNo = r.docNo;
+    c.docType = r.docType;
+    c.docBaseType = r.docBaseType;
+    c.docIsRectificative = r.docIsRectificative;
+    c.docDate = r.docDate;
+    c.acctDate = r.acctDate;
+    c.taxBaseAmt = r.taxBaseAmt == null ? null : r.taxBaseAmt.negate();
+    c.taxAmt = r.taxAmt == null ? null : r.taxAmt.negate();
+    c.totalAmt = r.totalAmt == null ? null : r.totalAmt.negate();
+    return c;
+  }
+
+  /**
    * A rectificative invoice: the localization's {@code EM_Etsg_Isrectificative} on the document
-   * type, or a legacy credit-memo base type (ARC / APC). Rectificatives already carry negative
-   * amounts, so they subtract in every total without any sign handling here.
+   * type, or a credit-memo base type (ARC / APC). GO / SIF rectificatives are stored negative;
+   * credit memos are signed negative by {@link #creditMemoSigned} before anything is summed.
    */
   static boolean isRectificative(TaxRow r) {
-    return "Y".equals(r.docIsRectificative) || DOC_BASE_AR_CREDIT_MEMO.equals(r.docBaseType)
-        || DOC_BASE_AP_CREDIT_MEMO.equals(r.docBaseType);
+    return "Y".equals(r.docIsRectificative) || isCreditMemo(r);
   }
 
   // ---------------------------------------------------------------------------------------------
