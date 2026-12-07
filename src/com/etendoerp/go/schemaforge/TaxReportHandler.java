@@ -133,15 +133,13 @@ public class TaxReportHandler implements NeoHandler {
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
     // Declared with and without dynamic-tax-report, in their pre-ETP-6618 order.
+    boolean dynamic = dynamicViewEnabled();
     List<NeoReportParam> params = new ArrayList<>(List.of(
         NeoReportParam.required(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE,
             "Start of the reporting period, inclusive."),
         NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
             "End of the reporting period, inclusive."),
-        NeoReportParam.options(PARAM_DATE_TYPE,
-            "Which invoice date the period filters on: 'acct' the accounting date, 'invoiced' the "
-                + "invoice date (default: acct).",
-            List.of("acct", "invoiced")),
+        TaxReportView.dateTypeParameter(PARAM_DATE_TYPE, dynamic),
         NeoReportParam.options(PARAM_TX_TYPE,
             "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: B).",
             List.of("B", "P", "S")),
@@ -164,7 +162,7 @@ public class TaxReportHandler implements NeoHandler {
             "Include the per-invoice detail rows alongside the summaries (default: false)."),
         NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
             "Break each tax rate down by business partner (default: false).")));
-    if (dynamicViewEnabled()) {
+    if (dynamic) {
       // ETP-6618: what the dynamic view offers, the MCP offers; the contact is always the
       // Razón Social, so bpNameType is not declared.
       params.addAll(TaxReportView.parameters());
@@ -245,8 +243,16 @@ public class TaxReportHandler implements NeoHandler {
         return NeoResponse.error(400, "dateFrom and dateTo are required");
       }
       if (dynamic) {
+        // An unknown groupBy / sort / sortDirection is refused with the accepted values, so an
+        // agent can correct it, instead of silently answering the default.
+        NeoResponse invalid = TaxReportView.validateOptions(body);
+        if (invalid != null) {
+          return invalid;
+        }
         // The dynamic view always shows the Razón Social (c_bpartner.name).
         p.bpNameType = BP_NAME_COMMERCIAL;
+        // One dateType set for screen and MCP (acct | operation); the legacy 'invoiced' still works.
+        p.dateType = TaxReportView.normalizeDateType(body.optString(PARAM_DATE_TYPE, ""));
       }
 
       SideRows rows = querySides(p);
@@ -266,7 +272,7 @@ public class TaxReportHandler implements NeoHandler {
 
       JSONObject responseData = new JSONObject();
       responseData.put("data", data);
-      responseData.put("meta", buildMeta(p));
+      responseData.put("meta", buildMeta(p, dynamic));
 
       JSONObject wrapper = new JSONObject();
       wrapper.put("response", responseData);
@@ -314,7 +320,8 @@ public class TaxReportHandler implements NeoHandler {
 
   /** The rows of each side the transaction type asks for; a side left out stays empty. */
   private static SideRows querySides(ReportParams p) throws JSONException, SQLException {
-    String dateColumn = "acct".equals(p.dateType) ? "i.dateacct" : "i.dateinvoiced";
+    String dateColumn = TaxReportView.DATE_TYPE_ACCT.equals(p.dateType) ? "i.dateacct"
+        : "i.dateinvoiced";
     SideRows rows = new SideRows();
     rows.includePurchase = "B".equals(p.transactionType) || "P".equals(p.transactionType);
     rows.includeSales    = "B".equals(p.transactionType) || "S".equals(p.transactionType);
@@ -727,7 +734,12 @@ public class TaxReportHandler implements NeoHandler {
   // Meta
   // -------------------------------------------------------------------------
 
-  private static JSONObject buildMeta(ReportParams p) throws JSONException {
+  /**
+   * The answer's {@code meta}: the parameters the report ran with. With the dynamic view on
+   * ({@code dynamic}) {@code groupByBp} and {@code bpNameType} are left out: the view neither
+   * offers nor reads them (the contact is always the Razón Social).
+   */
+  private static JSONObject buildMeta(ReportParams p, boolean dynamic) throws JSONException {
     JSONObject meta = new JSONObject();
     meta.put(PARAM_DATE_FROM,    p.dateFrom);
     meta.put(PARAM_DATE_TO,      p.dateTo);
@@ -740,8 +752,10 @@ public class TaxReportHandler implements NeoHandler {
     meta.put(PARAM_CURRENCY_ID,  p.currencyId);
     meta.put("currencySymbol",   p.currencySymbol);
     meta.put(PARAM_SHOW_DETAILS, p.showDetails);
-    meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
-    meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
+    if (!dynamic) {
+      meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
+      meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
+    }
     return meta;
   }
 

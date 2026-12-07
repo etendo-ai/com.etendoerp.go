@@ -9795,6 +9795,21 @@ An id that comes back absent (deleted, other client, out of the role's reach) is
 is stale. The ids are bound with `setParameterList`, never concatenated. Tests: `ReportSelectorsServletTest`.
 The SPA dev server mirrors the rule in `tools/app-shell/vite-plugins/report-api.js`; keep both in sync.
 
+**Tax report selectors (ETP-6618).** `tax` and `tax-category` differ from the other types in two rules, both
+mirrored by the dev twin (`vite-plugins/report-api.js`, pinned by `report-api-selector-ids.test.js`):
+
+- **Client and System rows.** Taxes and tax categories are mostly System records (`ad_client_id = '0'`) that
+  every client uses, so these two read `ad_client_id IN (:clientId, '0')` (`CLIENT_OR_SYSTEM_NAME_SEARCH`).
+  Scoped to the client only, a tenant whose taxes are all System found nothing. `bpartner`, `product` and
+  the rest keep the client-only scope. Neither type is scoped by organization, before or after: the role's
+  organizations apply to the report's own query (the handler), as they did.
+- **Inactive rows are listed and flagged.** An invoice may carry a tax deactivated since (e.g. "IVA Normal"),
+  and the report must still filter by it. The search lists inactive rows too, after the active ones
+  (`ORDER BY isactive DESC, name`), each item carrying `active: "Y" | "N"`; the `ids` lookup resolves them as
+  for every type. No selector had a convention for this, so this one is new: the SPA's `PopupMultiSelector`
+  shows `(inactivo)` (`selectorOptionInactive`) next to an item with `active: "N"`; a selector that never
+  sends `active` renders as before.
+
 **Stock report selectors (ETP-6417).** The dynamic Stock report's scope pickers rely on four rules of this
 servlet. The dev twin (`vite-plugins/report-api.js`) implements the same four; a change to one without the
 other shows up only on one environment, so keep both in sync (the source-reading test
@@ -12434,12 +12449,26 @@ reach the same handler:
   contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
   total containing it), `sort` (`date` — the `dateType` date — | `amount` — tax base) and
   `sortDirection` (`asc` | `desc`).
+- `groupBy`, `sort` and `sortDirection` are closed sets: a value outside them (blank = the default)
+  is refused before any query with a `400` whose nested `error` names `field`, the offending value
+  in `message` and `allowedValues` (`TaxReportView.validateOptions`); MCP flattens it into its
+  `detail` / `field` / `allowedValues` envelope, so an agent can retry. Off, an unknown value still
+  falls back to the default, as before.
+- `dateType` declares the report contract's values, `acct` | `operation` (what the SPA sends,
+  classic viewer included), so screen and MCP share one set. The legacy `invoiced` (still the
+  declared value while the flag is off) keeps working: on, it is read as `operation` and a blank
+  value as `acct` (`TaxReportView.normalizeDateType`), and `meta.dateType` echoes the normalised
+  value; off, nothing changes (any value other than `acct` filters on the invoice date).
+- `meta` leaves out `groupByBp` and `bpNameType` (the view neither offers nor reads them); off, it
+  lists them as before.
 - `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
   before anything is grouped, so `data.purchase`/`data.sales` (unchanged shape), the groups, the
   side totals and the KPIs all describe the same rows.
 - `data.view` is added, built by `TaxReportView`:
   `{groupBy, sort, sortDirection, search, taxIds, taxCategoryIds, sides, kpis}`. `sides` holds one
-  entry per side the `transactionType` asks for (`purchase` then `sales`), each
+  entry per side the `transactionType` asks for (`purchase` then `sales`) that keeps at least one
+  line after the filters and the search (a side left empty is not listed, so neither the screen nor
+  the export prints an empty Compras / Ventas band; the KPIs still count both), each
   `{side, taxBaseAmt, taxAmt, totalAmt, invoiceCount, contactCount, groups}`. A group is
   `{key, level, id, label, rate, taxBaseAmt, taxAmt, totalAmt, invoiceCount, contactCount}` plus
   `groups` (next level) or `invoices` (last level); `level` is `tax`, `category`, `rate` or

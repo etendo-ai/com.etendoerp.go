@@ -96,6 +96,16 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       "warehouse", "product-category", "tax", "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
+  /**
+   * ETP-6618: taxes and tax categories are mostly System records (client '0') every client uses, so
+   * their selectors read the client's own rows and System's. Inactive rows are listed too (an
+   * invoice may carry a since-deactivated tax), after the active ones and flagged by {@code active}.
+   */
+  private static final String CLIENT_OR_SYSTEM_NAME_SEARCH = " ad_client_id IN (:"
+      + PARAM_CLIENT_ID + ", '0') AND name ILIKE :" + PARAM_SEARCH;
+  private static final String ORDER_BY_ACTIVE_FIRST = "ORDER BY isactive DESC, name";
+  /** The extra item key of a selector that lists inactive rows: {@code "Y"} or {@code "N"}. */
+  private static final String[] ACTIVE_FLAG_KEY = { "active" };
 
   // ---------------------------------------------------------------------------
   // Value objects
@@ -582,24 +592,24 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         true);
   }
 
+  /** ETP-6618: the dynamic Tax Report's "+ Impuesto" filter (see {@link #CLIENT_OR_SYSTEM_NAME_SEARCH}). */
   private SelectorQuery buildTaxQuery(SelectorRequest req) {
-    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE " + activePredicate(req)
-        + ACTIVE_CLIENT_NAME_SEARCH);
-    // ETP-6618: the dynamic Tax Report restores its "+ Impuesto" selection from a link.
+    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE" + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    // The view restores its selection from a link through `ids`.
     appendIdsFilter(fromWhere, "c_tax_id", req);
     return new SelectorQuery(
-        "SELECT c_tax_id AS id, name, name AS label",
-        fromWhere, ORDER_BY_NAME, true);
+        "SELECT c_tax_id AS id, name, name AS label, isactive AS active",
+        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
   }
 
   /** ETP-6618: the dynamic Tax Report's "+ Categoría de Impuesto" filter, same scoping as {@code tax}. */
   private SelectorQuery buildTaxCategoryQuery(SelectorRequest req) {
-    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE " + activePredicate(req)
-        + ACTIVE_CLIENT_NAME_SEARCH);
+    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE"
+        + CLIENT_OR_SYSTEM_NAME_SEARCH);
     appendIdsFilter(fromWhere, "c_taxcategory_id", req);
     return new SelectorQuery(
-        "SELECT c_taxcategory_id AS id, name, name AS label",
-        fromWhere, ORDER_BY_NAME, true);
+        "SELECT c_taxcategory_id AS id, name, name AS label, isactive AS active",
+        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
   }
 
   // ---------------------------------------------------------------------------

@@ -160,6 +160,77 @@ class TaxReportHandlerTest {
     verify(connection, never()).prepareStatement(anyString());
   }
 
+  // ---- dynamic-tax-report on (ETP-6618) ---------------------------------------
+
+  /** The handler with {@code dynamic-tax-report} on: the flag seam, no flag store needed. */
+  private static TaxReportHandler dynamicHandler() {
+    return new TaxReportHandler() {
+      @Override
+      boolean dynamicViewEnabled() {
+        return true;
+      }
+    };
+  }
+
+  /**
+   * With the dynamic view on, an unknown {@code groupBy} / {@code sort} / {@code sortDirection} is
+   * refused with a 400 naming the field and its accepted values, before any query runs.
+   */
+  @Test
+  void testDynamicViewRefusesAnUnknownOptionWithItsAcceptedValues() throws Exception {
+    String[][] cases = { { "groupBy", "bogus", "tax" }, { "sort", "bogus", "date" },
+        { "sortDirection", "up", "asc" } };
+    for (String[] c : cases) {
+      JSONObject body = buildValidBody("B", false, false);
+      body.put(c[0], c[1]);
+      NeoResponse response = dynamicHandler().handle(buildPostContext(body));
+
+      assertEquals(400, response.getHttpStatus(), c[0]);
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals(c[0], error.getString("field"));
+      assertTrue(error.getString("message").contains(c[1]), error.toString());
+      assertTrue(error.getJSONArray("allowedValues").toString().contains(c[2]), error.toString());
+    }
+    verify(connection, never()).prepareStatement(anyString());
+  }
+
+  /**
+   * With the dynamic view on: {@code meta} leaves out {@code groupByBp} / {@code bpNameType}, the
+   * legacy {@code invoiced} reads as {@code operation}, and a side with no line is not listed.
+   */
+  @Test
+  void testDynamicViewMetaDateTypeAndEmptySides() throws Exception {
+    mockResultSetRows(0);
+    JSONObject body = buildValidBody("B", false, true);
+    body.put("dateType", "invoiced");
+    NeoResponse response = dynamicHandler().handle(buildPostContext(body));
+
+    assertEquals(200, response.getHttpStatus());
+    JSONObject answer = response.getBody().getJSONObject("response");
+    JSONObject meta = answer.getJSONObject("meta");
+    assertFalse(meta.has("groupByBp"));
+    assertFalse(meta.has("bpNameType"));
+    assertEquals("operation", meta.getString("dateType"));
+    assertEquals(0, answer.getJSONObject("data").getJSONObject("view").getJSONArray("sides").length());
+  }
+
+  /** {@code dateType} declares the report contract's values with the flag on, the old ones off. */
+  @Test
+  void testDateTypeDeclarationFollowsTheFlag() {
+    List<String> on = dynamicHandler().reportParameters().orElseThrow().stream()
+        .filter(p -> "dateType".equals(p.getName())).findFirst().orElseThrow().getAllowedValues();
+    assertEquals(List.of("acct", "operation"), on);
+    TaxReportHandler off = new TaxReportHandler() {
+      @Override
+      boolean dynamicViewEnabled() {
+        return false;
+      }
+    };
+    List<String> legacy = off.reportParameters().orElseThrow().stream()
+        .filter(p -> "dateType".equals(p.getName())).findFirst().orElseThrow().getAllowedValues();
+    assertEquals(List.of("acct", "invoiced"), legacy);
+  }
+
   // ---- Helper methods -------------------------------------------------------
 
   private NeoContext buildContext(String method) {

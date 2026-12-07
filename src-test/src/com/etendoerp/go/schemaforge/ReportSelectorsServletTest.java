@@ -808,6 +808,30 @@ class ReportSelectorsServletTest {
       }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "tax", "tax-category" })
+    @DisplayName("tax and tax-category read the client's and System's rows, inactive ones listed last and flagged")
+    @SuppressWarnings("unchecked")
+    void taxSelectorsIncludeSystemAndInactiveRows(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(countQuery.uniqueResult()).thenReturn(2);
+      when(dataQuery.list()).thenReturn(Arrays.asList(
+          new Object[]{ "AA11BB22", "IVA 21%", "IVA 21%", "Y" },
+          new Object[]{ "CC33DD44", "IVA Normal", "IVA Normal", "N" }));
+
+      servlet.doGet(request, response);
+
+      List<String> sql = sqlRun();
+      for (String q : sql) {
+        assertTrue(q.contains("ad_client_id IN (:clientId, '0')"), q);
+        assertFalse(q.contains("isactive='Y'"), q);
+      }
+      assertTrue(sql.get(1).contains("ORDER BY isactive DESC, name"), sql.get(1));
+      JSONArray items = new JSONObject(getResponseBody()).getJSONArray("items");
+      assertEquals("Y", items.getJSONObject(0).getString("active"));
+      assertEquals("N", items.getJSONObject(1).getString("active"));
+    }
+
     @Test
     @DisplayName("product ids filter the product selector too")
     void productIds() throws Exception {

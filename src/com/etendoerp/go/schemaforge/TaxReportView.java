@@ -86,6 +86,18 @@ final class TaxReportView {
   static final String DIRECTION_ASC = "asc";
   static final String DIRECTION_DESC = "desc";
   static final List<String> DIRECTIONS = List.of(DIRECTION_ASC, DIRECTION_DESC);
+  /** {@code dateType} filtering on the accounting date. */
+  static final String DATE_TYPE_ACCT = "acct";
+  /**
+   * {@code dateType} filtering on the invoice date, the value the report contract (and so the SPA,
+   * classic and dynamic) sends. ETP-6618: canonical with {@code dynamic-tax-report} on.
+   */
+  private static final String DATE_TYPE_OPERATION = "operation";
+  /** The invoice-date value the MCP declared before ETP-6618; read as {@code operation}. */
+  private static final String DATE_TYPE_INVOICED_LEGACY = "invoiced";
+
+  /** The status of a refused {@code groupBy} / {@code sort} / {@code sortDirection}. */
+  private static final int INVALID_OPTION_STATUS = 400;
 
   static final String SIDE_SALES = "sales";
   static final String SIDE_PURCHASE = "purchase";
@@ -207,7 +219,7 @@ final class TaxReportView {
       o.sort = oneOf(body.optString(PARAM_SORT, SORT_DATE), SORTS, SORT_DATE);
       o.sortDirection = oneOf(body.optString(PARAM_SORT_DIRECTION, DIRECTION_ASC), DIRECTIONS,
           DIRECTION_ASC);
-      o.acctDate = "acct".equals(dateType);
+      o.acctDate = DATE_TYPE_ACCT.equals(dateType);
       o.transactionType = transactionType;
       return o;
     }
@@ -244,6 +256,76 @@ final class TaxReportView {
   }
 
   private TaxReportView() {
+  }
+
+  /**
+   * The {@code dateType} declaration. ETP-6618: with {@code dynamic-tax-report} on it declares the
+   * report contract's values ({@code acct} / {@code operation}), the ones the SPA sends, so the
+   * screen and the MCP share one set; off, the pre-ETP-6618 {@code acct} / {@code invoiced}. Both
+   * invoice-date spellings are accepted either way ({@link #normalizeDateType}).
+   *
+   * @param name    the parameter name ({@code dateType})
+   * @param dynamic whether {@code dynamic-tax-report} is on
+   * @return the declaration
+   */
+  static NeoReportParam dateTypeParameter(String name, boolean dynamic) {
+    if (dynamic) {
+      return NeoReportParam.options(name,
+          "Which invoice date the period filters on: 'acct' the accounting date, 'operation' the "
+              + "invoice (operation) date (default: acct). The older 'invoiced' is read as "
+              + "'operation'.",
+          List.of(DATE_TYPE_ACCT, DATE_TYPE_OPERATION));
+    }
+    return NeoReportParam.options(name,
+        "Which invoice date the period filters on: 'acct' the accounting date, 'invoiced' the "
+            + "invoice date (default: acct).",
+        List.of(DATE_TYPE_ACCT, DATE_TYPE_INVOICED_LEGACY));
+  }
+
+  /**
+   * The {@code dateType} as the report reads it: blank is {@code acct}, the legacy
+   * {@code invoiced} is {@code operation}; anything else is kept (and, not being {@code acct},
+   * filters on the invoice date, as it always did).
+   *
+   * @param raw the {@code dateType} as sent
+   * @return the value the report reads
+   */
+  static String normalizeDateType(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return DATE_TYPE_ACCT;
+    }
+    return DATE_TYPE_INVOICED_LEGACY.equals(raw) ? DATE_TYPE_OPERATION : raw;
+  }
+
+  /**
+   * ETP-6618: refuses a {@code groupBy}, {@code sort} or {@code sortDirection} outside its declared
+   * values (blank = the default, accepted), with a 400 naming the field and the accepted values, so
+   * a caller (an agent through {@code generate_tax_report}) can correct it. The MCP flattens the
+   * nested {@code error} into its {@code detail} / {@code field} / {@code allowedValues} envelope.
+   *
+   * @param body the request body
+   * @return the refusal, or {@code null} when every option is valid
+   */
+  static NeoResponse validateOptions(JSONObject body) throws JSONException {
+    Map<String, List<String>> closed = new LinkedHashMap<>();
+    closed.put(PARAM_GROUP_BY, GROUPINGS);
+    closed.put(PARAM_SORT, SORTS);
+    closed.put(PARAM_SORT_DIRECTION, DIRECTIONS);
+    for (Map.Entry<String, List<String>> e : closed.entrySet()) {
+      String value = body.optString(e.getKey(), "").trim();
+      if (!value.isEmpty() && !e.getValue().contains(value)) {
+        JSONObject error = new JSONObject();
+        error.put("message", "Invalid value '" + value + "' for " + e.getKey() + ". Accepted values: "
+            + String.join(", ", e.getValue()) + ".");
+        error.put("status", INVALID_OPTION_STATUS);
+        error.put("field", e.getKey());
+        error.put("allowedValues", new JSONArray(e.getValue()));
+        JSONObject wrapper = new JSONObject();
+        wrapper.put("error", error);
+        return NeoResponse.error(INVALID_OPTION_STATUS, wrapper);
+      }
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -327,8 +409,9 @@ final class TaxReportView {
    * The {@code view} block.
    *
    * @param purchaseRows the purchase rows, already {@link #filter filtered}; {@code null} when the
-   *                     transaction type leaves purchases out
-   * @param salesRows    the sales rows, already filtered; {@code null} when sales are left out
+   *                     transaction type leaves purchases out. Null or empty, the side is not listed
+   * @param salesRows    the sales rows, already filtered; {@code null} when sales are left out.
+   *                     Null or empty, the side is not listed
    * @param o            the view options
    * @param labels       the document-type names in the request language
    * @return the block
@@ -344,11 +427,13 @@ final class TaxReportView {
     view.put(PARAM_TAX_IDS, new JSONArray(new ArrayList<>(o.taxIds)));
     view.put(PARAM_TAX_CATEGORY_IDS, new JSONArray(new ArrayList<>(o.taxCategoryIds)));
 
+    // A side the filters or the search leave without a line is not listed: no empty
+    // Compras / Ventas band on screen nor in the export, which both read these sides.
     JSONArray sides = new JSONArray();
-    if (purchaseRows != null) {
+    if (purchaseRows != null && !purchaseRows.isEmpty()) {
       sides.put(buildSide(SIDE_PURCHASE, purchaseRows, o, labels));
     }
-    if (salesRows != null) {
+    if (salesRows != null && !salesRows.isEmpty()) {
       sides.put(buildSide(SIDE_SALES, salesRows, o, labels));
     }
     view.put("sides", sides);
