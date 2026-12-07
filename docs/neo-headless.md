@@ -12455,8 +12455,10 @@ reach the same handler:
 - `docType` is the Etendo name in the request language (`neo_hints_<lang>` catalog keys
   `ETGO_TaxReportDoc*`): Factura de venta / Factura rectificativa de venta / Factura de compra /
   Factura rectificativa de compra. Rectificative = `C_DocType.EM_Etsg_Isrectificative = 'Y'`
-  (module `com.etendoerp.sif.general`, a declared dependency since ETP-6618) or a legacy `ARC` /
-  `APC` base type. Rectificatives already carry negative amounts, so they subtract.
+  (module `com.etendoerp.sif.general`, OPTIONAL: the SELECT reads the column only when
+  `RectificativeSupport.isColumnPresent()`, else the literal `'N'`, so the report never fails on an
+  instance without it) or a legacy `ARC` / `APC` base type. Rectificatives already carry negative
+  amounts, so they subtract.
 - `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
   `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
 

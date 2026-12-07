@@ -430,10 +430,12 @@ public class TaxReportHandler implements NeoHandler {
         "  COALESCE(dbtt.name, dbt.name, dt.name) AS doc_type, " +
         // ETP-6618: what the dynamic view needs to name the document the Etendo way (Factura
         // [rectificativa] de venta / de compra). Neither column carries a '?', so the positional
-        // bindings below are unchanged. EM_Etsg_Isrectificative belongs to
-        // com.etendoerp.sif.general, a declared dependency of this module (AD_MODULE_DEPENDENCY).
+        // bindings below are unchanged. EM_Etsg_Isrectificative belongs to the OPTIONAL module
+        // com.etendoerp.sif.general: it is read only when RectificativeSupport says the column exists
+        // (a SELECT on a missing column aborts the whole shared transaction; COALESCE does not help),
+        // else the literal 'N' (rectificative then comes from the ARC / APC doc base type only).
         "  dt.docbasetype        AS doc_base_type, " +
-        "  COALESCE(dt.em_etsg_isrectificative,'N') AS doc_is_rectificative, " +
+        "  " + RectificativeSupport.isRectificativeSql("dt") + " AS doc_is_rectificative, " +
         "  TO_CHAR(i.dateinvoiced,'YYYY-MM-DD') AS doc_date, " +
         "  TO_CHAR(i.dateacct,   'YYYY-MM-DD') AS acct_date, " +
         "  " + cc.taxBaseCol + "    AS tax_base_amt, " +
