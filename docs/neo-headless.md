@@ -9768,7 +9768,7 @@ condition here: the catalog is keyed by message only.
 
 `ReportSelectorsServlet` (`GET /sws/report-selectors/{type}`, entry point `report-selectors`) feeds the
 searchable pickers of report parameters (`currency`, `bpartner`, `product`, `warehouse`, `org`, `account`,
-`acctschema`, `year`, `tax`, `project`). It is a standalone servlet, not a NEO spec. The normal call is
+`acctschema`, `year`, `tax`, `tax-category` (ETP-6618), `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
 `selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
 
@@ -9783,7 +9783,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |

@@ -49,7 +49,8 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * Mapped to /sws/report-selectors/* via AD_MODEL_OBJECT registration.
  * Provides searchable selector data for report parameter inputs (currency,
- * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, project).
+ * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, tax-category,
+ * project).
  *
  * URL:
  *   GET /sws/report-selectors/{type}?q=&limit=20&offset=0
@@ -61,7 +62,7 @@ import com.etendoerp.go.common.CorsUtils;
  *   categoryIds           — comma-separated product category IDs to filter products (ETP-6417)
  *   roleOrgIds            — comma-separated org IDs accessible to the role
  *   ids                   — comma-separated record IDs (bpartner, product, product-all,
- *                           warehouse, product-category): resolves exactly those
+ *                           warehouse, product-category, tax, tax-category): resolves exactly those
  *                           rows (same client/role scoping as the list), ignoring q and paging; used
  *                           to label a selection restored from a link. A blank or invalid list
  *                           returns no rows, never the whole selector; ids beyond 100 are silently dropped; other
@@ -92,7 +93,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final int MAX_IDS = 100;
   /** Selectors that answer `ids`; any other one refuses it rather than ignore it and list everything. */
   private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "product", "product-all",
-      "warehouse", "product-category");
+      "warehouse", "product-category", "tax", "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
 
@@ -329,7 +330,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       case "acctschema": return buildAcctschemaQuery();
       case "year":       return buildYearQuery(req);
       case "currency":   return buildCurrencyQuery(req);
-      case "tax":        return buildTaxQuery();
+      case "tax":        return buildTaxQuery(req);
+      case "tax-category": return buildTaxCategoryQuery(req);
       default: throw new IllegalArgumentException("Unknown selector type: " + type);
     }
   }
@@ -580,12 +582,24 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         true);
   }
 
-  private SelectorQuery buildTaxQuery() {
+  private SelectorQuery buildTaxQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE " + activePredicate(req)
+        + ACTIVE_CLIENT_NAME_SEARCH);
+    // ETP-6618: the dynamic Tax Report restores its "+ Impuesto" selection from a link.
+    appendIdsFilter(fromWhere, "c_tax_id", req);
     return new SelectorQuery(
         "SELECT c_tax_id AS id, name, name AS label",
-        new StringBuilder("FROM c_tax WHERE isactive='Y'"
-            + ACTIVE_CLIENT_NAME_SEARCH),
-        ORDER_BY_NAME, true);
+        fromWhere, ORDER_BY_NAME, true);
+  }
+
+  /** ETP-6618: the dynamic Tax Report's "+ Categoría de Impuesto" filter, same scoping as {@code tax}. */
+  private SelectorQuery buildTaxCategoryQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE " + activePredicate(req)
+        + ACTIVE_CLIENT_NAME_SEARCH);
+    appendIdsFilter(fromWhere, "c_taxcategory_id", req);
+    return new SelectorQuery(
+        "SELECT c_taxcategory_id AS id, name, name AS label",
+        fromWhere, ORDER_BY_NAME, true);
   }
 
   // ---------------------------------------------------------------------------
