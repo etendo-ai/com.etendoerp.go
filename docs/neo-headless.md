@@ -12449,8 +12449,8 @@ reach the same handler:
   that the SPA's expanded state and the export's `expandedGroups` use. An invoice leaf is one
   invoice x tax row: `{invoiceId, docNo, docType, docBaseType, isRectificative, docDate,
   acctDate, bPartnerId, bPartner, bpTaxId, bpCountry, bpRegion, taxId, taxName, rate, taxBaseAmt,
-  taxAmt, totalAmt}`. Totals are the sums of the same rows the old sections sum (credit memos signed, see
-  *Signs* below), so every grouping gives the same side totals; `totalAmt` keeps today's meaning (the invoice total,
+  taxAmt, totalAmt}`. Totals are the sums of the same rows the old sections sum, so every
+  grouping gives the same side totals; `totalAmt` keeps today's meaning (the invoice total,
   repeated on each of its taxes).
 - `kpis` is `[{id, type: amount|count, value}]` by `transactionType`: `S` → `taxBase`,
   `outputTax`, `invoiceCount`, `contactCount`; `P` → `taxBase`, `inputTax`, `invoiceCount`,
@@ -12462,15 +12462,10 @@ reach the same handler:
   (module `com.etendoerp.sif.general`, OPTIONAL: the SELECT reads the column only when
   `RectificativeSupport.isColumnPresent()`, else the literal `'N'`, so the report never fails on an
   instance without it) or a legacy `ARC` / `APC` base type.
-- **Signs.** GO / SIF rectificatives (`ARI` / `API` with `EM_Etsg_Isrectificative`) are stored
-  negative and are used as stored. Credit memos (`ARC` / `APC`, legacy or Classic documents stored
-  with positive amounts) are signed in the view only, by magnitude (as `Fiscal303SourcesSupport`
-  treats corrective lines): `TaxReportView.creditMemoSigned` turns their base, tax and total into
-  `-abs(value)` before grouping, so a credit memo subtracts whether it was stored positive or
-  already negative, in every group, side total,
-  KPI and `difference`, and in the export (core `buildRenderTaxes` reads this answer). The classic
-  `purchase` / `sales` sections are NOT changed and still add them, so **for a period containing
-  ARC / APC documents the view's totals intentionally differ from the classic sections**.
+- **Amounts are used as stored**, so the view's totals always equal the classic `purchase` /
+  `sales` sections. GO stores its rectificativas (`ARI` / `API`, return invoices included, see
+  `ReturnShipmentUtils.findReturnInvoiceDocType`) negative, so they subtract. `ARC` / `APC` credit
+  memos are only recognised as a legacy category (named rectificative); GO does not produce them.
 - `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
   `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
 
