@@ -16977,6 +16977,22 @@ every channel, so no divergence to declare. Full user-facing description:
 `etendo_schema_forge`'s `docs/generated-custom-windows/sales-invoice.md` → *Rectificative invoice
 fiscal-code validation*.
 
+**ETP-6419 — `VerifactuInvTypeGuard` refuses a sales-invoice write that sets a VERI\*FACTU type GO
+does not offer.** Called from the `@NeoExtension` sales-invoice/header handler
+(`SalesInvoiceHeaderHandler#handle`), so it covers every CRUD write channel the same way: REST single
+(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. When the body
+sets `etvfacInvType` to a code outside `InvoiceSifPreset.VF_OFFERED_INV_TYPES` (`F1`, `F2`, `R1`–`R5`;
+the single source of the allowed set, so in practice it refuses `F3`, which GO hides since ETP-5117),
+the request answers 422 and nothing is stored:
+`{success:false, message, messageKeys:["ETGO_InvoiceVerifactuInvTypeNotOffered"],
+messageParams:{field, value, allowed:[...]}}`. The sent value is trimmed, a `{id}` reference object is
+accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
+always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
+Classic draft that already holds `F3` stays editable and echoing it back passes. If the stored invoice
+cannot be read, the value counts as changed (refused). `F1`/`F2` on a rectificative invoice is still
+cleared by `SalesRectificativeFiscalDefaults`, unchanged. `purchase-invoice` does not expose the
+field, so it is unaffected.
+
 **ETP-6179 — the one-step invoice-creating actions take the SIF fields and reach the guard.**
 `createDraftInvoice` (sales order, sales quotation, goods shipment), `createPurchaseInvoice`
 (purchase order, goods receipt) and `createReturnInvoice` (return material receipt, return to vendor

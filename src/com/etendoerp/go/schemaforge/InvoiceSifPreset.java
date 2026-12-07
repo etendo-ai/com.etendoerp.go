@@ -28,6 +28,8 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -162,6 +164,16 @@ final class InvoiceSifPreset {
   private static final List<String> SALES_SII_KEYS = List.of("F1", "F2", "F4");
   private static final List<String> PURCHASE_SII_KEYS = List.of("F6", "LC", "F5", "F1");
   private static final List<String> VF_NORMAL_TYPES = List.of("F1", "F2");
+
+  /**
+   * Every VERI*FACTU invoice type GO offers anywhere: the normal types followed by the
+   * rectification codes — the union of the two option lists this class presents, and of the
+   * SIF tab's ({@code useSifFieldPatcher.js} {@code VERIFACTU_INV_TYPE_OPTIONS}). {@code F3} is
+   * deliberately absent (ETP-5117). Read by {@link VerifactuInvTypeGuard} (ETP-6419).
+   */
+  static final List<String> VF_OFFERED_INV_TYPES = Stream
+      .concat(VF_NORMAL_TYPES.stream(), RECTIFICATION_CODES.stream())
+      .collect(Collectors.toUnmodifiableList());
 
   private static final String TYPE_DATE = "date";
   private static final String TYPE_TEXT = "text";
