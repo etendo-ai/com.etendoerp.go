@@ -29,8 +29,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import javax.inject.Named;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -55,9 +53,21 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  *   - summaryByCategory: aggregated by tax category
  *   - summaryByRate: aggregated by tax rate percentage, with per-BP breakdown
  *
+ * <p><b>Dynamic view (ETP-6618).</b> While {@code dynamic-tax-report} is on for the account
+ * ({@link TaxReportFlag}, evaluated at request entry), the answer also carries {@code data.view},
+ * built by {@link TaxReportView} over the same rows: groups per transaction side ({@code groupBy}
+ * tax / category / rateContact), the {@code taxIds} / {@code taxCategoryIds} / {@code search}
+ * filters, the invoice order, the KPI cards and the Etendo document-type names. The contact is
+ * always the Razón Social ({@code c_bpartner.name}): {@code bpNameType} is neither read nor
+ * declared. Off, the answer and the declared parameters are exactly the pre-ETP-6618 ones.
+ *
+ * <p>Bound by {@code @NeoExtension} since ETP-6618 (was {@code @Named("taxReportHandler")} through
+ * {@code ETGO_SF_ENTITY.Java_Qualifier}). A report spec: {@code NeoRequestRouter} dispatches it
+ * with {@code entityName = specName}, so the entity is named like the spec.
+ *
  * URL: POST /sws/neo/tax-report
  */
-@Named("taxReportHandler")
+@NeoExtension(spec = "tax-report", entity = "tax-report")
 public class TaxReportHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(TaxReportHandler.class);
@@ -89,6 +99,9 @@ public class TaxReportHandler implements NeoHandler {
   private static final String PARAM_GROUP_BY_BP  = "groupByBp";
   private static final String PARAM_BP_NAME_TYPE = "bpNameType";
 
+  /** The {@code bpNameType} that reads {@code c_bpartner.name}, the Razón Social GO shows. */
+  private static final String BP_NAME_COMMERCIAL = "commercial";
+
   /** Amount columns run through C_CURRENCY_CONVERT_RATE: tax base, tax amount, document total. */
   private static final int CONVERTED_AMOUNT_COLUMNS = 3;
 
@@ -119,15 +132,14 @@ public class TaxReportHandler implements NeoHandler {
    */
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
-    return Optional.of(List.of(
+    // Declared with and without dynamic-tax-report, in their pre-ETP-6618 order.
+    boolean dynamic = dynamicViewEnabled();
+    List<NeoReportParam> params = new ArrayList<>(List.of(
         NeoReportParam.required(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE,
             "Start of the reporting period, inclusive."),
         NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
             "End of the reporting period, inclusive."),
-        NeoReportParam.options(PARAM_DATE_TYPE,
-            "Which invoice date the period filters on: 'acct' the accounting date, 'invoiced' the "
-                + "invoice date (default: acct).",
-            List.of("acct", "invoiced")),
+        TaxReportView.dateTypeParameter(PARAM_DATE_TYPE, dynamic),
         NeoReportParam.options(PARAM_TX_TYPE,
             "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: B).",
             List.of("B", "P", "S")),
@@ -149,11 +161,28 @@ public class TaxReportHandler implements NeoHandler {
         NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
             "Include the per-invoice detail rows alongside the summaries (default: false)."),
         NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
-            "Break each tax rate down by business partner (default: false)."),
-        NeoReportParam.options(PARAM_BP_NAME_TYPE,
-            "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
-                + "name (default: commercial).",
-            List.of("commercial", "legal"))));
+            "Break each tax rate down by business partner (default: false).")));
+    if (dynamic) {
+      // ETP-6618: what the dynamic view offers, the MCP offers; the contact is always the
+      // Razón Social, so bpNameType is not declared.
+      params.addAll(TaxReportView.parameters());
+    } else {
+      params.add(NeoReportParam.options(PARAM_BP_NAME_TYPE,
+          "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
+              + "name (default: commercial).",
+          List.of(BP_NAME_COMMERCIAL, "legal")));
+    }
+    return Optional.of(params);
+  }
+
+  /**
+   * Whether the dynamic view ({@code dynamic-tax-report}) is on for the request user. The one
+   * place the handler asks {@link TaxReportFlag}; a seam for unit tests.
+   *
+   * @return {@code true} only when the flag resolves to on
+   */
+  boolean dynamicViewEnabled() {
+    return TaxReportFlag.isEnabled();
   }
 
   @Override
@@ -207,30 +236,43 @@ public class TaxReportHandler implements NeoHandler {
         return orgError;
       }
 
+      // ETP-6618: evaluated once, at request entry. Off, nothing below differs from before.
+      boolean dynamic = dynamicViewEnabled();
       ReportParams p = parseParams(body);
       if (p.dateFrom.isEmpty() || p.dateTo.isEmpty()) {
         return NeoResponse.error(400, "dateFrom and dateTo are required");
       }
-
-      String dateColumn = "acct".equals(p.dateType) ? "i.dateacct" : "i.dateinvoiced";
-
-      List<TaxRow> purchaseRows = new ArrayList<>();
-      List<TaxRow> salesRows    = new ArrayList<>();
-
-      if ("B".equals(p.transactionType) || "P".equals(p.transactionType)) {
-        purchaseRows = queryRows(dateColumn, "N", p);
+      if (dynamic) {
+        // An unknown groupBy / sort / sortDirection is refused with the accepted values, so an
+        // agent can correct it, instead of silently answering the default.
+        NeoResponse invalid = TaxReportView.validateOptions(body);
+        if (invalid != null) {
+          return invalid;
+        }
+        // The dynamic view always shows the Razón Social (c_bpartner.name).
+        p.bpNameType = BP_NAME_COMMERCIAL;
+        // One dateType set for screen and MCP (acct | operation); the legacy 'invoiced' still works.
+        p.dateType = TaxReportView.normalizeDateType(body.optString(PARAM_DATE_TYPE, ""));
       }
-      if ("B".equals(p.transactionType) || "S".equals(p.transactionType)) {
-        salesRows = queryRows(dateColumn, "Y", p);
+
+      SideRows rows = querySides(p);
+      TaxReportView.Options view = null;
+      if (dynamic) {
+        view = TaxReportView.Options.parse(body, p.dateType, p.transactionType);
+        rows.keep(view);
       }
 
       JSONObject data = new JSONObject();
-      data.put("purchase", buildSection(purchaseRows, p.showDetails, p.groupByBp));
-      data.put("sales",    buildSection(salesRows,    p.showDetails, p.groupByBp));
+      data.put("purchase", buildSection(rows.purchase, p.showDetails, p.groupByBp));
+      data.put("sales",    buildSection(rows.sales,    p.showDetails, p.groupByBp));
+      if (view != null) {
+        data.put("view", TaxReportView.build(rows.includePurchase ? rows.purchase : null,
+            rows.includeSales ? rows.sales : null, view, TaxReportView.catalogLabels()));
+      }
 
       JSONObject responseData = new JSONObject();
       responseData.put("data", data);
-      responseData.put("meta", buildMeta(p));
+      responseData.put("meta", buildMeta(p, dynamic));
 
       JSONObject wrapper = new JSONObject();
       wrapper.put("response", responseData);
@@ -257,7 +299,7 @@ public class TaxReportHandler implements NeoHandler {
     p.bPartnerRaw      = body.optString(PARAM_BP_ID, "");
     p.showDetails      = body.optBoolean(PARAM_SHOW_DETAILS, false);
     p.groupByBp        = body.optBoolean(PARAM_GROUP_BY_BP, false);
-    p.bpNameType       = body.optString(PARAM_BP_NAME_TYPE, "commercial");
+    p.bpNameType       = body.optString(PARAM_BP_NAME_TYPE, BP_NAME_COMMERCIAL);
     p.orgId            = resolveOrgId(body);
     p.currencyId       = body.optString(PARAM_CURRENCY_ID, "");
     if (p.currencyId.isEmpty()) {
@@ -276,7 +318,23 @@ public class TaxReportHandler implements NeoHandler {
   // SQL query
   // -------------------------------------------------------------------------
 
-  private List<TaxRow> queryRows(String dateColumn, String isSOTrx, ReportParams p)
+  /** The rows of each side the transaction type asks for; a side left out stays empty. */
+  private static SideRows querySides(ReportParams p) throws JSONException, SQLException {
+    String dateColumn = TaxReportView.DATE_TYPE_ACCT.equals(p.dateType) ? "i.dateacct"
+        : "i.dateinvoiced";
+    SideRows rows = new SideRows();
+    rows.includePurchase = "B".equals(p.transactionType) || "P".equals(p.transactionType);
+    rows.includeSales    = "B".equals(p.transactionType) || "S".equals(p.transactionType);
+    if (rows.includePurchase) {
+      rows.purchase = queryRows(dateColumn, "N", p);
+    }
+    if (rows.includeSales) {
+      rows.sales = queryRows(dateColumn, "Y", p);
+    }
+    return rows;
+  }
+
+  private static List<TaxRow> queryRows(String dateColumn, String isSOTrx, ReportParams p)
       throws JSONException, SQLException {
 
     String bpNameCol = resolveBpNameCol(p.bpNameType);
@@ -377,6 +435,14 @@ public class TaxReportHandler implements NeoHandler {
         // Entries' fact_acct case. COALESCE falls back to the base
         // ad_ref_list name, then the raw c_doctype name, never blank.
         "  COALESCE(dbtt.name, dbt.name, dt.name) AS doc_type, " +
+        // ETP-6618: what the dynamic view needs to name the document the Etendo way (Factura
+        // [rectificativa] de venta / de compra). Neither column carries a '?', so the positional
+        // bindings below are unchanged. EM_Etsg_Isrectificative belongs to the OPTIONAL module
+        // com.etendoerp.sif.general: it is read only when RectificativeSupport says the column exists
+        // (a SELECT on a missing column aborts the whole shared transaction; COALESCE does not help),
+        // else the literal 'N' (rectificative then comes from the ARC / APC doc base type only).
+        "  dt.docbasetype        AS doc_base_type, " +
+        "  " + RectificativeSupport.isRectificativeSql("dt") + " AS doc_is_rectificative, " +
         "  TO_CHAR(i.dateinvoiced,'YYYY-MM-DD') AS doc_date, " +
         "  TO_CHAR(i.dateacct,   'YYYY-MM-DD') AS acct_date, " +
         "  " + cc.taxBaseCol + "    AS tax_base_amt, " +
@@ -467,12 +533,9 @@ public class TaxReportHandler implements NeoHandler {
       sql.append(") ");
     }
 
-    if ("withholding".equals(p.taxType)) {
-      sql.append("  AND t.istaxundeductable = 'Y' ");
-    } else {
-      sql.append("  AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N') ");
-    }
+    sql.append(p.taxTypePredicate());
   }
+
 
   private static List<TaxRow> executeQuery(String sql, List<Object> params) throws SQLException, JSONException {
     Connection conn = OBDal.getInstance().getConnection();
@@ -506,6 +569,8 @@ public class TaxReportHandler implements NeoHandler {
     row.invoiceId      = rs.getString("invoice_id");
     row.docNo          = rs.getString("doc_no");
     row.docType        = rs.getString("doc_type");
+    row.docBaseType    = rs.getString("doc_base_type");
+    row.docIsRectificative = rs.getString("doc_is_rectificative");
     row.docDate        = rs.getString("doc_date");
     row.acctDate       = rs.getString("acct_date");
     row.taxBaseAmt     = nullSafe(rs.getBigDecimal("tax_base_amt"));
@@ -669,7 +734,12 @@ public class TaxReportHandler implements NeoHandler {
   // Meta
   // -------------------------------------------------------------------------
 
-  private static JSONObject buildMeta(ReportParams p) throws JSONException {
+  /**
+   * The answer's {@code meta}: the parameters the report ran with. With the dynamic view on
+   * ({@code dynamic}) {@code groupByBp} and {@code bpNameType} are left out: the view neither
+   * offers nor reads them (the contact is always the Razón Social).
+   */
+  private static JSONObject buildMeta(ReportParams p, boolean dynamic) throws JSONException {
     JSONObject meta = new JSONObject();
     meta.put(PARAM_DATE_FROM,    p.dateFrom);
     meta.put(PARAM_DATE_TO,      p.dateTo);
@@ -682,8 +752,10 @@ public class TaxReportHandler implements NeoHandler {
     meta.put(PARAM_CURRENCY_ID,  p.currencyId);
     meta.put("currencySymbol",   p.currencySymbol);
     meta.put(PARAM_SHOW_DETAILS, p.showDetails);
-    meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
-    meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
+    if (!dynamic) {
+      meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
+      meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
+    }
     return meta;
   }
 
@@ -914,9 +986,39 @@ public class TaxReportHandler implements NeoHandler {
     String  orgId;
     String  currencyId;
     String  currencySymbol;
+
+    /**
+     * The SQL predicate of {@code taxType}: 'withholding' keeps the taxes flagged
+     * {@code istaxundeductable}, anything else the rest. Kept as it has always been (ETP-6618 open
+     * question with QA: real withholdings such as IRPF are {@code iswithholdingtax}, not
+     * {@code istaxundeductable}); isolated here so that, if it changes, it changes in one line.
+     *
+     * @return the {@code AND ...} fragment, with a trailing space
+     */
+    String taxTypePredicate() {
+      if ("withholding".equals(taxType)) {
+        return "  AND t.istaxundeductable = 'Y' ";
+      }
+      return "  AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N') ";
+    }
   }
 
-  private static class TaxRow {
+  /** The query's rows per side, and which sides the transaction type asked for. */
+  private static final class SideRows {
+    boolean      includePurchase;
+    boolean      includeSales;
+    List<TaxRow> purchase = new ArrayList<>();
+    List<TaxRow> sales    = new ArrayList<>();
+
+    /** Keeps only the rows the dynamic view's filters and search keep (ETP-6618). */
+    void keep(TaxReportView.Options view) {
+      purchase = TaxReportView.filter(purchase, view);
+      sales    = TaxReportView.filter(sales, view);
+    }
+  }
+
+  /** One invoice x tax row of the query; package-private so {@link TaxReportView} reads it. */
+  static final class TaxRow {
     String     taxId;
     String     taxName;
     BigDecimal rate;
@@ -930,6 +1032,8 @@ public class TaxReportHandler implements NeoHandler {
     String     invoiceId;
     String     docNo;
     String     docType;
+    String     docBaseType;
+    String     docIsRectificative;
     String     docDate;
     String     acctDate;
     BigDecimal taxBaseAmt;

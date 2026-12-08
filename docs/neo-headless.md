@@ -9768,7 +9768,7 @@ condition here: the catalog is keyed by message only.
 
 `ReportSelectorsServlet` (`GET /sws/report-selectors/{type}`, entry point `report-selectors`) feeds the
 searchable pickers of report parameters (`currency`, `bpartner`, `product`, `warehouse`, `org`, `account`,
-`acctschema`, `year`, `tax`, `project`). It is a standalone servlet, not a NEO spec. The normal call is
+`acctschema`, `year`, `tax`, `tax-category` (ETP-6618), `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
 `selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
 
@@ -9783,7 +9783,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |
@@ -9794,6 +9794,21 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 An id that comes back absent (deleted, other client, out of the role's reach) is the caller's signal that it
 is stale. The ids are bound with `setParameterList`, never concatenated. Tests: `ReportSelectorsServletTest`.
 The SPA dev server mirrors the rule in `tools/app-shell/vite-plugins/report-api.js`; keep both in sync.
+
+**Tax report selectors (ETP-6618).** `tax` and `tax-category` differ from the other types in two rules, both
+mirrored by the dev twin (`vite-plugins/report-api.js`, pinned by `report-api-selector-ids.test.js`):
+
+- **Client and System rows.** Taxes and tax categories are mostly System records (`ad_client_id = '0'`) that
+  every client uses, so these two read `ad_client_id IN (:clientId, '0')` (`CLIENT_OR_SYSTEM_NAME_SEARCH`).
+  Scoped to the client only, a tenant whose taxes are all System found nothing. `bpartner`, `product` and
+  the rest keep the client-only scope. Neither type is scoped by organization, before or after: the role's
+  organizations apply to the report's own query (the handler), as they did.
+- **Inactive rows are listed and flagged.** An invoice may carry a tax deactivated since (e.g. "IVA Normal"),
+  and the report must still filter by it. The search lists inactive rows too, after the active ones
+  (`ORDER BY isactive DESC, name`), each item carrying `active: "Y" | "N"`; the `ids` lookup resolves them as
+  for every type. No selector had a convention for this, so this one is new: the SPA's `PopupMultiSelector`
+  shows `(inactivo)` (`selectorOptionInactive`) next to an item with `active: "N"`; a selector that never
+  sends `active` renders as before.
 
 **Stock report selectors (ETP-6417).** The dynamic Stock report's scope pickers rely on four rules of this
 servlet. The dev twin (`vite-plugins/report-api.js`) implements the same four; a change to one without the
@@ -12415,6 +12430,79 @@ own button-derived desired set — the end state is correct, it just isn't a str
 **Superseded by ETP-5565:** the standalone ids are now part of `reconcileProcessAccess`'s desired
 set and `reconcileStandaloneClassicProcessAccess` no longer exists, so a re-run is a strict no-op
 (see §8d.1).
+
+**Tax Report dynamic view (ETP-6618, flag `dynamic-tax-report`).** `TaxReportHandler`
+(`@NeoExtension(spec = "tax-report", entity = "tax-report")` since ETP-6618; the row's
+`JAVA_QUALIFIER` `taxReportHandler` was cleared) asks `TaxReportFlag` once per request. **Off**, the
+answer and `reportParameters()` are exactly the pre-ETP-6618 ones (`bpNameType` declared and read).
+The one change that does NOT depend on the flag comes from the migration, not from the view: the
+`reportHandler` attribute MCP publishes for the spec (`McpResourceProvider`, from
+`NeoReportCallability.reportHandlerName`) changes from `taxReportHandler` to `TaxReportHandler`, the
+same visible change ETP-5581 describes (§5.3.a). Nothing in the SPA or the artifacts reads it.
+**On**, for REST (`POST /sws/neo/tax-report`) and MCP (`generate_tax_report`) alike, because both
+reach the same handler:
+
+- `reportParameters()` drops `bpNameType` (the contact is always the Razón Social,
+  `c_bpartner.name`; a `bpNameType` sent anyway is ignored) and adds `groupBy` (`tax` default |
+  `category` | `rateContact`), `taxIds` and `taxCategoryIds` (comma-separated ids or a JSON array;
+  empty = all; the legacy single `taxId` keeps filtering in SQL), `search` (document number,
+  contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
+  total containing it), `sort` (`date` — the `dateType` date — | `amount` — tax base) and
+  `sortDirection` (`asc` | `desc`).
+- `groupBy`, `sort`, `sortDirection` and `dateType` (`acct` | `operation`, the legacy `invoiced`
+  accepted) are closed sets, read trimmed both when validated and when applied: a value outside
+  them (blank = the default) is refused before any query with a `400` whose nested `error` names `field`, the offending value
+  in `message` and `allowedValues` (`TaxReportView.validateOptions`); MCP flattens it into its
+  `detail` / `field` / `allowedValues` envelope, so an agent can retry. Off, an unknown value still
+  falls back to the default, as before.
+- `dateType` declares the report contract's values, `acct` | `operation` (what the SPA sends,
+  classic viewer included), so screen and MCP share one set. The legacy `invoiced` (still the
+  declared value while the flag is off) keeps working: on, it is read as `operation` and a blank
+  value as `acct` (`TaxReportView.normalizeDateType`), and `meta.dateType` echoes the normalised
+  value; off, nothing changes (any value other than `acct` filters on the invoice date).
+- `meta` leaves out `groupByBp` and `bpNameType` (the view neither offers nor reads them); off, it
+  lists them as before.
+- `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
+  before anything is grouped, so `data.purchase`/`data.sales` (unchanged shape), the groups, the
+  side totals and the KPIs all describe the same rows.
+- The legacy surface stays: `reportParameters()` still declares `taxId`, `showDetails` and
+  `groupByBp`, and `data.purchase` / `data.sales` are still answered next to `data.view`, so the
+  classic exports and older callers keep working. `showDetails` and `groupByBp` shape only those
+  legacy sections, never `data.view`. An MCP caller therefore gets both shapes (open item
+  `mcp-legacy-sections` of `dynamic-tax-report` in the `etendo_schema_forge` `flags-registry.json`).
+- `data.view` is added, built by `TaxReportView`:
+  `{groupBy, sort, sortDirection, search, taxIds, taxCategoryIds, sides, kpis}`. `sides` holds one
+  entry per side the `transactionType` asks for (`purchase` then `sales`) that keeps at least one
+  line after the filters and the search (a side left empty is not listed, so neither the screen nor
+  the export prints an empty Compras / Ventas band; the KPIs still count both), each
+  `{side, taxBaseAmt, taxAmt, totalAmt, invoiceCount, contactCount, groups}`. A group is
+  `{key, level, id, label, rate, taxBaseAmt, taxAmt, totalAmt, invoiceCount, contactCount}` plus
+  `groups` (next level) or `invoices` (last level); `level` is `tax`, `category`, `rate` or
+  `contact` (the contact level also carries `bpTaxId`; `rate` is `null` when the group mixes
+  rates). Levels: `tax` = tax > invoice; `category` = category > tax > invoice;
+  `rateContact` = rate > contact > tax > invoice. `key` is the path (`sales|rate:21|contact:<id>`)
+  that the SPA's expanded state and the export's `expandedGroups` use. An invoice leaf is one
+  invoice x tax row: `{invoiceId, docNo, docType, docBaseType, isRectificative, docDate,
+  acctDate, bPartnerId, bPartner, bpTaxId, bpCountry, bpRegion, taxId, taxName, rate, taxBaseAmt,
+  taxAmt, totalAmt}`. Totals are the sums of the same rows the old sections sum, so every
+  grouping gives the same side totals; `totalAmt` keeps today's meaning (the invoice total,
+  repeated on each of its taxes).
+- `kpis` is `[{id, type: amount|count, value}]` by `transactionType`: `S` → `taxBase`,
+  `outputTax`, `invoiceCount`, `contactCount`; `P` → `taxBase`, `inputTax`, `invoiceCount`,
+  `contactCount`; `B` → `outputTax`, `inputTax`, `difference` (output − input, indicative only,
+  not the Modelo 303 result), `invoiceCount` (distinct invoices of both sides).
+- `docType` is the Etendo name in the request language (`neo_hints_<lang>` catalog keys
+  `ETGO_TaxReportDoc*`): Factura de venta / Factura rectificativa de venta / Factura de compra /
+  Factura rectificativa de compra. Rectificative = `C_DocType.EM_Etsg_Isrectificative = 'Y'`
+  (module `com.etendoerp.sif.general`, OPTIONAL: the SELECT reads the column only when
+  `RectificativeSupport.isColumnPresent()`, else the literal `'N'`, so the report never fails on an
+  instance without it) or a legacy `ARC` / `APC` base type.
+- **Amounts are used as stored**, so the view's totals always equal the classic `purchase` /
+  `sales` sections. GO stores its rectificativas (`ARI` / `API`, return invoices included, see
+  `ReturnShipmentUtils.findReturnInvoiceDocType`) negative, so they subtract. `ARC` / `APC` credit
+  memos are only recognised as a legacy category (named rectificative); GO does not produce them.
+- `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
+  `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
 
 ---
 

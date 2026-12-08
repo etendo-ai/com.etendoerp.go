@@ -67,7 +67,6 @@
     "ReturnToVendorShipmentLineHandler",
     "SiiSendHandler",
     "TaxAccountingHandler",
-    "TaxReportHandler",
     "TbaiXmlgeneratorHandler",
     "TransactionTypeHandler",
     "TrialBalanceReportHandler",
