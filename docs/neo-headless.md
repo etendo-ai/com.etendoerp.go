@@ -12979,6 +12979,21 @@ Ventas only the Receivables schedule; Compras only the Payables one).
 granted FULL to Compras and Financiero (Purchasing 14 / Finance 34 grants), because the bulk upload
 (section 4.6b) is a `POST` gated by `NeoAccessHelper#hasWindowAccess`.
 
+**Monitor fiscal is gated by three windows (ETP-6479):** the SII Monitor proxy grant
+(`FEF76C3E0F104F06A89AAD15A4A4A35C`) only lets Finance open the page. The page also reads the
+`tbai-facturas-enviadas` spec (TBAI Facturas Enviadas, `71F24BF89DE748B483BE87594747D6FB`, module
+`com.smf.ticketbai`) and the `monitor-verifactu` spec (Monitor Verifactu,
+`F4675DAB02134762B66881DAE4672AD0`, module `com.etendoerp.verifactu`), and NEO checks the window
+behind each spec, so a Finance-only user got 403 on every TicketBAI call while SII returned 200.
+Both windows are now granted FULL to Financiero only (Finance 37 grants, 77 in total, 45 distinct
+windows). The Roles overview is unchanged: both ids stay in `UI_EXCLUDED_WINDOW_IDS`, so they add no
+row, and "Fiscal Monitor" still resolves through SII Monitor. The FULL grant on Monitor Verifactu
+also derives its button process ("Corregir Factura") for Finance through `reconcileProcessAccess`.
+`EnsureSystemRoleTemplatesScript#reconcileWindowAccess` skips a grant whose window is not
+installed (SII and Verifactu are not dependencies of this module) instead of failing the
+`AD_Window` foreign key; the grant lands on the first `update.database` after the module is
+installed.
+
 **Still open (ETP-4877, unchanged by ETP-4878):** the ~21 existing tenants still holding
 per-client duplicated role copies are untouched by this mechanism (a migration, not a runtime
 fallback).
@@ -16961,6 +16976,22 @@ any read error, mirroring `InvoiceReactivationGuard`/`RectificationTotalGuard`. 
 every channel, so no divergence to declare. Full user-facing description:
 `etendo_schema_forge`'s `docs/generated-custom-windows/sales-invoice.md` → *Rectificative invoice
 fiscal-code validation*.
+
+**ETP-6419 — `VerifactuInvTypeGuard` refuses a sales-invoice write that sets a VERI\*FACTU type GO
+does not offer.** Called from the `@NeoExtension` sales-invoice/header handler
+(`SalesInvoiceHeaderHandler#handle`), so it covers every CRUD write channel the same way: REST single
+(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. When the body
+sets `etvfacInvType` to a code outside `InvoiceSifPreset.VF_OFFERED_INV_TYPES` (`F1`, `F2`, `R1`–`R5`;
+the single source of the allowed set, so in practice it refuses `F3`, which GO hides since ETP-5117),
+the request answers 422 and nothing is stored:
+`{success:false, message, messageKeys:["ETGO_InvoiceVerifactuInvTypeNotOffered"],
+messageParams:{field, value, allowed:[...]}}`. The sent value is trimmed, a `{id}` reference object is
+accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
+always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
+Classic draft that already holds `F3` stays editable and echoing it back passes. If the stored invoice
+cannot be read, the value counts as changed (refused). `F1`/`F2` on a rectificative invoice is still
+cleared by `SalesRectificativeFiscalDefaults`, unchanged. `purchase-invoice` does not expose the
+field, so it is unaffected.
 
 **ETP-6179 — the one-step invoice-creating actions take the SIF fields and reach the guard.**
 `createDraftInvoice` (sales order, sales quotation, goods shipment), `createPurchaseInvoice`
