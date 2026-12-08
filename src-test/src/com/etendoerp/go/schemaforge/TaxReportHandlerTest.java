@@ -38,6 +38,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.stream.Stream;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -45,6 +46,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -79,7 +84,13 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * <p>A request {@code orgId} must belong to the caller's client and be readable by the role,
  * else 400 {@code organization_not_resolved} (ETP-5794).</p>
  *
+ * <p>ETP-6618: the {@code dynamic-tax-report} seam ({@code dynamicViewEnabled}) is overridden per
+ * test; on, {@link TaxReportView} validates and parses the view options; off, the answer is the
+ * legacy one. {@link RectificativeSupport}'s column-presence cache is pinned in setUp and reset in
+ * tearDown.
+ *
  * @covers com.etendoerp.go.schemaforge.TaxReportHandler
+ * @covers com.etendoerp.go.schemaforge.TaxReportView
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -111,6 +122,10 @@ class TaxReportHandlerTest {
   @BeforeEach
   void setUp() throws SQLException {
     handler = new TaxReportHandler();
+    // The rectificative-column presence is a static cache: pinned here and reset in tearDown so no
+    // test depends on which test (or class) resolved it first. Absent by default, as on a database
+    // without SIF General.
+    RectificativeSupport.setColumnPresentForTests(false);
     obDalMock = mockStatic(OBDal.class);
     obContextMock = mockStatic(OBContext.class);
     // ETP-5335: the report is gated on its AD_Process. These tests are about what the report
@@ -140,6 +155,7 @@ class TaxReportHandlerTest {
     obDalMock.close();
     obContextMock.close();
     accessMock.close();
+    RectificativeSupport.setColumnPresentForTests(null);
   }
 
   /**
@@ -161,6 +177,16 @@ class TaxReportHandlerTest {
   }
 
   // ---- dynamic-tax-report on (ETP-6618) ---------------------------------------
+
+  /** The handler with {@code dynamic-tax-report} off: the flag seam, no flag store needed. */
+  private static TaxReportHandler legacyHandler() {
+    return new TaxReportHandler() {
+      @Override
+      boolean dynamicViewEnabled() {
+        return false;
+      }
+    };
+  }
 
   /** The handler with {@code dynamic-tax-report} on: the flag seam, no flag store needed. */
   private static TaxReportHandler dynamicHandler() {
@@ -197,8 +223,9 @@ class TaxReportHandlerTest {
 
   /**
    * With the dynamic view on: {@code meta} leaves out {@code groupByBp} / {@code bpNameType}, the
-   * legacy {@code invoiced} reads as {@code operation}, a padded {@code groupBy} is read trimmed,
-   * and a side with no line is not listed.
+   * legacy {@code invoiced} reads as {@code operation}, a padded {@code groupBy} / {@code sort} /
+   * {@code sortDirection} is read trimmed (applied, not replaced by its default), and a side with no
+   * line is not listed.
    */
   @Test
   void testDynamicViewMetaDateTypeAndEmptySides() throws Exception {
@@ -206,6 +233,8 @@ class TaxReportHandlerTest {
     JSONObject body = buildValidBody("B", false, true);
     body.put("dateType", "invoiced");
     body.put("groupBy", " category ");
+    body.put("sort", " amount ");
+    body.put("sortDirection", " desc ");
     NeoResponse response = dynamicHandler().handle(buildPostContext(body));
 
     assertEquals(200, response.getHttpStatus());
@@ -218,6 +247,59 @@ class TaxReportHandlerTest {
     assertEquals(0, view.getJSONArray("sides").length());
     // Read trimmed, as validateOptions accepted it: not the silent fallback to 'tax'.
     assertEquals("category", view.getString("groupBy"));
+    assertEquals("amount", view.getString("sort"));
+    assertEquals("desc", view.getString("sortDirection"));
+  }
+
+  /**
+   * With the dynamic view off the answer is the pre-ETP-6618 one: an unknown {@code groupBy} is not
+   * refused, there is no {@code data.view}, {@code groupByBp} / {@code bpNameType} are echoed and
+   * {@code bpNameType=legal} still reads {@code name2}, and {@code dateType} is kept as sent (the
+   * legacy {@code invoiced} is not renamed) while still filtering on the invoice date.
+   */
+  @Test
+  void testFlagOffKeepsTheLegacyAnswer() throws Exception {
+    mockResultSetRows(0);
+    JSONObject body = buildValidBody("P", true, true);
+    body.put("bpNameType", "legal");
+    body.put("dateType", "invoiced");
+    body.put("groupBy", "bogus");
+
+    NeoResponse response = legacyHandler().handle(buildPostContext(body));
+
+    assertEquals(200, response.getHttpStatus());
+    JSONObject answer = response.getBody().getJSONObject("response");
+    assertFalse(answer.getJSONObject("data").has("view"));
+    JSONObject meta = answer.getJSONObject("meta");
+    assertTrue(meta.getBoolean("groupByBp"));
+    assertEquals("legal", meta.getString("bpNameType"));
+    assertEquals("invoiced", meta.getString("dateType"));
+    String sql = captureSql();
+    assertTrue(sql.contains("COALESCE(NULLIF(bp.name2,''), bp.name)     AS bp_name"), sql);
+    assertTrue(sql.contains("AND i.dateinvoiced >= TO_DATE"), sql);
+  }
+
+  /**
+   * The rectificative flag is selected from {@code c_doctype} only when SIF General installed the
+   * column; without it the SQL never names the column (a SELECT on a missing column aborts the
+   * shared transaction) and reads the literal {@code 'N'}.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void testRectificativeColumnIsSelectedOnlyWhenPresent(boolean present) throws Exception {
+    RectificativeSupport.setColumnPresentForTests(present);
+    mockResultSetRows(0);
+
+    NeoResponse response = legacyHandler().handle(
+        buildPostContext(buildValidBody("P", false, false)));
+
+    assertEquals(200, response.getHttpStatus());
+    String sql = captureSql();
+    assertEquals(present, sql.contains("em_etsg_isrectificative"), sql);
+    String expected = present
+        ? "COALESCE(dt.em_etsg_isrectificative,'N') AS doc_is_rectificative"
+        : "'N' AS doc_is_rectificative";
+    assertTrue(sql.contains(expected), sql);
   }
 
   /** {@code dateType} declares the report contract's values with the flag on, the old ones off. */
@@ -226,13 +308,7 @@ class TaxReportHandlerTest {
     List<String> on = dynamicHandler().reportParameters().orElseThrow().stream()
         .filter(p -> "dateType".equals(p.getName())).findFirst().orElseThrow().getAllowedValues();
     assertEquals(List.of("acct", "operation"), on);
-    TaxReportHandler off = new TaxReportHandler() {
-      @Override
-      boolean dynamicViewEnabled() {
-        return false;
-      }
-    };
-    List<String> legacy = off.reportParameters().orElseThrow().stream()
+    List<String> legacy = legacyHandler().reportParameters().orElseThrow().stream()
         .filter(p -> "dateType".equals(p.getName())).findFirst().orElseThrow().getAllowedValues();
     assertEquals(List.of("acct", "invoiced"), legacy);
   }
@@ -1091,17 +1167,31 @@ class TaxReportHandlerTest {
 
   // ---- taxType=withholding filters correctly --------------------------------
 
+  private static Stream<Arguments> taxTypePredicates() {
+    return Stream.of(
+        Arguments.of("withholding", "AND t.istaxundeductable = 'Y'",
+            "t.istaxundeductable IS NULL"),
+        Arguments.of("tax", "AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N')",
+            "t.istaxundeductable = 'Y'"));
+  }
+
   /**
-   * Verifies that taxType=withholding is accepted and produces a valid response.
+   * {@code taxType} filters on {@code istaxundeductable} exactly as before ETP-6618 isolated it in
+   * {@code taxTypePredicate}: 'withholding' keeps the flagged taxes, anything else the rest.
    */
-  @Test
-  void testWithholdingTaxType() throws Exception {
+  @ParameterizedTest
+  @MethodSource("taxTypePredicates")
+  void testTaxTypeSelectsTheUndeductablePredicate(String taxType, String expected,
+      String excluded) throws Exception {
     mockResultSetRows(0);
     JSONObject body = buildValidBody("P", false, false);
-    body.put("taxType", "withholding");
-    NeoResponse response = handler.handle(buildPostContext(body));
+    body.put("taxType", taxType);
+    NeoResponse response = legacyHandler().handle(buildPostContext(body));
 
     assertEquals(200, response.getHttpStatus());
+    String sql = captureSql();
+    assertTrue(sql.contains(expected), sql);
+    assertFalse(sql.contains(excluded), sql);
   }
 
   // ---- taxId filter ---------------------------------------------------------
