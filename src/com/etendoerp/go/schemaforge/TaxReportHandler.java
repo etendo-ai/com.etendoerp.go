@@ -54,12 +54,14 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  *   - summaryByRate: aggregated by tax rate percentage, with per-BP breakdown
  *
  * <p><b>Dynamic view (ETP-6618).</b> While {@code dynamic-tax-report} is on for the account
- * ({@link TaxReportFlag}, evaluated at request entry), the answer also carries {@code data.view},
+ * ({@link TaxReportFlag}, evaluated at request entry), the answer is {@code data.view} alone,
  * built by {@link TaxReportView} over the same rows: groups per transaction side ({@code groupBy}
  * tax / category / rateContact), the {@code taxIds} / {@code taxCategoryIds} / {@code search}
  * filters, the invoice order, the KPI cards and the Etendo document-type names. The contact is
- * always the Razón Social ({@code c_bpartner.name}): {@code bpNameType} is neither read nor
- * declared. Off, the answer and the declared parameters are exactly the pre-ETP-6618 ones.
+ * always the Razón Social ({@code c_bpartner.name}). The classic {@code purchase} / {@code sales}
+ * sections are not built, and their inputs ({@code taxId}, {@code showDetails}, {@code groupByBp},
+ * {@code bpNameType}) are neither declared nor read, on every channel (REST and MCP alike). Off,
+ * the answer and the declared parameters are exactly the pre-ETP-6618 ones.
  *
  * <p>Bound by {@code @NeoExtension} since ETP-6618 (was {@code @Named("taxReportHandler")} through
  * {@code ETGO_SF_ENTITY.Java_Qualifier}). A report spec: {@code NeoRequestRouter} dispatches it
@@ -132,47 +134,55 @@ public class TaxReportHandler implements NeoHandler {
    */
   @Override
   public Optional<List<NeoReportParam>> reportParameters() {
-    // Declared with and without dynamic-tax-report, in their pre-ETP-6618 order.
+    // ETP-6618: with dynamic-tax-report on, what the dynamic view offers, the MCP offers: the
+    // classic-only inputs (taxId, showDetails, groupByBp, bpNameType) are not declared, the
+    // view's are. Off, the pre-ETP-6618 list in its pre-ETP-6618 order.
     boolean dynamic = dynamicViewEnabled();
-    List<NeoReportParam> params = new ArrayList<>(List.of(
-        NeoReportParam.required(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE,
-            "Start of the reporting period, inclusive."),
-        NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
-            "End of the reporting period, inclusive."),
-        TaxReportView.dateTypeParameter(PARAM_DATE_TYPE, dynamic),
-        NeoReportParam.options(PARAM_TX_TYPE,
-            "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: B).",
-            List.of("B", "P", "S")),
-        NeoReportParam.options(PARAM_TAX_TYPE,
-            "Tax family: 'tax' VAT and similar, 'withholding' withholdings (default: tax).",
-            List.of("tax", "withholding")),
-        NeoReportParam.optional(PARAM_TAX_ID, NeoReportParam.TYPE_STRING,
-            "Restrict to one C_Tax id. Default: every tax."),
-        NeoReportParam.optional(PARAM_BP_ID, NeoReportParam.TYPE_STRING,
-            "Restrict to these business partners: one C_BPartner id, or several separated by "
-                + "commas. Default: every partner."),
-        NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
-            "Organization id to report on, readable by your role. Default: the session's "
-                + "organization."),
-        NeoReportParam.optional(PARAM_CURRENCY_ID, NeoReportParam.TYPE_STRING,
-            "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
-                + "currencies are summed in one currency (same as Classic and the SPA). Default: "
-                + "the organization's general-ledger currency, else the client's currency."),
+    List<NeoReportParam> params = new ArrayList<>();
+    params.add(NeoReportParam.required(PARAM_DATE_FROM, NeoReportParam.TYPE_DATE,
+        "Start of the reporting period, inclusive."));
+    params.add(NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
+        "End of the reporting period, inclusive."));
+    params.add(TaxReportView.dateTypeParameter(PARAM_DATE_TYPE, dynamic));
+    params.add(NeoReportParam.options(PARAM_TX_TYPE,
+        "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: B).",
+        List.of("B", "P", "S")));
+    params.add(NeoReportParam.options(PARAM_TAX_TYPE,
+        "Tax family: 'tax' VAT and similar, 'withholding' withholdings (default: tax).",
+        List.of("tax", "withholding")));
+    if (!dynamic) {
+      params.add(NeoReportParam.optional(PARAM_TAX_ID, NeoReportParam.TYPE_STRING,
+          "Restrict to one C_Tax id. Default: every tax."));
+    }
+    params.add(NeoReportParam.optional(PARAM_BP_ID, NeoReportParam.TYPE_STRING,
+        "Restrict to these business partners: one C_BPartner id, or several separated by "
+            + "commas. Default: every partner."));
+    params.add(NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
+        "Organization id to report on, readable by your role. Default: the session's "
+            + "organization."));
+    params.add(NeoReportParam.optional(PARAM_CURRENCY_ID, NeoReportParam.TYPE_STRING,
+        "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
+            + "currencies are summed in one currency (same as Classic and the SPA). Default: "
+            + "the organization's general-ledger currency, else the client's currency."));
+    params.addAll(dynamic ? TaxReportView.parameters() : classicOnlyParameters());
+    return Optional.of(params);
+  }
+
+  /**
+   * The inputs only the classic answer reads ({@code purchase} / {@code sales} sections and the
+   * contact name column), declared while {@code dynamic-tax-report} is off, in their
+   * pre-ETP-6618 order.
+   */
+  private static List<NeoReportParam> classicOnlyParameters() {
+    return List.of(
         NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
             "Include the per-invoice detail rows alongside the summaries (default: false)."),
         NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
-            "Break each tax rate down by business partner (default: false).")));
-    if (dynamic) {
-      // ETP-6618: what the dynamic view offers, the MCP offers; the contact is always the
-      // Razón Social, so bpNameType is not declared.
-      params.addAll(TaxReportView.parameters());
-    } else {
-      params.add(NeoReportParam.options(PARAM_BP_NAME_TYPE,
-          "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
-              + "name (default: commercial).",
-          List.of(BP_NAME_COMMERCIAL, "legal")));
-    }
-    return Optional.of(params);
+            "Break each tax rate down by business partner (default: false)."),
+        NeoReportParam.options(PARAM_BP_NAME_TYPE,
+            "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
+                + "name (default: commercial).",
+            List.of(BP_NAME_COMMERCIAL, "legal")));
   }
 
   /**
@@ -249,8 +259,9 @@ public class TaxReportHandler implements NeoHandler {
         if (invalid != null) {
           return invalid;
         }
-        // The dynamic view always shows the Razón Social (c_bpartner.name).
-        p.bpNameType = BP_NAME_COMMERCIAL;
+        // The dynamic view always shows the Razón Social (c_bpartner.name), and its tax filter is
+        // taxIds: the classic-only inputs are not declared, so they are not read either.
+        p.ignoreClassicOnlyInputs(BP_NAME_COMMERCIAL);
         // One dateType set for screen and MCP (acct | operation); the legacy 'invoiced' still works.
         p.dateType = TaxReportView.normalizeDateType(body.optString(PARAM_DATE_TYPE, ""));
       }
@@ -263,11 +274,13 @@ public class TaxReportHandler implements NeoHandler {
       }
 
       JSONObject data = new JSONObject();
-      data.put("purchase", buildSection(rows.purchase, p.showDetails, p.groupByBp));
-      data.put("sales",    buildSection(rows.sales,    p.showDetails, p.groupByBp));
       if (view != null) {
+        // ETP-6618: on, the answer is the dynamic view alone, the same for the screen and the MCP.
         data.put("view", TaxReportView.build(rows.includePurchase ? rows.purchase : null,
             rows.includeSales ? rows.sales : null, view, TaxReportView.catalogLabels()));
+      } else {
+        data.put("purchase", buildSection(rows.purchase, p.showDetails, p.groupByBp));
+        data.put("sales",    buildSection(rows.sales,    p.showDetails, p.groupByBp));
       }
 
       JSONObject responseData = new JSONObject();
@@ -736,8 +749,8 @@ public class TaxReportHandler implements NeoHandler {
 
   /**
    * The answer's {@code meta}: the parameters the report ran with. With the dynamic view on
-   * ({@code dynamic}) {@code groupByBp} and {@code bpNameType} are left out: the view neither
-   * offers nor reads them (the contact is always the Razón Social).
+   * ({@code dynamic}) {@code showDetails}, {@code groupByBp} and {@code bpNameType} are left out:
+   * the view neither offers nor reads them (the contact is always the Razón Social).
    */
   private static JSONObject buildMeta(ReportParams p, boolean dynamic) throws JSONException {
     JSONObject meta = new JSONObject();
@@ -751,8 +764,8 @@ public class TaxReportHandler implements NeoHandler {
     // money the figures are in without guessing from the symbol.
     meta.put(PARAM_CURRENCY_ID,  p.currencyId);
     meta.put("currencySymbol",   p.currencySymbol);
-    meta.put(PARAM_SHOW_DETAILS, p.showDetails);
     if (!dynamic) {
+      meta.put(PARAM_SHOW_DETAILS, p.showDetails);
       meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
       meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
     }
@@ -1000,6 +1013,20 @@ public class TaxReportHandler implements NeoHandler {
         return "  AND t.istaxundeductable = 'Y' ";
       }
       return "  AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N') ";
+    }
+    /**
+     * Drops what only the classic answer reads (ETP-6618, {@code dynamic-tax-report} on): the
+     * single {@code taxId} filter, the detail and per-contact sections, and the contact name
+     * choice, which becomes {@code bpNameType}. A caller that still sends them gets the dynamic
+     * answer as if it had not.
+     *
+     * @param bpNameType the contact name column the dynamic view always shows
+     */
+    void ignoreClassicOnlyInputs(String bpNameType) {
+      this.taxId = "";
+      this.showDetails = false;
+      this.groupByBp = false;
+      this.bpNameType = bpNameType;
     }
   }
 

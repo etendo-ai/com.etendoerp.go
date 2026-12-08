@@ -12442,10 +12442,12 @@ same visible change ETP-5581 describes (§5.3.a). Nothing in the SPA or the arti
 **On**, for REST (`POST /sws/neo/tax-report`) and MCP (`generate_tax_report`) alike, because both
 reach the same handler:
 
-- `reportParameters()` drops `bpNameType` (the contact is always the Razón Social,
-  `c_bpartner.name`; a `bpNameType` sent anyway is ignored) and adds `groupBy` (`tax` default |
-  `category` | `rateContact`), `taxIds` and `taxCategoryIds` (comma-separated ids or a JSON array;
-  empty = all; the legacy single `taxId` keeps filtering in SQL), `search` (document number,
+- `reportParameters()` declares only what the dynamic view offers. It drops the classic-only
+  inputs `taxId`, `showDetails`, `groupByBp` and `bpNameType` (the contact is always the Razón
+  Social, `c_bpartner.name`); any of them sent anyway is ignored
+  (`ReportParams.ignoreClassicOnlyInputs`), so it changes neither the rows nor the answer. It adds
+  `groupBy` (`tax` default | `category` | `rateContact`), `taxIds` and `taxCategoryIds`
+  (comma-separated ids or a JSON array; empty = all), `search` (document number,
   contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
   total containing it), `sort` (`date` — the `dateType` date — | `amount` — tax base) and
   `sortDirection` (`asc` | `desc`).
@@ -12460,17 +12462,18 @@ reach the same handler:
   declared value while the flag is off) keeps working: on, it is read as `operation` and a blank
   value as `acct` (`TaxReportView.normalizeDateType`), and `meta.dateType` echoes the normalised
   value; off, nothing changes (any value other than `acct` filters on the invoice date).
-- `meta` leaves out `groupByBp` and `bpNameType` (the view neither offers nor reads them); off, it
-  lists them as before.
+- `meta` leaves out `showDetails`, `groupByBp` and `bpNameType` (the view neither offers nor reads
+  them); off, it lists them as before.
 - `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
-  before anything is grouped, so `data.purchase`/`data.sales` (unchanged shape), the groups, the
-  side totals and the KPIs all describe the same rows.
-- The legacy surface stays: `reportParameters()` still declares `taxId`, `showDetails` and
-  `groupByBp`, and `data.purchase` / `data.sales` are still answered next to `data.view`, so the
-  classic exports and older callers keep working. `showDetails` and `groupByBp` shape only those
-  legacy sections, never `data.view`. An MCP caller therefore gets both shapes (open item
-  `mcp-legacy-sections` of `dynamic-tax-report` in the `etendo_schema_forge` `flags-registry.json`).
-- `data.view` is added, built by `TaxReportView`:
+  before anything is grouped, so the groups, the side totals and the KPIs all describe the same
+  rows.
+- The answer is `data.view` alone: the classic `data.purchase` / `data.sales` sections are not
+  built. The screen, its exports (core `buildRenderTaxes`, from `data.view`) and the MCP read
+  only `data.view`; the classic exports are reached only with the flag off, where the sections are
+  answered exactly as before. (Until this change the legacy surface stayed next to the view: open
+  item `mcp-legacy-sections` of `dynamic-tax-report` in the `etendo_schema_forge`
+  `flags-registry.json`, now closed.)
+- `data.view`, built by `TaxReportView`:
   `{groupBy, sort, sortDirection, search, taxIds, taxCategoryIds, sides, kpis}`. `sides` holds one
   entry per side the `transactionType` asks for (`purchase` then `sales`) that keeps at least one
   line after the filters and the search (a side left empty is not listed, so neither the screen nor
