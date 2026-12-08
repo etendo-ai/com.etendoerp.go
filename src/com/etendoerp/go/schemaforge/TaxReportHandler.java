@@ -164,25 +164,20 @@ public class TaxReportHandler implements NeoHandler {
         "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
             + "currencies are summed in one currency (same as Classic and the SPA). Default: "
             + "the organization's general-ledger currency, else the client's currency."));
-    params.addAll(dynamic ? TaxReportView.parameters() : classicOnlyParameters());
+    if (dynamic) {
+      params.addAll(TaxReportView.parameters());
+    } else {
+      // The inputs only the classic answer reads (purchase / sales sections, contact name).
+      params.add(NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
+          "Include the per-invoice detail rows alongside the summaries (default: false)."));
+      params.add(NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
+          "Break each tax rate down by business partner (default: false)."));
+      params.add(NeoReportParam.options(PARAM_BP_NAME_TYPE,
+          "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
+              + "name (default: commercial).",
+          List.of(BP_NAME_COMMERCIAL, "legal")));
+    }
     return Optional.of(params);
-  }
-
-  /**
-   * The inputs only the classic answer reads ({@code purchase} / {@code sales} sections and the
-   * contact name column), declared while {@code dynamic-tax-report} is off, in their
-   * pre-ETP-6618 order.
-   */
-  private static List<NeoReportParam> classicOnlyParameters() {
-    return List.of(
-        NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
-            "Include the per-invoice detail rows alongside the summaries (default: false)."),
-        NeoReportParam.optional(PARAM_GROUP_BY_BP, NeoReportParam.TYPE_BOOLEAN,
-            "Break each tax rate down by business partner (default: false)."),
-        NeoReportParam.options(PARAM_BP_NAME_TYPE,
-            "Which partner name to show: 'commercial' the trading name, 'legal' the registered "
-                + "name (default: commercial).",
-            List.of(BP_NAME_COMMERCIAL, "legal")));
   }
 
   /**
