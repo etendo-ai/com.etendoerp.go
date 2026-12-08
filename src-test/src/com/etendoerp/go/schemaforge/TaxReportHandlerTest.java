@@ -85,8 +85,9 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * else 400 {@code organization_not_resolved} (ETP-5794).</p>
  *
  * <p>ETP-6618: the {@code dynamic-tax-report} seam ({@code dynamicViewEnabled}) is overridden per
- * test; on, {@link TaxReportView} validates and parses the view options; off, the answer is the
- * legacy one. {@link RectificativeSupport}'s column-presence cache is pinned in setUp and reset in
+ * test, never read from the real flag store: the default {@code handler} is the flag-off one, so the
+ * legacy expectations hold whatever flag the machine has enabled. On, {@link TaxReportView}
+ * validates and parses the view options; off, the answer is the legacy one. {@link RectificativeSupport}'s column-presence cache is pinned in setUp and reset in
  * tearDown.
  *
  * @covers com.etendoerp.go.schemaforge.TaxReportHandler
@@ -121,7 +122,9 @@ class TaxReportHandlerTest {
 
   @BeforeEach
   void setUp() throws SQLException {
-    handler = new TaxReportHandler();
+    // Pinned flag-off: a plain new TaxReportHandler() reads the real dynamic-tax-report flag, so
+    // the legacy expectations below would follow whatever the machine running them has enabled.
+    handler = legacyHandler();
     // The rectificative-column presence is a static cache: pinned here and reset in tearDown so no
     // test depends on which test (or class) resolved it first. Absent by default, as on a database
     // without SIF General.
