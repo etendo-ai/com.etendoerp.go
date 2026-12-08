@@ -17710,6 +17710,26 @@ The Verifactu QR is encoded with zxing from the stored URL **verbatim** (D1; the
 laid out like node `qrcode` `{width:400, margin:1}` so it prints at the browser's size; unlike the browser, a QR that fails to generate fails
 the render, so a stored PDF never lacks it.
 
+**Sales invoice fiscal QR — TicketBAI or Verifactu (ETP-6598).** `SalesInvoicePrintableData` reads the header with the same extra parameter
+the browser sends, `_extraProperties=tbaiUrl,tbaiIdtbai` (`HEADER_EXTRA_PROPERTIES`, passed as `JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER`
+through `NeoPrintableReads.readRecord(spec, entity, id, extraParams)`): `C_Invoice.EM_Tbai_Url` / `EM_Tbai_Idtbai` (written by
+`com.smf.ticketbai` when the invoice is sent) have no AD field on the invoice tab, so the spec does not serve them otherwise. `fiscalQr(header)`
+— the port of `selectInvoiceFiscalQr` in `useInvoicePdf.js` — picks **TicketBAI** when `tbaiUrl` is non-blank, else **Verifactu** when
+`etvfacQRURL` is, else none; TicketBAI wins because the two systems are mutually exclusive by territory and the TicketBAI URL only exists once the
+invoice was sent to a Diputación Foral (a choice by data presence, not by entity). The data always carries three keys, at most one QR filled
+and the rest JSON `null`:
+
+| Key | Value |
+|---|---|
+| `ticketbaiQrDataUrl` | PNG data URL of `tbaiUrl` (trimmed), or `null` |
+| `ticketbaiId` | `tbaiIdtbai` (trimmed), only when the TicketBAI QR was produced; else `null` |
+| `verifactuQrDataUrl` | PNG data URL of `etvfacQRURL`, or `null` |
+
+Both QRs go through `NeoPrintableCommons.fiscalQrDataUrl` (formerly `verifactuQrDataUrl`): same encoding and geometry, which also meets
+TicketBAI's 30–40 mm / level M requirement. The template (`DOCUMENT_TEMPLATE`, published from the frontend) prints the identifier above the
+TicketBAI QR. Precedence, the three print paths and the decision record: schema_forge `docs/document-printables.md`, "The sales invoice's
+fiscal QR" (D31). `PrintableDataTest` pins the key set and the precedence.
+
 **Declared per entity, no document names in shared code.** `MCP_CONFIG.pdf` gains `print`:
 
 ```json
