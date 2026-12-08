@@ -216,13 +216,15 @@ final class TaxReportView {
      */
     static Options parse(JSONObject body, String dateType, String transactionType) {
       Options o = new Options();
-      o.groupBy = oneOf(body.optString(PARAM_GROUP_BY, GROUP_TAX), GROUPINGS, GROUP_TAX);
+      // Trimmed, as validateOptions reads them: " category " passes there, so it groups by
+      // category here instead of silently falling back to tax.
+      o.groupBy = oneOf(body.optString(PARAM_GROUP_BY, GROUP_TAX).trim(), GROUPINGS, GROUP_TAX);
       o.taxIds = idSet(body.opt(PARAM_TAX_IDS));
       o.taxCategoryIds = idSet(body.opt(PARAM_TAX_CATEGORY_IDS));
       o.search = body.optString(PARAM_SEARCH, "").trim();
-      o.sort = oneOf(body.optString(PARAM_SORT, SORT_DATE), SORTS, SORT_DATE);
-      o.sortDirection = oneOf(body.optString(PARAM_SORT_DIRECTION, DIRECTION_ASC), DIRECTIONS,
-          DIRECTION_ASC);
+      o.sort = oneOf(body.optString(PARAM_SORT, SORT_DATE).trim(), SORTS, SORT_DATE);
+      o.sortDirection = oneOf(body.optString(PARAM_SORT_DIRECTION, DIRECTION_ASC).trim(),
+          DIRECTIONS, DIRECTION_ASC);
       o.acctDate = DATE_TYPE_ACCT.equals(dateType);
       o.transactionType = transactionType;
       return o;

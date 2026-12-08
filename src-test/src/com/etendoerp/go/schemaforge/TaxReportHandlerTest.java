@@ -197,13 +197,15 @@ class TaxReportHandlerTest {
 
   /**
    * With the dynamic view on: {@code meta} leaves out {@code groupByBp} / {@code bpNameType}, the
-   * legacy {@code invoiced} reads as {@code operation}, and a side with no line is not listed.
+   * legacy {@code invoiced} reads as {@code operation}, a padded {@code groupBy} is read trimmed,
+   * and a side with no line is not listed.
    */
   @Test
   void testDynamicViewMetaDateTypeAndEmptySides() throws Exception {
     mockResultSetRows(0);
     JSONObject body = buildValidBody("B", false, true);
     body.put("dateType", "invoiced");
+    body.put("groupBy", " category ");
     NeoResponse response = dynamicHandler().handle(buildPostContext(body));
 
     assertEquals(200, response.getHttpStatus());
@@ -212,7 +214,10 @@ class TaxReportHandlerTest {
     assertFalse(meta.has("groupByBp"));
     assertFalse(meta.has("bpNameType"));
     assertEquals("operation", meta.getString("dateType"));
-    assertEquals(0, answer.getJSONObject("data").getJSONObject("view").getJSONArray("sides").length());
+    JSONObject view = answer.getJSONObject("data").getJSONObject("view");
+    assertEquals(0, view.getJSONArray("sides").length());
+    // Read trimmed, as validateOptions accepted it: not the silent fallback to 'tax'.
+    assertEquals("category", view.getString("groupBy"));
   }
 
   /** {@code dateType} declares the report contract's values with the flag on, the old ones off. */

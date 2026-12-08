@@ -12450,7 +12450,8 @@ reach the same handler:
   total containing it), `sort` (`date` — the `dateType` date — | `amount` — tax base) and
   `sortDirection` (`asc` | `desc`).
 - `groupBy`, `sort`, `sortDirection` and `dateType` (`acct` | `operation`, the legacy `invoiced`
-  accepted) are closed sets: a value outside them (blank = the default) is refused before any query with a `400` whose nested `error` names `field`, the offending value
+  accepted) are closed sets, read trimmed both when validated and when applied: a value outside
+  them (blank = the default) is refused before any query with a `400` whose nested `error` names `field`, the offending value
   in `message` and `allowedValues` (`TaxReportView.validateOptions`); MCP flattens it into its
   `detail` / `field` / `allowedValues` envelope, so an agent can retry. Off, an unknown value still
   falls back to the default, as before.
