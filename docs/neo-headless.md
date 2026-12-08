@@ -12465,6 +12465,11 @@ reach the same handler:
 - `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
   before anything is grouped, so `data.purchase`/`data.sales` (unchanged shape), the groups, the
   side totals and the KPIs all describe the same rows.
+- The legacy surface stays: `reportParameters()` still declares `taxId`, `showDetails` and
+  `groupByBp`, and `data.purchase` / `data.sales` are still answered next to `data.view`, so the
+  classic exports and older callers keep working. `showDetails` and `groupByBp` shape only those
+  legacy sections, never `data.view`. An MCP caller therefore gets both shapes (open item
+  `mcp-legacy-sections` of `dynamic-tax-report` in the `etendo_schema_forge` `flags-registry.json`).
 - `data.view` is added, built by `TaxReportView`:
   `{groupBy, sort, sortDirection, search, taxIds, taxCategoryIds, sides, kpis}`. `sides` holds one
   entry per side the `transactionType` asks for (`purchase` then `sales`) that keeps at least one
