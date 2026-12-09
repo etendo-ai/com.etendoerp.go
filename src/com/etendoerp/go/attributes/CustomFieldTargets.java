@@ -67,6 +67,9 @@ public final class CustomFieldTargets {
   /** The message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_RECORD_OUTSIDE_WINDOW = "ETGO_CustomFieldsRecordOutsideWindow";
 
+  /** The header entity name shared by the specs whose master entity is called {@code header}. */
+  private static final String HEADER_ENTITY = "header";
+
   /** Allowed spec name to its header entity name, in menu order. */
   static final Map<String, String> HEADER_ENTITY_BY_SPEC;
 
@@ -81,26 +84,26 @@ public final class CustomFieldTargets {
     m.put("warehouse", "warehouse");
     // Sales
     m.put("sales-quotation", "quotation");
-    m.put("sales-order", "header");
+    m.put("sales-order", HEADER_ENTITY);
     m.put("goods-shipment", "goodsShipment");
     m.put("return-material-receipt", "returnMaterialReceipt");
-    m.put("sales-invoice", "header");
+    m.put("sales-invoice", HEADER_ENTITY);
     m.put("return-from-customer", "customerReturn");
     // Purchases
-    m.put("purchase-order", "header");
+    m.put("purchase-order", HEADER_ENTITY);
     m.put("goods-receipt", "goodsReceipt");
     m.put("return-to-vendor-shipment", "returnToVendorShipment");
-    m.put("purchase-invoice", "header");
-    m.put("return-to-vendor", "header");
+    m.put("purchase-invoice", HEADER_ENTITY);
+    m.put("return-to-vendor", HEADER_ENTITY);
     // Inventory documents
     m.put("goods-movements", "movement");
     m.put("internal-consumption", "internalConsumption");
     m.put("physical-inventory", "inventory");
     // Treasury documents and masters
     m.put("payment-in", "finPayment");
-    m.put("payment-out", "header");
+    m.put("payment-out", HEADER_ENTITY);
     m.put("financial-account", "account");
-    m.put("payment-term", "header");
+    m.put("payment-term", HEADER_ENTITY);
     // Finance masters / projects
     m.put("assets", "assets");
     m.put("service-project", "serviceProject");
@@ -117,12 +120,22 @@ public final class CustomFieldTargets {
     return HEADER_ENTITY_BY_SPEC.keySet();
   }
 
-  /** Whether custom fields can be created in this spec. */
+  /**
+   * Whether custom fields can be created in this spec.
+   *
+   * @param specName the NEO spec name, or {@code null}
+   * @return true when the spec is one of the allowed windows
+   */
   public static boolean isAllowed(String specName) {
     return specName != null && HEADER_ENTITY_BY_SPEC.containsKey(specName);
   }
 
-  /** Whether custom fields can be created in this spec. */
+  /**
+   * Whether custom fields can be created in this spec.
+   *
+   * @param spec the NEO spec, or {@code null}
+   * @return true when the spec's name is one of the allowed windows
+   */
   public static boolean isAllowed(SFSpec spec) {
     return spec != null && isAllowed(spec.getName());
   }
@@ -130,6 +143,9 @@ public final class CustomFieldTargets {
   /**
    * Whether the request reads the header entity of an allowed window, the only lists where attribute
    * parameters make sense.
+   *
+   * @param context the NEO request, or {@code null}
+   * @return true when the request's spec is allowed and its entity is that spec's header entity
    */
   public static boolean isHeaderRequest(NeoContext context) {
     return context != null && isAllowed(context.getSpecName())
@@ -140,13 +156,21 @@ public final class CustomFieldTargets {
    * The refusal of a custom-fields request on a window (or a child entity) that does not accept them:
    * {@code status} with {@code error.code = custom_fields_window_not_allowed} and
    * {@code messageKeys = [ETGO_CustomFieldsWindowNotAllowed]}.
+   *
+   * @param status the HTTP status of the refusal (400 for a read parameter, 422 for a write)
+   * @return the error response
    */
   public static NeoResponse windowNotAllowed(int status) {
     return NeoErrorResponses.toResponse(status, CODE_WINDOW_NOT_ALLOWED,
         NeoMessageText.text(MSG_WINDOW_NOT_ALLOWED), List.of(MSG_WINDOW_NOT_ALLOWED));
   }
 
-  /** {@code null} for the header list of an allowed window, otherwise a 400 {@link #windowNotAllowed}. */
+  /**
+   * Refuses a custom-fields request that does not read the header entity of an allowed window.
+   *
+   * @param context the NEO request
+   * @return {@code null} for the header list of an allowed window, otherwise a 400 {@link #windowNotAllowed}
+   */
   public static NeoResponse refusalUnlessHeaderRequest(NeoContext context) {
     return isHeaderRequest(context) ? null : windowNotAllowed(400);
   }
@@ -157,6 +181,8 @@ public final class CustomFieldTargets {
    * definition the caller cannot read, is left to the default handling and {@code AttributeValueEventHandler}, which
    * enforces the same rule as a backstop.
    *
+   * @param definitionId the id of the value's definition, or blank
+   * @param recordId     the id of the record the value is written for, or blank
    * @return the 422 response, or {@code null} when the write may proceed
    */
   public static NeoResponse refusalIfRecordOutsideWindow(String definitionId, String recordId) {
@@ -167,14 +193,19 @@ public final class CustomFieldTargets {
     if (definition == null || definition.getSpec() == null || definition.getTable() == null) {
       return null;
     }
-    boolean inWindow = AttributeTargetResolver.record(definition.getTable(), recordId,
+    boolean inWindow = AttributeTargetResolver.findTargetRecord(definition.getTable(), recordId,
         definition.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         windowFilter(definition.getSpec())) != null;
     return inWindow ? null : NeoErrorResponses.toResponse(422, CODE_RECORD_OUTSIDE_WINDOW,
         NeoMessageText.text(MSG_RECORD_OUTSIDE_WINDOW), List.of(MSG_RECORD_OUTSIDE_WINDOW));
   }
 
-  /** The active spec of this name, or {@code null}. */
+  /**
+   * Loads an active spec by name.
+   *
+   * @param specName the NEO spec name, or blank
+   * @return the active spec of this name, or {@code null}
+   */
   public static SFSpec spec(String specName) {
     if (StringUtils.isBlank(specName)) {
       return null;
@@ -194,6 +225,7 @@ public final class CustomFieldTargets {
   /**
    * The header entity of an allowed spec.
    *
+   * @param spec the NEO spec, or {@code null}
    * @return the active header entity with its AD tab, or {@code null} when the spec is not allowed
    *     or its header is missing
    */
@@ -220,6 +252,8 @@ public final class CustomFieldTargets {
   /**
    * The AD table of an allowed spec's header, the table a definition is derived to.
    *
+   * @param spec the definition's NEO spec
+   * @return the AD table of the spec's header tab
    * @throws MessageKeyedException ({@value #MSG_WINDOW_NOT_ALLOWED}) when the spec is not allowed or has no usable header
    */
   public static Table table(SFSpec spec) {
@@ -234,6 +268,9 @@ public final class CustomFieldTargets {
    * The window filter of an allowed spec: its header tab's HQL where clause over alias {@code e},
    * or {@code null} when the window has none (it owns every row of its table).
    *
+   * @param spec the NEO spec
+   * @return the header tab's HQL where clause, or {@code null}
+   * @throws MessageKeyedException ({@value #MSG_WINDOW_NOT_ALLOWED}) when the spec is not allowed or has no usable header
    * @throws OBException when the clause carries {@code @token@} placeholders, which a header-level
    *     check cannot resolve; failing closed keeps a record of another window out
    */
@@ -245,7 +282,13 @@ public final class CustomFieldTargets {
     return windowFilter(header.getADTab());
   }
 
-  /** The header-tab where clause of {@link #windowFilter(SFSpec)}, for a tab already at hand. */
+  /**
+   * The header-tab where clause of {@link #windowFilter(SFSpec)}, for a tab already at hand.
+   *
+   * @param tab the header AD tab, or {@code null}
+   * @return the tab's HQL where clause over alias {@code e}, or {@code null} when it has none
+   * @throws OBException when the clause carries {@code @token@} placeholders
+   */
   public static String windowFilter(Tab tab) {
     String where = tab == null ? null : tab.getHqlwhereclause();
     if (StringUtils.isBlank(where)) {

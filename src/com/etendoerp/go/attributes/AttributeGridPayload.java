@@ -52,6 +52,10 @@ public final class AttributeGridPayload {
   public static final String REQUEST_PARAMETER = "attrGrid";
   private static final String FIELD_RESPONSE = "response";
   private static final String FIELD_DATA = "data";
+  private static final String FIELD_VALUE = "value";
+  private static final String PARAM_DEFINITIONS = "definitions";
+  private static final String PARAM_CLIENTS = "clients";
+  private static final String PARAM_ORGS = "orgs";
 
   private AttributeGridPayload() {
   }
@@ -120,7 +124,7 @@ public final class AttributeGridPayload {
       grid.put("tableName", targetTable.getDBTableName());
       grid.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
           .findIdentifierProperty(targetEntity));
-      grid.put("definitions", definitionsJson);
+      grid.put(PARAM_DEFINITIONS, definitionsJson);
       response.put("attributeGrid", grid);
       return target;
     } catch (JSONException e) {
@@ -139,8 +143,8 @@ public final class AttributeGridPayload {
             + " order by d.sequenceNumber, d.name, d.id",
         ETGOAttrDef.class);
     query.setParameter("spec", targetSpec.getId());
-    query.setParameterList("clients", clients);
-    query.setParameterList("orgs", orgs);
+    query.setParameterList(PARAM_CLIENTS, clients);
+    query.setParameterList(PARAM_ORGS, orgs);
     query.setHibernateFlushMode(FlushMode.MANUAL);
     return query.list().stream()
         .filter(definition -> ConfigurableAttributeRules.isSupportedType(definition.getDataType()))
@@ -152,7 +156,7 @@ public final class AttributeGridPayload {
     for (ETGOAttrDef definition : definitions) {
       JSONObject json = new JSONObject();
       json.put("id", definition.getId());
-      json.put("value", definition.getSearchKey());
+      json.put(FIELD_VALUE, definition.getSearchKey());
       json.put("name", definition.getName());
       json.put("dataType", definition.getDataType());
       json.put("mandatory", Boolean.TRUE.equals(definition.isMandatory()));
@@ -173,15 +177,15 @@ public final class AttributeGridPayload {
             + " and o.client.id = o.attributeDefinition.client.id and o.client.id in (:clients)"
             + " and o.organization.id in (:orgs) order by o.attributeDefinition.id, o.sequenceNumber, o.name, o.id",
         ETGOAttrDefOption.class);
-    query.setParameterList("definitions", definitionIds);
-    query.setParameterList("clients", clients);
-    query.setParameterList("orgs", orgs);
+    query.setParameterList(PARAM_DEFINITIONS, definitionIds);
+    query.setParameterList(PARAM_CLIENTS, clients);
+    query.setParameterList(PARAM_ORGS, orgs);
     query.setHibernateFlushMode(FlushMode.MANUAL);
     for (ETGOAttrDefOption option : query.list()) {
       String definitionId = option.getAttributeDefinition().getId();
       JSONArray choices = result.computeIfAbsent(definitionId, ignored -> new JSONArray());
       JSONObject choice = new JSONObject();
-      choice.put("value", option.getValue());
+      choice.put(FIELD_VALUE, option.getValue());
       choice.put("label", option.getName());
       choices.put(choice);
     }
@@ -216,37 +220,56 @@ public final class AttributeGridPayload {
             + " and v.client.id in (:clients) and v.organization.id in (:orgs)",
         BaseOBObject.class);
     query.setParameterList("records", recordIds);
-    query.setParameterList("definitions", definitionIds);
-    query.setParameterList("clients", clients);
-    query.setParameterList("orgs", orgs);
+    query.setParameterList(PARAM_DEFINITIONS, definitionIds);
+    query.setParameterList(PARAM_CLIENTS, clients);
+    query.setParameterList(PARAM_ORGS, orgs);
     query.setHibernateFlushMode(FlushMode.MANUAL);
     for (BaseOBObject value : query.list()) {
       String recordId = String.valueOf(value.get("recordId"));
-      ETGOAttrDef attributeDefinition = (ETGOAttrDef) value.get("attributeDefinition");
-      if (!((BaseOBObject) value.get("client")).getId().equals(attributeDefinition.getClient().getId())) {
-        continue;
+      if (ownedByDefinitionClient(value)) {
+        JSONObject row = rowsByRecordId.get(recordId);
+        if (row != null) {
+          putAttributeValue(row, value);
+        }
       }
-      JSONObject row = rowsByRecordId.get(recordId);
-      if (row == null) {
-        continue;
-      }
-      JSONObject attributes = row.optJSONObject("_attributes");
-      if (attributes == null) {
-        attributes = new JSONObject();
-        row.put("_attributes", attributes);
-      }
-      JSONObject attributeValue = new JSONObject();
-      Object numberValue = value.get("numberValue");
-      Object dateValue = value.get("dateValue");
-      Object attributeRawValue = numberValue != null ? numberValue
-          : dateValue != null ? calendarDate((Date) dateValue) : value.get("textValue");
-      attributeValue.put("value", attributeRawValue == null ? JSONObject.NULL : attributeRawValue);
-      attributeValue.put("id", value.getId());
-      Date updated = (Date) value.get("updated");
-      attributeValue.put("updated", updated == null ? JSONObject.NULL
-          : JsonUtils.convertToCorrectXSDFormat(JsonUtils.createDateTimeFormat().format(updated)));
-      attributes.put(attributeDefinition.getId(), attributeValue);
     }
+  }
+
+  /** A value row counts only when it shares its definition's client; any other row is ignored. */
+  private static boolean ownedByDefinitionClient(BaseOBObject value) {
+    ETGOAttrDef attributeDefinition = (ETGOAttrDef) value.get("attributeDefinition");
+    return ((BaseOBObject) value.get("client")).getId().equals(attributeDefinition.getClient().getId());
+  }
+
+  /** Adds the value row to the page row's {@code _attributes} object, keyed by its definition id. */
+  private static void putAttributeValue(JSONObject row, BaseOBObject value) throws JSONException {
+    ETGOAttrDef attributeDefinition = (ETGOAttrDef) value.get("attributeDefinition");
+    JSONObject attributes = row.optJSONObject("_attributes");
+    if (attributes == null) {
+      attributes = new JSONObject();
+      row.put("_attributes", attributes);
+    }
+    JSONObject attributeValue = new JSONObject();
+    Object attributeRawValue = storedValue(value);
+    attributeValue.put(FIELD_VALUE, attributeRawValue == null ? JSONObject.NULL : attributeRawValue);
+    attributeValue.put("id", value.getId());
+    Date updated = (Date) value.get("updated");
+    attributeValue.put("updated", updated == null ? JSONObject.NULL
+        : JsonUtils.convertToCorrectXSDFormat(JsonUtils.createDateTimeFormat().format(updated)));
+    attributes.put(attributeDefinition.getId(), attributeValue);
+  }
+
+  /** The populated value column of a value row: number first, then date (as a calendar day), else text. */
+  private static Object storedValue(BaseOBObject value) {
+    Object numberValue = value.get("numberValue");
+    Object dateValue = value.get("dateValue");
+    if (numberValue != null) {
+      return numberValue;
+    }
+    if (dateValue != null) {
+      return calendarDate((Date) dateValue);
+    }
+    return value.get("textValue");
   }
 
   /**

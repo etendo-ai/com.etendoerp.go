@@ -86,10 +86,10 @@ public class AttributeValueHandlerTest {
         .requestBody(body).build();
   }
 
-  private static JSONObject body(Object definition, Object record) throws Exception {
+  private static JSONObject body(Object definition, Object recordId) throws Exception {
     JSONObject body = new JSONObject();
     body.put("attributeDefinition", definition);
-    body.put("recordId", record);
+    body.put("recordId", recordId);
     return body;
   }
 

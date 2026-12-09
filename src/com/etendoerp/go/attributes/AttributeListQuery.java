@@ -48,6 +48,9 @@ public final class AttributeListQuery {
   }
 
   /**
+   * Reads one page of the window's header list filtered and/or sorted by attribute values: the ids of the page
+   * and the total (exact when {@code _noCount=false}, otherwise inferred from the page).
+   *
    * @param context       the REST list read context; its AD tab identifies the target table
    * @param readPredicate the entity's own read predicate over alias {@code e} (HQL, server built), or blank
    * @return the page, or {@code null} when the request names no attribute filter or sort
@@ -89,7 +92,7 @@ public final class AttributeListQuery {
       total = count.uniqueResult();
     } else {
       // Same inference core makes without an exact count: what was read, plus one when the page is full.
-      total = start + page.size() + (page.size() >= size ? 1 : 0);
+      total = (long) start + page.size() + (page.size() >= size ? 1 : 0);
     }
     return new NeoListPage(page, total);
   }

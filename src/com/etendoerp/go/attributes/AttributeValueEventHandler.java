@@ -49,11 +49,18 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
 
   private static final String VALUE_ENTITY = "ETGO_Attr_Record_Value";
+  /** The {@code client} property of the value and target entities, and the bind parameter that carries its id. */
+  private static final String CLIENT = "client";
 
   private static Entity[] entities;
 
   @Override
   protected Entity[] getObservedEntities() {
+    return observedEntities();
+  }
+
+  /** The observed entities, resolved from the model on first use and cached for every instance. */
+  private static Entity[] observedEntities() {
     if (entities == null) {
       entities = new Entity[] { ModelProvider.getInstance().getEntity(VALUE_ENTITY) };
     }
@@ -81,15 +88,15 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_REQUIRED);
     }
     String recordId = (String) event.getCurrentState(entity.getProperty("recordId"));
-    BaseOBObject record = AttributeTargetResolver.record(def.getTable(), recordId,
+    BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(), recordId,
         def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         CustomFieldTargets.windowFilter(def.getSpec()));
-    if (record == null) {
+    if (targetRecord == null) {
       throw MessageKeyedException.withArgs(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
     }
-    Client valueClient = (Client) event.getCurrentState(entity.getProperty("client"));
+    Client valueClient = (Client) event.getCurrentState(entity.getProperty(CLIENT));
     Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
-    String recordClientId = ((BaseOBObject) record.get("client")).getId().toString();
+    String recordClientId = ((BaseOBObject) targetRecord.get(CLIENT)).getId().toString();
     if (valueClient == null || !recordClientId.equals(valueClient.getId())
         || !recordClientId.equals(def.getClient().getId())) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
@@ -120,7 +127,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
           Long.class);
       option.setParameter("definition", def.getId());
       option.setParameter("value", optionValue);
-      option.setParameter("client", def.getClient().getId());
+      option.setParameter(CLIENT, def.getClient().getId());
       option.setParameterList("orgs", Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
       option.setHibernateFlushMode(FlushMode.MANUAL);
       if (option.uniqueResult() == 0) {

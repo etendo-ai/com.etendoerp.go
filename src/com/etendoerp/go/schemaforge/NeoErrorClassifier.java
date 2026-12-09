@@ -133,7 +133,14 @@ public final class NeoErrorClassifier {
   public record Classification(int status, String code, String rawMessage,
       List<String> messageKeys, String keyedText) {
 
-    /** A classification whose display text is derived from {@code rawMessage}. */
+    /**
+     * A classification whose display text is derived from {@code rawMessage}.
+     *
+     * @param status      the HTTP status
+     * @param code        the machine-readable {@code error.code}
+     * @param rawMessage  the untranslated source text for the display message; may be {@code null}
+     * @param messageKeys the AD message keys the exception carried, in order; never {@code null}
+     */
     public Classification(int status, String code, String rawMessage, List<String> messageKeys) {
       this(status, code, rawMessage, messageKeys, null);
     }

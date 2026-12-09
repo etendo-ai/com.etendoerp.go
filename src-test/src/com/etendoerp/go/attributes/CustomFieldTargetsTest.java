@@ -265,12 +265,12 @@ public class CustomFieldTargetsTest {
         MockedStatic<AttributeTargetResolver> resolver = mockStatic(AttributeTargetResolver.class)) {
       dalStatic.when(OBDal::getInstance).thenReturn(f.dal);
       resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of("O"));
-      resolver.when(() -> AttributeTargetResolver.record(any(), any(), any(), any(), any()))
+      resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any()))
           .thenReturn(mock(BaseOBObject.class));
 
       assertNull(CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION_ID, RECORD_ID));
 
-      resolver.verify(() -> AttributeTargetResolver.record(eq(f.table), eq(RECORD_ID), eq(CLIENT_ID),
+      resolver.verify(() -> AttributeTargetResolver.findTargetRecord(eq(f.table), eq(RECORD_ID), eq(CLIENT_ID),
           eq(List.of("O")), eq("e.salesTransaction = true")));
     }
   }
@@ -284,7 +284,7 @@ public class CustomFieldTargetsTest {
         MockedStatic<AttributeTargetResolver> resolver = mockStatic(AttributeTargetResolver.class)) {
       dalStatic.when(OBDal::getInstance).thenReturn(f.dal);
       resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of("O"));
-      resolver.when(() -> AttributeTargetResolver.record(any(), any(), any(), any(), any())).thenReturn(null);
+      resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any())).thenReturn(null);
 
       NeoResponse refusal = CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION_ID, RECORD_ID);
 
@@ -310,7 +310,7 @@ public class CustomFieldTargetsTest {
       thrown(
           () -> CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION_ID, RECORD_ID));
 
-      resolver.verify(() -> AttributeTargetResolver.record(any(), any(), any(), any(), any()), never());
+      resolver.verify(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any()), never());
     }
   }
 

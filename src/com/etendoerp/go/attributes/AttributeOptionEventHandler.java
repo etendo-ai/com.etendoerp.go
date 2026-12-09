@@ -42,6 +42,11 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
 
   @Override
   protected Entity[] getObservedEntities() {
+    return observedEntities();
+  }
+
+  /** The observed entities, resolved from the model on first use and cached for every instance. */
+  private static Entity[] observedEntities() {
     if (entities == null) {
       entities = new Entity[] { ModelProvider.getInstance().getEntity(ETGOAttrDefOption.ENTITY_NAME) };
     }
@@ -78,6 +83,22 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     if (definition == null || !ConfigurableAttributeRules.TYPE_ENUM.equals(definition.getDataType())) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_OPTION_NEEDS_LIST);
     }
+    checkOptionOwnership(definition, option);
+    String key = (String) event.getCurrentState(option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_VALUE));
+    String label = (String) event.getCurrentState(option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_NAME));
+    if (key == null || key.isBlank() || label == null || label.isBlank()) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_OPTION_KEY_REQUIRED);
+    }
+    if (update) {
+      rejectUsedKeyRenameOrDeactivation((EntityUpdateEvent) event, option, definition, key);
+    }
+  }
+
+  /**
+   * The option must share its definition's client, that client must be readable, and the option's organization must
+   * be readable.
+   */
+  private static void checkOptionOwnership(ETGOAttrDef definition, ETGOAttrDefOption option) {
     if (!definition.getClient().getId().equals(option.getClient().getId())
         || !Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(definition.getClient().getId())) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
@@ -86,23 +107,20 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
         || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations()).contains(option.getOrganization().getId())) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
     }
-    String key = (String) event.getCurrentState(option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_VALUE));
-    String label = (String) event.getCurrentState(option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_NAME));
-    if (key == null || key.isBlank() || label == null || label.isBlank()) {
-      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_OPTION_KEY_REQUIRED);
+  }
+
+  /** Refuses renaming the key of an option that values use, and deactivating such an option. */
+  private static void rejectUsedKeyRenameOrDeactivation(EntityUpdateEvent updateEvent, ETGOAttrDefOption option,
+      ETGOAttrDef definition, String key) {
+    Entity entity = option.getEntity();
+    String oldKey = (String) updateEvent.getPreviousState(entity.getProperty(ETGOAttrDefOption.PROPERTY_VALUE));
+    if (oldKey != null && !oldKey.equals(key)) {
+      rejectIfUsed(definition, oldKey);
     }
-    if (update) {
-      EntityUpdateEvent updateEvent = (EntityUpdateEvent) event;
-      Entity entity = option.getEntity();
-      String oldKey = (String) updateEvent.getPreviousState(entity.getProperty(ETGOAttrDefOption.PROPERTY_VALUE));
-      if (oldKey != null && !oldKey.equals(key)) {
-        rejectIfUsed(definition, oldKey);
-      }
-      boolean wasActive = Boolean.TRUE.equals(updateEvent.getPreviousState(entity.getProperty(ETGOAttrDefOption.PROPERTY_ACTIVE)));
-      boolean isActive = Boolean.TRUE.equals(event.getCurrentState(entity.getProperty(ETGOAttrDefOption.PROPERTY_ACTIVE)));
-      if (wasActive && !isActive) {
-        rejectIfUsed(definition, key);
-      }
+    boolean wasActive = Boolean.TRUE.equals(updateEvent.getPreviousState(entity.getProperty(ETGOAttrDefOption.PROPERTY_ACTIVE)));
+    boolean isActive = Boolean.TRUE.equals(updateEvent.getCurrentState(entity.getProperty(ETGOAttrDefOption.PROPERTY_ACTIVE)));
+    if (wasActive && !isActive) {
+      rejectIfUsed(definition, key);
     }
   }
 

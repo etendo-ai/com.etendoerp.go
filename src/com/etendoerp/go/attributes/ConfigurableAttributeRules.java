@@ -74,23 +74,49 @@ public final class ConfigurableAttributeRules {
   private ConfigurableAttributeRules() {
   }
 
-  /** @return true for the data types currently stored by the pilot. */
+  /**
+   * Whether a definition data type is one the custom fields store: text, number, date or list.
+   *
+   * @param dataType the definition's data type code
+   * @return true for the data types currently stored by the pilot
+   */
   public static boolean isSupportedType(String dataType) {
     return TYPE_TEXT.equals(dataType) || TYPE_NUMBER.equals(dataType) || TYPE_DATE.equals(dataType)
         || TYPE_ENUM.equals(dataType);
   }
 
-  /** @return the refusal key, or null when the definition type is acceptable. */
+  /**
+   * Checks the data type of a definition being written.
+   *
+   * @param dataType the definition's data type code
+   * @return the refusal key, or null when the definition type is acceptable
+   */
   public static String checkDefinitionType(String dataType) {
     return isSupportedType(dataType) ? null : MSG_UNSUPPORTED_TYPE;
   }
 
-  /** @return the refusal key, or null when exactly the column of the type is set. */
+  /**
+   * Checks the value columns of a value row that has no date column set.
+   *
+   * @param dataType the definition's data type code
+   * @param text     the text value, or {@code null}
+   * @param number   the number value, or {@code null}
+   * @return the refusal key, or null when exactly the column of the type is set
+   */
   public static String checkValueColumns(String dataType, String text, BigDecimal number) {
     return checkValueColumns(dataType, text, number, null);
   }
 
-  /** @return the refusal key, or null when exactly the column of the type is set; a blank text counts as none. */
+  /**
+   * Checks that a value row sets exactly one value column, and that it is the column of the definition's type (a
+   * list stores its option key as text).
+   *
+   * @param dataType the definition's data type code
+   * @param text     the text value, or {@code null}; a blank text counts as none
+   * @param number   the number value, or {@code null}
+   * @param date     the date value, or {@code null}
+   * @return the refusal key, or null when exactly the column of the type is set
+   */
   public static String checkValueColumns(String dataType, String text, BigDecimal number, Date date) {
     if (!isSupportedType(dataType)) {
       return MSG_UNSUPPORTED_TYPE;
@@ -103,9 +129,19 @@ public final class ConfigurableAttributeRules {
     if (populated == 0) {
       return MSG_VALUE_EMPTY;
     }
-    boolean matches = TYPE_NUMBER.equals(dataType) ? number != null
-        : TYPE_DATE.equals(dataType) ? date != null : effectiveText != null;
+    boolean matches = typeColumnIsSet(dataType, effectiveText, number, date);
     return matches ? null : MSG_VALUE_TYPE_MISMATCH;
+  }
+
+  /** Whether the value column of {@code dataType} is the one set: number, date, or text for text and list. */
+  private static boolean typeColumnIsSet(String dataType, String text, BigDecimal number, Date date) {
+    if (TYPE_NUMBER.equals(dataType)) {
+      return number != null;
+    }
+    if (TYPE_DATE.equals(dataType)) {
+      return date != null;
+    }
+    return text != null;
   }
 
   /**

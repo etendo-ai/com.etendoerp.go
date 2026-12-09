@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -43,6 +45,10 @@ public final class AttributeListRequest {
   static final String SORT_DEF = "attrSortDef";
   static final String SORT_DIR = "attrSortDir";
   private static final int MAX_FILTERS = 20;
+  private static final String OPERAND_MIN = "min";
+  private static final String OPERAND_MAX = "max";
+  private static final String OPERAND_PREFIX = "prefix";
+  private static final String OPERAND_EQUALS = "equals";
 
   /** {@code error.code} of an attribute list parameter sent without the one it depends on. */
   public static final String CODE_ORPHAN_PARAMETER = "custom_fields_orphan_parameter";
@@ -64,10 +70,24 @@ public final class AttributeListRequest {
     private final boolean date;
     private final boolean enumeration;
 
+    /**
+     * A text or number definition (neither date nor list).
+     *
+     * @param id     the definition id
+     * @param number whether its values are numbers; otherwise they are text
+     */
     public Definition(String id, boolean number) {
       this(id, number, false, false);
     }
 
+    /**
+     * A definition of any supported type.
+     *
+     * @param id          the definition id
+     * @param number      whether its values are numbers
+     * @param date        whether its values are dates
+     * @param enumeration whether its values are keys of a list of options
+     */
     public Definition(String id, boolean number, boolean date, boolean enumeration) {
       this.id = id;
       this.number = number;
@@ -111,13 +131,18 @@ public final class AttributeListRequest {
     public String getEquals() { return equals; }
   }
 
-  private final List<Filter> filters = new ArrayList<>();
+  private final List<Filter> parsedFilters = new ArrayList<>();
   private Definition sortDefinition;
   private boolean descending;
 
   private AttributeListRequest() { }
 
-  /** @return true when the request names any attribute filter or sort. */
+  /**
+   * Whether the request names any attribute filter or sort, so the attribute-aware list must serve it.
+   *
+   * @param params the request query parameters; may be {@code null}
+   * @return true when the request names any attribute filter or sort
+   */
   public static boolean applies(Map<String, String> params) {
     return params != null && (params.containsKey(FILTERS) || params.containsKey(FILTER_DEF)
         || params.containsKey(SORT_DEF));
@@ -161,6 +186,15 @@ public final class AttributeListRequest {
     return NeoErrorResponses.toResponse(400, code, NeoMessageText.text(key), List.of(key));
   }
 
+  /**
+   * Parses the attribute filter (the {@code attrFilters} JSON array, or the single-filter parameters) and the
+   * attribute sort of a request.
+   *
+   * @param params      the request query parameters
+   * @param definitions resolves a definition id to its checked definition; throws when it is not usable
+   * @return the parsed request
+   * @throws IllegalArgumentException when a parameter is malformed or does not fit the definition's type
+   */
   public static AttributeListRequest parse(Map<String, String> params,
       Function<String, Definition> definitions) {
     AttributeListRequest request = new AttributeListRequest();
@@ -168,9 +202,8 @@ public final class AttributeListRequest {
       request.parseArray(params.get(FILTERS), definitions);
     } else if (params.containsKey(FILTER_DEF)) {
       Definition definition = definitions.apply(checkedId(params.get(FILTER_DEF), FILTER_DEF));
-      request.filters.add(parseFilter(definition, params.get(FILTER_MIN), params.get(FILTER_MAX),
-          params.get(FILTER_PREFIX), params.get(FILTER_EQ), params.containsKey(FILTER_MIN),
-          params.containsKey(FILTER_MAX), params.containsKey(FILTER_PREFIX), params.containsKey(FILTER_EQ)));
+      request.parsedFilters.add(parseFilter(definition,
+          FilterOperands.read(params::containsKey, params::get, FILTER_MIN, FILTER_MAX, FILTER_PREFIX, FILTER_EQ)));
     }
     if (params.containsKey(SORT_DEF)) {
       request.sortDefinition = definitions.apply(checkedId(params.get(SORT_DEF), SORT_DEF));
@@ -201,9 +234,8 @@ public final class AttributeListRequest {
       JSONObject json = (JSONObject) item;
       String id = checkedId(json.optString("definitionId", null), FILTERS + "[" + index + "].definitionId");
       Definition definition = definitions.apply(id);
-      filters.add(parseFilter(definition, optional(json, "min"), optional(json, "max"),
-          optional(json, "prefix"), optional(json, "equals"), json.has("min"), json.has("max"),
-          json.has("prefix"), json.has("equals")));
+      parsedFilters.add(parseFilter(definition, FilterOperands.read(json::has, key -> optional(json, key),
+          OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS)));
     }
   }
 
@@ -212,52 +244,107 @@ public final class AttributeListRequest {
     return value == null || value == JSONObject.NULL ? null : String.valueOf(value);
   }
 
-  private static Filter parseFilter(Definition definition, String min, String max, String prefix, String equals,
-      boolean hasMin, boolean hasMax, boolean hasPrefix, boolean hasEquals) {
-    if (hasPrefix && (definition.isNumber() || definition.isDate() || definition.isEnumeration())) {
-      throw new IllegalArgumentException("prefix applies to text attributes only");
+  /** The raw operands of one filter, each with whether the request sent it (a sent operand may be {@code null}). */
+  private static final class FilterOperands {
+    private String minValue;
+    private String maxValue;
+    private String prefixValue;
+    private String equalsValue;
+    private boolean hasMin;
+    private boolean hasMax;
+    private boolean hasPrefix;
+    private boolean hasEquals;
+
+    /**
+     * Reads the four operands of one filter from a request source.
+     *
+     * @param sent      whether the source carries a key
+     * @param valueOf   the value of a key in the source, or {@code null}
+     * @param minKey    the key of the lower bound
+     * @param maxKey    the key of the upper bound
+     * @param prefixKey the key of the text prefix
+     * @param equalsKey the key of the exact value
+     * @return the operands as sent
+     */
+    static FilterOperands read(Predicate<String> sent, UnaryOperator<String> valueOf, String minKey, String maxKey,
+        String prefixKey, String equalsKey) {
+      FilterOperands operands = new FilterOperands();
+      operands.minValue = valueOf.apply(minKey);
+      operands.maxValue = valueOf.apply(maxKey);
+      operands.prefixValue = valueOf.apply(prefixKey);
+      operands.equalsValue = valueOf.apply(equalsKey);
+      operands.hasMin = sent.test(minKey);
+      operands.hasMax = sent.test(maxKey);
+      operands.hasPrefix = sent.test(prefixKey);
+      operands.hasEquals = sent.test(equalsKey);
+      return operands;
     }
-    if ((hasMin || hasMax) && !definition.isNumber() && !definition.isDate()) {
-      throw new IllegalArgumentException("min/max applies to numeric or date attributes only");
-    }
-    if (hasEquals && (hasMin || hasMax || hasPrefix)) {
-      throw new IllegalArgumentException("equals cannot be combined with a range or prefix in one filter");
-    }
+  }
+
+  private static Filter parseFilter(Definition definition, FilterOperands operands) {
+    checkOperandsFitType(definition, operands);
     BigDecimal minNumber = null;
     BigDecimal maxNumber = null;
     LocalDate minDate = null;
     LocalDate maxDate = null;
     if (definition.isNumber()) {
-      minNumber = hasMin ? decimal(min, "min") : null;
-      maxNumber = hasMax ? decimal(max, "max") : null;
-      if (hasEquals) {
-        decimal(equals, "equals");
-      }
-      if (minNumber != null && maxNumber != null && minNumber.compareTo(maxNumber) > 0) {
-        throw new IllegalArgumentException("min must not be greater than max");
-      }
+      minNumber = operands.hasMin ? decimal(operands.minValue, OPERAND_MIN) : null;
+      maxNumber = operands.hasMax ? decimal(operands.maxValue, OPERAND_MAX) : null;
+      checkNumberEqualsAndRange(operands, minNumber, maxNumber);
     } else if (definition.isDate()) {
-      minDate = hasMin ? date(min, "min") : null;
-      maxDate = hasMax ? date(max, "max") : null;
-      if (hasEquals) {
-        date(equals, "equals");
-      }
-      if (minDate != null && maxDate != null && minDate.isAfter(maxDate)) {
-        throw new IllegalArgumentException("min date must not be after max date");
-      }
+      minDate = operands.hasMin ? date(operands.minValue, OPERAND_MIN) : null;
+      maxDate = operands.hasMax ? date(operands.maxValue, OPERAND_MAX) : null;
+      checkDateEqualsAndRange(operands, minDate, maxDate);
     }
-    String normalizedPrefix = hasPrefix ? prefix : null;
-    String normalizedEquals = hasEquals ? equals : null;
-    if (hasPrefix && (normalizedPrefix == null || normalizedPrefix.isBlank())) {
+    checkOperandsNotEmpty(operands);
+    return new Filter(definition, minNumber, maxNumber, minDate, maxDate,
+        operands.hasPrefix ? operands.prefixValue : null, operands.hasEquals ? operands.equalsValue : null);
+  }
+
+  /** Refuses an operand the definition's type does not support, and {@code equals} combined with another one. */
+  private static void checkOperandsFitType(Definition definition, FilterOperands operands) {
+    if (operands.hasPrefix && (definition.isNumber() || definition.isDate() || definition.isEnumeration())) {
+      throw new IllegalArgumentException("prefix applies to text attributes only");
+    }
+    if ((operands.hasMin || operands.hasMax) && !definition.isNumber() && !definition.isDate()) {
+      throw new IllegalArgumentException("min/max applies to numeric or date attributes only");
+    }
+    if (operands.hasEquals && (operands.hasMin || operands.hasMax || operands.hasPrefix)) {
+      throw new IllegalArgumentException("equals cannot be combined with a range or prefix in one filter");
+    }
+  }
+
+  /** Validates a sent {@code equals} as a number and refuses a lower bound above the upper one. */
+  private static void checkNumberEqualsAndRange(FilterOperands operands, BigDecimal minNumber, BigDecimal maxNumber) {
+    if (operands.hasEquals) {
+      decimal(operands.equalsValue, OPERAND_EQUALS);
+    }
+    if (minNumber != null && maxNumber != null && minNumber.compareTo(maxNumber) > 0) {
+      throw new IllegalArgumentException("min must not be greater than max");
+    }
+  }
+
+  /** Validates a sent {@code equals} as a date and refuses a lower bound after the upper one. */
+  private static void checkDateEqualsAndRange(FilterOperands operands, LocalDate minDate, LocalDate maxDate) {
+    if (operands.hasEquals) {
+      date(operands.equalsValue, OPERAND_EQUALS);
+    }
+    if (minDate != null && maxDate != null && minDate.isAfter(maxDate)) {
+      throw new IllegalArgumentException("min date must not be after max date");
+    }
+  }
+
+  /** Refuses a blank {@code prefix} or {@code equals}, and a filter that sends no operand at all. */
+  private static void checkOperandsNotEmpty(FilterOperands operands) {
+    if (operands.hasPrefix && (operands.prefixValue == null || operands.prefixValue.isBlank())) {
       throw new IllegalArgumentException("prefix must not be empty");
     }
-    if (hasEquals && (normalizedEquals == null || normalizedEquals.isBlank())) {
+    if (operands.hasEquals && (operands.equalsValue == null || operands.equalsValue.isBlank())) {
       throw new IllegalArgumentException("equals must not be empty");
     }
-    if (!hasMin && !hasMax && !hasPrefix && !hasEquals) {
+    if (!operands.hasMin && !operands.hasMax && !operands.hasPrefix && !operands.hasEquals) {
       throw new IllegalArgumentException("each attribute filter needs min, max, prefix or equals");
     }
-    return new Filter(definition, minNumber, maxNumber, minDate, maxDate, normalizedPrefix, normalizedEquals);
   }
 
   private static String checkedId(String id, String parameter) {
@@ -281,7 +368,7 @@ public final class AttributeListRequest {
     }
   }
 
-  public List<Filter> getFilters() { return filters; }
+  public List<Filter> getFilters() { return parsedFilters; }
   public Definition getSortDefinition() { return sortDefinition; }
   public boolean isDescending() { return descending; }
 }

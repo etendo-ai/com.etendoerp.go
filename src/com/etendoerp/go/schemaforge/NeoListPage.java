@@ -34,6 +34,8 @@ public final class NeoListPage {
   private final long totalRows;
 
   /**
+   * A page of record ids and the total of the list it was cut from.
+   *
    * @param ids       the record ids of the page, in the order to return them
    * @param totalRows the exact total of the filtered list, or {@code -1} when it was not computed
    */

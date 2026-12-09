@@ -148,10 +148,10 @@ public class AttributeValueEventHandlerTest {
     when(org.getId()).thenReturn(orgId);
     when(value.getClient()).thenReturn(owner);
     when(definition.getClient()).thenReturn(owner);
-    BaseOBObject record = mock(BaseOBObject.class);
-    when(record.get("client")).thenReturn(owner);
-    resolver.when(() -> AttributeTargetResolver.record(any(), any(), anyString(), anyList(), any()))
-        .thenReturn(record);
+    BaseOBObject targetRecord = mock(BaseOBObject.class);
+    when(targetRecord.get("client")).thenReturn(owner);
+    resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(targetRecord);
     resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
     current.put("attributeDefinition", definition);
     current.put("recordId", "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");

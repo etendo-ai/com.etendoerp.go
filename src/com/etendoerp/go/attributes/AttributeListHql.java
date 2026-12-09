@@ -36,6 +36,8 @@ import org.apache.commons.lang3.StringUtils;
  */
 public final class AttributeListHql {
 
+  private static final String AND = " and ";
+
   private final String idsHql;
   private final String countHql;
   private final Map<String, Object> idsBinds;
@@ -50,10 +52,15 @@ public final class AttributeListHql {
   }
 
   /**
-   * @param request       the parsed request
-   * @param readPredicate the entity's own read predicate over alias {@code e} (server built), or blank
-   * @param clients       the readable client ids of the session
-   * @param orgs          the readable organization ids of the session
+   * Builds the page query (ids, attribute-sorted when the request names a sort definition, then by id) and the
+   * count query of the same filtered list, restricted to the session's readable clients and organizations.
+   *
+   * @param request          the parsed request
+   * @param targetEntityName the DAL entity name of the listed table, queried under alias {@code e}
+   * @param readPredicate    the entity's own read predicate over alias {@code e} (server built), or blank
+   * @param clients          the readable client ids of the session
+   * @param orgs             the readable organization ids of the session
+   * @return the two HQL statements with their bind parameters
    */
   public static AttributeListHql build(AttributeListRequest request, String targetEntityName,
       String readPredicate, Collection<String> clients, Collection<String> orgs) {
@@ -70,7 +77,7 @@ public final class AttributeListHql {
     for (AttributeListRequest.Filter filter : request.getFilters()) {
       where.add(filter(filter, filterIndex++, binds));
     }
-    String whereClause = String.join(" and ", where);
+    String whereClause = String.join(AND, where);
     Map<String, Object> countBinds = new HashMap<>(binds);
 
     String join = "";
@@ -79,12 +86,19 @@ public final class AttributeListHql {
       join = " left join ETGO_Attr_Record_Value v with v.recordId = e.id and v.attributeDefinition.id = :sortDef"
           + " and v.client.id = e.client.id and v.organization.id in (:orgs)";
       binds.put("sortDef", request.getSortDefinition().getId());
-      String column = request.getSortDefinition().isNumber() ? "v.numberValue"
-          : request.getSortDefinition().isDate() ? "v.dateValue" : "v.textValue";
+      String column = sortColumn(request.getSortDefinition());
       order = " order by " + column + (request.isDescending() ? " desc" : " asc") + " nulls last, e.id";
     }
     return new AttributeListHql("select e.id from " + targetEntityName + " e" + join + " where " + whereClause + order,
         "select count(e.id) from " + targetEntityName + " e where " + whereClause, binds, countBinds);
+  }
+
+  /** The value column of alias {@code v} that holds the sort definition's values. */
+  private static String sortColumn(AttributeListRequest.Definition sortDefinition) {
+    if (sortDefinition.isNumber()) {
+      return "v.numberValue";
+    }
+    return sortDefinition.isDate() ? "v.dateValue" : "v.textValue";
   }
 
   private static String filter(AttributeListRequest.Filter filter, int index, Map<String, Object> binds) {
@@ -128,8 +142,8 @@ public final class AttributeListHql {
     }
     String alias = "f" + suffix;
     return "exists (select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
-        + " and " + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:orgs) and "
-        + alias + ".attributeDefinition.id = :" + definitionBind + " and " + String.join(" and ", cond) + ")";
+        + AND + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:orgs) and "
+        + alias + ".attributeDefinition.id = :" + definitionBind + AND + String.join(AND, cond) + ")";
   }
 
   /** The value column is a {@code java.util.Date}; the writer stores a calendar date as its local midnight. */

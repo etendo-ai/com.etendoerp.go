@@ -42,6 +42,7 @@ import java.util.UUID;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.hql.internal.ast.ASTQueryTranslatorFactory;
 import org.hibernate.hql.spi.QueryTranslator;
+import org.hibernate.query.Query;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -220,7 +221,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         + " on v.record_id = p.m_product_id and v.etgo_attr_def_id = '" + defNumber + "'"
         + " where p.ad_client_id = '" + CLIENT_A + "' order by v.value_number, p.m_product_id");
     assertEquals(sql, order);
-    org.hibernate.query.Query<Product> sortQuery = OBDal.getInstance().getSession().createQuery(hql, Product.class)
+    Query<Product> sortQuery = OBDal.getInstance().getSession().createQuery(hql, Product.class)
         .setParameter("d", defNumber).setParameter("c", CLIENT_A);
     capture("h8-sort-number", sortQuery);
     // Mitigation under test: sort the narrow id projection, then load the page's products by id.
@@ -255,7 +256,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         id -> new AttributeListRequest.Definition(id, false, false, false));
     AttributeListHql hql = AttributeListHql.build(request, "BusinessPartner", null,
         List.of(CLIENT_A), Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
-    org.hibernate.query.Query<String> page = OBDal.getInstance().getSession()
+    Query<String> page = OBDal.getInstance().getSession()
         .createQuery(hql.getIdsHql(), String.class);
     for (Map.Entry<String, Object> bind : hql.getIdsBinds().entrySet()) {
       page.setParameter(bind.getKey(), bind.getValue());
@@ -363,7 +364,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   // ---- helpers ----
 
-  private static org.hibernate.query.Query<Product> pageQuery(String where, Object... nameValue) {
+  private static Query<Product> pageQuery(String where, Object... nameValue) {
     OBQuery<Product> q = OBDal.getInstance().createQuery(Product.class, where);
     for (int i = 0; i < nameValue.length; i += 2) {
       q.setNamedParameter((String) nameValue[i], nameValue[i + 1]);
@@ -470,11 +471,11 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
    * inlined (the benchmark appends its own {@code limit}/{@code offset}), and {@code <name>.count.sql} with the same
    * statement as an exact count.
    */
-  private void capture(String name, org.hibernate.query.Query<?> query) throws IOException {
+  private void capture(String name, Query<?> query) throws IOException {
     capture(name, query, true);
   }
 
-  private void capture(String name, org.hibernate.query.Query<?> query, boolean withCount) throws IOException {
+  private void capture(String name, Query<?> query, boolean withCount) throws IOException {
     String hql = query.getQueryString();
     Files.createDirectories(OUT);
     Files.writeString(OUT.resolve(name + ".sql"), "-- HQL: " + hql + "\n" + toSql(hql, query) + "\n", StandardCharsets.UTF_8);
@@ -486,7 +487,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         StandardCharsets.UTF_8);
   }
 
-  private String toSql(String hql, org.hibernate.query.Query<?> query) {
+  private String toSql(String hql, Query<?> query) {
     SessionFactoryImplementor sf = (SessionFactoryImplementor) OBDal.getInstance().getSession().getSessionFactory();
     QueryTranslator qt = new ASTQueryTranslatorFactory().createQueryTranslator("poc", hql, Collections.emptyMap(), sf, null);
     qt.compile(Collections.emptyMap(), false);
@@ -532,9 +533,5 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   private static long nativeCount(String sql) {
     return ((Number) OBDal.getInstance().getSession().createNativeQuery(sql).uniqueResult()).longValue();
-  }
-
-  private static String singleString(String sql) {
-    return (String) OBDal.getInstance().getSession().createNativeQuery(sql).uniqueResult();
   }
 }

@@ -29,7 +29,13 @@ import org.openbravo.model.ad.datamodel.Table;
 public final class AttributeTargetResolver {
   private AttributeTargetResolver() { }
 
-  /** Resolve a business table only when its DAL entity has the standard tenant ownership properties. */
+  /**
+   * Resolve a business table only when its DAL entity has the standard tenant ownership properties.
+   *
+   * @param table the AD table a definition targets
+   * @return the DAL entity of the table, which has {@code id}, {@code client} and {@code organization} properties
+   * @throws OBException when the table is missing, has no DB name, or maps to no such entity
+   */
   public static Entity entity(Table table) {
     if (table == null || StringUtils.isBlank(table.getDBTableName())) {
       throw new OBException("An attribute definition needs a valid target table");
@@ -46,8 +52,15 @@ public final class AttributeTargetResolver {
    * Resolve a record and require readable tenant ownership, an active row when applicable and, when given, that the
    * record belongs to the window: {@code windowFilter} is the window's header-tab HQL where clause over alias
    * {@code e} (server metadata, never request text), see {@link CustomFieldTargets#windowFilter}.
+   *
+   * @param table        the AD table of the definition
+   * @param recordId     the id of the record a value is written for
+   * @param clientId     the client the record must belong to
+   * @param readableOrgs the readable organization ids of the session; the record's organization must be one
+   * @param windowFilter the window's header-tab where clause over alias {@code e}, or blank for none
+   * @return the record, or {@code null} when the input is incomplete or no such record satisfies every condition
    */
-  public static BaseOBObject record(Table table, String recordId, String clientId, List<String> readableOrgs,
+  public static BaseOBObject findTargetRecord(Table table, String recordId, String clientId, List<String> readableOrgs,
       String windowFilter) {
     if (StringUtils.isBlank(recordId) || recordId.length() > 32 || clientId == null || readableOrgs == null
         || readableOrgs.isEmpty()) {
@@ -70,7 +83,16 @@ public final class AttributeTargetResolver {
     return query.uniqueResult();
   }
 
-  /** Batch-validates page ids against the metadata-resolved entity and the caller's readable tenant scope. */
+  /**
+   * Batch-validates page ids against the metadata-resolved entity and the caller's readable tenant scope.
+   *
+   * @param table        the AD table of the listed entity
+   * @param ids          the record ids of the page
+   * @param clients      the readable client ids of the session
+   * @param readableOrgs the readable organization ids of the session
+   * @return the subset of {@code ids} that are records of the table in those clients and organizations; empty when
+   *     any argument is missing or empty
+   */
   public static Set<String> readableRecordIds(Table table, Collection<String> ids, List<String> clients,
       List<String> readableOrgs) {
     if (ids == null || ids.isEmpty() || clients == null || clients.isEmpty() || readableOrgs == null
@@ -87,6 +109,11 @@ public final class AttributeTargetResolver {
     return new HashSet<>(query.list());
   }
 
+  /**
+   * The readable organizations of the current session.
+   *
+   * @return the organization ids of {@code OBContext#getReadableOrganizations()}
+   */
   public static List<String> readableOrganizations() {
     return Arrays.asList(OBContext.getOBContext().getReadableOrganizations());
   }

@@ -52,6 +52,11 @@ public class AttributeTenantWriteGuard extends EntityPersistenceEventObserver {
 
   @Override
   protected Entity[] getObservedEntities() {
+    return observedEntities();
+  }
+
+  /** The observed entities, resolved from the model on first use and cached for every instance. */
+  private static Entity[] observedEntities() {
     if (entities == null) {
       ModelProvider mp = ModelProvider.getInstance();
       entities = new Entity[] { mp.getEntity(ETGOAttrDef.ENTITY_NAME), mp.getEntity(ETGOAttrDefOption.ENTITY_NAME),

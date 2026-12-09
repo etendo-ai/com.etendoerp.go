@@ -89,11 +89,17 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
         || !context.getRequestBody().has(SPEC_FIELD)) {
       return null;
     }
-    Object value = context.getRequestBody().opt(SPEC_FIELD);
-    String specId = value instanceof JSONObject ? ((JSONObject) value).optString("id", null)
-        : value == null || JSONObject.NULL.equals(value) ? null : String.valueOf(value);
+    String specId = specIdOf(context.getRequestBody().opt(SPEC_FIELD));
     SFSpec spec = StringUtils.isBlank(specId) ? null : OBDal.getInstance().get(SFSpec.class, specId);
     return CustomFieldTargets.isAllowed(spec) ? null : CustomFieldTargets.windowNotAllowed(422);
+  }
+
+  /** The spec id a write body carries: a reference object's {@code id}, a plain id, or {@code null}. */
+  private static String specIdOf(Object value) {
+    if (value instanceof JSONObject) {
+      return ((JSONObject) value).optString("id", null);
+    }
+    return value == null || JSONObject.NULL.equals(value) ? null : String.valueOf(value);
   }
 
   @Override
@@ -107,32 +113,10 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     try {
       JSONArray rows = new JSONArray();
       for (String specName : CustomFieldTargets.allowedSpecs()) {
-        SFSpec spec = CustomFieldTargets.spec(specName);
-        SFEntity header = CustomFieldTargets.header(spec);
-        if (header == null || spec.getADWindow() == null
-            || !NeoAccessHelper.hasWindowAccess(spec.getADWindow().getId(), "GET")) {
-          continue;
+        JSONObject row = targetRow(specName);
+        if (row != null) {
+          rows.put(row);
         }
-        Table table = header.getADTab().getTable();
-        Entity dalEntity;
-        try {
-          dalEntity = AttributeTargetResolver.entity(table);
-        } catch (RuntimeException unsupported) {
-          continue;
-        }
-        String tableName = StringUtils.firstNonBlank(table.getDBTableName(), dalEntity.getTableName(),
-            dalEntity.getName(), table.getId());
-        JSONObject row = new JSONObject();
-        row.put("spec", specName);
-        row.put("specId", spec.getId());
-        row.put("entity", header.getName());
-        row.put("tableId", table.getId());
-        row.put("tableName", tableName);
-        row.put("label", StringUtils.firstNonBlank(spec.getADWindow().getIdentifier(), specName));
-        row.put("url", "/sws/neo/" + specName + "/" + header.getName());
-        row.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
-            .findIdentifierProperty(dalEntity));
-        rows.put(row);
       }
       JSONObject body = new JSONObject();
       JSONObject response = new JSONObject();
@@ -142,6 +126,50 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
       return NeoResponse.ok(body);
     } catch (JSONException e) {
       throw new IllegalStateException("Could not build configurable attribute target metadata", e);
+    }
+  }
+
+  /**
+   * The {@code ?attributeTargets=true} row of an allowed window.
+   *
+   * @param specName the allowed spec name
+   * @return the row, or {@code null} when the window has no active header, the session cannot read it, or its table
+   *     does not map to a tenant-owned DAL entity
+   * @throws JSONException when the row cannot be built
+   */
+  private static JSONObject targetRow(String specName) throws JSONException {
+    SFSpec spec = CustomFieldTargets.spec(specName);
+    SFEntity header = CustomFieldTargets.header(spec);
+    if (header == null || spec.getADWindow() == null
+        || !NeoAccessHelper.hasWindowAccess(spec.getADWindow().getId(), "GET")) {
+      return null;
+    }
+    Table table = header.getADTab().getTable();
+    Entity dalEntity = tenantOwnedEntityOrNull(table);
+    if (dalEntity == null) {
+      return null;
+    }
+    String tableName = StringUtils.firstNonBlank(table.getDBTableName(), dalEntity.getTableName(),
+        dalEntity.getName(), table.getId());
+    JSONObject row = new JSONObject();
+    row.put("spec", specName);
+    row.put("specId", spec.getId());
+    row.put("entity", header.getName());
+    row.put("tableId", table.getId());
+    row.put("tableName", tableName);
+    row.put("label", StringUtils.firstNonBlank(spec.getADWindow().getIdentifier(), specName));
+    row.put("url", "/sws/neo/" + specName + "/" + header.getName());
+    row.put("identifier", com.etendoerp.go.schemaforge.selector.meta.SelectorDescriptorResolver
+        .findIdentifierProperty(dalEntity));
+    return row;
+  }
+
+  /** The table's DAL entity when it has tenant ownership ({@link AttributeTargetResolver#entity}), else {@code null}. */
+  private static Entity tenantOwnedEntityOrNull(Table table) {
+    try {
+      return AttributeTargetResolver.entity(table);
+    } catch (RuntimeException unsupported) {
+      return null;
     }
   }
 
