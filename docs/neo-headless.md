@@ -18590,7 +18590,10 @@ key is settled in this order:
    refused, as on the generic path), anything else as exact text. A value of the wrong type, an
    unknown operator or a malformed `between` / `in` gets the generic path's 422.
 4. **Otherwise** — **422 `unknown_filter_field`**, with `available` naming the fields the rows
-   carry and the inputs the customization reads.
+   carry and the inputs the customization reads. A `$` companion key is always refused this way,
+   even when every row carries it (`warehouse$_identifier`): it is display data, not a field, and
+   the generic path refuses it with the same code and message. Filter on the field itself
+   (`warehouse`, by id) instead.
 
 `orderBy` (comma-separated, `-field` or `field desc`) is left to a customization that read
 `_sortBy`; otherwise it sorts the rows before paging — a reference by its identifier, nulls last

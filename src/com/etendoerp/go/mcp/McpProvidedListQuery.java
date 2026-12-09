@@ -189,7 +189,7 @@ final class McpProvidedListQuery {
         continue;
       }
       Object value = filters.get(key);
-      if (!offered(rows, key)) {
+      if (isCompanionKey(key) || !offered(rows, key)) {
         throw notOffered(rows, key, value);
       }
       Kind kind = kindOf(rows, key);
@@ -200,6 +200,15 @@ final class McpProvidedListQuery {
       });
     }
     return conditions;
+  }
+
+  /**
+   * A {@code $} companion a row carries next to a field ({@code warehouse$_identifier}) is display
+   * data, not a field: the generic path resolves no property for it and refuses it with
+   * {@code unknown_filter_field}, so it is refused here too rather than filtered on.
+   */
+  private static boolean isCompanionKey(String key) {
+    return key.indexOf('$') >= 0;
   }
 
   private McpRoutingException notOffered(List<JSONObject> rows, String key, Object value) {

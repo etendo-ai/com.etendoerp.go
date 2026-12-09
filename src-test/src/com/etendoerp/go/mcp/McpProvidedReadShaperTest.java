@@ -188,6 +188,17 @@ class McpProvidedReadShaperTest {
   }
 
   @Test
+  void aFilterOnACompanionKeyARowCarriesIsRefusedAsOnTheGenericPath() throws Exception {
+    McpRoutingException e = refusal("{\"warehouse$_identifier\":\"Central\"}", null);
+
+    assertEquals(McpConstants.ERROR_UNKNOWN_FILTER_FIELD, e.getErrorCode());
+    assertEquals("warehouse$_identifier", e.getField());
+    assertEquals("Field 'warehouse$_identifier' is not available for filtering on entity '"
+        + ENTITY + "'", e.getMessage());
+    assertTrue(availableOf(e).contains("warehouse"), "the field to filter on instead");
+  }
+
+  @Test
   void filtersMatchRowsWithTheGenericOperators() throws Exception {
     assertEquals(List.of("r1", "r3"), filtered("{\"warehouse\":\"w1\"}"),
         "a reference matches by id");
