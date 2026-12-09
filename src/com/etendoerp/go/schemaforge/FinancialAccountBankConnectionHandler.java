@@ -39,7 +39,6 @@ import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
-import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.currency.Currency;
@@ -53,7 +52,6 @@ import com.etendoerp.psd2.bank.integration.utils.AccountSyncLock;
 import com.etendoerp.psd2.bank.integration.utils.AccountTransactionsSync;
 import com.etendoerp.psd2.bank.integration.utils.BankIntegrationConstants;
 import com.etendoerp.psd2.bank.integration.utils.BankIntegrationUtils;
-import com.etendoerp.psd2.bank.integration.utils.ConnectionRefresher.Outcome;
 import com.etendoerp.psd2.bank.integration.utils.SaltEdgeAccountLinkHelper;
 import com.etendoerp.psd2.bank.integration.utils.SaltEdgeConnectionBuilder;
 import com.etendoerp.psd2.bank.integration.utils.SaltEdgeConnectionHelper;
@@ -160,7 +158,7 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
    *  "Permanent deletion" checkbox and this bridge speak the same wire format. */
   private static final String PARAM_PERMANENT_DELETION = "permanentDeletion";
 
-  private static final String ACTION_STATUS = "status";
+  static final String ACTION_STATUS = "status";
   private static final String ACTION_ACCOUNTS = "accounts";
   private static final String ACTION_PROVIDERS = "providers";
   private static final String ACTION_CONNECT = "connect";
@@ -197,12 +195,9 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
       FinancialAccountBankAccountsPayload.KEY_MAX_FETCH_INTERVAL;
   private static final String KEY_LOGO_URL = "logo_url";
   private static final String KEY_DATA = "data";
-  private static final String KEY_CODE = "code";
-  private static final String KEY_MESSAGE = "message";
+  static final String KEY_CODE = "code";
+  static final String KEY_MESSAGE = "message";
   private static final String KEY_IN_PROGRESS = "inProgress";
-  private static final String KEY_IMPORTED_COUNT = "importedCount";
-  private static final String KEY_REFRESH_OUTCOME = "refreshOutcome";
-  private static final String KEY_NEXT_REFRESH_IN_MINUTES = "nextRefreshInMinutes";
   private static final String KEY_LAST_RESULT = "lastResult";
   private static final String KEY_AT = "at";
   // ETP-6154. Wire statuses of `sync` and `syncStatus`, a contract with the SPA (useBankSync) and
@@ -210,12 +205,6 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
   static final String SYNC_STATUS_OK = "OK";
   static final String SYNC_STATUS_ERROR = "ERROR";
   static final String SYNC_STATUS_IN_PROGRESS = "IN_PROGRESS";
-  /** ETP-6500 codes of the refresh-first sync (flag {@code psd2-sync-refresh}). */
-  static final String CODE_NO_NEW_TRANSACTIONS = "BANK_SYNC_NO_NEW_TRANSACTIONS";
-  static final String CODE_REFRESH_IN_PROGRESS = "BANK_REFRESH_IN_PROGRESS";
-  static final String CODE_REFRESH_COOLDOWN = "BANK_REFRESH_COOLDOWN";
-  static final String CODE_RECONNECT_REQUIRED = "BANK_RECONNECT_REQUIRED";
-  static final String CODE_REFRESH_FAILED = "BANK_REFRESH_FAILED";
   private static final String KEY_PROVIDERS = "providers";
   private static final String KEY_RECONNECTABLE = "reconnectable";
   // ETP-5089. Still connected, but the active connection stopped refreshing. Its own flag, never
@@ -348,7 +337,7 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     data.put(KEY_IMPORT_TO_DATE,
         FinancialAccountBankConnectionSupport.formatDate(finAcc.getPSD2ImportToDate()));
     data.put(KEY_STATEMENT_GROUPING, finAcc.getPSD2StatementFrequency());
-    data.put(KEY_LAST_SYNC_DATE, lastSyncJson(finAcc));
+    data.put(KEY_LAST_SYNC_DATE, BankSyncStatusSupport.lastSyncJson(finAcc));
     if (connection != null) {
       Date expiresAt = connection.getConsentExpiresAt();
       data.put(ACTION_STATUS, connection.getConnectionStatus());
@@ -1019,141 +1008,17 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     }
     // The PSD2 module stamps the account on the managed instance we already hold, so this reads
     // the fresh value without another query (ETP-5582).
-    data.put(KEY_LAST_SYNC_DATE, lastSyncJson(finAcc));
+    data.put(KEY_LAST_SYNC_DATE, BankSyncStatusSupport.lastSyncJson(finAcc));
     return FinancialAccountBankConnectionSupport.okData(data);
   }
 
   /**
-   * The answer of a refresh-first sync (ETP-6500) that ran, over the PSD2 module's classified
-   * result. A failed import ({@code ERROR}) and a connection that must be reconnected win over the
-   * refresh outcome; otherwise the outcome picks the code and the translated message, and a
-   * non-zero {@code importedCount} is always reported first.
-   *
-   * <table>
-   * <caption>Answer per case</caption>
-   * <tr><td>refreshed, X &gt; 0 imported</td><td>OK</td><td>no code</td></tr>
-   * <tr><td>refreshed, nothing new</td><td>OK</td><td>{@code BANK_SYNC_NO_NEW_TRANSACTIONS}</td></tr>
-   * <tr><td>still running (20 s) or 409</td><td>WARNING</td><td>{@code BANK_REFRESH_IN_PROGRESS}</td></tr>
-   * <tr><td>cooldown (406)</td><td>WARNING</td><td>{@code BANK_REFRESH_COOLDOWN}</td></tr>
-   * <tr><td>refresh failed</td><td>WARNING</td><td>{@code BANK_REFRESH_FAILED}</td></tr>
-   * <tr><td>must reconnect</td><td>ERROR</td><td>{@code BANK_RECONNECT_REQUIRED}</td></tr>
-   * </table>
-   *
-   * <p>Any other result (the import itself failed, or the connection is stale or went inactive)
-   * keeps the run's status and the module's message, as without the flag. When the module warned
-   * for a reason of its own (stale or inactive connection, fetch-interval warning on a run that
-   * imported nothing) and the refresh outcome has its own code (cooldown, in progress, failed), the
-   * module's line is appended to the refresh sentence so the reason reaches the user. The line is
-   * reworded into the request language by {@code ClassicMessageRemap} (group D), not here.</p>
+   * The answer of a refresh-first sync (ETP-6500) that ran, composed by {@link BankSyncAnswerComposer}
+   * over the PSD2 module's classified result.
    */
   private static void putRefreshFirstAnswer(JSONObject data, AccountTransactionsSync.SyncResult result,
       StringBuilder messages, String language, FIN_FinancialAccount finAcc) throws JSONException {
-    Outcome outcome = result.getRefreshOutcome();
-    int imported = result.getImportedCount();
-    Long minutes = result.getMinutesUntilNextRefresh();
-    data.put(KEY_IMPORTED_COUNT, imported);
-    data.put(KEY_REFRESH_OUTCOME, outcome.name());
-    data.put(KEY_NEXT_REFRESH_IN_MINUTES, minutes != null ? minutes : JSONObject.NULL);
-    String status = result.getStatus();
-    String importedText = importedCountText(imported, language);
-    // A WARNING toast must always carry its reason: the module's own warning lines (stale or
-    // inactive connection, fetch error, the ETP-5181 fetch-interval warning...) follow the sentence
-    // of the answer instead of being dropped, in EVERY branch whose final status is WARNING. The
-    // purely success or count lines are not reasons and are removed (moduleWarningLines). The lines
-    // are reworded into the request language on the way out by ClassicMessageRemap (group D).
-    String moduleReason = moduleWarningLines(messages, finAcc);
-    String warning = BankIntegrationConstants.WARNING;
-    if (outcome == Outcome.RECONNECT_REQUIRED) {
-      putAnswer(data, SYNC_STATUS_ERROR, CODE_RECONNECT_REQUIRED,
-          importedText + NeoHints.text("psd2BankSyncReconnectRequired", language));
-    } else if (BankIntegrationConstants.ERROR.equals(status)) {
-      putAnswer(data, SYNC_STATUS_ERROR, null, messages.toString().trim());
-    } else if (outcome == Outcome.COOLDOWN) {
-      putAnswer(data, warning, CODE_REFRESH_COOLDOWN,
-          importedText + cooldownText(minutes, language) + moduleReason);
-    } else if (outcome == Outcome.STILL_RUNNING || outcome == Outcome.ALREADY_PROCESSING) {
-      putAnswer(data, warning, CODE_REFRESH_IN_PROGRESS,
-          importedText + NeoHints.text("psd2BankSyncRefreshInProgress", language) + moduleReason);
-    } else if (outcome == Outcome.FAILED) {
-      putAnswer(data, warning, CODE_REFRESH_FAILED,
-          importedText + NeoHints.text("psd2BankSyncRefreshFailed", language) + moduleReason);
-    } else if (imported > 0) {
-      putAnswer(data, wireSyncStatus(status), null, importedText.trim() + moduleReason);
-    } else if (result.isNoNewTransactions()) {
-      // Nothing new is OK, unless the module warned about something else (the fetch-interval
-      // warning): then it is a WARNING that states it.
-      putAnswer(data, moduleReason.isEmpty() ? SYNC_STATUS_OK : warning, CODE_NO_NEW_TRANSACTIONS,
-          NeoHints.text("psd2BankSyncNoNewTransactions", language) + moduleReason);
-    } else {
-      putAnswer(data, wireSyncStatus(status), null, messages.toString().trim());
-    }
-  }
-
-  /**
-   * Puts the {@code status}, the {@code code} (only when there is one) and the {@code message} of
-   * a sync answer.
-   */
-  private static void putAnswer(JSONObject data, String status, String code, String message)
-      throws JSONException {
-    data.put(ACTION_STATUS, status);
-    if (code != null) {
-      data.put(KEY_CODE, code);
-    }
-    data.put(KEY_MESSAGE, message);
-  }
-
-  /**
-   * The "N movements were imported" sentence of a refresh-first answer followed by a space, or
-   * empty when nothing was imported.
-   */
-  private static String importedCountText(int imported, String language) {
-    if (imported <= 0) {
-      return "";
-    }
-    String key = imported == 1 ? "psd2BankSyncImportedOne" : "psd2BankSyncImportedMany";
-    return NeoHints.text(key, language, String.valueOf(imported)) + " ";
-  }
-
-  /**
-   * The cooldown sentence: with the minutes Salt Edge reported when it did, without them
-   * otherwise.
-   */
-  private static String cooldownText(Long minutes, String language) {
-    return minutes != null
-        ? NeoHints.text("psd2BankSyncCooldown", language, String.valueOf(minutes))
-        : NeoHints.text("psd2BankSyncCooldownUnknown", language);
-  }
-
-  /**
-   * The module's warning lines of a run, minus the purely success or count ones, as a suffix (a
-   * leading space) for the sentence of the answer; empty when nothing remains. Dropped, because they
-   * only repeat what the answer already says: {@code PSD2_TransactionsObtained} ("transactions
-   * obtained") and {@code PSD2_NoNewTransactionsFound}. They are recognised by their resolved text
-   * for this account, line by line. Everything else the module wrote stays: the fetch-interval
-   * warning, the stale or inactive connection, a per-connection fetch error, the line-date warning.
-   * Never throws: when the benign texts cannot be resolved the lines are kept.
-   */
-  private static String moduleWarningLines(StringBuilder messages, FIN_FinancialAccount finAcc) {
-    if (StringUtils.isBlank(messages)) {
-      return "";
-    }
-    Set<String> benign = new LinkedHashSet<>();
-    try {
-      String[] args = { finAcc.getName() };
-      benign.add(StringUtils.trimToEmpty(OBMessageUtils.getI18NMessage("PSD2_TransactionsObtained", args)));
-      benign.add(StringUtils.trimToEmpty(
-          OBMessageUtils.getI18NMessage("PSD2_NoNewTransactionsFound", args)));
-    } catch (RuntimeException e) {
-      log.debug("Could not resolve the benign PSD2 sync lines: {}", e.getMessage());
-    }
-    List<String> kept = new ArrayList<>();
-    for (String line : messages.toString().split("\\n")) {
-      String trimmed = line.trim();
-      if (!trimmed.isEmpty() && !benign.contains(trimmed)) {
-        kept.add(trimmed);
-      }
-    }
-    return kept.isEmpty() ? "" : " " + String.join(" ", kept);
+    BankSyncAnswerComposer.compose(data, result, messages, language, finAcc);
   }
 
   /**
@@ -1218,7 +1083,7 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     for (FIN_FinancialAccount finAcc : accounts) {
       JSONObject entry = new JSONObject();
       entry.put(KEY_IN_PROGRESS, running.contains(finAcc.getId()));
-      entry.put(KEY_LAST_SYNC_DATE, lastSyncJson(finAcc));
+      entry.put(KEY_LAST_SYNC_DATE, BankSyncStatusSupport.lastSyncJson(finAcc));
       entry.put(KEY_LAST_RESULT, lastResultJson(finAcc.getId(),
           SaltEdgeAccountLinkHelper.getLatestConnectionForFinAcc(finAcc)));
       byId.put(finAcc.getId(), entry);
@@ -1244,7 +1109,7 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
         return null;
       }
       for (String id : raw.split(",")) {
-        addTrimmed(ids, id);
+        BankSyncStatusSupport.addTrimmed(ids, id);
       }
       return ids;
     }
@@ -1254,22 +1119,9 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
       return null;
     }
     for (int i = 0; i < array.length(); i++) {
-      addTrimmed(ids, array.optString(i, null));
+      BankSyncStatusSupport.addTrimmed(ids, array.optString(i, null));
     }
     return ids;
-  }
-
-  /**
-   * Adds {@code id} to {@code ids}, trimmed, unless it is blank.
-   *
-   * @param ids the target set
-   * @param id  the raw id, possibly {@code null}
-   */
-  private static void addTrimmed(Set<String> ids, String id) {
-    String trimmed = StringUtils.trimToNull(id);
-    if (trimmed != null) {
-      ids.add(trimmed);
-    }
   }
 
   /**
@@ -1288,7 +1140,7 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
   static JSONObject lastResultJson(String accountId, FinaccConnection connection)
       throws JSONException {
     BankSyncResultStore.Result recorded = BankSyncResultStore.last(accountId);
-    if (recorded != null && !isOlderThanConnection(recorded, connection)) {
+    if (recorded != null && !BankSyncStatusSupport.isOlderThanConnection(recorded, connection)) {
       // The outcome of the last sync that ran on this node, the one syncBank answered.
       JSONObject last = new JSONObject();
       last.put(ACTION_STATUS, recorded.getStatus());
@@ -1302,23 +1154,6 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
       return last;
     }
     return lastResultJson(connection);
-  }
-
-  /**
-   * Whether the connection recorded a fetch (success or failure) after the recorded result.
-   * Null dates, or no connection, never make the recorded result stale.
-   */
-  private static boolean isOlderThanConnection(BankSyncResultStore.Result recorded,
-      FinaccConnection connection) {
-    if (connection == null) {
-      return false;
-    }
-    Date newest = connection.getLastSuccessAt();
-    Date failAt = connection.getLastFailAt();
-    if (newest == null || (failAt != null && failAt.after(newest))) {
-      newest = failAt;
-    }
-    return newest != null && recorded.getAt().isBefore(newest.toInstant());
   }
 
   /**
@@ -1349,14 +1184,6 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
       result.put(KEY_AT, JSONObject.NULL);
     }
     return result;
-  }
-
-  /** ISO instant of the account's last successful sync, or JSON null when it never synced. */
-  private static Object lastSyncJson(FIN_FinancialAccount finAcc) {
-    Date lastSync = finAcc.getPSD2LastSyncDate();
-    return lastSync != null
-        ? FinancialAccountBankConnectionSupport.formatInstant(lastSync)
-        : JSONObject.NULL;
   }
 
   // ---------------------------------------------------------------------------

@@ -623,22 +623,6 @@ public final class ClassicMessageRemap {
     return text == null || text.isBlank() ? null : text.trim();
   }
 
-  /**
-   * An argument that already ends in a period (provider text such as "Please try again later.")
-   * followed by the period of the GO sentence reads "later..": the doubled period is collapsed to
-   * one, only where it occurs right after such an argument (ETP-6500).
-   */
-  static String collapseDoubledPeriod(String text, Object[] args) {
-    String result = text;
-    for (Object arg : args) {
-      String value = String.valueOf(arg);
-      if (value.length() > 1 && value.endsWith(".") && !value.endsWith("..")) {
-        result = result.replace(value + ".", value);
-      }
-    }
-    return result;
-  }
-
   private static String requestLanguage() {
     try {
       return NeoLanguage.requestCode();
@@ -863,7 +847,7 @@ public final class ClassicMessageRemap {
           return null;
         }
         if (i == argIndexes.length) {
-          at = lastOfClosingPunctuationRun(normalized, literal, at);
+          at = RemapPunctuation.lastOfClosingPunctuationRun(normalized, literal, at);
         }
         groups[i - 1] = new int[] { cursor, at };
         cursor = at + literal.length();
@@ -873,25 +857,6 @@ public final class ClassicMessageRemap {
             : latestStart(normalized, first, start, groups);
       }
       return new Match(start, cursor, groups);
-    }
-
-    /**
-     * A template that closes with a single punctuation mark after its last placeholder ({@code
-     * "Error: %2."}) matches that mark at the FIRST one after the argument, which cuts a provider
-     * text that itself ends in the same mark ({@code "Timeout.."}: argument {@code Timeout}, one
-     * period left over). When the mark repeats right away the closing one is the LAST of the run,
-     * so the argument keeps the provider's own (ETP-6500). Any other closing fragment is returned
-     * as found.
-     */
-    private static int lastOfClosingPunctuationRun(String normalized, String literal, int at) {
-      if (literal.length() != 1 || Character.isLetterOrDigit(literal.charAt(0))) {
-        return at;
-      }
-      int result = at;
-      while (result + 1 < normalized.length() && normalized.charAt(result + 1) == literal.charAt(0)) {
-        result++;
-      }
-      return result;
     }
 
     /**
@@ -959,7 +924,7 @@ public final class ClassicMessageRemap {
       if (go == null) {
         return null;
       }
-      go = collapseDoubledPeriod(go, args);
+      go = RemapPunctuation.collapseDoubledPeriod(go, args);
       int start = match.start;
       int end = match.end;
       boolean spaceBefore = normalized.isSpace(start - 1);

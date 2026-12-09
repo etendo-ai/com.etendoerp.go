@@ -97,6 +97,7 @@ import com.etendoerp.psd2.bank.integration.utils.SaltEdgeAccountLinkHelper;
  * latest connection's last success and last failure.
  *
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionHandler
+ * @covers com.etendoerp.go.schemaforge.BankSyncStatusSupport
  */
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class FinancialAccountBankConnectionHandlerRoutingTest {

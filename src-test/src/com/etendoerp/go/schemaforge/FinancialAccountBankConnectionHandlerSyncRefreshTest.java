@@ -72,6 +72,7 @@ import com.etendoerp.psd2.bank.integration.utils.ConnectionRefresher.Outcome;
  *
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionHandler
  * @covers com.etendoerp.go.schemaforge.BankSyncResultStore
+ * @covers com.etendoerp.go.schemaforge.BankSyncAnswerComposer
  */
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class FinancialAccountBankConnectionHandlerSyncRefreshTest {

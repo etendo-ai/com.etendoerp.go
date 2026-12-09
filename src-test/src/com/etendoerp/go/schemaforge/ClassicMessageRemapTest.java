@@ -63,6 +63,7 @@ import com.etendoerp.go.usage.IsolatedDalRead;
  * with a mocked Hibernate session (one load, the 30 s backoff, an aborted transaction).
  *
  * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
+ * @covers com.etendoerp.go.schemaforge.RemapPunctuation
  */
 public class ClassicMessageRemapTest {
 
@@ -1037,20 +1038,20 @@ public class ClassicMessageRemapTest {
   /** collapseDoubledPeriod: only right after an argument that ends in exactly one period. */
   @Test
   public void collapseDoubledPeriodActsOnlyRightAfterAnArgumentEndingInAPeriod() {
-    assertEquals("failed: later.", ClassicMessageRemap.collapseDoubledPeriod("failed: later..",
+    assertEquals("failed: later.", RemapPunctuation.collapseDoubledPeriod("failed: later..",
         new Object[] {"later."}));
     // only the occurrence that follows the argument; other doubled periods are not touched
-    assertEquals("a later. and other..", ClassicMessageRemap.collapseDoubledPeriod(
+    assertEquals("a later. and other..", RemapPunctuation.collapseDoubledPeriod(
         "a later.. and other..", new Object[] {"later."}));
     // an argument that ends in an ellipsis keeps it
-    assertEquals("wait...", ClassicMessageRemap.collapseDoubledPeriod("wait...",
+    assertEquals("wait...", RemapPunctuation.collapseDoubledPeriod("wait...",
         new Object[] {"wait.."}));
     // an argument without a final period, or a lone period, changes nothing
-    assertEquals("failed: later..", ClassicMessageRemap.collapseDoubledPeriod("failed: later..",
+    assertEquals("failed: later..", RemapPunctuation.collapseDoubledPeriod("failed: later..",
         new Object[] {"later"}));
-    assertEquals("a..", ClassicMessageRemap.collapseDoubledPeriod("a..", new Object[] {"."}));
-    assertEquals("one. Two.", ClassicMessageRemap.collapseDoubledPeriod("one. Two.",
+    assertEquals("a..", RemapPunctuation.collapseDoubledPeriod("a..", new Object[] {"."}));
+    assertEquals("one. Two.", RemapPunctuation.collapseDoubledPeriod("one. Two.",
         new Object[] {"one."}));
-    assertEquals("x", ClassicMessageRemap.collapseDoubledPeriod("x", new Object[0]));
+    assertEquals("x", RemapPunctuation.collapseDoubledPeriod("x", new Object[0]));
   }
 }
