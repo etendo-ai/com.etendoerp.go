@@ -603,6 +603,29 @@ public class Fiscal390SubmissionSupportTest {
     assertEquals(Outcome.NOT_VALIDATED, rows.get(0).outcome());
   }
 
+  /**
+   * ETP-5716 live QA: "Validar sin presentar" answered with the validator's own outage (EV0, its
+   * database connection unavailable). Not a rejection of the file: NOT_VALIDATED, no AEAT
+   * incident, the attempt row says not_validated.
+   */
+  @Test
+  public void testTestModeWithTheValidatorDownIsNotValidated() throws Exception {
+    AEAT303SubmissionResult r = new AEAT303SubmissionResult();
+    r.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    r.setTestMode(true);
+    r.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF");
+    when(service.submitValidation("390", FILE, "2026", "0A", "ES")).thenReturn(r);
+    StringWriter out = new StringWriter();
+
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
+
+    assertEquals(FiscalAeatSubmissionSupport.ERR_NOT_VALIDATED, json.getString("errorCode"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(1, VALIDATION_ENDPOINT);
+    assertEquals(Outcome.NOT_VALIDATED, rows.get(0).outcome());
+  }
+
   private static final String MODEL_NOT_LOADED_ERROR =
       "EV0 - Error al cargar el modelo: No existe información del modelo: 390, 2026.";
   private static final String OTHER_VALIDATOR_ERROR = "PAR016 - Error en el parametro PERIODO.";
@@ -1100,18 +1123,24 @@ public class Fiscal390SubmissionSupportTest {
         "aeat390goval", "390", Fiscal390SubmissionSupport.legacyValidationFileName(2026, "0A"));
   }
 
+  private static Attachment namedAttachment(String name) {
+    Attachment attachment = mock(Attachment.class);
+    when(attachment.getName()).thenReturn(name);
+    return attachment;
+  }
+
   /**
    * Only the attachments of THIS declaration named like the validation PDF — its current name or
-   * the legacy one — are looked up and removed; then the new PDF is attached under the new name.
+   * the legacy one — are looked up. The new PDF is attached under the new name; the legacy one is
+   * removed only after it is stored.
    */
   @Test
   public void testReplaceAttachedPdfRemovesOnlyTheSupersededDocument() throws Exception {
     assertEquals(VALIDATION_PDF, Fiscal390SubmissionSupport.validationFileName(2026, "0A"));
     assertEquals(LEGACY_VALIDATION_PDF,
         Fiscal390SubmissionSupport.legacyValidationFileName(2026, "0A"));
-    Attachment current = mock(Attachment.class);
-    Attachment legacy = mock(Attachment.class);
-    OBCriteria<Attachment> criteria = attachmentsCriteria(List.of(current, legacy));
+    Attachment legacy = namedAttachment(LEGACY_VALIDATION_PDF);
+    OBCriteria<Attachment> criteria = attachmentsCriteria(List.of(legacy));
 
     replaceValidationPdf();
 
@@ -1125,16 +1154,56 @@ public class Fiscal390SubmissionSupportTest {
         "name in (" + LEGACY_VALIDATION_PDF + ", " + VALIDATION_PDF + ")"), where);
     verify(criteria).setFilterOnReadableOrganization(false);
 
-    // The new PDF is stored FIRST; the superseded ones are removed only afterwards.
+    // The new PDF is stored FIRST; the superseded one is removed only afterwards.
     InOrder order = inOrder(attachManager);
     ArgumentCaptor<File> file = ArgumentCaptor.forClass(File.class);
     order.verify(attachManager).upload(any(), eq("TAB1"), eq(DECL_ID), eq("org1"),
         file.capture());
-    order.verify(attachManager).delete(current);
     order.verify(attachManager).delete(legacy);
     assertEquals(VALIDATION_PDF, file.getValue().getName());
-    verify(attachManager, times(2)).delete(any());
+    verify(attachManager, times(1)).delete(any());
     verify(obDal, never()).commitAndClose();
+  }
+
+  /**
+   * Repro (ETP-5716 live QA): a second accepted validation. The upload of the classic attachment
+   * manager OVERWRITES IN PLACE an attachment of the record with the same file name, so the
+   * previous {@code VALIDACION-390-2026-0A.pdf} row IS the row that now holds the new content —
+   * deleting it afterwards left the declaration with no PDF at all. It must never be deleted.
+   */
+  @Test
+  public void testReplaceAttachedPdfNeverDeletesTheSameNameRowTheUploadOverwrites()
+      throws Exception {
+    Attachment current = namedAttachment(VALIDATION_PDF);
+    attachmentsCriteria(List.of(current));
+
+    replaceValidationPdf();
+
+    verify(attachManager).upload(any(), eq("TAB1"), eq(DECL_ID), eq("org1"), any());
+    verify(attachManager, never()).delete(current);
+  }
+
+  /**
+   * Duplicates of the current name (left by an older version): one is kept — the upload
+   * overwrites it — and the others are removed BEFORE the upload, so the manager cannot pick a
+   * row that is then deleted. Exactly one PDF of that name remains, with the newest content.
+   */
+  @Test
+  public void testReplaceAttachedPdfCollapsesSameNameDuplicatesBeforeTheUpload()
+      throws Exception {
+    Attachment kept = namedAttachment(VALIDATION_PDF);
+    Attachment duplicate = namedAttachment(VALIDATION_PDF);
+    Attachment legacy = namedAttachment(LEGACY_VALIDATION_PDF);
+    attachmentsCriteria(List.of(kept, duplicate, legacy));
+
+    replaceValidationPdf();
+
+    InOrder order = inOrder(attachManager);
+    order.verify(attachManager).delete(duplicate);
+    order.verify(attachManager).upload(any(), eq("TAB1"), eq(DECL_ID), eq("org1"), any());
+    order.verify(attachManager).delete(legacy);
+    verify(attachManager, never()).delete(kept);
+    verify(attachManager, times(2)).delete(any());
   }
 
   /** The previous PDF cannot be removed (or looked up): the new one is attached all the same. */

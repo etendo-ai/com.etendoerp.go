@@ -155,7 +155,8 @@ final class FiscalAeatSubmissionSupport {
     final boolean unavailable;
     /**
      * No verdict was obtained — the validator did not answer, or answered without accepting or
-     * rejecting the file ("model not available", EV0). The presentation may still go ahead
+     * rejecting the file (its own service failure, EV0:
+     * {@link FiscalAeatValidationOutcome#isValidatorServiceFailure}). The presentation may still go ahead
      * ({@link #PRESENT_WHEN_VALIDATOR_UNANSWERED}); its answer then says the file was not
      * validated first ({@link #withPreValidation}).
      */
@@ -294,20 +295,20 @@ final class FiscalAeatSubmissionSupport {
 
   /**
    * {@code errorCode} of a "Validar sin presentar" whose answer is no verdict about the file: the
-   * validator has not loaded the model/exercise yet
-   * ({@link FiscalAeatValidationOutcome#isModelNotAvailable}).
+   * validator failed on its side — the model/exercise is not loaded yet, or one of its own
+   * resources is down ({@link FiscalAeatValidationOutcome#isValidatorServiceFailure}).
    */
   static final String ERR_NOT_VALIDATED = "NOT_VALIDATED";
 
   /**
-   * True when a TEST-mode answer (ServValiDos) is the validator saying it cannot validate this
-   * model/exercise yet. Such an answer is not a rejection of the file: the caller answers
+   * True when a TEST-mode answer (ServValiDos) is the validator failing on its side (model not
+   * loaded yet, its own service down) instead of judging the file. Such an answer is not a rejection of the file: the caller answers
    * {@link #notValidatedJson} and stores no AEAT incident (like a validator that did not answer).
    * A production answer is never matched: there it is the filing service speaking.
    */
   static boolean isNotValidatedTestAnswer(boolean testMode, AEAT303SubmissionResult result) {
     return testMode && result != null && !result.isSuccessful()
-        && FiscalAeatValidationOutcome.isModelNotAvailable(result.getErrors());
+        && FiscalAeatValidationOutcome.isValidatorServiceFailure(result.getErrors());
   }
 
   /**
@@ -317,8 +318,8 @@ final class FiscalAeatSubmissionSupport {
    */
   static JSONObject notValidatedJson(AEAT303SubmissionResult result) throws Exception {
     JSONObject o = failureJson(true, ERR_NOT_VALIDATED,
-        "The AEAT could not validate the file: its validation service has no information about"
-            + " this model and exercise yet.");
+        "The AEAT could not validate the file: its validation service failed or does not"
+            + " support this model and exercise yet.");
     o.put(ERRORS_KEY, new JSONArray(result.getErrors()));
     return o;
   }
@@ -409,20 +410,30 @@ final class FiscalAeatSubmissionSupport {
   }
 
   /**
-   * Same as {@link #attachPdf}, but the declaration keeps ONE attachment of that name: every
-   * attachment of the declaration called exactly {@code fileName} (or one of
-   * {@code supersededNames}, earlier names of the same document) is removed once the new one is
-   * stored — a failed upload leaves the previous one in place. For a
-   * document each new AEAT answer supersedes (the validation draft of a generated file). Only
-   * that name is touched — never another attachment of the declaration. Best-effort and without
-   * commit, like {@link #attachPdf}.
+   * Same as {@link #attachPdf}, but the declaration keeps ONE attachment of that name, with the
+   * newest content: every other attachment of the declaration called exactly {@code fileName}
+   * (or one of {@code supersededNames}, earlier names of the same document) is removed. For a
+   * document each new AEAT answer supersedes (the validation draft of a generated file, a
+   * justificante). Only those names are touched — never another attachment of the declaration.
+   * Best-effort and without commit, like {@link #attachPdf}.
+   *
+   * <p>The classic {@code AttachImplementationManager.upload} does not add a second attachment
+   * when the record already has one with the same file name: it OVERWRITES THAT ROW IN PLACE.
+   * So the row of the current name is the one that receives the new content, and it must never
+   * be deleted (ETP-5716: deleting it after the upload left the declaration with no PDF at all).
+   * Hence:
+   * <ol>
+   *   <li>one row of the current name is kept — the upload overwrites it;</li>
+   *   <li>its duplicates (same name, left by an older version) are removed BEFORE the upload, so
+   *       the manager cannot pick one of them as the row to overwrite;</li>
+   *   <li>the rows of a superseded name are removed only AFTER the new PDF is stored: a failed
+   *       upload leaves the previous PDF in place.</li>
+   * </ol>
    */
   static void replaceAttachedPdf(FiscalDecl decl, Organization org, String fileName,
       byte[] pdfContent, String tempPrefix, String modelLabel, String... supersededNames) {
     List<String> names = new ArrayList<>(Arrays.asList(supersededNames));
     names.add(fileName);
-    // The previous ones are read BEFORE the upload (so the new file is not among them) and
-    // removed only AFTER it is stored: a failed upload leaves the previous PDF in place.
     List<Attachment> previous = new ArrayList<>();
     try {
       String tableId = NeoAttachmentsHelper.resolveTableId(FiscalDecl.TABLE_NAME);
@@ -436,16 +447,31 @@ final class FiscalAeatSubmissionSupport {
       AbstractFiscalHandler.log.error("Could not read the previous " + fileName
           + " attachments of declaration " + decl.getId(), e);
     }
+    List<Attachment> superseded = new ArrayList<>();
+    boolean keptOne = false;
+    for (Attachment old : previous) {
+      if (!fileName.equals(old.getName())) {
+        superseded.add(old);
+      } else if (keptOne) {
+        deleteAttachmentQuietly(old, fileName, decl);
+      } else {
+        keptOne = true;
+      }
+    }
     if (!attachPdf(decl, org, fileName, pdfContent, tempPrefix, modelLabel)) {
       return;
     }
-    for (Attachment old : previous) {
-      try {
-        NeoAttachmentsHelper.getAttachManager().delete(old);
-      } catch (Exception e) {
-        AbstractFiscalHandler.log.error("Could not remove the previous " + fileName
-            + " attachment of declaration " + decl.getId(), e);
-      }
+    for (Attachment old : superseded) {
+      deleteAttachmentQuietly(old, fileName, decl);
+    }
+  }
+
+  private static void deleteAttachmentQuietly(Attachment old, String fileName, FiscalDecl decl) {
+    try {
+      NeoAttachmentsHelper.getAttachManager().delete(old);
+    } catch (Exception e) {
+      AbstractFiscalHandler.log.error("Could not remove a previous " + fileName
+          + " attachment of declaration " + decl.getId(), e);
     }
   }
 

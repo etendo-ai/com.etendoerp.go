@@ -317,34 +317,44 @@ the one `submit` uses in test mode; no certificate) and returned **whatever the 
 | `connection_failure` | an `IOException` reaching the validator (timeout, refused, unknown host) | untouched |
 | `not_validated` | any other failure (e.g. an answer that is not the validator's JSON, or one that is neither accepted nor carries an error) | untouched |
 
-**"Model not available" is not a rejection (ETP-5716).** While the AEAT has not loaded an exercise
-into ServValiDos, the validator answers every file of that model/year with
+**A validator service failure is not a rejection (ETP-5716).** The validator (ServValiDos) answers
+`EV0` when it cannot build an answer on its side, e.g. while the AEAT has not loaded an exercise:
 `EV0 - Error al obtener la respuesta de la impresión OSGI... Error al cargar el modelo: No existe
-información del modelo: 390, 2026...` — a statement about the service, not about the file (the same
-file is accepted by the AEAT web form of that exercise). `FiscalAeatValidationOutcome.isModelNotAvailable`
-matches it by code AND text: every error must be code `EV0` (any case) with the text "No existe
-información del modelo" (case-insensitive; accent plain, missing or mis-decoded). Such an answer is
+información del modelo: 390, 2026...`, or when one of its own resources is down (seen live on
+prewww2): `EV0 - Error al obtener la respuesta de la impresión OSGI... Conexión a
+jdbc/Conexion_Oracle no disponible... Error al generar el PDF`. Both are statements about the AEAT
+service, not about the file. `FiscalAeatValidationOutcome.isValidatorServiceFailure` matches them by
+code AND text: every error must be code `EV0` (any case) AND carry at least one AEAT-side failure
+marker — "No existe información del modelo", "impresión OSGI", "jdbc/", "no disponible" (e.g.
+"Conexión … no disponible", "servicio no disponible"), "Error al generar el PDF" or "error
+interno" (case-insensitive; accent plain, missing or mis-decoded). Such an answer is
 `not_validated`: the file is downloaded with the "could not be validated" notice, no AEAT incident
 is stored (the previous ones are kept) and the attempt row records outcome `not_validated` with
-error code `EV0`. Any other error — another `EV0` text, or a real error next to it — keeps the answer
+error code `EV0`. An `EV0` that names none of those causes, a marker under any other code (a
+field/format error such as `PAR016`), or a real error next to a service failure keeps the answer
 `rejected`. The same rule applies to the 303 and 390 submit paths: a **test-mode** submit
 ("Validar sin presentar") with that answer returns 200 `{ status: "ERROR", testMode: true,
 errorCode: "NOT_VALIDATED", errors: [<the AEAT text>] }` and stores no incident; the validation that
 precedes a **real** presentation treats it as "no answer", so the presentation follows
 `PRESENT_WHEN_VALIDATOR_UNANSWERED` (goes ahead). An `EV0` returned by the filing service itself
 (PresBasicaDos) is not matched: it stays an error. The presentation that goes ahead without a verdict —
-"model not available" or no answer at all — answers with `"preValidation": "NOT_VALIDATED"`, on
+a validator service failure or no answer at all — answers with `"preValidation": "NOT_VALIDATED"`, on
 success and on failure alike (`200 SUCCESS` / `200 ERROR` / `502 SUBMISSION_FAILED`); an accepted
 validation, and test mode, leave the field out (`FiscalAeatSubmissionSupport.withPreValidation`,
 shared with `/fiscal303/submit`).
 
 **Validation PDF.** An `accepted` answer carries the validator's draft PDF. It is attached to
 the declaration as `VALIDACION-390-<year>-0A.pdf`, as proof that the file was validated — it is not a filing
-receipt. Each accepted validation replaces the previous `VALIDACION-` attachment (the new one
-is stored first; a failed upload leaves the previous one)
-(`FiscalAeatSubmissionSupport.replaceAttachedPdf`, exact name match — plus the earlier name
-`VALIDACION-justificante-390-<year>-0A.pdf`, so both never coexist; the `TEST-` attachment and
-the real justificante are never touched). Any other outcome, or an accepted answer without PDF,
+receipt. Each accepted validation replaces the previous `VALIDACION-` attachment: exactly one
+remains, with the newest content (`FiscalAeatSubmissionSupport.replaceAttachedPdf`, exact name
+match — plus the earlier name `VALIDACION-justificante-390-<year>-0A.pdf`, so both never coexist;
+the `TEST-` attachment and the real justificante are never touched). The classic
+`AttachImplementationManager.upload` overwrites IN PLACE a row of the record with the same file
+name, so that row is kept and receives the new content (deleting it after the upload is what
+used to leave the declaration with no PDF); extra rows of the same name are removed before the
+upload, rows of the earlier name only after it is stored. A failed upload leaves the previous
+PDF of the earlier name; the in-place overwrite of a same-name row is the classic manager's own
+write, not wrapped in a transaction of this module. Any other outcome, or an accepted answer without PDF,
 attaches nothing and leaves the existing one. Best-effort: a failure is logged and changes
 neither the outcome nor the download.
 
@@ -375,12 +385,12 @@ service's default timeouts are restored for the presentation):
 | no errors (warnings allowed) | the presentation goes ahead, as before |
 | errors (at least one) | **not presented**: `200` with the usual result shape, `status: "ERROR"`, `testMode: false`, `stage: "validation"`, the AEAT `errors`; they replace the declaration's AEAT incidents; nothing else changes (draft) |
 | no answer, or an answer with neither a PDF nor an error | `FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED` (`true`): present anyway. When `false`: `502`, `errorCode: "VALIDATION_UNAVAILABLE"`, `stage: "validation"` |
-| "model not available": only `EV0` errors with the text "No existe información del modelo" | treated as **no answer** (row above), not as a rejection; any other error next to it keeps it a rejection — see "Model not available" is not a rejection |
+| a validator service failure: only `EV0` errors carrying an AEAT-side failure marker ("No existe información del modelo", "jdbc/… no disponible", "Error al generar el PDF"…) | treated as **no answer** (row above), not as a rejection; any other error next to it keeps it a rejection — see "A validator service failure is not a rejection" |
 
 It writes its own attempt row (path `pre_submission_validation`); the presentation that follows
 writes its `direct_submission` row. No PDF is attached for this validation. A presentation that went
 ahead without a verdict answers with `"preValidation": "NOT_VALIDATED"`. `testMode = true` is
-unchanged, except for the "model not available" answer (`200`, `errorCode: "NOT_VALIDATED"`, no
+unchanged, except for a validator service failure (`200`, `errorCode: "NOT_VALIDATED"`, no
 incident stored). Same rules as `/fiscal303/submit` (`aeat-303-submit-endpoint.md`).
 
 Request body (JSON): `{ testMode, idi, presenterNif, presenterName }` — the same shape as
@@ -719,7 +729,8 @@ real. Use a client without the SIF fiscal setup, or keep the presentation steps 
    never two); warnings → amber result step, warning rows in Incidencias; rejected → red result
    step, `AEAT-PAR016` and the uncoded error as blocking rows, Incidencias banner red with
    "Revísalas antes de presentar la declaración.", Generar/Presentar still enabled; not validated
-   / connection failure → amber "No se ha podido validar…", incidents unchanged; connection
+   / connection failure / AEAT validator outage (`EV0 … no disponible`) → amber "No se ha podido
+   validar…", incidents unchanged, attempt row `not_validated`; connection
    failure by timeout returns in about 30 s.
 4. **Attempt log.** After each run:
    `SELECT outcome, environment, aeat_host, error_codes, warning_codes FROM etgo_fiscal_aeat_attempt ORDER BY created DESC LIMIT 1;`
