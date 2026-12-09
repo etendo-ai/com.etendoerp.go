@@ -40,6 +40,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.apache.commons.lang3.StringUtils;
+import org.openbravo.base.model.Property;
+import org.openbravo.model.common.invoice.InvoiceLine;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -319,7 +321,30 @@ final class InvoiceInboxConfirmWork {
           resolvedTax(line));
       ops.put(op(OP_LINE + i, SPEC_INVOICE, "Lines", OP_INVOICE, body));
     }
-    return runOps(ops).get(OP_INVOICE);
+    Map<String, String> created = runOps(ops);
+    JSONArray extraction = InvoiceInboxSourceText.originalLines(row.getExtractedData());
+    if (extraction != null && extraction.length() > 0) {
+      PurchaseInvoiceProductHistory.memoryColumn()
+          .ifPresent(column -> saveOcrMemory(column, created, extraction));
+    }
+    return created.get(OP_INVOICE);
+  }
+
+  private void saveOcrMemory(Property column, Map<String, String> created, JSONArray extraction) {
+    for (int i = 0; i < lines.length(); i++) {
+      String value = InvoiceInboxSourceText.forLine(extraction, lines.optJSONObject(i),
+          column.getFieldLength());
+      if (value == null) {
+        continue;
+      }
+      String lineId = created.get(OP_LINE + i);
+      InvoiceLine invoiceLine = lineId == null ? null
+          : OBDal.getInstance().get(InvoiceLine.class, lineId);
+      if (invoiceLine == null) {
+        throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.COMPLETION_ERROR));
+      }
+      invoiceLine.set(column.getName(), value);
+    }
   }
 
   private JSONObject headerBody() throws JSONException {

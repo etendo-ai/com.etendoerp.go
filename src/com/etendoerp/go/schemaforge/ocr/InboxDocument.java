@@ -140,6 +140,7 @@ public final class InboxDocument {
    * nothing.
    */
   public static final String MATCHED_SUGGESTED = "suggested";
+  public static final String MATCHED_HISTORY = "history";
 
   /** Notice code: the document carries a number already in another inbox document. */
   public static final String N_DUPLICATE_IN_INBOX = "duplicate_in_inbox";

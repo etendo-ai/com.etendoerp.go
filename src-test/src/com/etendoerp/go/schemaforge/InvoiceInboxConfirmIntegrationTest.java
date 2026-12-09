@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -61,6 +62,7 @@ import org.openbravo.test.base.mock.HttpServletRequestMock;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
 import com.etendoerp.go.schemaforge.ocr.InvoiceInboxTotals;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
@@ -234,6 +236,56 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
         Mockito.times(1));
     telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(false, CLIENT_ID),
         Mockito.times(1));
+  }
+
+  @Test
+  public void confirmationStoresPrivateOriginalTextAndHistoryFindsOnlyThatText() throws Exception {
+    OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_sf_entity e"
+        + " SET ocr_memory_column_id = (SELECT c.ad_column_id FROM ad_column c"
+        + " JOIN ad_table t ON t.ad_table_id = c.ad_table_id"
+        + " WHERE lower(t.tablename) = 'c_invoiceline' AND lower(c.columnname) = 'em_etgo_ocrmemory')"
+        + " FROM etgo_sf_spec s WHERE s.etgo_sf_spec_id = e.etgo_sf_spec_id"
+        + " AND s.name = 'purchase-invoice' AND lower(e.name) = 'lines'").executeUpdate();
+    String original = "ÁBONO   " + marker;
+    String reviewed = "Edited description " + marker;
+    String manual = "Manual " + marker;
+    JSONArray lines = new JSONArray()
+        .put(newLine(reviewed, "1", "10.00", null, IVA_21, "21", "D").put("index", 1))
+        .put(newLine(manual, "1", "10.00", null, IVA_21, "21", "D").put("index", 0)
+            .put("manual", true));
+    String id = row("READY", document(newVendor(), lines, "MEMORY"), true);
+    String extraction = new JSONObject().put("line_items", new JSONArray()
+        .put(new JSONObject().put("description", "Removed line"))
+        .put(new JSONObject().put("description", original))).toString();
+    OBDal.getInstance().get( IncomingDocument.class, id).setExtractedData(extraction);
+    OBDal.getInstance().flush();
+
+    NeoResponse response = InvoiceInboxConfirm.confirm(id, null);
+    assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+    String invoiceId = text("SELECT c_invoice_id FROM etgo_incoming_document WHERE"
+        + " etgo_incoming_document_id = :id", id);
+
+    assertEquals(reviewed, text("SELECT description FROM c_invoiceline WHERE c_invoice_id = :id"
+        + " AND em_etgo_ocrmemory IS NOT NULL", invoiceId));
+    assertEquals(original, text("SELECT em_etgo_ocrmemory FROM c_invoiceline WHERE"
+        + " c_invoice_id = :id AND em_etgo_ocrmemory IS NOT NULL", invoiceId));
+    assertEquals(manual, text("SELECT description FROM c_invoiceline WHERE c_invoice_id = :id"
+        + " AND em_etgo_ocrmemory IS NULL", invoiceId));
+    String productId = text("SELECT m_product_id FROM c_invoiceline WHERE c_invoice_id = :id"
+        + " AND em_etgo_ocrmemory IS NOT NULL", invoiceId);
+    String vendorId = text("SELECT c_bpartner_id FROM c_invoice WHERE c_invoice_id = :id", invoiceId);
+    // Completion is stubbed by the integration fixture. Mark it eligible for this history query.
+    OBDal.getInstance().getSession()
+        .createNativeQuery("UPDATE c_invoice SET docstatus = 'CO' WHERE c_invoice_id = :id")
+        .setParameter(ID, invoiceId).executeUpdate();
+
+    List<List<HistoryProduct>> history = PurchaseInvoiceProductHistory.find(vendorId,
+        List.of("abono " + marker, reviewed)).orElseThrow();
+    assertEquals(1, history.get(0).size());
+    assertEquals(productId, history.get(0).get(0).id());
+    assertTrue(history.get(1).isEmpty());
+    assertTrue(PurchaseInvoiceProductHistory.find("0", List.of(original)).orElseThrow()
+        .get(0).isEmpty());
   }
 
   @Test
