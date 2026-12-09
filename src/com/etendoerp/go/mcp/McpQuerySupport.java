@@ -170,7 +170,11 @@ final class McpQuerySupport {
     return null;
   }
 
-  private static Entity dalEntityOf(SFEntity sfEntity) {
+  /**
+   * The DAL entity of an entity's AD tab, or {@code null} for a tab-less entity. ETP-6248: also
+   * what a list served by a customization is judged against when it has no rows.
+   */
+  static Entity dalEntityOf(SFEntity sfEntity) {
     Tab tab = sfEntity == null ? null : sfEntity.getADTab();
     return tab == null || tab.getTable() == null ? null
         : org.openbravo.base.model.ModelProvider.getInstance()
@@ -178,24 +182,11 @@ final class McpQuerySupport {
   }
 
   /**
-   * The filterable field names of an entity as a refusal advertises them (see below), or an empty
-   * list for an entity with no AD tab. ETP-6248: what a list served by a customization is judged
-   * against when it has no rows to read its fields from.
-   *
-   * @param sfEntity the entity
-   * @return the names, possibly empty, never {@code null}
-   */
-  static java.util.List<String> availableFilterNames(SFEntity sfEntity) {
-    Entity dalEntity = dalEntityOf(sfEntity);
-    return dalEntity == null ? java.util.List.of() : availableFilterNames(sfEntity, dalEntity);
-  }
-
-  /**
    * {@link #filterablePropertyNames} as a refusal advertises them to the current role: without
    * accounting data when the role may not see it (ETP-6087), so the {@code available} list does
    * not name the very field the refusal hides.
    */
-  private static java.util.List<String> availableFilterNames(SFEntity sfEntity,
+  static java.util.List<String> availableFilterNames(SFEntity sfEntity,
       Entity dalEntity) {
     java.util.List<String> names = filterablePropertyNames(sfEntity, dalEntity);
     if (names.stream().noneMatch(NeoAccountingAccessPolicy::isAccountingFieldName)

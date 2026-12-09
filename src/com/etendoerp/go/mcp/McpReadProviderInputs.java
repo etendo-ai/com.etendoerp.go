@@ -44,7 +44,7 @@ import java.util.function.BiConsumer;
  */
 final class McpReadProviderInputs extends AbstractMap<String, String> {
 
-  private final Map<String, String> values;
+  private final Map<String, String> handed;
   private final Set<String> read = new HashSet<>();
   private boolean readWhole;
 
@@ -53,7 +53,7 @@ final class McpReadProviderInputs extends AbstractMap<String, String> {
    *               copied, so the caller's map is never written through
    */
   McpReadProviderInputs(Map<String, String> params) {
-    this.values = new HashMap<>(params);
+    this.handed = new HashMap<>(params);
   }
 
   /**
@@ -79,7 +79,7 @@ final class McpReadProviderInputs extends AbstractMap<String, String> {
    * @return whether {@code key} was handed to the customization at all
    */
   boolean carries(String key) {
-    return values.containsKey(key);
+    return handed.containsKey(key);
   }
 
   /**
@@ -87,83 +87,83 @@ final class McpReadProviderInputs extends AbstractMap<String, String> {
    * @return its value, without counting as a read by the customization
    */
   String peek(String key) {
-    return values.get(key);
+    return handed.get(key);
   }
 
   @Override
   public String get(Object key) {
-    record(key);
-    return values.get(key);
+    noteRead(key);
+    return handed.get(key);
   }
 
   @Override
   public String getOrDefault(Object key, String defaultValue) {
-    record(key);
-    return values.getOrDefault(key, defaultValue);
+    noteRead(key);
+    return handed.getOrDefault(key, defaultValue);
   }
 
   @Override
   public boolean containsKey(Object key) {
-    record(key);
-    return values.containsKey(key);
+    noteRead(key);
+    return handed.containsKey(key);
   }
 
   @Override
   public String remove(Object key) {
-    record(key);
-    return values.remove(key);
+    noteRead(key);
+    return handed.remove(key);
   }
 
   @Override
   public String put(String key, String value) {
-    return values.put(key, value);
+    return handed.put(key, value);
   }
 
   @Override
   public int size() {
-    return values.size();
+    return handed.size();
   }
 
   @Override
   public Set<Entry<String, String>> entrySet() {
     readWhole = true;
-    return values.entrySet();
+    return handed.entrySet();
   }
 
   @Override
   public Set<String> keySet() {
     readWhole = true;
-    return values.keySet();
+    return handed.keySet();
   }
 
   @Override
   public java.util.Collection<String> values() {
     readWhole = true;
-    return values.values();
+    return handed.values();
   }
 
   @Override
   public void forEach(BiConsumer<? super String, ? super String> action) {
     readWhole = true;
-    values.forEach(action);
+    handed.forEach(action);
   }
 
   @Override
   public boolean equals(Object other) {
-    return values.equals(other);
+    return handed.equals(other);
   }
 
   @Override
   public int hashCode() {
-    return values.hashCode();
+    return handed.hashCode();
   }
 
   @Override
   public String toString() {
-    return values.toString();
+    return handed.toString();
   }
 
-  private void record(Object key) {
+  private void noteRead(Object key) {
     if (key instanceof String) {
       read.add((String) key);
     }

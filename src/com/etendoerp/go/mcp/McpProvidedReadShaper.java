@@ -82,23 +82,29 @@ final class McpProvidedReadShaper {
       return McpToolRouter.wrapAsTextContent(response.getBody());
     }
     if (offset != null && limit != null) {
-      JSONObject list = wrapped.getJSONObject(KEY_RESPONSE);
-      if (query == null || query.readWhole()) {
-        // The customization saw every param: as before ETP-6248, paged only when it returned more
-        // rows than the page holds.
-        page(list, offset, limit, false, false);
-      } else {
-        boolean filtered = query.applyTo(list);
-        if (!query.pagedByProvider()) {
-          page(list, offset, limit, true, filtered);
-        }
-      }
+      filterAndPage(wrapped.getJSONObject(KEY_RESPONSE), offset, limit, query);
     }
     project(wrapped, args);
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(wrapped);
     // etendo_get (no paging) answers one record as an object, as the generic get does.
     return McpToolRouter.wrapAsTextContent(offset == null && limit == null
         ? McpRecordUrls.unwrapSingleRecord(flat) : flat);
+  }
+
+  /**
+   * Filters, sorts and pages a provided list (ETP-6248). A customization that saw every param is
+   * paged as before ETP-6248: only when it returned more rows than the page holds.
+   */
+  private static void filterAndPage(JSONObject list, int offset, int limit,
+      McpProvidedListQuery query) throws JSONException {
+    if (query == null || query.readWhole()) {
+      page(list, offset, limit, false, false);
+      return;
+    }
+    boolean filtered = query.applyTo(list);
+    if (!query.pagedByProvider()) {
+      page(list, offset, limit, true, filtered);
+    }
   }
 
   /**

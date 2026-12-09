@@ -179,12 +179,27 @@ final class McpHookExecutor {
       return null;
     }
     McpProvidedListQuery query = recordId == null && offset != null && limit != null
-        ? new McpProvidedListQuery(args == null ? null : args.optJSONObject(PARAM_FILTERS),
-            args == null ? null : args.optString(PARAM_ORDER_BY, null), inputs,
-            sfEntity.getName(), () -> McpQuerySupport.availableFilterNames(sfEntity),
-            McpParentScope.forEntity(sfEntity).getParentField())
-        : null;
+        ? listQuery(sfEntity, args, inputs) : null;
     return McpProvidedReadShaper.shape(response, args, offset, limit, query);
+  }
+
+  /**
+   * ETP-6248: the caller's {@code filters} and {@code orderBy} over a list the customization served,
+   * judged against what it read ({@code inputs}) and, on an empty list, the entity's declared fields.
+   */
+  private static McpProvidedListQuery listQuery(SFEntity sfEntity, JSONObject args,
+      McpReadProviderInputs inputs) {
+    JSONObject filters = null;
+    String orderBy = null;
+    if (args != null) {
+      filters = args.optJSONObject(PARAM_FILTERS);
+      orderBy = args.optString(PARAM_ORDER_BY, null);
+    }
+    return new McpProvidedListQuery(filters, orderBy, inputs, sfEntity.getName(), () -> {
+      org.openbravo.base.model.Entity dalEntity = McpQuerySupport.dalEntityOf(sfEntity);
+      return dalEntity == null ? java.util.List.of()
+          : McpQuerySupport.availableFilterNames(sfEntity, dalEntity);
+    }, McpParentScope.forEntity(sfEntity).getParentField());
   }
 
   /**
