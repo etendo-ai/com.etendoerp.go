@@ -1055,51 +1055,73 @@ public class FinancialAccountBankConnectionHandler implements NeoHandler {
     data.put(KEY_REFRESH_OUTCOME, outcome.name());
     data.put(KEY_NEXT_REFRESH_IN_MINUTES, minutes != null ? minutes : JSONObject.NULL);
     String status = result.getStatus();
-    String importedText = imported <= 0 ? ""
-        : NeoHints.text(imported == 1 ? "psd2BankSyncImportedOne" : "psd2BankSyncImportedMany", language,
-            String.valueOf(imported)) + " ";
+    String importedText = importedCountText(imported, language);
     // A WARNING toast must always carry its reason: the module's own warning lines (stale or
     // inactive connection, fetch error, the ETP-5181 fetch-interval warning...) follow the sentence
     // of the answer instead of being dropped, in EVERY branch whose final status is WARNING. The
     // purely success or count lines are not reasons and are removed (moduleWarningLines). The lines
     // are reworded into the request language on the way out by ClassicMessageRemap (group D).
     String moduleReason = moduleWarningLines(messages, finAcc);
+    String warning = BankIntegrationConstants.WARNING;
     if (outcome == Outcome.RECONNECT_REQUIRED) {
-      data.put(ACTION_STATUS, SYNC_STATUS_ERROR);
-      data.put(KEY_CODE, CODE_RECONNECT_REQUIRED);
-      data.put(KEY_MESSAGE, importedText + NeoHints.text("psd2BankSyncReconnectRequired", language));
+      putAnswer(data, SYNC_STATUS_ERROR, CODE_RECONNECT_REQUIRED,
+          importedText + NeoHints.text("psd2BankSyncReconnectRequired", language));
     } else if (BankIntegrationConstants.ERROR.equals(status)) {
-      data.put(ACTION_STATUS, SYNC_STATUS_ERROR);
-      data.put(KEY_MESSAGE, messages.toString().trim());
+      putAnswer(data, SYNC_STATUS_ERROR, null, messages.toString().trim());
     } else if (outcome == Outcome.COOLDOWN) {
-      data.put(ACTION_STATUS, BankIntegrationConstants.WARNING);
-      data.put(KEY_CODE, CODE_REFRESH_COOLDOWN);
-      data.put(KEY_MESSAGE, importedText + (minutes != null
-          ? NeoHints.text("psd2BankSyncCooldown", language, String.valueOf(minutes))
-          : NeoHints.text("psd2BankSyncCooldownUnknown", language)) + moduleReason);
+      putAnswer(data, warning, CODE_REFRESH_COOLDOWN,
+          importedText + cooldownText(minutes, language) + moduleReason);
     } else if (outcome == Outcome.STILL_RUNNING || outcome == Outcome.ALREADY_PROCESSING) {
-      data.put(ACTION_STATUS, BankIntegrationConstants.WARNING);
-      data.put(KEY_CODE, CODE_REFRESH_IN_PROGRESS);
-      data.put(KEY_MESSAGE, importedText + NeoHints.text("psd2BankSyncRefreshInProgress", language)
-          + moduleReason);
+      putAnswer(data, warning, CODE_REFRESH_IN_PROGRESS,
+          importedText + NeoHints.text("psd2BankSyncRefreshInProgress", language) + moduleReason);
     } else if (outcome == Outcome.FAILED) {
-      data.put(ACTION_STATUS, BankIntegrationConstants.WARNING);
-      data.put(KEY_CODE, CODE_REFRESH_FAILED);
-      data.put(KEY_MESSAGE, importedText + NeoHints.text("psd2BankSyncRefreshFailed", language)
-          + moduleReason);
+      putAnswer(data, warning, CODE_REFRESH_FAILED,
+          importedText + NeoHints.text("psd2BankSyncRefreshFailed", language) + moduleReason);
     } else if (imported > 0) {
-      data.put(ACTION_STATUS, wireSyncStatus(status));
-      data.put(KEY_MESSAGE, importedText.trim() + moduleReason);
+      putAnswer(data, wireSyncStatus(status), null, importedText.trim() + moduleReason);
     } else if (result.isNoNewTransactions()) {
       // Nothing new is OK, unless the module warned about something else (the fetch-interval
       // warning): then it is a WARNING that states it.
-      data.put(ACTION_STATUS, moduleReason.isEmpty() ? SYNC_STATUS_OK : BankIntegrationConstants.WARNING);
-      data.put(KEY_CODE, CODE_NO_NEW_TRANSACTIONS);
-      data.put(KEY_MESSAGE, NeoHints.text("psd2BankSyncNoNewTransactions", language) + moduleReason);
+      putAnswer(data, moduleReason.isEmpty() ? SYNC_STATUS_OK : warning, CODE_NO_NEW_TRANSACTIONS,
+          NeoHints.text("psd2BankSyncNoNewTransactions", language) + moduleReason);
     } else {
-      data.put(ACTION_STATUS, wireSyncStatus(status));
-      data.put(KEY_MESSAGE, messages.toString().trim());
+      putAnswer(data, wireSyncStatus(status), null, messages.toString().trim());
     }
+  }
+
+  /**
+   * Puts the {@code status}, the {@code code} (only when there is one) and the {@code message} of
+   * a sync answer.
+   */
+  private static void putAnswer(JSONObject data, String status, String code, String message)
+      throws JSONException {
+    data.put(ACTION_STATUS, status);
+    if (code != null) {
+      data.put(KEY_CODE, code);
+    }
+    data.put(KEY_MESSAGE, message);
+  }
+
+  /**
+   * The "N movements were imported" sentence of a refresh-first answer followed by a space, or
+   * empty when nothing was imported.
+   */
+  private static String importedCountText(int imported, String language) {
+    if (imported <= 0) {
+      return "";
+    }
+    String key = imported == 1 ? "psd2BankSyncImportedOne" : "psd2BankSyncImportedMany";
+    return NeoHints.text(key, language, String.valueOf(imported)) + " ";
+  }
+
+  /**
+   * The cooldown sentence: with the minutes Salt Edge reported when it did, without them
+   * otherwise.
+   */
+  private static String cooldownText(Long minutes, String language) {
+    return minutes != null
+        ? NeoHints.text("psd2BankSyncCooldown", language, String.valueOf(minutes))
+        : NeoHints.text("psd2BankSyncCooldownUnknown", language);
   }
 
   /**
