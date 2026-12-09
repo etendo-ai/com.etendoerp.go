@@ -31,9 +31,11 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 
+import com.etendoerp.go.attributes.ConfigurableAttributeRules;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
@@ -144,6 +146,27 @@ public class AttributeValueHandlerTest {
     assertNull(handler.handle(request("POST", new JSONObject())));
     targets.verify(() -> CustomFieldTargets.refusalIfRecordOutsideWindow(null, null),
         org.mockito.Mockito.times(2));
+  }
+
+  /** Core parses a date leniently (2026-13-45 was stored as 2027-02-14): the request text is refused first. */
+  @Test
+  public void anImpossibleDateOrANonNumericNumberIsRefusedBeforeTheWindowCheck() throws Exception {
+    flagOn();
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(org.mockito.ArgumentMatchers.anyString()))
+          .thenAnswer(invocation -> invocation.getArgument(0));
+
+      NeoResponse date = handler.handle(request("PUT", body(DEFINITION, RECORD).put("dateValue", "2026-13-45")));
+      assertEquals(422, date.getHttpStatus());
+      JSONObject error = date.getBody().getJSONObject("error");
+      assertEquals("invalid_value", error.getString("code"));
+      assertEquals(ConfigurableAttributeRules.MSG_INVALID_DATE, error.getJSONArray("messageKeys").getString(0));
+
+      NeoResponse number = handler.handle(request("POST", body(DEFINITION, RECORD).put("numberValue", "abc")));
+      assertEquals(ConfigurableAttributeRules.MSG_INVALID_NUMBER,
+          number.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    }
+    targets.verifyNoInteractions();
   }
 
   @Test

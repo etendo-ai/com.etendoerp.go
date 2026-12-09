@@ -31,6 +31,7 @@ import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -219,12 +220,12 @@ public final class CustomFieldTargets {
   /**
    * The AD table of an allowed spec's header, the table a definition is derived to.
    *
-   * @throws OBException when the spec is not allowed or has no usable header
+   * @throws MessageKeyedException ({@value #MSG_WINDOW_NOT_ALLOWED}) when the spec is not allowed or has no usable header
    */
   public static Table table(SFSpec spec) {
     SFEntity header = header(spec);
     if (header == null) {
-      throw new OBException("Custom fields are not available for this window");
+      throw MessageKeyedException.withArgs(MSG_WINDOW_NOT_ALLOWED);
     }
     return header.getADTab().getTable();
   }
@@ -239,7 +240,7 @@ public final class CustomFieldTargets {
   public static String windowFilter(SFSpec spec) {
     SFEntity header = header(spec);
     if (header == null) {
-      throw new OBException("Custom fields are not available for this window");
+      throw MessageKeyedException.withArgs(MSG_WINDOW_NOT_ALLOWED);
     }
     return windowFilter(header.getADTab());
   }

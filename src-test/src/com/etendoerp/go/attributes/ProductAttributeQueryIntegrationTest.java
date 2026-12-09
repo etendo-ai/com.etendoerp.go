@@ -25,10 +25,14 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -308,6 +312,49 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         + " order by v.value_number desc, v.record_id asc limit 10");
     assertEquals(expectedIds, page.getIds());
     assertEquals(MATCHING_PRODUCTS, page.getTotalRows());
+  }
+
+  /** A date filter reached the DAL with a LocalDate bind and failed with a ClassCastException (QA BUG-1). */
+  @Test
+  public void neoListPageDateFilterMatchesTheWholeLocalDay() {
+    String defDate = newDefinition("d1", "D", 90);
+    String midnight = newProduct("DATE_MIDNIGHT");
+    String afternoon = newProduct("DATE_AFTERNOON");
+    String nextDay = newProduct("DATE_NEXT");
+    newDateValue(midnight, defDate, LocalDateTime.of(2026, 3, 1, 0, 0));
+    newDateValue(afternoon, defDate, LocalDateTime.of(2026, 3, 1, 15, 30));
+    newDateValue(nextDay, defDate, LocalDateTime.of(2026, 3, 2, 0, 0));
+    OBDal.getInstance().flush();
+
+    NeoListPage equals = dateListPage(Map.of("attrFilterDef", defDate, "attrFilterEq", "2026-03-01"));
+    assertEquals(Set.of(midnight, afternoon), new HashSet<>(equals.getIds()));
+    assertEquals(2, equals.getTotalRows());
+
+    NeoListPage range = dateListPage(Map.of("attrFilterDef", defDate, "attrFilterMin", "2026-03-01",
+        "attrFilterMax", "2026-03-01"));
+    assertEquals(Set.of(midnight, afternoon), new HashSet<>(range.getIds()));
+  }
+
+  private static NeoListPage dateListPage(Map<String, String> filter) {
+    Map<String, String> params = new HashMap<>(filter);
+    params.put("_startRow", "0");
+    params.put("_endRow", "9");
+    params.put("_noCount", "false");
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).queryParams(params).build();
+    return new CustomFieldsListContributor().listPage(context,
+        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+  }
+
+  private void newDateValue(String productId, String definitionId, LocalDateTime at) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue value = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class);
+    value.set("recordId", productId);
+    value.setAttributeDefinition(OBDal.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
+    value.setDateValue(Date.from(at.atZone(ZoneId.systemDefault()).toInstant()));
+    OBDal.getInstance().save(value);
   }
 
   // ---- helpers ----

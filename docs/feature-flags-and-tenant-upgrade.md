@@ -194,7 +194,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `sii-import-dua` | `etendo.go.flags.sii-import-dua` | `ETGO_FLAG_SII_IMPORT_DUA` | absent ⇒ **`false`** (no imports with DUA: turning `etgoImportDua` on, purchase-invoice tax-line writes and `siiDeferredVat` refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
-| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled`, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
@@ -878,15 +878,22 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   same call also refuses parameters the list would ignore (orphans, a combination with `criteria`
   or `_sortBy`; see `product-attributes.md`). The feature's list page and grid are reached through
   the generic `NeoListContributor` hook, not a direct call.
+- `SFWindowAccessMap`: `CustomFieldsFlag.isEnabledFor(accountEmail)`.
 
 **Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
-(ETP-5785), so a write on the spec with the flag off is refused by the preflight first when it
-fails one of its checks: `404 Record not found` for a PUT/DELETE of a row that is not there, `400
-unknown_reference` for an unknown reference, and `422 REFERENCE_NOT_ALLOWED` on a `POST` of a
-definition, because the `table` selector it is checked against is itself behind the gate. A write
-that passes the preflight gets the `403 feature_disabled`. Nothing is persisted either way; the
-answers differ only in the status.
-- `SFWindowAccessMap`: `CustomFieldsFlag.isEnabledFor(accountEmail)`.
+(ETP-5785), so with the flag off a write on the spec is refused by the preflight first when it fails
+one of its checks, and only a write that passes it gets the `403 feature_disabled`:
+- `422 REFERENCE_NOT_ALLOWED` for **any** `POST` or `PUT` that carries a reference checked against a
+  selector the gate itself hides: `spec` (or `table`) of an `attributeDefinition`, and
+  `attributeDefinition` of an `attributeValue` or an `enumOption`. Off, those selectors answer no
+  rows, so the reference "cannot be verified" and the preflight refuses it before the 403;
+- `404 Record not found` for a `PUT`/`DELETE` of a row that is not there;
+- `400 unknown_reference` for a reference to a record that does not exist.
+
+Nothing is persisted on any of these paths, REST single or batch; the answers differ only in the
+status. A client must therefore treat `403 feature_disabled` **and** these preflight refusals as
+"custom fields are not available", and decide availability from `capabilities.customFields`, never
+from the status of a write.
 
 **The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
 `GoFeatureFlags.FLAG_CUSTOM_FIELDS`, with the same shape as `InvoiceInboxFlag`: `isEnabled()` (request

@@ -19,8 +19,10 @@ package com.etendoerp.go.attributes;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -99,30 +101,40 @@ public final class AttributeListHql {
       cond.add("f" + suffix + ".numberValue <= :fmax" + suffix);
       binds.put("fmax" + suffix, filter.getMaxNumber());
     }
-    if (filter.getMinDate() != null) {
-      cond.add("f" + suffix + ".dateValue >= :fdateMin" + suffix);
-      binds.put("fdateMin" + suffix, filter.getMinDate());
+    LocalDate fromDay = filter.getMinDate();
+    LocalDate toDay = filter.getMaxDate();
+    if (definition.isDate() && filter.getEquals() != null) {
+      fromDay = LocalDate.parse(filter.getEquals().trim());
+      toDay = fromDay;
     }
-    if (filter.getMaxDate() != null) {
-      cond.add("f" + suffix + ".dateValue <= :fdateMax" + suffix);
-      binds.put("fdateMax" + suffix, filter.getMaxDate());
+    if (fromDay != null) {
+      cond.add("f" + suffix + ".dateValue >= :fdateFrom" + suffix);
+      binds.put("fdateFrom" + suffix, startOfDay(fromDay));
+    }
+    if (toDay != null) {
+      // Half-open on the next day: a stored value that carries a time still belongs to its day.
+      cond.add("f" + suffix + ".dateValue < :fdateTo" + suffix);
+      binds.put("fdateTo" + suffix, startOfDay(toDay.plusDays(1)));
     }
     if (filter.getPrefix() != null) {
       cond.add("f" + suffix + ".textValue like :fprefix" + suffix + " escape '!'");
       binds.put("fprefix" + suffix, escapeLike(filter.getPrefix()) + "%");
     }
-    if (filter.getEquals() != null) {
-      String valueProperty = definition.isNumber() ? "numberValue"
-          : definition.isDate() ? "dateValue" : "textValue";
+    if (filter.getEquals() != null && !definition.isDate()) {
+      String valueProperty = definition.isNumber() ? "numberValue" : "textValue";
       cond.add("f" + suffix + "." + valueProperty + " = :feq" + suffix);
-      Object value = definition.isNumber() ? new BigDecimal(filter.getEquals().trim())
-          : definition.isDate() ? LocalDate.parse(filter.getEquals()) : filter.getEquals();
+      Object value = definition.isNumber() ? new BigDecimal(filter.getEquals().trim()) : filter.getEquals();
       binds.put("feq" + suffix, value);
     }
     String alias = "f" + suffix;
     return "exists (select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
         + " and " + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:orgs) and "
         + alias + ".attributeDefinition.id = :" + definitionBind + " and " + String.join(" and ", cond) + ")";
+  }
+
+  /** The value column is a {@code java.util.Date}; the writer stores a calendar date as its local midnight. */
+  private static Date startOfDay(LocalDate day) {
+    return Date.from(day.atStartOfDay(ZoneId.systemDefault()).toInstant());
   }
 
   static String escapeLike(String value) {

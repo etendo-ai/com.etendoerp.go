@@ -28,6 +28,7 @@ import org.codehaus.jettison.json.JSONObject;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
+import com.etendoerp.go.attributes.AttributeListRequest;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
@@ -37,6 +38,8 @@ import org.openbravo.base.model.Entity;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtension;
+import com.etendoerp.go.schemaforge.NeoErrorResponses;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
@@ -51,6 +54,9 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
 
   static final String SPEC_PARAM = "attrSpec";
   static final String TARGETS_PARAM = "attributeTargets";
+  /** Retired by {@link #SPEC_PARAM} (a field belongs to a window, not a table); refused, never ignored. */
+  static final String RETIRED_TABLE_PARAM = "attrTable";
+  static final String MSG_RETIRED_PARAMETER = "ETGO_CustomFieldsRetiredParameter";
   /** API name of the definition's window ({@code ETGO_SF_Spec_ID}). */
   static final String SPEC_FIELD = "spec";
 
@@ -70,6 +76,10 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     }
     if (context == null) {
       return null;
+    }
+    if (context.getQueryParams() != null && context.getQueryParams().containsKey(RETIRED_TABLE_PARAM)) {
+      return NeoErrorResponses.toResponse(400, AttributeListRequest.CODE_ORPHAN_PARAMETER,
+          NeoMessageText.text(MSG_RETIRED_PARAMETER), List.of(MSG_RETIRED_PARAMETER));
     }
     String attrSpec = context.getQueryParams() == null ? null : context.getQueryParams().get(SPEC_PARAM);
     if (StringUtils.isNotBlank(attrSpec) && !CustomFieldTargets.isAllowed(attrSpec)) {
@@ -136,7 +146,8 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
   }
 
   /**
-   * Restricts the definition list to the active definitions of the window {@code ?attrSpec=<spec name>}. While the
+   * Restricts the definition list to the definitions of the window, active and inactive (the settings page
+   * reactivates them; the grid and the filter keep only active ones), {@code ?attrSpec=<spec name>}. While the
    * {@code custom-fields} flag is off it matches no row ({@link CustomFieldsFlag#readPredicatesIfDisabled}),
    * which closes the {@code ?_distinct=} fetch the pre-hook does not reach.
    *
@@ -160,6 +171,6 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
       throw new IllegalArgumentException(SPEC_PARAM + " is not a window that accepts custom fields");
     }
     String specIdLiteral = spec.getId().replace("'", "''");
-    return List.of("e.active = true and e." + ETGOAttrDef.PROPERTY_SPEC + ".id = '" + specIdLiteral + "'");
+    return List.of("e." + ETGOAttrDef.PROPERTY_SPEC + ".id = '" + specIdLiteral + "'");
   }
 }

@@ -21,11 +21,15 @@ import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.attributes.ConfigurableAttributeRules;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoErrorClassifier;
+import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
@@ -42,7 +46,9 @@ public class AttributeValueHandler implements NeoHandler {
 
   /**
    * Off: 403 {@code feature_disabled}. On: a create or update naming a record outside the definition's window
-   * answers 422 {@code custom_field_record_outside_window} ({@link CustomFieldTargets#refusalIfRecordOutsideWindow}).
+   * answers 422 {@code custom_field_record_outside_window} ({@link CustomFieldTargets#refusalIfRecordOutsideWindow}),
+   * and a {@code numberValue} that is not a number or a {@code dateValue} that is not a real {@code yyyy-MM-dd}
+   * answers 422 {@code invalid_value} ({@link ConfigurableAttributeRules#checkValueInput}).
    */
   @Override
   public NeoResponse handle(NeoContext context) {
@@ -52,8 +58,20 @@ public class AttributeValueHandler implements NeoHandler {
       return disabled;
     }
     JSONObject body = context.getRequestBody();
+    // Before core converts the text: its lenient date parse would store an impossible date rolled over.
+    String invalid = ConfigurableAttributeRules.checkValueInput(present(body, "numberValue"),
+        present(body, "dateValue"));
+    if (invalid != null) {
+      return NeoErrorResponses.toResponse(422, NeoErrorClassifier.CODE_INVALID_VALUE, NeoMessageText.text(invalid),
+          List.of(invalid));
+    }
     return CustomFieldTargets.refusalIfRecordOutsideWindow(idOf(body.opt("attributeDefinition")),
         idOf(body.opt("recordId")));
+  }
+
+  private static Object present(JSONObject body, String key) {
+    Object value = body.opt(key);
+    return JSONObject.NULL.equals(value) ? null : value;
   }
 
   private static String idOf(Object value) {

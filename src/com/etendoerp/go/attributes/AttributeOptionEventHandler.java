@@ -21,7 +21,6 @@ import javax.enterprise.event.Observes;
 
 import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
-import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.client.kernel.event.EntityDeleteEvent;
@@ -32,6 +31,7 @@ import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 
@@ -69,24 +69,23 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
       return;
     }
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
-    stampAuditIdentity(event, option, update);
     ETGOAttrDef definition = (ETGOAttrDef) event.getCurrentState(
         option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_ATTRIBUTEDEFINITION));
     if (definition == null || !ConfigurableAttributeRules.TYPE_ENUM.equals(definition.getDataType())) {
-      throw new OBException("Enum options require an enum attribute definition");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_OPTION_NEEDS_LIST);
     }
     if (!definition.getClient().getId().equals(option.getClient().getId())
         || !Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(definition.getClient().getId())) {
-      throw new OBException("The enum option and definition must belong to the same readable client");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
     }
     if (option.getOrganization() == null
         || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations()).contains(option.getOrganization().getId())) {
-      throw new OBException("The enum option is outside the readable organizations");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
     }
     String key = (String) event.getCurrentState(option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_VALUE));
     String label = (String) event.getCurrentState(option.getEntity().getProperty(ETGOAttrDefOption.PROPERTY_NAME));
     if (key == null || key.isBlank() || label == null || label.isBlank()) {
-      throw new OBException("Enum option key and label are required");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_OPTION_KEY_REQUIRED);
     }
     if (update) {
       EntityUpdateEvent updateEvent = (EntityUpdateEvent) event;
@@ -103,24 +102,6 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     }
   }
 
-  /** Audit identity comes from the authenticated DAL context, never from the request payload. */
-  private static void stampAuditIdentity(EntityPersistenceEvent event, ETGOAttrDefOption option,
-      boolean update) {
-    OBContext context = OBContext.getOBContext();
-    if (context == null || context.getUser() == null) {
-      throw new OBException("Enum options require an authenticated user context");
-    }
-    Entity entity = option.getEntity();
-    event.setCurrentState(entity.getProperty(ETGOAttrDefOption.PROPERTY_UPDATEDBY), context.getUser());
-    if (!update) {
-      event.setCurrentState(entity.getProperty(ETGOAttrDefOption.PROPERTY_CREATEDBY), context.getUser());
-    }
-    if (!update) {
-      option.setCreatedBy(context.getUser());
-    }
-    option.setUpdatedBy(context.getUser());
-  }
-
   private static void rejectIfUsed(ETGOAttrDef definition, String key) {
     if (definition == null || key == null) {
       return;
@@ -133,7 +114,7 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
     used.setParameter("client", definition.getClient().getId());
     used.setHibernateFlushMode(FlushMode.MANUAL);
     if (used.uniqueResult() > 0) {
-      throw new OBException("An enum option cannot be changed or removed while records use it");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_OPTION_IN_USE);
     }
   }
 }

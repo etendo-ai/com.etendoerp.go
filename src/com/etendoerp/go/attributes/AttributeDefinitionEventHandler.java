@@ -37,6 +37,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
@@ -118,7 +119,7 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     Property tableProp = entity.getProperty(ETGOAttrDef.PROPERTY_TABLE);
     SFSpec spec = (SFSpec) event.getCurrentState(specProp);
     if (!CustomFieldTargets.isAllowed(spec)) {
-      throw new OBException("Custom fields are not available for this window");
+      throw MessageKeyedException.withArgs(CustomFieldTargets.MSG_WINDOW_NOT_ALLOWED);
     }
     // The table is derived from the window, never taken from the request.
     Table table = CustomFieldTargets.table(spec);
@@ -133,7 +134,7 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
       Object previousSpec = u.getPreviousState(specProp);
       boolean specChanged = previousSpec != null && !spec.getId().equals(((SFSpec) previousSpec).getId());
       if ((typeChanged || specChanged) && hasValues(event.getTargetInstance().getId().toString())) {
-        throw new OBException("The type and window of an attribute definition cannot change once it has values");
+        throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_TYPE_LOCKED);
       }
     }
   }
@@ -146,9 +147,9 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     return q.uniqueResult() > 0;
   }
 
-  private static void fail(String message) {
-    if (message != null) {
-      throw new OBException(message);
+  private static void fail(String messageKey) {
+    if (messageKey != null) {
+      throw MessageKeyedException.withArgs(messageKey);
     }
   }
 }

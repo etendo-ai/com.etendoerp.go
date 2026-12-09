@@ -24,15 +24,20 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.math.BigDecimal;
+import java.util.Date;
 
 import org.junit.Test;
 
 /**
- * The pure rules of configurable attributes (ETP-5977): supported types and typed-value validation.
+ * The pure rules of configurable attributes (ETP-5977): supported types, typed-value validation and the strict
+ * check of the request text of a date or a number. Each refusal is a {@code neo_hints} message key.
  *
  * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
  */
 public class ConfigurableAttributeRulesTest {
+
+  private static final String MISMATCH = ConfigurableAttributeRules.MSG_VALUE_TYPE_MISMATCH;
+  private static final String EMPTY = ConfigurableAttributeRules.MSG_VALUE_EMPTY;
 
   @Test
   public void textNumberDateAndEnumAreTheSupportedTypes() {
@@ -53,41 +58,75 @@ public class ConfigurableAttributeRulesTest {
   @Test
   public void aTextDefinitionNeedsExactlyATextValue() {
     assertNull(ConfigurableAttributeRules.checkValueColumns("T", "red", null));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("T", null, BigDecimal.ONE).contains("text value"));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("T", null, null).contains("text value"));
+    assertEquals(MISMATCH, ConfigurableAttributeRules.checkValueColumns("T", null, BigDecimal.ONE));
   }
 
   @Test
   public void aNumberDefinitionNeedsExactlyANumberValue() {
     assertNull(ConfigurableAttributeRules.checkValueColumns("N", null, new BigDecimal("12.5")));
     assertNull(ConfigurableAttributeRules.checkValueColumns("N", null, BigDecimal.ZERO));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("N", "x", null).contains("number value"));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("N", null, null).contains("number value"));
+    assertEquals(MISMATCH, ConfigurableAttributeRules.checkValueColumns("N", "x", null));
   }
 
   @Test
   public void aDateDefinitionNeedsExactlyADateValue() {
-    assertNull(ConfigurableAttributeRules.checkValueColumns("D", null, null, new java.util.Date()));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("D", null, null, null).contains("date value"));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("D", "x", null, null).contains("date value"));
+    assertNull(ConfigurableAttributeRules.checkValueColumns("D", null, null, new Date()));
+    assertEquals(MISMATCH, ConfigurableAttributeRules.checkValueColumns("D", "x", null, null));
   }
 
   @Test
   public void anEnumDefinitionNeedsATextValue() {
     assertNull(ConfigurableAttributeRules.checkValueColumns("L", "OPT", null));
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("L", null, BigDecimal.ONE).contains("text value"));
+    assertEquals(MISMATCH, ConfigurableAttributeRules.checkValueColumns("L", null, BigDecimal.ONE));
+  }
+
+  /** Clearing a value by sending nothing, an empty or a blank text is refused: the value row is deleted instead. */
+  @Test
+  public void anEmptyValueIsRefusedWhateverTheType() {
+    for (String type : new String[] { "T", "N", "D", "L" }) {
+      assertEquals(type, EMPTY, ConfigurableAttributeRules.checkValueColumns(type, null, null, null));
+    }
+    assertEquals(EMPTY, ConfigurableAttributeRules.checkValueColumns("T", "", null));
+    assertEquals(EMPTY, ConfigurableAttributeRules.checkValueColumns("T", "   ", null));
   }
 
   @Test
   public void bothValueColumnsSetIsRefusedWhateverTheType() {
-    assertEquals("Only one typed value column may be set",
+    assertEquals(ConfigurableAttributeRules.MSG_ONE_VALUE_COLUMN,
         ConfigurableAttributeRules.checkValueColumns("T", "x", BigDecimal.ONE));
-    assertEquals("Only one typed value column may be set",
+    assertEquals(ConfigurableAttributeRules.MSG_ONE_VALUE_COLUMN,
         ConfigurableAttributeRules.checkValueColumns("N", "x", BigDecimal.ONE));
   }
 
   @Test
   public void aValueForAReservedTypeIsRefusedAsAnUnsupportedType() {
-    assertTrue(ConfigurableAttributeRules.checkValueColumns("R", "x", null).contains("not supported"));
+    assertEquals(ConfigurableAttributeRules.MSG_UNSUPPORTED_TYPE,
+        ConfigurableAttributeRules.checkValueColumns("R", "x", null));
+    assertEquals(ConfigurableAttributeRules.MSG_UNSUPPORTED_TYPE, ConfigurableAttributeRules.checkDefinitionType("R"));
+  }
+
+  /** Core parses dates leniently (2026-13-45 became 2027-02-14): the request text is checked strictly first. */
+  @Test
+  public void anImpossibleOrMalformedDateIsRefusedBeforeCoreRollsItOver() {
+    for (String bad : new String[] { "2026-13-45", "2026-02-30", "not-a-date", "", "01/03/2026", "2026-3-1" }) {
+      assertEquals(bad, ConfigurableAttributeRules.MSG_INVALID_DATE,
+          ConfigurableAttributeRules.checkValueInput(null, bad));
+    }
+    assertEquals(ConfigurableAttributeRules.MSG_INVALID_DATE, ConfigurableAttributeRules.checkValueInput(null, 20260301));
+    assertNull(ConfigurableAttributeRules.checkValueInput(null, "2026-03-01"));
+    assertNull(ConfigurableAttributeRules.checkValueInput(null, "2024-02-29"));
+    assertNull(ConfigurableAttributeRules.checkValueInput(null, "2026-03-01T01:00:00Z"));
+    assertNull(ConfigurableAttributeRules.checkValueInput(null, null));
+  }
+
+  @Test
+  public void aNumberThatIsNotANumberIsRefused() {
+    for (Object bad : new Object[] { "abc", "", "1,5", Boolean.TRUE }) {
+      assertEquals(String.valueOf(bad), ConfigurableAttributeRules.MSG_INVALID_NUMBER,
+          ConfigurableAttributeRules.checkValueInput(bad, null));
+    }
+    assertNull(ConfigurableAttributeRules.checkValueInput("42", null));
+    assertNull(ConfigurableAttributeRules.checkValueInput(-0.000123456789, null));
+    assertNull(ConfigurableAttributeRules.checkValueInput(7, null));
   }
 }

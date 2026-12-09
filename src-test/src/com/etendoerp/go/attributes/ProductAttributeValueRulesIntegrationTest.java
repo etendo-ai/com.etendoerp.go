@@ -38,6 +38,7 @@ import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 import org.openbravo.base.weld.test.WeldBaseTest;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
@@ -173,21 +174,21 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   public void aNumberInATextDefinitionIsRejected() {
     String product = newProduct("P5", catWine);
     commit();
-    assertRejected("needs a text value", () -> newValue(product, defText, null, BigDecimal.ONE));
+    assertRejected(ConfigurableAttributeRules.MSG_VALUE_TYPE_MISMATCH, () -> newValue(product, defText, null, BigDecimal.ONE));
   }
 
   @Test
   public void aTextInANumberDefinitionIsRejected() {
     String product = newProduct("P6", catWine);
     commit();
-    assertRejected("needs a number value", () -> newValue(product, defNum, "x", null));
+    assertRejected(ConfigurableAttributeRules.MSG_VALUE_TYPE_MISMATCH, () -> newValue(product, defNum, "x", null));
   }
 
   @Test
   public void bothValueColumnsSetIsRejected() {
     String product = newProduct("P7", catWine);
     commit();
-    assertRejected("Only one typed value", () -> newValue(product, defNum, "x", BigDecimal.ONE));
+    assertRejected(ConfigurableAttributeRules.MSG_ONE_VALUE_COLUMN, () -> newValue(product, defNum, "x", BigDecimal.ONE));
   }
 
   @Test
@@ -199,7 +200,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     commit();
     asClientA();
     // The DAL read filter would hide the client B definition from a client A session; the handler must still refuse it.
-    assertRejected("does not belong to the window of this custom field",
+    assertRejected(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW,
         () -> newValue(product, foreignDef, "x", null));
   }
 
@@ -234,7 +235,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     String purchaseOrder = existingOrder(false);
     commit();
 
-    assertRejected("does not belong to the window of this custom field",
+    assertRejected(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW,
         () -> newValue(purchaseOrder, salesDefinition, "nope", null));
   }
 
@@ -245,7 +246,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     String purchaseOrder = existingOrder(false);
     commit();
 
-    assertRejected("does not belong to the window of this custom field",
+    assertRejected(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW,
         () -> newValue(salesOrder, purchaseDefinition, "nope", null));
     newValue(purchaseOrder, purchaseDefinition, "ok", null);
     commit();
@@ -262,7 +263,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     commit();
     ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
     v.set("recordId", p2);
-    assertRejected("cannot be changed", () -> OBDal.getInstance().flush());
+    assertRejected(ConfigurableAttributeRules.MSG_VALUE_IDENTITY_LOCKED, () -> OBDal.getInstance().flush());
   }
 
   // ---- H5: lifecycle ----
@@ -274,7 +275,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     commit();
     ETGOAttrDef def = OBDal.getInstance().get(ETGOAttrDef.class, defText);
     def.setDataType("N");
-    assertRejected("cannot change once it has values", () -> OBDal.getInstance().flush());
+    assertRejected(ConfigurableAttributeRules.MSG_TYPE_LOCKED, () -> OBDal.getInstance().flush());
   }
 
   @Test
@@ -295,7 +296,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     assertEquals(1L, count("select count(*) from etgo_attr_record_value where etgo_attr_record_value_id = '" + value + "'"));
     ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, value);
     v.setTextValue("changed");
-    assertRejected("is not active", () -> OBDal.getInstance().flush());
+    assertRejected(ConfigurableAttributeRules.MSG_DEFINITION_INACTIVE, () -> OBDal.getInstance().flush());
   }
 
   @Test
@@ -404,16 +405,26 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     asClientA();
   }
 
-  private void assertRejected(String expectedMessagePart, Runnable action) {
+  /** The refusal is keyed, so NEO answers it 422 with the key in {@code messageKeys} (QA BUG-4). */
+  private void assertRejected(String expectedKey, Runnable action) {
     try {
       action.run();
       OBDal.getInstance().flush();
-      fail("expected a rejection containing: " + expectedMessagePart);
+      fail("expected a rejection keyed " + expectedKey);
     } catch (RuntimeException e) {
-      assertTrue(messageChain(e), messageChain(e).contains(expectedMessagePart));
+      assertTrue(messageChain(e), keyOf(e) != null && keyOf(e).equals(expectedKey));
       OBDal.getInstance().rollbackAndClose();
       asClientA();
     }
+  }
+
+  private static String keyOf(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      if (t instanceof MessageKeyedException) {
+        return ((MessageKeyedException) t).getMessageKey();
+      }
+    }
+    return null;
   }
 
   private static String messageChain(Throwable e) {

@@ -26,6 +26,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.temporal.Temporal;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +51,7 @@ public class AttributeListRequestTest {
 
   private static final String NUM = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
   private static final String TXT = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+  private static final String DAT = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
 
   private static AttributeListRequest.Definition stub(String id) {
     if (NUM.equals(id)) {
@@ -54,6 +59,9 @@ public class AttributeListRequestTest {
     }
     if (TXT.equals(id)) {
       return new AttributeListRequest.Definition(TXT, false);
+    }
+    if (DAT.equals(id)) {
+      return new AttributeListRequest.Definition(DAT, false, true, false);
     }
     throw new IllegalArgumentException("unknown definition");
   }
@@ -160,6 +168,34 @@ public class AttributeListRequestTest {
         List.of("O"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("e.client.id in (:clients) and e.organization.id in (:orgs)"));
     assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("(e.y = 2)"));
+  }
+
+  /**
+   * The value column is a {@code java.util.Date}: a {@code LocalDate} bind failed with a ClassCastException (500).
+   * Every date bound is the local midnight the writer stores, and equals/max cover the whole day.
+   */
+  @Test
+  public void dateFiltersBindLocalMidnightsAndCoverTheWholeDay() {
+    AttributeListHql eq = AttributeListHql.build(parse("attrFilterDef", DAT, "attrFilterEq", "2026-03-01"),
+        "Order", null, List.of("C"), List.of("O"));
+    assertTrue(eq.getIdsHql(), eq.getIdsHql().contains("f0.dateValue >= :fdateFrom0")
+        && eq.getIdsHql().contains("f0.dateValue < :fdateTo0"));
+    assertEquals(midnight("2026-03-01"), eq.getIdsBinds().get("fdateFrom0"));
+    assertEquals(midnight("2026-03-02"), eq.getIdsBinds().get("fdateTo0"));
+
+    AttributeListHql range = AttributeListHql.build(
+        parse("attrFilterDef", DAT, "attrFilterMin", "2026-01-01", "attrFilterMax", "2026-01-31"),
+        "Order", null, List.of("C"), List.of("O"));
+    assertEquals(midnight("2026-01-01"), range.getIdsBinds().get("fdateFrom0"));
+    assertEquals(midnight("2026-02-01"), range.getIdsBinds().get("fdateTo0"));
+    for (Object bind : range.getCountBinds().values()) {
+      assertFalse(String.valueOf(bind), bind instanceof Temporal);
+    }
+  }
+
+  private static Date midnight(String day) {
+    return Date.from(LocalDate.parse(day).atStartOfDay(ZoneId.systemDefault())
+        .toInstant());
   }
 
   @Test

@@ -78,15 +78,26 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
 - Create a definition through `POST /sws/neo/attribute-definition/attributeDefinition` with `spec` set to the chosen
   `specId` and `dataType` in `T/N/D/L`. `table` is read-only and derived. A window outside the allowlist is refused
   with 422 `custom_fields_window_not_allowed` (`messageKeys: [ETGO_CustomFieldsWindowNotAllowed]`).
-- List a window's definitions with `?attrSpec=<spec name>`; a name outside the allowlist answers 400. (`?attrTable=`
-  is gone.)
+- List a window's definitions with `?attrSpec=<spec name>`; a name outside the allowlist answers 400. The list holds
+  **every** definition of the window, active or not, so Settings can show and reactivate a deactivated field; the
+  grid (`attrGrid`) and the filter/sort parameters keep only active ones. The retired `?attrTable=` is refused with
+  400 `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsRetiredParameter]`) instead of being ignored.
 - Create/update/delete a value through `/sws/neo/attribute-definition/attributeValue` with `recordId` and
   `attributeDefinition` (plus one typed value field). Direct list and get-by-ID reads of this endpoint are disabled:
   value reads are returned only inside the target entity's authorized `attrGrid=true` response. The workbench uses the
   value IDs from that response for update/delete. Enum options use `enumOption`.
+- `dateValue` is a real calendar date, `yyyy-MM-dd`, optionally followed by a `T...` time part that is dropped;
+  `numberValue` is a JSON number or a numeric string. Anything else (`2026-13-45`, `2026-02-30`, `abc`) answers 422
+  `invalid_value` with `messageKeys: [ETGO_CustomFieldInvalidDate]` or `[ETGO_CustomFieldInvalidNumber]` from the
+  `attributeValue` pre-hook. It is refused here because the platform's JSON date parser is lenient and would roll an
+  impossible date over (`2026-13-45` to `2027-02-14`).
+- **Clearing a value means deleting it.** An update that sends the typed field as `""`, blanks or `null` answers 422
+  `business_rule` (`messageKeys: [ETGO_CustomFieldValueEmpty]`); send `DELETE .../attributeValue/<id>` instead. A
+  value row always holds exactly one typed value.
 - Read a generic entity grid with one paginated `GET` to that entity's metadata-provided URL plus `attrGrid=true`.
   Each row gets `_attributes[definitionId]`; the response includes `attributeGrid` definitions (with enum options).
-- Filter with an `attrFilters` JSON array and sort with `attrSortDef`/`attrSortDir`. Definitions resolve by the spec
+- Filter with an `attrFilters` JSON array and sort with `attrSortDef`/`attrSortDir`. A date filter compares calendar
+  days in the server's time zone: `equals` matches the whole day, `min`/`max` are inclusive days. Definitions resolve by the spec
   of the request: a definition of another window is rejected (400). The list query adds the window's header-tab where
   clause, so the page and its count hold only that window's rows.
 - `attrGrid` and the filter/sort parameters are accepted only on the header list of an allowed window; anywhere else
@@ -101,6 +112,24 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsOrphanParameter]`): `attrSortDir` without
   `attrSortDef`, `attrFilterMin/Max/Prefix/Eq` without `attrFilterDef`, or `attrFilters` mixed with the single-filter
   form.
+- Business-rule refusals of the three event handlers answer 422 `business_rule` with one key in `messageKeys` and
+  its catalog text (`neo_hints_{en,es}.properties`), on REST single, batch and any DAL write:
+
+  | Key | Refused write |
+  |---|---|
+  | `ETGO_CustomFieldUnsupportedType` | `dataType` outside `T/N/D/L` |
+  | `ETGO_CustomFieldTypeLocked` | changing the type or window of a definition that has values |
+  | `ETGO_CustomFieldsWindowNotAllowed` | a definition on a window outside the allowlist |
+  | `ETGO_CustomFieldsRecordOutsideWindow` | a value for a record that is not a row of the definition's window |
+  | `ETGO_CustomFieldDefinitionRequired` / `ETGO_CustomFieldDefinitionInactive` | a value without a definition, or on an inactive one |
+  | `ETGO_CustomFieldClientMismatch` / `ETGO_CustomFieldOrgNotReadable` | a value outside the definition's client or a readable organization |
+  | `ETGO_CustomFieldValueIdentityLocked` | changing `recordId` or `attributeDefinition` of a value |
+  | `ETGO_CustomFieldOneValueColumn` / `ETGO_CustomFieldValueEmpty` / `ETGO_CustomFieldValueTypeMismatch` | more than one typed value, none, or the one that does not match the type |
+  | `ETGO_CustomFieldEnumValueNotOption` | a list value that is not the key of an active option |
+  | `ETGO_CustomFieldOptionNeedsList` / `ETGO_CustomFieldOptionKeyRequired` | an option on a non-list field, or without a key |
+  | `ETGO_CustomFieldOptionInUse` | renaming the key of, deactivating or deleting an option a value uses (relabelling `name` is allowed) |
+
+  A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
 
 ## Implementation and proof

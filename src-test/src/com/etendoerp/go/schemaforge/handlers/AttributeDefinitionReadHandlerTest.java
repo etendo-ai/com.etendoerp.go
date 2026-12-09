@@ -145,6 +145,22 @@ public class AttributeDefinitionReadHandlerTest {
     assertEquals("custom_fields_window_not_allowed", errorCode(response));
   }
 
+  /** The retired ?attrTable= was silently ignored and listed every definition (QA LOW). */
+  @Test
+  public void theRetiredAttrTableParameterIsRefusedWith400() throws Exception {
+    flagOn();
+    Map<String, String> params = new HashMap<>();
+    params.put("attrTable", "259");
+
+    NeoResponse response = handler.handle(request("GET", params, null));
+
+    assertNotNull(response);
+    assertEquals(400, response.getHttpStatus());
+    assertEquals("custom_fields_orphan_parameter", errorCode(response));
+    assertEquals("ETGO_CustomFieldsRetiredParameter",
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+  }
+
   @Test
   public void anAllowedOrBlankAttrSpecProceeds() {
     flagOn();
@@ -214,7 +230,8 @@ public class AttributeDefinitionReadHandlerTest {
   }
 
   @Test
-  public void readPredicatesScopeTheListToTheActiveDefinitionsOfTheWindow() {
+  /** Inactive definitions are listed too: the settings page must show and reactivate them (QA BUG-6). */
+  public void readPredicatesScopeTheListToEveryDefinitionOfTheWindowActiveOrNot() {
     flagOn();
     SFSpec spec = mock(SFSpec.class);
     when(spec.getId()).thenReturn("SPEC3");
@@ -222,7 +239,7 @@ public class AttributeDefinitionReadHandlerTest {
 
     List<String> predicates = handler.readPredicates(request("GET", attrSpec("sales-order"), null));
 
-    assertEquals(List.of("e.active = true and e.spec.id = 'SPEC3'"), predicates);
+    assertEquals(List.of("e.spec.id = 'SPEC3'"), predicates);
   }
 
   @Test
@@ -232,7 +249,7 @@ public class AttributeDefinitionReadHandlerTest {
     when(spec.getId()).thenReturn("A'B");
     targets.when(() -> CustomFieldTargets.spec("sales-order")).thenReturn(spec);
 
-    assertEquals("e.active = true and e.spec.id = 'A''B'",
+    assertEquals("e.spec.id = 'A''B'",
         handler.readPredicates(request("GET", attrSpec("sales-order"), null)).get(0));
   }
 

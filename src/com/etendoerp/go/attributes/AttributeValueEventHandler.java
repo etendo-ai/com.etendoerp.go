@@ -25,7 +25,6 @@ import javax.enterprise.event.Observes;
 
 import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
-import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
@@ -39,6 +38,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.enterprise.Organization;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 
 /**
@@ -75,27 +75,26 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     Entity entity = event.getTargetInstance().getEntity();
     ETGOAttrDef def = (ETGOAttrDef) event.getCurrentState(entity.getProperty("attributeDefinition"));
     if (def == null || def.getTable() == null || def.getSpec() == null) {
-      throw new OBException("An active attribute definition is required");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_REQUIRED);
     }
     String recordId = (String) event.getCurrentState(entity.getProperty("recordId"));
     BaseOBObject record = AttributeTargetResolver.record(def.getTable(), recordId,
         def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         CustomFieldTargets.windowFilter(def.getSpec()));
     if (record == null) {
-      throw new OBException("The target record does not belong to the window of this custom field"
-          + " within the definition client and readable organizations");
+      throw MessageKeyedException.withArgs(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
     }
     Client valueClient = (Client) event.getCurrentState(entity.getProperty("client"));
     Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
     String recordClientId = ((BaseOBObject) record.get("client")).getId().toString();
     if (valueClient == null || !recordClientId.equals(valueClient.getId())
         || !recordClientId.equals(def.getClient().getId())) {
-      throw new OBException("The attribute value, definition and target record must belong to the same client");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
     }
     if (valueOrganization == null
         || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
             .contains(valueOrganization.getId())) {
-      throw new OBException("The attribute value is outside the readable organizations");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
     }
     if (update) {
       rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));
@@ -103,7 +102,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
           entity.getProperty("attributeDefinition"));
     }
     if (!def.isActive()) {
-      throw new OBException("The attribute definition '" + def.getSearchKey() + "' is not active");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_INACTIVE);
     }
     fail(ConfigurableAttributeRules.checkValueColumns(def.getDataType(),
         (String) event.getCurrentState(entity.getProperty("textValue")),
@@ -122,7 +121,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       option.setParameterList("orgs", Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
       option.setHibernateFlushMode(FlushMode.MANUAL);
       if (option.uniqueResult() == 0) {
-        throw new OBException("The selected enum value is not an active option of this attribute");
+        throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ENUM_VALUE_NOT_OPTION);
       }
     }
   }
@@ -133,7 +132,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     String beforeId = idOf(before);
     String nowId = idOf(now);
     if (beforeId != null && !beforeId.equals(nowId)) {
-      throw new OBException("The " + property.getName() + " of an attribute value cannot be changed");
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_VALUE_IDENTITY_LOCKED);
     }
   }
 
@@ -144,9 +143,9 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     return value == null ? null : String.valueOf(value);
   }
 
-  private static void fail(String message) {
-    if (message != null) {
-      throw new OBException(message);
+  private static void fail(String messageKey) {
+    if (messageKey != null) {
+      throw MessageKeyedException.withArgs(messageKey);
     }
   }
 }

@@ -58,6 +58,14 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  *       {@link #isEnabledFor(String)}.</li>
  * </ul>
  *
+ * <p><b>Not every refusal is the 403.</b> {@code NeoWritePreflight} runs before the customizations,
+ * so with the flag off a REST {@code POST}/{@code PUT} on the spec that carries a reference
+ * ({@code spec}/{@code table} of a definition, {@code attributeDefinition} of a value or an option)
+ * is refused first with 422 {@code REFERENCE_NOT_ALLOWED}: the selector it is verified against is
+ * itself behind this gate and answers no rows. A missing row gives the preflight's 404 and an
+ * unknown reference its 400. Nothing is persisted on any path; only the status differs. Clients
+ * decide availability from {@code capabilities.customFields}, never from a write's status.
+ *
  * <p>The flag gates behaviour, not schema: the {@code ETGO_ATTR_*} tables, the spec and its AD rows
  * ship unconditionally.
  */

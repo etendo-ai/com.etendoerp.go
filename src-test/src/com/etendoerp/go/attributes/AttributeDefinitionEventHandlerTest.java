@@ -42,7 +42,6 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
-import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
@@ -53,6 +52,8 @@ import org.openbravo.dal.core.TriggerHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
@@ -82,6 +83,7 @@ public class AttributeDefinitionEventHandlerTest {
   private MockedStatic<CustomFieldTargets> targets;
   private MockedStatic<AttributeTargetResolver> resolver;
   private MockedStatic<OBDal> dalStatic;
+  private MockedStatic<NeoMessageText> messages;
   private Query<Long> valuesQuery;
 
   @Before
@@ -120,6 +122,10 @@ public class AttributeDefinitionEventHandlerTest {
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
 
+    messages = mockStatic(NeoMessageText.class);
+    messages.when(() -> NeoMessageText.text(anyString(), any(Object[].class)))
+        .thenAnswer(invocation -> invocation.getArgument(0));
+
     current.put(ETGOAttrDef.PROPERTY_TABLE, requestTable);
     current.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
   }
@@ -131,6 +137,7 @@ public class AttributeDefinitionEventHandlerTest {
     targets.close();
     resolver.close();
     dalStatic.close();
+    messages.close();
     setObservedEntityCache(null);
   }
 
@@ -179,12 +186,13 @@ public class AttributeDefinitionEventHandlerTest {
     when(valuesQuery.uniqueResult()).thenReturn(count);
   }
 
-  private static void assertRefused(Runnable action, String expectedPart) {
+  /** A refusal is a keyed exception, so NEO answers it 422 with the key in {@code messageKeys}, not a 500. */
+  private static void assertRefused(Runnable action, String expectedKey) {
     try {
       action.run();
-      fail("expected an OBException containing: " + expectedPart);
-    } catch (OBException e) {
-      assertTrue(e.getMessage(), e.getMessage().contains(expectedPart));
+      fail("expected a refusal keyed " + expectedKey);
+    } catch (MessageKeyedException e) {
+      assertEquals(expectedKey, e.getMessageKey());
     }
   }
 
@@ -203,7 +211,7 @@ public class AttributeDefinitionEventHandlerTest {
     current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "bank-statement"));
     EntityNewEvent event = insert();
 
-    assertRefused(() -> handler.onNew(event), "not available for this window");
+    assertRefused(() -> handler.onNew(event), CustomFieldTargets.MSG_WINDOW_NOT_ALLOWED);
     verify(event, never()).setCurrentState(any(Property.class), any());
   }
 
@@ -212,7 +220,7 @@ public class AttributeDefinitionEventHandlerTest {
     current.put(ETGOAttrDef.PROPERTY_SPEC, null);
     EntityNewEvent event = insert();
 
-    assertRefused(() -> handler.onNew(event), "not available for this window");
+    assertRefused(() -> handler.onNew(event), CustomFieldTargets.MSG_WINDOW_NOT_ALLOWED);
   }
 
   @Test
@@ -256,7 +264,7 @@ public class AttributeDefinitionEventHandlerTest {
     current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
     current.put(ETGOAttrDef.PROPERTY_DATATYPE, "R");
 
-    assertRefused(() -> handler.onNew(insert()), "not supported");
+    assertRefused(() -> handler.onNew(insert()), ConfigurableAttributeRules.MSG_UNSUPPORTED_TYPE);
   }
 
   // --- type and window changes -------------------------------------------------------------------
@@ -270,7 +278,7 @@ public class AttributeDefinitionEventHandlerTest {
     previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
     definitionHasValues(3L);
 
-    assertRefused(() -> handler.onUpdate(update()), "cannot change once it has values");
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_TYPE_LOCKED);
   }
 
   @Test
@@ -280,7 +288,7 @@ public class AttributeDefinitionEventHandlerTest {
     previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
     definitionHasValues(1L);
 
-    assertRefused(() -> handler.onUpdate(update()), "cannot change once it has values");
+    assertRefused(() -> handler.onUpdate(update()), ConfigurableAttributeRules.MSG_TYPE_LOCKED);
   }
 
   @Test
