@@ -31,41 +31,59 @@ public final class AttributeTargetResolver {
 
   /**
    * The column a document table keeps its lifecycle status in. Its presence is structure: a table without it
-   * (contacts, products) has no document lifecycle and its records are always editable.
+   * (contacts, products) has no document lifecycle.
    */
   static final String DOCUMENT_STATUS_COLUMN = "DocStatus";
 
   /**
-   * The only status in which a document's custom fields can be written: draft. Mirrors {@code isEditableStatus} of
-   * the SPA ({@code tools/app-shell/src/lib/docStatus.js}), the single home of "editable only in draft" there.
+   * The only document status in which a document's custom fields can be written: draft. Mirrors
+   * {@code isEditableStatus} of the SPA ({@code tools/app-shell/src/lib/docStatus.js}), the single home of "editable
+   * only in draft" there.
    */
   static final String EDITABLE_DOCUMENT_STATUS = "DR";
+
+  /**
+   * The column a table marks a processed record with. A processed record is not editable, also on tables with no
+   * document status (payments, physical inventories, internal consumptions).
+   */
+  static final String PROCESSED_COLUMN = "Processed";
 
   private AttributeTargetResolver() { }
 
   /**
-   * Whether the custom fields of a record can be written now. A record of a table with a document status column
-   * ({@value #DOCUMENT_STATUS_COLUMN}) is editable only in draft ({@value #EDITABLE_DOCUMENT_STATUS}); a record of
-   * any other table always is. Decided by the table's structure, never by naming an entity.
+   * Whether the custom fields of a record can be written now, decided by the table's structure, never by naming an
+   * entity: a record with a document status column ({@value #DOCUMENT_STATUS_COLUMN}) must be in draft
+   * ({@value #EDITABLE_DOCUMENT_STATUS}), and a record with a {@value #PROCESSED_COLUMN} column must not be processed.
+   * A record of a table with neither (contacts, products) always is editable.
    *
    * @param record the target record
    * @return {@code true} when the record's custom fields can be written
    */
   public static boolean isEditable(BaseOBObject record) {
-    Property status = documentStatusProperty(record.getEntity());
-    return status == null || EDITABLE_DOCUMENT_STATUS.equals(record.get(status.getName()));
+    Entity entity = record.getEntity();
+    Property status = columnProperty(entity, DOCUMENT_STATUS_COLUMN);
+    if (status != null && !EDITABLE_DOCUMENT_STATUS.equals(record.get(status.getName()))) {
+      return false;
+    }
+    Property processed = columnProperty(entity, PROCESSED_COLUMN);
+    return processed == null || !isYes(record.get(processed.getName()));
+  }
+
+  /** Whether a Yes/No value is yes, whether the DAL maps it as a boolean or as the {@code Y} text. */
+  private static boolean isYes(Object value) {
+    return Boolean.TRUE.equals(value) || "Y".equals(value);
   }
 
   /**
-   * The document status property of an entity.
+   * The property of an entity mapped to a column.
    *
-   * @param entity a DAL entity
-   * @return the property mapped to the {@value #DOCUMENT_STATUS_COLUMN} column, or {@code null} when the entity has
-   *     no document lifecycle
+   * @param entity     a DAL entity
+   * @param columnName the database column name, compared ignoring case
+   * @return the property, or {@code null} when the entity has no such column
    */
-  static Property documentStatusProperty(Entity entity) {
+  static Property columnProperty(Entity entity, String columnName) {
     for (Property property : entity.getProperties()) {
-      if (DOCUMENT_STATUS_COLUMN.equalsIgnoreCase(property.getColumnName())) {
+      if (columnName.equalsIgnoreCase(property.getColumnName())) {
         return property;
       }
     }

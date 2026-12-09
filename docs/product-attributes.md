@@ -20,11 +20,17 @@ serve multiple AD tables, while losing database-enforced referential integrity a
 the definition's table through `ModelProvider`/AD metadata, validate that the record exists, and enforce readable
 client/organization scope. Tenant isolation remains enforced on definitions, options, values and grid reads.
 
-**Deleting a record deletes its values** (ETP-6588). `CustomFieldRecordCleanup` observes the DAL entities of the
+**Deleting a record deletes its values; deleting a definition with values is refused** (ETP-6588). `CustomFieldRecordCleanup` observes the DAL entities of the
 header tables of every allowed window (resolved from `CustomFieldTargets` and the spec metadata, no entity named) and,
 on a record's delete, removes the values of that record, of that record's client, for definitions on that record's
 table, in the delete's own transaction: a delete that fails keeps them. It is not behind the flag (integrity, not
-behaviour). A record deleted without the DAL (raw SQL inside a process) still leaves orphans.
+behaviour). A record deleted without the DAL (raw SQL inside a process) still leaves orphans: an open item of the
+`custom-fields` flag (`raw-sql-delete-orphans`). A definition, in turn, is deleted only when it has no values (see the
+NEO contract below).
+
+**Mandatory is not enforced yet.** A definition can be marked `mandatory`, but no write path checks it. It must be
+enforced before the feature is shown publicly: a precondition of the alpha rollout (ETP-6592), recorded as
+`mandatory-not-enforced` on the `custom-fields` flag.
 
 A definition applies to every record of its window. Custom fields V1 dropped the PoC's per-category scoping
 (decision 2026-12-03): there is no categorizer configuration and no scope rows.
@@ -87,6 +93,13 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   **every** definition of the window, active or not, so Settings can show and reactivate a deactivated field; the
   grid (`attrGrid`) and the filter/sort parameters keep only active ones. The retired `?attrTable=` is refused with
   400 `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsRetiredParameter]`) instead of being ignored.
+- Every definition read (the list and a read by id) carries `valueCount` on each row (ETP-6588): the number of value
+  rows the definition has, counting only rows of its own client. Settings offers only Deactivate for a field with
+  values, Delete only when `valueCount` is 0, and locks the type of a field in use.
+- **A definition with values cannot be deleted** (ETP-6588): `DELETE .../attributeDefinition/<id>` answers 422
+  `business_rule` (`messageKeys: [ETGO_CustomFieldDefinitionInUse]`) and nothing is deleted; deactivate it instead.
+  Before ETP-6588 the delete removed the definition's values with it. Enforced by `AttributeDefinitionEventHandler`
+  on every write path; a definition of another client still answers the neutral 404.
 - Create/update/delete a value through `/sws/neo/attribute-definition/attributeValue` with `recordId` and
   `attributeDefinition` (plus one typed value field). Direct list and get-by-ID reads of this endpoint are disabled:
   value reads are returned only inside the target entity's authorized `attrGrid=true` response, or for one record
@@ -134,12 +147,16 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   | `ETGO_CustomFieldEnumValueNotOption` | a list value that is not the key of an active option |
   | `ETGO_CustomFieldOptionNeedsList` / `ETGO_CustomFieldOptionKeyRequired` | an option on a non-list field, or without a key |
   | `ETGO_CustomFieldOptionInUse` | renaming the key of, deactivating or deleting an option a value uses (relabelling `name` is allowed) |
-  | `ETGO_CustomFieldRecordNotEditable` | creating, changing or deleting a value of a document out of draft (ETP-6588) |
+  | `ETGO_CustomFieldRecordNotEditable` | creating, changing or deleting a value of a document out of draft or processed (ETP-6588) |
+  | `ETGO_CustomFieldDefinitionInUse` | deleting a definition that has values; deactivate it instead (ETP-6588) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
 
 ### One record's custom fields (ETP-6588)
+
+**Frozen (decision 2026-12-09):** this contract, the `attribute-definition` spec and the batch shape below are what
+ETP-6584 and Settings (ETP-6589) build on; change them only with a coordinated change on both sides.
 
 The contract ETP-6584 (public API) builds on. Both calls answer the same body, and both resolve the record the way the
 grid resolves a page: the window must accept custom fields, the role must have access to the window (read for the
@@ -158,7 +175,9 @@ organization, active, and inside the window's header-tab where clause. The recor
 - Merge semantics: a definition that is not a key of `values` is left alone; `null` deletes its value; anything else
   creates or replaces it. Every value is checked first, then all of them are written in the request's transaction;
   a refusal raised while writing (the value event handler's) rolls the whole request back. Nothing is half written.
-- The keys are definition ids, as in a grid row's `_attributes`.
+- The keys are definition ids, as in a grid row's `_attributes` (decision 2026-12-09). NEO accepts nothing else: the
+  public API (ETP-6584) exposes the readable code (`value`) to integrators and its gateway translates codes to ids
+  before calling NEO.
 - Types: `T` a non-blank string, `N` a JSON number or numeric string, `D` a real `yyyy-MM-dd` (a `T...` time part is
   dropped), `L` the key of an active option. The rules are those of the single-value endpoint above.
 - Atomic with the record: inside `POST /sws/neo/batch` the same body joins the batch transaction, so a record and its
@@ -180,8 +199,11 @@ organization, active, and inside the window's header-tab where clause. The recor
 `C_Order` but not their fields. `_attributes` holds the active values of those definitions; `{}` when there are none.
 
 **Editable only in draft.** A table with a document status column (`DocStatus`) accepts value writes only while the
-record is in draft (`DR`), the criterion of the SPA's `isEditableStatus` (`tools/app-shell/src/lib/docStatus.js`); a
-table without one (contacts, products) always does. Decided by structure, no entity named
+record is in draft (`DR`), the criterion of the SPA's `isEditableStatus` (`tools/app-shell/src/lib/docStatus.js`). A
+table with a `Processed` column accepts them only while the record is not processed (`Processed = 'Y'` refuses):
+payments, physical inventories and internal consumptions, which have no `DocStatus`, are covered this way, and a
+document needs both conditions. A table with neither column (contacts, products) always does. Decided by structure,
+no entity named
 (`AttributeTargetResolver#isEditable`). `editable` in the response is that answer. The value event handler enforces
 the same rule on create, update and delete of a value through every path, the single-value endpoint and batch
 included.
@@ -195,7 +217,7 @@ included.
 | no access to the window (write needs read-write) | 403 `forbidden` |
 | missing record, another client's, an unreadable organization or an inactive record | 404 `Record not found`, identical in every case |
 | a readable record of the table outside the window (a purchase order for Sales Order) | 422 `custom_field_record_outside_window` |
-| document out of draft (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`) |
+| document out of draft or processed (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`) |
 | a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
 | an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |

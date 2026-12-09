@@ -28,6 +28,7 @@ import org.codehaus.jettison.json.JSONObject;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
+import com.etendoerp.go.attributes.AttributeDefinitionValueCount;
 import com.etendoerp.go.attributes.AttributeListRequest;
 import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.CustomFieldTargets;
@@ -108,13 +109,21 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     return value == null || JSONObject.NULL.equals(value) ? null : String.valueOf(value);
   }
 
+  /**
+   * Replaces a {@code ?attributeTargets=true} read with the windows that accept custom fields, and adds
+   * {@code valueCount} to every row of any other definition read, list or by id
+   * ({@link AttributeDefinitionValueCount}, ETP-6588). A record read ({@code ?attrRecord=}) is left as it is.
+   */
   @Override
   public NeoResponse afterHandle(NeoContext context) {
     if (context == null || context.getEndpointType() != NeoEndpointType.CRUD
-        || !"GET".equals(context.getHttpMethod()) || context.isReadById()
-        || context.getQueryParams() == null
-        || !"true".equalsIgnoreCase(context.getQueryParams().get(TARGETS_PARAM))) {
+        || !"GET".equals(context.getHttpMethod())
+        || AttributeRecordValues.isRecordRead(context.getQueryParams())) {
       return null;
+    }
+    if (context.isReadById() || context.getQueryParams() == null
+        || !"true".equalsIgnoreCase(context.getQueryParams().get(TARGETS_PARAM))) {
+      return AttributeDefinitionValueCount.attach(context.getPreviousResult());
     }
     try {
       JSONArray rows = new JSONArray();
