@@ -141,6 +141,55 @@ class NeoErrorClassifierTest {
       assertEquals(code, c.code());
     }
 
+    @ParameterizedTest(name = "P0001 {0} -> {1} {2}")
+    @CsvSource(delimiter = '|', value = {
+        "ERROR: deadlock detected|409|retryable_conflict",
+        "ERROR: could not serialize access due to concurrent update|409|retryable_conflict",
+        "ERROR: could not serialize access due to read/write dependencies among transactions|409|retryable_conflict",
+        "ERROR: x|422|business_rule",
+        "ERROR: @20502@ deadlock detected|422|business_rule",
+        "ERROR: Order deadlock detected|422|business_rule",
+    })
+    void classifiesRethrownConcurrencyFailureByPrimaryLine(String message, int status,
+        String code) {
+      Classification c = NeoErrorClassifier.classify(dbFailure("P0001", message), "POST");
+
+      assertEquals(status, c.status());
+      assertEquals(code, c.code());
+    }
+
+    @Test
+    @DisplayName("a rethrown deadlock is retryable whatever lines the driver appends")
+    void rethrownDeadlockIgnoresAppendedLines() {
+      for (String message : List.of(
+          "ERROR: deadlock detected\n  Where: PL/pgSQL function c_orderlinetax_insert() line 97 at RAISE",
+          "ERROR: deadlock detected\nDETAIL: Process 1 waits for ShareLock")) {
+        Classification c = NeoErrorClassifier.classify(dbFailure("P0001", message), "POST");
+
+        assertEquals(409, c.status(), message);
+        assertEquals(NeoErrorClassifier.CODE_RETRYABLE_CONFLICT, c.code(), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a rethrown deadlock behind a JDBC batch is retryable, decided by the next exception")
+    void rethrownDeadlockBehindABatchIsRetryable() {
+      BatchUpdateException batch = new BatchUpdateException(
+          "Batch entry 0 insert into C_OrderLine (...) was aborted: ERROR: deadlock detected",
+          "XX000", new int[0]);
+      batch.setNextException(new SQLException(
+          "ERROR: deadlock detected\n  Where: PL/pgSQL function c_orderlinetax_insert() line 97 at RAISE",
+          "P0001"));
+
+      Classification c = NeoErrorClassifier.classify(new javax.persistence.PersistenceException(
+          new GenericJDBCException("could not execute batch", batch)), "POST");
+
+      assertEquals(409, c.status());
+      assertEquals(NeoErrorClassifier.CODE_RETRYABLE_CONFLICT, c.code());
+      assertTrue(c.messageKeys().isEmpty());
+      assertEquals(NeoErrorClassifier.MSG_RETRYABLE_CONFLICT, NeoErrorClassifier.displayMessage(c));
+    }
+
     @Test
     @DisplayName("a trigger refusal keeps its AD message key and loses the PL/pgSQL location")
     void triggerRefusalCarriesItsKey() {
@@ -561,6 +610,29 @@ class NeoErrorClassifierTest {
         NeoResponse response = NeoErrorResponses.fromClassifiedWriteFailure(inner);
         assertEquals(409, response.getHttpStatus());
         assertEquals(NeoErrorClassifier.MSG_RECORD_IN_USE,
+            response.getBody().getJSONObject("error").getString("message"));
+      }
+    }
+
+    @Test
+    @DisplayName("writeFailure answers a rethrown deadlock as a retryable conflict")
+    void writeFailureAnswersARethrownDeadlockAsRetryable() throws Exception {
+      String coreBody = "{\"response\":{\"status\":-1,\"error\":{\"message\":\"m\"}}}";
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(coreBody);
+
+        RuntimeException deadlock = dbFailure("P0001", "ERROR: deadlock detected");
+        JSONObject inner = new JSONObject(NeoErrorResponses.writeFailure(deadlock, deadlock, "POST"))
+            .getJSONObject("response");
+
+        JSONObject classification = NeoErrorResponses.classificationOf(inner);
+        assertNotNull(classification);
+        assertEquals(409, classification.getInt("status"));
+        assertEquals("retryable_conflict", classification.getString("code"));
+
+        NeoResponse response = NeoErrorResponses.fromClassifiedWriteFailure(inner);
+        assertEquals(409, response.getHttpStatus());
+        assertEquals(NeoErrorClassifier.MSG_RETRYABLE_CONFLICT,
             response.getBody().getJSONObject("error").getString("message"));
       }
     }

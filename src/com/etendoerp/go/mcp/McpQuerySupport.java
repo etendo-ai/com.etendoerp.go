@@ -170,7 +170,11 @@ final class McpQuerySupport {
     return null;
   }
 
-  private static Entity dalEntityOf(SFEntity sfEntity) {
+  /**
+   * The DAL entity of an entity's AD tab, or {@code null} for a tab-less entity. ETP-6248: also
+   * what a list served by a customization is judged against when it has no rows.
+   */
+  static Entity dalEntityOf(SFEntity sfEntity) {
     Tab tab = sfEntity == null ? null : sfEntity.getADTab();
     return tab == null || tab.getTable() == null ? null
         : org.openbravo.base.model.ModelProvider.getInstance()
@@ -182,7 +186,7 @@ final class McpQuerySupport {
    * accounting data when the role may not see it (ETP-6087), so the {@code available} list does
    * not name the very field the refusal hides.
    */
-  private static java.util.List<String> availableFilterNames(SFEntity sfEntity,
+  static java.util.List<String> availableFilterNames(SFEntity sfEntity,
       Entity dalEntity) {
     java.util.List<String> names = filterablePropertyNames(sfEntity, dalEntity);
     if (names.stream().noneMatch(NeoAccountingAccessPolicy::isAccountingFieldName)
