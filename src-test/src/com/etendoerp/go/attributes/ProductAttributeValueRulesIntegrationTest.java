@@ -85,14 +85,18 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
 
   @After
   public void cleanUp() {
-    OBDal.getInstance().rollbackAndClose();
-    leaveAdminMode();
-    exec("delete from etgo_attr_record_value where record_id in (select m_product_id from m_product where value like '" + MARK + "%')");
-    exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
-    exec("delete from etgo_attr_def where value like '" + MARK + "%'");
-    exec("delete from m_product where value like '" + MARK + "%'");
-    exec("delete from m_product_category where value like '" + MARK + "%'");
-    leaveAdminMode();
+    try {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+      exec("delete from etgo_attr_record_value where record_id in (select m_product_id from m_product where value like '" + MARK + "%')");
+      exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
+      exec("delete from etgo_attr_def where value like '" + MARK + "%'");
+      exec("delete from m_product where value like '" + MARK + "%'");
+      exec("delete from m_product_category where value like '" + MARK + "%'");
+    } finally {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+    }
   }
 
   private static void leaveAdminMode() {
@@ -308,7 +312,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
       exec("delete from etgo_attr_def where etgo_attr_def_id = '" + defText + "'");
       fail("the foreign key should block the delete");
     } catch (RuntimeException expected) {
-      assertTrue(messageChain(expected), messageChain(expected).contains("etgo_pav_def_fk"));
+      assertTrue(messageChain(expected), messageChain(expected).contains("etgo_arv_def_fk"));
     }
   }
 
@@ -356,6 +360,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     p.setName(MARK + "-" + code);
     p.setProductCategory(OBDal.getInstance().get(ProductCategory.class, category));
     OBDal.getInstance().save(p);
+    // The value handler resolves the record with a query, and the DAL session never auto-flushes (FlushMode.COMMIT).
+    OBDal.getInstance().flush();
     return p.getId();
   }
 

@@ -36,6 +36,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
@@ -102,7 +103,7 @@ public class AttributeOptionEventHandlerTest {
     when(definition.getDataType()).thenReturn(ConfigurableAttributeRules.TYPE_ENUM);
 
     ModelProvider provider = mock(ModelProvider.class);
-    when(provider.getEntity(ETGOAttrDefOption.ENTITY_NAME)).thenReturn(entity);
+    when(provider.getEntity(anyString())).thenReturn(entity);
     modelProvider = mockStatic(ModelProvider.class);
     modelProvider.when(ModelProvider::getInstance).thenReturn(provider);
 
@@ -146,9 +147,11 @@ public class AttributeOptionEventHandlerTest {
   }
 
   private static void setObservedEntityCache(Entity[] value) throws Exception {
-    Field cache = AttributeOptionEventHandler.class.getDeclaredField("entities");
-    cache.setAccessible(true);
-    cache.set(null, value);
+    for (Class<?> observer : new Class<?>[] { AttributeOptionEventHandler.class, AttributeTenantWriteGuard.class }) {
+      Field cache = observer.getDeclaredField("entities");
+      cache.setAccessible(true);
+      cache.set(null, value);
+    }
   }
 
   private EntityUpdateEvent update() {
@@ -224,5 +227,38 @@ public class AttributeOptionEventHandlerTest {
     when(definition.getDataType()).thenReturn(ConfigurableAttributeRules.TYPE_ENUM);
     current.put(ETGOAttrDefOption.PROPERTY_VALUE, " ");
     assertRefused(ConfigurableAttributeRules.MSG_OPTION_KEY_REQUIRED, () -> handler.onUpdate(update()));
+  }
+
+  /**
+   * Another tenant's option, even one in use, gets no rule of this handler on update or delete, only the guard's
+   * neutral "Record not found": the in-use or client refusals would confirm that the id exists in another client.
+   */
+  @Test
+  public void anotherTenantsOptionIsLeftToTheGuard() {
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    when(option.getClient()).thenReturn(other);
+    when(definition.getClient()).thenReturn(other);
+    usedBy(1L);
+    current.put(ETGOAttrDefOption.PROPERTY_VALUE, "A2");
+    current.put(ETGOAttrDefOption.PROPERTY_ACTIVE, false);
+    EntityUpdateEvent update = update();
+    EntityDeleteEvent delete = mock(EntityDeleteEvent.class);
+    when(delete.getTargetInstance()).thenReturn(option);
+
+    handler.onUpdate(update);
+    handler.onDelete(delete);
+
+    for (Runnable write : new Runnable[] { () -> new AttributeTenantWriteGuard().onUpdate(update),
+        () -> new AttributeTenantWriteGuard().onDelete(delete) }) {
+      try {
+        write.run();
+        fail("the guard must refuse another tenant's row");
+      } catch (MessageKeyedException e) {
+        fail("a keyed refusal reveals the row: " + e.getMessageKey());
+      } catch (OBException e) {
+        assertEquals("Record not found", e.getMessage());
+      }
+    }
   }
 }

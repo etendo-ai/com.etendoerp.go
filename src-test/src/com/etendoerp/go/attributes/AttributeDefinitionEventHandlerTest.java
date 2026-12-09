@@ -48,9 +48,11 @@ import org.openbravo.base.model.Property;
 import org.openbravo.client.kernel.event.EntityNewEvent;
 import org.openbravo.client.kernel.event.EntityPersistenceEvent;
 import org.openbravo.client.kernel.event.EntityUpdateEvent;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.TriggerHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.NeoMessageText;
@@ -68,6 +70,8 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
 public class AttributeDefinitionEventHandlerTest {
 
   private static final String DEFINITION_ID = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+  private static final String OWN_CLIENT = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  private static final String OTHER_CLIENT = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
   private final AttributeDefinitionEventHandler handler = new AttributeDefinitionEventHandler();
   private final Entity entity = mock(Entity.class);
@@ -84,6 +88,7 @@ public class AttributeDefinitionEventHandlerTest {
   private MockedStatic<AttributeTargetResolver> resolver;
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<NeoMessageText> messages;
+  private MockedStatic<OBContext> contextStatic;
   private Query<Long> valuesQuery;
 
   @Before
@@ -99,6 +104,11 @@ public class AttributeDefinitionEventHandlerTest {
     }
     when(definition.getEntity()).thenReturn(entity);
     when(definition.getId()).thenReturn(DEFINITION_ID);
+    ownedBy(OWN_CLIENT);
+    OBContext context = mock(OBContext.class);
+    when(context.getReadableClients()).thenReturn(new String[] { OWN_CLIENT });
+    contextStatic = mockStatic(OBContext.class);
+    contextStatic.when(OBContext::getOBContext).thenReturn(context);
 
     ModelProvider provider = mock(ModelProvider.class);
     when(provider.getEntity(ETGOAttrDef.ENTITY_NAME)).thenReturn(entity);
@@ -138,6 +148,7 @@ public class AttributeDefinitionEventHandlerTest {
     resolver.close();
     dalStatic.close();
     messages.close();
+    contextStatic.close();
     setObservedEntityCache(null);
   }
 
@@ -145,6 +156,12 @@ public class AttributeDefinitionEventHandlerTest {
     Field cache = AttributeDefinitionEventHandler.class.getDeclaredField("entities");
     cache.setAccessible(true);
     cache.set(null, value);
+  }
+
+  private void ownedBy(String clientId) {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(clientId);
+    when(definition.getClient()).thenReturn(client);
   }
 
   private static SFSpec spec(String id, String name) {
@@ -324,5 +341,26 @@ public class AttributeDefinitionEventHandlerTest {
 
     verify(valuesQuery, never()).uniqueResult();
     assertNull(previous.get(ETGOAttrDef.PROPERTY_SPEC));
+  }
+
+  // --- tenant isolation ----------------------------------------------------------------------------
+
+  /**
+   * Another tenant's definition gets no rule of this handler, only {@link AttributeTenantWriteGuard}'s neutral
+   * "Record not found": a keyed refusal (here the type lock) would confirm that the id exists in another client,
+   * and the two observers of the update run in no fixed order.
+   */
+  @Test
+  public void anotherTenantsDefinitionIsLeftToTheGuard() {
+    ownedBy(OTHER_CLIENT);
+    current.put(ETGOAttrDef.PROPERTY_SPEC, spec("S2", "purchase-order"));
+    previous.put(ETGOAttrDef.PROPERTY_SPEC, spec("S1", "sales-order"));
+    previous.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    definitionHasValues(1L);
+
+    handler.onUpdate(update());
+
+    verify(valuesQuery, never()).uniqueResult();
+    assertSame(requestTable, current.get(ETGOAttrDef.PROPERTY_TABLE));
   }
 }

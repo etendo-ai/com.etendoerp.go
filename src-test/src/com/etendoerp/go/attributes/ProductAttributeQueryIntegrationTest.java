@@ -51,7 +51,6 @@ import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.dal.service.OBQuery;
-import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
@@ -120,16 +119,20 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @After
   public void cleanUpFixtures() {
-    OBDal.getInstance().rollbackAndClose();
-    leaveAdminMode();
-    asClientA();
-    exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
-        + marker + "%')");
-    exec("delete from etgo_attr_def where value like '" + marker + "%'");
-    exec("delete from c_bpartner where value like '" + marker + "%'");
-    exec("delete from m_product where value like '" + marker + "%'");
-    exec("delete from m_product_category where value like '" + marker + "%'");
-    leaveAdminMode();
+    try {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+      asClientA();
+      exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+          + marker + "%')");
+      exec("delete from etgo_attr_def where value like '" + marker + "%'");
+      exec("delete from c_bpartner where value like '" + marker + "%'");
+      exec("delete from m_product where value like '" + marker + "%'");
+      exec("delete from m_product_category where value like '" + marker + "%'");
+    } finally {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+    }
   }
 
   // ---- H7 ----
@@ -231,8 +234,9 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   @Test
   public void businessPartnerSupportsGenericValueCrudAndAttributeFilterSort() {
     String definitionId = newDefinitionForSpec("contacts", "bp-text", "T");
-    String first = newBusinessPartner("BP_A");
-    String second = newBusinessPartner("BP_B");
+    String first = existingBusinessPartner(0);
+    String second = existingBusinessPartner(1);
+    assertTrue("client A needs two business partners in readable organizations", first != null && second != null);
     newValue(first, definitionId, marker + "_A", null);
     newValue(second, definitionId, marker + "_B", null);
     OBDal.getInstance().flush();
@@ -401,19 +405,18 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     return definition.getId();
   }
 
-  private String newBusinessPartner(String suffix) {
-    BusinessPartner base = OBDal.getInstance().getSession()
-        .createQuery("from BusinessPartner bp where bp.client.id = :client and bp.searchKey not like :marker",
-            BusinessPartner.class)
-        .setParameter("client", CLIENT_A).setParameter("marker", marker + "%").setMaxResults(1).uniqueResult();
-    if (base == null) {
-      throw new IllegalStateException("No base Business Partner is available for client " + CLIENT_A);
-    }
-    BusinessPartner partner = (BusinessPartner) DalUtil.copy(base, false);
-    partner.setSearchKey(marker + "_" + suffix);
-    partner.setName(marker + "_" + suffix);
-    OBDal.getInstance().save(partner);
-    return partner.getId();
+  /**
+   * An existing active business partner of client A in a readable organization. A copy cannot be inserted here:
+   * {@code C_BPartner.EM_Etgo_Identifier} comes from a transactional sequence that the test client does not have. The
+   * values written for it are removed by definition marker, and the partner itself is never modified.
+   */
+  private String existingBusinessPartner(int index) {
+    return OBDal.getInstance().getSession()
+        .createQuery("select bp.id from BusinessPartner bp where bp.client.id = :client and bp.active = true"
+            + " and bp.organization.id in (:orgs) order by bp.id", String.class)
+        .setParameter("client", CLIENT_A)
+        .setParameterList("orgs", Arrays.asList(OBContext.getOBContext().getReadableOrganizations()))
+        .setFirstResult(index).setMaxResults(1).uniqueResult();
   }
 
   private String newProduct(String suffix) {
@@ -429,6 +432,8 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     product.setName(marker + "_" + suffix);
     product.setProductCategory(OBDal.getInstance().get(ProductCategory.class, sampleCategory));
     OBDal.getInstance().save(product);
+    // The value handler resolves the record with a query, and the DAL session never auto-flushes (FlushMode.COMMIT).
+    OBDal.getInstance().flush();
     return product.getId();
   }
 

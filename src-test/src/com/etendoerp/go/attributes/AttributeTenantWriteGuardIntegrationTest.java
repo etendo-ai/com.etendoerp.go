@@ -32,11 +32,12 @@ import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.DalUtil;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
-import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
+import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
 import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
@@ -60,6 +61,7 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
   private final String marker = "ETP5977TG_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
   private String bValue;
   private String bDefinition;
+  private String bOption;
   private String aValue;
 
   @Before
@@ -69,6 +71,10 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     String bDef = newDefinition("B_DEFINITION");
     String bProduct = newProduct("B_PRODUCT", bCategory, CLIENT_B);
     newValue(bProduct, bDef);
+    // A list field whose option is in use: its in-use refusal is exactly what must not reach another tenant.
+    String bList = newDefinition("B_LIST", "L");
+    newOption(bList, "fixture");
+    newValue(bProduct, bList);
     OBDal.getInstance().commitAndClose();
 
     asClientA();
@@ -80,24 +86,34 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
 
     asClientA();
     bValue = one("select etgo_attr_record_value_id from etgo_attr_record_value where ad_client_id = '" + CLIENT_B
-        + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
+        + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value = '" + marker
+        + "_B_DEFINITION')");
     bDefinition = one("select etgo_attr_def_id from etgo_attr_def where ad_client_id = '" + CLIENT_B
         + "' and value like '" + marker + "_B_DEFINITION'");
+    bOption = one("select etgo_attr_def_option_id from etgo_attr_def_option where ad_client_id = '" + CLIENT_B
+        + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
     aValue = one("select etgo_attr_record_value_id from etgo_attr_record_value where ad_client_id = '" + CLIENT_A
         + "' and etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + marker + "%')");
   }
 
   @After
   public void cleanUp() {
-    OBDal.getInstance().rollbackAndClose();
-    leaveAdminMode();
-    asClientA();
-    exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
-        + marker + "%')");
-    exec("delete from etgo_attr_def where value like '" + marker + "%'");
-    exec("delete from m_product where value like '" + marker + "%'");
-    exec("delete from m_product_category where value like '" + marker + "%'");
-    leaveAdminMode();
+    try {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+      asClientA();
+      exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+          + marker + "%')");
+      exec("delete from etgo_attr_def_option where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+          + marker + "%')");
+      exec("delete from etgo_attr_def where value like '" + marker + "%'");
+      exec("delete from m_product where value like '" + marker + "%'");
+      exec("delete from m_product_category where value like '" + marker + "%'");
+    } finally {
+      // Whatever failed above (or in @Before), the next test class must not inherit an admin mode or a dirty session.
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+    }
   }
 
   @Test
@@ -128,6 +144,33 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
   }
 
   @Test
+  public void deletingADefinitionOfAnotherClientIsRefused() {
+    ETGOAttrDef d = OBDal.getInstance().get(ETGOAttrDef.class, bDefinition);
+    assertRefused(() -> {
+      OBDal.getInstance().remove(d);
+      OBDal.getInstance().flush();
+    });
+  }
+
+  @Test
+  public void updatingAnOptionOfAnotherClientIsRefused() {
+    ETGOAttrDefOption o = OBDal.getInstance().get(ETGOAttrDefOption.class, bOption);
+    assertRefused(() -> {
+      o.setValue("renamed"); // in use: the option handler's keyed refusal would reveal the row
+      OBDal.getInstance().flush();
+    });
+  }
+
+  @Test
+  public void deletingAnOptionOfAnotherClientIsRefused() {
+    ETGOAttrDefOption o = OBDal.getInstance().get(ETGOAttrDefOption.class, bOption);
+    assertRefused(() -> {
+      OBDal.getInstance().remove(o);
+      OBDal.getInstance().flush();
+    });
+  }
+
+  @Test
   public void updatingAValueOfOwnClientIsAllowed() {
     ETGOAttrRecordValue v = OBDal.getInstance().get(ETGOAttrRecordValue.class, aValue);
     v.setActive(!v.isActive());
@@ -139,11 +182,15 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
       action.run();
       fail("a write on another client's record must be refused");
     } catch (RuntimeException e) {
+      // Neutral only: another tenant's row answers exactly like a missing one, never with a rule that confirms the id
+      // exists (the value handler defers such rows to the guard, so observer order does not matter).
       StringBuilder chain = new StringBuilder();
+      boolean keyed = false;
       for (Throwable t = e; t != null; t = t.getCause()) {
         chain.append(t.getMessage()).append(" | ");
+        keyed |= t instanceof MessageKeyedException;
       }
-      assertTrue(chain.toString(), chain.toString().contains("Record not found"));
+      assertTrue(chain.toString(), chain.toString().contains("Record not found") && !keyed);
     }
   }
 
@@ -161,11 +208,15 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
   }
 
   private String newDefinition(String suffix) {
+    return newDefinition(suffix, "T");
+  }
+
+  private String newDefinition(String suffix, String dataType) {
     ETGOAttrDef definition = OBProvider.getInstance().get(ETGOAttrDef.class);
     definition.setSearchKey(marker + "_" + suffix);
     definition.setName(marker + "_" + suffix);
-    definition.setTable(OBDal.getInstance().get(Table.class, "208"));
-    definition.setDataType("T");
+    definition.setSpec(CustomFieldTargets.spec("product")); // the table (M_Product) is derived from the window
+    definition.setDataType(dataType);
     definition.setMandatory(false);
     OBDal.getInstance().save(definition);
     OBDal.getInstance().flush();
@@ -184,7 +235,18 @@ public class AttributeTenantWriteGuardIntegrationTest extends WeldBaseTest {
     product.setName(marker + "_" + suffix);
     product.setProductCategory(OBDal.getInstance().get(ProductCategory.class, categoryId));
     OBDal.getInstance().save(product);
+    // The value handler resolves the record with a query, and the DAL session never auto-flushes (FlushMode.COMMIT).
+    OBDal.getInstance().flush();
     return product.getId();
+  }
+
+  private void newOption(String definitionId, String key) {
+    ETGOAttrDefOption option = OBProvider.getInstance().get(ETGOAttrDefOption.class);
+    option.setAttributeDefinition(OBDal.getInstance().get(ETGOAttrDef.class, definitionId));
+    option.setValue(key);
+    option.setName(key);
+    OBDal.getInstance().save(option);
+    OBDal.getInstance().flush();
   }
 
   private void newValue(String productId, String definitionId) {

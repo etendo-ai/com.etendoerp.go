@@ -57,8 +57,9 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
   }
 
   public void onDelete(@Observes EntityDeleteEvent event) {
-    if (!isValidEvent(event) || !(event.getTargetInstance() instanceof ETGOAttrDefOption)) {
-      return;
+    if (!isValidEvent(event) || !(event.getTargetInstance() instanceof ETGOAttrDefOption)
+        || !AttributeTenantWriteGuard.ownerIsReadable(event)) {
+      return; // another tenant's row is refused by the guard alone, neutrally
     }
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
     rejectIfUsed(option.getAttributeDefinition(), option.getValue());
@@ -67,6 +68,9 @@ public class AttributeOptionEventHandler extends EntityPersistenceEventObserver 
   private void validate(EntityPersistenceEvent event, boolean update) {
     if (!isValidEvent(event) || !(event.getTargetInstance() instanceof ETGOAttrDefOption)) {
       return;
+    }
+    if (update && !AttributeTenantWriteGuard.ownerIsReadable(event)) {
+      return; // another tenant's row: only the guard's neutral "Record not found" may answer, never a rule below
     }
     ETGOAttrDefOption option = (ETGOAttrDefOption) event.getTargetInstance();
     ETGOAttrDef definition = (ETGOAttrDef) event.getCurrentState(

@@ -72,6 +72,9 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     if (!isValidEvent(event)) {
       return;
     }
+    if (update && !AttributeTenantWriteGuard.ownerIsReadable(event)) {
+      return; // another tenant's row: only the guard's neutral "Record not found" may answer, never a rule below
+    }
     Entity entity = event.getTargetInstance().getEntity();
     ETGOAttrDef def = (ETGOAttrDef) event.getCurrentState(entity.getProperty("attributeDefinition"));
     if (def == null || def.getTable() == null || def.getSpec() == null) {

@@ -1,0 +1,196 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.attributes;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+
+import java.lang.reflect.Field;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.MockedStatic;
+import org.openbravo.base.exception.OBException;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
+import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.client.kernel.event.EntityUpdateEvent;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.TriggerHandler;
+import org.openbravo.model.ad.datamodel.Table;
+import org.openbravo.model.ad.system.Client;
+import org.openbravo.model.common.enterprise.Organization;
+
+import com.etendoerp.go.schemaforge.MessageKeyedException;
+import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
+import com.etendoerp.go.schemaforge.data.SFSpec;
+
+/**
+ * Value-side refusals must never tell a user that a row of another tenant exists: such a row is left to
+ * {@link AttributeTenantWriteGuard}, whose "Record not found" is then the only possible answer whatever order CDI runs
+ * the two observers of the update in. Entity events are mocked; the committed path is covered by
+ * {@code AttributeTenantWriteGuardIntegrationTest}.
+ *
+ * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
+ * @covers com.etendoerp.go.attributes.AttributeTenantWriteGuard
+ */
+public class AttributeValueEventHandlerTest {
+
+  private static final String OWN_CLIENT = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  private static final String OTHER_CLIENT = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+  private static final String OWN_ORG = "11111111111111111111111111111111";
+  private static final String OTHER_ORG = "22222222222222222222222222222222";
+
+  private final AttributeValueEventHandler handler = new AttributeValueEventHandler();
+  private final AttributeTenantWriteGuard guard = new AttributeTenantWriteGuard();
+  private final Entity entity = mock(Entity.class);
+  private final ETGOAttrRecordValue value = mock(ETGOAttrRecordValue.class);
+  private final ETGOAttrDef definition = mock(ETGOAttrDef.class);
+  private final Map<String, Object> current = new HashMap<>();
+
+  private MockedStatic<ModelProvider> modelProvider;
+  private MockedStatic<TriggerHandler> triggerHandler;
+  private MockedStatic<OBContext> contextStatic;
+  private MockedStatic<AttributeTargetResolver> resolver;
+  private MockedStatic<CustomFieldTargets> targets;
+  private MockedStatic<NeoMessageText> messages;
+
+  @Before
+  public void wire() throws Exception {
+    resetObservedEntities();
+    for (String name : new String[] { "attributeDefinition", "recordId", "client", "organization" }) {
+      Property property = mock(Property.class);
+      when(property.getName()).thenReturn(name);
+      when(entity.getProperty(name)).thenReturn(property);
+    }
+    when(value.getEntity()).thenReturn(entity);
+    when(definition.getTable()).thenReturn(mock(Table.class));
+    when(definition.getSpec()).thenReturn(mock(SFSpec.class));
+
+    ModelProvider provider = mock(ModelProvider.class);
+    when(provider.getEntity(anyString())).thenReturn(entity);
+    modelProvider = mockStatic(ModelProvider.class);
+    modelProvider.when(ModelProvider::getInstance).thenReturn(provider);
+
+    triggerHandler = mockStatic(TriggerHandler.class);
+    triggerHandler.when(TriggerHandler::getInstance).thenReturn(mock(TriggerHandler.class));
+
+    OBContext context = mock(OBContext.class);
+    when(context.getReadableClients()).thenReturn(new String[] { OWN_CLIENT });
+    when(context.getReadableOrganizations()).thenReturn(new String[] { OWN_ORG });
+    contextStatic = mockStatic(OBContext.class);
+    contextStatic.when(OBContext::getOBContext).thenReturn(context);
+
+    resolver = mockStatic(AttributeTargetResolver.class);
+    targets = mockStatic(CustomFieldTargets.class);
+    messages = mockStatic(NeoMessageText.class);
+    messages.when(() -> NeoMessageText.text(anyString(), any(Object[].class)))
+        .thenAnswer(invocation -> invocation.getArgument(0));
+  }
+
+  @After
+  public void release() throws Exception {
+    modelProvider.close();
+    triggerHandler.close();
+    contextStatic.close();
+    resolver.close();
+    targets.close();
+    messages.close();
+    resetObservedEntities();
+  }
+
+  private static void resetObservedEntities() throws Exception {
+    for (Class<?> observer : new Class<?>[] { AttributeValueEventHandler.class, AttributeTenantWriteGuard.class }) {
+      Field cache = observer.getDeclaredField("entities");
+      cache.setAccessible(true);
+      cache.set(null, null);
+    }
+  }
+
+  private static Client client(String id) {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(id);
+    return client;
+  }
+
+  /** A value row owned by {@code clientId}, in organization {@code orgId}, on a record of that client. */
+  private EntityUpdateEvent updateOf(String clientId, String orgId) {
+    Client owner = client(clientId);
+    Organization org = mock(Organization.class);
+    when(org.getId()).thenReturn(orgId);
+    when(value.getClient()).thenReturn(owner);
+    when(definition.getClient()).thenReturn(owner);
+    BaseOBObject record = mock(BaseOBObject.class);
+    when(record.get("client")).thenReturn(owner);
+    resolver.when(() -> AttributeTargetResolver.record(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(record);
+    resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
+    current.put("attributeDefinition", definition);
+    current.put("recordId", "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");
+    current.put("client", owner);
+    current.put("organization", org);
+
+    EntityUpdateEvent event = mock(EntityUpdateEvent.class);
+    when(event.getTargetInstance()).thenReturn(value);
+    when(event.getCurrentState(any(Property.class)))
+        .thenAnswer(i -> current.get(((Property) i.getArgument(0)).getName()));
+    return event;
+  }
+
+  @Test
+  public void anotherTenantsValueIsLeftToTheGuardWhichAnswersNotFound() {
+    EntityUpdateEvent event = updateOf(OTHER_CLIENT, OTHER_ORG);
+
+    handler.onUpdate(event); // must not refuse with a rule: that would confirm the id exists
+
+    try {
+      guard.onUpdate(event);
+      fail("the guard must refuse another tenant's row");
+    } catch (MessageKeyedException e) {
+      fail("a keyed refusal reveals the row: " + e.getMessageKey());
+    } catch (OBException e) {
+      assertEquals("Record not found", e.getMessage());
+    }
+  }
+
+  @Test
+  public void anotherOrganizationOfTheOwnTenantKeepsItsKeyedRefusal() {
+    EntityUpdateEvent event = updateOf(OWN_CLIENT, OTHER_ORG);
+
+    guard.onUpdate(event);
+    try {
+      handler.onUpdate(event);
+      fail("expected the organization refusal");
+    } catch (MessageKeyedException e) {
+      assertEquals(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE, e.getMessageKey());
+    }
+  }
+}

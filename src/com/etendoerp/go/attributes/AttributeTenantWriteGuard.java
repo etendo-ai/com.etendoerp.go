@@ -72,9 +72,19 @@ public class AttributeTenantWriteGuard extends EntityPersistenceEventObserver {
     if (!isValidEvent(event)) {
       return;
     }
-    String owner = ((ClientEnabled) event.getTargetInstance()).getClient().getId();
-    if (!Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(owner)) {
+    if (!ownerIsReadable(event)) {
       throw new OBException("Record not found");
     }
+  }
+
+  /**
+   * Whether the session can read the client that owns the event's row. Observers of the same event with their own
+   * refusals (e.g. {@code AttributeValueEventHandler}) skip a row for which this is {@code false}, so the neutral
+   * "Record not found" of this guard is the only possible answer, whatever order CDI runs the observers in: any
+   * other refusal would confirm that the id exists in another tenant.
+   */
+  static boolean ownerIsReadable(EntityPersistenceEvent event) {
+    String owner = ((ClientEnabled) event.getTargetInstance()).getClient().getId();
+    return Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(owner);
   }
 }
