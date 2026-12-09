@@ -91,6 +91,7 @@ import com.etendoerp.sequences.SequenceUtils;
  * @covers com.etendoerp.go.schemaforge.NeoDefaultsSqlHelper
  * @covers com.etendoerp.go.schemaforge.NeoDefaultTenantGuard
  * @covers com.etendoerp.go.schemaforge.NeoMandatoryDefaultsService
+ * @covers com.etendoerp.go.schemaforge.NeoMandatoryFieldValidator
  * @covers com.etendoerp.go.schemaforge.NeoSequencePreviewHelper
  */
 public class NeoDefaultsServiceTest {
@@ -1567,6 +1568,36 @@ public class NeoDefaultsServiceTest {
           new JSONObject(), adTab);
 
       assertTrue("All columns should be skipped", missing.isEmpty());
+    }
+  }
+
+  /** The audit columns are exempt by name even when the DAL does not flag the property as audit. */
+  @Test
+  public void testFindMissingMandatoryFieldsExemptsAuditColumnsByName() {
+    Tab adTab = mock(Tab.class);
+    Table table = mock(Table.class);
+    Entity dalEntity = mock(Entity.class);
+    List<Column> columns = new ArrayList<>();
+    for (String name : Arrays.asList("Created", "CreatedBy", "Updated", "UpdatedBy")) {
+      columns.add(mockColumn(name, true, false, true));
+      Property prop = mock(Property.class);
+      when(prop.isAuditInfo()).thenReturn(false);
+      when(prop.getName()).thenReturn(name.toLowerCase());
+      when(dalEntity.getPropertyByColumnName(name)).thenReturn(prop);
+    }
+    when(adTab.getTable()).thenReturn(table);
+    when(table.getId()).thenReturn("TABLE-1");
+    when(table.getADColumnList()).thenReturn(columns);
+
+    try (MockedStatic<ModelProvider> modelMock = mockStatic(ModelProvider.class)) {
+      ModelProvider mp = mock(ModelProvider.class);
+      modelMock.when(ModelProvider::getInstance).thenReturn(mp);
+      when(mp.getEntityByTableId("TABLE-1")).thenReturn(dalEntity);
+
+      List<String> missing = NeoMandatoryFieldValidator.findMissingMandatoryFields(
+          new JSONObject(), adTab);
+
+      assertTrue("Audit columns are supplied by the DAL context, never required", missing.isEmpty());
     }
   }
 

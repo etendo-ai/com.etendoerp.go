@@ -45,6 +45,9 @@ Two constraints of the contract are not applied, by structure (generic AD metada
   create path checks the required fields after that resolution and before saving
   (`NeoMandatoryFieldValidator`, ETP-3894), answering `MISSING_REQUIRED_FIELDS` (REST) or the MCP's
   missing-mandatory refusal; judging omission before it would refuse writes the server completes.
+  The audit columns (`Created`, `CreatedBy`, `Updated`, `UpdatedBy`) are never reported missing,
+  matched by column name even when the DAL does not flag the property as audit: the authenticated
+  DAL context supplies them, never the client.
 - Other constraints apply only to a sent, non-null value. `0` and `false` are values.
 - Length counts UTF-16 code units, as the contract documents. A number or boolean sent for a text
   field is measured as its text (a postal code sent as `28001`); an object or array is `INVALID_TYPE`.
