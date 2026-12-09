@@ -8,9 +8,11 @@
 com.etendoerp.go.attributes.AttributeDefinitionEventHandlerTest
 com.etendoerp.go.attributes.AttributeGridPayloadTest
 com.etendoerp.go.attributes.AttributeListRequestTest
+com.etendoerp.go.attributes.AttributeOptionEventHandlerTest
 com.etendoerp.go.attributes.ConfigurableAttributeRulesTest
 com.etendoerp.go.attributes.CustomFieldTargetsTest
 com.etendoerp.go.attributes.CustomFieldsFlagTest
+com.etendoerp.go.attributes.AttributeValueEventHandlerTest
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest

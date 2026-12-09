@@ -56,7 +56,7 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
  * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
  * @covers com.etendoerp.go.attributes.CustomFieldTargets
  * @covers com.etendoerp.go.attributes.AttributeDefinitionEventHandler
- * @covers com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue
+ * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
  */
 public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
 
