@@ -96,7 +96,7 @@ class RequestTimingFilterTest {
   }
 
   @Test
-  @DisplayName("isLlmBackedRequest: only the two support-chat POSTs wait on an LLM turn")
+  @DisplayName("isLlmBackedRequest: only the support-chat POSTs and the Copilot tool call wait on an LLM turn")
   void isLlmBackedRequestMatchesOnlyTheChatPosts() {
     assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/conversations"));
     assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/conversations/"));
@@ -114,6 +114,10 @@ class RequestTimingFilterTest {
     assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/jira-webhook"));
     assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/go/onboarding"));
     assertFalse(RequestTimingFilter.isLlmBackedRequest(null, null));
+    // ETP-6554: the invoice OCR's Copilot tool call takes up to its 55 s timeout.
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/copilot/executeTool"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("GET", "/etendo/sws/copilot/executeTool"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/copilot/file"));
   }
 
   @Test

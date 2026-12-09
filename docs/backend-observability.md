@@ -179,6 +179,11 @@ at `error` level when a request takes longer than its threshold:
   `rating`, `close`, `reopen`, `escalate`, `jira-webhook`, `internal/*` and every GET keep 10 s.
   A 10-60 s chat turn is therefore not reported; to follow that latency use the ADK line below or a
   Datadog monitor, not this error.
+- **60 s** also for `POST .../sws/copilot/executeTool` (ETP-6554), the Copilot tool call behind the
+  purchase-invoice OCR. The copilot module bounds it with `copilot.executeTool.timeout.seconds`
+  (default 55 s, then `504 "Copilot tool timed out"` plus a `warn`), so a normal OCR is not reported
+  and a call that reaches this error has outlived its own timeout. `/sws/copilot/file` and the
+  other Copilot routes keep 10 s.
 - **120 s** for `POST <context>/sws/go/onboarding` (with or without a trailing `/`, ETP-6482). It
   provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
   so the general threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
