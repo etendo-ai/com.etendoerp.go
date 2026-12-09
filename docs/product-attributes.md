@@ -18,8 +18,13 @@ and enum (`L`).
 `RECORD_ID` is intentionally polymorphic and has no foreign key to business records. This permits one value table to
 serve multiple AD tables, while losing database-enforced referential integrity and delete cascade. Value writes resolve
 the definition's table through `ModelProvider`/AD metadata, validate that the record exists, and enforce readable
-client/organization scope. Direct SQL deletion of a business record can leave an orphan; lifecycle cleanup is a known
-follow-up before production use. Tenant isolation remains enforced on definitions, options, values and grid reads.
+client/organization scope. Tenant isolation remains enforced on definitions, options, values and grid reads.
+
+**Deleting a record deletes its values** (ETP-6588). `CustomFieldRecordCleanup` observes the DAL entities of the
+header tables of every allowed window (resolved from `CustomFieldTargets` and the spec metadata, no entity named) and,
+on a record's delete, removes the values of that record, of that record's client, for definitions on that record's
+table, in the delete's own transaction: a delete that fails keeps them. It is not behind the flag (integrity, not
+behaviour). A record deleted without the DAL (raw SQL inside a process) still leaves orphans.
 
 A definition applies to every record of its window. Custom fields V1 dropped the PoC's per-category scoping
 (decision 2026-12-03): there is no categorizer configuration and no scope rows.
@@ -84,7 +89,8 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   400 `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsRetiredParameter]`) instead of being ignored.
 - Create/update/delete a value through `/sws/neo/attribute-definition/attributeValue` with `recordId` and
   `attributeDefinition` (plus one typed value field). Direct list and get-by-ID reads of this endpoint are disabled:
-  value reads are returned only inside the target entity's authorized `attrGrid=true` response. The workbench uses the
+  value reads are returned only inside the target entity's authorized `attrGrid=true` response, or for one record
+  (see "One record's custom fields" below). The workbench uses the
   value IDs from that response for update/delete. Enum options use `enumOption`.
 - `dateValue` is a real calendar date, `yyyy-MM-dd`, optionally followed by a `T...` time part that is dropped;
   `numberValue` is a JSON number or a numeric string. Anything else (`2026-13-45`, `2026-02-30`, `abc`) answers 422
@@ -128,9 +134,80 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   | `ETGO_CustomFieldEnumValueNotOption` | a list value that is not the key of an active option |
   | `ETGO_CustomFieldOptionNeedsList` / `ETGO_CustomFieldOptionKeyRequired` | an option on a non-list field, or without a key |
   | `ETGO_CustomFieldOptionInUse` | renaming the key of, deactivating or deleting an option a value uses (relabelling `name` is allowed) |
+  | `ETGO_CustomFieldRecordNotEditable` | creating, changing or deleting a value of a document out of draft (ETP-6588) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
+
+### One record's custom fields (ETP-6588)
+
+The contract ETP-6584 (public API) builds on. Both calls answer the same body, and both resolve the record the way the
+grid resolves a page: the window must accept custom fields, the role must have access to the window (read for the
+`GET`, read-write for the write), and the record must be a readable row of the session's client, of a readable
+organization, active, and inside the window's header-tab where clause. The record id alone is never trusted.
+
+**Read** — `GET /sws/neo/attribute-definition/attributeDefinition?attrSpec=<spec>&attrRecord=<recordId>`
+
+**Write** — `POST /sws/neo/attribute-definition/attributeValue`
+
+```json
+{ "attrSpec": "sales-order", "recordId": "<recordId>",
+  "values": { "<definitionId>": "text | number | yyyy-MM-dd | option key", "<definitionId>": null } }
+```
+
+- Merge semantics: a definition that is not a key of `values` is left alone; `null` deletes its value; anything else
+  creates or replaces it. Every value is checked first, then all of them are written in the request's transaction;
+  a refusal raised while writing (the value event handler's) rolls the whole request back. Nothing is half written.
+- The keys are definition ids, as in a grid row's `_attributes`.
+- Types: `T` a non-blank string, `N` a JSON number or numeric string, `D` a real `yyyy-MM-dd` (a `T...` time part is
+  dropped), `L` the key of an active option. The rules are those of the single-value endpoint above.
+- Atomic with the record: inside `POST /sws/neo/batch` the same body joins the batch transaction, so a record and its
+  values are created together (`"recordId": "$ref:<op>"`). The operation resolves to the record id.
+- The body with `values` is a record write only on `POST`; `PUT`/`PATCH .../attributeValue/<id>` carrying it answers
+  400 `custom_fields_invalid_request`.
+
+**Response** (both): `response.data[0]` is the record.
+
+```json
+{ "response": { "status": 0, "data": [ {
+    "id": "<recordId>", "spec": "sales-order", "tableId": "259", "editable": true,
+    "definitions": [ { "id": "...", "value": "CODE", "name": "...", "dataType": "L", "mandatory": false,
+                       "sequenceNumber": 10, "options": [ { "value": "A", "label": "..." } ] } ],
+    "_attributes": { "<definitionId>": { "value": "A", "id": "<valueId>", "updated": "..." } } } ] } }
+```
+
+`definitions` are the active definitions of the record's window only: a sales order and a purchase order share
+`C_Order` but not their fields. `_attributes` holds the active values of those definitions; `{}` when there are none.
+
+**Editable only in draft.** A table with a document status column (`DocStatus`) accepts value writes only while the
+record is in draft (`DR`), the criterion of the SPA's `isEditableStatus` (`tools/app-shell/src/lib/docStatus.js`); a
+table without one (contacts, products) always does. Decided by structure, no entity named
+(`AttributeTargetResolver#isEditable`). `editable` in the response is that answer. The value event handler enforces
+the same rule on create, update and delete of a value through every path, the single-value endpoint and batch
+included.
+
+| Case | Answer |
+|---|---|
+| flag off | 403 `feature_disabled` |
+| `attrRecord` without `attrSpec` (read) | 400 `custom_fields_orphan_parameter` |
+| malformed write: no `attrSpec`, no `recordId`, `values` not an object, or not `POST` | 400 `custom_fields_invalid_request` (`ETGO_CustomFieldsInvalidRecordRequest`) |
+| window outside the allowlist | 400 (read) / 422 (write) `custom_fields_window_not_allowed` |
+| no access to the window (write needs read-write) | 403 `forbidden` |
+| missing record, another client's, an unreadable organization or an inactive record | 404 `Record not found`, identical in every case |
+| a readable record of the table outside the window (a purchase order for Sales Order) | 422 `custom_field_record_outside_window` |
+| document out of draft (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`) |
+| a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
+| an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
+| malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |
+| blank text, a non-string for `T`/`L` | 422 `business_rule` (`ETGO_CustomFieldValueEmpty` / `ETGO_CustomFieldValueTypeMismatch`) |
+| a list key that is not an active option | 422 `business_rule` (`ETGO_CustomFieldEnumValueNotOption`) |
+
+A refusal tied to one key of `values` names it in `error.field`.
+
+**A record created earlier in the same transaction** (a batch that creates the record, then its values) is found:
+the session runs with `FlushMode.COMMIT`, so both lookups (the record write and the single-value pre-hook's
+`refusalIfRecordOutsideWindow`) flush pending writes first. Before ETP-6588 the single-value path refused such a value
+with `custom_field_record_outside_window`.
 
 ## Implementation and proof
 
