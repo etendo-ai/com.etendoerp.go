@@ -193,6 +193,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `sepa-remittances` | `etendo.go.flags.sepa-remittances` | `ETGO_FLAG_SEPA_REMITTANCES` | absent ⇒ **`false`** (no SEPA remittances: settings and the `remittance` spec refused, mandate keys dropped; per account on a hosted arm only; TTL 2027-03-31, provisional) — see its section below |
 | `sii-import-dua` | `etendo.go.flags.sii-import-dua` | `ETGO_FLAG_SII_IMPORT_DUA` | absent ⇒ **`false`** (no imports with DUA: turning `etgoImportDua` on, purchase-invoice tax-line writes and `siiDeferredVat` refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
+| `psd2-sync-refresh` | `etendo.go.flags.psd2-sync-refresh` | `ETGO_FLAG_PSD2_SYNC_REFRESH` | absent ⇒ **`false`** (manual bank sync reads what Salt Edge already holds, as before ETP-6500; on: it asks Salt Edge to refresh first; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
@@ -1160,6 +1161,28 @@ Gates the `steps` form of the MCP tool `etendo_batch` (any verb as a step, `$ref
 **Turning it on locally:** `etendo.go.flags.mcp-batch-steps=true` in `Openbravo.properties` (or
 `ETGO_FLAG_MCP_BATCH_STEPS=true`) and restart Tomcat. On a shared environment, create the `mcp-batch-steps`
 **boolean** setting in Datadog (ConfigCat while it is the fallback) and target the accounts that should have it.
+
+### `psd2-sync-refresh` (ETP-6500) — backend-only, per account, off by default
+
+> Registry entry `psd2-sync-refresh` in `etendo_schema_forge` `flags-registry.json`. The only
+> evaluator is `Psd2SyncRefreshFlag` (`GoFeatureFlags.FLAG_PSD2_SYNC_REFRESH`), evaluated per
+> request for the `ETGO_ACCOUNT` email of the request user; no account reads off.
+
+Gates the refresh-first behaviour of the `sync` action of `financial-account-bank-connection`
+(REST, and the MCP's `syncBank`, which calls the same endpoint): the manual sync asks Salt Edge to
+refresh the connection, waits at most 20 s and then imports. Full behaviour, fields and codes:
+`docs/neo-headless.md`, "Synchronizing (ETP-6154)" → "Refresh first". Single toggle point:
+`FinancialAccountBankConnectionHandler.handleSync`; the PSD2 module receives `refreshFirst` and
+does not know the flag.
+
+**Not gated:** the five PSD2 module messages reworded by `ClassicMessageRemap` (group D, `neo-headless.md` §4.17) on every NEO and MCP exit, flag on or off (intended: a flag-off answer carrying them is reworded too); the scheduled process and Classic's *Get Bank Statement* (they never refresh), the
+duplicate detection, and the `MS` ("Manual sync") list value of `PSD2_FINACC_LOG.SOURCE` (only a
+refresh-first sync writes it).
+
+**Turning it on locally:** `etendo.go.flags.psd2-sync-refresh=true` in `Openbravo.properties` (or
+`ETGO_FLAG_PSD2_SYNC_REFRESH=true`) and restart Tomcat. On a shared environment, create the
+`psd2-sync-refresh` **boolean** setting in Datadog (ConfigCat while it is the fallback) and target
+the account of the tester (lowercase `email` rule).
 
 ### `bank-bounce-suggestions` (ETP-5581) — backend-only, per account, off by default
 

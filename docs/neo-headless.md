@@ -1434,6 +1434,12 @@ router.
 **Fail closed.** A selector that cannot answer (error, unverifiable) refuses the write, exactly like
 one that answered and did not list the id.
 
+**System category and product filters (ETP-6412).** Both filters reuse the request's DAL connection
+without flushing pending writes or borrowing another connection from the pool. The category lookup
+is scoped to the current client. The product lookup applies those category IDs to the selector's
+product candidates. Each lookup uses a savepoint so a recoverable SQL error leaves the transaction
+usable and the affected filter can fall back to the original selector results.
+
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
 with the record's current context.
@@ -6009,6 +6015,91 @@ English only, so they are never relayed. `code` is the stable identity a client 
 `message` is prose. `lastSyncDate` is `EM_PSD2_LAST_SYNC_DATE`, read from the instance the PSD2
 module just stamped (ETP-5582).
 
+**Refresh first (ETP-6500, flag `psd2-sync-refresh`).** Salt Edge fetches from the bank once a
+night, so a payment of today used to show about 24 h later. With the flag **on for the caller's
+account** (`Psd2SyncRefreshFlag`, per account, off by default; section `psd2-sync-refresh` of
+`docs/feature-flags-and-tenant-upgrade.md`), `sync` first asks Salt Edge to refresh the connection
+and then imports what it holds. A refresh requested by the user is not charged and does not count
+against the PSD2 limit of 4 per day. The handler passes `refreshFirst` to
+`AccountTransactionsSync.fetchAccountTransactionsWithResult(finAcc, messages, true)`; the PSD2
+module does not know the flag. Everything runs inside the same account lock: read the id of the
+connection's last attempt, request the refresh (`ConnectionRefresher.refreshForSync`), wait for the
+new attempt at most **20 s** (`MANUAL_SYNC_MAX_WAIT_MS`, the wait budget only), import as before
+(duplicates: Salt Edge transaction id plus the account's import range; pending movements are not
+imported). A refresh that does not complete **never blocks the import**; there is no background
+follow-up and no notification. With the flag **off** the call, the answer and `syncStatus` are
+exactly those above (no refresh, no new field, no code stored, no `MS` log row). The scheduled
+process and Classic's *Get Bank Statement* never refresh, flag or no flag.
+
+The answer keeps `status`, `message`, `lastSyncDate` and `code`, and adds `importedCount`,
+`refreshOutcome` (`REFRESHED`, `COOLDOWN`, `ALREADY_PROCESSING`, `STILL_RUNNING`,
+`RECONNECT_REQUIRED`, `FAILED`) and `nextRefreshInMinutes` (null unless the cooldown told it):
+
+| Case | `status` | `code` | `message` key |
+|---|---|---|---|
+| Refreshed, X > 0 imported | `OK` (`WARNING` with the module's reason when it warned) | absent | `psd2BankSyncImportedOne` / `Many` (+ module reason) |
+| Refreshed, nothing new | `OK` (`WARNING` with the module's reason when it warned) | `BANK_SYNC_NO_NEW_TRANSACTIONS` | `psd2BankSyncNoNewTransactions` (+ module reason) |
+| Still running after 20 s, or Salt Edge 409 | `WARNING` | `BANK_REFRESH_IN_PROGRESS` | `psd2BankSyncRefreshInProgress` (+ imported text when X > 0) |
+| Cooldown (class `ConnectionCannotBeRefreshed`) | `WARNING` | `BANK_REFRESH_COOLDOWN` | `psd2BankSyncCooldown` with the minutes, else `...CooldownUnknown` (+ imported text) |
+| The attempt ended with `fail_at`, `BackgroundRefreshNotAllowed` (the bank refuses an unattended refresh; no reconnect is asked), or any other refresh error | `WARNING` | `BANK_REFRESH_FAILED` | `psd2BankSyncRefreshFailed` (+ imported text) |
+| Consent expired or revoked (`ConsentExpired`, `ConsentRevoked`, `InvalidConsent`), `InvalidCredentials`, `ConnectionDisabled` | `ERROR` | `BANK_RECONNECT_REQUIRED` | `psd2BankSyncReconnectRequired` |
+| The import itself failed | `ERROR` | absent | the PSD2 module's lines, as before |
+| Lock taken / lock unavailable / duplicate check failed | unchanged | unchanged | unchanged |
+
+**How a refusal is classified.** By the Salt Edge **error class first**, never by the HTTP status
+alone: Salt Edge answers 406 for many business errors (`ConnectionDisabled`, `InvalidCredentials`,
+consent expired or revoked, fetch limits), so only `ConnectionCannotBeRefreshed` is a cooldown. A
+409, or `ConnectionAlreadyProcessing`, is "already processing". A 406 with **no** class at all is
+taken as a cooldown, as the last fallback. Any other class is `FAILED`. A refused refresh is logged
+once, at WARN without a stack trace (`ConnectionRefresher`); Classic's own paths keep their logging.
+
+**The module's reason is kept.** The module's own warning lines of the run (the connection is stale
+or went inactive, a per-connection fetch error, the fetch-interval warning of ETP-5181, the
+line-date warning) follow the sentence of the answer, in **every** branch whose final status is
+`WARNING`: imported with a module warning, nothing new with a module warning (the status then
+becomes `WARNING`, the code stays `BANK_SYNC_NO_NEW_TRANSACTIONS`), cooldown, in progress, failed.
+The lines that only say what the answer already says are dropped, recognised by their resolved text
+for the account: `PSD2_TransactionsObtained` ("transactions obtained") and
+`PSD2_NoNewTransactionsFound`. The reconnect branch (`ERROR`) and an import `ERROR` do not append:
+the first has its own sentence, the second already is the module's text. The module's
+`AD_MESSAGE`s are English (or Classic's language), so the ones that can reach the user here are
+reworded by `ClassicMessageRemap` (§4.17, group D) in the request language:
+`PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`,
+`PSD2_ErrorRetrievingRransactionsForTheAccount` (a per-connection fetch error that can accompany the
+first two) and `PSD2_NoActiveConnectionForAccount`. Their parameters (account name, connection id,
+interval) are kept; the provider free text inside them (`{1}` of the stale message, `{2}` of the
+fetch error) is kept as received, in the provider's language. **Double period:** a provider text
+that already ends in a period, followed by the period of the reworded sentence, would read
+`later..`; `ClassicMessageRemap.collapseDoubledPeriod` collapses it to one, only right after such an
+argument. The fetch-error template (`Error: %2.`) closes with a single period after `{2}`; when
+that period repeats right away (`Timeout..`), the closing one is the LAST of the run, so the argument
+keeps the provider's own (`Timeout.`) and the collapse above gives `Error: Timeout.`. A provider
+text with a period in the middle (`Timeout. Retry`) is still cut at its first period (a single
+period is not a run), and the rest stays after the reworded sentence. The line-date warning is not reworded (it only appears on runs that import
+lines).
+
+**Not gated by the flag:** the group D entries of `ClassicMessageRemap` apply on every NEO and MCP
+exit whether or not `psd2-sync-refresh` is on, so any answer carrying those five module messages
+(for example the `sync` answer with the flag off) is reworded too. This is intended.
+
+**Cost and limits.** The wait holds the account's lock, a request and a Tomcat thread up to about
+20 s longer per sync. `psd2.sync.maxConcurrent` (default 10 per node) therefore caps concurrent
+syncs sooner: expect more `BANK_SYNC_LOCK_UNAVAILABLE` under load, and watch it at rollout. The 20 s
+is the wait budget only: the total adds the HTTP calls to Salt Edge and the import, so the SPA's
+45 s client cut can be exceeded; the SPA then falls back to polling `syncStatus` and degrades
+safely (the run still finishes and records its result).
+
+**The `MS` log row** is committed with the imported lines, inside the lock, so a run that never took
+the lock (`IN_PROGRESS`, `BANK_SYNC_LOCK_UNAVAILABLE`) writes no `MS` row. A failure to write the
+row is logged and swallowed (`logManualSync`): it never breaks the sync.
+
+"Salt Edge is still refreshing" is never `IN_PROGRESS`: to the SPA that status means "this account's
+lock is taken, poll `syncStatus`". With the flag on, `syncStatus.lastResult` also carries the `code`
+of the last answer (only then), so a reload shows the same message. **MCP:** `syncBank` calls this
+same endpoint, so it refreshes too (not a divergence of §4.12.9). Each refresh-first run writes one
+`PSD2_FINACC_LOG` row, source `MS` ("Manual sync"), with user and date from the row's own audit
+columns.
+
 *REST: `syncStatus`*, in two forms with the same answer:
 
 - `POST ?action=syncStatus` with body `{"financialAccountIds": ["<id>", ...]}`
@@ -9827,6 +9918,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Names Classic-only UI | `ETVFAC_invoice_type_rectifying`, `ETVFAC_reversed_invoice`, `AEAT349_CINVREV_CHECK`, `AEATSII_EmptyCertificatePath`, `TBAI_CertificateNotValid`, `AEATSII_InvoiceManualSending`, `AEAT390_MARSHALLERROR`, `AEAT303_Periodicity_NotValid`, `AEAT349_Periodicity_NotValid`, `AEAT303_Period_NotDetected`, `AEAT349_Period_NotDetected`, `ETVFAC_Missing_DocType_Config`, `AEATSII_SII_ACCRUAL_DATE_EMPTY`, `TBAI_ConfigNotFound` |
 | Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
+| PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
 
 `ENTRIES` is the source of truth; keep this table in step with it.

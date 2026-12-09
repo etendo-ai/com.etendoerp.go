@@ -885,8 +885,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
           any())).thenAnswer(invocation -> {
@@ -914,8 +917,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
           any())).thenReturn(new AccountTransactionsSync.SyncResult("OK", false));
@@ -935,8 +941,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
           any())).thenReturn(new AccountTransactionsSync.SyncResult("ERROR", false));
@@ -2326,8 +2335,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       lang.when(NeoLanguage::currentCode).thenReturn(language);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),

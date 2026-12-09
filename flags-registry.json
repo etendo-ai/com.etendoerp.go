@@ -1170,6 +1170,38 @@
       }
     },
     {
+      "id": "psd2-sync-refresh",
+      "flagKey": "psd2-sync-refresh",
+      "$notGatedComment": "Not gated, ships whatever the flag says: the five PSD2 module messages reworded by ClassicMessageRemap (group D: PSD2_ConnectionWentInactive, PSD2_ConnectionStaleReconnect, PSD2_ImportDateBeyondMaxInterval, PSD2_ErrorRetrievingRransactionsForTheAccount, PSD2_NoActiveConnectionForAccount) apply on every NEO and MCP exit, so a flag-off answer carrying them is reworded too. Intended.",
+      "symbols": [
+        "FLAG_PSD2_SYNC_REFRESH",
+        "ETGO_FLAG_PSD2_SYNC_REFRESH",
+        "etendo.go.flags.psd2-sync-refresh",
+        "Psd2SyncRefreshFlag",
+        "putRefreshFirstAnswer"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/schemaforge/Psd2SyncRefreshFlag.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "Extended with psd2-sync-refresh as a fourth Flag: the email reaches the context, targeted account true, other false, blank or null email reads off, unset and failing provider read false."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/FinancialAccountBankConnectionHandlerSyncRefreshTest.java",
+            "note": "handleSync with the flag off (two-argument fetch, no new fields, no code stored) and on: one case per refreshOutcome, the module warning reason in every WARNING branch, an ERROR import, and syncStatus lastResult keeping the code."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/ClassicMessageRemapTest.java",
+            "note": "Extended with the group D PSD2 entries (es and en) and the doubled-period collapse (stale reconnect, fetch error)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "custom-fields",
       "flagKey": "custom-fields",
       "symbols": [
