@@ -269,11 +269,17 @@ public final class InvoiceReactivationGuard {
       return new Block(remittances);
     }
 
-    /** "remittance 1000028 (PE)" / "remittances A, B (PE)": the first one's status is shown. */
+    /** "remittance 1000028 (PE)" / "remittances A (CP), B (PE)": each with its own status. */
     String remittanceSummary() {
-      List<String> docNos = remittanceDocNos();
-      return (docNos.size() > 1 ? "remittances " : "remittance ") + String.join(", ", docNos)
-          + " (" + remittances.get(0).status + ")";
+      if (remittances.size() == 1) {
+        return "remittance " + remittances.get(0).documentNo + " (" + remittances.get(0).status
+            + ")";
+      }
+      List<String> parts = new ArrayList<>();
+      for (RemittanceRef ref : remittances) {
+        parts.add(ref.documentNo + " (" + ref.status + ")");
+      }
+      return "remittances " + String.join(", ", parts);
     }
 
     /** The document numbers of {@link #remittances}, in order. */
@@ -476,7 +482,7 @@ public final class InvoiceReactivationGuard {
   /**
    * The 422 for an invoice held by a remittance (ETP-6247 CP-43), same flat shape as
    * {@link #reject}. {@code messageParams}: {@code remittances} (document numbers),
-   * {@code remittanceStatus} and {@code remittanceId} (of the first, which the SPA opens).
+   * {@code remittanceStatuses} (status of each, same order), {@code remittanceStatus} and {@code remittanceId} (of the first, which the SPA opens).
    */
   private static NeoResponse rejectInRemittance(List<RemittanceRef> remittances)
       throws JSONException {
@@ -490,6 +496,11 @@ public final class InvoiceReactivationGuard {
     body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_IN_REMITTANCE)));
     JSONObject messageParams = new JSONObject();
     messageParams.put("remittances", new JSONArray(docNos));
+    List<String> statuses = new ArrayList<>();
+    for (RemittanceRef ref : remittances) {
+      statuses.add(ref.status);
+    }
+    messageParams.put("remittanceStatuses", new JSONArray(statuses));
     messageParams.put("remittanceStatus", first.status);
     messageParams.put("remittanceId", first.id);
     body.put("messageParams", messageParams);

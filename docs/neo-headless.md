@@ -17002,9 +17002,9 @@ payment's details link back to the invoice's schedule details). It is a data fac
 without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
 - **422** (`checkReactivation`, same flat shape as the fiscal one): `messageKeys=["ETGO_InvoiceReactivateInRemittance"]`
   (a plain string key, not an `AD_MESSAGE`, ETP-5692 precedent); `messageParams.remittances` (array of document
-  numbers, ordered), `messageParams.remittanceStatus` and `messageParams.remittanceId` (status code and id of the
+  numbers, ordered), `messageParams.remittanceStatuses` (status code of each, same order), `messageParams.remittanceStatus` and `messageParams.remittanceId` (status code and id of the
   first, which the SPA opens); English `message` fallback, e.g. "Invoice is in remittance 1000028 (PE). Remove it
-  from the remittance to edit it."
+  from the remittance to edit it."; with several, each carries its own status: "Invoice is in remittances 1000006 (CP), 1000045 (PE). ...".
 - **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` whenever
   `reactivationBlocked` is `true` (it stays `true` for either reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields

@@ -590,6 +590,7 @@ public class InvoiceReactivationGuardTest {
     assertEquals(1, params.getJSONArray("remittances").length());
     assertEquals("1000028", params.getJSONArray("remittances").getString(0));
     assertEquals("PE", params.getString("remittanceStatus"));
+    assertEquals("PE", params.getJSONArray("remittanceStatuses").getString(0));
     assertEquals("REM-1", params.getString("remittanceId"));
     assertEquals("Invoice is in remittance 1000028 (PE). Remove it from the remittance to edit it.",
         body.getString("message"));
@@ -618,7 +619,9 @@ public class InvoiceReactivationGuardTest {
     assertEquals("1000028", params.getJSONArray("remittances").getString(1));
     assertEquals("REM-A", params.getString("remittanceId"));
     assertEquals("CT", params.getString("remittanceStatus"));
-    assertTrue(body.getString("message").contains("remittances 1000020, 1000028 (CT)"));
+    assertEquals("CT", params.getJSONArray("remittanceStatuses").getString(0));
+    assertEquals("PE", params.getJSONArray("remittanceStatuses").getString(1));
+    assertTrue(body.getString("message").contains("remittances 1000020 (CT), 1000028 (PE)."));
   }
 
   /** A voided remittance and an inactive line are filtered by the HQL: no row, no block. */
