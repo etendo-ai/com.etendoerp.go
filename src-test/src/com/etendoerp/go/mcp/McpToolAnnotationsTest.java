@@ -54,8 +54,9 @@ class McpToolAnnotationsTest {
         "etendo_list_attachments", "etendo_get_document_pdf", "etendo_extract_invoice_document", "etendo_job_status",
         "etendo_whoami", "etendo_how_to"),
         McpToolAnnotations.READ_ONLY);
-    assertEquals(Set.of("etendo_send_document_email", "etendo_extract_invoice_document"),
-        McpToolAnnotations.OPEN_WORLD);
+    // ETP-6567: etendo_batch is open-world: a step of its 'steps' form may send an email.
+    assertEquals(Set.of("etendo_send_document_email", "etendo_extract_invoice_document",
+        "etendo_batch"), McpToolAnnotations.OPEN_WORLD);
   }
 
   @Test
@@ -142,7 +143,9 @@ class McpToolAnnotationsTest {
     // Only the tools that reach outside the ERP are open-world (ETP-5715): the email send (third
     // parties) and the document extraction (an external AI model); the attachment tools hand links
     // to the user and reach nobody else.
+    // ETP-6567: etendo_batch is open-world too: a step of its 'steps' form may send an email.
     assertEquals("etendo_send_document_email".equals(tool)
-        || "etendo_extract_invoice_document".equals(tool), hints.getBoolean("openWorldHint"), tool);
+        || "etendo_extract_invoice_document".equals(tool) || "etendo_batch".equals(tool),
+        hints.getBoolean("openWorldHint"), tool);
   }
 }
