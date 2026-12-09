@@ -933,10 +933,14 @@ public class FinancialAccountBankConnectionHandlerRoutingTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
       BankConnectionHandlerTestSupport.stubObContext(obContext);
       lang.when(NeoLanguage::currentCode).thenReturn("en_US");
+      // The flag is a process-wide read; these cases are about the sync without the refresh, so it
+      // is pinned off rather than left to whatever state an earlier test left in the JVM.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(any(), any()))
           .thenAnswer(fetch);
       return handler.handle(postContext("sync", new JSONObject().put(PARAM_ACCOUNT_ID, ACCOUNT_ID)));
