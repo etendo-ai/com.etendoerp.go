@@ -43,6 +43,7 @@ import com.etendoerp.go.schemaforge.ProductMovementsPolicy;
 import com.etendoerp.go.schemaforge.CurrencyConversionV2Flag;
 import com.etendoerp.go.schemaforge.SepaRemittancesFlag;
 import com.etendoerp.go.schemaforge.SiiImportDuaFlag;
+import com.etendoerp.go.schemaforge.TaxReportFlag;
 import com.etendoerp.go.support.SupportFeatureFlags;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
@@ -146,6 +147,12 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * CustomFieldsFlag} stays the one evaluator of the key; the custom fields Settings entry, the
  * custom fields tab and the grid columns read this capability and never evaluate the flag.</p>
  *
+ * <p>{@code capabilities.dynamicTaxReport} (ETP-6618) mirrors the backend-only
+ * {@code dynamic-tax-report} flag. Same shape as {@code currencyConversionV2}: per account, outside
+ * the admin branch. {@link TaxReportFlag} stays the one evaluator of the key; the report viewer
+ * reads this capability to open the Tax Report on the dynamic engine or on the old viewer, and
+ * never evaluates the flag.</p>
+ *
  * GET /webhooks/SFWindowAccessMap
  */
 public class SFWindowAccessMap extends BaseWebhookService {
@@ -220,6 +227,13 @@ public class SFWindowAccessMap extends BaseWebhookService {
    * #INVOICE_INBOX}.
    */
   private static final String CUSTOM_FIELDS = "customFields";
+
+  /**
+   * JSON key used for the {@code dynamic-tax-report} backend-only flag's capability signal
+   * (ETP-6618). Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #CURRENCY_CONVERSION_V2}.
+   */
+  private static final String DYNAMIC_TAX_REPORT = "dynamicTaxReport";
 
   /** Access-tier value for a role with full (read+write) access to a window. */
   private static final String FULL = "full";
@@ -358,6 +372,9 @@ public class SFWindowAccessMap extends BaseWebhookService {
 
     // ETP-6587 — same account, same reasoning; CustomFieldsFlag never throws (false on any error).
     capabilities.put(CUSTOM_FIELDS, CustomFieldsFlag.isEnabledFor(accountEmail));
+
+    // ETP-6618 — same account, same reasoning; TaxReportFlag never throws (false on any error).
+    capabilities.put(DYNAMIC_TAX_REPORT, TaxReportFlag.isEnabledFor(accountEmail));
 
     JSONObject result = new JSONObject();
     result.put(WINDOW_ACCESS, windowAccess);

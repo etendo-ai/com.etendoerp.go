@@ -630,6 +630,32 @@ public final class GoFeatureFlags {
   public static final String FLAG_CURRENCY_CONVERSION_V2 = "currency-conversion-v2";
 
   /**
+   * ETP-6618 — the <b>Tax Report</b> on the dynamic report engine. Positive polarity: {@code true}
+   * = the new behaviour; the default and every failure read {@code false}, which is the Tax Report
+   * as it was before ETP-6618.
+   *
+   * <p><b>What it gates.</b> {@code TaxReportHandler}: on, it honours the view parameters
+   * ({@code groupBy}, {@code taxIds}, {@code taxCategoryIds}, {@code search}, {@code sort},
+   * {@code sortDirection}), answers the {@code view} block only (groups per transaction side,
+   * KPIs, Etendo document-type names; no classic {@code purchase} / {@code sales} sections) and
+   * declares those parameters to the MCP ({@code generate_tax_report}), dropping {@code taxId},
+   * {@code showDetails}, {@code groupByBp} and {@code bpNameType}; off, the answer and the declared
+   * parameters are exactly the pre-ETP-6618 ones. Independent of {@code dynamic-reports} and
+   * {@code dynamic-balance-reports}: neither turns the Tax Report dynamic, and this one turns no
+   * Finance report dynamic.
+   *
+   * <p><b>One reader.</b> Only {@code TaxReportFlag} reads this key, evaluated per request and
+   * never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the request user;
+   * no account, no email or a failed lookup reads off. Locally
+   * {@code etendo.go.flags.dynamic-tax-report} / {@code ETGO_FLAG_DYNAMIC_TAX_REPORT}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. The web client reads
+   * {@code capabilities.dynamicTaxReport} off {@code SFWindowAccessMap} and never evaluates the
+   * flag. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_DYNAMIC_TAX_REPORT = "dynamic-tax-report";
+
+  /**
    * ConfigCat SDK key. Set ⇒ flags come from ConfigCat and can be flipped without a restart; unset
    * ⇒ {@link PropertiesFeatureProvider} resolves them from local configuration.
    */

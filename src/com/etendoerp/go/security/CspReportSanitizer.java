@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
@@ -44,12 +45,11 @@ public final class CspReportSanitizer {
   /** Hosts of the Google sign-in flow; the SPA verifies identity server-side, so none is allowed. */
   private static final Set<String> SSO_HOSTS = Set.of("accounts.google.com", "apis.google.com",
       "www.gstatic.com");
-  /**
-   * Hosts of the marketing tag (Google Tag Manager + HubSpot, ETP-6363). Labelling only: the policy
-   * allows just the HubSpot pixel origin in {@code img-src}.
-   */
-  private static final Set<String> MARKETING_HOSTS = Set.of("track.hubspot.com",
-      "www.googletagmanager.com", "js.hs-scripts.com", "js.hs-analytics.net", "js.hs-banner.com");
+  /** Host matching labels reports across directives. CspPolicy defines the allowed sources. */
+  private static final Set<String> MARKETING_HOSTS = Stream.concat(
+      CspPolicy.MARKETING_CONNECT_ORIGINS.stream().map(CspReportSanitizer::host),
+      Stream.of(host(CspPolicy.HUBSPOT_TRACKING_ORIGIN), "js.hs-scripts.com",
+          "js.hs-analytics.net")).collect(Collectors.toUnmodifiableSet());
   private static final Set<String> PREVIEW_DIRECTIVES = Set.of("frame-src", "img-src",
       "object-src", "media-src", "child-src");
   private static final Set<String> EXTENSION_SCHEMES = Set.of("chrome-extension", "moz-extension",

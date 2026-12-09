@@ -348,10 +348,10 @@ class AccountTargetedFlagTest {
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
       obContext.when(OBContext::getOBContext).thenReturn(context);
-      OBDal dal = mock(OBDal.class);
-      obDal.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      OBDal requestDal = mock(OBDal.class);
+      obDal.when(OBDal::getInstance).thenReturn(requestDal);
       OBQuery<Account> query = mock(OBQuery.class);
-      when(dal.createQuery(eq(Account.class), anyString())).thenReturn(query);
+      when(requestDal.createQuery(eq(Account.class), anyString())).thenReturn(query);
       when(query.uniqueResult()).thenAnswer(invocation -> account.get());
       return withProvider(flag, provider, flag.reader());
     }

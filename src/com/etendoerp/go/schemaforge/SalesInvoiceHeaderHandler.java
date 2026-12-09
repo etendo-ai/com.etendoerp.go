@@ -206,6 +206,11 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     if (invoiceGuard != null) {
       return invoiceGuard;
     }
+    // ETP-6419: a write may only set a VERI*FACTU invoice type the SIF tab offers (never F3).
+    NeoResponse invTypeRefusal = VerifactuInvTypeGuard.check(context);
+    if (invTypeRefusal != null) {
+      return invTypeRefusal;
+    }
     NeoHandlerUtils.mirrorAccountingDateOnCreate(context, "invoiceDate", "accountingDate");
     // ETP-5840 (QA CP-12b): an update that changes the invoice date copies it into the accounting
     // and operation dates, as the UI callout does; before the rate guard, which reads that date.

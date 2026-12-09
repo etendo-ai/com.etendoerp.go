@@ -46,11 +46,30 @@ class CspPolicyTest {
         "frame-src 'self' blob:", "report-uri /sws/go/csp-report", "report-to csp-endpoint"}) {
       assertTrue(csp.contains(d), d);
     }
-    assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"));
+    assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"
+        + " https://www.googletagmanager.com https://www.google-analytics.com"
+        + " https://region1.google-analytics.com https://analytics.google.com"
+        + " https://region1.analytics.google.com https://stats.g.doubleclick.net https://www.google.com"
+        + " https://forms.hscollectedforms.net https://js.hs-banner.com; "));
   }
 
   @Test
-  void hubSpotPixelOriginIsAllowedInImgSrcOnly() {
+  void includesMarketingConnectOrigins() {
+    String csp = CspPolicy.reportOnlyValue("/r", List.of("https://glitchtip.example.com"));
+    String connect = java.util.Arrays.stream(csp.split("; "))
+        .filter(d -> d.startsWith("connect-src ")).findFirst().orElseThrow();
+    int previous = connect.indexOf(CspPolicy.AWS_RUM_ORIGIN);
+    for (String origin : CspPolicy.MARKETING_CONNECT_ORIGINS) {
+      assertTrue(origin.matches("https://[a-z0-9.-]+"), origin);
+      int at = connect.indexOf(origin);
+      assertTrue(at > previous, origin);
+      previous = at;
+    }
+    assertTrue(connect.indexOf("https://glitchtip.example.com") > previous);
+  }
+
+  @Test
+  void hubSpotPixelAndSaltEdgeLogoAreAllowedInImgSrcOnly() {
     String csp = CspPolicy.reportOnlyValue("/r", List.of());
     String img = null;
     for (String d : csp.split("; ")) {
@@ -58,9 +77,10 @@ class CspPolicyTest {
         img = d;
       } else {
         assertFalse(d.contains(CspPolicy.HUBSPOT_TRACKING_ORIGIN), d);
+        assertFalse(d.contains(CspPolicy.SALT_EDGE_LOGO_ORIGIN), d);
       }
     }
-    assertEquals("img-src 'self' blob: data: " + CspPolicy.HUBSPOT_TRACKING_ORIGIN, img);
+    assertEquals("img-src 'self' blob: data: https://track.hubspot.com https://d1uuj3mi6rzwpm.cloudfront.net", img);
     assertFalse(img.contains("*"));
   }
 

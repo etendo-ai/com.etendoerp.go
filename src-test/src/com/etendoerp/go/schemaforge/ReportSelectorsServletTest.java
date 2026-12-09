@@ -333,7 +333,8 @@ class ReportSelectorsServletTest {
         "bpartner", "product", "product-all", "warehouse", "project", "org",
         "account", "acctschema", "accounting", "year", "currency", "tax"
     })
-    @DisplayName("returns 200 with valid JSON for each selector type")
+    @DisplayName("returns 200 with valid JSON for each selector type; the paged data query ends"
+        + " its ORDER BY with the unique id, the count query is not ordered")
     void selectorTypeReturns200(String type) throws Exception {
       configureAuthenticatedGet(type);
 
@@ -345,6 +346,16 @@ class ReportSelectorsServletTest {
       assertTrue(json.has("items"));
       assertTrue(json.has("totalCount"));
       assertTrue(json.has("hasMore"));
+
+      // ETP-6618: LIMIT / OFFSET over an order tied on every key (two taxes with the same name)
+      // repeats or skips rows across pages; the id makes the order total. Count first, data second.
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      String countSql = sql.getAllValues().get(0);
+      String dataSql = sql.getAllValues().get(1);
+      assertFalse(countSql.contains("ORDER BY"), countSql);
+      assertTrue(dataSql.contains("ORDER BY"), dataSql);
+      assertTrue(dataSql.endsWith(", id"), dataSql);
     }
 
     @Test
@@ -806,6 +817,58 @@ class ReportSelectorsServletTest {
         assertTrue(sqlRun().get(0).contains("isactive='Y'"), type);
         clearInvocations(session);
       }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "tax", "tax-category" })
+    @DisplayName("tax and tax-category read the client's and System's rows, inactive ones listed last and flagged")
+    @SuppressWarnings("unchecked")
+    void taxSelectorsIncludeSystemAndInactiveRows(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(countQuery.uniqueResult()).thenReturn(2);
+      when(dataQuery.list()).thenReturn(Arrays.asList(
+          new Object[]{ "AA11BB22", "IVA 21%", "IVA 21%", "Y" },
+          new Object[]{ "CC33DD44", "IVA Normal", "IVA Normal", "N" }));
+
+      servlet.doGet(request, response);
+
+      List<String> sql = sqlRun();
+      for (String q : sql) {
+        assertTrue(q.contains("ad_client_id IN (:clientId, '0')"), q);
+        assertFalse(q.contains("isactive='Y'"), q);
+      }
+      assertTrue(sql.get(1).contains("ORDER BY isactive DESC, name"), sql.get(1));
+      // Another client's rows stay out: the only client bound is the caller's own (plus '0').
+      verify(countQuery).setParameter("clientId", TEST_CLIENT_ID);
+      verify(dataQuery).setParameter("clientId", TEST_CLIENT_ID);
+      JSONArray items = new JSONObject(getResponseBody()).getJSONArray("items");
+      assertEquals("Y", items.getJSONObject(0).getString("active"));
+      assertEquals("N", items.getJSONObject(1).getString("active"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "tax", "tax-category" })
+    @DisplayName("tax and tax-category ids bind IN (:ids) under the client-or-System scope and return active")
+    @SuppressWarnings("unchecked")
+    void taxSelectorIdsKeepTheScopeAndTheActiveFlag(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(request.getParameter("ids")).thenReturn("AA11BB22, CC33DD44");
+      when(countQuery.uniqueResult()).thenReturn(1);
+      when(dataQuery.list()).thenReturn(Collections.singletonList(
+          new Object[]{ "CC33DD44", "IVA Viejo", "IVA Viejo", "N" }));
+
+      servlet.doGet(request, response);
+
+      String pk = type.equals("tax") ? "c_tax_id" : "c_taxcategory_id";
+      for (String sql : sqlRun()) {
+        assertTrue(sql.contains(pk + " IN (:ids)"), sql);
+        assertTrue(sql.contains("ad_client_id IN (:clientId, '0')"), sql);
+      }
+      verify(dataQuery).setParameterList("ids", Arrays.asList("AA11BB22", "CC33DD44"));
+      verify(dataQuery).setParameter("clientId", TEST_CLIENT_ID);
+      JSONObject item = new JSONObject(getResponseBody()).getJSONArray("items").getJSONObject(0);
+      assertEquals("CC33DD44", item.getString("id"));
+      assertEquals("N", item.getString("active"));
     }
 
     @Test
