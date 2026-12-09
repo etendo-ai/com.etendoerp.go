@@ -529,6 +529,17 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   are stored under, `declarationOrgId`) and year. Per period the latest **submitted** one wins
   (highest `DECL_SEQ`); a period with none submitted uses its latest draft. `superseded` counts the
   other declarations of the period.
+- **A submitted 303 wins over an overlapping draft of the other periodicity (ETP-5716):** a
+  period winner that is a draft and covers any month a submitted winner covers (a monthly draft
+  `01` under a submitted `T1`, a draft `T1` over a submitted `01`) is ignored entirely
+  (`Fiscal390PreloadAggregator.draftsCoveredBySubmitted`): it adds no figure, no [78], no [112],
+  does not appear in `declarations`, is not computed live, and is reported once as
+  `DRAFT_303_IGNORED` (`periods` = the ignored drafts) instead of `DRAFT_303`. Before this, a
+  quarterly year with T1–T4 submitted plus a monthly draft `01` counted January twice
+  (`INGRESAR_01` on top of T1's `INGRESAR_03`) and turned the year `monthly`. A draft of months
+  no submitted 303 covers still counts, with `DRAFT_303`. The rule lives in `aggregate`, so the
+  preload, the server-side preload of `generate` / `submit` and the incidents (all through
+  `aggregateYear`) apply it alike.
 - **Boxes of a period:** submitted with a submission snapshot → the frozen `boxes`
   (`source: snapshot`); draft, or a legacy submitted one without snapshot → computed live like
   `GET /fiscal303/boxes` (`source: live`, one classic compute per period). Either way the
@@ -544,7 +555,9 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   303 deducted from it on top. For an ordinary 303, [70] = [109] = 0 and [69] − [112] = [71]; a 303
   without [112] (every one before 2026) counts 0. `tipo_declaracion` (`manualData.identification`)
   tells a credit to compensate from a refund. In the mapping below, "[69]" is this figure.
-- **Periodicity / missing periods:** monthly when the year has any monthly 303, else quarterly. A
+- **Periodicity / missing periods:** monthly when the year has any monthly 303, else quarterly —
+  counting only the submitted ones when there are any (a draft cannot change the periodicity the
+  submitted declarations set; with none submitted, the drafts decide). A
   quarter covers its three months, so a year that switched to monthly is not short. The periods
   not covered are `missingPeriods` (+ `MISSING_303`).
 
@@ -620,7 +633,7 @@ preloaded (stored empty) or was left out of date is rejected, so that case is th
   "totals": { "85": "0.00", "95": "…", "96": "…", "97": "…", "98": "…", "662": "…" },
   "territory": false, "carryOverKnown": true,
   "expectedResult": "…",
-  "warnings": [ { "code": "MISSING_303 | LAST_PERIOD_MISSING | DRAFT_303 | PRIOR_CARRY_UNKNOWN | REFUND_WITHOUT_MONTHLY_REGISTER | COMPUTE_FAILED", "periods": "T4" } ]
+  "warnings": [ { "code": "MISSING_303 | LAST_PERIOD_MISSING | DRAFT_303 | DRAFT_303_IGNORED | PRIOR_CARRY_UNKNOWN | REFUND_WITHOUT_MONTHLY_REGISTER | COMPUTE_FAILED", "periods": "T4" } ]
 }
 ```
 

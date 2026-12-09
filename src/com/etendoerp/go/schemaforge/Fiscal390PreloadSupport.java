@@ -22,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -120,8 +121,13 @@ class Fiscal390PreloadSupport {
     Map<Fiscal390PreloadAggregator.Decl303, BaseOBObject> loaded = loadDeclarations(year);
     List<Fiscal390PreloadAggregator.Decl303> winners =
         Fiscal390PreloadAggregator.selectWinners(loaded.keySet());
+    // A draft a submitted 303 already covers is left out by `aggregate`: no live compute for it.
+    Set<Fiscal390PreloadAggregator.Decl303> ignored =
+        Fiscal390PreloadAggregator.draftsCoveredBySubmitted(winners);
     for (Fiscal390PreloadAggregator.Decl303 d : winners) {
-      resolveBoxes(d, loaded.get(d), orgId, year);
+      if (!ignored.contains(d)) {
+        resolveBoxes(d, loaded.get(d), orgId, year);
+      }
     }
     return Fiscal390PreloadAggregator.addFuelAdvancePayment(
         Fiscal390PreloadAggregator.aggregate(winners, monthlyReturn), year);

@@ -232,6 +232,84 @@ public class Fiscal390PreloadAggregatorTest {
     assertEquals(1, submitted.superseded);
   }
 
+  /** A draft (live) 303 whose raw [27] accrued / [29] deductible give the result. */
+  private static Decl303 draft(String period, String accrued, String deductible) {
+    Decl303 d = new Decl303("draft-" + period, period, "draft", false, 0);
+    d.source = Fiscal390PreloadSupport.SOURCE_LIVE;
+    d.tipo = "I";
+    d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(boxes(27, accrued, 29, deductible),
+        Collections.emptyMap());
+    return d;
+  }
+
+  /**
+   * ETP-5716 QA repro: T1-T4 submitted (quarterly) plus monthly DRAFTS 01 and 02. The drafts cover
+   * months T1 already submitted, so they are ignored: January is not counted twice, the year stays
+   * quarterly, and a DRAFT_303_IGNORED warning names them (no DRAFT_303 for them).
+   */
+  @Test
+  public void testDraftOverlappingASubmittedPeriodIsIgnored() {
+    Map<Integer, BigDecimal> fuel = boxes(112, "1");
+    Result r = Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+        decl("T1", "3.15", "0", "I"), decl("T2", "10", "0", "I"), decl("T3", "10", "0", "I"),
+        decl("T4", "10", "0", "I"), draft("01", "3.15", "0"),
+        withBoxes(draft("02", "5", "0"), fuel)), false);
+
+    assertEquals(Fiscal390PreloadAggregator.PERIODICITY_QUARTERLY, r.periodicity);
+    assertEquals("0.00", in(r, "INGRESAR_01"));
+    assertEquals("0.00", in(r, "INGRESAR_02"));
+    assertEquals("3.15", in(r, "INGRESAR_03"));
+    assertEquals("33.15", r.expectedResult.toPlainString());
+    assertEquals("0.00", r.fuelAdvancePayment.toPlainString());
+    assertEquals(4, r.declarations.size());
+    assertTrue(r.missingPeriods.isEmpty());
+    assertFalse(hasWarning(r, Fiscal390PreloadAggregator.W_DRAFT));
+    assertTrue(r.warnings.stream().anyMatch(w -> Fiscal390PreloadAggregator.W_DRAFT_IGNORED
+        .equals(w.get("code")) && "01,02".equals(w.get("periods"))));
+  }
+
+  /** A draft for months no submitted 303 covers still counts, and keeps its DRAFT_303 warning. */
+  @Test
+  public void testDraftOfAnUncoveredPeriodStillCounts() {
+    Result r = Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+        decl("T1", "10", "0", "I"), draft("T2", "5", "0")), false);
+
+    assertEquals("5.00", in(r, "INGRESAR_06"));
+    assertTrue(hasWarning(r, Fiscal390PreloadAggregator.W_DRAFT));
+    assertFalse(hasWarning(r, Fiscal390PreloadAggregator.W_DRAFT_IGNORED));
+  }
+
+  /** A monthly draft must not flip a quarterly year (set by the submitted 303s) to monthly. */
+  @Test
+  public void testDraftsDoNotChangeThePeriodicityOfTheSubmittedDeclarations() {
+    Result r = Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+        decl("T1", "10", "0", "I"), draft("04", "5", "0")), false);
+
+    assertEquals(Fiscal390PreloadAggregator.PERIODICITY_QUARTERLY, r.periodicity);
+    assertEquals("5.00", in(r, "INGRESAR_04"));
+    assertEquals(Arrays.asList("T2", "T3", "T4"), r.missingPeriods);
+  }
+
+  /** A partial overlap is enough: a quarterly draft T1 over a submitted monthly 01 is ignored. */
+  @Test
+  public void testQuarterlyDraftOverASubmittedMonthIsIgnored() {
+    Decl303 t1 = draft("T1", "30", "0");
+    assertTrue(Fiscal390PreloadAggregator.draftsCoveredBySubmitted(
+        Arrays.asList(decl("01", "10", "0", "I"), t1)).contains(t1));
+    Result r = Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+        decl("01", "10", "0", "I"), t1), false);
+    assertEquals(Fiscal390PreloadAggregator.PERIODICITY_MONTHLY, r.periodicity);
+    assertEquals("0.00", in(r, "INGRESAR_03"));
+    assertEquals("10.00", r.expectedResult.toPlainString());
+  }
+
+  private static Decl303 withBoxes(Decl303 d, Map<Integer, BigDecimal> extra) {
+    Map<Integer, BigDecimal> b = new HashMap<>(d.boxes);
+    b.putAll(extra);
+    d.boxes = b;
+    return d;
+  }
+
   // ── aggregation ─────────────────────────────────────────────────────
 
   /** Quarterly year: payments to the quarter's closing month, last-period credit to [97]. */

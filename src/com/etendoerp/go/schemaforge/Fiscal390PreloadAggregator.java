@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,7 +39,11 @@ import java.util.TreeSet;
  *
  * <p><b>Which 303 counts for a period.</b> A period can have several declarations (the
  * rectificativa flow, {@code DECL_SEQ}). The winner is the latest SUBMITTED one; a period with no
- * submitted declaration uses its latest draft ({@link #selectWinners}).
+ * submitted declaration uses its latest draft ({@link #selectWinners}). A submitted declaration
+ * also wins over a draft of an OVERLAPPING period of the other periodicity (a monthly draft 01
+ * under a submitted T1, a draft T1 over a submitted 01): such a draft is ignored entirely
+ * ({@link #draftsCoveredBySubmitted}, warning {@link #W_DRAFT_IGNORED}), and the year's
+ * periodicity is the submitted declarations' whenever there are any.
  *
  * <p><b>The figure of a period</b> is box [69] of the winner minus its fuel advance payment [112],
  * after its manual overrides and the 303 derivation ({@link #effectiveBoxes}, a port of the
@@ -105,6 +110,7 @@ final class Fiscal390PreloadAggregator {
   static final String W_MISSING = "MISSING_303";
   static final String W_LAST_PERIOD_MISSING = "LAST_PERIOD_MISSING";
   static final String W_DRAFT = "DRAFT_303";
+  static final String W_DRAFT_IGNORED = "DRAFT_303_IGNORED";
   static final String W_PRIOR_CARRY_UNKNOWN = "PRIOR_CARRY_UNKNOWN";
   static final String W_REFUND_WITHOUT_REGISTER = "REFUND_WITHOUT_MONTHLY_REGISTER";
   static final String W_COMPUTE_FAILED = "COMPUTE_FAILED";
@@ -214,6 +220,32 @@ final class Fiscal390PreloadAggregator {
     }
     winners.sort(PERIOD_ORDER);
     return winners;
+  }
+
+  /**
+   * The draft winners that cover a month a SUBMITTED winner already covers, whatever the
+   * periodicity of either (a quarter covers its three months): a submitted declaration wins over a
+   * draft of any overlapping period, so such a draft is ignored entirely — it never adds a month
+   * twice (a monthly draft 01 over a submitted T1) and never sets the year's periodicity. Identity
+   * set ({@code Decl303} has no equals).
+   *
+   * @param winners the period winners ({@link #selectWinners})
+   * @return the drafts to ignore; empty when none
+   */
+  static Set<Decl303> draftsCoveredBySubmitted(Collection<Decl303> winners) {
+    Set<Integer> submittedMonths = new TreeSet<>();
+    for (Decl303 d : winners) {
+      if (d.submitted) {
+        submittedMonths.addAll(coveredMonths(d.period));
+      }
+    }
+    Set<Decl303> out = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Decl303 d : winners) {
+      if (!d.submitted && !Collections.disjoint(coveredMonths(d.period), submittedMonths)) {
+        out.add(d);
+      }
+    }
+    return out;
   }
 
   private static boolean better(Decl303 candidate, Decl303 current) {
@@ -350,9 +382,16 @@ final class Fiscal390PreloadAggregator {
    */
   static Result aggregate(List<Decl303> winners, boolean monthlyReturn) {
     Result r = new Result();
-    List<Decl303> ordered = new ArrayList<>(winners);
+    Set<Decl303> ignored = draftsCoveredBySubmitted(winners);
+    List<Decl303> ordered = new ArrayList<>();
+    for (Decl303 d : winners) {
+      if (!ignored.contains(d)) {
+        ordered.add(d);
+      }
+    }
     ordered.sort(PERIOD_ORDER);
     r.declarations.addAll(ordered);
+    reportIgnoredDrafts(r, ignored);
 
     fillPeriodicityAndMissing(r, ordered);
     Decl303 last = lastUsablePeriod(ordered);
@@ -440,13 +479,20 @@ final class Fiscal390PreloadAggregator {
     return SOURCE_ERROR.equals(d.source);
   }
 
-  /** Sets {@link Result#periodicity} and the missing periods from the months the 303s cover. */
+  /**
+   * Sets {@link Result#periodicity} and the missing periods from the months the 303s cover. The
+   * periodicity is the submitted declarations' when there are any (a draft cannot change it), else
+   * the drafts'.
+   */
   private static void fillPeriodicityAndMissing(Result r, List<Decl303> ordered) {
     Set<Integer> covered = new TreeSet<>();
+    boolean anySubmitted = ordered.stream().anyMatch(d -> d.submitted);
     boolean anyMonthly = false;
     for (Decl303 d : ordered) {
       covered.addAll(coveredMonths(d.period));
-      anyMonthly |= !d.period.startsWith("T");
+      if (d.submitted || !anySubmitted) {
+        anyMonthly |= !d.period.startsWith("T");
+      }
     }
     r.periodicity = anyMonthly ? PERIODICITY_MONTHLY : PERIODICITY_QUARTERLY;
     fillMissing(r, covered, anyMonthly);
@@ -562,6 +608,20 @@ final class Fiscal390PreloadAggregator {
     if (!drafts.isEmpty()) {
       r.warnings.add(warning(W_DRAFT, String.join(",", drafts)));
     }
+  }
+
+  /** {@link #W_DRAFT_IGNORED} for the drafts {@link #draftsCoveredBySubmitted} left out. */
+  private static void reportIgnoredDrafts(Result r, Set<Decl303> ignored) {
+    if (ignored.isEmpty()) {
+      return;
+    }
+    List<Decl303> sorted = new ArrayList<>(ignored);
+    sorted.sort(PERIOD_ORDER);
+    List<String> periods = new ArrayList<>();
+    for (Decl303 d : sorted) {
+      periods.add(d.period);
+    }
+    r.warnings.add(warning(W_DRAFT_IGNORED, String.join(",", periods)));
   }
 
   /** The last 303 files to several administrations: any foral percentage [89]-[92] &gt; 0. */
