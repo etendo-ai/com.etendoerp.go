@@ -574,6 +574,8 @@ This is also simply what the rest of the platform does. Core's own serializers
 the server's zone — and the datetime one emits the real offset (`ZZZZZ`), never a fixed `Z`. The
 five formatters were the outliers, not the norm.
 
+**A real moment is the opposite case: `NeoDateFormat.toWireInstant`.** A process timestamp (e.g. `M_Transaction.TrxProcessDate`, exposed as `etgoProcessTime`) is not a civil date: it is an instant stored as the server wall clock, and a client in another zone can only show its right time and day by converting it. `toWireInstant` renders it as `yyyy-MM-dd'T'HH:mm:ss+HH:mm` in the server's own zone (`ZoneId.systemDefault()`, the same shape as core's `created`/`updated`; UTC is `+00:00`, never `Z`, and it is never hardcoded to UTC), with the offset in force at that instant. A date filter on such a field must send `minutesTimezoneOffset` per criterion (see `docs/feature-flags-and-tenant-upgrade.md`, ETP-6620). Use `toWireDateTime` only for civil business dates.
+
 Inbound counterpart: `BankStatementsSupport.parseIsoDate` accepts a zone-less ISO string as well
 as an instant, so a value NEO emitted and a client echoed back round-trips instead of collapsing
 to its fallback (`new Date()` — i.e. silently substituting today for the statement's real day).
