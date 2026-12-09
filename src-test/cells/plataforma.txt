@@ -4,7 +4,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (688)
+# --- con mocks (689)
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest
@@ -134,6 +134,7 @@ com.etendoerp.go.mcp.McpVerbsSectionTest
 com.etendoerp.go.mcp.McpWhoamiToolTest
 com.etendoerp.go.mcp.McpWriteUsageTest
 com.etendoerp.go.mcp.McpWindowDeclaredActionsTest
+com.etendoerp.go.mcp.McpWindowSectionTest
 com.etendoerp.go.mcp.McpWriteGateTest
 com.etendoerp.go.mcp.McpWriteRequestSupportClearedMandatoryTest
 com.etendoerp.go.mcp.McpWriteRequestSupportFkSentinelTest
