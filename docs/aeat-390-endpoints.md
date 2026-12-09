@@ -87,13 +87,15 @@ The values the user types (compensations, territory percentages, monthly results
 [87–91], `COMMON_TERRITORY_COMPENSATION` [93], `INGRESAR_01..12`, `DEVOLVER_01..12`,
 `TOTAL_LASTPERIOD` [97], `TOTAL_LASTPERIOD_DEVOLVER` [98], `LIQANUAL_ENDCOMPENSATION` [662],
 `390REAGYP` [101], `390USED_GOODS` [227], `390TRAVEL_AGENCY` [228],
-`390OPSUJETASCONOSS` [127], `390OPSINTRAGRUPO` [128], `OPER_MONTHLYRETURN` [111].
+`390OPSUJETASCONOSS` [127], `390OPSINTRAGRUPO` [128], `OPER_MONTHLYRETURN` [111],
+`390FUEL_ADVANCE_PAYMENT` [112] (2026 layout and later only, see below).
 
 `390OTHER_UEMENBER` (old box [112], *Entregas de bienes objeto de instalación o montaje en otros
 Estados miembros*) is NOT read: box [112] is not part of the 2025 model (AEAT record design
 DR390e2025), and classic only prints it from the obsolete 2015/2018 page-6 writers that
-`AEAT390Report2021.generateTXTPage6` replaced. A stored value is ignored. (The 2026 model
-reintroduces a box [112] with a different meaning — not covered here.)
+`AEAT390Report2021.generateTXTPage6` replaced. A stored value is ignored. The 2026 model
+reintroduces a box [112] with a different meaning, read from the new key
+`390FUEL_ADVANCE_PAYMENT` (see *Computed boxes*).
 
 They are read from the latest declaration's `manualData.aeatInputs` (object key → string value,
 decimal comma accepted) and, for `boxes`/`generate`, overridden by query parameters of the same
@@ -168,11 +170,11 @@ Classic computes these on the bean or while writing TXT page 6
 liquidation mode (no territory percentage):
   [84] = [65] + [658]
   [85] = LIQANUAL_COMPENSATION (only when ≥ 0.01)
-  [86] = [84] + [659] − LIQANUAL_COMPENSATION
+  [86] = [84] + [659] − LIQANUAL_COMPENSATION − [112]
 territory mode (any of [87]–[91] > 0):
   [84] = [65] + [661] + [658]    (classic does not take [661] off this slot)
   [92] = round2([84] × [87] / 100), HALF_UP
-  [94] = [92] + [659] − [93]
+  [94] = [92] + [659] − [93] − [112]
 [95] = Σ INGRESAR_01..12      [96] = Σ DEVOLVER_01..12 (only with ISMONTHLYRETURN = 'Y';
                                 otherwise ignored, also by the block-9 rules — classic
                                 AEAT390_MonthlyReturn_Check)
@@ -196,6 +198,17 @@ and the territory [84] with no quirk. The TXT prints it on page 4 (`AEAT390Repor
 .generateTXTPage4`, [63]; position 625 of the 2025/2026 design). This key has no
 `TaxReportParameter` in the classic reference data: the classic launcher never sends it and
 classic keeps printing 0 there; GO sends it from `manualData.aeatInputs`.
+
+[112] (*pago a cuenta atribuible a la Administración del Estado deducido en el ejercicio por
+entregas de gasolinas, gasóleos y biocarburantes*, `390FUEL_ADVANCE_PAYMENT`) is a manual input of
+the 2026 design (DR390e2026): it comes from modelo 319, which Etendo does not keep. It cannot be
+negative (`boxes`/`generate` answer 400; classic `AEAT390Utility.getFuelAdvancePayment` throws).
+`AEAT390Report2026.generateTXTPage6` prints it only in the active block — page 6 position 81 in
+liquidation mode, 225 in territory mode, the other one 0 — and takes it off that block's result
+([86] at 98, [94] at 242); page 1 position 133 is `1` when it is greater than zero, `2`
+otherwise. Earlier report classes never read the key, so the preview drops it when the resolved
+tax report's `layoutYear` is before 2026 (`Fiscal390DerivedBoxes.dropInputsNotInExercise`). Like
+[63], it has no `TaxReportParameter` in the classic reference data.
 
 Classic quirks with [661] in territory mode:
 - the territory [84] (and so [92]/[94]) is printed from `Administraciones.SumResultados`, which

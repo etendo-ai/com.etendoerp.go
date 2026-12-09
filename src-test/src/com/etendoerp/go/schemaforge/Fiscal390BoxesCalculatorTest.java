@@ -411,6 +411,56 @@ public class Fiscal390BoxesCalculatorTest {
     assertNull(r.boxes.get(86));
   }
 
+  /**
+   * [112] (2026+) is echoed and taken off the result of the active block only, as classic
+   * AEAT390Report2026 page 6: [86] = 84+659-85-112 in liquidation, [94] = 92+659-93-112 in
+   * territory mode. [84] and [92] are not touched.
+   */
+  @Test
+  public void testFuelAdvancePaymentIsTakenOffTheActiveResult() {
+    Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("LIQANUAL_VAT_IMPORT", "40", "LIQANUAL_COMPENSATION", "100",
+            "390FUEL_ADVANCE_PAYMENT", "123.45"));
+
+    assertBox(liq, 112, "123.45");
+    assertBox(liq, 84, "256.18");  // 339.68 - 83.50
+    assertBox(liq, 86, "72.73");   // 256.18 + 40 - 100 - 123.45
+    assertNull(liq.boxes.get(94));
+
+    Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("COMMON_TERRITORY", "100", "LIQANUAL_VAT_IMPORT", "40",
+            "COMMON_TERRITORY_COMPENSATION", "5", "390FUEL_ADVANCE_PAYMENT", "123.45"));
+
+    assertBox(terr, 112, "123.45");
+    assertBox(terr, 92, "256.18");
+    assertBox(terr, 94, "167.73"); // 256.18 + 40 - 5 - 123.45
+    assertNull(terr.boxes.get(86));
+  }
+
+  /** [112] cannot be negative (classic rejects it while writing the file). */
+  @Test
+  public void testParseInputsRejectsNegativeFuelAdvancePayment() {
+    try {
+      Fiscal390DerivedBoxes.parseInputs(Collections.singletonMap("390FUEL_ADVANCE_PAYMENT", "-1"));
+      fail("Expected IllegalArgumentException");
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage().contains("390FUEL_ADVANCE_PAYMENT"));
+    }
+  }
+
+  /** Before the 2026 layout the model has no [112] and classic ignores it: the input is dropped. */
+  @Test
+  public void testFuelAdvancePaymentOnlyFromThe2026Layout() {
+    Map<String, BigDecimal> before = Fiscal390DerivedBoxes.dropInputsNotInExercise(
+        new HashMap<>(inputs("390FUEL_ADVANCE_PAYMENT", "10", "LIQANUAL_VAT_IMPORT", "1")), 2025);
+    assertNull(before.get("390FUEL_ADVANCE_PAYMENT"));
+    assertEquals(bd("1"), before.get("LIQANUAL_VAT_IMPORT"));
+
+    Map<String, BigDecimal> from = Fiscal390DerivedBoxes.dropInputsNotInExercise(
+        new HashMap<>(inputs("390FUEL_ADVANCE_PAYMENT", "10")), 2026);
+    assertEquals(bd("10"), from.get("390FUEL_ADVANCE_PAYMENT"));
+  }
+
   /** Any positive territory percentage switches the mode; zeros do not. */
   @Test
   public void testTerritoryModeDetection() {
