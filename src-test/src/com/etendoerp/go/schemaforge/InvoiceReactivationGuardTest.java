@@ -22,7 +22,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -35,11 +37,14 @@ import java.util.List;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
+import org.hibernate.query.Query;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.invoice.Invoice;
 
 /**
@@ -54,6 +59,7 @@ import org.openbravo.model.common.invoice.Invoice;
 public class InvoiceReactivationGuardTest {
 
   private static final String INVOICE_ID = "INV-5745";
+  private static final String CLIENT_ID = "CLIENT-1";
   private static final String FIELD_DOCUMENT_ACTION = "documentAction";
 
   // ---------------------------------------------------------------------------
@@ -82,6 +88,9 @@ public class InvoiceReactivationGuardTest {
   private static Invoice invoice(boolean processed) {
     Invoice invoice = mock(Invoice.class);
     when(invoice.isProcessed()).thenReturn(processed);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT_ID);
+    when(invoice.getClient()).thenReturn(client);
     return invoice;
   }
 
@@ -522,5 +531,279 @@ public class InvoiceReactivationGuardTest {
     }
 
     assertFalse(rec.getBoolean("reactivationBlocked"));
+  }
+
+  // ---------------------------------------------------------------------------
+  // ETP-6247 CP-43 — the "remittance" reason
+  // ---------------------------------------------------------------------------
+
+  /** One remittance row as the HQL returns it: {id, documentNo, status}. */
+  private static Object[] remittance(String id, String documentNo, String status) {
+    return new Object[] { id, documentNo, status };
+  }
+
+  /**
+   * Runs {@code body} with OBDal answering {@code invoice}, the remittance HQL answering
+   * {@code rows} (or throwing when {@code rows} is null), and the SQL rectificativa query empty.
+   */
+  private static <T> T withRemittances(Invoice invoice, List<Object[]> rows,
+      java.util.concurrent.Callable<T> body) throws Exception {
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
+      Session session = mock(Session.class);
+      when(obDal.getSession()).thenReturn(session);
+      @SuppressWarnings("unchecked")
+      Query<Object[]> query = mock(Query.class);
+      if (rows == null) {
+        when(session.createQuery(anyString(), eq(Object[].class)))
+            .thenThrow(new IllegalStateException("hql failure"));
+      } else {
+        when(session.createQuery(anyString(), eq(Object[].class))).thenReturn(query);
+        when(query.setParameter(anyString(), any())).thenReturn(query);
+        when(query.list()).thenReturn(rows);
+      }
+      Connection conn = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(conn);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet none = rectificativaRows();
+      when(ps.executeQuery()).thenReturn(none);
+      return body.call();
+    }
+  }
+
+  private static NeoResponse checkRemittance(Invoice invoice, List<Object[]> rows)
+      throws Exception {
+    return withRemittances(invoice, rows,
+        () -> InvoiceReactivationGuard.checkReactivation(reactivateAction(rootBody("RE"))));
+  }
+
+  @Test
+  public void anInvoiceInADraftRemittanceIsRefusedBeforeAnythingIsTouched() throws Exception {
+    JSONObject body = body(checkRemittance(invoice(true),
+        List.<Object[]>of(remittance("REM-1", "1000028", "PE"))));
+
+    assertFalse(body.getBoolean("success"));
+    assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_IN_REMITTANCE,
+        body.getJSONArray("messageKeys").getString(0));
+    assertEquals("ETGO_InvoiceReactivateInRemittance",
+        body.getJSONArray("messageKeys").getString(0));
+    JSONObject params = body.getJSONObject("messageParams");
+    assertEquals(1, params.getJSONArray("remittances").length());
+    assertEquals("1000028", params.getJSONArray("remittances").getString(0));
+    assertEquals("PE", params.getString("remittanceStatus"));
+    assertEquals("PE", params.getJSONArray("remittanceStatuses").getString(0));
+    assertEquals("REM-1", params.getString("remittanceId"));
+    assertEquals("Invoice is in remittance 1000028 (PE). Remove it from the remittance to edit it.",
+        body.getString("message"));
+  }
+
+  /** Processed / collected remittances reach the guard through the payment path: same shape. */
+  @Test
+  public void anInvoiceInAProcessedOrCollectedRemittanceIsRefused() throws Exception {
+    for (String status : List.of("PR", "SB", "CT", "PT", "CP", "PP")) {
+      JSONObject params = body(checkRemittance(invoice(true),
+          List.<Object[]>of(remittance("REM-2", "1000025", status))))
+          .getJSONObject("messageParams");
+      assertEquals(status, params.getString("remittanceStatus"));
+      assertEquals("REM-2", params.getString("remittanceId"));
+    }
+  }
+
+  /** The closing hint follows the status of the FIRST remittance, as the SPA wording does. */
+  @Test
+  public void theMessageHintFollowsTheStatusOfTheFirstRemittance() throws Exception {
+    String prefix = "Invoice is in remittance 1000025 (";
+    String[][] expected = {
+        { "PE", "Remove it from the remittance to edit it." },
+        { "PR", "Reactivate the remittance and remove the invoice from it to edit it." },
+        { "SB", "Reactivate the remittance and remove the invoice from it to edit it." },
+        { "CT", "The invoice is already collected in that remittance and cannot be edited." },
+        { "CP", "The invoice is already collected in that remittance and cannot be edited." },
+        { "PT", "The invoice is already paid in that remittance and cannot be edited." },
+        { "PP", "The invoice is already paid in that remittance and cannot be edited." } };
+    for (String[] e : expected) {
+      JSONObject body = body(checkRemittance(invoice(true),
+          List.<Object[]>of(remittance("REM-2", "1000025", e[0]))));
+      assertEquals(e[0], prefix + e[0] + "). " + e[1], body.getString("message"));
+      assertEquals(1, body.getJSONArray("messageKeys").length());
+    }
+    String several = body(checkRemittance(invoice(true), List.<Object[]>of(
+        remittance("REM-A", "1000020", "CT"), remittance("REM-B", "1000028", "PE"))))
+        .getString("message");
+    assertTrue(several, several.endsWith(
+        "The invoice is already collected in the first remittance and cannot be edited."));
+  }
+
+  @Test
+  public void everyRemittanceIsListedAndTheFirstOneIsTheLinkTarget() throws Exception {
+    JSONObject body = body(checkRemittance(invoice(true), List.<Object[]>of(
+        remittance("REM-A", "1000020", "CT"), remittance("REM-B", "1000028", "PE"))));
+
+    JSONObject params = body.getJSONObject("messageParams");
+    assertEquals(2, params.getJSONArray("remittances").length());
+    assertEquals("1000020", params.getJSONArray("remittances").getString(0));
+    assertEquals("1000028", params.getJSONArray("remittances").getString(1));
+    assertEquals("REM-A", params.getString("remittanceId"));
+    assertEquals("CT", params.getString("remittanceStatus"));
+    assertEquals("CT", params.getJSONArray("remittanceStatuses").getString(0));
+    assertEquals("PE", params.getJSONArray("remittanceStatuses").getString(1));
+    assertTrue(body.getString("message").contains("remittances 1000020 (CT), 1000028 (PE)."));
+  }
+
+  /** A voided remittance and an inactive line are filtered by the HQL: no row, no block. */
+  @Test
+  public void noRemittanceRowMeansNoBlock() throws Exception {
+    assertNull(checkRemittance(invoice(true), List.of()));
+  }
+
+  @Test
+  public void theHqlExcludesAnnulledRemittancesAndInactiveLinesAndCoversBothPaths()
+      throws Exception {
+    String[] captured = new String[1];
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      Session session = mock(Session.class);
+      when(obDal.getSession()).thenReturn(session);
+      @SuppressWarnings("unchecked")
+      Query<Object[]> query = mock(Query.class);
+      when(session.createQuery(anyString(), eq(Object[].class))).thenAnswer(inv -> {
+        captured[0] = inv.getArgument(0);
+        return query;
+      });
+      when(query.setParameter(anyString(), any())).thenReturn(query);
+      when(query.list()).thenReturn(List.of());
+
+      assertTrue(InvoiceReactivationGuard.remittancesHolding(INVOICE_ID, CLIENT_ID).isEmpty());
+    }
+    String hql = captured[0];
+    assertTrue(hql, hql.contains("rl.active = true"));
+    assertTrue(hql, hql.contains("r.remittanceStatus <> 'AN'"));
+    assertTrue("payment path", hql.contains("rl.payment.id in (select pd.finPayment.id"));
+    assertTrue("invoice-side", hql.contains("rl.paymentScheduleDetail.id in (select psd.id"));
+    assertTrue("tenant restriction", hql.contains("rl.client.id = :client"));
+    assertTrue(hql, hql.contains("order by r.documentNo"));
+  }
+
+  @Test
+  public void aPurchaseInvoiceIsGuardedExactlyLikeASalesOne() throws Exception {
+    // The guard keys on the invoice id only: sales and purchase headers share it.
+    assertNotNull(checkRemittance(invoice(true),
+        List.<Object[]>of(remittance("REM-3", "2000001", "PE"))));
+  }
+
+  @Test
+  public void aNonProcessedInvoiceIsNeverBlockedByARemittance() throws Exception {
+    assertNull(checkRemittance(invoice(false),
+        List.<Object[]>of(remittance("REM-1", "1000028", "PE"))));
+  }
+
+  @Test
+  public void theFiscalReasonIsEvaluatedFirstAndWinsOverTheRemittance() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getAeatsiiEstado()).thenReturn("CO");
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
+      Connection conn = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(conn);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet fiscalRows = rectificativaRows("RECT-001");
+      when(ps.executeQuery()).thenReturn(fiscalRows);
+      Session session = mock(Session.class);
+      when(obDal.getSession()).thenReturn(session);
+
+      JSONObject body = body(InvoiceReactivationGuard
+          .checkReactivation(reactivateAction(rootBody("RE"))));
+
+      assertEquals(InvoiceReactivationGuard.MSG_REACTIVATE_FISCAL_RECTIFIED,
+          body.getJSONArray("messageKeys").getString(0));
+    }
+  }
+
+  @Test
+  public void aFiscallyAcceptedInvoiceWithoutRectificativaFallsThroughToTheRemittanceReason()
+      throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getAeatsiiEstado()).thenReturn("CO");
+
+    JSONObject body = body(checkRemittance(invoice,
+        List.<Object[]>of(remittance("REM-1", "1000028", "PE"))));
+
+    assertEquals("ETGO_InvoiceReactivateInRemittance",
+        body.getJSONArray("messageKeys").getString(0));
+  }
+
+  @Test
+  public void aRemittanceReadErrorFailsOpen() throws Exception {
+    assertNull(checkRemittance(invoice(true), null));
+    assertNull(withRemittances(invoice(true), null,
+        () -> InvoiceReactivationGuard.computeBlock(INVOICE_ID)));
+  }
+
+  @Test
+  public void computeBlockCarriesTheRemittanceReasonAndRefs() throws Exception {
+    InvoiceReactivationGuard.Block block = withRemittances(invoice(true),
+        List.<Object[]>of(remittance("REM-1", "1000028", "PE")),
+        () -> InvoiceReactivationGuard.computeBlock(INVOICE_ID));
+
+    assertNotNull(block);
+    assertEquals(InvoiceReactivationGuard.REASON_REMITTANCE, block.reason);
+    assertEquals(List.of("1000028"), block.remittanceDocNos());
+  }
+
+  @Test
+  public void enrichInjectsTheRemittanceReasonAndTheRemittanceList() throws Exception {
+    JSONObject rec = new JSONObject();
+    withRemittances(invoice(true), List.<Object[]>of(
+        remittance("REM-A", "1000020", "CT"), remittance("REM-B", "1000028", "PE")), () -> {
+          InvoiceReactivationGuard.enrichReactivationBlock(rec, INVOICE_ID);
+          return null;
+        });
+
+    assertTrue(rec.getBoolean("reactivationBlocked"));
+    assertEquals("remittance", rec.getString("reactivationBlockedReason"));
+    JSONArray remittances = rec.getJSONArray("reactivationBlockedRemittances");
+    assertEquals(2, remittances.length());
+    assertEquals("REM-A", remittances.getJSONObject(0).getString("id"));
+    assertEquals("1000020", remittances.getJSONObject(0).getString("documentNo"));
+    assertEquals("CT", remittances.getJSONObject(0).getString("status"));
+    assertEquals("1000028", remittances.getJSONObject(1).getString("documentNo"));
+    assertFalse(rec.has("reactivationBlockedFiscalSystem"));
+    assertFalse(rec.has("reactivationBlockedRectificativas"));
+  }
+
+  @Test
+  public void enrichKeepsTheFiscalFieldsAndAddsTheFiscalReason() throws Exception {
+    Invoice invoice = invoice(true);
+    when(invoice.getETGOTbaiStatus()).thenReturn("Recibido");
+    JSONObject rec = new JSONObject();
+
+    try (MockedStatic<OBContext> obc = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> dal = Mockito.mockStatic(OBDal.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dal.when(OBDal::getInstance).thenReturn(obDal);
+      when(obDal.get(Invoice.class, INVOICE_ID)).thenReturn(invoice);
+      Connection conn = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(conn);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet fiscalRows = rectificativaRows("RECT-009");
+      when(ps.executeQuery()).thenReturn(fiscalRows);
+      InvoiceReactivationGuard.enrichReactivationBlock(rec, INVOICE_ID);
+    }
+
+    assertTrue(rec.getBoolean("reactivationBlocked"));
+    assertEquals("fiscal", rec.getString("reactivationBlockedReason"));
+    assertFalse(rec.has("reactivationBlockedRemittances"));
+    assertEquals("TicketBAI", rec.getJSONArray("reactivationBlockedFiscalSystem").getString(0));
   }
 }
