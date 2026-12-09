@@ -28,6 +28,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
@@ -272,6 +273,30 @@ public class CustomFieldTargetsTest {
 
       resolver.verify(() -> AttributeTargetResolver.findTargetRecord(eq(f.table), eq(RECORD_ID), eq(CLIENT_ID),
           eq(List.of("O")), eq("e.salesTransaction = true")));
+    }
+  }
+
+  /**
+   * Repro (ETP-6588): the session runs with {@code FlushMode.COMMIT}, so a record created earlier in the same
+   * transaction (a NEO batch that creates the record, then its values) was invisible to the HQL lookup and its value
+   * was refused as outside the window. Pending writes must be flushed before the lookup.
+   */
+  @Test
+  public void pendingWritesAreFlushedBeforeTheRecordIsLookedUp() {
+    Fixture f = new Fixture("sales-order", "e.salesTransaction = true");
+
+    try (MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<AttributeTargetResolver> resolver = mockStatic(AttributeTargetResolver.class)) {
+      dalStatic.when(OBDal::getInstance).thenReturn(f.dal);
+      resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of("O"));
+      resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any()))
+          .thenAnswer(invocation -> {
+            verify(f.dal).flush();
+            return mock(BaseOBObject.class);
+          });
+
+      assertNull(CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION_ID, RECORD_ID));
     }
   }
 

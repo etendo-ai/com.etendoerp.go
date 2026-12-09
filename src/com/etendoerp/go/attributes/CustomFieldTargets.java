@@ -179,7 +179,8 @@ public final class CustomFieldTargets {
    * The refusal of a value write whose record is not a record of the definition's window, e.g. a purchase order
    * for a Sales Order field: 422 {@code custom_field_record_outside_window}. A write without both ids, or naming a
    * definition the caller cannot read, is left to the default handling and {@code AttributeValueEventHandler}, which
-   * enforces the same rule as a backstop.
+   * enforces the same rule as a backstop. Pending writes are flushed first, so a record created earlier in the same
+   * transaction is found.
    *
    * @param definitionId the id of the value's definition, or blank
    * @param recordId     the id of the record the value is written for, or blank
@@ -193,6 +194,9 @@ public final class CustomFieldTargets {
     if (definition == null || definition.getSpec() == null || definition.getTable() == null) {
       return null;
     }
+    // ETP-6588: the session runs with FlushMode.COMMIT, so a record created earlier in the same transaction (a NEO
+    // batch that writes the record and its values) is invisible to the lookup until flushed.
+    OBDal.getInstance().flush();
     boolean inWindow = AttributeTargetResolver.findTargetRecord(definition.getTable(), recordId,
         definition.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         windowFilter(definition.getSpec())) != null;
