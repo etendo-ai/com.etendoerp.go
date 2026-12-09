@@ -2302,13 +2302,14 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals("ES1234567890123456789012", RecordingTaxReportGenerator.lastInputParams.get("IBAN"));
   }
 
-  // ── box [112] 303FUEL_ADVANCE_PAYMENT (ETP-5716): 2026 design on, non-negative ─────────────
+  // ── box [112] 303FUEL_ADVANCE_PAYMENT (ETP-5716): 2026 design on, monthly 02-12, unsigned ───
 
   /** Runs a test-mode submit with the given extra AEAT params; returns the captured body. */
   @SuppressWarnings("unchecked")
-  private static String submitWithParams(String year, Map<String, String[]> extraParams,
-      HttpServletResponse res, StringWriter body) throws Exception {
-    HttpServletRequest req = requestFor(year, "T2", "decl-1", TEST_MODE_BODY, extraParams);
+  private static String submitWithParams(String year, String period,
+      Map<String, String[]> extraParams, HttpServletResponse res, StringWriter body)
+      throws Exception {
+    HttpServletRequest req = requestFor(year, period, "decl-1", TEST_MODE_BODY, extraParams);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -2342,7 +2343,7 @@ public class Fiscal303SubmitHandlerTest {
     Map<String, String[]> extraParams = new HashMap<>();
     extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"123,45"});
 
-    submitWithParams("2026", extraParams, responseCapturing(body), body);
+    submitWithParams("2026", "02", extraParams, responseCapturing(body), body);
 
     assertEquals("123.45", RecordingTaxReportGenerator.lastInputParams
         .get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
@@ -2356,7 +2357,23 @@ public class Fiscal303SubmitHandlerTest {
     Map<String, String[]> extraParams = new HashMap<>();
     extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"-1"});
 
-    String out = submitWithParams("2026", extraParams, res, body);
+    String out = submitWithParams("2026", "02", extraParams, res, body);
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    assertEquals("INVALID_BOX_INPUT", new JSONObject(out).getString("errorCode"));
+    assertEquals(null, RecordingTaxReportGenerator.lastInputParams);
+  }
+
+  /** DR303e26v101 page 3 [112] Nota 2: a quarterly 303 cannot carry [112] — 400, no file. */
+  @Test
+  public void testHandleSubmit_box112InAQuarterIs400InvalidBoxInput() throws Exception {
+    RecordingTaxReportGenerator.lastInputParams = null;
+    StringWriter body = new StringWriter();
+    HttpServletResponse res = responseCapturing(body);
+    Map<String, String[]> extraParams = new HashMap<>();
+    extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"10"});
+
+    String out = submitWithParams("2026", "T1", extraParams, res, body);
 
     verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     assertEquals("INVALID_BOX_INPUT", new JSONObject(out).getString("errorCode"));
@@ -2385,33 +2402,39 @@ public class Fiscal303SubmitHandlerTest {
   public void testNormalizeFuelAdvancePayment_roundsToCents() {
     Map<String, String> in = new HashMap<>();
     in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, " 10.005 ");
-    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2027, "T2");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2027, "02");
     assertEquals("10.01", in.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
   }
 
-  /** DR303e26v101 Nota 2: [112] is available from period 02; a monthly January cannot carry it. */
+  /**
+   * DR303e26v101 page 3 [112] Nota 2 ("Sólo para periodo 02 y siguientes") and page 1 position 130
+   * Nota 8 ("0 = Para los periodos 1T, 2T, 3T, 4T y 01"): a quarter or a monthly January cannot
+   * carry [112] — a zero is dropped, an amount is rejected.
+   */
   @Test
-  public void testNormalizeFuelAdvancePayment_monthlyJanuaryDropsZeroAndRejectsAnAmount() {
-    for (String zero : new String[] { "0", "0,00", " " }) {
+  public void testNormalizeFuelAdvancePayment_quartersAndJanuaryDropZeroAndRejectAnAmount() {
+    for (String period : new String[] { "01", "T1", "T2", "T3", "T4" }) {
+      for (String zero : new String[] { "0", "0,00", " " }) {
+        Map<String, String> in = new HashMap<>();
+        in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, zero);
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+        assertFalse(period + zero, in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+      }
       Map<String, String> in = new HashMap<>();
-      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, zero);
-      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "01");
-      assertFalse(zero, in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
-    }
-    Map<String, String> in = new HashMap<>();
-    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123.45");
-    try {
-      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "01");
-      fail("expected a rejection for a monthly January");
-    } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
-      assertTrue(e.getMessage(), e.getMessage().contains("period 02"));
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123.45");
+      try {
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+        fail("expected a rejection for " + period);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("period 02"));
+      }
     }
   }
 
-  /** Quarterly 1T and February onwards keep [112]. */
+  /** A monthly declaration from February on keeps [112]. */
   @Test
-  public void testNormalizeFuelAdvancePayment_quarterlyT1AndFebruaryKeepTheAmount() {
-    for (String period : new String[] { "T1", "02", "12" }) {
+  public void testNormalizeFuelAdvancePayment_monthlyFromFebruaryKeepsTheAmount() {
+    for (String period : new String[] { "02", "07", "12" }) {
       Map<String, String> in = new HashMap<>();
       in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123,45");
       Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
@@ -2425,7 +2448,7 @@ public class Fiscal303SubmitHandlerTest {
       Map<String, String> in = new HashMap<>();
       in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, bad);
       try {
-        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "T2");
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "02");
         fail("expected a rejection for " + bad);
       } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
         assertTrue(e.getMessage(), e.getMessage().contains("[112]"));

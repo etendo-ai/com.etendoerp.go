@@ -165,8 +165,13 @@ final class Fiscal390IncidentRules {
   private static final String PARAM_RESULT = "result";
   /** A cuadre parameter, and also the {@code status} of a cuadre that does not add up. */
   private static final String PARAM_DIFFERENCE = "difference";
-  /** {@link #BLOCK9_MISMATCH} hint: the 390 [112], present only when it is not zero. */
+  /**
+   * {@link #BLOCK9_MISMATCH} hint: the 390 [112]; present only with the hint (the 390 [112] or the
+   * 303s' Σ[112] is not zero).
+   */
   static final String PARAM_FUEL_ADVANCE_PAYMENT = "fuelAdvancePayment";
+  /** {@link #BLOCK9_MISMATCH} hint: Σ[112] of the year's 303s (the preload); with the hint only. */
+  static final String PARAM_FUEL_ADVANCE_PAYMENT_303 = "fuel303";
 
   private Fiscal390IncidentRules() {
   }
@@ -223,6 +228,8 @@ final class Fiscal390IncidentRules {
      * payload has none (zero, or a design before 2026).
      */
     BigDecimal fuelAdvancePayment;
+    /** Σ[112] of the year's 303s (the preload); {@code null} when not loaded. */
+    BigDecimal preload303FuelAdvancePayment;
     /** {@code missingPeriods} of the 303 preload; {@code null} when not loaded. */
     List<String> missing303Periods;
     /** {@code expectedResult} of the 303 preload; {@code null} when not loaded / no 303. */
@@ -550,17 +557,22 @@ final class Fiscal390IncidentRules {
       return null;
     }
     BigDecimal fuel = fuelAdvancePayment(f);
+    BigDecimal fuel303 = Fiscal390PreloadAggregator.r2(f.preload303FuelAdvancePayment != null
+        ? f.preload303FuelAdvancePayment : BigDecimal.ZERO);
+    boolean fuelHint = fuel.signum() != 0 || fuel303.signum() != 0;
     Incident incident = block(BLOCK9_MISMATCH, "Block 9 (" + block9.toPlainString()
         + ") does not add up to [" + box + "] (" + annual.toPlainString() + ") (AEAT PAR016)"
-        + (fuel.signum() != 0 ? ". Check that box [112] (" + fuel.toPlainString()
-            + ") matches the box [112] deducted in the Modelo 303 declarations" : ""))
+        + (fuelHint ? ". Check that box [112] (" + fuel.toPlainString()
+            + ") matches the sum of box [112] of the Modelo 303 declarations ("
+            + fuel303.toPlainString() + ")" : ""))
         .param(PARAM_DIFFERENCE, diff.toPlainString())
         .param("block9", block9.toPlainString())
         .param(PARAM_RESULT, annual.toPlainString())
         .param(PARAM_BOX, box)
         .withAction(ACTION_SETTLEMENTS, null, null);
-    if (fuel.signum() != 0) {
+    if (fuelHint) {
       incident.param(PARAM_FUEL_ADVANCE_PAYMENT, fuel.toPlainString());
+      incident.param(PARAM_FUEL_ADVANCE_PAYMENT_303, fuel303.toPlainString());
     }
     return incident;
   }
@@ -573,8 +585,8 @@ final class Fiscal390IncidentRules {
    * which then names it as a hint ({@code params.fuelAdvancePayment}).
    */
   static BigDecimal fuelAdvancePayment(Facts f) {
-    return f.fuelAdvancePayment != null ? Fiscal390PreloadAggregator.r2(f.fuelAdvancePayment)
-        : BigDecimal.ZERO;
+    return Fiscal390PreloadAggregator.r2(
+        f.fuelAdvancePayment != null ? f.fuelAdvancePayment : BigDecimal.ZERO);
   }
 
   private static void reconciliation(Facts f, List<Incident> out) {

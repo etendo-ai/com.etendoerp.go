@@ -281,6 +281,7 @@ class Fiscal390IncidentsSupport {
           "Y".equals(f.inputs.get("ISMONTHLYRETURN")));
       f.missing303Periods = new ArrayList<>(r.missingPeriods);
       f.expected303Result = r.expectedResult;
+      f.preload303FuelAdvancePayment = r.fuelAdvancePayment;
     } catch (Exception e) {
       AbstractFiscalHandler.log.warn("Modelo 390 incidents: the 303s could not be read", e);
     }

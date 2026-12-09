@@ -42,8 +42,8 @@ import java.util.TreeSet;
  * submitted declaration uses its latest draft ({@link #selectWinners}). A submitted declaration
  * also wins over a draft of an OVERLAPPING period of the other periodicity (a monthly draft 01
  * under a submitted T1, a draft T1 over a submitted 01): such a draft is ignored entirely
- * ({@link #draftsCoveredBySubmitted}, warning {@link #W_DRAFT_IGNORED}), and the year's
- * periodicity is the submitted declarations' whenever there are any.
+ * ({@link #draftsCoveredBySubmitted}, warning {@link #W_DRAFT_IGNORED}), so it never adds a month
+ * twice nor flips the year's periodicity.
  *
  * <p><b>The figure of a period</b> is box [69] of the winner minus its fuel advance payment [112],
  * after its manual overrides and the 303 derivation ({@link #effectiveBoxes}, a port of the
@@ -51,7 +51,10 @@ import java.util.TreeSet;
  * [78] it applied and the modelo 319 advance payments it deducted. [71] is not used because a
  * rectificativa subtracts in [70] what the replaced declaration already declared — [69] − [112] is
  * the period's complete result either way (an ordinary declaration has [70] = [109] = 0, so
- * [69] − [112] = [71]). [112] only exists from the 2026 design on; earlier 303s have none (0).
+ * [69] − [112] = [71]). [112] only exists from the 2026 design on, and only for a MONTHLY 303 of
+ * periods 02-12 (DR303e26v101 page 3 [112] Nota 2): a [112] stored on a quarter or on a monthly
+ * January is dropped ({@link #effectiveBoxes}), like the screen and the file drop it; earlier 303s
+ * have none (0).
  *
  * <p><b>303 → 390 mapping</b> (AEAT "Instrucciones del modelo 390", block 9 and boxes 85/93):
  * <pre>
@@ -311,12 +314,24 @@ final class Fiscal390PreloadAggregator {
    *   66 = 64 × 65 / 100 (65 defaults to 100)  69 = 66 + 77 − 78 + 68 + 108
    *   71 = 69 − 70 + 109 − 112
    * </pre>
+   * [112] is dropped for a period that cannot carry it (a quarter or a monthly January,
+   * {@link Fiscal303SubmissionSupport#isFuelAdvancePaymentPeriod}), as the frontend
+   * ({@code isBox112Unavailable303}) and the file generation do, so a value stored before that rule
+   * is not subtracted here either.
+   *
+   * @param raw       the backend compute or the submission snapshot
+   * @param overrides {@code manualData.manualOverrides}
+   * @param period    the declaration's period ({@code T1}-{@code T4}, {@code 01}-{@code 12})
+   * @return the effective boxes
    */
   static Map<Integer, BigDecimal> effectiveBoxes(Map<Integer, BigDecimal> raw,
-      Map<Integer, BigDecimal> overrides) {
+      Map<Integer, BigDecimal> overrides, String period) {
     Map<Integer, BigDecimal> b = new HashMap<>(raw != null ? raw : Collections.emptyMap());
     if (overrides != null) {
       b.putAll(overrides);
+    }
+    if (!Fiscal303SubmissionSupport.isFuelAdvancePaymentPeriod(period)) {
+      b.remove(FUEL_ADVANCE_PAYMENT_303_BOX);
     }
     for (Integer box : NON_NEGATIVE_303_BOXES) {
       BigDecimal v = b.get(box);
@@ -480,19 +495,17 @@ final class Fiscal390PreloadAggregator {
   }
 
   /**
-   * Sets {@link Result#periodicity} and the missing periods from the months the 303s cover. The
-   * periodicity is the submitted declarations' when there are any (a draft cannot change it), else
-   * the drafts'.
+   * Sets {@link Result#periodicity} and the missing periods from the months the 303s cover: monthly
+   * when any counted 303 is monthly. A draft overlapping a submitted 303 was already left out
+   * ({@link #draftsCoveredBySubmitted}), so it cannot flip the year; a monthly draft of months no
+   * submitted 303 covers does make it monthly, so a month nobody declared is still reported.
    */
   private static void fillPeriodicityAndMissing(Result r, List<Decl303> ordered) {
     Set<Integer> covered = new TreeSet<>();
-    boolean anySubmitted = ordered.stream().anyMatch(d -> d.submitted);
     boolean anyMonthly = false;
     for (Decl303 d : ordered) {
       covered.addAll(coveredMonths(d.period));
-      if (d.submitted || !anySubmitted) {
-        anyMonthly |= !d.period.startsWith("T");
-      }
+      anyMonthly |= !d.period.startsWith("T");
     }
     r.periodicity = anyMonthly ? PERIODICITY_MONTHLY : PERIODICITY_QUARTERLY;
     fillMissing(r, covered, anyMonthly);

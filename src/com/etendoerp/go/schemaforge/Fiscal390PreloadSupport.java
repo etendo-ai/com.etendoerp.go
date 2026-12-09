@@ -196,7 +196,7 @@ class Fiscal390PreloadSupport {
         return;
       }
     }
-    d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(raw, overrides);
+    d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(raw, overrides, d.period);
   }
 
   // ── JSON ────────────────────────────────────────────────────────────────

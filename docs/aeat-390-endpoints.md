@@ -539,7 +539,9 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   (`INGRESAR_01` on top of T1's `INGRESAR_03`) and turned the year `monthly`. A draft of months
   no submitted 303 covers still counts, with `DRAFT_303`. The rule lives in `aggregate`, so the
   preload, the server-side preload of `generate` / `submit` and the incidents (all through
-  `aggregateYear`) apply it alike.
+  `aggregateYear`) apply it alike. Left as they are, by user decision: a submitted `T1` together
+  with a submitted `01` (both count), and a draft `T1` together with a draft `01` with nothing
+  submitted (both count) — the rule only settles submitted against draft.
 - **Boxes of a period:** submitted with a submission snapshot → the frozen `boxes`
   (`source: snapshot`); draft, or a legacy submitted one without snapshot → computed live like
   `GET /fiscal303/boxes` (`source: live`, one classic compute per period). Either way the
@@ -553,11 +555,15 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   [112] (*pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes*, sum of box 36 of the
   modelos 319, 2026 design on, `303FUEL_ADVANCE_PAYMENT` in `manualOverrides[112]`) is what the
   303 deducted from it on top. For an ordinary 303, [70] = [109] = 0 and [69] − [112] = [71]; a 303
-  without [112] (every one before 2026) counts 0. `tipo_declaracion` (`manualData.identification`)
+  without [112] (every one before 2026) counts 0. [112] exists only for a MONTHLY 303 of periods
+  02–12 (DR303e26v101 page 3 [112] Nota 2): `effectiveBoxes` drops a [112] stored on a quarter or
+  on `01` (saved before the rule), so it is taken off neither [71] nor the figure and does not
+  enter Σ[112] — the 303 screen and its file drop it the same way. `tipo_declaracion` (`manualData.identification`)
   tells a credit to compensate from a refund. In the mapping below, "[69]" is this figure.
-- **Periodicity / missing periods:** monthly when the year has any monthly 303, else quarterly —
-  counting only the submitted ones when there are any (a draft cannot change the periodicity the
-  submitted declarations set; with none submitted, the drafts decide). A
+- **Periodicity / missing periods:** monthly when the year has any counted monthly 303, else
+  quarterly. A draft overlapping a submitted 303 is already left out, so it cannot flip the year;
+  a monthly draft of months no submitted 303 covers does make it monthly, so a mid-year switch
+  still reports the month nobody declared (submitted T1, T2 + drafts 07, 09–12 → `08`). A
   quarter covers its three months, so a year that switched to monthly is not short. The periods
   not covered are `missingPeriods` (+ `MISSING_303`).
 
@@ -680,7 +686,7 @@ file, or the AEAT rejects it; otherwise it is a **warning**.
 | `UNPOSTED_INVOICES` `{count, sales, purchase, documents}` | warn | issued invoices (`CO`/`CL`/`VO`, processed) of the exercise with `posted <> 'Y'`: classic and the boxes only read posted ones. `documents` = the first 5 numbers | invoices `{sales, purchase}` |
 | `MISSING_303` `{periods}` | warn | preload `missingPeriods` | box [95] |
 | `BLOCK9_NOT_PRELOADED` `{result, box}` | block | AEAT `PAR016`: block 9 of the STORED inputs is empty while the exercise has 303s (their `expectedResult` is known) and [86]/[94] is not zero — the preload was never saved (e.g. the draft was saved before the 303s existed). Calcular preloads and saves them | `settlements` (the year's 303s) |
-| `BLOCK9_MISMATCH` `{difference, block9, result, box, fuelAdvancePayment?}` | block | AEAT `PAR016` ("Los resultados de las autoliquidaciones periódicas (Apartado 9 de la declaración) no coinciden con los resultados de la declaración anual (Casillas 86 ó 94)"): block 9 of the STORED inputs, `[95] − [96] − [97] − [98] − [662]`, differs from [86] (territory mode [94]) at cent precision. Classic generates the file anyway; the AEAT rejects it. No tolerance: the AEAT publishes none for PAR016. Evaluated by the guards too (they need no 303s). When the boxes payload carries a non-zero [112] (2026 design on), `fuelAdvancePayment` holds it and the text adds a hint: check that [112] matches the [112] deducted in the 303s (block 9 carries each 303 after its own [112]) | `settlements` |
+| `BLOCK9_MISMATCH` `{difference, block9, result, box, fuelAdvancePayment?, fuel303?}` | block | AEAT `PAR016` ("Los resultados de las autoliquidaciones periódicas (Apartado 9 de la declaración) no coinciden con los resultados de la declaración anual (Casillas 86 ó 94)"): block 9 of the STORED inputs, `[95] − [96] − [97] − [98] − [662]`, differs from [86] (territory mode [94]) at cent precision. Classic generates the file anyway; the AEAT rejects it. No tolerance: the AEAT publishes none for PAR016. Evaluated by the guards too (they need no 303s). When the 390 [112] (boxes payload, 2026 design on) or the 303s' Σ[112] (the preload's `fuelAdvancePayment`) is not zero, `fuelAdvancePayment` (the 390's) and `fuel303` (the 303s') carry both and the text adds a hint: check that [112] matches the sum of the 303s' [112] (block 9 carries each 303 after its own [112], so a [112] left out of the 390 breaks PAR016) | `settlements` |
 | `DIFF_303` `{difference, expected, result, box}` | warn | `Fiscal390PreloadAggregator.reconcile` of the stored-inputs result ([86], or [94]) with `expectedResult`, any difference at cent precision (no tolerance). Not raised while a block-9 incident holds (same difference, already blocking) | box [86] / [94] |
 | `INACTIVE_TAX_WITH_OPERATIONS` `{tax, invoices}` | warn | an inactive `C_Tax` linked to this report by `OBTL_Tax_Parameter` with posted invoices in the exercise: classic `get390TaxesOrderByRate` reads active taxes only, so they are silently left out | — |
 | `NAME_TRUNCATED` `{field, limit, label?}` | warn | `AEAT390String` cuts: razón social 37, first name / each surname 15, natural-person representative 37 (only with a NIF), legal representative 36 (first 3 by line, `label` = NIF). Measured on what the file keeps (upper case, accents folded, `[^A-Z0-9. ]` dropped) | organization `identity` / `modelo390` |

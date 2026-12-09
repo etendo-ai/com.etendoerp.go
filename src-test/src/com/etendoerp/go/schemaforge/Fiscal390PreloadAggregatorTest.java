@@ -67,7 +67,7 @@ public class Fiscal390PreloadAggregatorTest {
     d.source = Fiscal390PreloadSupport.SOURCE_SNAPSHOT;
     d.tipo = tipo;
     d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(boxes(27, accrued, 29, deductible),
-        overrides);
+        overrides, period);
     return d;
   }
 
@@ -89,7 +89,7 @@ public class Fiscal390PreloadAggregatorTest {
   @Test
   public void testEffectiveBoxesDeriveResultWithOverrides() {
     Map<Integer, BigDecimal> b = Fiscal390PreloadAggregator.effectiveBoxes(
-        boxes(27, "300", 29, "100"), boxes(65, "50", 78, "-5", 77, "10"));
+        boxes(27, "300", 29, "100"), boxes(65, "50", 78, "-5", 77, "10"), "T1");
     assertEquals(bd("100.00"), b.get(45));
     assertEquals(bd("200.00"), b.get(46));
     assertEquals(bd("100.00"), b.get(66)); // 200 × 50 %
@@ -107,12 +107,12 @@ public class Fiscal390PreloadAggregatorTest {
     assertEquals(Fiscal390PreloadAggregator.KIND_PAY, Fiscal390PreloadAggregator.kindOf(d));
   }
 
-  // ── box [112]: pago a cuenta de gasolinas, gasóleos y biocarburantes (2026 on) ──
+  // ── box [112]: pago a cuenta de gasolinas, gasóleos y biocarburantes (2026, monthly 02-12) ──
 
   /** [71] = [69] − [112]: the period's figure is the result after the 303's own [112]. */
   @Test
   public void testFuelAdvancePaymentComesOffThePeriodResult() {
-    Decl303 d = decl("T1", "1000", "0", "I", boxes(112, "123.45"));
+    Decl303 d = decl("02", "1000", "0", "I", boxes(112, "123.45"));
     assertEquals(bd("1000.00"), d.boxes.get(69));
     assertEquals(bd("876.55"), d.boxes.get(71));
     assertEquals(bd("876.55"), Fiscal390PreloadAggregator.periodResult(d));
@@ -122,7 +122,7 @@ public class Fiscal390PreloadAggregatorTest {
   /** A [112] above [69] turns the period into a credit to compensate. */
   @Test
   public void testFuelAdvancePaymentAboveTheResultIsACredit() {
-    Decl303 d = decl("T1", "100", "0", "C", boxes(112, "150"));
+    Decl303 d = decl("02", "100", "0", "C", boxes(112, "150"));
     assertEquals(bd("-50.00"), Fiscal390PreloadAggregator.periodResult(d));
     assertEquals(Fiscal390PreloadAggregator.KIND_COMPENSATE, Fiscal390PreloadAggregator.kindOf(d));
   }
@@ -131,9 +131,31 @@ public class Fiscal390PreloadAggregatorTest {
   @Test
   public void testNegativeFuelAdvancePaymentIsFloored() {
     Map<Integer, BigDecimal> b = Fiscal390PreloadAggregator.effectiveBoxes(
-        boxes(27, "100", 29, "0"), boxes(112, "-5"));
+        boxes(27, "100", 29, "0"), boxes(112, "-5"), "02");
     assertEquals(BigDecimal.ZERO, b.get(112));
     assertEquals(bd("100.00"), b.get(71));
+  }
+
+  /**
+   * DR303e26v101 page 3 [112] Nota 2: only a monthly 02-12 carries [112]. A [112] stored on a
+   * quarter or a monthly January (a declaration saved before the rule) is dropped like the screen
+   * and the file drop it: not off [71], not off the period figure, not in Σ[112].
+   */
+  @Test
+  public void testFuelAdvancePaymentOfAQuarterOrJanuaryIsDropped() {
+    for (String period : new String[] { "T1", "T4", "01" }) {
+      Decl303 d = decl(period, "1000", "0", "I", boxes(112, "123.45"));
+      assertFalse(period, d.boxes.containsKey(112));
+      assertEquals(period, bd("1000.00"), d.boxes.get(71));
+      assertEquals(period, bd("1000.00"), Fiscal390PreloadAggregator.periodResult(d));
+    }
+    Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+            decl("01", "1000", "0", "I", boxes(112, "50")),
+            decl("02", "1000", "0", "I", boxes(112, "20"))), false), 2026);
+    assertEquals("20.00", in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+    assertEquals("1000.00", in(r, "INGRESAR_01"));
+    assertEquals("980.00", in(r, "INGRESAR_02"));
   }
 
   /**
@@ -144,13 +166,13 @@ public class Fiscal390PreloadAggregatorTest {
   public void testFuelAdvancePaymentIsPreloadedAsTheSumOfThe303s() {
     Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
         Fiscal390PreloadAggregator.aggregate(Arrays.asList(
-            decl("T1", "1000", "0", "I", boxes(112, "123.45")), decl("T2", "500", "0", "I"),
-            decl("T3", "500", "0", "I", boxes(112, "100")), decl("T4", "200", "0", "I")), false),
+            decl("02", "1000", "0", "I", boxes(112, "123.45")), decl("03", "500", "0", "I"),
+            decl("05", "500", "0", "I", boxes(112, "100")), decl("12", "200", "0", "I")), false),
         2026);
 
     assertEquals("223.45", in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
-    assertEquals("876.55", in(r, "INGRESAR_03"));
-    assertEquals("400.00", in(r, "INGRESAR_09"));
+    assertEquals("876.55", in(r, "INGRESAR_02"));
+    assertEquals("400.00", in(r, "INGRESAR_05"));
     assertEquals(bd("1976.55"), r.expectedResult); // 2200 − 223.45
   }
 
@@ -184,7 +206,7 @@ public class Fiscal390PreloadAggregatorTest {
   public void testPreloadJsonCarriesTheFuelAdvancePayment() throws Exception {
     Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
         Fiscal390PreloadAggregator.aggregate(Arrays.asList(
-            decl("T1", "1000", "0", "I", boxes(112, "123.45"))), false), 2026);
+            decl("02", "1000", "0", "I", boxes(112, "123.45"))), false), 2026);
     JSONObject json = Fiscal390PreloadSupport.toJson(r, 2026, false);
     JSONObject t1 = json.getJSONArray("declarations").getJSONObject(0);
     assertEquals("123.45", t1.getString("fuelAdvancePayment"));
@@ -238,7 +260,7 @@ public class Fiscal390PreloadAggregatorTest {
     d.source = Fiscal390PreloadSupport.SOURCE_LIVE;
     d.tipo = "I";
     d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(boxes(27, accrued, 29, deductible),
-        Collections.emptyMap());
+        Collections.emptyMap(), period);
     return d;
   }
 
@@ -279,15 +301,22 @@ public class Fiscal390PreloadAggregatorTest {
     assertFalse(hasWarning(r, Fiscal390PreloadAggregator.W_DRAFT_IGNORED));
   }
 
-  /** A monthly draft must not flip a quarterly year (set by the submitted 303s) to monthly. */
+  /**
+   * A mid-year switch to monthly drafts (no overlap with the submitted quarters) makes the year
+   * monthly, so a month nobody declared is still reported missing: submitted T1, T2 plus drafts
+   * 07, 09-12 → 08 missing.
+   */
   @Test
-  public void testDraftsDoNotChangeThePeriodicityOfTheSubmittedDeclarations() {
+  public void testMidYearSwitchToMonthlyDraftsReportsTheMissingMonth() {
     Result r = Fiscal390PreloadAggregator.aggregate(Arrays.asList(
-        decl("T1", "10", "0", "I"), draft("04", "5", "0")), false);
+        decl("T1", "10", "0", "I"), decl("T2", "10", "0", "I"), draft("07", "5", "0"),
+        draft("09", "5", "0"), draft("10", "5", "0"), draft("11", "5", "0"),
+        draft("12", "5", "0")), false);
 
-    assertEquals(Fiscal390PreloadAggregator.PERIODICITY_QUARTERLY, r.periodicity);
-    assertEquals("5.00", in(r, "INGRESAR_04"));
-    assertEquals(Arrays.asList("T2", "T3", "T4"), r.missingPeriods);
+    assertEquals(Fiscal390PreloadAggregator.PERIODICITY_MONTHLY, r.periodicity);
+    assertEquals(Arrays.asList("08"), r.missingPeriods);
+    assertTrue(hasWarning(r, Fiscal390PreloadAggregator.W_MISSING));
+    assertEquals("5.00", in(r, "INGRESAR_07"));
   }
 
   /** A partial overlap is enough: a quarterly draft T1 over a submitted monthly 01 is ignored. */
