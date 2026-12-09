@@ -40,6 +40,11 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * asked for one row and one field and got every row with every column. The generic path flattens,
  * projects and pages; this path returned the customization's body as it was.
  *
+ * <p>ETP-6248: the same lists dropped {@code filters} and {@code orderBy} in silence, because the
+ * generic query that applies them never runs. {@link McpProvidedListQuery} now applies them to
+ * the rows before paging, leaving the customization's own inputs to it and refusing a key the
+ * rows do not carry.
+ *
  * <p>MCP-only. The customization's REST response, which the SPA reads, is not touched.
  */
 final class McpProvidedReadShaper {
@@ -60,19 +65,34 @@ final class McpProvidedReadShaper {
    * @param args     the tool arguments ({@code fields}, for the projection)
    * @param offset   the first row the caller asked for; {@code null} on {@code etendo_get}
    * @param limit    the page size the caller asked for; {@code null} on {@code etendo_get}
+   * @param query    the caller's filters and order over a list; {@code null} on {@code etendo_get}
    */
-  static JSONObject shape(NeoResponse response, JSONObject args, Integer offset, Integer limit)
-      throws JSONException {
+  static JSONObject shape(NeoResponse response, JSONObject args, Integer offset, Integer limit,
+      McpProvidedListQuery query) throws JSONException {
     if (response.getHttpStatus() >= 400 || response.getBody() == null) {
       return McpHookExecutor.neoResponseToMcpResult(response);
     }
     JSONObject wrapped = wrapped(response.getBody());
     if (wrapped == null) {
-      // Not a row list (a summary object, a report): nothing to page or project.
+      // Not a row list (a summary object, a report): nothing to filter, page or project, so the
+      // caller's filters and order must all be the customization's own inputs.
+      if (query != null) {
+        query.requireConsumed();
+      }
       return McpToolRouter.wrapAsTextContent(response.getBody());
     }
     if (offset != null && limit != null) {
-      page(wrapped.getJSONObject(KEY_RESPONSE), offset, limit);
+      JSONObject list = wrapped.getJSONObject(KEY_RESPONSE);
+      if (query == null || query.readWhole()) {
+        // The customization saw every param: as before ETP-6248, paged only when it returned more
+        // rows than the page holds.
+        page(list, offset, limit, false, false);
+      } else {
+        boolean filtered = query.applyTo(list);
+        if (!query.pagedByProvider()) {
+          page(list, offset, limit, true, filtered);
+        }
+      }
     }
     project(wrapped, args);
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(wrapped);
@@ -106,13 +126,20 @@ final class McpProvidedReadShaper {
   }
 
   /**
-   * Applies {@code offset}/{@code limit} when the customization ignored them — it returned more
-   * rows than the page holds. A customization that paged itself returns at most {@code limit}
-   * rows and is left alone. {@code totalRows} keeps the full count so the caller can page on.
+   * Applies {@code offset}/{@code limit} to a list the customization did not page.
+   *
+   * @param always   whether the customization is known not to have paged (it never read
+   *                 {@code _startRow}/{@code _endRow}): the page is always cut. Otherwise it is cut
+   *                 only when the customization returned more rows than the page holds — one that
+   *                 paged itself returns at most {@code limit} rows and is left alone
+   * @param filtered whether the rows were filtered here, which makes their count the total. If not,
+   *                 {@code totalRows} keeps the larger of the row count and the customization's own
+   *                 total, so the caller can page on
    */
-  static void page(JSONObject response, int offset, int limit) throws JSONException {
+  static void page(JSONObject response, int offset, int limit, boolean always, boolean filtered)
+      throws JSONException {
     JSONArray data = response.getJSONArray(KEY_DATA);
-    if (limit <= 0 || data.length() <= limit) {
+    if (limit <= 0 || (!always && data.length() <= limit)) {
       return;
     }
     int total = data.length();
@@ -123,9 +150,16 @@ final class McpProvidedReadShaper {
       page.put(data.get(i));
     }
     response.put(KEY_DATA, page);
-    response.put(KEY_START_ROW, from);
-    response.put(KEY_END_ROW, Math.max(from, to - 1));
-    response.put(KEY_TOTAL_ROWS, Math.max(total, response.optInt(KEY_TOTAL_ROWS, 0)));
+    if (offset > 0 && page.length() == 0) {
+      // Past the end: the empty page the generic list answers (McpListPaging, ETP-5837).
+      response.put(KEY_START_ROW, offset);
+      response.put(KEY_END_ROW, offset - 1);
+    } else {
+      response.put(KEY_START_ROW, from);
+      response.put(KEY_END_ROW, Math.max(from, to - 1));
+    }
+    response.put(KEY_TOTAL_ROWS,
+        filtered ? total : Math.max(total, response.optInt(KEY_TOTAL_ROWS, 0)));
   }
 
   /**

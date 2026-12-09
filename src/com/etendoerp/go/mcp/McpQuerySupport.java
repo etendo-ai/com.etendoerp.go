@@ -178,6 +178,19 @@ final class McpQuerySupport {
   }
 
   /**
+   * The filterable field names of an entity as a refusal advertises them (see below), or an empty
+   * list for an entity with no AD tab. ETP-6248: what a list served by a customization is judged
+   * against when it has no rows to read its fields from.
+   *
+   * @param sfEntity the entity
+   * @return the names, possibly empty, never {@code null}
+   */
+  static java.util.List<String> availableFilterNames(SFEntity sfEntity) {
+    Entity dalEntity = dalEntityOf(sfEntity);
+    return dalEntity == null ? java.util.List.of() : availableFilterNames(sfEntity, dalEntity);
+  }
+
+  /**
    * {@link #filterablePropertyNames} as a refusal advertises them to the current role: without
    * accounting data when the role may not see it (ETP-6087), so the {@code available} list does
    * not name the very field the refusal hides.
