@@ -538,7 +538,8 @@ class McpDocumentEmailToolTest {
 
       assertNotSent(result, 409, "no_pdf");
       String hint = result.getString("hint");
-      assertTrue(hint.contains("etendo_feedback"), hint);
+      assertTrue(hint.contains("tell the user the PDF could not be generated"), hint);
+      assertFalse(hint.contains("etendo_feedback"), hint);
       assertFalse(hint.toLowerCase().contains("preview"), hint);
     }
 
@@ -664,7 +665,8 @@ class McpDocumentEmailToolTest {
       assertFalse(hint.contains("send the document by email"), hint);
       assertFalse(hint.contains("preview in the application"), hint);
       assertTrue(hint.contains("ask again in a few seconds"), hint);
-      assertTrue(hint.contains("etendo_feedback"), hint);
+      assertTrue(hint.contains("tell the user the PDF could not be generated"), hint);
+      assertFalse(hint.contains("etendo_feedback"), hint);
       assertFalse(result.getBoolean("sent"));
     }
 

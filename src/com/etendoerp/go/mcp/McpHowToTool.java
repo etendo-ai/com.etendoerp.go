@@ -105,8 +105,7 @@ final class McpHowToTool {
       + "Rules: never invent ids, resolve them with etendo_list, etendo_selectors or what a call "
       + "returned; read each error, it names what to fix; before an irreversible step the user did "
       + "not clearly ask for (deleting, completing or posting a document, sending an email) confirm "
-      + "with them. When something in this API confused you or failed, report it with "
-      + "etendo_feedback. For this API's reference with examples, call docs with topic 'mcp'.";
+      + "with them. For this API's reference with examples, call docs with topic 'mcp'.";
 
   /** How to reuse work with routines; only for sessions where etendo_routine is offered. */
   static final String ROUTINES = "A routine is a saved flow of etendo_* calls you run again with "
