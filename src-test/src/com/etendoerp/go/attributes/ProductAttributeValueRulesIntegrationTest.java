@@ -23,6 +23,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -51,8 +52,11 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
  * {@link #cleanUp()} with native SQL.
  *
  * <p>It also pins the window rule of ETP-6587: both order windows share {@code C_Order}, and a value written for a
- * definition of one must be refused for a record of the other.
+ * definition of one must be refused for a record of the other. Since ETP-6588 a value is written only on a draft
+ * document, so those tests put a completed sample order back in draft for the test, and a record deleted through
+ * the DAL deletes its values ({@code CustomFieldRecordCleanup}).
  *
+ * @covers com.etendoerp.go.attributes.CustomFieldRecordCleanup
  * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
  * @covers com.etendoerp.go.attributes.CustomFieldTargets
  * @covers com.etendoerp.go.attributes.AttributeDefinitionEventHandler
@@ -72,6 +76,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   private String catWine;
   private String defText;
   private String defNum;
+  /** Completed sample orders {@link #draftOrder} put in draft, restored by {@link #cleanUp}. */
+  private final List<String> draftedOrders = new ArrayList<>();
 
   @Before
   public void setUpFixtures() {
@@ -88,6 +94,10 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     try {
       OBDal.getInstance().rollbackAndClose();
       leaveAdminMode();
+      for (String order : draftedOrders) {
+        exec("update c_order set docstatus = 'CO', processed = 'Y' where c_order_id = '" + order + "'");
+      }
+      draftedOrders.clear();
       exec("delete from etgo_attr_record_value where record_id in (select m_product_id from m_product where value like '" + MARK + "%')");
       exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '" + MARK + "%')");
       exec("delete from etgo_attr_def where value like '" + MARK + "%'");
@@ -107,8 +117,12 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
 
   // ---- H2 ----
 
+  /**
+   * RECORD_ID has no foreign key, so the database cascades nothing: since ETP-6588 {@code CustomFieldRecordCleanup}
+   * deletes the values of a record deleted through the DAL, in the same transaction.
+   */
   @Test
-  public void deletingAProductThroughDalLeavesGenericValuesWithoutForeignKeyCascade() {
+  public void deletingAProductThroughDalDeletesItsGenericValues() {
     String product = newProduct("P1", catWine);
     newValue(product, defText, "red", null);
     newValue(product, defNum, null, new BigDecimal("12.5"));
@@ -118,9 +132,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
     OBDal.getInstance().remove(OBDal.getInstance().get(Product.class, product));
     commit();
 
-    assertEquals("polymorphic RECORD_ID has no business-record FK or cascade", 2L,
+    assertEquals("a record deleted through the DAL takes its custom field values with it", 0L,
         count("select count(*) from etgo_attr_record_value where record_id = '" + product + "'"));
-    exec("delete from etgo_attr_record_value where record_id = '" + product + "'");
   }
 
   @Test
@@ -224,7 +237,7 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   @Test
   public void aSalesOrderDefinitionAcceptsASalesOrderValue() {
     String salesDefinition = newDefinition("so", "T", "sales-order");
-    String salesOrder = existingOrder(true);
+    String salesOrder = draftOrder(true);
     commit();
 
     String value = newValue(salesOrder, salesDefinition, "ok", null);
@@ -246,8 +259,8 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
   @Test
   public void aPurchaseOrderDefinitionRefusesAValueForASalesOrderAndAcceptsOneForAPurchaseOrder() {
     String purchaseDefinition = newDefinition("po", "T", "purchase-order");
-    String salesOrder = existingOrder(true);
-    String purchaseOrder = existingOrder(false);
+    String salesOrder = draftOrder(true);
+    String purchaseOrder = draftOrder(false);
     commit();
 
     assertRejected(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW,
@@ -381,6 +394,19 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
         .setParameter("c", CLIENT_A)
         .setParameterList("orgs", AttributeTargetResolver.readableOrganizations()).setMaxResults(1).uniqueResult();
     assertTrue("the sample data has a " + (sales ? "sales" : "purchase") + " order in client A", id != null);
+    return id;
+  }
+
+  /**
+   * An order of {@link #existingOrder} put back in draft: a value can be written only on a draft document (ETP-6588)
+   * and the sample data holds completed orders only. {@link #cleanUp} restores it to completed and processed, the
+   * only state the sample data has.
+   */
+  private String draftOrder(boolean sales) {
+    String id = existingOrder(sales);
+    draftedOrders.add(id);
+    exec("update c_order set docstatus = 'DR', processed = 'N' where c_order_id = '" + id + "'");
+    asClientA();
     return id;
   }
 
