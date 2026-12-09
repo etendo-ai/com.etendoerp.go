@@ -6297,10 +6297,10 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
     `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS`** (`RoleAccessMatrix.isShownInUi`). That leaves out
     `bp-location` (window 121 is inactive), `transaction-type` (only created inline from Match
     Rule), `conversion-rate-downloader-log` (dropped from the menu, ETP-5068), and the Verifactu and
-    TicketBAI windows the Fiscal Monitor / Fiscal Configuration pages aggregate. Known gap:
-    `sii-config` and `sii-monitor` are those pages' representative windows in the matrix, so they
-    stay in the set and keep their links. A window GO stops showing goes into that set, which hides
-    it from the matrix and from these links at once;
+    TicketBAI windows the Fiscal Monitor / Fiscal Configuration pages aggregate. `sii-config` and
+    `sii-monitor` are those pages' representative windows in the matrix, so they stay in the set;
+    their link and name come from their `window` section (below). A window GO stops showing goes
+    into that set, which hides it from the matrix and from these links at once;
   - a spec with no `AD_Window` is a page the app builds itself (`not-posted-documents`,
     `dashboard`) and opens; its name comes from the header customization's
     `NeoHandler#windowDisplayName` (QA CP-12: `not-posted-documents` declares "Documentos no
@@ -6313,15 +6313,30 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
   is not a translation module, so the Spanish names of its own windows (and of a window from a
   module that ships no Spanish, like Remittance) are written by `EnsureWindowNameTranslationsScript`
   on every `update.database` (QA CP-11: Invoice Inbox, Match Rule, Remittance). The key is
-  omitted when the spec has no window or the lookup fails. **Exception (ETP-6365):** when the
-  customization of the spec's header (level 0) entity declares another name
-  (`NeoHandler#windowDisplayName`, empty by default) that name wins, here and in the
-  `windowName` of the `etendo://specs` resources. `conversion-rates` uses it: "Conversión de
-  divisas" / "Currency Conversion" while `currency-conversion-v2` is on (as the SPA names it), the
-  AD name ("Rangos de conversión") while it is off.
-- `windowUrl` is `{app base URL}/{spec name}` (`McpRecordUrls.buildWindowUrl`): the spec name is
-  the app's window segment. It is omitted when no app base URL is configured. A `routeOnly` or
-  hidden spec still gets the link the record links use.
+  omitted when the spec has no window or the lookup fails. **Exceptions:** when the customization
+  of the spec's header (level 0) entity declares another name (`NeoHandler#windowDisplayName`,
+  empty by default, ETP-6365) that name wins, here and in the `windowName` of the `etendo://specs`
+  resources. `conversion-rates` uses it: "Conversión de divisas" / "Currency Conversion" while
+  `currency-conversion-v2` is on (as the SPA names it), the AD name ("Rangos de conversión") while
+  it is off. Without one, the `name` of the spec's `window` section of `MCP_CONFIG` wins (ETP-6609,
+  `McpToolTitles.declaredWindowName`): `sii-config` is named "Configuración Fiscal" / "Fiscal
+  Configuration" and `sii-monitor` "Monitor fiscal" / "Fiscal Monitor", the pages that show them.
+- `windowUrl` is `{app base URL}/{route}` (`McpRecordUrls.buildWindowUrl`). The route is the spec
+  name, which is the app's window segment (`:windowName` in `runtime-routes.jsx`), unless the spec
+  declares the page that shows it in the `path` of its `window` section of `MCP_CONFIG`
+  (ETP-6609, `McpWindowSection.appPath`): `sii-config` → `/fiscal-config`, `sii-monitor` →
+  `/fiscal-monitor`. The app serves no `/sii-config` or `/sii-monitor`, and the backend cannot read
+  the SPA's `menu.json`, so the spec carries its page as data instead of shared code naming it. The
+  key is omitted when no app base URL is configured, and when the spec's `MCP_CONFIG` is unusable
+  (no link rather than the spec-name guess). A spec whose menu item is hidden still opens when the
+  item is a `redirect` or `routeOnly` one (`fiscal-calendar` and `open-close-period-control`
+  redirect to `/calendar`, `match-rule` is `routeOnly`).
+
+  **Sweep (ETP-6609, 2026-12-09).** Every linked `W` spec of `ETGO_SF_SPEC.xml` was compared with
+  the routes the SPA serves (`menu.json` items that are visible, `redirect` or `routeOnly`, the
+  `APP_CATALOG` entries and the static routes of `runtime-routes.jsx`). Only `sii-config` and
+  `sii-monitor` were linked to a route the app does not serve; the other 43 linked specs are
+  served under their own name. A new spec whose page has another name needs a `window` section.
 - **No menu path.** Go's menu tree lives in the SPA (`menu.json`), not in the backend, so the
   result names the window and links it but does not say under which menu group it sits.
 
@@ -6647,6 +6662,7 @@ metadata.
 | `verbs` | entity (spec applies to every entity without its own) | Hides MCP write verbs the `ETGO_SF_ENTITY` flags still enable for REST and the SPA — `create`, `update`, `delete`, `reason`, `instead` (ETP-5558). |
 | `actions` | entity (spec applies to every entity without its own) | Hides actions (declared handler actions or AD buttons) from the MCP and redirects buttons to the action to use instead — `hidden`, `redirect`, `reason` (ETP-5558). See §4.12.1.3. |
 | `list` | entity (spec applies to every entity without its own) | The columns `etendo_list` returns when the agent names none — `fields` (ETP-5848). Replaces the window's list columns. |
+| `window` | spec | Where the app shows a window spec when it is not the page named after the spec — `path`, `name`, `reason` (ETP-6609). Feeds `windowUrl` / `windowName` of `etendo_discover`. See §4.12.2. |
 
 ##### The `fields` section
 
@@ -6762,6 +6778,40 @@ Precedence on `etendo_list`, first match wins:
 `etendo_get` is not affected: one record is read whole. An unusable `MCP_CONFIG` is logged and read
 as unconfigured, falling back to the window's list columns — nothing is hidden that `fields` cannot
 ask for, so failing open is safe here. REST never reads the section or `GRID_SEQNO`.
+
+##### The `window` section (ETP-6609)
+
+```json
+{
+  "window": {
+    "path": "fiscal-config",
+    "name": "ETGO_FiscalConfigWindowName",
+    "reason": "The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page"
+  }
+}
+```
+
+`etendo_discover` links a window spec at `{app base URL}/{spec name}`, because the app routes a
+window by its spec name. A spec the app shows inside a page of another name declares that page
+here (`McpWindowSection`), so the link goes where the user actually finds it:
+
+- `path` — the page's route relative to the app base URL, as `menu.json` names it: no leading
+  slash, no scheme, no `//`. Replaces the spec name in `windowUrl`.
+- `name` — key of the page's name in the `neo_hints_<lang>.properties` catalog (or an
+  `AD_MESSAGE`), resolved in the request language through `NeoMessageText`. Replaces the AD window
+  name in `windowName`, and in the `etendo://specs` resources; the header customization's
+  `NeoHandler#windowDisplayName` still wins over it. A key no source resolves is ignored, so the
+  agent never reads a raw key as a name.
+- At least one of `path` and `name`; `reason` is mandatory.
+- **Spec level only** (`McpEntityConfig.forSpec`): the window belongs to the spec.
+- **Fails closed:** an unusable spec `MCP_CONFIG` yields no `windowUrl`, never the spec-name
+  guess.
+
+Declared by `sii-config` (`/fiscal-config`, "Configuración Fiscal") and `sii-monitor`
+(`/fiscal-monitor`, "Monitor fiscal"). `McpConfigSourcedataTest` validates every authored
+`window` section and checks its `name` key exists in both catalogs. Record links (`url` of
+`etendo_get` / `etendo_create`, and `recordUrlTemplate`) do not read this section: they still use
+the spec name, so a record of these two specs gets a `url` the app does not open.
 
 ##### The `verbs` section (ETP-5558)
 

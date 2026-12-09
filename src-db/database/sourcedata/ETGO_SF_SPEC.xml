@@ -65,6 +65,7 @@
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <MCP_CONFIG><![CDATA[{"window":{"path":"fiscal-monitor","name":"ETGO_FiscalMonitorWindowName","reason":"The app has no SII Monitor page: it shows this window inside its Fiscal Monitor page (/fiscal-monitor), together with the Verifactu and TicketBAI monitors"}}]]></MCP_CONFIG>
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52--></ETGO_SF_SPEC>
 
 <!--09BD7884E7014713A0AD1D2A3395875E--><ETGO_SF_SPEC>
@@ -525,6 +526,7 @@
 <!--848892BCB26B4B468F056B0C63D8ECF0-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--848892BCB26B4B468F056B0C63D8ECF0-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--848892BCB26B4B468F056B0C63D8ECF0-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--848892BCB26B4B468F056B0C63D8ECF0-->  <MCP_CONFIG><![CDATA[{"window":{"path":"fiscal-config","name":"ETGO_FiscalConfigWindowName","reason":"The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page (/fiscal-config), together with the Verifactu and TicketBAI configurations"}}]]></MCP_CONFIG>
 <!--848892BCB26B4B468F056B0C63D8ECF0--></ETGO_SF_SPEC>
 
 <!--8B53F3394C0A443FBB6622869900AE6A--><ETGO_SF_SPEC>

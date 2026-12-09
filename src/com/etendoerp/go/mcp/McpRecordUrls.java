@@ -140,19 +140,20 @@ public final class McpRecordUrls {
   /**
    * Builds the Etendo Go link to a spec's window.
    *
-   * @param specName the spec name, which doubles as the app's window segment
+   * @param path the window's route in the app: the spec name, or the page its {@code window}
+   *     section of {@code MCP_CONFIG} declares ({@link McpWindowSection#appPath})
    * @return the absolute window URL, or {@code null} when the app base URL is not configured or
-   *     the name is blank
+   *     the path is blank
    */
-  static String buildWindowUrl(String specName) {
-    if (StringUtils.isBlank(specName)) {
+  static String buildWindowUrl(String path) {
+    if (StringUtils.isBlank(path)) {
       return null;
     }
     String baseUrl = PublicUrlResolver.resolveConfiguredAppBaseUrl();
     if (StringUtils.isBlank(baseUrl)) {
       return null;
     }
-    return PublicUrlResolver.appendPath(baseUrl, specName);
+    return PublicUrlResolver.appendPath(baseUrl, path);
   }
 
   /**

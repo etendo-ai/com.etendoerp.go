@@ -31,7 +31,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.ResourceBundle;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -87,6 +89,7 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * @covers com.etendoerp.go.mcp.McpFieldsSection
  * @covers com.etendoerp.go.mcp.McpFieldView
  * @covers com.etendoerp.go.mcp.McpDefaultsSection
+ * @covers com.etendoerp.go.mcp.McpWindowSection
  */
 @DisplayName("MCP_CONFIG sourcedata")
 class McpConfigSourcedataTest {
@@ -1465,5 +1468,55 @@ class McpConfigSourcedataTest {
     assertTrue(defaults.getJSONArray(McpDefaultsSection.KEY_CONTEXT).toString()
         .contains("\"productType\""), "product must declare productType as defaults context");
     assertTrue(McpDefaultsSection.validate(defaults).isEmpty());
+  }
+
+  private static final String SII_MONITOR_SPEC = "07F1C3678BE346C2B1FEFD0C8EDFBC52";
+  private static final String SII_CONFIG_SPEC = "848892BCB26B4B468F056B0C63D8ECF0";
+
+  /**
+   * ETP-6609: {@code etendo_discover} linked {@code sii-config} and {@code sii-monitor} to
+   * {@code /sii-config} and {@code /sii-monitor}, which the app does not serve; the app shows them
+   * in its Fiscal Configuration and Fiscal Monitor pages. Each spec declares its page in a
+   * {@code window} section, whose name key must exist in both catalogs: an unresolved key is
+   * dropped at runtime, so a typo would silently bring back the AD window name.
+   */
+  @Test
+  @DisplayName("every authored window section validates and names a catalog key in en and es; "
+      + "sii-config and sii-monitor point at the fiscal pages")
+  void windowSectionsValidateAndFiscalSpecsPointAtTheirPages() throws IOException, JSONException {
+    McpConfigSections.resetForTests();
+    List<String> failures = new ArrayList<>();
+    Map<String, JSONObject> sections = new TreeMap<>();
+    for (String[] row : authoredPayloads()) {
+      JSONObject body = new JSONObject(row[1]);
+      if (!body.has(McpWindowSection.NAME)) {
+        continue;
+      }
+      JSONObject section = body.getJSONObject(McpWindowSection.NAME);
+      sections.put(row[0], section);
+      if (!row[0].startsWith("ETGO_SF_SPEC.xml#")) {
+        failures.add(row[0] + ": window is read at spec level only");
+      }
+      McpWindowSection.validate(section).forEach(p -> failures.add(row[0] + ": window: " + p));
+      String key = section.optString(McpWindowSection.KEY_NAME, null);
+      for (String language : new String[] { "en", "es" }) {
+        if (key != null && !hintsCatalog(language).containsKey(key)) {
+          failures.add(row[0] + ": window.name " + key + " missing from neo_hints_" + language);
+        }
+      }
+    }
+    assertTrue(failures.isEmpty(), "authored window sections are invalid:\n  "
+        + String.join("\n  ", failures));
+
+    assertEquals("fiscal-config", sections.get("ETGO_SF_SPEC.xml#" + SII_CONFIG_SPEC)
+        .getString(McpWindowSection.KEY_PATH));
+    assertEquals("fiscal-monitor", sections.get("ETGO_SF_SPEC.xml#" + SII_MONITOR_SPEC)
+        .getString(McpWindowSection.KEY_PATH));
+  }
+
+  private static ResourceBundle hintsCatalog(String language) {
+    return ResourceBundle.getBundle("com.etendoerp.go.schemaforge.messages.neo_hints",
+        new Locale(language),
+        ResourceBundle.Control.getNoFallbackControl(ResourceBundle.Control.FORMAT_PROPERTIES));
   }
 }
