@@ -35,16 +35,20 @@ import org.apache.logging.log4j.Logger;
  * session on failure: rolling back the rows a flush wrote does not roll back the session's belief
  * that they are persisted, so the next flush would replay or contradict them.
  */
-final class JdbcSavepoints {
+public final class JdbcSavepoints {
 
   private static final Logger log = LogManager.getLogger(JdbcSavepoints.class);
 
   private JdbcSavepoints() {
   }
 
-  /** A unit of JDBC work that {@link #run} protects. */
+  /**
+   * A unit of JDBC work that {@link JdbcSavepoints#run} protects.
+   *
+   * @param <E> the exception type declared by the work
+   */
   @FunctionalInterface
-  interface Work<E extends Exception> {
+  public interface Work<E extends Exception> {
     /**
      * Performs the JDBC work. Any exception it throws makes {@link JdbcSavepoints#run} roll the
      * connection back to the savepoint before rethrowing it.
@@ -58,10 +62,13 @@ final class JdbcSavepoints {
    * Runs {@code work} under a savepoint on {@code conn}. On failure the connection is rolled back to
    * the savepoint and the original exception is rethrown; on success the savepoint is released.
    *
-   * @throws SQLException when the savepoint itself cannot be set (e.g. the transaction is already
-   *     aborted), or whatever {@code work} throws
+   * @param <E> the exception type declared by the work
+   * @param conn the connection on which to set the savepoint
+   * @param work the JDBC work to run under the savepoint
+   * @throws E when the work fails with its declared exception type
+   * @throws SQLException when the savepoint cannot be set
    */
-  static <E extends Exception> void run(Connection conn, Work<E> work) throws E, SQLException {
+  public static <E extends Exception> void run(Connection conn, Work<E> work) throws E, SQLException {
     Savepoint savepoint = conn.setSavepoint();
     try {
       work.run();
