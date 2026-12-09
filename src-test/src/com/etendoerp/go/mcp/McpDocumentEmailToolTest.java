@@ -682,8 +682,9 @@ class McpDocumentEmailToolTest {
           .thenReturn(NeoDocumentPdf.Result.notStoredInStatus("CO"));
       String completed = McpDocumentEmailTool.run(argsTo(BASE)).getString("hint");
       assertTrue(completed.startsWith(McpDocumentPdfTool.JUST_COMPLETED_HINT + "Otherwise the "
-          + "server could not generate it: tell the user the PDF could not be generated and "
-          + "report it with etendo_feedback."), completed);
+          + "server could not generate it: tell the user the PDF could not be generated."),
+          completed);
+      assertFalse(completed.contains("etendo_feedback"), completed);
       assertFalse(completed.contains("draft"), completed);
       assertFalse(completed.contains("preview"), completed);
 
@@ -704,7 +705,8 @@ class McpDocumentEmailToolTest {
       assertNotSent(result, 409, "pdf_stale");
       String hint = result.getString("hint");
       assertTrue(hint.startsWith(McpDocumentPdfTool.STALE_RETRY_HINT), hint);
-      assertTrue(hint.contains("report it with etendo_feedback"), hint);
+      assertTrue(hint.contains("tell the user the PDF could not be generated"), hint);
+      assertFalse(hint.contains("etendo_feedback"), hint);
       // A reactivated document never reaches the PDF gate: the status gate refuses it first.
       assertFalse(hint.contains("reactivated"), hint);
       assertFalse(hint.contains("preview"), hint);

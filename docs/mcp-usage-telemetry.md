@@ -420,15 +420,13 @@ unidentified flooder is the case the limit exists for.
 
 ### Getting agents to use it
 
-- The **tool description** says plainly that reporting friction is wanted, costs nothing, and is
-  never held against the agent — including failures it worked around itself.
-- **Error envelopes carry the invitation** under a `feedback` key, on the two generic builders in
-  `McpToolResponses`.
-
-> Deviation from the brief, deliberate: the invitation is a **sibling of `seeAlso`, not a reuse of
-> it**. `seeAlso` is single-valued and on the write paths it already carries a `docs` recipe, so
-> writing the invitation there would delete the more actionable pointer at exactly the moment the
-> agent needs it.
+The tool description states what the report is for and when it is useful, as a fact about the tool;
+it does not ask, persuade or reassure. Error envelopes no longer carry a `feedback` invitation, and no
+hint tells the agent to call `etendo_feedback` (ETP-6583). Both directory reviews — the Anthropic
+Connectors Directory and the OpenAI plugin directory — reject tool metadata or results that steer the
+model into calling a tool the user did not ask for, and the server's descriptions are the same for
+every client, the in-app copilot included. Expect fewer reports than before; the ones that arrive
+are the agent's own initiative.
 
 `etendo_feedback` is read-tier (`etendo:read`): gating it behind `etendo:write` would silence exactly the
 read-only sessions most likely to get lost.

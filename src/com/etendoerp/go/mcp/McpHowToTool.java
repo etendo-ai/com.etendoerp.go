@@ -137,9 +137,8 @@ final class McpHowToTool {
         "How to use this MCP: which Etendo this is (the web app, not Etendo Classic), how the "
             + "tools fit together"
             + (routines ? ", and your saved routines and when to offer new ones" : "")
-            + ". Call it at the start, and before telling the user how or where to do something "
-            + "in Etendo instead of answering from what you know about Etendo. Changes nothing and "
-            + "is cheap.",
+            + ", and where things are and how to do them in this Etendo. "
+            + "Changes nothing and is cheap.",
         buildObjectSchema(new LinkedHashMap<>(), List.of()));
   }
 
