@@ -255,6 +255,50 @@ that reads them (`UPDATE … RETURNING`), so no row can be marked without having
 The `payload` column stays a JSON **string** in the output — it is only populated on `feedback` rows.
 Read those with `jq -r 'select(.row_type=="feedback") | .payload | fromjson'`.
 
+## Which clients use the MCP (ETP-6583)
+
+Two sources answer "who connects to us", and they answer different questions.
+
+**What the agent says it is: `Client_Name` / `Client_Version` on every row.** Self-reported in the
+MCP handshake (`clientInfo`), so it names the product (the Claude or ChatGPT connector, an IDE,
+`etendo-copilot`) but can be spoofed. Per tenant and month:
+
+```sql
+SELECT c.name AS tenant, u.client_name, date_trunc('month', u.created) AS month,
+       count(*) AS calls, count(DISTINCT u.session_key) AS sessions
+FROM etgo_mcp_usage u JOIN ad_client c ON c.ad_client_id = u.ad_client_id
+WHERE u.row_type = 'tool_call'
+GROUP BY 1, 2, 3 ORDER BY 3 DESC, 4 DESC;
+```
+
+**Where the authorization was sent: dynamically registered OAuth clients.** Every MCP client that
+signs in through `POST /oauth2/register` leaves a row in `ETGO_OAUTH2_CLIENT` (created by `0`, no
+secret) with its `client_name`, its `redirect_uris` (`https://claude.ai/api/mcp/auth_callback`,
+`https://chatgpt.com/…`, a loopback for desktop and CLI tools) and, once a user consents, that
+user. The redirect host is the trustworthy half: the authorization code only reaches it.
+
+```sql
+SELECT substring(cl.redirect_uris from '"(https?://[^/:"]+)') AS redirect_origin,
+       cl.name AS client_name, u.username, cl.isactive,
+       cl.created AS registered, max(t.created) AS last_token
+FROM etgo_oauth2_client cl
+LEFT JOIN ad_user u ON u.ad_user_id = cl.ad_user_id AND cl.ad_user_id <> '0'
+LEFT JOIN etgo_oauth2_token t ON t.etgo_oauth2_client_id = cl.etgo_oauth2_client_id
+WHERE cl.createdby = '0' AND COALESCE(cl.client_secret_hash, '') = ''
+GROUP BY 1, 2, 3, 4, 5 ORDER BY last_token DESC NULLS LAST;
+```
+
+**Unused registrations are deactivated, never deleted** (`oauth2/DcrClientJanitor`), so this history
+stays queryable. The sweep runs from `/oauth2/register` itself, at most once an hour per JVM, inside
+a savepoint that cannot fail the registration. It sets `ISACTIVE = 'N'` on a dynamically registered
+client older than 7 days that has no token created in the last 90 days and no access token still
+usable (not revoked, and no expiry or a future one). Every refresh inserts a token row, so an active
+client is never swept; a non-expiring token keeps its client alive. A user whose client was swept
+signs in again. Registration also validates its input: `client_name` is cleaned of control and
+invisible characters and limited to 100 characters (`invalid_client_metadata`), and at most 10
+`redirect_uris` of up to 2048 characters without a fragment are accepted (`invalid_redirect_uri`).
+Rate limiting of `/oauth2/register` is left to the edge (an AWS WAF rate rule), not to the servlet.
+
 ## Code map
 
 | File | Role |
