@@ -107,6 +107,93 @@ public class Fiscal390PreloadAggregatorTest {
     assertEquals(Fiscal390PreloadAggregator.KIND_PAY, Fiscal390PreloadAggregator.kindOf(d));
   }
 
+  // ── box [112]: pago a cuenta de gasolinas, gasóleos y biocarburantes (2026 on) ──
+
+  /** [71] = [69] − [112]: the period's figure is the result after the 303's own [112]. */
+  @Test
+  public void testFuelAdvancePaymentComesOffThePeriodResult() {
+    Decl303 d = decl("T1", "1000", "0", "I", boxes(112, "123.45"));
+    assertEquals(bd("1000.00"), d.boxes.get(69));
+    assertEquals(bd("876.55"), d.boxes.get(71));
+    assertEquals(bd("876.55"), Fiscal390PreloadAggregator.periodResult(d));
+    assertEquals(Fiscal390PreloadAggregator.KIND_PAY, Fiscal390PreloadAggregator.kindOf(d));
+  }
+
+  /** A [112] above [69] turns the period into a credit to compensate. */
+  @Test
+  public void testFuelAdvancePaymentAboveTheResultIsACredit() {
+    Decl303 d = decl("T1", "100", "0", "C", boxes(112, "150"));
+    assertEquals(bd("-50.00"), Fiscal390PreloadAggregator.periodResult(d));
+    assertEquals(Fiscal390PreloadAggregator.KIND_COMPENSATE, Fiscal390PreloadAggregator.kindOf(d));
+  }
+
+  /** [112] is unsigned: a negative override is floored at 0, like [70]/[78]. */
+  @Test
+  public void testNegativeFuelAdvancePaymentIsFloored() {
+    Map<Integer, BigDecimal> b = Fiscal390PreloadAggregator.effectiveBoxes(
+        boxes(27, "100", 29, "0"), boxes(112, "-5"));
+    assertEquals(BigDecimal.ZERO, b.get(112));
+    assertEquals(bd("100.00"), b.get(71));
+  }
+
+  /**
+   * The 390 [112] is the sum of the 303s' [112] (a 303 without it counts 0), and block 9 carries
+   * each period after its [112], so the 390 result ([86] − Σ[112]) keeps matching (PAR016).
+   */
+  @Test
+  public void testFuelAdvancePaymentIsPreloadedAsTheSumOfThe303s() {
+    Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+            decl("T1", "1000", "0", "I", boxes(112, "123.45")), decl("T2", "500", "0", "I"),
+            decl("T3", "500", "0", "I", boxes(112, "100")), decl("T4", "200", "0", "I")), false),
+        2026);
+
+    assertEquals("223.45", in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+    assertEquals("876.55", in(r, "INGRESAR_03"));
+    assertEquals("400.00", in(r, "INGRESAR_09"));
+    assertEquals(bd("1976.55"), r.expectedResult); // 2200 − 223.45
+  }
+
+  @Test
+  public void testFuelAdvancePaymentPreloadsZeroWhenNo303HasIt() {
+    Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(decl("T1", "10", "0", "I")), false),
+        2026);
+    assertEquals("0.00", in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+  }
+
+  /** Before the 2026 design the 390 has no [112]: nothing is preloaded for it. */
+  @Test
+  public void testFuelAdvancePaymentIsNotPreloadedBefore2026() {
+    Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(decl("T1", "10", "0", "I")), false),
+        2025);
+    assertNull(in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+  }
+
+  /** A year without a usable 303 preloads nothing, [112] included. */
+  @Test
+  public void testFuelAdvancePaymentIsNotPreloadedWithout303s() {
+    Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Collections.emptyList(), false), 2026);
+    assertNull(in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+  }
+
+  /** The preload payload shows each period's [112] and its figure after it. */
+  @Test
+  public void testPreloadJsonCarriesTheFuelAdvancePayment() throws Exception {
+    Result r = Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(Arrays.asList(
+            decl("T1", "1000", "0", "I", boxes(112, "123.45"))), false), 2026);
+    JSONObject json = Fiscal390PreloadSupport.toJson(r, 2026, false);
+    JSONObject t1 = json.getJSONArray("declarations").getJSONObject(0);
+    assertEquals("123.45", t1.getString("fuelAdvancePayment"));
+    assertEquals("876.55", t1.getString("periodResult"));
+    assertEquals("876.55", t1.getString("result"));
+    assertEquals("123.45", json.getJSONObject("inputs")
+        .getString(Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
+  }
+
   // ── selection ───────────────────────────────────────────────────────
 
   @Test

@@ -40,12 +40,13 @@ import java.util.TreeSet;
  * rectificativa flow, {@code DECL_SEQ}). The winner is the latest SUBMITTED one; a period with no
  * submitted declaration uses its latest draft ({@link #selectWinners}).
  *
- * <p><b>The figure of a period</b> is box [69] of the winner, after its manual overrides and the
- * 303 derivation ({@link #effectiveBoxes}, a port of the frontend {@code recomputeDerivedBoxes}):
- * the full result of the period after the compensation [78] it applied. [71] is not used because a
- * rectificativa subtracts in [70] what the replaced declaration already declared — [69] is the
- * period's complete result either way (an ordinary declaration has [70] = [109] = 0, so [69] =
- * [71]).
+ * <p><b>The figure of a period</b> is box [69] of the winner minus its fuel advance payment [112],
+ * after its manual overrides and the 303 derivation ({@link #effectiveBoxes}, a port of the
+ * frontend {@code recomputeDerivedBoxes}): the full result of the period after the compensation
+ * [78] it applied and the modelo 319 advance payments it deducted. [71] is not used because a
+ * rectificativa subtracts in [70] what the replaced declaration already declared — [69] − [112] is
+ * the period's complete result either way (an ordinary declaration has [70] = [109] = 0, so
+ * [69] − [112] = [71]). [112] only exists from the 2026 design on; earlier 303s have none (0).
  *
  * <p><b>303 → 390 mapping</b> (AEAT "Instrucciones del modelo 390", block 9 and boxes 85/93):
  * <pre>
@@ -63,6 +64,11 @@ import java.util.TreeSet;
  *                                     de inversión: entered by hand in the 303s, it is part of
  *                                     their [45], so the 390 must carry the same amount or its
  *                                     result no longer matches theirs)
+ *   Σ [112]                          → [112] 390FUEL_ADVANCE_PAYMENT (pago a cuenta de entregas de
+ *                                     gasolinas, gasóleos y biocarburantes; 2026 design on only,
+ *                                     {@link #addFuelAdvancePayment}): the 390 takes it off [86] /
+ *                                     [94] exactly as each 303 took it off its result, so block 9
+ *                                     and the annual result keep matching (PAR016)
  * </pre>
  * A quarter's amount goes to its closing month (T1 → 03 … T4 → 12): classic only has per-month
  * inputs and AEAT only reads their sums. A refund outside the last period without the monthly
@@ -111,8 +117,11 @@ final class Fiscal390PreloadAggregator {
       Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("D", "V", "X")));
 
   /** 303 boxes AEAT defines as unsigned (frontend {@code NEGATIVE_NOT_ALLOWED_BOXES}). */
-  static final Set<Integer> NON_NEGATIVE_303_BOXES =
-      Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(111, 77, 70, 78, 109, 110)));
+  static final Set<Integer> NON_NEGATIVE_303_BOXES = Collections.unmodifiableSet(
+      new LinkedHashSet<>(Arrays.asList(111, 77, 70, 78, 109, 110, 112)));
+
+  /** 303 box [112]: pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes (2026 on). */
+  static final int FUEL_ADVANCE_PAYMENT_303_BOX = 112;
 
   private static final int[] DEDUCTIBLE_303_BOXES = { 29, 31, 33, 35, 37, 39, 41, 42, 43, 44 };
   private static final int[] FORAL_303_BOXES = { 89, 90, 91, 92 };
@@ -171,6 +180,8 @@ final class Fiscal390PreloadAggregator {
     boolean carryOverKnown = true;
     /** [95] − [96] − [97] − [98] − [662]; {@code null} when the year has no usable 303. */
     BigDecimal expectedResult;
+    /** Σ [112] of the usable 303s (see {@link #addFuelAdvancePayment}). */
+    BigDecimal fuelAdvancePayment = BigDecimal.ZERO;
     final List<Map<String, String>> warnings = new ArrayList<>();
   }
 
@@ -311,9 +322,9 @@ final class Fiscal390PreloadAggregator {
     return v.setScale(2, RoundingMode.HALF_UP);
   }
 
-  /** The figure of a period ({@code [69]}, see the class comment). */
+  /** The figure of a period ({@code [69] − [112]}, see the class comment). */
   static BigDecimal periodResult(Decl303 d) {
-    return get(d.boxes, 69);
+    return get(d.boxes, 69).subtract(get(d.boxes, FUEL_ADVANCE_PAYMENT_303_BOX));
   }
 
   /** {@code pay} / {@code refund} / {@code compensate} / {@code zero} for a period's [69]. */
@@ -367,8 +378,10 @@ final class Fiscal390PreloadAggregator {
     r.carryOverKnown = priorLeft != null;
     BigDecimal totalApplied = BigDecimal.ZERO;
     BigDecimal investmentRegularization = BigDecimal.ZERO;
+    BigDecimal fuelAdvancePayment = BigDecimal.ZERO;
     for (Decl303 d : usable) {
       investmentRegularization = investmentRegularization.add(get(d.boxes, 43));
+      fuelAdvancePayment = fuelAdvancePayment.add(get(d.boxes, FUEL_ADVANCE_PAYMENT_303_BOX));
       // [78] of this period: the prior-year carry first, then this year's earlier credits.
       BigDecimal applied = get(d.boxes, 78);
       totalApplied = totalApplied.add(applied);
@@ -385,6 +398,25 @@ final class Fiscal390PreloadAggregator {
     }
     putResults(r, t, last, monthlyReturn);
     r.inputs.put(Fiscal390DerivedBoxes.INVESTMENT_REGULARIZATION, r2(investmentRegularization));
+    r.fuelAdvancePayment = r2(fuelAdvancePayment);
+    return r;
+  }
+
+  /**
+   * Adds the 390 [112] input ({@link Fiscal390DerivedBoxes#FUEL_ADVANCE_PAYMENT}) = Σ 303 [112]
+   * ({@link Result#fuelAdvancePayment}) to the preload, only for an exercise of the 2026 design on
+   * ({@link Fiscal390DerivedBoxes#FUEL_ADVANCE_PAYMENT_FIRST_YEAR}) and only when the year has a
+   * usable 303 ({@link Result#expectedResult} set). A 303 without [112] counts 0, so a zero sum is
+   * preloaded too (it clears an input the user did not change, like every other preloaded key).
+   *
+   * @param r    the aggregation of the year ({@link #aggregate}); its inputs are modified in place
+   * @param year the exercise
+   * @return {@code r}
+   */
+  static Result addFuelAdvancePayment(Result r, int year) {
+    if (year >= Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT_FIRST_YEAR && r.expectedResult != null) {
+      r.inputs.put(Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT, r2(r.fuelAdvancePayment));
+    }
     return r;
   }
 

@@ -535,12 +535,15 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   declaration's `manualData.manualOverrides` go on top and the 303 derivation runs
   (`Fiscal390PreloadAggregator.effectiveBoxes`, the Java port of the frontend
   `applyOverrides` + `recomputeDerivedBoxes`: 45, 46, 64, 66 = 64 × 65 %, 69 = 66 + 77 − 78 + 68 +
-  108, 71 = 69 − 70 + 109 − 112; boxes 70/77/78/109/110/111 floored at 0). A live compute that fails
+  108, 71 = 69 − 70 + 109 − 112; boxes 70/77/78/109/110/111/112 floored at 0). A live compute that fails
   (e.g. no 303 tax report) leaves that period out with `source: error` and `COMPUTE_FAILED`.
-- **Figure of a period = [69]**, not [71]: a rectificativa subtracts in [70] what the replaced
-  declaration declared, so [69] is the period's full result after its compensation [78]. For an
-  ordinary 303, [70] = [109] = [112] = 0 and [69] = [71]. `tipo_declaracion`
-  (`manualData.identification`) tells a credit to compensate from a refund.
+- **Figure of a period = [69] − [112]**, not [71]: a rectificativa subtracts in [70] what the
+  replaced declaration declared, so [69] is the period's full result after its compensation [78];
+  [112] (*pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes*, sum of box 36 of the
+  modelos 319, 2026 design on, `303FUEL_ADVANCE_PAYMENT` in `manualOverrides[112]`) is what the
+  303 deducted from it on top. For an ordinary 303, [70] = [109] = 0 and [69] − [112] = [71]; a 303
+  without [112] (every one before 2026) counts 0. `tipo_declaracion` (`manualData.identification`)
+  tells a credit to compensate from a refund. In the mapping below, "[69]" is this figure.
 - **Periodicity / missing periods:** monthly when the year has any monthly 303, else quarterly. A
   quarter covers its three months, so a year that switched to monthly is not short. The periods
   not covered are `missingPeriods` (+ `MISSING_303`).
@@ -558,6 +561,7 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
 | `COMMON_TERRITORY` [87] | last 303 [65] (= [107], ETP-5391), default 100 | only when Σ last 303 [89]–[92] > 0; otherwise no territory key is sent |
 | `ALAVA` [88] / `GUIPUZCOA` [89] / `VIZCAYA` [90] / `NAVARRA` [91] | last 303 [89] / [90] / [91] / [92] | ETP-5391 last-period territorial boxes, same order |
 | `390INVESTMENT_REGULARIZATION` [63] | Σ [43] of the periods | AEAT [63]: the annual regularization of investment goods, which the 303s already declared in [43] (part of their [45]); preloading it keeps the 390 result equal to theirs |
+| `390FUEL_ADVANCE_PAYMENT` [112] (exercise 2026 on, `Fiscal390PreloadAggregator.addFuelAdvancePayment`) | Σ [112] of the periods (a 303 without it counts 0) | AEAT [112] of the 390: the fuel advance payments "deducido en el ejercicio", i.e. those the 303s took off their [71]. Block 9 carries each period after its [112], and the 390 takes [112] off [86] / [94], so both sides of PAR016 drop by the same amount. Editable and restorable like every preloaded input; a value the user typed before any preload wins |
 
 [85]/[662] come from one walk in period order: each [78] consumes the prior-year carry first —
 the first 303's [110] ("cuotas pendientes de compensación de periodos anteriores") — then the
@@ -606,11 +610,13 @@ preloaded (stored empty) or was left out of date is rejected, so that case is th
     "id": "…", "period": "T1", "month": "03", "status": "submitted", "submitted": true,
     "source": "snapshot | live | error", "superseded": 0, "tipo": "I",
     "result": "120.00", "periodResult": "120.00", "kind": "pay | compensate | refund | zero",
-    "compensationApplied": "0.00", "error": "<only with source=error>"
+    "compensationApplied": "0.00", "fuelAdvancePayment": "0.00",
+    "error": "<only with source=error>"
   } ],
   "missingPeriods": [ "T4" ], "lastPeriod": "T4 | null",
   "inputs": { "INGRESAR_01": "0.00", "…": "…", "INGRESAR_12": "0.00", "LIQANUAL_COMPENSATION": "0.00",
-              "LIQANUAL_ENDCOMPENSATION": "0.00", "TOTAL_LASTPERIOD": "0.00", "TOTAL_LASTPERIOD_DEVOLVER": "0.00" },
+              "LIQANUAL_ENDCOMPENSATION": "0.00", "TOTAL_LASTPERIOD": "0.00", "TOTAL_LASTPERIOD_DEVOLVER": "0.00",
+              "390FUEL_ADVANCE_PAYMENT": "0.00" },
   "totals": { "85": "0.00", "95": "…", "96": "…", "97": "…", "98": "…", "662": "…" },
   "territory": false, "carryOverKnown": true,
   "expectedResult": "…",
@@ -618,7 +624,9 @@ preloaded (stored empty) or was left out of date is rejected, so that case is th
 }
 ```
 
-`result` is the 303's own [71] (what its screen shows); `periodResult` is [69], the figure used.
+`result` is the 303's own [71] (what its screen shows); `periodResult` is [69] − [112], the figure
+used; `fuelAdvancePayment` is the 303's [112]. `390FUEL_ADVANCE_PAYMENT` is present only for an
+exercise of 2026 on with at least one usable 303.
 `DEVOLVER_xx` keys are present only with `monthlyReturn`. `expectedResult` is `null` when no 303
 of the year could be used. Tests: `Fiscal390PreloadAggregatorTest`.
 
@@ -659,7 +667,7 @@ file, or the AEAT rejects it; otherwise it is a **warning**.
 | `UNPOSTED_INVOICES` `{count, sales, purchase, documents}` | warn | issued invoices (`CO`/`CL`/`VO`, processed) of the exercise with `posted <> 'Y'`: classic and the boxes only read posted ones. `documents` = the first 5 numbers | invoices `{sales, purchase}` |
 | `MISSING_303` `{periods}` | warn | preload `missingPeriods` | box [95] |
 | `BLOCK9_NOT_PRELOADED` `{result, box}` | block | AEAT `PAR016`: block 9 of the STORED inputs is empty while the exercise has 303s (their `expectedResult` is known) and [86]/[94] is not zero — the preload was never saved (e.g. the draft was saved before the 303s existed). Calcular preloads and saves them | `settlements` (the year's 303s) |
-| `BLOCK9_MISMATCH` `{difference, block9, result, box}` | block | AEAT `PAR016` ("Los resultados de las autoliquidaciones periódicas (Apartado 9 de la declaración) no coinciden con los resultados de la declaración anual (Casillas 86 ó 94)"): block 9 of the STORED inputs, `[95] − [96] − [97] − [98] − [662]`, differs from [86] (territory mode [94]) at cent precision. Classic generates the file anyway; the AEAT rejects it. No tolerance: the AEAT publishes none for PAR016. Evaluated by the guards too (they need no 303s) | `settlements` |
+| `BLOCK9_MISMATCH` `{difference, block9, result, box, fuelAdvancePayment?}` | block | AEAT `PAR016` ("Los resultados de las autoliquidaciones periódicas (Apartado 9 de la declaración) no coinciden con los resultados de la declaración anual (Casillas 86 ó 94)"): block 9 of the STORED inputs, `[95] − [96] − [97] − [98] − [662]`, differs from [86] (territory mode [94]) at cent precision. Classic generates the file anyway; the AEAT rejects it. No tolerance: the AEAT publishes none for PAR016. Evaluated by the guards too (they need no 303s). When the boxes payload carries a non-zero [112] (2026 design on), `fuelAdvancePayment` holds it and the text adds a hint: check that [112] matches the [112] deducted in the 303s (block 9 carries each 303 after its own [112]) | `settlements` |
 | `DIFF_303` `{difference, expected, result, box}` | warn | `Fiscal390PreloadAggregator.reconcile` of the stored-inputs result ([86], or [94]) with `expectedResult`, any difference at cent precision (no tolerance). Not raised while a block-9 incident holds (same difference, already blocking) | box [86] / [94] |
 | `INACTIVE_TAX_WITH_OPERATIONS` `{tax, invoices}` | warn | an inactive `C_Tax` linked to this report by `OBTL_Tax_Parameter` with posted invoices in the exercise: classic `get390TaxesOrderByRate` reads active taxes only, so they are silently left out | — |
 | `NAME_TRUNCATED` `{field, limit, label?}` | warn | `AEAT390String` cuts: razón social 37, first name / each surname 15, natural-person representative 37 (only with a NIF), legal representative 36 (first 3 by line, `label` = NIF). Measured on what the file keeps (upper case, accents folded, `[^A-Z0-9. ]` dropped) | organization `identity` / `modelo390` |

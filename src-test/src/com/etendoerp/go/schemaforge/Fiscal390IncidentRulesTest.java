@@ -394,6 +394,26 @@ public class Fiscal390IncidentRulesTest {
     assertTrue(codes().toString(), !codes().contains(Fiscal390IncidentRules.BLOCK9_MISMATCH));
   }
 
+  /**
+   * ETP-5716 — a 390 [112] that the 303s did not deduct leaves block 9 off by it: the PAR016
+   * incident then names [112] as a hint ({@code fuelAdvancePayment}); without [112] it does not.
+   */
+  @Test
+  public void testBlock9MismatchHintsTheFuelAdvancePayment() {
+    f.annualResult = new BigDecimal("376.55"); // [86] = 500 − [112] 123.45
+    inputs.put("INGRESAR_12", "500.00");        // the 303s deducted no [112]
+    f.fuelAdvancePayment = new BigDecimal("123.45");
+    Fiscal390IncidentRules.Incident inc = only(Fiscal390IncidentRules.BLOCK9_MISMATCH);
+    assertEquals("123.45", inc.params.get(Fiscal390IncidentRules.PARAM_FUEL_ADVANCE_PAYMENT));
+    assertTrue(inc.text, inc.text.contains("[112]"));
+
+    f.fuelAdvancePayment = null;
+    f.annualResult = new BigDecimal("400.00");
+    inc = only(Fiscal390IncidentRules.BLOCK9_MISMATCH);
+    assertNull(inc.params.get(Fiscal390IncidentRules.PARAM_FUEL_ADVANCE_PAYMENT));
+    assertTrue(inc.text, !inc.text.contains("[112]"));
+  }
+
   /** Review N3: without the monthly-refund register, DEVOLVER_xx do not take part in block 9. */
   @Test
   public void testBlock9IgnoresMonthlyRefundsWithoutTheRegister() {

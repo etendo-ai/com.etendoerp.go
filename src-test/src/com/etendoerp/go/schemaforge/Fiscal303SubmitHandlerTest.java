@@ -2302,6 +2302,107 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals("ES1234567890123456789012", RecordingTaxReportGenerator.lastInputParams.get("IBAN"));
   }
 
+  // ── box [112] 303FUEL_ADVANCE_PAYMENT (ETP-5716): 2026 design on, non-negative ─────────────
+
+  /** Runs a test-mode submit with the given extra AEAT params; returns the captured body. */
+  @SuppressWarnings("unchecked")
+  private static String submitWithParams(String year, Map<String, String[]> extraParams,
+      HttpServletResponse res, StringWriter body) throws Exception {
+    HttpServletRequest req = requestFor(year, "T2", "decl-1", TEST_MODE_BODY, extraParams);
+    Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
+    FiscalDecl decl = matchingDecl("client1", "org1");
+
+    AEAT303SubmissionResult validationResult = new AEAT303SubmissionResult();
+    validationResult.setStatus(AEAT303SubmissionResult.Status.SUCCESS);
+    validationResult.setTestMode(true);
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class,
+                (mockService, ctx) -> when(
+                    mockService.submitValidation(anyString(), anyString(), anyString(), anyString()))
+                    .thenReturn(validationResult))) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+      when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+      stubFileGeneration(obDal, RecordingTaxReportGenerator.class);
+
+      h.handle("submit", "POST", req, res);
+    }
+    return body.toString();
+  }
+
+  @Test
+  public void testHandleSubmit_forwardsBox112NormalisedFrom2026() throws Exception {
+    RecordingTaxReportGenerator.lastInputParams = null;
+    StringWriter body = new StringWriter();
+    Map<String, String[]> extraParams = new HashMap<>();
+    extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"123,45"});
+
+    submitWithParams("2026", extraParams, responseCapturing(body), body);
+
+    assertEquals("123.45", RecordingTaxReportGenerator.lastInputParams
+        .get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testHandleSubmit_negativeBox112Is400InvalidBoxInput() throws Exception {
+    RecordingTaxReportGenerator.lastInputParams = null;
+    StringWriter body = new StringWriter();
+    HttpServletResponse res = responseCapturing(body);
+    Map<String, String[]> extraParams = new HashMap<>();
+    extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"-1"});
+
+    String out = submitWithParams("2026", extraParams, res, body);
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    assertEquals("INVALID_BOX_INPUT", new JSONObject(out).getString("errorCode"));
+    assertEquals(null, RecordingTaxReportGenerator.lastInputParams);
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_dropsTheBoxBefore2026() {
+    Map<String, String> in = new HashMap<>();
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "50");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2025);
+    assertFalse(in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_blankIsDroppedAndAbsentIsUntouched() {
+    Map<String, String> in = new HashMap<>();
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026);
+    assertTrue(in.isEmpty());
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "  ");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026);
+    assertFalse(in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_roundsToCents() {
+    Map<String, String> in = new HashMap<>();
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, " 10.005 ");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2027);
+    assertEquals("10.01", in.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_rejectsNegativeAndNonNumeric() {
+    for (String bad : new String[] { "-0.01", "abc" }) {
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, bad);
+      try {
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026);
+        fail("expected a rejection for " + bad);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("[112]"));
+      }
+    }
+  }
+
   @SuppressWarnings("unchecked")
   @Test
   public void testHandleSubmit_omitsAeatParamsAbsentFromRequest() throws Exception {

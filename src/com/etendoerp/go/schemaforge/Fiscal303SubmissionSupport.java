@@ -16,6 +16,8 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -82,6 +84,24 @@ class Fiscal303SubmissionSupport {
   private static final String ERR_SUBMISSION_FAILED = "SUBMISSION_FAILED";
   private static final String ERR_ALREADY_SUBMITTED = "ALREADY_SUBMITTED";
   private static final String ERR_INVALID_DECL_TYPE = "INVALID_DECL_TYPE";
+  private static final String ERR_INVALID_BOX_INPUT = "INVALID_BOX_INPUT";
+
+  /**
+   * Input key of box [112] "Pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes"
+   * (classic {@code AEAT303Report2026.FUEL_ADVANCE_PAYMENT}; frontend {@code BOX_PARAM_MAP[112]}).
+   */
+  static final String FUEL_ADVANCE_PAYMENT = "303FUEL_ADVANCE_PAYMENT";
+  /** First design (exercise) year whose 303 has box [112] (DR303e26v101). */
+  static final int FUEL_ADVANCE_PAYMENT_FIRST_YEAR = 2026;
+
+  /** A box input the request carries that the 303 cannot take (a clean 400, not a 500). */
+  static final class InvalidBoxInputException extends IllegalArgumentException {
+    private static final long serialVersionUID = 1L;
+
+    InvalidBoxInputException(String message) {
+      super(message);
+    }
+  }
   private static final String ERR_SNAPSHOT_FAILED = "SNAPSHOT_FAILED";
   /** Log marker for a filed declaration whose snapshot could not be stored (see applySubmittedSnapshot). */
   static final String SNAPSHOT_MISSING_MARKER = "ETGO_FISCAL_SNAPSHOT_MISSING";
@@ -166,11 +186,46 @@ class Fiscal303SubmissionSupport {
     // Box 65: percentage attributable to the State (always 100 for Modelo 303).
     inputParams.put("ToPublicTreasury", "100");
     mergeAeatRequestParams(inputParams, request);
+    normalizeFuelAdvancePayment(inputParams, year);
 
     OBTL_TaxReport_I report = (OBTL_TaxReport_I)
         Class.forName(className).getDeclaredConstructor().newInstance();
 
     return report.generateElectronicFile(orgId, reportId, acctId, yearId, periodIds, inputParams);
+  }
+
+  /**
+   * Box [112] ({@link #FUEL_ADVANCE_PAYMENT}) only exists from the 2026 design on: for an earlier
+   * exercise the input is dropped (classic's report of those years never reads it, so the screen
+   * and the file stay equal). From 2026 on it must be a non-negative amount (the box is unsigned
+   * in the record design; classic rejects a negative too), normalised to cents with a dot.
+   *
+   * @param inputParams the classic input params; modified in place
+   * @param year        the exercise, which selects the 303 design (tax report {@code AEAT303_*_<year>})
+   * @throws InvalidBoxInputException when the amount is not a number or is negative
+   */
+  static void normalizeFuelAdvancePayment(Map<String, String> inputParams, int year) {
+    String raw = inputParams.get(FUEL_ADVANCE_PAYMENT);
+    if (raw == null) {
+      return;
+    }
+    if (year < FUEL_ADVANCE_PAYMENT_FIRST_YEAR || StringUtils.isBlank(raw)) {
+      inputParams.remove(FUEL_ADVANCE_PAYMENT);
+      return;
+    }
+    BigDecimal amount;
+    try {
+      amount = new BigDecimal(raw.trim().replace(',', '.'));
+    } catch (NumberFormatException e) {
+      throw new InvalidBoxInputException(
+          "Invalid amount for Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT + "): " + raw);
+    }
+    if (amount.signum() < 0) {
+      throw new InvalidBoxInputException(
+          "Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT + ") cannot be negative: " + raw);
+    }
+    inputParams.put(FUEL_ADVANCE_PAYMENT,
+        amount.setScale(2, RoundingMode.HALF_UP).toPlainString());
   }
 
   /**
@@ -316,8 +371,10 @@ class Fiscal303SubmissionSupport {
       // ETP-5187 — resolveDeclType rejects a missing/blank/unrecognized declaration type
       // instead of silently defaulting it to "N"; a clean 400 here, not the generic 500 below,
       // which is reserved for genuine generation failures.
+      // An invalid box [112] is reported with its own code (normalizeFuelAdvancePayment).
       writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
-          owner.buildFailureJson(testMode, ERR_INVALID_DECL_TYPE, e.getMessage()));
+          owner.buildFailureJson(testMode, e instanceof InvalidBoxInputException
+              ? ERR_INVALID_BOX_INPUT : ERR_INVALID_DECL_TYPE, e.getMessage()));
       return;
     } catch (Exception e) {
       AbstractFiscalHandler.log.error("Could not generate the 303 electronic file for submission (decl=" + declId

@@ -251,6 +251,11 @@ class Fiscal390IncidentsSupport {
       }
       f.calculatorWarnings = warnings;
       f.territoryMode = Fiscal390DerivedBoxes.MODE_TERRITORY.equals(payload.optString("mode"));
+      JSONObject boxes = payload.optJSONObject(Fiscal390BoxesHandler.BOXES);
+      String box112 = boxes != null ? boxes.optString("112", null) : null;
+      if (StringUtils.isNotBlank(box112)) {
+        f.fuelAdvancePayment = new BigDecimal(box112);
+      }
       JSONObject summary = payload.optJSONObject("summary");
       if (summary != null && StringUtils.isNotBlank(summary.optString("annualResult", null))) {
         f.annualResult = new BigDecimal(summary.getString("annualResult"));

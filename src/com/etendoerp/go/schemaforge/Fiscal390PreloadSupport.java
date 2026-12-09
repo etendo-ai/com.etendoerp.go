@@ -123,7 +123,8 @@ class Fiscal390PreloadSupport {
     for (Fiscal390PreloadAggregator.Decl303 d : winners) {
       resolveBoxes(d, loaded.get(d), orgId, year);
     }
-    return Fiscal390PreloadAggregator.aggregate(winners, monthlyReturn);
+    return Fiscal390PreloadAggregator.addFuelAdvancePayment(
+        Fiscal390PreloadAggregator.aggregate(winners, monthlyReturn), year);
   }
 
   // ── Loading ─────────────────────────────────────────────────────────────
@@ -236,10 +237,12 @@ class Fiscal390PreloadSupport {
    * <pre>
    * { "year": 2026, "periodicity": "quarterly"|"monthly", "monthlyReturn": false,
    *   "declarations": [ { "id", "period", "month", "status", "submitted", "source",
-   *                       "tipo", "result" ([71]), "periodResult" ([69]), "kind",
-   *                       "compensationApplied" ([78]), "superseded", "error"? } ],
+   *                       "tipo", "result" ([71]), "periodResult" ([69] − [112]), "kind",
+   *                       "compensationApplied" ([78]), "fuelAdvancePayment" ([112]),
+   *                       "superseded", "error"? } ],
    *   "missingPeriods": [ "T4" ], "lastPeriod": "T4"|null,
-   *   "inputs": { "INGRESAR_03": "120.00", ..., "TOTAL_LASTPERIOD": "0.00", ... },
+   *   "inputs": { "INGRESAR_03": "120.00", ..., "TOTAL_LASTPERIOD": "0.00",
+   *               "390FUEL_ADVANCE_PAYMENT": "0.00" (2026 on), ... },
    *   "totals": { "85": "…", "95": "…", "96": "…", "97": "…", "98": "…", "662": "…" },
    *   "territory": false, "carryOverKnown": true,
    *   "expectedResult": "…"|null,
@@ -266,9 +269,11 @@ class Fiscal390PreloadSupport {
         o.put(SOURCE_ERROR, d.error);
       } else {
         o.put("result", amount(d.boxes.get(71)));
-        o.put("periodResult", amount(d.boxes.get(69)));
+        o.put("periodResult", amount(Fiscal390PreloadAggregator.periodResult(d)));
         o.put("kind", Fiscal390PreloadAggregator.kindOf(d));
         o.put("compensationApplied", amount(d.boxes.get(78)));
+        o.put("fuelAdvancePayment", amount(
+            d.boxes.get(Fiscal390PreloadAggregator.FUEL_ADVANCE_PAYMENT_303_BOX)));
       }
       decls.put(o);
     }
