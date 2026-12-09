@@ -700,7 +700,7 @@ public class McpToolRouter {
     // IMP-5 clause (iii): see handleList — flatten last, after every stage that reads the wrapper.
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(responseJson);
     // ETP-5200: the link the agent hands the user. Header records only — a line has no app page.
-    McpRecordUrls.addRecordUrl(flat, specName, recordId,
+    McpRecordUrls.addRecordUrl(flat, spec, recordId,
         McpToolRouterSupport.isPrimaryTab(adTab));
     return wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }
@@ -1032,7 +1032,7 @@ public class McpToolRouter {
     NeoExtensionResult preDispatch = NeoExtensionDispatcher.dispatch(customizationRequest);
     NeoHandler handler = preDispatch.customization();
     if (preDispatch.response() != null) {
-      return McpHookExecutor.servedRecordResult(preDispatch.response(), specName, null, adTab);
+      return McpHookExecutor.servedRecordResult(preDispatch.response(), spec, null, adTab);
     }
 
     // Wrap for DefaultJsonDataService
@@ -1074,7 +1074,7 @@ public class McpToolRouter {
     // CRUD path a handler was written against; only the body handed to the agent is flattened.
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(responseJson);
     // ETP-5200: the id only exists in the response here, so it is read back from the flat body.
-    McpRecordUrls.addRecordUrl(flat, specName, null,
+    McpRecordUrls.addRecordUrl(flat, spec, null,
         McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
     // IMP-45: `ctx` is the context the callout cascade ran under, so it carries any field where the
@@ -1253,7 +1253,7 @@ public class McpToolRouter {
     NeoExtensionResult preDispatch = NeoExtensionDispatcher.dispatch(extensionRequest);
     NeoHandler handler = preDispatch.customization();
     if (preDispatch.response() != null) {
-      return McpHookExecutor.servedRecordResult(preDispatch.response(), specName, recordId,
+      return McpHookExecutor.servedRecordResult(preDispatch.response(), spec, recordId,
           adTab);
     }
     // ETP-6062: the target guard was waived for a customization that declared this update
@@ -1309,7 +1309,7 @@ public class McpToolRouter {
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(responseJson);
     // ETP-5945 (in ETP-5852): the record link and the {data:{…}} shape etendo_get and
     // etendo_create answer with.
-    McpRecordUrls.addRecordUrl(flat, specName, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
+    McpRecordUrls.addRecordUrl(flat, spec, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
     McpSupersededReconciler.reportUpdateAdjustments(flat, updatePreHookValues, filteredBody,
         hookCtx);
