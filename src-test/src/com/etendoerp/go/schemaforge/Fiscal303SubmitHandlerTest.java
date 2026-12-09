@@ -2367,17 +2367,17 @@ public class Fiscal303SubmitHandlerTest {
   public void testNormalizeFuelAdvancePayment_dropsTheBoxBefore2026() {
     Map<String, String> in = new HashMap<>();
     in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "50");
-    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2025);
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2025, "T2");
     assertFalse(in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
   }
 
   @Test
   public void testNormalizeFuelAdvancePayment_blankIsDroppedAndAbsentIsUntouched() {
     Map<String, String> in = new HashMap<>();
-    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026);
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "T2");
     assertTrue(in.isEmpty());
     in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "  ");
-    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026);
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "T2");
     assertFalse(in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
   }
 
@@ -2385,8 +2385,38 @@ public class Fiscal303SubmitHandlerTest {
   public void testNormalizeFuelAdvancePayment_roundsToCents() {
     Map<String, String> in = new HashMap<>();
     in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, " 10.005 ");
-    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2027);
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2027, "T2");
     assertEquals("10.01", in.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  /** DR303e26v101 Nota 2: [112] is available from period 02; a monthly January cannot carry it. */
+  @Test
+  public void testNormalizeFuelAdvancePayment_monthlyJanuaryDropsZeroAndRejectsAnAmount() {
+    for (String zero : new String[] { "0", "0,00", " " }) {
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, zero);
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "01");
+      assertFalse(zero, in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+    }
+    Map<String, String> in = new HashMap<>();
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123.45");
+    try {
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "01");
+      fail("expected a rejection for a monthly January");
+    } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("period 02"));
+    }
+  }
+
+  /** Quarterly 1T and February onwards keep [112]. */
+  @Test
+  public void testNormalizeFuelAdvancePayment_quarterlyT1AndFebruaryKeepTheAmount() {
+    for (String period : new String[] { "T1", "02", "12" }) {
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123,45");
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+      assertEquals(period, "123.45", in.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+    }
   }
 
   @Test
@@ -2395,7 +2425,7 @@ public class Fiscal303SubmitHandlerTest {
       Map<String, String> in = new HashMap<>();
       in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, bad);
       try {
-        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026);
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "T2");
         fail("expected a rejection for " + bad);
       } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
         assertTrue(e.getMessage(), e.getMessage().contains("[112]"));

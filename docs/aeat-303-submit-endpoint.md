@@ -116,7 +116,7 @@ shape minus `declarationData`/`csv`/etc:
 |---|---|---|---|
 | (none — plain `sendError`, no JSON body) | `400` | `id` query param missing/blank | Not a `buildFailureJson` shape — a bare `sendError`, matches the sibling entities' convention |
 | (none — plain `sendError`, no JSON body) | `404` | `id` doesn't resolve to a declaration belonging to the current client/org (`belongsTo`) | Same as above — no JSON body |
-| `INVALID_BOX_INPUT` | `400` | The request carries box [112] `303FUEL_ADVANCE_PAYMENT` that is not a number or is negative, for an exercise of 2026 on (`Fiscal303SubmissionSupport.normalizeFuelAdvancePayment`, ETP-5716) | Checked while the file is generated, before any AEAT call; `GET /fiscal303/generate` answers the same case with a plain `400`. See "Box [112]" below |
+| `INVALID_BOX_INPUT` | `400` | The request carries box [112] `303FUEL_ADVANCE_PAYMENT` that is not a number, is negative, or is greater than zero in a monthly January (`period=01`), for an exercise of 2026 on (`Fiscal303SubmissionSupport.normalizeFuelAdvancePayment`, ETP-5716) | Checked while the file is generated, before any AEAT call; `GET /fiscal303/generate` answers the same case with a plain `400`. See "Box [112]" below |
 | `MISSING_PRESENTER` | `400` | Either `presenterNif` or `presenterName` is blank, production or test mode | Since DIR-04 (ETP-5716) test mode triggers it too: a validation run with a blank presenter used to answer `200`. Checked after the production-only `ALREADY_SUBMITTED` guard, before any AEAT call |
 | (none — plain `sendError`, no JSON body) | `409` | The corrective/ordinaria consistency rule is violated — see "Corrective/ordinaria consistency guard" below | Checked for BOTH `testMode` values (unlike every other row in this table, which is production-only) — a test-mode filing of an inconsistent declaration is just as wrong a state to validate as a production one |
 | `NO_CERTIFICATE` | `409` | Production and `AEAT303SubmissionService.hasOrgCertificate(org)` is false | Checked **before** constructing `AEAT303SubmissionService` for the actual submission — session-cert upload is NOT supported by this endpoint (see below). The `errors` text is `ETGO_FiscalSubmitNoCertificate` in the request language (`NeoMessageText`, ETP-6158; was a hardcoded English sentence) — see neo-headless.md §4.17 |
@@ -159,11 +159,18 @@ manual box, to `/generate` and `/submit`. Before forwarding it, `normalizeFuelAd
   the classic report class; only `AEAT303Report2026` reads it), and drops a blank value;
 - answers `400` (`INVALID_BOX_INPUT` on `/submit`) when it is not a number or is negative — the box
   is unsigned ("Num") and classic `AEAT303Report2026.getFuelAdvancePayment` rejects it too;
+- in a monthly January (`period=01`) drops a zero like a blank and answers the same `400` for an
+  amount greater than zero: the record design makes [112] available from period 02 only
+  (DR303e26v101, Nota 2). A typed amount is rejected, not silently discarded, so the file never
+  differs from what the user entered. A quarterly `T1` is not affected;
 - otherwise forwards it normalised to cents with a dot (`123,45` → `123.45`).
 
 Classic writes it at position 391, takes it off the result — [71] = [69] − [70] + [109] − [112]
 (position 408) — and sets page 1 position 130 ("con derecho a deducir pago a cuenta …") to `1`
-when it is greater than zero. `GET /fiscal303/boxes` does not compute it (it is a manual box, the
+when it is greater than zero — except in a monthly January, which keeps `0` (and where
+`AEAT303Report2026.checkFuelAdvancePaymentPeriod` throws an `OBException` if a [112] greater than
+zero reaches it anyway). The screen disables the cell for that period too
+(`fiscal-models.md`, "Casilla 112"). `GET /fiscal303/boxes` does not compute it (it is a manual box, the
 screen applies it like [70]/[109]); the 390 preload reads it from `manualOverrides`
 (`aeat-390-endpoints.md`, "303 → 390 mapping"). Tests: `Fiscal303SubmitHandlerTest`
 (`*Box112*`, `testNormalizeFuelAdvancePayment_*`), classic `AEAT303Report2026Test`.

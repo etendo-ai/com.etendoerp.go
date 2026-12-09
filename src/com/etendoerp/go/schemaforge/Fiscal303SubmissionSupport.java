@@ -93,6 +93,8 @@ class Fiscal303SubmissionSupport {
   static final String FUEL_ADVANCE_PAYMENT = "303FUEL_ADVANCE_PAYMENT";
   /** First design (exercise) year whose 303 has box [112] (DR303e26v101). */
   static final int FUEL_ADVANCE_PAYMENT_FIRST_YEAR = 2026;
+  /** Monthly January period code: box [112] is available from period 02 only. */
+  static final String MONTHLY_JANUARY = "01";
 
   /** A box input the request carries that the 303 cannot take (a clean 400, not a 500). */
   static final class InvalidBoxInputException extends IllegalArgumentException {
@@ -186,7 +188,7 @@ class Fiscal303SubmissionSupport {
     // Box 65: percentage attributable to the State (always 100 for Modelo 303).
     inputParams.put("ToPublicTreasury", "100");
     mergeAeatRequestParams(inputParams, request);
-    normalizeFuelAdvancePayment(inputParams, year);
+    normalizeFuelAdvancePayment(inputParams, year, period);
 
     OBTL_TaxReport_I report = (OBTL_TaxReport_I)
         Class.forName(className).getDeclaredConstructor().newInstance();
@@ -199,12 +201,20 @@ class Fiscal303SubmissionSupport {
    * exercise the input is dropped (classic's report of those years never reads it, so the screen
    * and the file stay equal). From 2026 on it must be a non-negative amount (the box is unsigned
    * in the record design; classic rejects a negative too), normalised to cents with a dot.
+   * <p>
+   * The record design makes the box available from period 02 only (DR303e26v101, Nota 2), so a
+   * monthly January ({@code "01"}) cannot carry it: a zero is dropped like a blank, and an amount is
+   * rejected rather than silently discarded (classic throws for it too). A quarterly {@code T1} is
+   * not affected.
    *
    * @param inputParams the classic input params; modified in place
    * @param year        the exercise, which selects the 303 design (tax report {@code AEAT303_*_<year>})
-   * @throws InvalidBoxInputException when the amount is not a number or is negative
+   * @param period      the declared period ({@code "T1".."T4"} or {@code "01".."12"})
+   * @throws InvalidBoxInputException when the amount is not a number, is negative, or is greater
+   *                                  than zero in a monthly January
    */
-  static void normalizeFuelAdvancePayment(Map<String, String> inputParams, int year) {
+  static void normalizeFuelAdvancePayment(Map<String, String> inputParams, int year,
+      String period) {
     String raw = inputParams.get(FUEL_ADVANCE_PAYMENT);
     if (raw == null) {
       return;
@@ -224,8 +234,16 @@ class Fiscal303SubmissionSupport {
       throw new InvalidBoxInputException(
           "Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT + ") cannot be negative: " + raw);
     }
-    inputParams.put(FUEL_ADVANCE_PAYMENT,
-        amount.setScale(2, RoundingMode.HALF_UP).toPlainString());
+    BigDecimal cents = amount.setScale(2, RoundingMode.HALF_UP);
+    if (MONTHLY_JANUARY.equals(period)) {
+      if (cents.signum() > 0) {
+        throw new InvalidBoxInputException("Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT
+            + ") is available from period 02: a monthly January cannot carry it: " + raw);
+      }
+      inputParams.remove(FUEL_ADVANCE_PAYMENT);
+      return;
+    }
+    inputParams.put(FUEL_ADVANCE_PAYMENT, cents.toPlainString());
   }
 
   /**
