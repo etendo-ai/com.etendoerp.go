@@ -448,6 +448,65 @@ public class Fiscal390BoxesCalculatorTest {
     }
   }
 
+  /**
+   * A [112] larger than the active result is not clamped: [86] (liquidation) and [94]
+   * (territory) go negative, as classic AEAT390Report2026 computes them.
+   */
+  @Test
+  public void testFuelAdvancePaymentLargerThanTheResultGivesANegativeResult() {
+    Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("LIQANUAL_VAT_IMPORT", "40", "LIQANUAL_COMPENSATION", "100",
+            "390FUEL_ADVANCE_PAYMENT", "1000"));
+
+    assertBox(liq, 112, "1000");
+    assertBox(liq, 84, "256.18");
+    assertBox(liq, 86, "-803.82");  // 256.18 + 40 - 100 - 1000
+
+    Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+        inputs("COMMON_TERRITORY", "100", "LIQANUAL_VAT_IMPORT", "40",
+            "COMMON_TERRITORY_COMPENSATION", "5", "390FUEL_ADVANCE_PAYMENT", "1000"));
+
+    assertBox(terr, 112, "1000");
+    assertBox(terr, 92, "256.18");
+    assertBox(terr, 94, "-708.82"); // 256.18 + 40 - 5 - 1000
+  }
+
+  /**
+   * A [112] of "0", "" or whitespace is accepted (not rejected) and leaves [86]/[94] as without
+   * it: "0" parses to zero and is not echoed, blank is treated as absent.
+   */
+  @Test
+  public void testZeroOrBlankFuelAdvancePaymentLeavesTheResultUnchanged() {
+    for (String raw : new String[] { "0", "", "   " }) {
+      Map<String, String> liqRaw = new LinkedHashMap<>();
+      liqRaw.put("LIQANUAL_VAT_IMPORT", "40");
+      liqRaw.put("LIQANUAL_COMPENSATION", "100");
+      liqRaw.put("390FUEL_ADVANCE_PAYMENT", raw);
+      Fiscal390BoxesCalculator.Result liq = Fiscal390BoxesCalculator.compute(typicalYear(),
+          Fiscal390DerivedBoxes.parseInputs(liqRaw));
+
+      assertBox(liq, 86, "196.18");  // 256.18 + 40 - 100
+      assertNull("[112] '" + raw + "' is not echoed", liq.boxes.get(112));
+
+      Map<String, String> terrRaw = new LinkedHashMap<>();
+      terrRaw.put("COMMON_TERRITORY", "100");
+      terrRaw.put("LIQANUAL_VAT_IMPORT", "40");
+      terrRaw.put("COMMON_TERRITORY_COMPENSATION", "5");
+      terrRaw.put("390FUEL_ADVANCE_PAYMENT", raw);
+      Fiscal390BoxesCalculator.Result terr = Fiscal390BoxesCalculator.compute(typicalYear(),
+          Fiscal390DerivedBoxes.parseInputs(terrRaw));
+
+      assertBox(terr, 94, "291.18"); // 256.18 + 40 - 5
+      assertNull("[112] '" + raw + "' is not echoed", terr.boxes.get(112));
+    }
+    assertEquals(0, Fiscal390DerivedBoxes.parseInputs(
+        Collections.singletonMap("390FUEL_ADVANCE_PAYMENT", "0"))
+        .get("390FUEL_ADVANCE_PAYMENT").signum());
+    assertFalse(Fiscal390DerivedBoxes.parseInputs(
+        Collections.singletonMap("390FUEL_ADVANCE_PAYMENT", " "))
+        .containsKey("390FUEL_ADVANCE_PAYMENT"));
+  }
+
   /** Before the 2026 layout the model has no [112] and classic ignores it: the input is dropped. */
   @Test
   public void testFuelAdvancePaymentOnlyFromThe2026Layout() {

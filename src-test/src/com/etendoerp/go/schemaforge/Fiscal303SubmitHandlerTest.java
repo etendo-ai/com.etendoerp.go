@@ -3134,6 +3134,89 @@ public class Fiscal303SubmitHandlerTest {
     assertFalse(rows.get(1).testMode());
   }
 
+  /**
+   * ETP-5716 (review W1): a REAL filing whose answer never came (read timeout) is {@code 502
+   * AEAT_UNCONFIRMED} and leaves exactly one presentation row, {@code CONNECTION_FAILURE} — the
+   * attempt-log twin of {@link #testHandleSubmit_productionReadTimeout_isUnconfirmedAndStoresNoIncident}
+   * and of the 390's {@code testProductionReadTimeoutIsUnconfirmed}.
+   */
+  @Test
+  public void testHandleSubmit_productionReadTimeout_leavesOneConnectionFailureRow()
+      throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(validatorResult(true));
+      when(service.submitProduction(any())).thenThrow(
+          new OBException("timeout", new java.net.SocketTimeoutException("Read timed out")));
+    });
+
+    verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED,
+        run.body.getString("errorCode"));
+    assertOneConnectionFailurePresentationRow(run);
+  }
+
+  /**
+   * ETP-5716: a REAL filing that could not connect is {@code 502 AEAT_UNAVAILABLE} and leaves
+   * exactly one presentation row, {@code CONNECTION_FAILURE} — the attempt-log twin of
+   * {@link #testHandleSubmit_productionConnectFailure_isUnavailableAndStoresNoIncident}.
+   */
+  @Test
+  public void testHandleSubmit_productionConnectFailure_leavesOneConnectionFailureRow()
+      throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(validatorResult(true));
+      when(service.submitProduction(any())).thenThrow(
+          new OBException("refused", new java.net.ConnectException("Connection refused")));
+    });
+
+    verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE,
+        run.body.getString("errorCode"));
+    assertOneConnectionFailurePresentationRow(run);
+  }
+
+  /** Validation ACCEPTED, then one presentation row — the only CONNECTION_FAILURE; draft kept. */
+  private static void assertOneConnectionFailurePresentationRow(SubmitRun run) {
+    verify(run.decl, never()).setDeclarationStatus(anyString());
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
+    assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.ACCEPTED, rows.get(0).outcome());
+    assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+    assertFalse(rows.get(1).testMode());
+    assertEquals(1, rows.stream().filter(r -> r.outcome() == Outcome.CONNECTION_FAILURE).count());
+  }
+
+  /**
+   * DIR-04 (ETP-5716): each half of the presenter is required on its own — a missing, empty or
+   * whitespace-only NIF or name (the other half valid) is {@code 400 MISSING_PRESENTER} before
+   * the AEAT is called, in a validation run and in a real filing alike.
+   */
+  @Test
+  public void testHandleSubmit_eachBlankPresenterHalfIs400InBothModes() throws Exception {
+    String[][] presenters = {
+        { "", "ACME SA" }, { "   ", "ACME SA" }, { "\t", "ACME SA" },
+        { "B12345678", "" }, { "B12345678", "   " }, { "B12345678", "\t" } };
+    for (boolean testMode : new boolean[] { true, false }) {
+      for (String[] p : presenters) {
+        String body = new JSONObject().put("testMode", testMode)
+            .put("presenterNif", p[0]).put("presenterName", p[1]).toString();
+
+        SubmitRun run = submit(body, new SubmitRun(), (service, ctx) ->
+            when(service.hasOrgCertificate(any())).thenReturn(true));
+
+        String label = "testMode=" + testMode + " nif='" + p[0] + "' name='" + p[1] + "'";
+        verify(run.response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+        assertEquals(label, "MISSING_PRESENTER", run.body.getString("errorCode"));
+        run.assertTheAeatWasNeverCalled();
+      }
+    }
+  }
+
   private static FiscalDecl matchingDecl(String clientId, String orgId) {
     FiscalDecl decl = mock(FiscalDecl.class);
     Client client = mock(Client.class);

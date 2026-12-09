@@ -633,6 +633,34 @@ public class Fiscal390SubmissionSupportTest {
     assertTheAeatWasNeverCalled();
   }
 
+  /**
+   * DIR-04 (ETP-5716): each half of the presenter is required on its own — a blank, empty or
+   * whitespace-only NIF or name (the other half valid) is {@code 400 MISSING_PRESENTER} before
+   * the AEAT is called, in a validation run and in a real filing alike.
+   */
+  @Test
+  public void testEachBlankPresenterHalfIs400InBothModes() throws Exception {
+    String[][] presenters = {
+        { "", "ACME SL" }, { "   ", "ACME SL" }, { "\t", "ACME SL" },
+        { "B12345678", "" }, { "B12345678", "   " }, { "B12345678", "\t" } };
+    for (boolean testMode : new boolean[] { true, false }) {
+      for (String[] p : presenters) {
+        JSONObject body = new JSONObject().put("testMode", testMode)
+            .put("presenterNif", p[0]).put("presenterName", p[1]);
+        StringWriter out = new StringWriter();
+        HttpServletResponse resp = response(out);
+
+        JSONObject json = submit(body.toString(), resp, out);
+
+        String label = "testMode=" + testMode + " nif='" + p[0] + "' name='" + p[1] + "'";
+        verify(resp).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+        assertEquals(label, Fiscal390SubmissionSupport.ERR_MISSING_PRESENTER,
+            json.getString("errorCode"));
+      }
+    }
+    assertTheAeatWasNeverCalled();
+  }
+
   @Test
   public void testNoCertificateIs409() throws Exception {
     when(service.hasOrgCertificate(any())).thenReturn(false);
