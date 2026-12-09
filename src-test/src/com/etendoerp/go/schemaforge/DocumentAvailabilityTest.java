@@ -645,6 +645,26 @@ class DocumentAvailabilityTest {
     }
 
     @Test
+    @DisplayName("an invoice held by a remittance rules Reactivate out, naming the remittance and its status")
+    void remittedInvoiceRulesOutReactivate() {
+      // Built before the static mock: mockStatic stubs every static of the guard.
+      InvoiceReactivationGuard.Block inRemittance = InvoiceReactivationGuard.Block.inRemittances(
+          List.of(new InvoiceReactivationGuard.RemittanceRef("R1", "1000028", "PE")));
+      try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
+        guard.when(() -> InvoiceReactivationGuard.computeBlock("I1")).thenReturn(inRemittance);
+
+        Map<String, String> unavailable = new SalesInvoiceHeaderHandler()
+            .unavailableActions(invoice("CO"));
+
+        assertEquals(Set.of("documentAction:RE"), withoutTheImportActions(unavailable).keySet());
+        assertEquals("This invoice cannot be reactivated: it is in remittance 1000028 (PE). "
+            + "Remove it from the remittance to edit it.", unavailable.get("documentAction:RE"));
+        assertEquals(unavailable, new PurchaseInvoiceHeaderHandler()
+            .unavailableActions(invoice("CO")));
+      }
+    }
+
+    @Test
     @DisplayName("an unblocked invoice, a draft, another record or a failing guard rule nothing out")
     void otherwiseNothing() {
       try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {

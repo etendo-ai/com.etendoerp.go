@@ -32,6 +32,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.module.remittance.RemittanceLine;
 
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 
@@ -46,6 +47,14 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * no longer exists. None of today's guards cover {@code RE}: {@link CompletedInvoiceWriteFence}
  * only fences a {@code PATCH}/{@code PUT} field-by-field, and {@link InvoicePostingGate} only
  * covers {@code unpost}.</p>
+ *
+ * <p><b>Second reason, "remittance" (ETP-6247 CP-43).</b> Independent of the fiscal one and
+ * evaluated only when the fiscal one does not apply: an invoice whose payment-schedule detail is
+ * held by a live remittance cannot be reactivated either (today the SPA un-posts, then {@code RE}
+ * dies on the {@code rem_remline_finpayschdet} foreign key, or Classic answers "invoice has related
+ * payments"). Refusing it up front, before anything is touched, is the same PM rule as ETP-5745:
+ * "if it can't reactivate, it must not do anything". The condition is a data fact, so it applies
+ * with or without the {@code sepa-remittances} flag, and to sales and purchase invoices alike.</p>
  *
  * <p><b>Fails OPEN on a read error</b> (mirrors {@link InvoicePostingGate#checkUnpost}): this
  * guard's own failure to read the invoice or its rectificativas must never block a legitimate
@@ -80,6 +89,38 @@ public final class InvoiceReactivationGuard {
   /** Stable identity sent in messageKeys — a plain string, not an AD_MESSAGE (ETP-5692 precedent). */
   static final String MSG_REACTIVATE_FISCAL_RECTIFIED = "ETGO_InvoiceReactivateFiscalRectified";
 
+  /** Same convention, for the "invoice is in a remittance" refusal (ETP-6247 CP-43). */
+  static final String MSG_REACTIVATE_IN_REMITTANCE = "ETGO_InvoiceReactivateInRemittance";
+
+  /** {@link Block#reason} / GET {@code reactivationBlockedReason} values. */
+  static final String REASON_FISCAL = "fiscal";
+  static final String REASON_REMITTANCE = "remittance";
+
+  /** A remittance in this status has been annulled: its lines hold nothing. */
+  private static final String REMITTANCE_STATUS_ANNULLED = "AN";
+
+  private static final String Q_INVOICE = "invoice";
+
+  /**
+   * The remittances holding a payment-schedule detail of the invoice, by either path a line can
+   * point to it: {@code FIN_Payment_ScheduleDetail_ID} (a draft remittance, status PE, the line
+   * still carries the schedule detail) or {@code FIN_Payment_ID} (a processed one, the line carries
+   * the payment, whose payment details link back to the invoice's schedule details). Lines are
+   * active only; an annulled remittance holds nothing. One row per remittance, by documentNo.
+   */
+  private static final String REMITTANCES_HOLDING_INVOICE_HQL = "select distinct r.id,"
+      + " r.documentNo, r.remittanceStatus from " + RemittanceLine.ENTITY_NAME + " as rl"
+      + " join rl.remittance as r"
+      + " where rl.active = true and r.remittanceStatus <> '" + REMITTANCE_STATUS_ANNULLED + "'"
+      + " and (exists (select 1 from FIN_Payment_ScheduleDetail as psd"
+      + "   join psd.invoicePaymentSchedule as ips"
+      + "   where psd.id = rl.paymentScheduleDetail.id and ips.invoice.id = :" + Q_INVOICE + ")"
+      + " or exists (select 1 from FIN_Payment_Detail as pd"
+      + "   join pd.fINPaymentScheduleDetailList as psd2"
+      + "   join psd2.invoicePaymentSchedule as ips2"
+      + "   where pd.finPayment.id = rl.payment.id and ips2.invoice.id = :" + Q_INVOICE + "))"
+      + " order by r.documentNo";
+
   private InvoiceReactivationGuard() {
   }
 
@@ -102,7 +143,12 @@ public final class InvoiceReactivationGuard {
     }
     try {
       Block block = computeBlock(invoiceId);
-      return block == null ? null : reject(block.fiscalSystems, block.rectificativaDocNos);
+      if (block == null) {
+        return null;
+      }
+      return REASON_REMITTANCE.equals(block.reason)
+          ? rejectInRemittance(block.remittances)
+          : reject(block.fiscalSystems, block.rectificativaDocNos);
     } catch (JSONException e) {
       log.warn("Could not evaluate the reactivation guard for invoice {}: {}", invoiceId,
           e.getMessage());
@@ -131,20 +177,57 @@ public final class InvoiceReactivationGuard {
       if (invoice == null || !Boolean.TRUE.equals(invoice.isProcessed())) {
         return null;
       }
-      List<String> fiscalSystems = fiscallyAcceptedSystems(invoice);
-      if (fiscalSystems.isEmpty()) {
-        return null;
-      }
-      List<String> rectificativaDocNos = completedRectificativaDocNos(invoiceId);
-      if (rectificativaDocNos.isEmpty()) {
-        return null;
-      }
-      return new Block(fiscalSystems, rectificativaDocNos);
+      Block fiscal = fiscalBlock(invoice, invoiceId);
+      return fiscal != null ? fiscal : remittanceBlock(invoiceId);
     } catch (RuntimeException e) {
       log.warn("Could not evaluate the reactivation guard for invoice {}: {}", invoiceId,
           e.getMessage());
       return null;
     }
+  }
+
+  /** The ETP-5745 reason: fiscally accepted AND rectified by a completed rectificativa. */
+  private static Block fiscalBlock(Invoice invoice, String invoiceId) {
+    List<String> fiscalSystems = fiscallyAcceptedSystems(invoice);
+    if (fiscalSystems.isEmpty()) {
+      return null;
+    }
+    List<String> rectificativaDocNos = completedRectificativaDocNos(invoiceId);
+    return rectificativaDocNos.isEmpty() ? null : new Block(fiscalSystems, rectificativaDocNos);
+  }
+
+  /**
+   * The ETP-6247 reason: a live remittance holds the invoice. Fails OPEN on its own, so a read
+   * error here never blocks a legitimate reactivation.
+   */
+  private static Block remittanceBlock(String invoiceId) {
+    List<RemittanceRef> remittances = remittancesHolding(invoiceId);
+    return remittances.isEmpty() ? null : Block.inRemittances(remittances);
+  }
+
+  /**
+   * The remittances (not annulled, active lines) that hold a payment-schedule detail of the
+   * invoice, ordered by document number; empty when none or when the read fails (fail open).
+   */
+  static List<RemittanceRef> remittancesHolding(String invoiceId) {
+    List<RemittanceRef> refs = new ArrayList<>();
+    OBContext.setAdminMode(true);
+    try {
+      List<Object[]> rows = OBDal.getInstance().getSession()
+          .createQuery(REMITTANCES_HOLDING_INVOICE_HQL, Object[].class)
+          .setParameter(Q_INVOICE, invoiceId)
+          .list();
+      for (Object[] row : rows) {
+        refs.add(new RemittanceRef((String) row[0], (String) row[1], (String) row[2]));
+      }
+    } catch (RuntimeException e) {
+      log.warn("Could not resolve the remittances holding invoice {}: {}", invoiceId,
+          e.getMessage());
+      refs.clear();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+    return refs;
   }
 
   /**
@@ -159,14 +242,64 @@ public final class InvoiceReactivationGuard {
    * {@code translateInvoiceReactivateFiscalRectified} in {@code backendErrors.js}.
    */
   static final class Block {
+    final String reason;
     final String fiscalSystem;
     final List<String> fiscalSystems;
     final List<String> rectificativaDocNos;
+    final List<RemittanceRef> remittances;
 
     Block(List<String> fiscalSystems, List<String> rectificativaDocNos) {
+      this.reason = REASON_FISCAL;
       this.fiscalSystems = fiscalSystems;
       this.fiscalSystem = String.join(", ", fiscalSystems);
       this.rectificativaDocNos = rectificativaDocNos;
+      this.remittances = List.of();
+    }
+
+    private Block(List<RemittanceRef> remittances) {
+      this.reason = REASON_REMITTANCE;
+      this.fiscalSystems = List.of();
+      this.fiscalSystem = "";
+      this.rectificativaDocNos = List.of();
+      this.remittances = remittances;
+    }
+
+    /** A block because a live remittance holds the invoice; {@code remittances} not empty. */
+    static Block inRemittances(List<RemittanceRef> remittances) {
+      return new Block(remittances);
+    }
+
+    /** "remittance 1000028 (PE)" / "remittances A, B (PE)": the first one's status is shown. */
+    String remittanceSummary() {
+      List<String> docNos = remittanceDocNos();
+      return (docNos.size() > 1 ? "remittances " : "remittance ") + String.join(", ", docNos)
+          + " (" + remittances.get(0).status + ")";
+    }
+
+    /** The document numbers of {@link #remittances}, in order. */
+    List<String> remittanceDocNos() {
+      List<String> docNos = new ArrayList<>();
+      for (RemittanceRef ref : remittances) {
+        docNos.add(ref.documentNo);
+      }
+      return docNos;
+    }
+  }
+
+  /** A remittance holding the invoice: id, document number and status code. */
+  static final class RemittanceRef {
+    final String id;
+    final String documentNo;
+    final String status;
+
+    RemittanceRef(String id, String documentNo, String status) {
+      this.id = id;
+      this.documentNo = documentNo;
+      this.status = status;
+    }
+
+    JSONObject toJson() throws JSONException {
+      return new JSONObject().put("id", id).put("documentNo", documentNo).put("status", status);
     }
   }
 
@@ -185,13 +318,28 @@ public final class InvoiceReactivationGuard {
    * locale-aware conjunction join ({@code joinWithConjunction} in {@code backendErrors.js}) to stay
    * consistent with it — a backend-side comma join can't know the SPA's active locale.
    *
+   * <p>ETP-6247 CP-43: also {@code reactivationBlockedReason} ({@value #REASON_FISCAL} |
+   * {@value #REASON_REMITTANCE}) when blocked; for {@value #REASON_REMITTANCE} the fiscal fields
+   * are absent and {@code reactivationBlockedRemittances} is {@code [{id, documentNo, status}]}.
+   * {@code reactivationBlocked} stays {@code true} for either reason.</p>
+   *
    * @param rec the invoice record JSON object; modified in-place
    * @param invoiceId the primary key of the invoice being enriched
    */
   static void enrichReactivationBlock(JSONObject rec, String invoiceId) throws JSONException {
     Block block = computeBlock(invoiceId);
     rec.put("reactivationBlocked", block != null);
-    if (block != null) {
+    if (block == null) {
+      return;
+    }
+    rec.put("reactivationBlockedReason", block.reason);
+    if (REASON_REMITTANCE.equals(block.reason)) {
+      JSONArray remittances = new JSONArray();
+      for (RemittanceRef ref : block.remittances) {
+        remittances.put(ref.toJson());
+      }
+      rec.put("reactivationBlockedRemittances", remittances);
+    } else {
       rec.put("reactivationBlockedFiscalSystem", new JSONArray(block.fiscalSystems));
       rec.put("reactivationBlockedRectificativas", new JSONArray(block.rectificativaDocNos));
     }
@@ -321,6 +469,29 @@ public final class InvoiceReactivationGuard {
     // messageParam gets (see translateInvoiceReactivateFiscalRectified in backendErrors.js).
     messageParams.put("fiscalSystem", new JSONArray(fiscalSystems));
     messageParams.put("rectificativas", new JSONArray(rectificativaDocNos));
+    body.put("messageParams", messageParams);
+    return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
+  }
+
+  /**
+   * The 422 for an invoice held by a remittance (ETP-6247 CP-43), same flat shape as
+   * {@link #reject}. {@code messageParams}: {@code remittances} (document numbers),
+   * {@code remittanceStatus} and {@code remittanceId} (of the first, which the SPA opens).
+   */
+  private static NeoResponse rejectInRemittance(List<RemittanceRef> remittances)
+      throws JSONException {
+    RemittanceRef first = remittances.get(0);
+    Block block = Block.inRemittances(remittances);
+    List<String> docNos = block.remittanceDocNos();
+    JSONObject body = new JSONObject();
+    body.put("success", false);
+    body.put("message", "Invoice is in " + block.remittanceSummary()
+        + ". Remove it from the remittance to edit it.");
+    body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_IN_REMITTANCE)));
+    JSONObject messageParams = new JSONObject();
+    messageParams.put("remittances", new JSONArray(docNos));
+    messageParams.put("remittanceStatus", first.status);
+    messageParams.put("remittanceId", first.id);
     body.put("messageParams", messageParams);
     return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
   }
