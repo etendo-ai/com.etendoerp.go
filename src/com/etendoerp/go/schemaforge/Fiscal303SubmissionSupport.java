@@ -400,28 +400,20 @@ class Fiscal303SubmissionSupport {
       AbstractFiscalHandler.log.error("AEAT 303 submission failed (decl=" + declId + ")", e);
       // No answer from the filing service: never sent → "AEAT unavailable, retry"; sent but
       // unanswered → "not confirmed, check the Sede". Draft, no incident (nothing was judged).
-      JSONObject failure = FiscalAeatSubmissionSupport.noAnswerFilingJson(testMode, e);
-      if (failure == null) {
-        failure = owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
-            NeoMessageTranslator.safeParseTranslation(e.getMessage()));
-      }
+      JSONObject failure = FiscalAeatSubmissionSupport.failedCallJson(testMode, e,
+          owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
+              NeoMessageTranslator.safeParseTranslation(e.getMessage())));
       writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
           FiscalAeatSubmissionSupport.withPreValidation(failure, validation));
       return;
     }
 
-    if (FiscalAeatSubmissionSupport.isNotValidatedTestAnswer(testMode, result)) {
-      // The validator failed on its side (model not loaded, service down): no verdict, no AEAT
-      // incident.
-      writeJson(response, HttpServletResponse.SC_OK,
-          FiscalAeatSubmissionSupport.notValidatedJson(result));
-      return;
-    }
-    if (FiscalAeatSubmissionSupport.isFilingServiceFailure(testMode, result)) {
-      // The filing service failed on its side: nothing presented, nothing judged — draft, the
-      // previous AEAT incidents kept, "AEAT unavailable, retry".
-      writeJson(response, HttpServletResponse.SC_OK, FiscalAeatSubmissionSupport.withPreValidation(
-          FiscalAeatSubmissionSupport.aeatUnavailableJson(result.getErrors()), validation));
+    // The AEAT failed on its side (validator in test mode, filing service in a real filing): no
+    // verdict, so no AEAT incident and the declaration stays a draft.
+    JSONObject noVerdict =
+        FiscalAeatSubmissionSupport.noVerdictJson(testMode, result, validation);
+    if (noVerdict != null) {
+      writeJson(response, HttpServletResponse.SC_OK, noVerdict);
       return;
     }
     persistIncidentsBestEffort(decl, declId, result);

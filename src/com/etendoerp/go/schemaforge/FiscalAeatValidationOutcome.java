@@ -107,14 +107,14 @@ final class FiscalAeatValidationOutcome {
    * {@code informacion} / {@code informaciÃ³n}: {@code \S{0,2}} stands for the accented
    * letter). The two answers seen live (ETP-5716 QA, prewww2) carry several markers at once.
    */
-  private static final Pattern SERVICE_FAILURE_TEXT = Pattern.compile(
-      "no\\s+existe\\s+informaci\\S{0,2}n\\s+del\\s+modelo"
-          + "|impresi\\S{0,2}n\\s+osgi"
-          + "|jdbc/"
-          + "|\\bno\\s+disponible"
-          + "|error\\s+al\\s+generar\\s+el\\s+pdf"
-          + "|error\\s+interno",
-      Pattern.CASE_INSENSITIVE);
+  private static final List<Pattern> SERVICE_FAILURE_TEXT = List.of(
+      Pattern.compile("no\\s+existe\\s+informaci\\S{0,2}n\\s+del\\s+modelo",
+          Pattern.CASE_INSENSITIVE),
+      Pattern.compile("impresi\\S{0,2}n\\s+osgi", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("jdbc/", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("\\bno\\s+disponible", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("error\\s+al\\s+generar\\s+el\\s+pdf", Pattern.CASE_INSENSITIVE),
+      Pattern.compile("error\\s+interno", Pattern.CASE_INSENSITIVE));
   /**
    * The code of a RAW AEAT entry ({@code "<code> - <text>"}): two to seven digits, or one to four
    * capital letters followed by one to seven digits, then the spaced hyphen — {@code 35068},
@@ -205,11 +205,20 @@ final class FiscalAeatValidationOutcome {
     for (String raw : errors) {
       String[] parsed = FiscalDeclCrudHandler.splitAeatError(StringUtils.trimToEmpty(raw));
       if (!SERVICE_FAILURE_CODE.equalsIgnoreCase(StringUtils.trimToEmpty(parsed[0]))
-          || !SERVICE_FAILURE_TEXT.matcher(StringUtils.defaultString(parsed[1])).find()) {
+          || !hasServiceFailureMarker(StringUtils.defaultString(parsed[1]))) {
         return false;
       }
     }
     return true;
+  }
+
+  private static boolean hasServiceFailureMarker(String text) {
+    for (Pattern marker : SERVICE_FAILURE_TEXT) {
+      if (marker.matcher(text).find()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static boolean hasIoCause(Throwable failure) {

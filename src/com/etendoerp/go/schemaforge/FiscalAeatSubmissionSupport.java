@@ -428,20 +428,40 @@ final class FiscalAeatSubmissionSupport {
   }
 
   /**
-   * The answer of a REAL filing without an answer ({@link #classifyFilingNoAnswer}):
-   * {@link #aeatUnavailableJson} when it was never sent, {@link #aeatUnconfirmedJson} when it may
-   * have been; {@code null} when it is not a transport failure (the caller answers
-   * {@code SUBMISSION_FAILED}).
+   * The answer of a filing call that threw: for a REAL filing without an answer
+   * ({@link #classifyFilingNoAnswer}), {@link #aeatUnavailableJson} when it was never sent and
+   * {@link #aeatUnconfirmedJson} when it may have been; {@code otherFailure} (the caller's
+   * {@code SUBMISSION_FAILED}) when it is not a transport failure, or in test mode.
    */
-  static JSONObject noAnswerFilingJson(boolean testMode, Throwable failure) throws Exception {
+  static JSONObject failedCallJson(boolean testMode, Throwable failure, JSONObject otherFailure)
+      throws Exception {
     switch (classifyFilingNoAnswer(testMode, failure)) {
       case NOT_SENT:
         return aeatUnavailableJson(null);
       case UNCONFIRMED:
         return aeatUnconfirmedJson();
       default:
-        return null;
+        return otherFailure;
     }
+  }
+
+  /**
+   * The answer of an AEAT answer that is no verdict about the declaration, or {@code null} when it
+   * is one (accepted or genuinely rejected): a TEST-mode validator service failure
+   * ({@link #isNotValidatedTestAnswer} → {@link #notValidatedJson}), or a REAL filing service
+   * failure ({@link #isFilingServiceFailure} → {@link #aeatUnavailableJson}, with
+   * {@code preValidation}). Either way nothing was judged: the caller writes it with {@code 200}
+   * and stores no AEAT incident (the previous ones are kept) — shared by 303 and 390.
+   */
+  static JSONObject noVerdictJson(boolean testMode, AEAT303SubmissionResult result,
+      PreSubmissionValidation validation) throws Exception {
+    if (isNotValidatedTestAnswer(testMode, result)) {
+      return notValidatedJson(result);
+    }
+    if (isFilingServiceFailure(testMode, result)) {
+      return withPreValidation(aeatUnavailableJson(result.getErrors()), validation);
+    }
+    return null;
   }
 
   /**
