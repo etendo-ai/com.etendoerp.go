@@ -388,6 +388,19 @@ public final class GoFeatureFlags {
   public static final String FLAG_INVOICE_INBOX = "invoice-inbox";
 
   /**
+   * ETP-6587 — whether custom fields (etendo-ai/etendo-ai#12) are switched on for an account: the
+   * {@code attribute-definition} spec and the {@code customFields} capability of
+   * {@code SFWindowAccessMap}. Gates behaviour only: the {@code ETGO_ATTR_*} tables ship
+   * unconditionally.
+   *
+   * <p><b>Targeted per account</b>, as {@link #FLAG_INVOICE_INBOX}: the context carries the account
+   * email and {@code clientId}. The local arm is {@code etendo.go.flags.custom-fields} /
+   * {@code ETGO_FLAG_CUSTOM_FIELDS}. Backend-only; TTL 2027-03-31, a placeholder until the alpha
+   * rollout (ETP-6592) is planned with product.
+   */
+  public static final String FLAG_CUSTOM_FIELDS = "custom-fields";
+
+  /**
    * ETP-5889 — whether the Product window's "Movements" tab (the history of stock movements of a
    * product) is switched on for an account. Gates behaviour only: the two stored computed columns of
    * {@code M_Transaction} ({@code EM_Etgo_Warehouse_ID}, {@code EM_Etgo_Doc_Kind}), their triggers, the
@@ -623,9 +636,10 @@ public final class GoFeatureFlags {
    *
    * <p><b>What it gates.</b> {@code TaxReportHandler}: on, it honours the view parameters
    * ({@code groupBy}, {@code taxIds}, {@code taxCategoryIds}, {@code search}, {@code sort},
-   * {@code sortDirection}), answers the extra {@code view} block (groups per transaction side,
-   * KPIs, Etendo document-type names) and declares those parameters to the MCP
-   * ({@code generate_tax_report}) in place of {@code bpNameType}; off, the answer and the declared
+   * {@code sortDirection}), answers the {@code view} block only (groups per transaction side,
+   * KPIs, Etendo document-type names; no classic {@code purchase} / {@code sales} sections) and
+   * declares those parameters to the MCP ({@code generate_tax_report}), dropping {@code taxId},
+   * {@code showDetails}, {@code groupByBp} and {@code bpNameType}; off, the answer and the declared
    * parameters are exactly the pre-ETP-6618 ones. Independent of {@code dynamic-reports} and
    * {@code dynamic-balance-reports}: neither turns the Tax Report dynamic, and this one turns no
    * Finance report dynamic.

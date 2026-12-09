@@ -8,6 +8,7 @@ This document records the package boundaries introduced during the `feature/ETP-
 
 | Package | Responsibility | Change guidance |
 |---|---|---|
+| `com.etendoerp.go.attributes` | Custom fields (configurable attributes): value and definition rules, DAL event observers, the tenant write guard, the window allowlist and the list filter/sort/grid. | Feature logic stays here; shared NEO code only reaches it through generic hooks: an entity's `NeoHandler#listPage`, and the CDI-discovered `NeoListContributor` (list page + list-response enrichment) implemented by `CustomFieldsListContributor`. The one direct call left in shared code is the `CustomFieldsFlag` toggle point. See `product-attributes.md`. |
 | `com.etendoerp.go.common` | Cross-surface servlet helpers such as CORS, JWT extraction, response writing, and protocol error adapters. | Keep generic HTTP/auth helpers here only when they are reusable across OAuth2, MCP, and NEO surfaces. |
 | `com.etendoerp.go.featureflags` | Backend feature-flag evaluation: the OpenFeature entry point, the provider backing it, and the vendor-neutral targeting context. | Application code must depend only on `GoFeatureFlags` and `FeatureFlagContext`; no OpenFeature type may leak outside this package. The provider is chosen in exactly one method (`GoFeatureFlags.createProvider()`) — keep provider-specific config, scheduling and failure handling inside the provider so a control-plane change stays a one-method swap. See `feature-flags-and-tenant-upgrade.md`. |
 | `com.etendoerp.go.llm` | Server-side calls to the LLM gateway (`llm.etendo.software`, LiteLLM). Today: `LlmDecider`, the Decisions API client (typed predicate/choice/score questions answered with probabilities). | Configuration and key resolution stay in `LlmConfig` (Copilot credentials, no settings of its own); callers never read the key or build HTTP requests themselves. No window-specific questions here — callers build `DecisionInput`/`DecisionQuestion`. See `llm-decisions.md`. |
@@ -163,7 +164,7 @@ New validity-related policy belongs with these constants and `normalizeValidityS
 - `--all-issues` produces full-project reports;
 - `--allow-dirty` is an explicit exploratory escape hatch, not the canonical path;
 - PR-only reports combine `git diff "$BASE_REF"...HEAD` with Sonar `inNewCodePeriod=true` so local reports match the Cloud PR view more closely.
-- with `--base-ref origin/<name>`, `scripts/sonar-base-branch.sh` first makes the local `<name>` match `origin/<name>`, because Sonar gets the base as a bare name and reads the local branch before origin's (ETP-6067): it fast-forwards a branch that is only behind, and stops the run on one that is checked out or has commits of its own.
+- with `--base-ref origin/<name>`, the PR-mode scan runs with `CIRCLECI=true` and without `CI`, so the scanner reads `origin/<name>` before the local `<name>` (ETP-6608; without it a stale local develop counted code already merged as new, ETP-6067). `scripts/sonar-base-branch.sh` fast-forwards a local branch that is only behind and leaves one that is checked out or has commits of its own as it is, with a note; after the scan, `--verify` fails the run when the `Merge base sha1:` the scanner logged is not `git merge-base HEAD origin/<name>`.
 
 Generated reports include both full-project and PR/new-code views:
 

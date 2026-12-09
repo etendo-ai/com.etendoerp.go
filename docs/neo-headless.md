@@ -574,6 +574,8 @@ This is also simply what the rest of the platform does. Core's own serializers
 the server's zone — and the datetime one emits the real offset (`ZZZZZ`), never a fixed `Z`. The
 five formatters were the outliers, not the norm.
 
+**A real moment is the opposite case: `NeoDateFormat.toWireInstant`.** A process timestamp (e.g. `M_Transaction.TrxProcessDate`, exposed as `etgoProcessTime`) is not a civil date: it is an instant stored as the server wall clock, and a client in another zone can only show its right time and day by converting it. `toWireInstant` renders it as `yyyy-MM-dd'T'HH:mm:ss+HH:mm` in the server's own zone (`ZoneId.systemDefault()`, the same shape as core's `created`/`updated`; UTC is `+00:00`, never `Z`, and it is never hardcoded to UTC), with the offset in force at that instant. A date filter on such a field must send `minutesTimezoneOffset` per criterion (see `docs/feature-flags-and-tenant-upgrade.md`, ETP-6620). Use `toWireDateTime` only for civil business dates.
+
 Inbound counterpart: `BankStatementsSupport.parseIsoDate` accepts a zone-less ISO string as well
 as an instant, so a value NEO emitted and a client echoed back round-trips instead of collapsing
 to its fallback (`new Date()` — i.e. silently substituting today for the statement's real day).
@@ -1149,7 +1151,7 @@ it carries an AD message key. The message text is only displayed, never matched.
 | what failed | status | `error.code` | `error.message` |
 |---|---|---|---|
 | `RAISE_APPLICATION_ERROR` in a trigger/function (SQLState `P0001`) | `422` | `business_rule` | the rule's message, translated (`@20502@` → *"Cannot change business partner or price list if there are lines."*) |
-| an exception carrying an AD message key: `MessageKeyedException`, or an `OBException` chain whose message is `@Key@` tokens | `422` | `business_rule` | translated |
+| an exception carrying an AD message key: `MessageKeyedException`, or an `OBException` chain whose message is `@Key@` tokens | `422` | `business_rule` | translated. A `MessageKeyedException` is worded **without any database read** (ETP-6587; reading `AD_MESSAGE` after the rollback was the HTML 500 site of ETP-6634): the `neo_hints` catalog text in the request language, else the text the exception carried when thrown, else the generic sentence. The thrown text was resolved in the `OBContext` language at throw time, which normally equals the request language but can differ after a Classic call switched it (ETP-6158): throw with `MessageKeyedException.withArgs` or add the key to the catalog to stay in the request language. `@Key@` chains are still translated as before |
 | unique violation (`23505`) | `409` | `duplicate_key` | the existing duplicate-key wording (unchanged): core's own translated sentence when core swallowed the failure (*"Ya existe … debe ser único."*), in the request language — decided by the code, not by matching the English *must be unique* (ETP-5953) — and `NeoErrorSanitizer.DUPLICATE_KEY_ERROR` when it was thrown |
 | not-null violation (`23502`), Hibernate `PropertyValueException` | `400` | `missing_required_value` | generic |
 | FK violation (`23503`) on a `DELETE` | `409` | `record_in_use` | translated constraint or `ForeignKeyViolation` AD message, generic if unavailable |
@@ -12442,10 +12444,12 @@ same visible change ETP-5581 describes (§5.3.a). Nothing in the SPA or the arti
 **On**, for REST (`POST /sws/neo/tax-report`) and MCP (`generate_tax_report`) alike, because both
 reach the same handler:
 
-- `reportParameters()` drops `bpNameType` (the contact is always the Razón Social,
-  `c_bpartner.name`; a `bpNameType` sent anyway is ignored) and adds `groupBy` (`tax` default |
-  `category` | `rateContact`), `taxIds` and `taxCategoryIds` (comma-separated ids or a JSON array;
-  empty = all; the legacy single `taxId` keeps filtering in SQL), `search` (document number,
+- `reportParameters()` declares only what the dynamic view offers. It drops the classic-only
+  inputs `taxId`, `showDetails`, `groupByBp` and `bpNameType` (the contact is always the Razón
+  Social, `c_bpartner.name`); any of them sent anyway is ignored
+  (`ReportParams.ignoreClassicOnlyInputs`), so it changes neither the rows nor the answer. It adds
+  `groupBy` (`tax` default | `category` | `rateContact`), `taxIds` and `taxCategoryIds`
+  (comma-separated ids or a JSON array; empty = all), `search` (document number,
   contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
   total containing it), `sort` (`date` — the `dateType` date — | `amount` — tax base) and
   `sortDirection` (`asc` | `desc`).
@@ -12460,17 +12464,18 @@ reach the same handler:
   declared value while the flag is off) keeps working: on, it is read as `operation` and a blank
   value as `acct` (`TaxReportView.normalizeDateType`), and `meta.dateType` echoes the normalised
   value; off, nothing changes (any value other than `acct` filters on the invoice date).
-- `meta` leaves out `groupByBp` and `bpNameType` (the view neither offers nor reads them); off, it
-  lists them as before.
+- `meta` leaves out `showDetails`, `groupByBp` and `bpNameType` (the view neither offers nor reads
+  them); off, it lists them as before.
 - `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
-  before anything is grouped, so `data.purchase`/`data.sales` (unchanged shape), the groups, the
-  side totals and the KPIs all describe the same rows.
-- The legacy surface stays: `reportParameters()` still declares `taxId`, `showDetails` and
-  `groupByBp`, and `data.purchase` / `data.sales` are still answered next to `data.view`, so the
-  classic exports and older callers keep working. `showDetails` and `groupByBp` shape only those
-  legacy sections, never `data.view`. An MCP caller therefore gets both shapes (open item
-  `mcp-legacy-sections` of `dynamic-tax-report` in the `etendo_schema_forge` `flags-registry.json`).
-- `data.view` is added, built by `TaxReportView`:
+  before anything is grouped, so the groups, the side totals and the KPIs all describe the same
+  rows.
+- The answer is `data.view` alone: the classic `data.purchase` / `data.sales` sections are not
+  built. The screen, its exports (core `buildRenderTaxes`, from `data.view`) and the MCP read
+  only `data.view`; the classic exports are reached only with the flag off, where the sections are
+  answered exactly as before. (Until this change the legacy surface stayed next to the view: open
+  item `mcp-legacy-sections` of `dynamic-tax-report` in the `etendo_schema_forge`
+  `flags-registry.json`, now closed.)
+- `data.view`, built by `TaxReportView`:
   `{groupBy, sort, sortDirection, search, taxIds, taxCategoryIds, sides, kpis}`. `sides` holds one
   entry per side the `transactionType` asks for (`purchase` then `sales`) that keeps at least one
   line after the filters and the search (a side left empty is not listed, so neither the screen nor
