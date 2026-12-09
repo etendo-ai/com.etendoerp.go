@@ -20,6 +20,7 @@ import org.hibernate.query.Query;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -27,7 +28,49 @@ import org.openbravo.model.ad.datamodel.Table;
 
 /** Resolves configurable-attribute targets from trusted AD metadata and enforces tenant visibility. */
 public final class AttributeTargetResolver {
+
+  /**
+   * The column a document table keeps its lifecycle status in. Its presence is structure: a table without it
+   * (contacts, products) has no document lifecycle and its records are always editable.
+   */
+  static final String DOCUMENT_STATUS_COLUMN = "DocStatus";
+
+  /**
+   * The only status in which a document's custom fields can be written: draft. Mirrors {@code isEditableStatus} of
+   * the SPA ({@code tools/app-shell/src/lib/docStatus.js}), the single home of "editable only in draft" there.
+   */
+  static final String EDITABLE_DOCUMENT_STATUS = "DR";
+
   private AttributeTargetResolver() { }
+
+  /**
+   * Whether the custom fields of a record can be written now. A record of a table with a document status column
+   * ({@value #DOCUMENT_STATUS_COLUMN}) is editable only in draft ({@value #EDITABLE_DOCUMENT_STATUS}); a record of
+   * any other table always is. Decided by the table's structure, never by naming an entity.
+   *
+   * @param record the target record
+   * @return {@code true} when the record's custom fields can be written
+   */
+  public static boolean isEditable(BaseOBObject record) {
+    Property status = documentStatusProperty(record.getEntity());
+    return status == null || EDITABLE_DOCUMENT_STATUS.equals(record.get(status.getName()));
+  }
+
+  /**
+   * The document status property of an entity.
+   *
+   * @param entity a DAL entity
+   * @return the property mapped to the {@value #DOCUMENT_STATUS_COLUMN} column, or {@code null} when the entity has
+   *     no document lifecycle
+   */
+  static Property documentStatusProperty(Entity entity) {
+    for (Property property : entity.getProperties()) {
+      if (DOCUMENT_STATUS_COLUMN.equalsIgnoreCase(property.getColumnName())) {
+        return property;
+      }
+    }
+    return null;
+  }
 
   /**
    * Resolve a business table only when its DAL entity has the standard tenant ownership properties.

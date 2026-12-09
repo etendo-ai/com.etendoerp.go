@@ -29,6 +29,7 @@ import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.client.kernel.event.EntityDeleteEvent;
 import org.openbravo.client.kernel.event.EntityNewEvent;
 import org.openbravo.client.kernel.event.EntityPersistenceEvent;
 import org.openbravo.client.kernel.event.EntityPersistenceEventObserver;
@@ -45,6 +46,9 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
  * Enforces the value-side rules on the generic record-value entity: the definition's AD table resolves to a
  * tenant-owned DAL entity, the target record belongs to the same client and to the definition's window (its
  * header-tab where clause, ETP-6587), and the value column matches the definition type. A value whose definition was deactivated stays in the table but cannot be written again.
+ *
+ * <p>ETP-6588: a value of a record that is not editable ({@link AttributeTargetResolver#isEditable}, a document out
+ * of draft) cannot be created, changed or deleted, on any write path.</p>
  */
 public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
 
@@ -75,6 +79,29 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     validate(event, true);
   }
 
+  /**
+   * Refuses deleting the value of a record that is not editable. A value whose record no longer exists (an orphan)
+   * or is not readable is left to the default handling.
+   *
+   * @param event the delete of a value row
+   */
+  public void onDelete(@Observes EntityDeleteEvent event) {
+    if (!isValidEvent(event) || !AttributeTenantWriteGuard.ownerIsReadable(event)) {
+      return; // another tenant's row: only the guard's neutral "Record not found" may answer
+    }
+    BaseOBObject value = (BaseOBObject) event.getTargetInstance();
+    ETGOAttrDef def = (ETGOAttrDef) value.get("attributeDefinition");
+    if (def == null || def.getTable() == null) {
+      return;
+    }
+    BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(),
+        (String) value.get("recordId"), def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
+        null);
+    if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord)) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+    }
+  }
+
   private void validate(EntityPersistenceEvent event, boolean update) {
     if (!isValidEvent(event)) {
       return;
@@ -93,6 +120,9 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
         CustomFieldTargets.windowFilter(def.getSpec()));
     if (targetRecord == null) {
       throw MessageKeyedException.withArgs(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
+    }
+    if (!AttributeTargetResolver.isEditable(targetRecord)) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
     }
     Client valueClient = (Client) event.getCurrentState(entity.getProperty(CLIENT));
     Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));

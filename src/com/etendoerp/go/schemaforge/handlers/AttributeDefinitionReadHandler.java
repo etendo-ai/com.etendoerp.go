@@ -29,6 +29,7 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
 import com.etendoerp.go.attributes.AttributeListRequest;
+import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
@@ -66,7 +67,8 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
    * while it is off. With the flag on, a write naming a window that does not accept custom fields is
    * refused with 422 {@code custom_fields_window_not_allowed} (the definition event handler enforces
    * the same rule as a backstop for every write path), and {@code ?attrSpec=} naming such a window
-   * with 400.
+   * with 400. A list read with {@code ?attrRecord=<id>} (and {@code attrSpec}) answers the custom fields of that one
+   * record instead of the definition list ({@link AttributeRecordValues#read}, ETP-6588).
    */
   @Override
   public NeoResponse handle(NeoContext context) {
@@ -84,6 +86,10 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     String attrSpec = context.getQueryParams() == null ? null : context.getQueryParams().get(SPEC_PARAM);
     if (StringUtils.isNotBlank(attrSpec) && !CustomFieldTargets.isAllowed(attrSpec)) {
       return CustomFieldTargets.windowNotAllowed(400);
+    }
+    if ("GET".equals(context.getHttpMethod()) && !context.isReadById()
+        && AttributeRecordValues.isRecordRead(context.getQueryParams())) {
+      return AttributeRecordValues.read(context.getQueryParams());
     }
     if (context.getRequestBody() == null || "GET".equals(context.getHttpMethod())
         || !context.getRequestBody().has(SPEC_FIELD)) {

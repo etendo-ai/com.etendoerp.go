@@ -153,6 +153,7 @@ public class AttributeValueEventHandlerTest {
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
         .thenReturn(targetRecord);
     resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
+    resolver.when(() -> AttributeTargetResolver.isEditable(any())).thenReturn(true); // a draft (ETP-6588)
     current.put("attributeDefinition", definition);
     current.put("recordId", "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");
     current.put("client", owner);
