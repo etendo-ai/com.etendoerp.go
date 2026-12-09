@@ -40,14 +40,17 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  * <p>The decision is <b>structural</b>: the exception type, the PostgreSQL SQLState of the first
  * {@link SQLException} in the cause chain, whether the exception carries an AD message key, and the
  * HTTP verb. It never looks at an entity, table or spec name, and it never classifies by the text
- * of a message — text is only ever displayed, after the class is decided. That is what lets every
+ * of a message — text is only ever displayed, after the class is decided — with one documented
+ * exception: a {@code P0001} whose first line is PostgreSQL's deadlock / serialization text (see
+ * {@code isRethrownConcurrencyFailure}). That is what lets every
  * error funnel of every channel (REST single, REST batch, MCP) share it.
  *
  * <p>The classes, in the order they are tested:
  * <ol>
  *   <li>{@code forbidden} 403 — an {@link OBSecurityException} or {@link SecurityException};</li>
  *   <li>by SQLState: {@code P0001} (a PL/pgSQL {@code RAISE}, i.e. every trigger or DB function
- *       refusal, including {@code RAISE_APPLICATION_ERROR}) → {@code business_rule} 422;
+ *       refusal, including {@code RAISE_APPLICATION_ERROR}) → {@code business_rule} 422, unless
+ *       it is a rethrown deadlock / serialization failure → {@code retryable_conflict} 409;
  *       {@code 23505} → {@code duplicate_key} 409; {@code 23502} → {@code missing_required_value}
  *       400; {@code 23503} → {@code record_in_use} 409 on DELETE, {@code unknown_reference} 400
  *       otherwise; {@code 23514} and class {@code 22} → {@code invalid_value} 422;
@@ -108,6 +111,8 @@ public final class NeoErrorClassifier {
   private static final String SQLSTATE_DEADLOCK = "40P01";
   private static final String SQLSTATE_SERIALIZATION = "40001";
   private static final String SQLSTATE_QUERY_CANCELED = "57014";
+  private static final String RETHROWN_DEADLOCK_TEXT = "deadlock detected";
+  private static final String RETHROWN_SERIALIZATION_PREFIX = "could not serialize access due to ";
 
   /** PostgreSQL's severity prefix, localised but always upper case: {@code ERROR: }, {@code FEHLER: }. */
   private static final java.util.regex.Pattern SEVERITY_PREFIX =
@@ -298,8 +303,11 @@ public final class NeoErrorClassifier {
     String state = sql.getSQLState();
     switch (state) {
       case SQLSTATE_RAISE:
-        return new Classification(STATUS_UNPROCESSABLE, CODE_BUSINESS_RULE,
-            primaryLine(sql.getMessage()),
+        String line = primaryLine(sql.getMessage());
+        if (isRethrownConcurrencyFailure(line)) {
+          return of(HttpServletResponse.SC_CONFLICT, CODE_RETRYABLE_CONFLICT, null);
+        }
+        return new Classification(STATUS_UNPROCESSABLE, CODE_BUSINESS_RULE, line,
             NeoMessageTranslator.extractMessageKeys(sql.getMessage()));
       case SQLSTATE_UNIQUE:
         return of(HttpServletResponse.SC_CONFLICT, CODE_DUPLICATE_KEY, null);
@@ -318,6 +326,20 @@ public final class NeoErrorClassifier {
       default:
         return classifySqlStateClass(state);
     }
+  }
+
+  /**
+   * Whether the primary line of a {@code P0001} error is PostgreSQL's own deadlock or
+   * serialization-failure text. This is the single exception to "never classified by text": a
+   * PL/pgSQL function that catches {@code WHEN OTHERS} and rethrows (translated as
+   * {@code RAISE EXCEPTION '%', SQLERRM}) replaces {@code 40P01}/{@code 40001} with {@code P0001},
+   * so only the text survives. An Etendo business refusal carries an {@code @Key@} and never this
+   * exact server text. Exact match (deadlock) or exact prefix (serialization), never "contains".
+   * It depends on an English {@code lc_messages}; a localised server keeps the 422 answer.
+   */
+  private static boolean isRethrownConcurrencyFailure(String primaryLine) {
+    return primaryLine != null && (RETHROWN_DEADLOCK_TEXT.equals(primaryLine)
+        || primaryLine.startsWith(RETHROWN_SERIALIZATION_PREFIX));
   }
 
   /** The SQLState classes (first two characters) that decide on their own. */
