@@ -323,7 +323,7 @@ the one `submit` uses in test mode; no certificate) and returned **whatever the 
 información del modelo: 390, 2026...`, or when one of its own resources is down (seen live on
 prewww2): `EV0 - Error al obtener la respuesta de la impresión OSGI... Conexión a
 jdbc/Conexion_Oracle no disponible... Error al generar el PDF`. Both are statements about the AEAT
-service, not about the file. `FiscalAeatValidationOutcome.isValidatorServiceFailure` matches them by
+service, not about the file. `FiscalAeatValidationOutcome.isAeatServiceFailure` matches them by
 code AND text: every error must be code `EV0` (any case) AND carry at least one AEAT-side failure
 marker — "No existe información del modelo", "impresión OSGI", "jdbc/", "no disponible" (e.g.
 "Conexión … no disponible", "servicio no disponible"), "Error al generar el PDF" or "error
@@ -336,10 +336,11 @@ field/format error such as `PAR016`), or a real error next to a service failure 
 ("Validar sin presentar") with that answer returns 200 `{ status: "ERROR", testMode: true,
 errorCode: "NOT_VALIDATED", errors: [<the AEAT text>] }` and stores no incident; the validation that
 precedes a **real** presentation treats it as "no answer", so the presentation follows
-`PRESENT_WHEN_VALIDATOR_UNANSWERED` (goes ahead). An `EV0` returned by the filing service itself
-(PresBasicaDos) is not matched: it stays an error. The presentation that goes ahead without a verdict —
+`PRESENT_WHEN_VALIDATOR_UNANSWERED` (goes ahead). The same rule applied to the answer of the real
+filing service itself (PresBasicaDos) is `AEAT_UNAVAILABLE`, see "Filing service unavailable" below. The presentation that goes ahead without a verdict —
 a validator service failure or no answer at all — answers with `"preValidation": "NOT_VALIDATED"`, on
-success and on failure alike (`200 SUCCESS` / `200 ERROR` / `502 SUBMISSION_FAILED`); an accepted
+success and on failure alike (`200 SUCCESS` / `200 ERROR` / `502 SUBMISSION_FAILED` /
+`AEAT_UNAVAILABLE`); an accepted
 validation, and test mode, leave the field out (`FiscalAeatSubmissionSupport.withPreValidation`,
 shared with `/fiscal303/submit`).
 
@@ -370,7 +371,8 @@ leaves a row in the append-only attempt log (`ETGO_Fiscal_AEAT_Attempt`, path `d
 
 ## `POST /fiscal390/submit` — AEAT telematic filing
 
-Every call that reaches the AEAT — an answer or a connection failure (`502 SUBMISSION_FAILED`) —
+Every call that reaches the AEAT — an answer or a connection failure (`502 AEAT_UNAVAILABLE` /
+`SUBMISSION_FAILED`) —
 leaves a row in the append-only attempt log (`ETGO_Fiscal_AEAT_Attempt`): path
 `direct_submission`, or `manual_validation` in test mode. The guards below write none. See
 `aeat-attempt-log.md`.
@@ -420,7 +422,21 @@ Flow of a production filing:
    | `422` | `INCOMPLETE_FISCAL_YEAR` | the file could not be generated because the calendar lacks periods; also `year`, `missingPeriods` |
    | `500` | `SUBMISSION_FAILED` | the file could not be generated |
    | `500` | `SNAPSHOT_FAILED` | the figures could not be frozen — nothing was sent to the AEAT |
-   | `502` | `SUBMISSION_FAILED` | transport / non-JSON answer from the AEAT |
+   | `502` | `SUBMISSION_FAILED` | non-JSON answer, or any other failure of the AEAT call that is not a connection one |
+   | `502` | `AEAT_UNAVAILABLE` | real filing (`testMode = false`) that got no answer: an `IOException` (timeout, refused, unknown host) in the cause chain — see "Filing service unavailable" |
+   | `200` | `AEAT_UNAVAILABLE` | real filing answered only with the filing service's own outage (`EV0` + a service-failure marker); `errors` carries the AEAT text |
+
+   **Filing service unavailable (ETP-5716).** A real presentation that reached an AEAT filing
+   service failing on its side — no answer, or only `EV0` errors with a service-failure marker
+   (`FiscalAeatValidationOutcome.isAeatServiceFailure`, the validator's rule;
+   `FiscalAeatSubmissionSupport.isFilingServiceFailure` / `isFilingConnectionFailure`) — is no
+   verdict about the declaration: `errorCode: AEAT_UNAVAILABLE` (`status: ERROR`, `testMode:
+   false`), the declaration stays a draft, **no AEAT incident is written** (the previous ones are
+   kept: nothing new was judged) and the attempt row is `not_validated` (code `EV0`) or
+   `connection_failure`. `preValidation` still applies. The front end shows it amber ("the AEAT
+   service is not available, try again later"), never as AEAT errors. A genuine rejection (any
+   real error code, or a service failure next to one) keeps today's behaviour: `200 ERROR`, red,
+   incidents stored, draft. Shared with `/fiscal303/submit`.
 
 2. The file is generated server-side from the declaration's **stored** `manualData.aeatInputs`
    (never from the request): the frontend saves pending changes before opening the flow, so the

@@ -89,7 +89,7 @@ final class FiscalAeatValidationOutcome {
   static final String UNCODED = "UNCODED";
   /**
    * AEAT code of the validator's "could not build an answer" error
-   * ({@link #isValidatorServiceFailure}).
+   * ({@link #isAeatServiceFailure}).
    */
   static final String SERVICE_FAILURE_CODE = "EV0";
   /**
@@ -148,7 +148,7 @@ final class FiscalAeatValidationOutcome {
   /**
    * The outcome of an attempt the AEAT answered: accepted, rejected with its errors, or
    * {@link Outcome#NOT_VALIDATED} when the answer is neither (not accepted and no error, or only
-   * the validator's own service failure, {@link #isValidatorServiceFailure}). A not-validated
+   * the validator's own service failure, {@link #isAeatServiceFailure}). A not-validated
    * answer keeps its raw errors for the attempt log's codes, but stores no incident.
    */
   static FiscalAeatValidationOutcome answered(String model, Path path,
@@ -156,7 +156,7 @@ final class FiscalAeatValidationOutcome {
     Outcome outcome;
     if (result.isSuccessful()) {
       outcome = Outcome.ACCEPTED;
-    } else if (result.getErrors().isEmpty() || isValidatorServiceFailure(result.getErrors())) {
+    } else if (result.getErrors().isEmpty() || isAeatServiceFailure(result.getErrors())) {
       // Neither accepted nor a verdict about the file: an empty envelope, or the validator
       // failing on its side (model not loaded, its own resources down). Never a rejection.
       outcome = Outcome.NOT_VALIDATED;
@@ -181,8 +181,9 @@ final class FiscalAeatValidationOutcome {
   }
 
   /**
-   * True when the AEAT answer is the validator (ServValiDos) failing on its side rather than
-   * judging the file — it has not loaded the model/exercise yet ({@code "EV0 - Error al obtener la
+   * True when the AEAT answer is the AEAT service failing on its side rather than judging the
+   * file. Seen from the validator (ServValiDos), and applied to the real filing service
+   * (PresBasicaDos) too ({@code FiscalAeatSubmissionSupport.isFilingServiceFailure}): it has not loaded the model/exercise yet ({@code "EV0 - Error al obtener la
    * respuesta de la impresión OSGI.Mensaje del error: Error al cargar el modelo: No existe
    * información del modelo: 390, 2026..."}), or one of its own resources is down ({@code "EV0 -
    * ... Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF"}). Such an answer
@@ -197,7 +198,7 @@ final class FiscalAeatValidationOutcome {
    * other code (a field/format error such as {@code PAR016}, {@code E0100803}) stays a
    * rejection; so does a service failure next to any genuine error.
    */
-  static boolean isValidatorServiceFailure(List<String> errors) {
+  static boolean isAeatServiceFailure(List<String> errors) {
     if (errors == null || errors.isEmpty()) {
       return false;
     }
@@ -211,7 +212,7 @@ final class FiscalAeatValidationOutcome {
     return true;
   }
 
-  private static boolean hasIoCause(Throwable failure) {
+  static boolean hasIoCause(Throwable failure) {
     Set<Throwable> seen = new LinkedHashSet<>();
     for (Throwable t = failure; t != null && seen.add(t); t = t.getCause()) {
       if (t instanceof IOException) {

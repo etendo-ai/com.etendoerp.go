@@ -406,6 +406,90 @@ public class Fiscal390SubmissionSupportTest {
     assertFalse(rows.get(1).testMode());
   }
 
+  /**
+   * ETP-5716: the REAL filing service answers with its own outage (EV0, its database connection
+   * unavailable). Not a rejection: {@code 200 AEAT_UNAVAILABLE} with the AEAT text, the
+   * declaration stays a draft, NO AEAT incident is written (the previous ones stay), and the
+   * filing's attempt row is {@code not_validated} with code EV0.
+   */
+  @Test
+  public void testProductionAeatServiceFailureIsUnavailableAndStoresNoIncident()
+      throws Exception {
+    validatorAnswers(acceptedByTheValidator());
+    AEAT303SubmissionResult outage = new AEAT303SubmissionResult();
+    outage.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    outage.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF");
+    when(service.submitProduction(any())).thenReturn(outage);
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_OK);
+    assertEquals("ERROR", json.getString("status"));
+    assertFalse(json.getBoolean("testMode"));
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, json.getString("errorCode"));
+    assertEquals(1, json.getJSONArray("errors").length());
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    verify(attachManager, never()).upload(any(), anyString(), anyString(), anyString(), any());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(2, VALIDATION_ENDPOINT,
+        PRODUCTION_ENDPOINT);
+    assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    assertEquals(Outcome.NOT_VALIDATED, rows.get(1).outcome());
+    assertEquals(List.of("EV0"), rows.get(1).errorCodes());
+  }
+
+  /**
+   * ETP-5716: the REAL filing gets no answer (a timeout in the cause chain): {@code 502
+   * AEAT_UNAVAILABLE}, not the red {@code SUBMISSION_FAILED}; draft, no incident, the attempt row
+   * is {@code connection_failure}. A failure that is not a connection one stays SUBMISSION_FAILED
+   * ({@link #testServiceExceptionIs502}).
+   */
+  @Test
+  public void testProductionConnectionFailureIsUnavailable() throws Exception {
+    validatorAnswers(acceptedByTheValidator());
+    when(service.submitProduction(any())).thenThrow(
+        new OBException("timeout", new SocketTimeoutException("read timed out")));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, json.getString("errorCode"));
+    assertFalse(json.getBoolean("testMode"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(2, VALIDATION_ENDPOINT,
+        PRODUCTION_ENDPOINT);
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+  }
+
+  /** A service failure in TEST mode keeps its own answer (NOT_VALIDATED), never AEAT_UNAVAILABLE. */
+  @Test
+  public void testFilingServiceFailureMatchesOnlyARealFiling() {
+    AEAT303SubmissionResult outage = new AEAT303SubmissionResult();
+    outage.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    outage.addError("EV0 - Conexión a jdbc/Conexion_Oracle no disponible");
+    AEAT303SubmissionResult genuine = new AEAT303SubmissionResult();
+    genuine.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    genuine.addError("E0100803 - Razon social del Declarante");
+
+    assertTrue(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, outage));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(true, outage));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, genuine));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, null));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, success(false)));
+    assertTrue(FiscalAeatSubmissionSupport.isFilingConnectionFailure(false,
+        new OBException("x", new SocketTimeoutException())));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingConnectionFailure(true,
+        new OBException("x", new SocketTimeoutException())));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingConnectionFailure(false,
+        new OBException("connection refused")));
+  }
+
   // ── guards ──────────────────────────────────────────────────────────
 
   @Test

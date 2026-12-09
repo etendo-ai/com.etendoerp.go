@@ -1029,6 +1029,93 @@ public class Fiscal303SubmitHandlerTest {
   }
 
   /**
+   * Runs a REAL (production) 303 submit whose filing call is {@code filing}, and returns the
+   * answer; the incident query is stubbed so a write to the incidents would be visible on
+   * {@code obDal}.
+   */
+  @SuppressWarnings("unchecked")
+  private JSONObject submitProductionWhere(FiscalDecl decl, OBDal obDal, HttpServletResponse res,
+      StringWriter capturedBody, java.util.function.Consumer<AEAT303SubmissionService> filing)
+      throws Exception {
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1",
+        "{\"testMode\":false,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SA\"}");
+    Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class, (mockService, ctx) -> {
+              when(mockService.hasOrgCertificate(any())).thenReturn(true);
+              filing.accept(mockService);
+            })) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+      when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+      stubFileGeneration(obDal);
+      OBQuery<BaseOBObject> incQuery = mock(OBQuery.class);
+      when(obDal.createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT), anyString()))
+          .thenReturn(incQuery);
+
+      h.handle("submit", "POST", req, res);
+    }
+    return new JSONObject(capturedBody.toString());
+  }
+
+  /**
+   * ETP-5716: the REAL filing service answers with its own outage (EV0, its database connection
+   * unavailable). Not a rejection of the declaration: {@code AEAT_UNAVAILABLE} (the front end
+   * shows "AEAT unavailable, try again later" in amber), the declaration stays a draft and NO AEAT
+   * incident is written — the previous ones are left as they were.
+   */
+  @Test
+  public void testHandleSubmit_productionAeatServiceFailure_isUnavailableAndStoresNoIncident()
+      throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+    OBDal obDal = mock(OBDal.class);
+    AEAT303SubmissionResult outage = new AEAT303SubmissionResult();
+    outage.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    outage.setTestMode(false);
+    outage.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.");
+
+    JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
+        service -> when(service.submitProduction(any())).thenReturn(outage));
+
+    assertEquals("ERROR", body.getString("status"));
+    assertFalse(body.getBoolean("testMode"));
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, body.getString("errorCode"));
+    verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+        anyString());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    verify(decl, never()).setSubmissionMethod(anyString());
+  }
+
+  /**
+   * ETP-5716: the REAL filing gets no answer (a timeout in the cause chain): {@code 502
+   * AEAT_UNAVAILABLE} instead of the red {@code SUBMISSION_FAILED}; draft, no incident written.
+   */
+  @Test
+  public void testHandleSubmit_productionConnectionFailure_isUnavailableAndStoresNoIncident()
+      throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+    OBDal obDal = mock(OBDal.class);
+
+    JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
+        service -> when(service.submitProduction(any())).thenThrow(
+            new OBException("timeout", new java.net.SocketTimeoutException("read timed out"))));
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, body.getString("errorCode"));
+    verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+        anyString());
+    verify(decl, never()).setDeclarationStatus(anyString());
+  }
+
+  /**
    * PARTIALLY FIXED (ETP-5027). {@code handleSubmit}'s own try/catch around
    * {@code submitProduction}/{@code submitValidation} only catches {@link OBException} — the
    * documented AEAT-specific failure type. A genuinely unexpected {@link RuntimeException} (a bug
@@ -3009,7 +3096,9 @@ public class Fiscal303SubmitHandlerTest {
     });
 
     verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
-    assertEquals("SUBMISSION_FAILED", run.body.getString("errorCode"));
+    // ETP-5716: no answer from the filing service is "AEAT unavailable, retry".
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE,
+        run.body.getString("errorCode"));
     verify(run.decl, never()).setDeclarationStatus(anyString());
 
     List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);

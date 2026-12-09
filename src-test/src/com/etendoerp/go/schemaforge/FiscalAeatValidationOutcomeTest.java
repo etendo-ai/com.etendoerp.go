@@ -200,7 +200,7 @@ public class FiscalAeatValidationOutcomeTest {
         "EV0 - Error al generar el PDF",
         "EV0 - Se ha producido un error interno",
         "EV0 - Servicio no disponible temporalmente")) {
-      assertTrue(raw, FiscalAeatValidationOutcome.isValidatorServiceFailure(List.of(raw)));
+      assertTrue(raw, FiscalAeatValidationOutcome.isAeatServiceFailure(List.of(raw)));
       assertEquals(raw, Outcome.NOT_VALIDATED, rejectedWith(raw).outcome());
     }
     // An EV0 that names no service failure, a marker under another code, or a real error next
@@ -212,8 +212,8 @@ public class FiscalAeatValidationOutcomeTest {
     assertEquals(Outcome.REJECTED, rejectedWith(MODEL_NOT_LOADED, "PAR016 - x").outcome());
     assertEquals(Outcome.REJECTED,
         rejectedWith(VALIDATOR_DATABASE_DOWN, "E0100803 - Razon social").outcome());
-    assertFalse(FiscalAeatValidationOutcome.isValidatorServiceFailure(List.of()));
-    assertFalse(FiscalAeatValidationOutcome.isValidatorServiceFailure(null));
+    assertFalse(FiscalAeatValidationOutcome.isAeatServiceFailure(List.of()));
+    assertFalse(FiscalAeatValidationOutcome.isAeatServiceFailure(null));
   }
 
   // ── Path ────────────────────────────────────────────────────────────

@@ -207,17 +207,30 @@ class Fiscal390SubmissionSupport {
           path, testMode, endpoint, call);
     } catch (OBException e) {
       AbstractFiscalHandler.log.error("AEAT 390 submission failed (decl=" + declId + ")", e);
+      // No answer from the filing service (timeout, refused): "AEAT unavailable, retry", not a
+      // generic failure. Draft, no incident (nothing was judged).
+      JSONObject failure = FiscalAeatSubmissionSupport.isFilingConnectionFailure(testMode, e)
+          ? FiscalAeatSubmissionSupport.aeatUnavailableJson(null)
+          : FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
+              translatedMessage(e));
       FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
-          FiscalAeatSubmissionSupport.withPreValidation(
-              FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
-                  translatedMessage(e)), validation));
+          FiscalAeatSubmissionSupport.withPreValidation(failure, validation));
       return;
     }
 
     if (FiscalAeatSubmissionSupport.isNotValidatedTestAnswer(testMode, result)) {
-      // The validator has not loaded this model/exercise yet: no verdict, no AEAT incident.
+      // The validator failed on its side (model not loaded, service down): no verdict, no AEAT
+      // incident.
       FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_OK,
           FiscalAeatSubmissionSupport.notValidatedJson(result));
+      return;
+    }
+    if (FiscalAeatSubmissionSupport.isFilingServiceFailure(testMode, result)) {
+      // The filing service failed on its side: nothing presented, nothing judged — draft, the
+      // previous AEAT incidents kept, "AEAT unavailable, retry".
+      FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_OK,
+          FiscalAeatSubmissionSupport.withPreValidation(
+              FiscalAeatSubmissionSupport.aeatUnavailableJson(result.getErrors()), validation));
       return;
     }
     persistAeatIncidentsBestEffort(decl, result);

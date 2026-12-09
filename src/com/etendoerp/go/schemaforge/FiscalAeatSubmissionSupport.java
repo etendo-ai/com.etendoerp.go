@@ -156,7 +156,7 @@ final class FiscalAeatSubmissionSupport {
     /**
      * No verdict was obtained — the validator did not answer, or answered without accepting or
      * rejecting the file (its own service failure, EV0:
-     * {@link FiscalAeatValidationOutcome#isValidatorServiceFailure}). The presentation may still go ahead
+     * {@link FiscalAeatValidationOutcome#isAeatServiceFailure}). The presentation may still go ahead
      * ({@link #PRESENT_WHEN_VALIDATOR_UNANSWERED}); its answer then says the file was not
      * validated first ({@link #withPreValidation}).
      */
@@ -296,7 +296,7 @@ final class FiscalAeatSubmissionSupport {
   /**
    * {@code errorCode} of a "Validar sin presentar" whose answer is no verdict about the file: the
    * validator failed on its side — the model/exercise is not loaded yet, or one of its own
-   * resources is down ({@link FiscalAeatValidationOutcome#isValidatorServiceFailure}).
+   * resources is down ({@link FiscalAeatValidationOutcome#isAeatServiceFailure}).
    */
   static final String ERR_NOT_VALIDATED = "NOT_VALIDATED";
 
@@ -308,7 +308,7 @@ final class FiscalAeatSubmissionSupport {
    */
   static boolean isNotValidatedTestAnswer(boolean testMode, AEAT303SubmissionResult result) {
     return testMode && result != null && !result.isSuccessful()
-        && FiscalAeatValidationOutcome.isValidatorServiceFailure(result.getErrors());
+        && FiscalAeatValidationOutcome.isAeatServiceFailure(result.getErrors());
   }
 
   /**
@@ -321,6 +321,47 @@ final class FiscalAeatSubmissionSupport {
         "The AEAT could not validate the file: its validation service failed or does not"
             + " support this model and exercise yet.");
     o.put(ERRORS_KEY, new JSONArray(result.getErrors()));
+    return o;
+  }
+
+  /**
+   * {@code errorCode} of a REAL presentation that did not reach a verdict because the AEAT filing
+   * service (PresBasicaDos) is unavailable ({@link #isFilingServiceFailure},
+   * {@link #isFilingConnectionFailure}). Nothing was presented and nothing was judged: the
+   * declaration stays a draft, no AEAT incident is written (the previous ones are kept) and the
+   * user is told to try again later — never "the AEAT found errors".
+   */
+  static final String ERR_AEAT_UNAVAILABLE = "AEAT_UNAVAILABLE";
+
+  /**
+   * True when the answer of a REAL filing (not test mode) is the AEAT filing service failing on
+   * its side — the same rule as the validator's, {@link FiscalAeatValidationOutcome#isAeatServiceFailure}
+   * (every error EV0 with an AEAT-side failure marker). A genuine rejection (any real error code)
+   * never matches. Test mode has its own answer ({@link #isNotValidatedTestAnswer}).
+   */
+  static boolean isFilingServiceFailure(boolean testMode, AEAT303SubmissionResult result) {
+    return !testMode && result != null && !result.isSuccessful()
+        && FiscalAeatValidationOutcome.isAeatServiceFailure(result.getErrors());
+  }
+
+  /**
+   * True when a REAL filing got no answer from the AEAT: an {@link java.io.IOException}
+   * (timeout, refused connection, unknown host) in the cause chain — the attempt log's
+   * {@code connection_failure}. Any other failure stays {@code SUBMISSION_FAILED}.
+   */
+  static boolean isFilingConnectionFailure(boolean testMode, Throwable failure) {
+    return !testMode && FiscalAeatValidationOutcome.hasIoCause(failure);
+  }
+
+  /**
+   * The answer of a real presentation the AEAT filing service could not take
+   * ({@link #ERR_AEAT_UNAVAILABLE}): {@code status ERROR}, {@code testMode false}, and the AEAT
+   * text in {@code errors} when it answered (empty when it did not), for reference.
+   */
+  static JSONObject aeatUnavailableJson(List<String> aeatErrors) throws Exception {
+    JSONObject o = failureJson(false, ERR_AEAT_UNAVAILABLE,
+        "The declaration was not submitted: the AEAT service is not available. Try again later.");
+    o.put(ERRORS_KEY, new JSONArray(aeatErrors != null ? aeatErrors : List.of()));
     return o;
   }
 

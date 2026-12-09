@@ -124,6 +124,7 @@ shape minus `declarationData`/`csv`/etc:
 | `NOT_VALIDATED` | `200` | Test mode (`testMode=true`) and the validator answered with its own service failure (`EV0` with an AEAT-side marker: "No existe información del modelo", "jdbc/… no disponible", "Error al generar el PDF"…, ETP-5716) — see "Validation before a real presentation" below | Body `{ "status": "ERROR", "testMode": true, "errorCode": "NOT_VALIDATED", "errors": [<the AEAT text>] }`; no AEAT incident is stored (the previous ones are kept). The one `errorCode` that reached the AEAT: it says the file could not be validated, not that it is wrong |
 | `VALIDATION_UNAVAILABLE` | `502` | Production, the pre-presentation validation got no answer and `PRESENT_WHEN_VALIDATOR_UNANSWERED` is `false` (it ships `true`, so this does not fire) | `stage: "validation"`; see "Validation before a real presentation" below |
 | `SUBMISSION_FAILED` | `500` (file-generation failure) or `502` (AEAT call itself threw `OBException`) | File regeneration threw, or `AEAT303SubmissionService.submitProduction`/`submitValidation` threw `OBException` (e.g. connection error, unsupported-charset gate, non-JSON response) | The one case where a raised exception maps to this code; a non-`OBException` runtime exception is a known, accepted gap (see "Known gaps") |
+| `AEAT_UNAVAILABLE` | `200` (the filing service answered with its own outage) or `502` (no answer) | Production (`testMode=false`): PresBasicaDos answered only `EV0` errors with an AEAT-side service-failure marker (`FiscalAeatSubmissionSupport.isFilingServiceFailure`, same rule as the validator's `isAeatServiceFailure`), or `submitProduction` threw with an `IOException` (timeout, refused, unknown host) in its cause chain (`isFilingConnectionFailure`) — ETP-5716 | Nothing presented, nothing judged: the declaration stays a draft, **no AEAT incident is written** (the previous ones are kept), the attempt row is `not_validated` (code `EV0`) or `connection_failure`. `errors` carries the AEAT text (empty when it did not answer); `preValidation` still applies. The front end shows `fm.aeat.error.aeatUnavailable` in an amber banner. A non-connection `OBException` stays `SUBMISSION_FAILED`; a genuine rejection stays `200 ERROR` with incidents |
 
 An AEAT-side rejection that the service parses successfully (e.g. the E0100803 "double space in
 razón social" case from real hands-on testing) is **not** an `errorCode` — it's a normal `200`
@@ -430,21 +431,21 @@ service's default timeouts are restored for the presentation):
 | no errors (warnings allowed) | the presentation goes ahead, as before |
 | errors (at least one) | **not presented**: `200` with the usual result shape, `status: "ERROR"`, `testMode: false`, `stage: "validation"`, the AEAT `errors`; they replace the declaration's AEAT incidents; nothing else changes (draft) |
 | no answer, or an answer with neither a PDF nor an error | `FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED` (`true`): present anyway. When `false`: `502`, `errorCode: "VALIDATION_UNAVAILABLE"`, `stage: "validation"` |
-| a validator service failure: only `EV0` errors carrying an AEAT-side failure marker — "No existe información del modelo", "impresión OSGI", "jdbc/", "no disponible", "Error al generar el PDF", "error interno" (`FiscalAeatValidationOutcome.isValidatorServiceFailure`, ETP-5716) | `NOT_VALIDATED` — treated as **no answer**, not as a rejection: with `PRESENT_WHEN_VALIDATOR_UNANSWERED = true` the presentation **goes ahead**, and PresBasicaDos still validates the file when it files it. No AEAT incident is stored (the previous ones are kept); the attempt row records outcome `not_validated`, error code `EV0`. Any other error — an `EV0` that names none of those causes, a marker under another code, or a real error next to it — is a rejection (row above) |
+| a validator service failure: only `EV0` errors carrying an AEAT-side failure marker — "No existe información del modelo", "impresión OSGI", "jdbc/", "no disponible", "Error al generar el PDF", "error interno" (`FiscalAeatValidationOutcome.isAeatServiceFailure`, ETP-5716) | `NOT_VALIDATED` — treated as **no answer**, not as a rejection: with `PRESENT_WHEN_VALIDATOR_UNANSWERED = true` the presentation **goes ahead**, and PresBasicaDos still validates the file when it files it. No AEAT incident is stored (the previous ones are kept); the attempt row records outcome `not_validated`, error code `EV0`. Any other error — an `EV0` that names none of those causes, a marker under another code, or a real error next to it — is a rejection (row above) |
 
 It writes its own attempt row (path `pre_submission_validation`); the presentation that follows
 writes its `direct_submission` row. No PDF is attached for this validation. `testMode = true` is
 unchanged, except for a validator service failure: a test-mode submit that gets it returns
 `200 { status: "ERROR", testMode: true, errorCode: "NOT_VALIDATED", errors: [<the AEAT text>] }` and
-stores no incident. An `EV0` returned by the filing service itself (PresBasicaDos) is not matched:
-it stays an error (the filing path is unchanged). Same rule as `/fiscal390/submit` — see
+stores no incident. An `EV0` service failure returned by the real filing service itself (PresBasicaDos):
+it is `AEAT_UNAVAILABLE` instead (see the error table). Same rule as `/fiscal390/submit` — see
 `aeat-390-endpoints.md` ("A validator service failure is not a rejection").
 
 **`preValidation` on the presentation's answer (ETP-5716).** When a real presentation goes ahead
 without a verdict from that validation — no answer, an answer with neither a PDF nor an error, or
 a validator service failure (`PreSubmissionValidation.notValidated`) — its answer carries
 `"preValidation": "NOT_VALIDATED"`, on success (`200 SUCCESS`) and on failure alike (`200 ERROR`
-from PresBasicaDos, `502 SUBMISSION_FAILED`). An accepted validation, and test mode, leave the
+from PresBasicaDos, `502 SUBMISSION_FAILED`, `AEAT_UNAVAILABLE`). An accepted validation, and test mode, leave the
 field out. The front end says, next to the result, that the file was presented without being
 validated first (`FiscalAeatSubmissionSupport.withPreValidation`).
 
