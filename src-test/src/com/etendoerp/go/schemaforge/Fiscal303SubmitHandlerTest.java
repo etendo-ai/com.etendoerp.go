@@ -135,6 +135,10 @@ public class Fiscal303SubmitHandlerTest {
   private static final String TRANSLATED_MESSAGE =
       "Formato incorrecto para Fecha declaración del concurso (DDMMYYYY)";
 
+  /** A validation run ("Validar sin presentar") — the presenter is required there too (DIR-04). */
+  private static final String TEST_MODE_BODY =
+      "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SA\"}";
+
   private Fiscal303BoxesHandler handler;
 
   /**
@@ -501,6 +505,40 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals("MISSING_PRESENTER", body.getString("errorCode"));
   }
 
+  /**
+   * DIR-04 (ETP-5716): a validation run ("Validar sin presentar") with a blank presenter name is
+   * refused before any AEAT service is built — it used to answer 200 and reach the AEAT.
+   */
+  @Test
+  public void testHandleSubmit_missingPresenterInTestModeReturns400Json() throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1",
+        "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\" \"}");
+    NeoServlet servlet = mock(NeoServlet.class);
+    Fiscal303BoxesHandler h = snapshotStubbed(servlet);
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      FiscalDecl decl = matchingDecl("client1", "org1");
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+
+      h.handle("submit", "POST", req, res);
+
+      assertTrue("no AEAT service may be built", serviceMock.constructed().isEmpty());
+    }
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    JSONObject body = new JSONObject(capturedBody.toString());
+    assertEquals("ERROR", body.getString("status"));
+    assertEquals("MISSING_PRESENTER", body.getString("errorCode"));
+  }
+
   @Test
   public void testHandleSubmit_noCertificateInProductionReturns409Json() throws Exception {
     StringWriter capturedBody = new StringWriter();
@@ -582,7 +620,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeHappyPath_doesNotMutateDeclaration() throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     NeoServlet servlet = mock(NeoServlet.class);
     Fiscal303BoxesHandler h = snapshotStubbed(servlet);
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -913,7 +951,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testMode_takesNoSnapshot() throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     int[] computeCalls = { 0 };
     Fiscal303BoxesHandler h = new Fiscal303BoxesHandler(mock(NeoServlet.class)) {
       @Override
@@ -1265,7 +1303,7 @@ public class Fiscal303SubmitHandlerTest {
       throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     NeoServlet servlet = mock(NeoServlet.class);
     Fiscal303BoxesHandler h = snapshotStubbed(servlet);
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -1445,7 +1483,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeSuccessWithPdf_attachesTestPrefixedJustificante()
       throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1486,7 +1524,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeSuccessWithPdf_neverMutatesOrSavesDeclaration()
       throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1527,7 +1565,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeSuccessWithNullPdf_neverAttempsToAttach() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1613,7 +1651,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeAeatError_neverAttachesOrMutatesDeclaration()
       throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1697,7 +1735,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeAeatError_persistsIncidents() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -1749,7 +1787,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeSuccess_clearsIncidentsWithNoInsert() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -1880,7 +1918,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeAeatErrorAndWarning_persistsBothSeverities() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -1937,7 +1975,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_successAfterMixedAttempt_clearsBothSeverities() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -2056,7 +2094,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeFullSuccessPath_commitsExactlyOnce() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -2124,7 +2162,7 @@ public class Fiscal303SubmitHandlerTest {
     HttpServletResponse res = responseCapturing(new StringWriter());
     Map<String, String[]> extraParams = new HashMap<>();
     extraParams.put("IBAN", new String[]{"ES1234567890123456789012"});
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", extraParams);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, extraParams);
     when(req.getParameter("tipo")).thenReturn("U");
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -2161,7 +2199,7 @@ public class Fiscal303SubmitHandlerTest {
     Map<String, String[]> extraParams = new HashMap<>();
     extraParams.put("IBAN", new String[]{"ES1234567890123456789012"});
     // BIC is deliberately absent from the request.
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", extraParams);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, extraParams);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -2203,7 +2241,7 @@ public class Fiscal303SubmitHandlerTest {
     extraParams.put("year", new String[]{"2026"});
     extraParams.put("tipo", new String[]{"U"});
     extraParams.put("id", new String[]{"decl-1"});
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", extraParams);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, extraParams);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -2241,7 +2279,7 @@ public class Fiscal303SubmitHandlerTest {
     RecordingTaxReportGenerator.lastInputParams = null;
     HttpServletResponse res = responseCapturing(new StringWriter());
     HttpServletRequest req =
-        requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", Collections.emptyMap());
+        requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, Collections.emptyMap());
     when(req.getParameter("tipo")).thenReturn("U");
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -2652,7 +2690,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_unparseableAeatAnswer_isRecordedAndRethrown() throws Exception {
     SubmitRun run = new SubmitRun();
     try {
-      submit("{\"testMode\":true}", run, (service, ctx) -> when(service.submitValidation(anyString(),
+      submit(TEST_MODE_BODY, run, (service, ctx) -> when(service.submitValidation(anyString(),
           anyString(), anyString(), anyString())).thenThrow(
               new IllegalStateException("not a JSON object")));
       fail("no JSON answer is expected: the RuntimeException must leave handleSubmit");
@@ -2715,7 +2753,7 @@ public class Fiscal303SubmitHandlerTest {
     AEAT303SubmissionResult notLoaded = validatorResult(false);
     notLoaded.addError(MODEL_NOT_LOADED_ERROR);
 
-    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+    SubmitRun run = submit(TEST_MODE_BODY, new SubmitRun(), (service, ctx) ->
         when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
             .thenReturn(notLoaded));
 
@@ -2842,7 +2880,7 @@ public class Fiscal303SubmitHandlerTest {
     mixed.addError(MODEL_NOT_LOADED_ERROR);
     mixed.addError(OTHER_VALIDATOR_ERROR);
 
-    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+    SubmitRun run = submit(TEST_MODE_BODY, new SubmitRun(), (service, ctx) ->
         when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
             .thenReturn(mixed));
 
@@ -2901,7 +2939,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testMode_validatesOnceAndLeavesAManualValidationRow()
       throws Exception {
-    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+    SubmitRun run = submit(TEST_MODE_BODY, new SubmitRun(), (service, ctx) ->
         when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
             .thenReturn(validatorResult(true)));
 

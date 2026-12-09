@@ -202,9 +202,10 @@ class Fiscal303SubmissionSupport {
    * implementation in {@code org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService}.
    *
    * <p>Request body (JSON): {@code { testMode, idi, nrc, presenterNif, presenterName }}.
-   * {@code presenterNif}/{@code presenterName} are mandatory for a production submission (AEAT
-   * Firma No Criptográfica requires them; the frontend should default them from the same org
-   * identification data already used for file generation) and ignored in test mode.</p>
+   * {@code presenterNif}/{@code presenterName} are mandatory (AEAT Firma No Criptográfica
+   * requires them; the frontend defaults them from the same org identification data already used
+   * for file generation) — in test mode too, where the request is refused with
+   * {@code MISSING_PRESENTER} like a production one (DIR-04, ETP-5716).</p>
    *
    * <p><b>Certificate resolution:</b> only the organization's stored certificate
    * ({@code ETSG_Certificate}, uploaded beforehand via {@code POST /neo/certificate}) is used —
@@ -528,10 +529,12 @@ class Fiscal303SubmissionSupport {
       return true;
     }
 
-    if (!testMode && (StringUtils.isBlank(presenterNif) || StringUtils.isBlank(presenterName))) {
+    // DIR-04 (ETP-5716): required in test mode too — a validation run with a blank presenter
+    // was answered 200 while the SPA asks for both fields before enabling "Enviar a la AEAT".
+    if (StringUtils.isBlank(presenterNif) || StringUtils.isBlank(presenterName)) {
       writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
           owner.buildFailureJson(false, ERR_MISSING_PRESENTER,
-              "presenterNif and presenterName are required for a production submission"));
+              "presenterNif and presenterName are required"));
       return true;
     }
 

@@ -60,7 +60,7 @@ Body (JSON):
 | `testMode` | no (default `false`) | `true` routes to ServValiDos (validation only, no cert, no declaration-record persistence — see "Persistence" below, which now also covers the test-mode PDF attach); `false` routes to production `PresBasicaDos` |
 | `idi` | no (default `ES`) | Justificante language: `ES`/`EN`/`CA`/`GL`/`VA` |
 | `nrc` | no | Only forwarded to AEAT when the declaration type is `I` (ingreso) — see `resolveNrcForSubmission` below; ignored for any other type even if present in the body |
-| `presenterNif` / `presenterName` | **required for production**, ignored in test mode | NIF/name of the certificate holder — AEAT's Firma No Criptográfica verifies these against the certificate. The frontend defaults them from the same org-identification data (`orgIdent`) already used for file generation, but they're editable in `AeatSubmitFlow`'s confirm screen in case the certificate holder differs from the declarant |
+| `presenterNif` / `presenterName` | **required**, in test mode too (DIR-04, ETP-5716) | NIF/name of the certificate holder — AEAT's Firma No Criptográfica verifies these against the certificate. The frontend defaults them from the same org-identification data (`orgIdent`) already used for file generation, but they're editable in `AeatSubmitFlow`'s confirm screen in case the certificate holder differs from the declarant |
 
 The `.303` file content itself is **never accepted from the client** — `handleSubmit` always
 regenerates it server-side via the same reflective `OBTL_TaxReport_I.generateElectronicFile(...)`
@@ -116,7 +116,7 @@ shape minus `declarationData`/`csv`/etc:
 |---|---|---|---|
 | (none — plain `sendError`, no JSON body) | `400` | `id` query param missing/blank | Not a `buildFailureJson` shape — a bare `sendError`, matches the sibling entities' convention |
 | (none — plain `sendError`, no JSON body) | `404` | `id` doesn't resolve to a declaration belonging to the current client/org (`belongsTo`) | Same as above — no JSON body |
-| `MISSING_PRESENTER` | `400` | Production (`testMode=false`) and either `presenterNif` or `presenterName` is blank | Test mode never triggers this — presenter fields are optional there |
+| `MISSING_PRESENTER` | `400` | Either `presenterNif` or `presenterName` is blank, production or test mode | Since DIR-04 (ETP-5716) test mode triggers it too: a validation run with a blank presenter used to answer `200`. Checked after the production-only `ALREADY_SUBMITTED` guard, before any AEAT call |
 | (none — plain `sendError`, no JSON body) | `409` | The corrective/ordinaria consistency rule is violated — see "Corrective/ordinaria consistency guard" below | Checked for BOTH `testMode` values (unlike every other row in this table, which is production-only) — a test-mode filing of an inconsistent declaration is just as wrong a state to validate as a production one |
 | `NO_CERTIFICATE` | `409` | Production and `AEAT303SubmissionService.hasOrgCertificate(org)` is false | Checked **before** constructing `AEAT303SubmissionService` for the actual submission — session-cert upload is NOT supported by this endpoint (see below). The `errors` text is `ETGO_FiscalSubmitNoCertificate` in the request language (`NeoMessageText`, ETP-6158; was a hardcoded English sentence) — see neo-headless.md §4.17 |
 | `ALREADY_SUBMITTED` | `409` | Production and the declaration's `DeclarationStatus` is already in the submitted family (`submitted`, `submitted_ext`, `submitted_ack`) | The idempotency guard (BUG-1 fix, widened in ETP-5438) — see dedicated section below |

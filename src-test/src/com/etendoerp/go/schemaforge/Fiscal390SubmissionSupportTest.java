@@ -213,6 +213,10 @@ public class Fiscal390SubmissionSupportTest {
   private static final String PRODUCTION_BODY =
       "{\"testMode\":false,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SL\"}";
 
+  /** A validation run ("Validar sin presentar") — the presenter is required there too (DIR-04). */
+  private static final String TEST_MODE_BODY =
+      "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SL\"}";
+
   private JSONObject submit(String body, HttpServletResponse resp, StringWriter out)
       throws Exception {
     support.handleSubmit("org1", 2026, "0A", request(body), resp);
@@ -445,7 +449,7 @@ public class Fiscal390SubmissionSupportTest {
         anyString())).thenReturn(success(true));
     StringWriter out = new StringWriter();
 
-    submit("{\"testMode\":true}", response(out), out);
+    submit(TEST_MODE_BODY, response(out), out);
 
     verify(service).submitValidation(anyString(), anyString(), anyString(), anyString(),
         anyString());
@@ -457,6 +461,23 @@ public class Fiscal390SubmissionSupportTest {
     HttpServletResponse resp = response(out);
 
     JSONObject json = submit("{\"presenterNif\":\" \",\"presenterName\":\"ACME\"}", resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    assertEquals(Fiscal390SubmissionSupport.ERR_MISSING_PRESENTER, json.getString("errorCode"));
+    assertTheAeatWasNeverCalled();
+  }
+
+  /**
+   * DIR-04 (ETP-5716): a validation run ("Validar sin presentar") with a blank presenter name is
+   * refused like a production one — before the AEAT is called — instead of answering 200.
+   */
+  @Test
+  public void testMissingPresenterIs400EvenInTestMode() throws Exception {
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(
+        "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\"  \"}", resp, out);
 
     verify(resp).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     assertEquals(Fiscal390SubmissionSupport.ERR_MISSING_PRESENTER, json.getString("errorCode"));
@@ -541,7 +562,7 @@ public class Fiscal390SubmissionSupportTest {
     when(service.submitValidation("390", FILE, "2026", "0A", "ES")).thenReturn(success(true));
     StringWriter out = new StringWriter();
 
-    JSONObject json = submit("{\"testMode\":true}", response(out), out);
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
 
     assertEquals("TEST_SUCCESS", json.getString("status"));
     verify(service, never()).submitProduction(any());
@@ -572,7 +593,7 @@ public class Fiscal390SubmissionSupportTest {
     when(service.submitValidation("390", FILE, "2026", "0A", "ES")).thenReturn(r);
     StringWriter out = new StringWriter();
 
-    JSONObject json = submit("{\"testMode\":true}", response(out), out);
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
 
     assertEquals("ERROR", json.getString("status"));
     assertTrue(json.getBoolean("testMode"));
@@ -606,7 +627,7 @@ public class Fiscal390SubmissionSupportTest {
         .thenReturn(modelNotLoadedAndAnotherError());
     StringWriter out = new StringWriter();
 
-    JSONObject json = submit("{\"testMode\":true}", response(out), out);
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
 
     assertEquals("ERROR", json.getString("status"));
     assertTrue(json.getBoolean("testMode"));
@@ -1181,7 +1202,7 @@ public class Fiscal390SubmissionSupportTest {
     StringWriter out = new StringWriter();
 
     try {
-      submit("{\"testMode\":true}", response(out), out);
+      submit(TEST_MODE_BODY, response(out), out);
       fail("the RuntimeException must go on");
     } catch (IllegalStateException expected) {
       assertEquals("not a JSON object", expected.getMessage());
