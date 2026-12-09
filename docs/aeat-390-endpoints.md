@@ -756,8 +756,8 @@ real. Use a client without the SIF fiscal setup, or keep the presentation steps 
    step, `AEAT-PAR016` and the uncoded error as blocking rows, Incidencias banner red with
    "Revísalas antes de presentar la declaración.", Generar/Presentar still enabled; not validated
    / connection failure / AEAT validator outage (`EV0 … no disponible`) → amber "No se ha podido
-   validar…", incidents unchanged, attempt row `not_validated`; connection
-   failure by timeout returns in about 30 s.
+   validar…", incidents unchanged, attempt row `not_validated` (`connection_failure` for the
+   connection failure); a connection failure by timeout returns in about 30 s.
 4. **Attempt log.** After each run:
    `SELECT outcome, environment, aeat_host, error_codes, warning_codes FROM etgo_fiscal_aeat_attempt ORDER BY created DESC LIMIT 1;`
    — path `download`, environment `override` (host `localhost`), rejected codes `PAR016,UNCODED`.
