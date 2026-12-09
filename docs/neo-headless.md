@@ -7390,6 +7390,13 @@ row. The construction rule is now declared once per session instead of paid for 
 makes this an Agent Context Economy win as well as a fix (see the ACE index in
 `schema_forge/docs/mcp-evaluation/mcp-improvements-registry.md`).
 
+**Converter artefacts (ETP-6583).** The same pass drops `recordTime` (the moment the row was
+serialised, a number) and `_computedColumns` when it is a plain value (the computed-columns proxy
+rendered as the record's own id). Neither means anything to the user, and the OpenAI plugin review
+asks tool results to carry no internal timestamps or identifiers. A `_computedColumns` object or
+array is kept, and so is `updated`, the concurrency token `etendo_update` requires. REST still
+returns both (`NeoFieldFilter` preserves them for the SPA).
+
 ---
 
 #### 4.12.8 Server-derived mandatory fields on the MCP write path (ETP-5335)
