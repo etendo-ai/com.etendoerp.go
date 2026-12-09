@@ -17005,12 +17005,23 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   numbers, ordered), `messageParams.remittanceStatuses` (status code of each, same order), `messageParams.remittanceStatus` and `messageParams.remittanceId` (status code and id of the
   first, which the SPA opens); English `message` fallback, e.g. "Invoice is in remittance 1000028 (PE). Remove it
   from the remittance to edit it."; with several, each carries its own status: "Invoice is in remittances 1000006 (CP), 1000045 (PE). ...".
+  The closing sentence follows the status of the **first** remittance (`Block#remittanceHint`, mirroring the SPA wording):
+  `PE` (or any other) "Remove it from the remittance to edit it."; `PR`/`SB` "Reactivate the remittance and remove the invoice
+  from it to edit it."; `CT`/`CP` "The invoice is already collected in that remittance and cannot be edited."; `PT`/`PP` the same
+  with "paid" (with several remittances, "the first remittance"). A collected/paid remittance offers no removal advice, so an
+  agent does not try to delete its line. `messageKeys`/`messageParams` do not change with it. The availability advisory below
+  shares the same sentence.
+- **Query cost.** `REMITTANCES_HOLDING_INVOICE_HQL` runs on every single-invoice GET of a processed invoice; it is restricted to
+  the invoice's tenant (`rl.client.id = :client`) and resolves the invoice's schedule details / payments first
+  (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
+  still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
+  because it only holds remittance lines.
 - **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` whenever
   `reactivationBlocked` is `true` (it stays `true` for either reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
   are absent. The fiscal reason keeps its fields unchanged.
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with the advisory
-  "This invoice cannot be reactivated: it is in remittance 1000028 (PE). Remove it from the remittance to edit it."
+  "This invoice cannot be reactivated: it is in remittance 1000028 (PE). Remove it from the remittance to edit it." (the closing sentence follows the first remittance's status, as above).
 Same guard and same code path on REST and MCP, so no divergence to declare in §4.12.9.
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which

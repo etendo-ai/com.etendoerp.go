@@ -98,7 +98,7 @@ final class InvoiceDocumentAvailability {
     if (InvoiceReactivationGuard.REASON_REMITTANCE.equals(block.reason)) {
       // ETP-6247 CP-43: a live remittance holds the invoice.
       return "This invoice cannot be reactivated: it is in " + block.remittanceSummary()
-          + ". Remove it from the remittance to edit it.";
+          + ". " + block.remittanceHint();
     }
     return "This invoice cannot be reactivated: it was accepted by " + block.fiscalSystem
         + " and is already rectified by "

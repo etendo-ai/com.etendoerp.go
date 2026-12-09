@@ -100,6 +100,7 @@ public final class InvoiceReactivationGuard {
   private static final String REMITTANCE_STATUS_ANNULLED = "AN";
 
   private static final String Q_INVOICE = "invoice";
+  private static final String Q_CLIENT = "client";
 
   /**
    * The remittances holding a payment-schedule detail of the invoice, by either path a line can
@@ -107,18 +108,22 @@ public final class InvoiceReactivationGuard {
    * still carries the schedule detail) or {@code FIN_Payment_ID} (a processed one, the line carries
    * the payment, whose payment details link back to the invoice's schedule details). Lines are
    * active only; an annulled remittance holds nothing. One row per remittance, by documentNo.
+   *
+   * <p>Driven from the invoice side (ETP-6247): each path first resolves the (few) schedule
+   * details / payments of the invoice and only then matches lines on them, so
+   * {@code rem_remitline_payment} can be used instead of scanning every line; the tenant
+   * restriction {@code rl.client.id = :client} keeps the scan off other tenants' lines.</p>
    */
   private static final String REMITTANCES_HOLDING_INVOICE_HQL = "select distinct r.id,"
       + " r.documentNo, r.remittanceStatus from " + RemittanceLine.ENTITY_NAME + " as rl"
       + " join rl.remittance as r"
-      + " where rl.active = true and r.remittanceStatus <> '" + REMITTANCE_STATUS_ANNULLED + "'"
-      + " and (exists (select 1 from FIN_Payment_ScheduleDetail as psd"
-      + "   join psd.invoicePaymentSchedule as ips"
-      + "   where psd.id = rl.paymentScheduleDetail.id and ips.invoice.id = :" + Q_INVOICE + ")"
-      + " or exists (select 1 from FIN_Payment_Detail as pd"
+      + " where rl.client.id = :" + Q_CLIENT
+      + " and rl.active = true and r.remittanceStatus <> '" + REMITTANCE_STATUS_ANNULLED + "'"
+      + " and (rl.paymentScheduleDetail.id in (select psd.id from FIN_Payment_ScheduleDetail as psd"
+      + "   join psd.invoicePaymentSchedule as ips where ips.invoice.id = :" + Q_INVOICE + ")"
+      + " or rl.payment.id in (select pd.finPayment.id from FIN_Payment_Detail as pd"
       + "   join pd.fINPaymentScheduleDetailList as psd2"
-      + "   join psd2.invoicePaymentSchedule as ips2"
-      + "   where pd.finPayment.id = rl.payment.id and ips2.invoice.id = :" + Q_INVOICE + "))"
+      + "   join psd2.invoicePaymentSchedule as ips2 where ips2.invoice.id = :" + Q_INVOICE + "))"
       + " order by r.documentNo";
 
   private InvoiceReactivationGuard() {
@@ -178,7 +183,7 @@ public final class InvoiceReactivationGuard {
         return null;
       }
       Block fiscal = fiscalBlock(invoice, invoiceId);
-      return fiscal != null ? fiscal : remittanceBlock(invoiceId);
+      return fiscal != null ? fiscal : remittanceBlock(invoice, invoiceId);
     } catch (RuntimeException e) {
       log.warn("Could not evaluate the reactivation guard for invoice {}: {}", invoiceId,
           e.getMessage());
@@ -200,22 +205,26 @@ public final class InvoiceReactivationGuard {
    * The ETP-6247 reason: a live remittance holds the invoice. Fails OPEN on its own, so a read
    * error here never blocks a legitimate reactivation.
    */
-  private static Block remittanceBlock(String invoiceId) {
-    List<RemittanceRef> remittances = remittancesHolding(invoiceId);
+  private static Block remittanceBlock(Invoice invoice, String invoiceId) {
+    List<RemittanceRef> remittances = remittancesHolding(invoiceId, invoice.getClient().getId());
     return remittances.isEmpty() ? null : Block.inRemittances(remittances);
   }
 
   /**
    * The remittances (not annulled, active lines) that hold a payment-schedule detail of the
    * invoice, ordered by document number; empty when none or when the read fails (fail open).
+   *
+   * @param invoiceId the invoice
+   * @param clientId  the invoice's client, restricting the remittance lines scanned to its tenant
    */
-  static List<RemittanceRef> remittancesHolding(String invoiceId) {
+  static List<RemittanceRef> remittancesHolding(String invoiceId, String clientId) {
     List<RemittanceRef> refs = new ArrayList<>();
     OBContext.setAdminMode(true);
     try {
       List<Object[]> rows = OBDal.getInstance().getSession()
           .createQuery(REMITTANCES_HOLDING_INVOICE_HQL, Object[].class)
           .setParameter(Q_INVOICE, invoiceId)
+          .setParameter(Q_CLIENT, clientId)
           .list();
       for (Object[] row : rows) {
         refs.add(new RemittanceRef((String) row[0], (String) row[1], (String) row[2]));
@@ -280,6 +289,30 @@ public final class InvoiceReactivationGuard {
         parts.add(ref.documentNo + " (" + ref.status + ")");
       }
       return "remittances " + String.join(", ", parts);
+    }
+
+    /**
+     * The closing advice of the English messages, chosen by the status of the FIRST remittance
+     * (the one the SPA opens), mirroring the SPA wording: a draft (PE, or any status not listed)
+     * can have the invoice removed; a processed / sent one must be reactivated first; a collected
+     * or paid one (CT, PT, CP, PP) offers no way out, so no removal is suggested.
+     */
+    String remittanceHint() {
+      boolean several = remittances.size() > 1;
+      String where = several ? "the first remittance" : "that remittance";
+      switch (String.valueOf(remittances.get(0).status)) {
+        case "PR":
+        case "SB":
+          return "Reactivate the remittance and remove the invoice from it to edit it.";
+        case "CT":
+        case "CP":
+          return "The invoice is already collected in " + where + " and cannot be edited.";
+        case "PT":
+        case "PP":
+          return "The invoice is already paid in " + where + " and cannot be edited.";
+        default:
+          return "Remove it from the remittance to edit it.";
+      }
     }
 
     /** The document numbers of {@link #remittances}, in order. */
@@ -491,8 +524,8 @@ public final class InvoiceReactivationGuard {
     List<String> docNos = block.remittanceDocNos();
     JSONObject body = new JSONObject();
     body.put("success", false);
-    body.put("message", "Invoice is in " + block.remittanceSummary()
-        + ". Remove it from the remittance to edit it.");
+    body.put("message", "Invoice is in " + block.remittanceSummary() + ". "
+        + block.remittanceHint());
     body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_IN_REMITTANCE)));
     JSONObject messageParams = new JSONObject();
     messageParams.put("remittances", new JSONArray(docNos));

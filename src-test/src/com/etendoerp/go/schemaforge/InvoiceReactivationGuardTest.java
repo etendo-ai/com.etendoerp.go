@@ -44,6 +44,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.invoice.Invoice;
 
 /**
@@ -58,6 +59,7 @@ import org.openbravo.model.common.invoice.Invoice;
 public class InvoiceReactivationGuardTest {
 
   private static final String INVOICE_ID = "INV-5745";
+  private static final String CLIENT_ID = "CLIENT-1";
   private static final String FIELD_DOCUMENT_ACTION = "documentAction";
 
   // ---------------------------------------------------------------------------
@@ -86,6 +88,9 @@ public class InvoiceReactivationGuardTest {
   private static Invoice invoice(boolean processed) {
     Invoice invoice = mock(Invoice.class);
     when(invoice.isProcessed()).thenReturn(processed);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT_ID);
+    when(invoice.getClient()).thenReturn(client);
     return invoice;
   }
 
@@ -608,6 +613,31 @@ public class InvoiceReactivationGuardTest {
     }
   }
 
+  /** The closing hint follows the status of the FIRST remittance, as the SPA wording does. */
+  @Test
+  public void theMessageHintFollowsTheStatusOfTheFirstRemittance() throws Exception {
+    String prefix = "Invoice is in remittance 1000025 (";
+    String[][] expected = {
+        { "PE", "Remove it from the remittance to edit it." },
+        { "PR", "Reactivate the remittance and remove the invoice from it to edit it." },
+        { "SB", "Reactivate the remittance and remove the invoice from it to edit it." },
+        { "CT", "The invoice is already collected in that remittance and cannot be edited." },
+        { "CP", "The invoice is already collected in that remittance and cannot be edited." },
+        { "PT", "The invoice is already paid in that remittance and cannot be edited." },
+        { "PP", "The invoice is already paid in that remittance and cannot be edited." } };
+    for (String[] e : expected) {
+      JSONObject body = body(checkRemittance(invoice(true),
+          List.<Object[]>of(remittance("REM-2", "1000025", e[0]))));
+      assertEquals(e[0], prefix + e[0] + "). " + e[1], body.getString("message"));
+      assertEquals(1, body.getJSONArray("messageKeys").length());
+    }
+    String several = body(checkRemittance(invoice(true), List.<Object[]>of(
+        remittance("REM-A", "1000020", "CT"), remittance("REM-B", "1000028", "PE"))))
+        .getString("message");
+    assertTrue(several, several.endsWith(
+        "The invoice is already collected in the first remittance and cannot be edited."));
+  }
+
   @Test
   public void everyRemittanceIsListedAndTheFirstOneIsTheLinkTarget() throws Exception {
     JSONObject body = body(checkRemittance(invoice(true), List.<Object[]>of(
@@ -649,13 +679,14 @@ public class InvoiceReactivationGuardTest {
       when(query.setParameter(anyString(), any())).thenReturn(query);
       when(query.list()).thenReturn(List.of());
 
-      assertTrue(InvoiceReactivationGuard.remittancesHolding(INVOICE_ID).isEmpty());
+      assertTrue(InvoiceReactivationGuard.remittancesHolding(INVOICE_ID, CLIENT_ID).isEmpty());
     }
     String hql = captured[0];
     assertTrue(hql, hql.contains("rl.active = true"));
     assertTrue(hql, hql.contains("r.remittanceStatus <> 'AN'"));
-    assertTrue("schedule-detail path", hql.contains("psd.id = rl.paymentScheduleDetail.id"));
-    assertTrue("payment path", hql.contains("pd.finPayment.id = rl.payment.id"));
+    assertTrue("payment path", hql.contains("rl.payment.id in (select pd.finPayment.id"));
+    assertTrue("invoice-side", hql.contains("rl.paymentScheduleDetail.id in (select psd.id"));
+    assertTrue("tenant restriction", hql.contains("rl.client.id = :client"));
     assertTrue(hql, hql.contains("order by r.documentNo"));
   }
 
