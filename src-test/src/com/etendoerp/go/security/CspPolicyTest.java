@@ -41,7 +41,8 @@ class CspPolicyTest {
   @Test
   void baselineHasTheRequiredDirectives() {
     String csp = CspPolicy.reportOnlyValue("/sws/go/csp-report", List.of());
-    for (String d : new String[] {"default-src 'self'", "object-src 'none'", "base-uri 'self'",
+    for (String d : new String[] {"default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'",
+        "object-src 'none'", "base-uri 'self'",
         "form-action 'self'", "frame-ancestors 'none'", "img-src 'self' blob: data: https://track.hubspot.com",
         "frame-src 'self' blob:", "report-uri /sws/go/csp-report", "report-to csp-endpoint"}) {
       assertTrue(csp.contains(d), d);
@@ -123,9 +124,18 @@ class CspPolicyTest {
   }
 
   @Test
+  void scriptSrcAllowsWebAssemblyOnly() {
+    String csp = CspPolicy.reportOnlyValue("/r", List.of("https://glitchtip.example.com"));
+    List<String> scriptSrc = java.util.Arrays.stream(csp.split("; "))
+        .filter(d -> d.startsWith("script-src ")).collect(java.util.stream.Collectors.toList());
+    assertEquals(List.of("script-src 'self' 'wasm-unsafe-eval'"), scriptSrc);
+  }
+
+  @Test
   void neverEmitsPermissiveSources() {
     String csp = CspPolicy.reportOnlyValue("/r", List.of("https://glitchtip.example.com"));
-    assertFalse(csp.contains("unsafe-eval"));
+    assertFalse(csp.contains("'unsafe-eval'"));
+    assertFalse(csp.contains("'unsafe-inline'"));
     assertFalse(csp.contains("*"));
     assertFalse(csp.matches("(?s).*script-src[^;]*unsafe-inline.*"));
     assertFalse(csp.contains("connect-src 'self' blob:"));
