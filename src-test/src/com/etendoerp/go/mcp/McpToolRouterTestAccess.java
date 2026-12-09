@@ -52,11 +52,36 @@ public final class McpToolRouterTestAccess {
    * @return the MCP result
    */
   public static JSONObject handleUpdate(String specName, JSONObject args) throws Exception {
-    java.lang.reflect.Method update = McpToolRouter.class.getDeclaredMethod("handleUpdate",
+    return invokePrivate("handleUpdate", specName, args);
+  }
+
+  /**
+   * Runs {@code etendo_create} as the router does once the tool call is authorized ({@code
+   * handleCreate} is private, so it is reached by reflection; the router commits nothing itself).
+   *
+   * @param specName the spec
+   * @param args     the tool arguments ({@code entity}, {@code fields}, optional {@code parentId})
+   * @return the MCP result
+   */
+  public static JSONObject handleCreate(String specName, JSONObject args) throws Exception {
+    return invokePrivate("handleCreate", specName, args);
+  }
+
+  /**
+   * Drops every parsed {@code MCP_CONFIG} entry, so a test that changed configuration and rolled it
+   * back leaves nothing of it cached for the tests after it.
+   */
+  public static void invalidateConfigCaches() {
+    McpConfigCache.invalidateAll();
+  }
+
+  private static JSONObject invokePrivate(String name, String specName, JSONObject args)
+      throws Exception {
+    java.lang.reflect.Method handler = McpToolRouter.class.getDeclaredMethod(name,
         String.class, JSONObject.class);
-    update.setAccessible(true);
+    handler.setAccessible(true);
     try {
-      return (JSONObject) update.invoke(new McpToolRouter(), specName, args);
+      return (JSONObject) handler.invoke(new McpToolRouter(), specName, args);
     } catch (java.lang.reflect.InvocationTargetException e) {
       throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
     }

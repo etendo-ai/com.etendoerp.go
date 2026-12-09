@@ -278,6 +278,57 @@ class GeneralLedgerReportHandlerTest {
     }
   }
 
+  /** ETP-6065: the movements list every entry type, as the contract's query does (Classic). */
+  @Test
+  @DisplayName("movement queries do not exclude regularization/closing entries")
+  void movementQueriesListEveryEntryType() throws Exception {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("c1");
+    Organization org = mock(Organization.class);
+    when(org.getId()).thenReturn("o1");
+    AcctSchema schema = mock(AcctSchema.class);
+    when(schema.getId()).thenReturn("s1");
+    when(org.getGeneralLedger()).thenReturn(schema);
+    when(org.getClient()).thenReturn(client);
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getCurrentClient()).thenReturn(client);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "c1" });
+    when(obContext.getCurrentOrganization()).thenReturn(org);
+
+    List<String> sqls = new java.util.ArrayList<>();
+    NativeQuery query = mock(NativeQuery.class);
+    when(query.setParameter(anyString(), any())).thenReturn(query);
+    when(query.setParameterList(anyString(), any(java.util.Collection.class))).thenReturn(query);
+    when(query.list()).thenReturn(Collections.emptyList());
+    when(query.uniqueResult()).thenReturn(0);
+    Session session = mock(Session.class);
+    when(session.createNativeQuery(anyString())).thenAnswer(i -> {
+      sqls.add(i.getArgument(0));
+      return query;
+    });
+    OBDal dal = mock(OBDal.class);
+    when(dal.getSession()).thenReturn(session);
+    when(dal.get(Organization.class, "o1")).thenReturn(org);
+
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasWindowAccess(anyString())).thenReturn(true);
+      contextMock.when(OBContext::getOBContext).thenReturn(obContext);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+
+      JSONObject body = new JSONObject();
+      body.put("dateFrom", "2026-01-01");
+      body.put("dateTo", "2026-09-24");
+      handler.handle(context("POST", body));
+    }
+
+    assertFalse(sqls.isEmpty());
+    for (String sql : sqls) {
+      assertFalse(sql.contains("'R', 'C'"), "no R/C exclusion expected in: " + sql);
+    }
+  }
+
   // -------------------------------------------------------------------------
   // buildDataArray — MCP response shape
   // -------------------------------------------------------------------------

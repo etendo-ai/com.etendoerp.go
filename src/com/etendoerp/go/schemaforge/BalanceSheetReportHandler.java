@@ -55,8 +55,9 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  * <p><b>Org-filter semantics — an ORG TREE, unlike {@link TrialBalanceReportHandler}/{@link
  * JournalEntriesReportHandler}.</b> Those two siblings filter organization with plain equality
  * ({@code fa.ad_org_id = '__ORGID__'}). This report's own SQL is different: {@code
- * ad_isorgincluded(fa.ad_org_id, '__ORGID__', fa.ad_client_id) <> -1}, Etendo's own org-tree
- * membership function — so an explicit {@code orgId} includes that organization AND every
+ * fa.ad_org_id IN (SELECT o.ad_org_id FROM ad_org o WHERE ... ad_isorgincluded(o.ad_org_id,
+ * '__ORGID__', '__CLIENT_ID__') <> -1)}, Etendo's own org-tree membership function evaluated once
+ * per org (ETP-6147) — so an explicit {@code orgId} includes that organization AND every
  * descendant in its org tree, not just the one row. A blank {@code orgId} applies no organization
  * filter at all (every org of the client), and an OMITTED {@code orgId} defaults to the session's
  * current organization — same "default to the session's organization" convention the two siblings
@@ -183,9 +184,14 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
   @Override
   String amountCase(String yearParam, boolean hasFrom, String fromParam, boolean hasTo,
       String toParam) {
-    return "CASE WHEN fa.dateacct <= (SELECT MAX(p.enddate) FROM c_period p "
-        + "WHERE p.c_year_id = :" + yearParam + ")"
+    String yearEnd = "(SELECT MAX(p.enddate) FROM c_period p WHERE p.c_year_id = :" + yearParam + ")";
+    // Closing-aware: an R/C entry counts only when it is dated before each end date in force, so a
+    // report as of the year end still shows the pre-close balances and a later one counts the
+    // regularization and closing once (ETP-6065). Mirrors report-contract.json.
+    return "CASE WHEN fa.dateacct <= " + yearEnd
         + (hasTo ? " AND fa.dateacct <= :" + toParam : "")
+        + " AND (fa.factaccttype NOT IN ('R', 'C') OR fa.dateacct < " + yearEnd + ")"
+        + (hasTo ? " AND (fa.factaccttype NOT IN ('R', 'C') OR fa.dateacct < :" + toParam + ")" : "")
         + " THEN fa.amtacctdr - fa.amtacctcr ELSE 0 END";
   }
 
@@ -206,7 +212,7 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
         + "    SUM(" + mainCase + ") AS dr_minus_cr, "
         + "    SUM(" + refCase + ") AS dr_minus_cr_ref "
         + "  FROM fact_acct fa "
-        + "  WHERE fa.ad_client_id = :clientId AND fa.factaccttype NOT IN ('R', 'C') "
+        + "  WHERE fa.ad_client_id = :clientId "
         + orgFilter
         + "    AND fa.c_acctschema_id = :acctSchemaId "
         + "  GROUP BY fa.account_id "
@@ -216,12 +222,14 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
         + "    SUM(" + mainCase + ") AS dr_minus_cr, "
         + "    SUM(" + refCase + ") AS dr_minus_cr_ref "
         + "  FROM fact_acct fa JOIN c_elementvalue ev ON ev.c_elementvalue_id = fa.account_id "
-        + "  WHERE fa.ad_client_id = :clientId AND fa.factaccttype NOT IN ('R', 'C') "
+        + "  WHERE fa.ad_client_id = :clientId "
         + "    AND ev.accounttype IN ('R', 'E') "
         + orgFilter
         + "    AND fa.c_acctschema_id = :acctSchemaId "
         + "), "
-        + "facts AS ( "
+        // MATERIALIZED: with the org IN-list, an inlined facts is re-aggregated once per tree node
+        // (ETP-6147: 34 ms -> 316-514 ms on a 1.8k-account chart). Never drop it.
+        + "facts AS MATERIALIZED ( "
         + "  SELECT account_id, dr_minus_cr, dr_minus_cr_ref FROM posted "
         + "  UNION ALL "
         + "  SELECT (SELECT node_id FROM income_summary), (SELECT dr_minus_cr FROM net_income), "

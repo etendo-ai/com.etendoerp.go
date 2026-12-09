@@ -68,6 +68,7 @@ import com.etendoerp.go.usageevents.PublicApiUsageCounter;
  * @covers com.etendoerp.go.schemaforge.NeoServlet
  * @covers com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry
  * @covers com.etendoerp.go.schemaforge.NeoPublicApiUsage
+ * @covers com.etendoerp.go.schemaforge.util.NeoLanguage
  * @covers com.etendoerp.go.schemaforge.NeoErrorResponses
  * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
  */
@@ -103,7 +104,7 @@ class NeoServletProcessRequestTest {
   void tearDown() {
     ClassicMessageRemap.setTextsForTest(null);
     NeoLanguage.restoreRequestCode(null);
-    pseudoSpecs.close();
+    pseudoSpecs.closeOnDemand();
     builtIns.close();
     routers.close();
     authenticators.close();
@@ -292,6 +293,34 @@ class NeoServletProcessRequestTest {
     verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     assertTrue(body.toString().contains("Invalid JSON body"), body.toString());
     assertFalse(body.toString().contains(SECRET), body.toString());
+  }
+
+  /**
+   * ETP-4558, at the servlet boundary: an oversized {@code POST /sws/neo/batch} goes through the real
+   * servlet, the real pseudo-spec dispatch, {@link BatchService} and the capped body reader — only
+   * authentication and path parsing are stubbed — and is answered with a structured 400 that names
+   * the limit, echoes nothing and names no class. No operation runs, so nothing is persisted.
+   */
+  @Test
+  void anOversizedPostIsAStructured400ThatLeaksNothing() throws Exception {
+    pseudoSpecs.close();
+    NeoServlet realDispatch = new NeoServlet();
+    when(routers.constructed().get(1).parseRequestPath(any(), any()))
+        .thenReturn(new NeoServlet.NeoPathInfo("batch", null, null));
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getContentLengthLong())
+        .thenReturn(NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L);
+
+    realDispatch.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    verify(request, never()).getInputStream();
+    JSONObject error = new JSONObject(body.toString()).getJSONObject("error");
+    assertEquals(NeoRequestBodyParser.CODE_REQUEST_TOO_LARGE, error.getString("code"));
+    assertEquals("Request body too large (limit 16 MB)", error.getString("message"));
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, error.getInt("status"));
+    assertFalse(body.toString().contains("Exception"), body.toString());
+    assertFalse(body.toString().contains("com.etendoerp"), body.toString());
   }
 
   @Test
@@ -521,5 +550,108 @@ class NeoServletProcessRequestTest {
     });
 
     verify(usageCounter, never()).count(any(), any());
+  }
+
+  // ── ETP-6456: Content-Language / Vary on authenticated answers ──
+
+  private void authenticatedInLanguage(String code) {
+    OBContext ctx = mock(OBContext.class);
+    switchLanguage(ctx, code);
+    obContext.when(OBContext::getOBContext).thenReturn(ctx);
+  }
+
+  @Test
+  void aSuccessfulAnswerCarriesTheRequestLanguageAndVary() throws Exception {
+    authenticatedInLanguage("es_ES");
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response).setHeader("Content-Language", "es_ES");
+    verify(response).addHeader("Vary", "Accept-Language");
+  }
+
+  @Test
+  void anErrorAnswerCarriesTheRequestLanguage() throws Exception {
+    authenticatedInLanguage("en_US");
+    routedCallThrows(new IllegalStateException("boom"));
+
+    servlet.doPost(mock(HttpServletRequest.class), response);
+
+    verify(response).setStatus(500);
+    verify(response).setHeader("Content-Language", "en_US");
+  }
+
+  @Test
+  void aSwitchOfTheContextLanguageMidRequestDoesNotChangeTheHeader() throws Exception {
+    authenticatedInLanguage("es_ES");
+    OBContext ctx = OBContext.getOBContext();
+    doAnswer(inv -> {
+      switchLanguage(ctx, "en_US");
+      return null;
+    }).when(routers.constructed().get(0)).handleSpecRequest(any(), anyString(), any(), any());
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response).setHeader("Content-Language", "es_ES");
+    verify(response, never()).setHeader("Content-Language", "en_US");
+  }
+
+  @Test
+  void noContentLanguageWhenThereIsNoRequestLanguageButVaryIsStillAdded() throws Exception {
+    // OBContext.getOBContext() is stubbed to null: no language to name.
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response, never()).setHeader(eq("Content-Language"), any());
+    verify(response).addHeader("Vary", "Accept-Language");
+    verify(response, never()).setHeader(eq("Vary"), any());
+  }
+
+  @Test
+  void aRequestRefusedByAuthenticationGetsNeitherHeader() throws Exception {
+    authenticatedInLanguage("es_ES");
+    when(authenticators.constructed().get(0).authenticateRequest(any(), any()))
+        .thenAnswer(inv -> {
+          response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+          return false;
+        });
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response, never()).setHeader(eq("Content-Language"), any());
+    verify(response, never()).addHeader(eq("Vary"), any());
+  }
+
+  @Test
+  void anUnauthenticatedRouteGetsNeitherHeader() throws Exception {
+    authenticatedInLanguage("es_ES");
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getPathInfo()).thenReturn("/attachment/upload/some-token");
+
+    try (MockedStatic<NeoAttachmentUploadEndpoint> endpoint =
+        mockStatic(NeoAttachmentUploadEndpoint.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      endpoint.when(() -> NeoAttachmentUploadEndpoint.handle(any(), any())).thenAnswer(i -> null);
+
+      servlet.doPut(request, response);
+    }
+
+    verify(response, never()).setHeader(eq("Content-Language"), any());
+    verify(response, never()).addHeader(eq("Vary"), any());
+  }
+
+  @Test
+  void theCapturedLanguageDoesNotLeakIntoTheNextRequestOnTheSameThread() throws Exception {
+    authenticatedInLanguage("es_ES");
+    servlet.doGet(mock(HttpServletRequest.class), response);
+    verify(response).setHeader("Content-Language", "es_ES");
+
+    // Second request, same thread, no language in its context.
+    obContext.when(OBContext::getOBContext).thenReturn(null);
+    HttpServletResponse second = mock(HttpServletResponse.class);
+    when(second.getWriter()).thenReturn(new PrintWriter(new StringWriter(), true));
+
+    servlet.doGet(mock(HttpServletRequest.class), second);
+
+    verify(second, never()).setHeader(eq("Content-Language"), any());
+    assertEquals(null, NeoLanguage.requestCode());
   }
 }

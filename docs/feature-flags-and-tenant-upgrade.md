@@ -153,9 +153,13 @@ redeploy.
 
 `etendo.go.configcat.sdkKey` (JVM system property or `Openbravo.properties`) or the environment
 variable `ETGO_CONFIGCAT_SDK_KEY` selects ConfigCat when the Datadog arm is not selected. Note the
-spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. While Datadog rolls
-out, ConfigCat stays as the second arm so an environment whose image has not gained the agent keeps
-reading hosted flags.
+spelling: **`sdkKey`**, camel case — `etendo.go.configcat.sdk-key` is not read. Datadog is the
+primary control plane since ETP-5751. ConfigCat is kept **on purpose** as the second arm
+(fallback): an environment whose image has not gained the Datadog agent keeps reading hosted flags,
+and the `VITE_FLAGS_PROVIDER=configcat` rollback of the web client stays available. Retiring it (the
+`configcat` dependency, its registration in `GoFeatureFlags`, the `Email` attribute spelling and
+`@configcat/sdk` in the web client) is out of scope of ETP-5751 and belongs to the infrastructure
+owners; until then, do not remove the arm.
 
 The provider is bound to the OpenFeature **domain** `etendo-go` rather than the global default
 provider, so this module cannot clobber a provider installed by another module.
@@ -189,7 +193,13 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `sepa-remittances` | `etendo.go.flags.sepa-remittances` | `ETGO_FLAG_SEPA_REMITTANCES` | absent ⇒ **`false`** (no SEPA remittances: settings and the `remittance` spec refused, mandate keys dropped; per account on a hosted arm only; TTL 2027-03-31, provisional) — see its section below |
 | `sii-import-dua` | `etendo.go.flags.sii-import-dua` | `ETGO_FLAG_SII_IMPORT_DUA` | absent ⇒ **`false`** (no imports with DUA: turning `etgoImportDua` on, purchase-invoice tax-line writes and `siiDeferredVat` refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
+| `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
+| `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
+| `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
+| `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
+| `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
 | *(pattern for a new flag)* | `etendo.go.flags.<key>` | `ETGO_FLAG_<KEY>` | absent ⇒ **`false`** |
 
 `bp-portal-link` (ETP-5267, extended in ETP-6209) decides whether a sales document email —
@@ -225,10 +235,10 @@ Product window. One evaluator only, the backend: `ProductMovementsPolicy` evalua
 publishes the answer as `capabilities.productMovements`, and the tab reads that capability. The
 browser never evaluates the flag, so a rule on email, tenant or percentage cannot make the two ends
 disagree; a change reaches a user when the access map is next loaded. `ProductTransactionsHandler`
-asks the same policy before adding `etgoStockAfter` and `etgoProcessTime`. A request with no account is
+asks the same policy before adding `etgoStockAfter` and `etgoProcessTime`, and `ProductStockWarehouseHandler` (the `product/stock` rows, bound by `@NeoExtension`) before adding `etgoUomSymbol`, the `C_UOM.UOMSymbol` of the product's unit that the side panel prints after each quantity (left out when the UOM has no symbol). A request with no account is
 evaluated account-less and gets the default (off). Only behaviour is gated: the stored computed
 columns of `M_Transaction`, their triggers and the `ETGO_SF_*` configuration ship unconditionally, so
-run `update.database` and check `ad_scd_check` = 0 before targeting any account. The flag is not access control: with it off the `/transactions` rows (and the new `etgoWarehouse`, `etgoDocKind` and `etgoDocHeaderId` fields) stay readable under the role's entity and organization access; it only withholds `etgoStockAfter` and `etgoProcessTime` and hides the tab.
+run `update.database` and check `ad_scd_check` = 0 before targeting any account. The flag is not access control: with it off the `/transactions` rows (and the new `etgoWarehouse`, `etgoDocKind` and `etgoDocHeaderId` fields) stay readable under the role's entity and organization access; it only withholds `etgoStockAfter`, `etgoProcessTime` and `etgoUomSymbol` and hides the tab.
 
 `etgoProcessTime` is the time of day under each movement's date: `M_TRANSACTION.TRXPROCESSDATE` (timestamp without time zone, the server wall clock) as an ISO local date-time string `yyyy-MM-ddTHH:mm:ss`, fractions dropped and no time-zone conversion. It comes from the same statement as `etgoStockAfter` (no extra query), is display only (it changes neither ordering nor any other field), and is absent from a row with no process date.
 
@@ -276,6 +286,12 @@ the targeting key to its user *identifier* and only an attribute named exactly `
 *email* — so a dashboard rule written against Email (the obvious one to write) matches, and so does
 one written against Identifier. Publishing only the targeting key is the trap: the obvious rule would
 match nobody, and a flag that silently resolves false is indistinguishable from one deliberately off.
+
+`GoAccountResolver.currentAccountEmail()` resolves the request account identity through the
+request's default DAL session. This lets the lookup share the connection already held by
+the request, including when the read-only pool uses the same datasource. A missing active account
+produces an empty identity. A database error in this read is subject to the request transaction
+rollback rules.
 
 **There is no local per-account mechanism, and that is a decision rather than a gap.** An earlier
 iteration of ETP-5267 added an `etendo.go.flags.<key>.emails` allowlist to
@@ -951,6 +967,69 @@ MCP):
 of an invoice whose check is already on, `hasManualTaxLines` and `aeatsiiFacturaIds` (the SII attachments of every record, for every
 invoice).
 
+### `currency-conversion-v2` (ETP-6365) — backend-only, per account, off by default
+
+Gates the **redesigned Currency Conversion window** (`conversion-rates`): the manual rates written
+through actions. Positive polarity: `true` = the redesign. Default and every failure = `false`, the
+window as it was before ETP-6365 (read-only). One evaluator, `CurrencyConversionV2Flag`, at request
+entry: `FeatureFlagContext.forAccount(GoAccountResolver.currentAccountEmail())`; write
+Datadog/ConfigCat rules on the lowercase `email` attribute. Locally
+`etendo.go.flags.currency-conversion-v2=true` / `ETGO_FLAG_CURRENCY_CONVERSION_V2=true` (Tomcat
+restart).
+
+**What it gates** (403 `feature_disabled`, `messageKeys = [ETGO_CurrencyConversionV2Disabled]`, on
+every channel — REST single, batch, MCP — because all of them reach the entity's customization,
+`ConversionRateHandler` (`@NeoExtension(spec = "conversion-rates", entity = "conversionRate")`); the
+list of gated requests is `ConversionRateFlagGate`):
+- the actions `createManualCurrency`, `createManualRate`, `updateManualRate` (each writes the rate
+  and its inverse) and their dry run `previewManualRate`;
+- `DELETE` of a rate (also the System-row delete answered by `refusalForReadOnlyTarget`) and any
+  generic `POST`/`PUT`/`PATCH`;
+- what the MCP is told: `actionContracts()` declares only the read actions while the flag is off,
+  so `etendo_schema(view:"actions")` and `etendo_discover` do not advertise the writes;
+- `SFWindowAccessMap`, which publishes `capabilities.currencyConversionV2`. The SPA route
+  `conversion-rates` renders the redesigned page when it is `true` and the generated read-only
+  window otherwise. The SPA never evaluates the flag and has no key for it.
+
+**Not gated:** the reads, `serverClock`, `currentRates`, `manualCurrencyOptions` and the
+`etgoRateStatus` column. **Known gap:** the entity's `DELETE` method comes from configuration
+(`ETGO_SF_ENTITY`), so `etendo_delete` still lists the spec while the flag is off; the call is
+refused with the 403 above.
+
+### `dynamic-tax-report` (ETP-6618) — backend-only, per account, off by default
+
+Gates the **Tax Report on the dynamic report engine**. Positive polarity: `true` = the dynamic
+view. Default and every failure = `false`, the Tax Report as it was before ETP-6618. One
+evaluator, `TaxReportFlag`, at request entry:
+`FeatureFlagContext.forAccount(GoAccountResolver.currentAccountEmail())`; write Datadog/ConfigCat
+rules on the lowercase `email` attribute. Locally `etendo.go.flags.dynamic-tax-report=true` /
+`ETGO_FLAG_DYNAMIC_TAX_REPORT=true` (Tomcat restart).
+
+**What it gates** (on every channel — REST and MCP reach the same `TaxReportHandler`):
+- the answer: on, `data.view` alone (groups per side, KPIs, Etendo document-type names; the
+  classic `data.purchase` / `data.sales` sections are not built) and the view parameters
+  `groupBy`, `taxIds`, `taxCategoryIds`, `search`, `sort`, `sortDirection` are honoured; `taxId`,
+  `showDetails`, `groupByBp` and `bpNameType` are ignored (always the Razón Social). Off, the view
+  parameters are ignored and the answer is byte-for-byte the pre-ETP-6618 one;
+- what the MCP is told: while the flag is on, `reportParameters()` declares the view parameters and
+  drops `taxId`, `showDetails`, `groupByBp` and `bpNameType`, so `generate_tax_report` advertises
+  the dynamic surface only then;
+- `SFWindowAccessMap`, which publishes `capabilities.dynamicTaxReport`. The SPA report viewer opens
+  the Tax Report on the dynamic layout when it is `true` and on the old viewer otherwise. The SPA
+  never evaluates the flag and has no key for it.
+
+**Not gated** (ships with ETP-6618 whatever the flag says): the `@NeoExtension` migration of
+`TaxReportHandler`, whose one visible effect is that the MCP resource attribute `reportHandler`
+changes from `taxReportHandler` to `TaxReportHandler` (as in ETP-5581); the `doc_base_type` /
+`doc_is_rectificative` columns of the query (unused while off); the `tax-category` selector and the
+`tax` / `tax-category` `ids` lookups of `ReportSelectorsServlet`.
+
+**Independent** of `dynamic-reports` and `dynamic-balance-reports` (SPA flags): toggling those
+changes no Tax Report behaviour, and this one changes no Finance report. Full answer shape:
+`docs/neo-headless.md` (*Tax Report dynamic view*). **Retire:** keep the view branch, delete
+`TaxReportFlag` and `FLAG_DYNAMIC_TAX_REPORT`, the `bpNameType` branch of `reportParameters()` and
+`capabilities.dynamicTaxReport` (after the SPA stops reading it).
+
 ### `mcp-routines` (ETP-6236) — backend-only, per account, off by default
 
 > Registry entry `mcp-routines` in `etendo_schema_forge` `flags-registry.json`. The only evaluator is
@@ -1127,6 +1206,74 @@ toggle points (`Psd2ImportSettingsFlag.isEnabled()` in the four handlers), delet
 (`BankStatementDeletion#prepareLegacy`, `MSG_STATEMENT_BANK_CONNECTED`,
 `FinancialAccountBankConnectionSupport#fetchProviderLogo`), the flag constant, this section and its
 table row, and the hosted setting. Keep the registry feature entry.
+
+### `unified-support-copilot` (ETP-6521, epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `unified-support-copilot` in this module's `flags-registry.json` (paths and
+> test specs); its header (description, owner, TTL) lives in `etendo_schema_forge`
+> `flags-registry.json`. The only evaluator is `SupportFeatureFlags`
+> (`GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT`).
+
+The Copilot (AI agent chat) is the one help and support window. Positive polarity: `true` = the
+unified window. Default and every failure = `false`: the legacy support chat, and the Copilot without
+support. **Evaluation scope: per account.** `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)` plus
+the `clientId` attribute (`SupportFeatureFlags.isEnabled`); write Datadog/ConfigCat rules on the
+lowercase `email` attribute. Locally `etendo.go.flags.unified-support-copilot=true` /
+`ETGO_FLAG_UNIFIED_SUPPORT_COPILOT=true` (Tomcat restart).
+
+**What it gates** (off ⇒ every answer exactly as before):
+- `capabilities.unifiedSupportCopilot`, published by `SFWindowAccessMap` (the SPA reads it on top of
+  `webmcp-agent-chat` and never evaluates it) and by `GET /sws/support/capabilities` (the AI BFF asks
+  it with the user's own credential before offering `consult_support`, handing a message to the
+  person or using its unified prompt; it never trusts the browser);
+- `SupportConversationsServlet` honours a Copilot chat id as the support case id (`conversationId`
+  on create) only when it is on, and a reopen resets the satisfaction rating only then;
+- the app context of support messages (the SPA's capture of screen, last actions and failed calls
+  with their `X-Request-Id`), validated by `SupportAppContext`;
+- seeded in ValerIA's session state with the two flags below: ValerIA's own diagnostics (server log,
+  GitHub known failures and roadmap, known errors).
+
+**TTL 2027-03-31 — placeholder, not a commitment.** Retire it when the rollout to every account is
+done: unwrap `SupportFeatureFlags.unifiedSupportCopilot`, the flag constant, this section and its
+table row, and the hosted setting. Keep the registry feature entry.
+
+### `copilot-native-support` (ETP-6521, epic ETP-3504) — backend-only, per account, off by default
+
+> Contribution entry `copilot-native-support` in this module's `flags-registry.json`. The only
+> evaluator is `SupportFeatureFlags.copilotNativeSupport`.
+
+The Copilot answers support itself (manual, escalation to a person through the core, diagnostics),
+without ValerIA. Positive polarity, default `false`. **Only meaningful with
+`unified-support-copilot` on:** `copilotNativeSupport` is unified AND native, so it reads off whenever
+the unified flag is off. Same per-account evaluation (email + `clientId`) and the same local property
+form (`etendo.go.flags.copilot-native-support` / `ETGO_FLAG_COPILOT_NATIVE_SUPPORT`).
+
+**What it gates:** `capabilities.copilotNativeSupport` of `GET /sws/support/capabilities` (the AI BFF
+reads both capabilities with the user's credential; the browser reads it from `SFWindowAccessMap`
+only to offer attaching files to the chat); `POST /sws/support/diagnostics` (roadmap, known
+failures, known-errors catalogue, server log of the failed requests; `404` when off, as if it did not
+exist); the escalation to a person with the files the user attached (`SupportJiraEscalation`,
+`SupportJiraAttachments`, kept in Etendo by `SupportAttachmentStore`). Off, the Copilot keeps
+consulting ValerIA through `consult_support`. TTL 2027-03-31, placeholder; retire it together with
+`unified-support-copilot`.
+
+### `support-ticket-on-escalation-only` and `support-direct-escalation` (ETP-6521, epic ETP-3504) — ValerIA's behaviour, per account, off by default
+
+> Contribution entries of the same names in this module's `flags-registry.json`. The only evaluator
+> is `SupportFeatureFlags` (`valeriaFlags`).
+
+ValerIA has no flag client. `SupportConversationsServlet` evaluates the flags when it creates the
+conversation (email + `clientId`, same lowercase `email` rules) and
+`SupportIntegrationClient.buildSessionState` seeds the result in the ADK session state (`flags`);
+ValerIA reads it with `feature_enabled`. A conversation created before the flags (no `flags` in its
+state) behaves as before.
+
+- `support-ticket-on-escalation-only`: ValerIA opens the Jira ticket only when a person is needed.
+  Off: she opens it on the first answered turn, as before.
+- `support-direct-escalation`: on a system failure she escalates directly. Off: she offers to
+  escalate, as before.
+
+Local properties: `etendo.go.flags.<key>=true`. TTL 2027-03-31, placeholder.
 
 ### `usage-aggregation-schedule` (ETP-5051) — backend-only, strictly off by default
 

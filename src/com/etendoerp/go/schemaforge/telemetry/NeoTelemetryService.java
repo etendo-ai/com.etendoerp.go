@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -38,6 +39,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.NeoWriteChannel;
 
 /**
  * Backend observability facade for NEO authoritative events and timings.
@@ -165,6 +167,18 @@ public class NeoTelemetryService {
   private static final String PROP_DIRECTION = "direction";
   private static final String PROP_INVOICE_COUNT = "invoice_count";
   private static final String PROP_IS_REGENERATION = "is_regeneration";
+  /** ETP-6247 — SEPA scheme of the downloaded file: CORE or B2B (collection), SCT (payment). */
+  private static final String PROP_SCHEME = "scheme";
+  /**
+   * ETP-6365 — the Currency Conversion KPI events ({@code CurrencyConversionKpiTelemetry}).
+   * {@code currency} is an ISO code (three upper-case letters or digits, {@link #CURRENCY_PATTERN});
+   * {@code invoice_type} and {@code currency_origin} are fixed vocabularies. Never an amount.
+   */
+  private static final String PROP_CURRENCY = "currency";
+  private static final String PROP_INVOICE_TYPE = "invoice_type";
+  private static final String PROP_CURRENCY_ORIGIN = "currency_origin";
+  /** What {@value #PROP_CURRENCY} may carry: an ISO 4217-shaped code, never free text. */
+  private static final Pattern CURRENCY_PATTERN = Pattern.compile("[A-Z0-9]{3}");
   /**
    * ETP-6247 — the coarse functional areas of the user's active role, a list (the SPA's
    * {@code role_groups}, ETP-6043). Only the values of {@link #ROLE_GROUP_VALUES} survive.
@@ -239,7 +253,11 @@ public class NeoTelemetryService {
       PROP_DIRECTION,
       PROP_INVOICE_COUNT,
       PROP_IS_REGENERATION,
+      PROP_SCHEME,
       PROP_ROLE_GROUPS,
+      PROP_CURRENCY,
+      PROP_INVOICE_TYPE,
+      PROP_CURRENCY_ORIGIN,
       PROP_ADJUSTED,
       PROP_THIRD_PARTY,
       PROP_ENTRY_DOC_TYPE,
@@ -257,6 +275,8 @@ public class NeoTelemetryService {
       PROP_LOCATION,
       "category",
       "channel",
+      // ETP-6557: the agent chat conversation an MCP call of the Etendo copilot belongs to.
+      "conversationKey",
       "count",
       PROP_CORRECT_COUNT,
       PROP_CRITICAL,
@@ -464,6 +484,8 @@ public class NeoTelemetryService {
     properties.put("operation", operationFor(context.getHttpMethod()));
     properties.put("status", statusFor(response, error));
     properties.put(PROP_DURATION_MS, durationMillis(startedAt, nanoClock.getAsLong()));
+    // ETP-6557: rest, mcp, rest_batch or mcp_batch — which caller family made the write.
+    properties.put("channel", NeoWriteChannel.current());
     if (response != null) {
       properties.put(PROP_HTTP_STATUS, response.getHttpStatus());
     }
@@ -513,6 +535,9 @@ public class NeoTelemetryService {
     vocabularies.put(PROP_PURPOSE, new HashSet<>(Arrays.asList("preview", "download")));
     vocabularies.put(PROP_REFERENCE, new HashSet<>(Arrays.asList("learnMore", "startFree")));
     vocabularies.put(PROP_LOCATION, new HashSet<>(Arrays.asList("header", "mobile", "rail")));
+    vocabularies.put(PROP_SCHEME, new HashSet<>(Arrays.asList("CORE", "B2B", "SCT")));
+    vocabularies.put(PROP_INVOICE_TYPE, new HashSet<>(Arrays.asList("sales", "purchase")));
+    vocabularies.put(PROP_CURRENCY_ORIGIN, new HashSet<>(Arrays.asList("manual", "auto")));
     // doc_type and origin predate these and other events may use them: left as plain strings.
     return Collections.unmodifiableMap(vocabularies);
   }
@@ -539,11 +564,8 @@ public class NeoTelemetryService {
     if (LIST_PROPERTY_VALUES.containsKey(key)) {
       return sanitizeList(value, LIST_PROPERTY_VALUES.get(key));
     }
-    if (PROP_DIRECTION.equals(key)) {
-      return DIRECTION_VALUES.contains(value) ? value : null;
-    }
-    if (VOCABULARY_PROPERTY_VALUES.containsKey(key)) {
-      return VOCABULARY_PROPERTY_VALUES.get(key).contains(value) ? value : null;
+    if (hasValueRule(key)) {
+      return sanitizeRestricted(key, value);
     }
     if (NUMERIC_PROPERTY_BOUNDS.containsKey(key)) {
       return isSafeNumber(key, value) ? value : null;
@@ -552,6 +574,27 @@ public class NeoTelemetryService {
       return value instanceof Boolean ? value : null;
     }
     return sanitizeScalar(key, value);
+  }
+
+  /** Whether {@code key} may only take a value of a fixed set or shape. */
+  private static boolean hasValueRule(String key) {
+    return PROP_DIRECTION.equals(key) || PROP_CURRENCY.equals(key)
+        || VOCABULARY_PROPERTY_VALUES.containsKey(key);
+  }
+
+  /**
+   * A key of {@link #hasValueRule}: its value when it is one the key allows — a direction, an
+   * ISO-shaped currency code (ETP-6365) or a word of the key's vocabulary — else {@code null}.
+   */
+  private static Object sanitizeRestricted(String key, Object value) {
+    if (PROP_DIRECTION.equals(key)) {
+      return DIRECTION_VALUES.contains(value) ? value : null;
+    }
+    if (PROP_CURRENCY.equals(key)) {
+      return value instanceof String && CURRENCY_PATTERN.matcher((String) value).matches()
+          ? value : null;
+    }
+    return VOCABULARY_PROPERTY_VALUES.get(key).contains(value) ? value : null;
   }
 
   /**

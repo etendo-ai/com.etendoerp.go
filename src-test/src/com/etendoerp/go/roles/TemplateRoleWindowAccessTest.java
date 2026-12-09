@@ -78,6 +78,8 @@ class TemplateRoleWindowAccessTest {
   private static final String WINDOW_MATCHED_PURCHASE_INVOICES = "107";
   private static final String WINDOW_PHYSICAL_INVENTORY = "168";
   private static final String WINDOW_SII_MONITOR = "FEF76C3E0F104F06A89AAD15A4A4A35C";
+  private static final String WINDOW_TBAI_SENT_INVOICES = "71F24BF89DE748B483BE87594747D6FB";
+  private static final String WINDOW_VERIFACTU_MONITOR = "F4675DAB02134762B66881DAE4672AD0";
   private static final String WINDOW_TAX_REPORT = "3E8FEA1EA7404D979306C9EE7FD2E7E8";
   private static final String WINDOW_SII_CONFIG = "C1D3A2A017AC4B82B9FEE6F4D2A0C55A";
   private static final String WINDOW_TBAI_CONFIG = "C327DE215AC945F69363905840118177";
@@ -110,10 +112,10 @@ class TemplateRoleWindowAccessTest {
   }
 
   @Test
-  void financeHasThirtyFiveGrantsIncludingTheResolvedManualJournals() {
+  void financeHasThirtySevenGrantsIncludingTheResolvedManualJournals() {
     List<WindowGrant> finance = TemplateRoleWindowAccess.byRoleId()
         .get(SystemRoleTemplates.FINANCE_ROLE_ID);
-    assertEquals(35, finance.size(),
+    assertEquals(37, finance.size(),
         "Finance's ETP-4878 column has 25 non-dash rows once the 12 windowless rows and the 2 "
             + "ETP-5116 over-grants (Categoría del producto, Inventario físico) are excluded, plus "
             + "window 107 (Receipt-Invoice Link, ETP-5075), 2 ETP-5116 proxy grants (SII "
@@ -121,7 +123,8 @@ class TemplateRoleWindowAccessTest {
             + "(SII/TBAI/Verifactu Configuration), 2 more ETP-5116 direct grants from a later "
             + "pass (Informes financieros, Escaneo inteligente), and 1 more from a still-later "
             + "pass (Informes de inventario), minus Escaneo inteligente again (ETP-5830), plus "
-            + "Invoice Inbox (ETP-6047), plus Remittance (ETP-6148)");
+            + "Invoice Inbox (ETP-6047), plus Remittance (ETP-6148), plus TBAI Facturas "
+            + "Enviadas and Monitor Verifactu (ETP-6479)");
 
     WindowGrant glJournalGrant = grantFor(finance, WINDOW_MANUAL_JOURNALS);
     assertNotNull(glJournalGrant,
@@ -400,8 +403,8 @@ class TemplateRoleWindowAccessTest {
     for (List<WindowGrant> grants : TemplateRoleWindowAccess.byRoleId().values()) {
       total += grants.size();
     }
-    assertEquals(75, total,
-        "12 (Sales) + 14 (Purchasing) + 35 (Finance) + 14 (Inventory) = 75 — from the original "
+    assertEquals(77, total,
+        "12 (Sales) + 14 (Purchasing) + 37 (Finance) + 14 (Inventory) = 77 — from the original "
             + "64: +2 for window 107 (Receipt-Invoice Link) added to Purchasing and Finance by "
             + "ETP-5075, then ETP-5116 removed 1 net grant (Sales -1 for dropping full(\"168\")) "
             + "and added 3 net to Finance (+2/-2 for the 144/168 over-grant removals and the 2 "
@@ -412,7 +415,34 @@ class TemplateRoleWindowAccessTest {
             + "added Informes de inventario to Purchasing/Finance/Inventory (+3), reaching 76, "
             + "then ETP-5830 removed Escaneo inteligente from all 4 roles (-4), reaching 72, then ETP-6047 "
             + "added Invoice Inbox to Purchasing and Finance (+2), reaching 74, then ETP-6148 added "
-            + "the Remittance window to Finance only (+1), reaching 75");
+            + "the Remittance window to Finance only (+1), reaching 75, then ETP-6479 added TBAI "
+            + "Facturas Enviadas and Monitor Verifactu to Finance only (+2), reaching 77");
+  }
+
+  /**
+   * ETP-6479 — "Monitor fiscal" reads the {@code tbai-facturas-enviadas} and
+   * {@code monitor-verifactu} specs besides SII Monitor, and NEO checks the window behind each
+   * spec, so a Finance-only user got 403 on every TicketBAI call while the SII calls passed. Both
+   * windows must be FULL for Financiero and absent for the other three templates.
+   */
+  @Test
+  void fiscalMonitorTbaiAndVerifactuWindowsAreFullForFinanceOnly() {
+    Map<String, List<WindowGrant>> byRoleId = TemplateRoleWindowAccess.byRoleId();
+    List<WindowGrant> finance = byRoleId.get(SystemRoleTemplates.FINANCE_ROLE_ID);
+    for (String windowId : List.of(WINDOW_SII_MONITOR, WINDOW_TBAI_SENT_INVOICES,
+        WINDOW_VERIFACTU_MONITOR)) {
+      WindowGrant grant = grantFor(finance, windowId);
+      assertTrue(grant != null && !grant.isReadOnly(),
+          "ETP-6479: Financiero needs FULL access to " + windowId
+              + " — one of the three windows gating \"Monitor fiscal\"");
+    }
+    for (String roleId : List.of(SystemRoleTemplates.SALES_ROLE_ID,
+        SystemRoleTemplates.PURCHASING_ROLE_ID, SystemRoleTemplates.INVENTORY_ROLE_ID)) {
+      assertNull(grantFor(byRoleId.get(roleId), WINDOW_TBAI_SENT_INVOICES),
+          "ETP-6479: only Financiero may see TBAI Facturas Enviadas, not " + roleId);
+      assertNull(grantFor(byRoleId.get(roleId), WINDOW_VERIFACTU_MONITOR),
+          "ETP-6479: only Financiero may see Monitor Verifactu, not " + roleId);
+    }
   }
 
   /**
@@ -534,18 +564,19 @@ class TemplateRoleWindowAccessTest {
    * still-later ETP-5116 pass added 1 more brand-new distinct window (Informes de inventario,
    * shared by Purchasing/Finance/Inventory but counted once) = 42. ETP-5830 removed Escaneo
    * inteligente from every role again = 41. ETP-6047 added the Invoice Inbox window (Purchasing and
-   * Finance, counted once) = 42.</p>
+   * Finance, counted once) = 42. ETP-6148 added Remittance = 43. ETP-6479 added TBAI Facturas
+   * Enviadas and Monitor Verifactu (Finance only) = 45.</p>
    */
   @Test
-  void fortyTwoDistinctWindowIdsAreCoveredAcrossAllFourRoles() {
+  void fortyFiveDistinctWindowIdsAreCoveredAcrossAllFourRoles() {
     Set<String> distinctWindowIds = new TreeSet<>();
     for (List<WindowGrant> grants : TemplateRoleWindowAccess.byRoleId().values()) {
       for (WindowGrant grant : grants) {
         distinctWindowIds.add(grant.getWindowId());
       }
     }
-    assertEquals(43, distinctWindowIds.size(),
-        "The matrix's 75 grants must resolve to exactly 43 distinct AD_Window_IDs once shared "
+    assertEquals(45, distinctWindowIds.size(),
+        "The matrix's 77 grants must resolve to exactly 45 distinct AD_Window_IDs once shared "
             + "windows (e.g. Contactos, Producto, Tarifa) are counted once — "
             + "34 from ETP-4878/ETP-5075 (window 107 added to both Purchasing and Finance), plus "
             + "2 ETP-5116 proxy windows (SII Monitor, Tax Report) and 3 more ETP-5116 direct "
@@ -555,7 +586,8 @@ class TemplateRoleWindowAccessTest {
             + "window from a still-later pass (Informes de inventario — Purchasing/Finance/"
             + "Inventory, counted once), minus Escaneo inteligente removed again by ETP-5830, plus 1 brand-new ETP-6047 "
             + "window (Invoice Inbox — Purchasing/Finance, counted once), plus 1 brand-new ETP-6148 "
-            + "window (Remittance — Finance only)");
+            + "window (Remittance — Finance only), plus 2 brand-new ETP-6479 windows (TBAI "
+            + "Facturas Enviadas, Monitor Verifactu — Finance only)");
   }
 
   /**

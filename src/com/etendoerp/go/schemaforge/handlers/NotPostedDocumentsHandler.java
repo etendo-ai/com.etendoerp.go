@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import javax.inject.Inject;
@@ -45,6 +46,7 @@ import com.etendoerp.bulk.posting.datasource.NoPostedDocumentDS;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.AccountingDocumentTypeSupport;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
@@ -86,6 +88,9 @@ public class NotPostedDocumentsHandler implements NeoHandler {
    * process without re-confirming that same FK chain (ETP-4510, follow-up to BUG-3).
    */
   static final String NOT_POSTED_DOCUMENTS_PROCESS_ID = "D6AB95CE52D34E1599590526115E26C6";
+
+  /** Catalog key of the window's name for the MCP ({@code windowName}), as the SPA names it. */
+  static final String WINDOW_NAME = "ETGO_NotPostedDocsWindowName";
 
   /** AD_Reference ID for the Document type selector (ETBLKP_Documents). */
   static final String DOCUMENT_TYPE_REF_ID = "DE94535164E741AB9B1A560EF3F72854";
@@ -304,6 +309,17 @@ public class NotPostedDocumentsHandler implements NeoHandler {
   @Override
   public boolean servesActions() {
     return true;
+  }
+
+  /**
+   * The window's name for the MCP ({@code windowName}), in the request language: this page has no
+   * {@code AD_Window} to take it from (ETP-6421).
+   *
+   * @return "Documentos no contabilizados" / "Not Posted Documents"
+   */
+  @Override
+  public Optional<String> windowDisplayName() {
+    return Optional.of(NeoMessageText.text(WINDOW_NAME));
   }
 
   /**

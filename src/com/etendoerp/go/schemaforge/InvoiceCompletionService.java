@@ -139,6 +139,8 @@ final class InvoiceCompletionService {
       ConnectionProvider conn = new DalConnectionProvider(false);
       // ETP-6414: no InvoiceTax made stale by the caller's last flush may reach the process.
       releaseStaleSessionState();
+      // ETP-6365 KPI: the status before, read after the flush so a just-created invoice is seen.
+      String statusBefore = CurrencyConversionKpiTelemetry.statusBeforeCompletion(invoiceId);
       // ETP-4783: In Go, the Classic ETVFAC_C_INVOICE_SET_VERIFACTU callout is never triggered.
       // Copy DocType Verifactu fields to the invoice before completing so GenerateRFAfterProcessingHook
       // finds em_etvfac_inv_type / em_etvfac_verifac_desc populated (only for AR invoices; AP skipped
@@ -167,7 +169,11 @@ final class InvoiceCompletionService {
         return NeoResponse.error(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
             "Completion process configuration missing");
       }
-      return NeoProcessService.translateClassicResult(result, process);
+      NeoResponse translated = NeoProcessService.translateClassicResult(result, process);
+      // ETP-6365 KPI: the single emission point of backend_foreign_currency_invoice_completed —
+      // every NEO completion (header documentAction and create-and-complete flows) runs here once.
+      CurrencyConversionKpiTelemetry.invoiceCompleted(invoiceId, statusBefore, translated);
+      return translated;
     } catch (NeoQuotaCreateCheck.Refused refused) {
       throw refused;
     } catch (Exception e) {

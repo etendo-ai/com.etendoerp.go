@@ -63,6 +63,16 @@ import java.util.Map;
  * import module classes; {@code TAX_MODELS_PROXY_WINDOW_ID} is the shared constant every gate
  * reads (ETP-5540).</p>
  *
+ * <p><b>ETP-6479 — "Monitor fiscal" is gated by three windows, not one.</b> SII Monitor stays the
+ * stand-in that opens the page (and the one {@code RoleAccessMatrix} reads for the Roles
+ * overview), but the page also reads the {@code tbai-facturas-enviadas} spec (TBAI Facturas
+ * Enviadas, {@code 71F24BF89DE748B483BE87594747D6FB}, module {@code com.smf.ticketbai}) for its
+ * TicketBAI tab and the {@code monitor-verifactu} spec (Monitor Verifactu, {@code
+ * F4675DAB02134762B66881DAE4672AD0}, module {@code com.etendoerp.verifactu}) for its VERI*FACTU
+ * tab, and NEO checks the window behind each spec. With only SII Monitor granted, a Finance-only
+ * user got 403 on every TicketBAI call. Both windows are granted FULL to Finance only, as real
+ * grants (not proxies): they are the windows those tabs read.</p>
+ *
  * <p><b>"Configuración fiscal" was also in that windowless-gap list, and ETP-5116 resolved it for
  * Finance too — but as a direct grant of 3 real sibling windows, not a single proxy.</b> Confirmed
  * by the user as a product decision: the label has no spec/menu of its own, but maps to 3 windows
@@ -260,7 +270,7 @@ public final class TemplateRoleWindowAccess {
   }
 
   /**
-   * Finance ("Financiero") column of the ETP-4878 matrix — 35 grants: 25 from the original ticket
+   * Finance ("Financiero") column of the ETP-4878 matrix — 37 grants: 25 from the original ticket
    * matrix (27 minus the two ETP-5116 over-grants removed below — Categoría del producto /
    * Product Category and Inventario físico / Physical Inventory, neither of which Financiero
    * should have access to), plus {@code 107} (Receipt-Invoice Link, ETP-5075 — see {@link
@@ -279,7 +289,10 @@ public final class TemplateRoleWindowAccess {
    * ({@code 81AC659E93504927B459E0CAE80CE923}, shared with Compras), granted FULL because the
    * inbox upload is a {@code POST} gated by {@code NeoAccessHelper#hasWindowAccess}, and 1 more
    * from ETP-6148: the Classic "Remittance" window ({@code FF8080812E71F7C7012E71FD0499001B},
-   * {@link #REMITTANCE_WINDOW_ID}, Financiero-only, FULL).
+   * {@link #REMITTANCE_WINDOW_ID}, Financiero-only, FULL), and 2 more from ETP-6479: TBAI
+   * Facturas Enviadas ({@code 71F24BF89DE748B483BE87594747D6FB}) and Monitor Verifactu ({@code
+   * F4675DAB02134762B66881DAE4672AD0}), Financiero-only, FULL — with SII Monitor, the three windows
+   * that gate the "Monitor fiscal" page (see the class javadoc).
    */
   private static List<WindowGrant> financeGrants() {
     return list(
@@ -310,6 +323,8 @@ public final class TemplateRoleWindowAccess {
         full("192"),                                          // Categoría de contacto — Business Partner Category
         full("6FEBA130CDE24CC09041FFA6117ADFA9"),             // Registro descarga tipos de cambio — Conversion Rate Downloader Log
         full("FEF76C3E0F104F06A89AAD15A4A4A35C"),              // SII Monitor — proxies "Monitor Fiscal" (ETP-5116)
+        full("71F24BF89DE748B483BE87594747D6FB"),              // TBAI Facturas Enviadas — "Monitor Fiscal" TicketBAI tab (ETP-6479)
+        full("F4675DAB02134762B66881DAE4672AD0"),              // Monitor Verifactu — "Monitor Fiscal" VERI*FACTU tab (ETP-6479)
         full("3E8FEA1EA7404D979306C9EE7FD2E7E8"),              // Tax Report — proxies "Modelos Fiscales" (ETP-5116)
         full("C1D3A2A017AC4B82B9FEE6F4D2A0C55A"),              // SII Configuration — "Configuración fiscal" (ETP-5116)
         full("C327DE215AC945F69363905840118177"),              // TBAI Configuration — "Configuración fiscal" (ETP-5116)

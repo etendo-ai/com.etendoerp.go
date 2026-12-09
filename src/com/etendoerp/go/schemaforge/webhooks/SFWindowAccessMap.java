@@ -39,8 +39,11 @@ import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
 import com.etendoerp.go.schemaforge.InvoiceInboxFlag;
 import com.etendoerp.go.schemaforge.ProductMovementsPolicy;
+import com.etendoerp.go.schemaforge.CurrencyConversionV2Flag;
 import com.etendoerp.go.schemaforge.SepaRemittancesFlag;
 import com.etendoerp.go.schemaforge.SiiImportDuaFlag;
+import com.etendoerp.go.schemaforge.TaxReportFlag;
+import com.etendoerp.go.support.SupportFeatureFlags;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
@@ -132,6 +135,18 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * import-taxes cards) and the Confirm of an import invoice without lines read this capability and
  * never evaluate the flag.</p>
  *
+ * <p>{@code capabilities.currencyConversionV2} (ETP-6365) mirrors the backend-only
+ * {@code currency-conversion-v2} flag. Same shape as {@code siiImportDua}: per account, outside the
+ * admin branch. {@link CurrencyConversionV2Flag} stays the one evaluator of the key; the
+ * {@code conversion-rates} route of the SPA reads this capability to choose between the redesigned
+ * Currency Conversion page and the read-only generated window, and never evaluates the flag.</p>
+ *
+ * <p>{@code capabilities.dynamicTaxReport} (ETP-6618) mirrors the backend-only
+ * {@code dynamic-tax-report} flag. Same shape as {@code currencyConversionV2}: per account, outside
+ * the admin branch. {@link TaxReportFlag} stays the one evaluator of the key; the report viewer
+ * reads this capability to open the Tax Report on the dynamic engine or on the old viewer, and
+ * never evaluates the flag.</p>
+ *
  * GET /webhooks/SFWindowAccessMap
  */
 public class SFWindowAccessMap extends BaseWebhookService {
@@ -193,6 +208,20 @@ public class SFWindowAccessMap extends BaseWebhookService {
    */
   private static final String SII_IMPORT_DUA = "siiImportDua";
 
+  /**
+   * JSON key used for the {@code currency-conversion-v2} backend-only flag's capability signal
+   * (ETP-6365). Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #SII_IMPORT_DUA}.
+   */
+  private static final String CURRENCY_CONVERSION_V2 = "currencyConversionV2";
+
+  /**
+   * JSON key used for the {@code dynamic-tax-report} backend-only flag's capability signal
+   * (ETP-6618). Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #CURRENCY_CONVERSION_V2}.
+   */
+  private static final String DYNAMIC_TAX_REPORT = "dynamicTaxReport";
+
   /** Access-tier value for a role with full (read+write) access to a window. */
   private static final String FULL = "full";
 
@@ -228,9 +257,14 @@ public class SFWindowAccessMap extends BaseWebhookService {
     // before that switch, and threaded through to buildAccessMap.
     String currentAccountEmail = GoAccountResolver.currentAccountEmail();
 
+    // Epic ETP-3504 — the support flags also target by tenant, like the support servlet's: the client of
+    // this request, captured before admin mode like the user and the account above. Null when unknown.
+    String currentClientId = currentContext != null && currentContext.getCurrentClient() != null
+        ? currentContext.getCurrentClient().getId() : null;
+
     OBContext.setAdminMode();
     try {
-      JSONObject result = buildAccessMap(currentRole, currentUserId, currentAccountEmail);
+      JSONObject result = buildAccessMap(currentRole, currentUserId, currentAccountEmail, currentClientId);
       responseVars.put("result", result.toString());
     } catch (Exception e) {
       log.error("Error in SFWindowAccessMap", e);
@@ -267,8 +301,9 @@ public class SFWindowAccessMap extends BaseWebhookService {
    *     used only for the {@code structuredAddressForSepa} capability's targeting key; {@code
    *     null} when no account resolves, which {@link FeatureFlagContext#forAccount(String)}
    *     turns into an untargeted evaluation, never into "allow"
+   * @param clientId the tenant of this request, for the support flags' per-client targeting; may be {@code null}
    */
-  private JSONObject buildAccessMap(Role role, String userId, String accountEmail)
+  private JSONObject buildAccessMap(Role role, String userId, String accountEmail, String clientId)
       throws JSONException {
     JSONObject windowAccess = new JSONObject();
     JSONObject capabilities = new JSONObject();
@@ -304,11 +339,26 @@ public class SFWindowAccessMap extends BaseWebhookService {
     // ETP-6049 — same account, same reasoning; InvoiceInboxFlag never throws (false on any error).
     capabilities.put(INVOICE_INBOX, InvoiceInboxFlag.isEnabledFor(accountEmail));
 
+    // Epic ETP-3504 (11-26) — unified help and support: per account, the browser never evaluates it.
+    capabilities.put(SupportFeatureFlags.CAPABILITY_UNIFIED_SUPPORT_COPILOT,
+        SupportFeatureFlags.unifiedSupportCopilot(accountEmail, clientId));
+
+    // Epic ETP-3504 (11-30, F4) — native support: the browser only needs it to let the user attach files to
+    // the chat (the AI BFF and the core read the flag themselves). Same account, same reasoning.
+    capabilities.put(SupportFeatureFlags.CAPABILITY_COPILOT_NATIVE_SUPPORT,
+        SupportFeatureFlags.copilotNativeSupport(accountEmail, clientId));
+
     // ETP-6148 — same account, same reasoning; SepaRemittancesFlag never throws (false on any error).
     capabilities.put(SEPA_REMITTANCES, SepaRemittancesFlag.isEnabledFor(accountEmail));
 
     // ETP-6284 — same account, same reasoning; SiiImportDuaFlag never throws (false on any error).
     capabilities.put(SII_IMPORT_DUA, SiiImportDuaFlag.isEnabledFor(accountEmail));
+
+    // ETP-6365 — same account, same reasoning; never throws (false on any error).
+    capabilities.put(CURRENCY_CONVERSION_V2, CurrencyConversionV2Flag.isEnabledFor(accountEmail));
+
+    // ETP-6618 — same account, same reasoning; TaxReportFlag never throws (false on any error).
+    capabilities.put(DYNAMIC_TAX_REPORT, TaxReportFlag.isEnabledFor(accountEmail));
 
     JSONObject result = new JSONObject();
     result.put(WINDOW_ACCESS, windowAccess);

@@ -51,6 +51,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.Utility;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.model.financialmgmt.payment.PaymentTerm;
 import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
@@ -88,6 +89,7 @@ final class InvoiceInboxConfirmWork {
   private static final String OP_INVOICE = "inv";
   private static final String OP_PRODUCT = "p";
   private static final String OP_LINE = "ln";
+  static final String OP_TERM = "term";
   private static final String K_BUSINESS_PARTNER = "businessPartner";
   private static final String K_ERROR = "error";
   private static final String K_MESSAGE = "message";
@@ -145,6 +147,7 @@ final class InvoiceInboxConfirmWork {
   private final IncomingDocument row;
   private final String rowId;
   private final JSONObject header;
+  private PaymentTerm paymentTerm;
   private final JSONObject vendor;
   private final JSONArray lines;
   private final OcrLookups lookups;
@@ -181,6 +184,7 @@ final class InvoiceInboxConfirmWork {
     OBContext.setAdminMode(true);
     NeoBatchScope previous = NeoBatchScope.open(false, false);
     try {
+      work.paymentTerm = InvoiceInboxPaymentTerms.resolveForConfirmation(work.header, row);
       work.createMasterData();
       String invoiceId = work.createInvoice();
       boolean adjusted = Boolean.TRUE.equals(row.isAdjusted());
@@ -223,6 +227,9 @@ final class InvoiceInboxConfirmWork {
     if (createdVendor) {
       vendorId = created.get(OP_VENDOR);
       locationId = created.get(OP_ADDRESS);
+      BusinessPartner supplier = OBDal.getInstance().get(BusinessPartner.class, vendorId);
+      supplier.setPOPaymentTerms(paymentTerm);
+      OBDal.getInstance().save(supplier);
     }
     for (int i = 0; i < lines.length(); i++) {
       String id = created.get(OP_PRODUCT + i);
@@ -317,7 +324,7 @@ final class InvoiceInboxConfirmWork {
 
   private JSONObject headerBody() throws JSONException {
     JSONObject body = new JSONObject().put(K_BUSINESS_PARTNER, vendorId)
-        .put("partnerAddress", locationId);
+        .put("partnerAddress", locationId).put("paymentTerms", paymentTerm.getId());
     String documentNo = header.optString(K_DOCUMENT_NO, "").trim();
     if (!documentNo.isEmpty()) {
       body.put("orderReference", documentNo);
@@ -359,6 +366,17 @@ final class InvoiceInboxConfirmWork {
     OBDal.getInstance().flush();
     Invoice invoice = OBDal.getInstance().get(Invoice.class, invoiceId);
     OBDal.getInstance().getSession().refresh(invoice);
+    invoice.setPaymentTerms(paymentTerm);
+    String paymentNote = InvoiceInboxPaymentTerms.mixedScheduleNote(header);
+    if (!paymentNote.isEmpty()) {
+      String prior = StringUtils.defaultString(invoice.getDescription());
+      String note = StringUtils.abbreviate(paymentNote, 255);
+      int available = 254 - note.length();
+      String head = prior.isBlank() || available < 4 ? ""
+          : StringUtils.abbreviate(prior, available) + "\n";
+      invoice.setDescription(head + note);
+    }
+    OBDal.getInstance().save(invoice);
     InvoiceInboxConfirmVerify.verify(invoice, header, lines);
     InvoiceInboxConfirmAttachment.attach(rowId, invoiceId);
     link(invoice);
@@ -388,8 +406,19 @@ final class InvoiceInboxConfirmWork {
    * still being processed or edited. {@code TOTAL_MISMATCH} is left as it was (it records that the
    * document diverged, and nothing reads it for a confirmed row).
    */
-  private void link(Invoice invoice) {
+  private void link(Invoice invoice) throws JSONException {
     row.setInvoice(invoice);
+    JSONObject stored = new JSONObject(row.getCurrentData());
+    JSONObject storedHeader = stored.getJSONObject(K_HEADER);
+    for (String field : new String[] { InvoiceInboxPaymentTerms.PAYMENT_TERMS,
+        InvoiceInboxPaymentTerms.PROPOSED, InvoiceInboxPaymentTerms.DUE,
+        InvoiceInboxPaymentTerms.PRINTED_DUE, InvoiceInboxPaymentTerms.MIXED,
+        InvoiceInboxPaymentTerms.PRINTED_TERMS, InvoiceInboxPaymentTerms.ORIGINAL,
+        InvoiceInboxPaymentTerms.NOTICE, InvoiceInboxPaymentTerms.REQUESTED_DUE,
+        InvoiceInboxPaymentTerms.SHIFTED }) {
+      storedHeader.put(field, header.opt(field));
+    }
+    row.setCurrentData(stored.toString());
     if (invoice.getGrandTotalAmount() != null) {
       row.setGrandTotalAmount(invoice.getGrandTotalAmount());
     }
@@ -402,7 +431,7 @@ final class InvoiceInboxConfirmWork {
 
   // ── The pipeline ────────────────────────────────────────────────────────────────────────────
 
-  private static JSONObject op(String id, String spec, String entity, String parentRef,
+  static JSONObject op(String id, String spec, String entity, String parentRef,
       JSONObject body) throws JSONException {
     JSONObject op = new JSONObject().put("id", id).put("spec", spec).put("entity", entity)
         .put("body", body);
@@ -413,7 +442,7 @@ final class InvoiceInboxConfirmWork {
   }
 
   /** Runs the operations in the caller's transaction; the ids they created by operation id. */
-  private static Map<String, String> runOps(JSONArray ops) throws JSONException {
+  static Map<String, String> runOps(JSONArray ops) throws JSONException {
     JSONObject result = BatchService.forBatchOnly().executeInCallerTransaction(ops);
     if (result.has(KEY_FAILED_AT)) {
       Map<String, Object> step = stepParams(result, ops);
@@ -446,6 +475,8 @@ final class InvoiceInboxConfirmWork {
       step.put(InvoiceInboxFailureDetail.P_STEP, InvoiceInboxFailureDetail.STEP_VENDOR);
     } else if (OP_ADDRESS.equals(id)) {
       step.put(InvoiceInboxFailureDetail.P_STEP, InvoiceInboxFailureDetail.STEP_VENDOR_ADDRESS);
+    } else if (OP_TERM.equals(id)) {
+      step.put(InvoiceInboxFailureDetail.P_STEP, InvoiceInboxFailureDetail.STEP_PAYMENT_TERM);
     } else if (OP_INVOICE.equals(id)) {
       step.put(InvoiceInboxFailureDetail.P_STEP, InvoiceInboxFailureDetail.STEP_HEADER);
     } else if (id.startsWith(OP_LINE) && id.length() > OP_LINE.length()) {

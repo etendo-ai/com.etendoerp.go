@@ -47,6 +47,9 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry;
+import com.etendoerp.go.usageevents.UsageEvent;
+import com.etendoerp.go.usageevents.UsageEventRecorder;
+import com.etendoerp.go.usageevents.UsageEventTypes;
 
 /**
  * Asynchronous batch jobs (ETP-5677): submit a batch, get a {@code jobId} straight away, poll its
@@ -113,6 +116,7 @@ public final class BatchJobService {
   private static final String KEY_COMMITTED = BatchService.FIELD_COMMITTED;
   private static final String KEY_JOB_ID = "jobId";
   private static final String KEY_STATE = "state";
+  private static final String KEY_TOTAL_ROWS = "totalRows";
   private static final String KEY_ERROR = "error";
   private static final String KEY_STATUS = "status";
   private static final String KEY_MESSAGE = "message";
@@ -305,7 +309,7 @@ public final class BatchJobService {
     store.insert(job);
     held.add(job.id);
     try {
-      executor.execute(() -> execute(job.id, owner, ops, rows, runner));
+      executor.execute(() -> execute(job, owner, ops, rows, runner));
     } catch (RejectedExecutionException e) {
       // No node holds it: drop the row now instead of leaving a QUEUED job that would only turn
       // INTERRUPTED after the stale window.
@@ -318,7 +322,7 @@ public final class BatchJobService {
     JSONObject accepted = new JSONObject();
     accepted.put(KEY_JOB_ID, job.id);
     accepted.put(KEY_STATE, BatchJobState.QUEUED.name());
-    accepted.put("totalRows", job.totalRows);
+    accepted.put(KEY_TOTAL_ROWS, job.totalRows);
     accepted.put("totalOps", job.totalOps);
     return accepted;
   }
@@ -444,7 +448,10 @@ public final class BatchJobService {
     }
     store.requestCancel(jobId);
     // A job nobody has started cancels at once; a running one stops before its next row.
-    store.transition(jobId, BatchJobState.CANCELLED, List.of(BatchJobState.QUEUED), null);
+    if (store.transition(jobId, BatchJobState.CANCELLED, List.of(BatchJobState.QUEUED), null)) {
+      // ETP-6557: a job cancelled before it started ends here, with nothing processed.
+      recordFinished(job, BatchJobState.CANCELLED, job.processedRows, 0);
+    }
     return render(load(owner, jobId));
   }
 
@@ -460,10 +467,15 @@ public final class BatchJobService {
 
   private void housekeeping(boolean purge) {
     try {
-      int swept = store.sweepStale(STALE_SECONDS);
-      if (swept > 0) {
+      List<BatchJobStore.JobRecord> swept = store.sweepStale(STALE_SECONDS);
+      if (!swept.isEmpty()) {
         log.warn("[BATCH-JOB] {} job(s) interrupted: their node stopped refreshing the heartbeat",
-            swept);
+            swept.size());
+      }
+      // ETP-6557: INTERRUPTED is a final state too; the rows flushed before the node died count.
+      for (BatchJobStore.JobRecord job : swept) {
+        recordFinished(job, BatchJobState.INTERRUPTED, job.processedRows,
+            countCommitted(parseRows(job.result)));
       }
       if (purge) {
         store.purgeFinished(RETENTION_HOURS);
@@ -511,9 +523,11 @@ public final class BatchJobService {
     return Set.copyOf(held);
   }
 
-  void execute(String jobId, Owner owner, JSONArray ops, List<List<Integer>> rows,
+  void execute(BatchJobStore.JobRecord job, Owner owner, JSONArray ops, List<List<Integer>> rows,
       RowRunner runner) {
+    String jobId = job.id;
     boolean bound = false;
+    JSONArray results = new JSONArray();
     try {
       if (!store.claim(jobId)) {
         return;
@@ -522,7 +536,6 @@ public final class BatchJobService {
       // idempotent, so the cleanup must run either way.
       bound = true;
       binder.bind(owner);
-      JSONArray results = new JSONArray();
       BatchJobState outcome = null;
       for (int r = 0; r < rows.size(); r++) {
         BatchJobStore.Control control = store.readControl(jobId);
@@ -541,10 +554,12 @@ public final class BatchJobService {
           return;
         }
       }
-      finish(jobId, outcome != null ? outcome : verdict(results, rows.size()), results);
+      finish(job, outcome != null ? outcome : verdict(results, rows.size()), results);
     } catch (RuntimeException | JSONException e) {
       log.error("[BATCH-JOB] job {} failed", jobId, e);
-      store.transition(jobId, BatchJobState.FAILED, List.of(BatchJobState.RUNNING), null);
+      if (store.transition(jobId, BatchJobState.FAILED, List.of(BatchJobState.RUNNING), null)) {
+        recordFinished(job, BatchJobState.FAILED, results.length(), countCommitted(results));
+      }
     } finally {
       held.remove(jobId);
       if (bound) {
@@ -555,12 +570,52 @@ public final class BatchJobService {
     }
   }
 
-  private void finish(String jobId, BatchJobState state, JSONArray results) {
-    boolean applied = store.transition(jobId, state, List.of(BatchJobState.RUNNING),
+  private void finish(BatchJobStore.JobRecord job, BatchJobState state, JSONArray results) {
+    boolean applied = store.transition(job.id, state, List.of(BatchJobState.RUNNING),
         results.toString());
     if (!applied) {
-      log.warn("[BATCH-JOB] job {} could not move to {}: it was changed meanwhile", jobId, state);
+      log.warn("[BATCH-JOB] job {} could not move to {}: it was changed meanwhile", job.id, state);
+      return;
     }
+    recordFinished(job, state, results.length(), countCommitted(results));
+  }
+
+  /**
+   * ETP-6557 — records the {@value UsageEventTypes#BATCH_JOB_FINISHED} usage event of a job that
+   * just reached a final state; the job row itself is purged after {@value #RETENTION_HOURS} h.
+   * Every final transition calls it once, only when its conditional update applied. Never throws.
+   *
+   * @param job           the job (owner and channel are read from it, never from the thread: the
+   *                      sweep runs on whatever request reads a status)
+   * @param state         the final state
+   * @param processedRows rows the job ran
+   * @param committedRows rows that committed
+   */
+  static void recordFinished(BatchJobStore.JobRecord job, BatchJobState state, int processedRows,
+      int committedRows) {
+    try {
+      UsageEventRecorder.submit(finishedEvent(job, state, processedRows, committedRows));
+    } catch (RuntimeException e) {
+      log.debug("[BATCH-JOB] could not record the finished job usage event", e);
+    }
+  }
+
+  /** The {@value UsageEventTypes#BATCH_JOB_FINISHED} event of a job, see {@link #recordFinished}. */
+  static UsageEvent finishedEvent(BatchJobStore.JobRecord job, BatchJobState state,
+      int processedRows, int committedRows) {
+    return UsageEvent.builder()
+        .clientId(job.clientId)
+        .orgId(job.orgId)
+        .userId(job.userId)
+        .roleId(job.roleId)
+        .eventType(UsageEventTypes.BATCH_JOB_FINISHED)
+        .source(job.channel)
+        .outcome(state.name().toLowerCase(java.util.Locale.ROOT))
+        .property(KEY_TOTAL_ROWS, job.totalRows)
+        .property("processedRows", processedRows)
+        .property("committedRows", committedRows)
+        .property("failedRows", Math.max(0, processedRows - committedRows))
+        .build();
   }
 
   private static BatchJobState verdict(JSONArray results, int totalRows) {
@@ -671,7 +726,7 @@ public final class BatchJobService {
     out.put(KEY_STATE, job.state.name());
     out.put("done", job.state.isTerminal());
     out.put("channel", job.channel);
-    out.put("totalRows", job.totalRows);
+    out.put(KEY_TOTAL_ROWS, job.totalRows);
     out.put("totalOps", job.totalOps);
     out.put("processedRows", rows.length());
     out.put("committedRows", committed);

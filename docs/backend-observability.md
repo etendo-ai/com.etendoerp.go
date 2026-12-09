@@ -41,6 +41,8 @@ Current constants:
 - `backend_bank_bounce_pair_restored` (ETP-5581)
 - `backend_bank_bounce_suggestions_applied` (ETP-5581)
 - `backend_remittance_file_generated` (ETP-6247)
+- `backend_manual_currency_created` (ETP-6365)
+- `backend_foreign_currency_invoice_completed` (ETP-6365)
 - `backend_portal_document_sent` (ETP-6209)
 - `backend_portal_document_downloaded` (ETP-6209)
 - `backend_quotation_decided` (ETP-6209)
@@ -133,7 +135,67 @@ must still name the `ETGO_Account` lookup table's test-account flag in Mixpanel.
 
 `backend_write_operation_completed` is emitted by NEO CRUD for write methods
 only: `POST`, `PUT`, `PATCH`, and `DELETE`. `GET` requests are not emitted to
-avoid high-volume read telemetry.
+avoid high-volume read telemetry. Since ETP-6557 it carries `channel` (`rest`, `mcp`, `rest_batch`,
+`mcp_batch`, from `NeoWriteChannel`). The authoritative per-write record, every channel included,
+is the `neo.write.completed` usage event (`neo-headless.md` 4.15).
+
+## Feature context and request correlation (ETP-5646)
+
+`NeoRequestContextFilter` (`@WebFilter /*`) correlates a first-party NEO request with the SPA's RUM
+view. The SPA sends `X-Etendo-Feature` (a key such as `window.sales-order`, validated by
+`NeoFeatureContext`: four kinds, lower-case, at most 80 characters) and optionally `X-Request-Id`
+and the W3C `traceparent`.
+
+- The header is **attribution only**. It is honoured when the request has no `Origin` (same
+  origin / direct navigation) or an `Origin` allowlisted by `CorsUtils`; otherwise it is ignored. A
+  malformed value is dropped, never repaired.
+- User and tenant come from the authenticated session only: `EnvironmentRequestAuthenticator.bind`
+  calls `NeoRequestLogContext.bindIdentity(AD_User_ID, AD_Client_ID)`. A request header can never
+  set them.
+- Per-request log4j2 context keys (`request_id`, `feature_key`, `operation`, `ad_user_id`,
+  `ad_client_id`, `frontend_trace_id`) are removed in the filter's `finally`, also on an error status
+  or an exception. Work handed to another thread uses `NeoRequestLogContext.wrap(Runnable)`.
+- One JSON line per request with a feature, logger `com.etendoerp.go.telemetry.NeoRequest`:
+  `event=neo_request`, `outcome` (`success` < 400, `rejected` 4xx, `error` 5xx, `rollback` when an
+  exception left the chain), `operation` (`read`/`write`), `http_status`, `latency_ms`, `dd.trace_id` /
+  `dd.span_id` (only when the Datadog Java agent is attached; copied as strings) and
+  `service`/`env`/`version` from `DD_SERVICE`/`DD_ENV`/`DD_VERSION`. No path, query, payload, name or
+  e-mail.
+- `CorsUtils.apply` adds `X-Etendo-Feature` and `X-Request-Id` to `Access-Control-Allow-Headers`.
+
+This line observes the HTTP response. It is **not** the committed-business-outcome metric: that is
+the existing `backend_*` telemetry event of each operation, emitted after commit. See schema_forge
+`docs/ops/feature-usage-and-correlation.md` for dashboards, sampling, forwarding and APM
+prerequisites.
+
+## Slow request log (`RequestTimingFilter`)
+
+`RequestTimingFilter` (`@WebFilter /*`) logs `Slow Etendo GO request: <method> <url> took N ms (threshold T ms)`
+at `error` level when a request takes longer than its threshold:
+
+- **10 s** for every route (the budget of a normal CRUD call).
+- **60 s** for the two ValerIA support-chat POSTs that wait on an LLM turn through the external ADK:
+  `POST .../sws/support/conversations` and `POST .../sws/support/conversations/{id}/messages`.
+  `rating`, `close`, `reopen`, `escalate`, `jira-webhook`, `internal/*` and every GET keep 10 s.
+  A 10-60 s chat turn is therefore not reported; to follow that latency use the ADK line below or a
+  Datadog monitor, not this error.
+- **120 s** for `POST <context>/sws/go/onboarding` (with or without a trailing `/`, ETP-6482). It
+  provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
+  so the general threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
+  `/onboarding/first-steps`) and other methods keep 10 s. The per-step timing of onboarding is in
+  `docs/onboarding-flow.md` → *Performance observability*.
+
+A new long-running endpoint gets its own explicit entry in the filter, with its reason here; do not
+raise the general threshold, which would hide slow CRUD/NEO calls. The line is observational: the
+request always continues unchanged, and the line carries the threshold it was compared against.
+
+`SupportIntegrationClient.sendToAdk` logs each ADK call as `ADK /run for session <id> took N ms (status S)`
+(`info`), and a timeout as `ADK /run timed out after N ms for session <id>` (`warn`); only the duration
+and the session id are logged. A timeout still returns no reply, so the conversation stores the stub reply.
+
+The `/run` timeout is 120 s by default. Set `support.adk.runTimeoutSeconds` (Etendo.properties) or
+`ETGO_SUPPORT_ADK_RUN_TIMEOUT_SECONDS` to change it; a non-numeric or non-positive value falls back to 120 s
+with a warning. It is read once at startup, so changing it needs a Tomcat restart.
 
 ## Payload Safety
 
@@ -149,10 +211,15 @@ Allowed low-cardinality keys:
 - `change_origin`
 - `change_trigger`
 - `channel`
+- `conversationKey` (ETP-6557: the copilot conversation of a `backend_mcp_tool_call_completed`,
+  an opaque id validated as `[A-Za-z0-9_-]{1,60}`)
 - `confidence` (ETP-5581)
+- `currency` — an ISO code, three upper-case letters or digits; any other value is dropped (ETP-6365)
+- `currency_origin` — only `manual` or `auto` (ETP-6365)
 - `decision` (ETP-5581)
 - `detection_signal` (ETP-5581)
 - `direction` — only `AR` or `AP`, any other value is dropped (ETP-6247)
+- `invoice_type` — only `sales` or `purchase` (ETP-6365)
 - `internal` (ETP-6230) — boolean: the tenant owner's e-mail domain is internal (see *Accounting Calendar KPIs*)
 - `entity`
 - `entityType`
@@ -290,6 +357,8 @@ the Mixpanel sink*), so a duplicate submission is dropped by Mixpanel; there is 
 | `types_source` | per flag `explicit` (caller sent it), `inherited` (taken from the category — flag on only), `default` (neither: AD/mandatory defaults `IsCustomer=Y`, `IsVendor=N`; always the case for an omitted flag while the flag is off, and with it on when the category defines no type); `mixed` when the two flags differ |
 | `channel` | see below |
 | `flag_enabled` | `contact-category-type` as evaluated for this write |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`, the rule of *Accounting Calendar KPIs*), read on the sender thread with its own pool connection, never in the request's transaction |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread before the send is deferred |
 
 `backend_contact_type_changed` — an existing contact's `IsCustomer`/`IsVendor` actually changed
 (compared stored-before vs stored-after) and the write was committed. Not sent for a write that
@@ -303,7 +372,7 @@ leaves both unchanged, for a rejected write, nor for SQL data-fixes (they bypass
 | `days_since_created` | whole days between the contact's `Created` and now, computed in the backend |
 | `change_trigger` | `category_change` when the same write moved the contact to another category, else `checkbox` |
 | `change_origin` | `system` when the backend re-inherited the types from the new category (flag on, write carried neither flag), else `user` (the caller sent them — the Contacts form sends its overwritten checkboxes on a category change, so that case reads `category_change` + `user`) |
-| `channel`, `flag_enabled` | as above |
+| `channel`, `flag_enabled`, `internal`, common identity | as above |
 
 `channel` is what the server can actually tell apart (`NeoWriteChannel`): `rest` (single
 `/sws/neo` write — the SPA form and any other REST client are indistinguishable), `mcp` (MCP tool
@@ -312,6 +381,10 @@ included, not distinguishable from each other), `mcp_batch` (`etendo_batch`, syn
 UI from document vs OCR apart would need a client-sent marker; none exists today.
 
 Contacts created outside NEO CRUD (demo-data transfer, onboarding sample data) emit nothing.
+
+**KPI scope (ETP-6365 criterion).** The contact-category KPIs count only productive tenants and
+leave internal ones out: filter `tenant_type = productive` and `internal != true`. `internal` is
+sent since this change (ETP-5791); earlier events do not carry it.
 
 ## Accounting Calendar KPIs (ETP-6230)
 
@@ -372,6 +445,8 @@ property `etendo.go.kpi.internal.email.domains` / env `ETGO_KPI_INTERNAL_EMAIL_D
 of the tenant with an e-mail. The sender reads it, reduces it to a boolean and caches it per tenant (`true` for good, `false` for 1 hour, since a tenant with no e-mail user may get one);
 the address is never sent. Reports filter `internal != true`. Interim until the platform's
 test-account mark exists.
+Implemented once in `NeoInternalTenant` (telemetry package) since ETP-6365, which the Currency
+Conversion KPIs share; the behaviour of these events is unchanged.
 
 **Refusal detection.** REST: `NeoServlet.writeResponse`, status >= 400, `messageKeys` flat, under
 `error`, or under `error.detail.error` (batch envelope). MCP: the tool answer's JSON text (or, on a
@@ -468,6 +543,15 @@ KPIs. Every event carries only allowlisted keys; the portal visit and email even
 | `backend_portal_etendo_click` | `account_id`, `portal_session`, `in_universe`, `reference` (`learnMore`, `startFree`), `location` (`header`, `mobile`, `rail`) | `POST /sws/portal/events/etendo-click` (portal token, rate limited), once per (session, `reference`) — stamps `LEARN_MORE_CLICK_AT` / `START_FREE_CLICK_AT`, plus `ETENDO_CLICK_AT` for the session's first. A later click on the same `reference` from another `location` is not visible: only the first click's `location` is recorded. The endpoint only resumes a live session (never mints one); with none, the click is dropped. No URL, no recipient data, no cookie |
 | `backend_portal_email_sent` | `account_id`, `piece` (`document_send`, `link_renewal`, `decision_accept`, `decision_reject`), `doc_type` (`document_send` only) | every portal email that actually left, on delivery after its commit: `PortalLinkService#confirm` for a document send carrying a portal link (`SEND`) and a renewal (`RENEWAL`); `PortalDecisionService#markSent` for a decision confirmation. Throttled, duplicate or failed sends never fire. Every send counts (unlike `backend_portal_document_sent`, first per document, unchanged) |
 | `backend_quotation_decided` | `account_id`, `decision` (`accepted`, `rejected`), `source` (`portal`, `app`) | `portal`: a portal decision applied by its confirmation (`appliedNow`), **once per quotation and only for a quotation emailed with a portal link** — the quotation has a confirmed `SEND` link and this is its first `CONFIRMED` portal decision (checked read-only after the commit; a shared-link or other-document entry, or a second decision after a re-open, never fires), so the numerator stays inside the `backend_portal_document_sent` denominator. `app`: a rejection (`RejectQuotationHandler#reject`, so also MCP and `DocAction = RJ`), or a conversion into an order (`Convertquotation`) or an invoice (`createDraftInvoice` on a quotation) — **not** when the quotation was `ETGO_AC`, i.e. already accepted from the portal and counted then |
+
+**Every event above also carries `internal`** (boolean, since 2026-11-30): `true` when the
+tenant's owner is on an internal e-mail domain (`NeoInternalTenant`, the same rule as the
+*Currency Conversion* and *Accounting Calendar* KPIs; domains in
+`etendo.go.kpi.internal.email.domains`). It is read on the `portal-kpi-telemetry` sender thread
+through its own pool connection and cached per tenant, so it never touches the request's
+transaction. The portal KPIs in etendo-kpis count only productive tenants (`tenant_type`) that are
+not internal (Isa's criterion on ETP-6365); events sent before this property existed have no
+`internal` and still count.
 
 `type` is the portal document kind in lower case: `invoice`, `quotation`, `order`, `shipment`. A
 credit note is an `invoice`: the portal kinds do not tell them apart, and the PO's invoice metric
@@ -666,10 +750,82 @@ afterwards would still have emitted it. A download is refused inside a batch (42
 | `invoice_count` | distinct invoices of the remittance's active lines |
 | `channel` | `ui` or `mcp` (`NeoWriteChannel`, as the bounce KPIs) |
 | `flag_enabled` | always `true` |
+| `scheme` | `CORE` or `B2B` (collection: `REM_REMITTANCE.DD_SCHEME`, `CORE` when unset) or `SCT` (payment); omitted when it cannot be read |
 | `role_groups` | list, see *Payload Safety*; omitted when no role can be read |
+| `internal` | boolean, tenant owner on an internal e-mail domain (`NeoInternalTenant`); read on the sender thread, `false` when it cannot be read, as the other KPI events |
 | `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity (see *Common identity on every event*), captured on the request thread before the send is handed to the sender thread; the remittance KPI counts distinct `ad_user_id` |
 
 No record id, document number, amount or name.
+
+## Currency Conversion KPIs (ETP-6365)
+
+The success metric of «Conversión de divisas» (issue etendo-ai#202): the share of the manual
+currencies created in a month that get at least one completed sales or purchase invoice in that
+currency within 30 days of their creation. Universe: accounts with `currency-conversion-v2` on.
+The collector joins the second event to the first by (`account_id`, `currency`), so both carry the
+currency as the **same string**: the ISO code, trimmed and upper-cased. Counts only — no amount,
+rate, document number or record id is ever sent.
+
+Both are emitted by `CurrencyConversionKpiTelemetry` (`com.etendoerp.go.schemaforge`), with the
+pattern of `RemittanceFileTelemetry`: the properties and the common identity are read on the
+request thread, the send goes through `NeoBatchScope.runAfterCommit` (inside a batch, after the
+batch commits; outside, right after the action succeeded and **before the request's own commit**,
+best effort), on one bounded background thread (queue 1000, dropped when full). Telemetry never
+throws into the request; its SQL reads run under a savepoint.
+
+`backend_manual_currency_created` — a manual currency was created («Nueva divisa»,
+`createManualCurrency` of `conversion-rates/conversionRate`), on any channel (window popup, REST,
+MCP). Called by `ConversionRateWriteActions` once the rate and its inverse are written. Never for
+`createManualRate`, `updateManualRate`, a delete, `previewManualRate` or a refused action. The
+action is gated by `currency-conversion-v2`, so `flag_enabled` is always `true`.
+
+| Property | Value |
+|---|---|
+| `account_id` | the tenant (`AD_Client_ID`) the rate was written for |
+| `currency` | ISO code of the new currency (e.g. `CHF`) |
+| `channel` | `ui` or `mcp` (`NeoWriteChannel`, as the bounce and remittance KPIs) |
+| `flag_enabled` | always `true` |
+| `role_groups` | list, see *Payload Safety*; omitted when no role can be read |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`, the rule of *Accounting Calendar KPIs*), read on the sender thread |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread |
+
+`backend_foreign_currency_invoice_completed` — a sales or purchase invoice (`C_Invoice`) whose
+currency differs from its organization's currency (`OBCurrencyUtils.getOrgCurrency`, else the
+client's) was completed through NEO, on any channel (REST, MCP, batch) and by any path: the header
+`documentAction` `CO` of `sales-invoice` / `purchase-invoice`, and the create-and-complete flows
+(`CreateDraftInvoiceHandler` from an order, shipment or quotation, `CreatePurchaseInvoiceHandler`,
+the invoice inbox confirmation). All of them complete through `InvoiceCompletionService`, which is
+the **single emission point**: it reads the status right before the completion process and calls
+`CurrencyConversionKpiTelemetry.invoiceCompleted` once after it, so one completion is one event
+and no path can emit twice. It is emitted only when that completion moved the invoice into `CO`
+(the stored status was not `CO` before, the process answered below 400 and the stored status is
+`CO` afterwards), so a draft save, a void, a failed or refused completion and a re-run on a
+completed invoice send nothing; and only when `currency-conversion-v2` is on for the account
+(`CurrencyConversionV2Flag`, the evaluation the gate uses, memoized once per batch).
+
+**Returns and credit notes are excluded**, whichever path completes them (the return flows of
+`ReturnInvoiceSupport` included). The criterion is the invoice's document type, by the rule that
+gives an invoice the `RECTIFICATIVA` subtype (`arInvoiceSubtype` / `apInvoiceSubtype`):
+`SalesInvoiceHeaderHandler.isRectificativeDocType` (rectificative type, `ARC`, `ARI_RM`) and
+`PurchaseInvoiceHeaderHandler.isRectificativeDocType` (rectificative type, `APC`, `API` with
+`IsReturn`), plus `RectificativeSupport.isCorrective` (`IsReturn` or rectificative). Limitation: in a
+deployment without the SIF module (no `EM_Etsg_Isrectificative` column) a return invoice built on
+a plain `ARI`/`API` type with `IsReturn = 'N'` cannot be told apart from a normal invoice and is
+counted.
+
+| Property | Value |
+|---|---|
+| `account_id` | the tenant (`AD_Client_ID`) of the invoice |
+| `currency` | ISO code of the invoice currency |
+| `invoice_type` | `sales` (`IsSOTrx = 'Y'`) or `purchase` |
+| `currency_origin` | `auto` when the currency is downloaded automatically for the organization currency (`ConversionRateHandler.autoCurrencyIds`, the set `currentRates` labels `AUTO`), else `manual` |
+| `channel` | `ui` or `mcp` |
+| `flag_enabled` | always `true` |
+| `role_groups` | list, see *Payload Safety* |
+| `internal` | boolean, as in `backend_manual_currency_created` |
+| `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread |
+
+Use `internal = false` to leave internal tenants out of the KPI.
 
 ## Adding Authoritative Backend KPIs
 

@@ -85,6 +85,7 @@ import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
 import com.etendoerp.go.schemaforge.NeoReadPredicates;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
+import com.etendoerp.go.schemaforge.NeoWriteUsage;
 import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -238,12 +239,16 @@ public class McpToolRouter {
             return handleList(specName, arguments);
           case "etendo_get":
             return handleGet(specName, arguments);
+          // ETP-6557: each single write is one business write usage event (McpWriteUsage).
           case "etendo_create":
-            return handleCreate(specName, arguments);
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_CREATE,
+                () -> handleCreate(specName, arguments));
           case "etendo_update":
-            return handleUpdate(specName, arguments);
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_UPDATE,
+                () -> handleUpdate(specName, arguments));
           case "etendo_delete":
-            return handleDelete(specName, arguments);
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_DELETE,
+                () -> handleDelete(specName, arguments));
           case "etendo_selectors":
             return handleSelectors(specName, arguments);
           case "etendo_defaults":
@@ -267,11 +272,16 @@ public class McpToolRouter {
           case "etendo_action":
             // ETP-5945 (in ETP-5852): every action result also carries success + message.
             // ETP-6013: a successful DocAction also queues the document's server-side PDF.
-            return McpActionEnvelope.normalize(
-                McpPrintTrigger.queueingServerPdf(this::handleAction).run(specName, arguments));
-          case McpConstants.TOOL_NEO_ACTION_BATCH:
+            return McpWriteUsage.recordCall(specName, arguments, NeoWriteUsage.ACTION_ACTION,
+                () -> McpActionEnvelope.normalize(
+                    McpPrintTrigger.queueingServerPdf(this::handleAction).run(specName, arguments)));
+          case McpConstants.TOOL_NEO_ACTION_BATCH: {
+            // ETP-6557: one business write event per document, like etendo_action.
+            McpActionBatch.ActionRunner runner = McpPrintTrigger.queueingServerPdf(this::handleAction);
             return McpActionBatch.handle(specName, arguments,
-                McpPrintTrigger.queueingServerPdf(this::handleAction));
+                (spec, documentArgs) -> McpWriteUsage.recordCall(spec, documentArgs,
+                    NeoWriteUsage.ACTION_ACTION, () -> runner.run(spec, documentArgs)));
+          }
           case McpConstants.TOOL_GENERATE_AMORTIZATION_PLAN:
             return handleGenerateAmortizationPlan(arguments);
           case McpConstants.TOOL_NEO_WIDGET:
@@ -282,6 +292,9 @@ public class McpToolRouter {
           // etendo-ai#53: the identity this call already runs under; reads only the context.
           case McpConstants.TOOL_NEO_WHOAMI:
             return McpWhoamiTool.handle(arguments, scopes);
+          // ETP-6421: a fixed guide plus the app link; touches no business data.
+          case McpConstants.TOOL_NEO_HOW_TO:
+            return McpHowToTool.handle();
           // ETP-6236: every step is a call of this same router, under the same role and scopes.
           case McpConstants.TOOL_NEO_ROUTINE:
             return McpRoutineTool.route(arguments,
@@ -804,13 +817,12 @@ public class McpToolRouter {
     // unmappable link on its own and attach the record to a parent nobody chose.
     McpWriteRequestSupport.requireApplicableParent(sfEntity,
         fields.optString(McpConstants.PARAM_PARENT_ID, null));
-    // ETP-5785: the parent must be a row of the caller's client or of System. Checked before the
-    // selector context, the defaults pass or resolveParentFK read it.
-    JSONObject unownedParent = McpWriteRequestSupport.refuseUnownedReferences(adTab, null,
-        fields.optString(McpConstants.PARAM_PARENT_ID, null),
-        NeoCrudHelper.snapshotBodyFields(fields));
-    if (unownedParent != null) {
-      return wrapAsErrorContent(unownedParent);
+    // ETP-4558 + ETP-5785: the declared field constraints (the same check REST and every batch
+    // create run in NeoWritePreflight), then the parent's ownership — both before the selector
+    // context, the defaults pass, resolveParentFK or any customization read the request.
+    JSONObject createRefusal = McpWritePreflight.createRefusal(sfEntity, adTab, fields);
+    if (createRefusal != null) {
+      return createRefusal;
     }
 
     String dalEntityName = adTab.getTable().getName();
@@ -978,6 +990,10 @@ public class McpToolRouter {
       errorObj.put("missingFields", missingFields);
       errorObj.put("hint", "Provide these fields in the request, or use etendo_selectors to find valid values for foreignKey fields");
       errorObj.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+      // ETP-6284: one missing field whose selector the entity serves itself is named, with the
+      // values on offer, as the entity's own refusal names it (structural, no entity named).
+      McpRefusalOptions.attachCustomizedOptions(errorObj, sfEntity, filteredBody,
+          parentIdValue);
       return wrapAsErrorContent(errorObj);
     }
 
@@ -1108,9 +1124,12 @@ public class McpToolRouter {
     if (targetRefusal != null) {
       return McpHookExecutor.neoResponseToMcpResult(targetRefusal);
     }
-    JSONObject updateOutOfScope = McpSpecScope.refusalFor(specName, entityName, adTab, recordId);
-    if (updateOutOfScope != null) {
-      return wrapAsErrorContent(updateOutOfScope);
+    // ETP-4558: the declared field constraints, after the target guard (a caller who cannot write
+    // the row never learns its constraints), on the fields as the agent sent them.
+    JSONObject updateRefusal = McpWritePreflight.updateRefusal(specName, entityName, sfEntity, adTab,
+        recordId, fields);
+    if (updateRefusal != null) {
+      return updateRefusal;
     }
 
 
@@ -1136,6 +1155,8 @@ public class McpToolRouter {
     // further down), so every key filteredBody carries at this point is the caller's own — this
     // snapshot is a fixed reference set for a 422's fieldErrors, not a "before defaults" one.
     Set<String> updateUserProvidedFields = NeoCrudHelper.snapshotBodyFields(filteredBody);
+    // ETP-6107: what the caller sent, before the re-fire and the price compensations rewrite it.
+    JSONObject callerSentValues = new JSONObject(filteredBody.toString());
 
     // IMP-4: resolve FK-by-name search strings before persist (mirrors handleCreate).
     Entity dalEntity = ModelProvider.getInstance()
@@ -1203,13 +1224,20 @@ public class McpToolRouter {
     JSONObject clearedError = McpWriteRequestSupport.rejectClearedMandatoryFields(filteredBody,
         adTab, dalEntity, SYSTEM_COLUMNS, SELECTOR_REFS, sfEntity, NeoLanguage.currentCode());
     if (clearedError != null) {
+      // ETP-6284: same naming of the field and its offered values as the create pre-check.
+      McpRefusalOptions.attachCustomizedOptions(clearedError, sfEntity, filteredBody, null);
       return wrapAsErrorContent(clearedError);
     }
 
     // Run the entity's NeoHandler pre-hook (parity with the REST CRUD path).
     // ETP-5415: routed through NeoExtensionDispatcher so this write is traced. Resolution and the
     // pre-hook contract are unchanged — any non-null response still short-circuits.
+    // ETP-6284: the caller's values as the pre-hook receives them (keys it sent only, not the
+    // callout re-fire's), to report what it rewrites as adjustedFields, as etendo_create does.
+    JSONObject updatePreHookValues = McpSupersededReconciler.snapshotCallerValues(filteredBody,
+        callerSentValues);
     NeoContext hookCtx = McpHookExecutor.buildHookContext(specName, entityName, HTTP_METHOD_PUT, recordId, filteredBody, adTab, sfEntity);
+    hookCtx.setAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES, callerSentValues);
     NeoExtensionRequest extensionRequest = NeoExtensionRequest.builder()
         .qualifier(sfEntity.getJavaQualifier())
         .specName(specName)
@@ -1279,6 +1307,8 @@ public class McpToolRouter {
     // etendo_create answer with.
     McpRecordUrls.addRecordUrl(flat, specName, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
+    McpSupersededReconciler.reportUpdateAdjustments(flat, updatePreHookValues, filteredBody,
+        hookCtx);
     McpWriteRequestSupport.reportServerOwnedFields(flat, serverOwnedFields);
     return wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }

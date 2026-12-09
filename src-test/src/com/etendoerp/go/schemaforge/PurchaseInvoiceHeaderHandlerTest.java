@@ -976,6 +976,43 @@ public class PurchaseInvoiceHeaderHandlerTest {
     }
   }
 
+  /**
+   * ETP-6365: the static {@code isRectificativeDocType} — the AP rule the Currency Conversion KPI
+   * uses to leave credit notes and returns out — and {@code classifyDocType} answer the same for
+   * every shape, so the KPI and {@code apInvoiceSubtype} can never disagree.
+   */
+  @Test
+  public void isRectificativeDocType_agreesWithClassifyDocType() {
+    AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(true);
+    try {
+      // name, category, IsReturn, rectificative flag, expected (null category row = no doc type)
+      Object[][] cases = {
+          { "no document type", null, false, false, false },
+          { "rectificative flag on a plain API", "API", false, true, true },
+          { "APC credit note", "APC", false, false, true },
+          { "API with IsReturn", "API", true, false, true },
+          { "plain API", "API", false, false, false },
+      };
+      TestablePurchaseHandler h = new TestablePurchaseHandler();
+      for (Object[] c : cases) {
+        String name = (String) c[0];
+        DocumentType dt = null;
+        if (c[1] != null) {
+          dt = mock(DocumentType.class);
+          when(dt.getDocumentCategory()).thenReturn((String) c[1]);
+          when(dt.isReturn()).thenReturn((Boolean) c[2]);
+          when(dt.isEtsgIsRectificative()).thenReturn((Boolean) c[3]);
+        }
+        boolean expected = (Boolean) c[4];
+
+        assertEquals(name, expected, PurchaseInvoiceHeaderHandler.isRectificativeDocType(dt));
+        assertEquals(name, expected ? "RECTIFICATIVA" : "FAC", h.classifyDocType(dt));
+      }
+    } finally {
+      AbstractInvoiceHeaderHandler.setRectificativeColumnPresentForTests(null);
+    }
+  }
+
   @Test
   public void resolveSubtype_otherCategory_returnsFac() {
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
@@ -1583,6 +1620,25 @@ public class PurchaseInvoiceHeaderHandlerTest {
   private List<String> renderedCriteria(ArgumentCaptor<Criterion> captor) {
     return captor.getAllValues().stream().map(Criterion::toString)
         .collect(java.util.stream.Collectors.toList());
+  }
+
+  /**
+   * ETP-6360: the payment-term SELECTOR the invoice inbox asks for (terms without installments) is
+   * answered by the header's own selector before anything is captured or written.
+   */
+  @Test
+  public void testHandleServesThePaymentTermSelectorBeforeTheWriteGuards() {
+    NeoContext ctx = NeoContext.builder().httpMethod("GET").endpointType(NeoEndpointType.SELECTOR)
+        .fieldName("paymentTerms").build();
+    NeoResponse served = NeoResponse.ok(new org.codehaus.jettison.json.JSONObject());
+
+    try (MockedStatic<PurchaseInvoicePaymentTermSelector> selector =
+        Mockito.mockStatic(PurchaseInvoicePaymentTermSelector.class)) {
+      selector.when(() -> PurchaseInvoicePaymentTermSelector.handleIfPaymentTermSelector(ctx))
+          .thenReturn(served);
+
+      assertSame(served, handler.handle(ctx));
+    }
   }
 
   /**

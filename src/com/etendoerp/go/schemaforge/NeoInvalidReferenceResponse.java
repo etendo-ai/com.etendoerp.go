@@ -29,6 +29,8 @@ import org.codehaus.jettison.json.JSONObject;
 final class NeoInvalidReferenceResponse {
 
   static final String ERROR_CODE = "REFERENCE_NOT_ALLOWED";
+  /** The values the field's own selector offers, when the entity serves it (ETP-6284). */
+  static final String KEY_OPTIONS = "options";
 
   private static final int STATUS_UNPROCESSABLE = 422;
   private static final Logger log = LogManager.getLogger(NeoInvalidReferenceResponse.class);
@@ -41,8 +43,10 @@ final class NeoInvalidReferenceResponse {
   }
 
   static String hint(NeoReferenceSelectorValidation.RefusedReference refused) {
-    return "Choose a value the selector of '" + refused.fieldName() + "' returns for this record"
-        + " — query the selector again with the record's current context.";
+    String hint = "Choose a value the selector of '" + refused.fieldName() + "' returns for this"
+        + " record — query the selector again with the record's current context.";
+    return refused.options() != null && refused.options().length() > 0
+        ? hint + " 'options' lists the first values it offers." : hint;
   }
 
   static NeoResponse build(NeoReferenceSelectorValidation.RefusedReference refused) {
@@ -54,6 +58,9 @@ final class NeoInvalidReferenceResponse {
       error.put(NeoCrudHandler.KEY_FIELD, refused.fieldName());
       error.put("value", refused.value() == null ? JSONObject.NULL : refused.value());
       error.put(NeoCrudHandler.KEY_HINT, hint(refused));
+      if (refused.options() != null && refused.options().length() > 0) {
+        error.put(KEY_OPTIONS, refused.options());
+      }
       error.put(NeoCrudHandler.KEY_SEE_ALSO, "docs(topic:\"creating records\")");
       return NeoResponse.error(STATUS_UNPROCESSABLE, error);
     } catch (Exception e) {

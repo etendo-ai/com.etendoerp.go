@@ -350,6 +350,21 @@ class NeoTelemetryServiceTest {
   }
 
   @Test
+  void theRemittanceSchemeKeepsOnlyCoreB2bOrSct() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    for (Object scheme : new Object[] { "CORE", "B2B", "SCT" }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertEquals(scheme, sink.last().getProperties().get("scheme"));
+    }
+    for (Object scheme : new Object[] { "core", "ES12 3456", "x", 1 }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertFalse(sink.last().getProperties().containsKey("scheme"), "must drop " + scheme);
+    }
+  }
+
+  @Test
   void theRemittanceDirectionCountAndRegenerationFlagRejectAnythingElse() {
     RecordingSink sink = new RecordingSink();
     NeoTelemetryService service = service(sink, 0L);
@@ -375,6 +390,36 @@ class NeoTelemetryServiceTest {
     service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED,
         mapOf("is_regeneration", "true"));
     assertFalse(sink.last().getProperties().containsKey("is_regeneration"));
+  }
+
+  /**
+   * ETP-6365 Currency Conversion KPI: {@code currency} keeps only an ISO-shaped code (the join key
+   * of its two events), never free text; {@code invoice_type} and {@code currency_origin} keep
+   * only a word of their vocabulary. {@code direction} is guarded above, through the same rule.
+   */
+  @Test
+  void theCurrencyConversionKeysKeepOnlyAnIsoCodeAndTheirVocabulary() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED, mapOf(
+        "currency", "CHF", "invoice_type", "purchase", "currency_origin", "manual"));
+    Map<String, Object> kept = sink.last().getProperties();
+    assertEquals("CHF", kept.get("currency"));
+    assertEquals("purchase", kept.get("invoice_type"));
+    assertEquals("manual", kept.get("currency_origin"));
+
+    Object[][] dropped = {
+        { "currency", "chf" }, { "currency", "CHFX" }, { "currency", "Swiss franc" },
+        { "currency", 756 }, { "invoice_type", "Sales" }, { "invoice_type", "credit" },
+        { "currency_origin", "AUTO" }, { "currency_origin", "downloaded" },
+    };
+    for (Object[] c : dropped) {
+      service.emit(NeoTelemetryEvents.BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED,
+          mapOf(c[0], c[1]));
+      assertFalse(sink.last().getProperties().containsKey((String) c[0]),
+          "must drop " + c[0] + "=" + c[1]);
+    }
   }
 
   /**
@@ -524,6 +569,8 @@ class NeoTelemetryServiceTest {
     assertEquals("success", emitted.get("status"));
     assertEquals(125L, emitted.get("durationMs"));
     assertEquals(201, emitted.get("httpStatus"));
+    // ETP-6557: the write channel of the thread; an unmarked single write is REST.
+    assertEquals("rest", emitted.get("channel"));
     assertFalse(emitted.containsKey("recordId"));
   }
 

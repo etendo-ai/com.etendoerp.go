@@ -267,6 +267,46 @@ public class PortalServletTest {
     }
   }
 
+  /**
+   * The renew answer per outcome: a renewal to only some of the link's recipients adds
+   * {@code "partial": true} (never {@code false}: absent otherwise), and a link sent to none of
+   * the customer's addresses answers exactly {@code {"state": "notRenewable"}}.
+   */
+  @Test
+  public void renewAnswersEachOutcomeWithItsStateAndFlagsAPartialRenewal() throws Exception {
+    // Columns: outcome, state, renewal (null: absent), partial (null: absent).
+    Object[][] cases = {
+        { PortalLinkService.RenewalOutcome.SENT, "renewed", "sent", null },
+        { PortalLinkService.RenewalOutcome.SENT_PARTIAL, "renewed", "sent", true },
+        { PortalLinkService.RenewalOutcome.RECENTLY_SENT, "renewed", "recentlySent", null },
+        { PortalLinkService.RenewalOutcome.RECENTLY_SENT_PARTIAL, "renewed", "recentlySent",
+            true },
+        { PortalLinkService.RenewalOutcome.NOT_RENEWABLE, "notRenewable", null, null },
+        { PortalLinkService.RenewalOutcome.UNAVAILABLE, "unavailable", null, null },
+        { PortalLinkService.RenewalOutcome.NOT_EXPIRED, "valid", null, null },
+    };
+    for (Object[] c : cases) {
+      String label = String.valueOf(c[0]);
+      when(linkService.renew(any(), any())).thenReturn((PortalLinkService.RenewalOutcome) c[0]);
+      Call call = new Call();
+
+      servlet.service(request("POST", "/renew"), call.response);
+
+      assertEquals(label, HttpServletResponse.SC_OK, call.status());
+      JSONObject body = new JSONObject(call.body.toString());
+      int expectedKeys = 1 + (c[2] == null ? 0 : 1) + (c[3] == null ? 0 : 1);
+      assertEquals(label + ": " + body, expectedKeys, body.length());
+      assertEquals(label, c[1], body.getString("state"));
+      if (c[2] != null) {
+        assertEquals(label, c[2], body.getString("renewal"));
+      }
+      assertEquals(label + ": " + body, c[3] != null, body.has("partial"));
+      if (c[3] != null) {
+        assertTrue(label, body.getBoolean("partial"));
+      }
+    }
+  }
+
   @Test
   public void thePublicLogoIsServedWithoutATokenAsACacheableImageTypedFromItsBytes()
       throws Exception {

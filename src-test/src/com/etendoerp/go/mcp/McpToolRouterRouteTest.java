@@ -1152,6 +1152,102 @@ class McpToolRouterRouteTest {
       return new JSONObject(result.getJSONArray("content").getJSONObject(0).getString("text"));
     }
 
+    private JSONObject discoverRow(SFSpec spec, String windowName, String windowUrl)
+        throws Exception {
+      stubCatalog(spec);
+      JSONObject args = new JSONObject();
+      args.put("spec", spec.getName());
+      try (MockedStatic<McpToolTitles> titles = mockStatic(McpToolTitles.class);
+          MockedStatic<McpRecordUrls> urls = mockStatic(McpRecordUrls.class)) {
+        titles.when(() -> McpToolTitles.windowNameForSpec(eq(spec), any())).thenReturn(windowName);
+        urls.when(() -> McpRecordUrls.buildWindowUrl(spec.getName())).thenReturn(windowUrl);
+        JSONObject result = router.route("etendo_discover", args, READ_SCOPES);
+        assertFalse(result.has("isError"), result.toString());
+        return bodyOf(result).getJSONArray("specs").getJSONObject(0);
+      }
+    }
+
+    private SFSpec stubTypedSpec(String type) throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      when(spec.getId()).thenReturn("typed-id");
+      when(spec.getName()).thenReturn("price-list");
+      when(spec.getSpecType()).thenReturn(type);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(eq(spec), eq(type)))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.listIncludedEntities("typed-id"))
+          .thenReturn(Collections.emptyList());
+      JSONObject row = new JSONObject();
+      row.put("name", "price-list");
+      supportMock.when(() -> McpToolRouterSupport.buildDiscoverSpec(
+          eq(spec), eq(type), any(), any(), any())).thenReturn(row);
+      return spec;
+    }
+
+    @Test
+    @DisplayName("etendo_discover adds windowName and windowUrl to a W spec (ETP-6421)")
+    void discoverAddsWindowNameAndUrlToWindowSpec() throws Exception {
+      JSONObject row = discoverRow(stubTypedSpec("W"), "Tarifa", "http://app/price-list");
+
+      assertEquals("Tarifa", row.getString("windowName"));
+      assertEquals("http://app/price-list", row.getString("windowUrl"));
+    }
+
+    @Test
+    @DisplayName("etendo_discover leaves P and R specs without window keys (ETP-6421)")
+    void discoverLeavesProcessAndReportSpecsUntouched() throws Exception {
+      for (String type : new String[] {"P", "R"}) {
+        JSONObject row = discoverRow(stubTypedSpec(type), "Tarifa", "http://app/price-list");
+
+        assertFalse(row.has("windowName"), type);
+        assertFalse(row.has("windowUrl"), type);
+      }
+    }
+
+    @Test
+    @DisplayName("etendo_discover omits windowUrl without app base URL and windowName without "
+        + "window, keeping the spec listed (ETP-6421)")
+    void discoverOmitsUnresolvedWindowKeys() throws Exception {
+      JSONObject row = discoverRow(stubTypedSpec("W"), null, null);
+
+      assertEquals("price-list", row.getString("name"));
+      assertFalse(row.has("windowName"));
+      assertFalse(row.has("windowUrl"));
+    }
+
+    private SFSpec stubWindowSpec(String windowId, boolean active) throws Exception {
+      SFSpec spec = stubTypedSpec("W");
+      Window window = mock(Window.class);
+      when(window.getId()).thenReturn(windowId);
+      when(window.isActive()).thenReturn(active);
+      when(spec.getADWindow()).thenReturn(window);
+      return spec;
+    }
+
+    @Test
+    @DisplayName("etendo_discover links a W spec whose AD window Etendo GO shows (ETP-6421)")
+    void discoverLinksAWindowShownInTheApp() throws Exception {
+      JSONObject row = discoverRow(stubWindowSpec("146", true), "Tarifa", "http://app/price-list");
+
+      assertEquals("Tarifa", row.getString("windowName"));
+      assertEquals("http://app/price-list", row.getString("windowUrl"));
+    }
+
+    @Test
+    @DisplayName("etendo_discover keeps an API-only W spec listed without window keys: an inactive "
+        + "AD window, or one Etendo GO never shows (QA CP-10, ETP-6421)")
+    void discoverOmitsWindowKeysOfApiOnlySpecs() throws Exception {
+      // An inactive window (bp-location's 121 'Location'), and 82922976… 'Transaction Type': active,
+      // but only edited inline from Match Rule, so the app has no page for it.
+      for (SFSpec spec : new SFSpec[] {stubWindowSpec("146", false),
+          stubWindowSpec("82922976BB524D1BAA3CF8462B9219FE", true)}) {
+        JSONObject row = discoverRow(spec, "Transaction Type", "http://app/transaction-type");
+
+        assertEquals("price-list", row.getString("name"));
+        assertFalse(row.has("windowName"), row.toString());
+        assertFalse(row.has("windowUrl"), row.toString());
+      }
+    }
+
     @Test
     @DisplayName("etendo_discover(spec) returns only the requested spec, same envelope")
     void discoverWithSpecReturnsOnlyThatSpec() throws Exception {
@@ -1588,6 +1684,8 @@ class McpToolRouterRouteTest {
     private MockedStatic<McpSelectorContextHelper> selectorCtxMock;
     private MockedStatic<com.etendoerp.go.schemaforge.util.NeoRecordVersion> versionMock;
     private MockedStatic<com.etendoerp.go.schemaforge.util.NeoLanguage> languageMock;
+    /** No declared field constraints (ETP-4558): the update path reaches what these cases test. */
+    private MockedStatic<McpFieldValidationRules> rulesMock;
 
     private SFEntity entity;
 
@@ -1642,12 +1740,14 @@ class McpToolRouterRouteTest {
       // which reads the attribute the (stubbed) waiver sets on the probe context.
       guardMock.when(() -> NeoActionRecordGuard.refusalForUndeliveredDelegation(any()))
           .thenCallRealMethod();
+      rulesMock = mockStatic(McpFieldValidationRules.class);
     }
 
     @AfterEach
     void closeUpdatePath() {
       for (MockedStatic<?> mock : java.util.Arrays.asList(guardMock, dispatcherMock, writeSupportMock, batchMock,
-          filterMock, modelMock, imageMock, fkMock, selectorCtxMock, versionMock, languageMock)) {
+          filterMock, modelMock, imageMock, fkMock, selectorCtxMock, versionMock, languageMock,
+          rulesMock)) {
         if (mock != null) {
           mock.close();
         }

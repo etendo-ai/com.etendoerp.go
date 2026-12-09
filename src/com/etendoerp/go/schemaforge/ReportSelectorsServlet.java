@@ -49,7 +49,8 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * Mapped to /sws/report-selectors/* via AD_MODEL_OBJECT registration.
  * Provides searchable selector data for report parameter inputs (currency,
- * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, project).
+ * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, tax-category,
+ * project).
  *
  * URL:
  *   GET /sws/report-selectors/{type}?q=&limit=20&offset=0
@@ -58,8 +59,10 @@ import com.etendoerp.go.common.CorsUtils;
  *   selectedOrgId         — filter warehouse/product/year by org
  *   selectedAcctSchemaId  — filter account by accounting schema
  *   warehouseIds          — comma-separated warehouse IDs to filter product stock (not product-all)
+ *   categoryIds           — comma-separated product category IDs to filter products (ETP-6417)
  *   roleOrgIds            — comma-separated org IDs accessible to the role
- *   ids                   — comma-separated record IDs (bpartner, product, product-all): resolves exactly those
+ *   ids                   — comma-separated record IDs (bpartner, product, product-all,
+ *                           warehouse, product-category, tax, tax-category): resolves exactly those
  *                           rows (same client/role scoping as the list), ignoring q and paging; used
  *                           to label a selection restored from a link. A blank or invalid list
  *                           returns no rows, never the whole selector; ids beyond 100 are silently dropped; other
@@ -83,14 +86,28 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final String PARAM_SELECTED_ORG_ID = "selectedOrgId";
   private static final String PARAM_SELECTED_ACCT_SCHEMA_ID = "selectedAcctSchemaId";
   private static final String PARAM_WAREHOUSE_IDS = "warehouseIds";
+  private static final String PARAM_CATEGORY_IDS = "categoryIds";
   private static final String PARAM_ROLE_ORG_IDS = "roleOrgIds";
   private static final String PARAM_IDS = "ids";
   /** The `ids` lookup is capped: a label lookup, not a bulk read. */
   private static final int MAX_IDS = 100;
   /** Selectors that answer `ids`; any other one refuses it rather than ignore it and list everything. */
-  private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "product", "product-all");
+  private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "product", "product-all",
+      "warehouse", "product-category", "tax", "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
+  /**
+   * ETP-6618: taxes and tax categories are mostly System records (client '0') every client uses, so
+   * their selectors read the client's own rows and System's. Inactive rows are listed too (an
+   * invoice may carry a since-deactivated tax), after the active ones and flagged by {@code active}.
+   */
+  private static final String CLIENT_OR_SYSTEM_NAME_SEARCH = " ad_client_id IN (:"
+      + PARAM_CLIENT_ID + ", '0') AND name ILIKE :" + PARAM_SEARCH;
+  private static final String ORDER_BY_ACTIVE_FIRST = "ORDER BY isactive DESC, name";
+  /** The unique last sort key of every paged selector query: its {@code id} output column. */
+  private static final String ORDER_BY_ID_TIE_BREAK = ", id";
+  /** The extra item key of a selector that lists inactive rows: {@code "Y"} or {@code "N"}. */
+  private static final String[] ACTIVE_FLAG_KEY = { "active" };
 
   // ---------------------------------------------------------------------------
   // Value objects
@@ -105,6 +122,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     final String selectedOrgId;
     final String selectedAcctSchemaId;
     final List<String> warehouseIds;
+    final List<String> categoryIds;
     final List<String> roleOrgIds;
     /** True when the request carries `ids` at all: then only those rows may come back, even if none is valid. */
     final boolean idsRequested;
@@ -124,6 +142,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       this.selectedOrgId = safeId(request.getParameter(PARAM_SELECTED_ORG_ID));
       this.selectedAcctSchemaId = safeId(request.getParameter(PARAM_SELECTED_ACCT_SCHEMA_ID));
       this.warehouseIds = parseSafeIdList(request.getParameter(PARAM_WAREHOUSE_IDS));
+      this.categoryIds = parseSafeIdList(request.getParameter(PARAM_CATEGORY_IDS));
       this.roleOrgIds = readableOrganizationIds();
     }
 
@@ -261,7 +280,10 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
 
     String fromWhereStr = sq.fromWhere.toString();
     String countSql = "SELECT COUNT(*) " + fromWhereStr;
-    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy;
+    // ETP-6618: the data query is paged (LIMIT / OFFSET below), so its order must be total: rows
+    // tied on every sort key (two taxes with the same name) would otherwise land on two pages or
+    // on none. Every selector answers its key as `id` (output column), so it is the last key.
+    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy + ORDER_BY_ID_TIE_BREAK;
 
     NativeQuery countQuery = OBDal.getInstance().getSession().createNativeQuery(countSql);
     NativeQuery dataQuery  = OBDal.getInstance().getSession().createNativeQuery(dataSql);
@@ -279,6 +301,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         req.selectedAcctSchemaId);
     bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_WAREHOUSE_IDS,
         req.warehouseIds);
+    bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_CATEGORY_IDS,
+        req.categoryIds);
     bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_ROLE_ORG_IDS,
         req.roleOrgIds);
     bindOptionalListParameter(countQuery, dataQuery, countSql, dataSql, PARAM_IDS, req.ids);
@@ -312,7 +336,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       case "product":    return buildProductQuery(req, true);
       case "product-all": return buildProductQuery(req, false);
       case "warehouse":  return buildWarehouseQuery(req);
-      case "product-category": return buildProductCategoryQuery();
+      case "product-category": return buildProductCategoryQuery(req);
       case "project":    return buildProjectQuery();
       case "costcenter": return buildCostcenterQuery();
       case "org":        return buildOrgQuery();
@@ -321,7 +345,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       case "acctschema": return buildAcctschemaQuery();
       case "year":       return buildYearQuery(req);
       case "currency":   return buildCurrencyQuery(req);
-      case "tax":        return buildTaxQuery();
+      case "tax":        return buildTaxQuery(req);
+      case "tax-category": return buildTaxCategoryQuery(req);
       default: throw new IllegalArgumentException("Unknown selector type: " + type);
     }
   }
@@ -367,11 +392,14 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
           + " WHERE sd.m_product_id = m_product.m_product_id"
           + " AND l.m_warehouse_id IN (:warehouseIds))");
     }
+    // ETP-6417: the natural tree of the selected org (its descendants AND its parents, org '0' included), as the stock
+    // report itself scopes it: onboarding warehouses and their locators live in '0', so descendants alone matched nothing.
     if (stockScoped && req.selectedOrgId != null) {
       fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
           + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
           + " WHERE sd.m_product_id = m_product.m_product_id"
-          + " AND ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1)");
+          + " AND (ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"
+          + " OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, m_product.ad_client_id) <> -1))");
     }
     if (!req.roleOrgIds.isEmpty()) {
       if (stockScoped) {
@@ -382,6 +410,10 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       } else {
         fromWhere.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
       }
+    }
+    // ETP-6417: the Stock report narrows its product picker to the categories chosen in its scope.
+    if (!req.categoryIds.isEmpty()) {
+      fromWhere.append(" AND m_product.m_product_category_id IN (:" + PARAM_CATEGORY_IDS + ")");
     }
     appendIdsFilter(fromWhere, "m_product_id", req);
     return new SelectorQuery(
@@ -398,29 +430,31 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     // selectedOrgId the root organization ('0') is accepted too, because onboarding warehouses
     // live there; roleOrgIds is the role's readable organizations, applied as-is.
     StringBuilder fromWhere = new StringBuilder(
-        "FROM m_warehouse WHERE isactive='Y'" + ACTIVE_CLIENT_NAME_SEARCH);
+        "FROM m_warehouse WHERE " + activePredicate(req) + ACTIVE_CLIENT_NAME_SEARCH);
     if (req.selectedOrgId != null) {
       fromWhere.append(" AND m_warehouse.ad_org_id IN (:selectedOrgId, '0')");
     }
     if (!req.roleOrgIds.isEmpty()) {
       fromWhere.append(" AND m_warehouse.ad_org_id IN (:roleOrgIds)");
     }
+    appendIdsFilter(fromWhere, "m_warehouse_id", req);
     return new SelectorQuery(
         "SELECT m_warehouse_id AS id, name, name AS label",
         fromWhere, ORDER_BY_NAME, true);
   }
 
-  private SelectorQuery buildProductCategoryQuery() {
+  private SelectorQuery buildProductCategoryQuery(SelectorRequest req) {
     // ETP-4967: excludes categories flagged EM_Etgo_IsSystemCategory='Y' (e.g. "Discounts",
     // which exists solely to hold the internal global-discount product ETGO_DTO) from the
     // report scope's category filter/grouping. COALESCE covers rows from before the column
     // existed, same as InventoryStockReportHandler's own exclusion.
+    StringBuilder fromWhere = new StringBuilder("FROM m_product_category WHERE " + activePredicate(req)
+        + ACTIVE_CLIENT_NAME_SEARCH
+        + " AND COALESCE(em_etgo_issystemcategory, 'N') <> 'Y'");
+    appendIdsFilter(fromWhere, "m_product_category_id", req);
     return new SelectorQuery(
         "SELECT m_product_category_id AS id, name, name AS label",
-        new StringBuilder("FROM m_product_category WHERE isactive='Y'"
-            + ACTIVE_CLIENT_NAME_SEARCH
-            + " AND COALESCE(em_etgo_issystemcategory, 'N') <> 'Y'"),
-        ORDER_BY_NAME, true);
+        fromWhere, ORDER_BY_NAME, true);
   }
 
   private SelectorQuery buildProjectQuery() {
@@ -563,12 +597,24 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         true);
   }
 
-  private SelectorQuery buildTaxQuery() {
+  /** ETP-6618: the dynamic Tax Report's "+ Impuesto" filter (see {@link #CLIENT_OR_SYSTEM_NAME_SEARCH}). */
+  private SelectorQuery buildTaxQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE" + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    // The view restores its selection from a link through `ids`.
+    appendIdsFilter(fromWhere, "c_tax_id", req);
     return new SelectorQuery(
-        "SELECT c_tax_id AS id, name, name AS label",
-        new StringBuilder("FROM c_tax WHERE isactive='Y'"
-            + ACTIVE_CLIENT_NAME_SEARCH),
-        ORDER_BY_NAME, true);
+        "SELECT c_tax_id AS id, name, name AS label, isactive AS active",
+        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
+  }
+
+  /** ETP-6618: the dynamic Tax Report's "+ Categoría de Impuesto" filter, same scoping as {@code tax}. */
+  private SelectorQuery buildTaxCategoryQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE"
+        + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    appendIdsFilter(fromWhere, "c_taxcategory_id", req);
+    return new SelectorQuery(
+        "SELECT c_taxcategory_id AS id, name, name AS label, isactive AS active",
+        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
   }
 
   // ---------------------------------------------------------------------------

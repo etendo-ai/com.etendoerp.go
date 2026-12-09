@@ -685,6 +685,9 @@
         "src/com/etendoerp/go/schemaforge/FinancialAccountRemittanceSupport.java",
         "src/com/etendoerp/go/schemaforge/RemittanceSepaProvisioning.java",
         "src/com/etendoerp/go/schemaforge/RemittanceHeaderHandler.java",
+        "src/com/etendoerp/go/schemaforge/RemittanceAccountRules.java",
+        "src/com/etendoerp/go/schemaforge/RemittanceLazyProvisioning.java",
+        "src/com/etendoerp/go/schemaforge/RemittanceTakenDetailsGuard.java",
         "src/com/etendoerp/go/schemaforge/RemittanceLinesHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/ContactSepaMandateDefaults.java",
         "src/com/etendoerp/go/schemaforge/BusinessPartnerHandler.java",
@@ -894,6 +897,256 @@
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
             "note": "Expected extension (tester-go): capabilities.siiImportDua on and off for a restricted role and the admin branch, an explicit false when off."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "currency-conversion-v2",
+      "flagKey": "currency-conversion-v2",
+      "symbols": [
+        "FLAG_CURRENCY_CONVERSION_V2",
+        "ETGO_FLAG_CURRENCY_CONVERSION_V2",
+        "etendo.go.flags.currency-conversion-v2",
+        "CurrencyConversionV2Flag",
+        "ConversionRateFlagGate",
+        "ETGO_CurrencyConversionV2Disabled",
+        "currencyConversionV2"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/schemaforge/CurrencyConversionV2Flag.java",
+        "src/com/etendoerp/go/schemaforge/handlers/ConversionRateFlagGate.java",
+        "src/com/etendoerp/go/schemaforge/CurrencyConversionKpiTelemetry.java",
+        "src/com/etendoerp/go/schemaforge/InvoiceCompletionService.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "CurrencyConversionV2Flag runs every per-account case: the account email reaches the provider as targeting key, Email and lowercase email; a targeted account reads on, any other off; no OBContext, no account, null email, failed lookup, unset, non-boolean and failing provider read off."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/handlers/ConversionRateHandlerTest.java",
+            "note": "Flag off: create/createRate/update/preview actions, DELETE and the System-row delete answer 403 feature_disabled before the store is read; GET passes; actionContracts drops the gated actions. Flag on: every contract declared."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
+            "expected": true,
+            "note": "Extension (tester-go): capabilities.currencyConversionV2 on and off for a restricted role and the admin branch (explicit false when off), evaluated with the request account email, same shape as the sepaRemittances cases."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/handlers/ConversionRateFlagGateTest.java",
+            "expected": true,
+            "note": "Table-driven ConversionRateFlagGate.isGated (tester-go; extending ConversionRateHandlerTest is acceptable): gated and ungated ACTION names, CRUD POST/PUT/PATCH/DELETE gated, GET and SELECTOR/DEFAULTS/CALLOUT/READ never gated, null context false; UNGATED_CONTRACTS holds serverClock, currentRates, manualCurrencyOptions only."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/CurrencyConversionKpiTelemetryTest.java",
+            "expected": true,
+            "note": "ETP-6365 KPI telemetry (tester-go): backend_manual_currency_created once per createManualCurrency only (not createManualRate/updateManualRate/preview/refusal), ISO key trimmed+upper; backend_foreign_currency_invoice_completed from InvoiceCompletionService only (single emission point) on a non-CO->CO transition with status < 400, foreign currency, not a return/credit note (rectificative doc type rule or isCorrective), flag on; invoice_type sales/purchase, currency_origin auto/manual from autoCurrencyIds; internal on both events (NeoInternalTenant); no amount/record id; NeoTelemetryService keeps currency/invoice_type/currency_origin and drops out-of-vocabulary values."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "dynamic-tax-report",
+      "flagKey": "dynamic-tax-report",
+      "$notGatedComment": "Not gated, ships whatever the flag says: the @NeoExtension migration of TaxReportHandler (its one visible effect: the MCP resource attribute reportHandler, McpResourceProvider via NeoReportCallability.reportHandlerName, changes from taxReportHandler to TaxReportHandler, as in ETP-5581), the doc_base_type / doc_is_rectificative query columns (unused off), and the tax-category selector plus the tax / tax-category ids lookups of ReportSelectorsServlet. So 'byte for byte when off' holds for the report answer and reportParameters(), not for that resource attribute.",
+      "symbols": [
+        "FLAG_DYNAMIC_TAX_REPORT",
+        "ETGO_FLAG_DYNAMIC_TAX_REPORT",
+        "etendo.go.flags.dynamic-tax-report",
+        "TaxReportFlag",
+        "TaxReportView",
+        "dynamicTaxReport"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/schemaforge/TaxReportFlag.java",
+        "src/com/etendoerp/go/schemaforge/TaxReportView.java",
+        "src/com/etendoerp/go/schemaforge/TaxReportHandler.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "expected": true,
+            "note": "Extension (tester-go): TaxReportFlag joins the table of per-account flags (targeted account on, any other off; no OBContext, no account, failed lookup, unset, non-boolean and failing provider read off)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/TaxReportHandlerTest.java",
+            "expected": true,
+            "note": "Extension (tester-go), seam dynamicViewEnabled(): flag off, the answer has no data.view and reportParameters() is the pre-ETP-6618 list (bpNameType included, no view params) and a bpNameType=legal request still reads name2; flag on, data.view per groupBy (tax / category / rateContact) with group totals equal to the old detail / summaryByCategory / summaryByRate totals for the same rows, taxIds / taxCategoryIds / search / sort applied, KPIs per transactionType (S, P, B with difference = output - input), docType names for the four kinds (ARC/APC and EM_Etsg_Isrectificative = Y are rectificative), bpNameType ignored (c_bpartner.name) and not declared."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
+            "expected": true,
+            "note": "Extension (tester-go): capabilities.dynamicTaxReport on and off for a restricted role and the admin branch (explicit false when off), evaluated with the request account email, same shape as the currencyConversionV2 cases."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "unified-support-copilot",
+      "flagKey": "unified-support-copilot",
+      "symbols": [
+        "FLAG_UNIFIED_SUPPORT_COPILOT",
+        "ETGO_FLAG_UNIFIED_SUPPORT_COPILOT",
+        "etendo.go.flags.unified-support-copilot",
+        "SupportFeatureFlags",
+        "unifiedSupportCopilot",
+        "CAPABILITY_UNIFIED_SUPPORT_COPILOT"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportAppContext.java",
+        "src/com/etendoerp/go/support/SupportCopilotTranscript.java",
+        "src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMap.java",
+        "src-util/modulescript/src/com/etendoerp/go/modulescript/EnsureSupportAccessSeedScript.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Per account: the ETGO_ACCOUNT email reaches the provider as targeting key and lowercase email plus clientId; blank email or clientId is omitted; unset, non-boolean and failing provider read false; native requires unified."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "Unified flag off: a Copilot chat id is not honoured as the case id and a reopen keeps the rating (as before); on: the chat id becomes the case id and the reopen resets the rating; GET /capabilities publishes unifiedSupportCopilot and copilotNativeSupport."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportAppContextTest.java",
+            "expected": true,
+            "note": "The app context of a support message: validated, bounded and sanitised before it reaches the ticket."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportCopilotTranscriptChatTest.java",
+            "expected": true,
+            "note": "The Copilot chat ownership check and transcript read behind the unified case."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
+            "expected": true,
+            "note": "Extension: capabilities.unifiedSupportCopilot and capabilities.copilotNativeSupport, per request account email and client, explicit false when off."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "copilot-native-support",
+      "flagKey": "copilot-native-support",
+      "symbols": [
+        "FLAG_COPILOT_NATIVE_SUPPORT",
+        "ETGO_FLAG_COPILOT_NATIVE_SUPPORT",
+        "etendo.go.flags.copilot-native-support",
+        "copilotNativeSupport",
+        "CAPABILITY_COPILOT_NATIVE_SUPPORT",
+        "SupportDiagnostics",
+        "SupportJiraEscalation",
+        "SupportAttachmentStore"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportDiagnostics.java",
+        "src/com/etendoerp/go/support/SupportDiagnosticsConfig.java",
+        "src/com/etendoerp/go/support/SupportBackendLogs.java",
+        "src/com/etendoerp/go/support/SupportGithubInsights.java",
+        "src/com/etendoerp/go/support/SupportKnownErrors.java",
+        "src/com/etendoerp/go/support/known-errors.json",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportJiraAttachments.java",
+        "src/com/etendoerp/go/support/SupportAttachmentStore.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Native requires unified: the native key alone reads off."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportDiagnosticsTest.java",
+            "expected": true,
+            "note": "POST /sws/support/diagnostics: 404 with the flag off, roadmap, known failures, known-errors catalogue and server-log of failed requests when on; bounded worker pool and its rejection path."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "Escalation to a person through the core: ticket creation or reuse, internal note, transcript, attachments."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraAttachmentsTest.java",
+            "expected": true,
+            "note": "Validation and selection of the files a user attaches in the chat before they go to the ticket."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportAttachmentStoreTest.java",
+            "expected": true,
+            "note": "Files kept in Etendo as standard attachments of the case record in the internal support panel."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-ticket-on-escalation-only",
+      "flagKey": "support-ticket-on-escalation-only",
+      "symbols": [
+        "FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY",
+        "ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY",
+        "etendo.go.flags.support-ticket-on-escalation-only",
+        "valeriaFlags",
+        "buildSessionState"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportIntegrationClient.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "valeriaFlags: every key always present, evaluated per account and client; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportIntegrationClientTest.java",
+            "expected": true,
+            "note": "The flags travel in the ADK session state (flags object) only when given."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-direct-escalation",
+      "flagKey": "support-direct-escalation",
+      "symbols": [
+        "FLAG_SUPPORT_DIRECT_ESCALATION",
+        "ETGO_FLAG_SUPPORT_DIRECT_ESCALATION",
+        "etendo.go.flags.support-direct-escalation",
+        "valeriaFlags",
+        "buildSessionState"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportIntegrationClient.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Evaluated per account and client; off by default; present in valeriaFlags."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportIntegrationClientTest.java",
+            "expected": true,
+            "note": "The flags travel in the ADK session state (flags object) only when given."
           }
         ],
         "e2e": []
