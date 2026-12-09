@@ -1006,12 +1006,14 @@ rules on the lowercase `email` attribute. Locally `etendo.go.flags.dynamic-tax-r
 `ETGO_FLAG_DYNAMIC_TAX_REPORT=true` (Tomcat restart).
 
 **What it gates** (on every channel — REST and MCP reach the same `TaxReportHandler`):
-- the answer: on, `data.view` (groups per side, KPIs, Etendo document-type names) and the view
-  parameters `groupBy`, `taxIds`, `taxCategoryIds`, `search`, `sort`, `sortDirection` are honoured;
-  `bpNameType` is ignored (always the Razón Social). Off, those parameters are ignored and the
-  answer is byte-for-byte the pre-ETP-6618 one;
-- what the MCP is told: `reportParameters()` declares the view parameters instead of `bpNameType`
-  only while the flag is on, so `generate_tax_report` advertises them only then;
+- the answer: on, `data.view` alone (groups per side, KPIs, Etendo document-type names; the
+  classic `data.purchase` / `data.sales` sections are not built) and the view parameters
+  `groupBy`, `taxIds`, `taxCategoryIds`, `search`, `sort`, `sortDirection` are honoured; `taxId`,
+  `showDetails`, `groupByBp` and `bpNameType` are ignored (always the Razón Social). Off, the view
+  parameters are ignored and the answer is byte-for-byte the pre-ETP-6618 one;
+- what the MCP is told: while the flag is on, `reportParameters()` declares the view parameters and
+  drops `taxId`, `showDetails`, `groupByBp` and `bpNameType`, so `generate_tax_report` advertises
+  the dynamic surface only then;
 - `SFWindowAccessMap`, which publishes `capabilities.dynamicTaxReport`. The SPA report viewer opens
   the Tax Report on the dynamic layout when it is `true` and on the old viewer otherwise. The SPA
   never evaluates the flag and has no key for it.

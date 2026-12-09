@@ -38,10 +38,11 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  *
  * <p><b>What it gates:</b> {@code TaxReportHandler} — on, it reads the view parameters
  * ({@code groupBy}, {@code taxIds}, {@code taxCategoryIds}, {@code search}, {@code sort},
- * {@code sortDirection}), adds the {@code view} block to its answer and declares those parameters
- * to the MCP ({@code generate_tax_report}) instead of {@code bpNameType}. Off, the handler answers
- * and declares exactly what it did before ETP-6618. Independent of {@code dynamic-reports} and
- * {@code dynamic-balance-reports}.
+ * {@code sortDirection}), answers the {@code view} block only (no classic {@code purchase} /
+ * {@code sales} sections) and declares those parameters to the MCP ({@code generate_tax_report}),
+ * dropping {@code taxId}, {@code showDetails}, {@code groupByBp} and {@code bpNameType}. Off, the
+ * handler answers and declares exactly what it did before ETP-6618. Independent of
+ * {@code dynamic-reports} and {@code dynamic-balance-reports}.
  */
 public final class TaxReportFlag {
 

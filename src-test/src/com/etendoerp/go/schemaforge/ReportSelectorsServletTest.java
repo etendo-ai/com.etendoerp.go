@@ -333,7 +333,8 @@ class ReportSelectorsServletTest {
         "bpartner", "product", "product-all", "warehouse", "project", "org",
         "account", "acctschema", "accounting", "year", "currency", "tax"
     })
-    @DisplayName("returns 200 with valid JSON for each selector type")
+    @DisplayName("returns 200 with valid JSON for each selector type; the paged data query ends"
+        + " its ORDER BY with the unique id, the count query is not ordered")
     void selectorTypeReturns200(String type) throws Exception {
       configureAuthenticatedGet(type);
 
@@ -345,6 +346,16 @@ class ReportSelectorsServletTest {
       assertTrue(json.has("items"));
       assertTrue(json.has("totalCount"));
       assertTrue(json.has("hasMore"));
+
+      // ETP-6618: LIMIT / OFFSET over an order tied on every key (two taxes with the same name)
+      // repeats or skips rows across pages; the id makes the order total. Count first, data second.
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      String countSql = sql.getAllValues().get(0);
+      String dataSql = sql.getAllValues().get(1);
+      assertFalse(countSql.contains("ORDER BY"), countSql);
+      assertTrue(dataSql.contains("ORDER BY"), dataSql);
+      assertTrue(dataSql.endsWith(", id"), dataSql);
     }
 
     @Test

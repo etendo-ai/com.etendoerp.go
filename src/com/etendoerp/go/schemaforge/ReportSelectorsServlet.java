@@ -104,6 +104,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final String CLIENT_OR_SYSTEM_NAME_SEARCH = " ad_client_id IN (:"
       + PARAM_CLIENT_ID + ", '0') AND name ILIKE :" + PARAM_SEARCH;
   private static final String ORDER_BY_ACTIVE_FIRST = "ORDER BY isactive DESC, name";
+  /** The unique last sort key of every paged selector query: its {@code id} output column. */
+  private static final String ORDER_BY_ID_TIE_BREAK = ", id";
   /** The extra item key of a selector that lists inactive rows: {@code "Y"} or {@code "N"}. */
   private static final String[] ACTIVE_FLAG_KEY = { "active" };
 
@@ -278,7 +280,10 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
 
     String fromWhereStr = sq.fromWhere.toString();
     String countSql = "SELECT COUNT(*) " + fromWhereStr;
-    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy;
+    // ETP-6618: the data query is paged (LIMIT / OFFSET below), so its order must be total: rows
+    // tied on every sort key (two taxes with the same name) would otherwise land on two pages or
+    // on none. Every selector answers its key as `id` (output column), so it is the last key.
+    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy + ORDER_BY_ID_TIE_BREAK;
 
     NativeQuery countQuery = OBDal.getInstance().getSession().createNativeQuery(countSql);
     NativeQuery dataQuery  = OBDal.getInstance().getSession().createNativeQuery(dataSql);
