@@ -154,11 +154,19 @@ final class McpDiscoverTool {
    * (a reference window edited inline from another one, a retired log) keeps no link, so the agent
    * never sends a person to a page that does not exist.</p>
    *
+   * <p>ETP-6609: every W spec row also says when the session's {@code recordUrlTemplate} does not
+   * fit it ({@link McpRecordUrls#addRecordLinkHints}): {@code recordLinks:false} when the app opens
+   * none of its records, its own {@code recordUrlTemplate} when they live under another route.</p>
+   *
    * @param header the spec's header entity, or {@code null}
    */
   static void addWindowLinks(JSONObject specJson, SFSpec spec, String specType, SFEntity header)
       throws JSONException {
-    if (!"W".equals(specType) || !opensAsWindow(spec)) {
+    if (!"W".equals(specType)) {
+      return;
+    }
+    McpRecordUrls.addRecordLinkHints(specJson, spec);
+    if (!opensAsWindow(spec)) {
       return;
     }
     String windowName = McpToolTitles.windowNameForSpec(spec, header);

@@ -28,43 +28,51 @@ import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
- * The {@code window} section of {@code MCP_CONFIG}: where the app shows a window spec, when that is
- * not the page named after the spec (ETP-6609).
+ * The {@code window} section of {@code MCP_CONFIG}: where the app shows a window spec and its
+ * records, when that is not the page named after the spec (ETP-6609).
  *
  * <h2>Shape</h2>
  * <pre>
  * {
  *   "window": {
- *     "path":   "fiscal-config",
- *     "name":   "ETGO_FiscalConfigWindowName",
- *     "reason": "the app shows SII Configuration inside its Fiscal Configuration page"
+ *     "path":    "fiscal-config",
+ *     "name":    "ETGO_FiscalConfigWindowName",
+ *     "records": false,
+ *     "reason":  "the app shows SII Configuration inside its Fiscal Configuration page"
  *   }
  * }
  * </pre>
  *
  * <p><b>Why it exists.</b> {@code etendo_discover} links a window spec at
- * {@code {app base URL}/{spec name}}, because the app routes a window by its spec name. A spec whose
- * window the app shows inside a page of another name breaks that rule: {@code sii-config} and
- * {@code sii-monitor} were linked to {@code /sii-config} and {@code /sii-monitor}, which the app does
- * not serve, while the user finds them in "Configuración Fiscal" ({@code /fiscal-config}) and
- * "Monitor Fiscal" ({@code /fiscal-monitor}). The app's routes live in its own menu, which the
- * backend cannot read, so the spec declares its page here instead of shared code naming it.</p>
+ * {@code {app base URL}/{spec name}}, and a record at {@code {app base URL}/{spec name}/{id}},
+ * because the app routes a window by its spec name. A spec whose window the app shows inside a page
+ * of another name breaks that rule: {@code sii-config} and {@code sii-monitor} were linked to
+ * {@code /sii-config} and {@code /sii-monitor}, which the app does not serve, while the user finds
+ * them in "Configuración Fiscal" ({@code /fiscal-config}) and "Monitor Fiscal"
+ * ({@code /fiscal-monitor}). And a page may open without opening the record its URL names: those
+ * two pages ignore the record id, as do the pages a spec redirects to. The app's routes live in its
+ * own menu, which the backend cannot read, so the spec declares its page here instead of shared code
+ * naming it.</p>
  *
  * <h2>Rules</h2>
  * <ul>
  *   <li>{@code path} is the page's route relative to the app base URL, as the app's menu declares
- *       it: no leading slash, no scheme. It replaces the spec name in {@code windowUrl}.</li>
+ *       it: no leading slash, no scheme. It replaces the spec name in {@code windowUrl} and in the
+ *       record links.</li>
  *   <li>{@code name} is the key of the page's name in the module's message catalog
  *       ({@link NeoMessageText}), resolved in the request language. It replaces the AD window name
  *       in {@code windowName}, unless the header customization names the window
  *       ({@code NeoHandler#windowDisplayName}). A key no source resolves is ignored, so the agent
  *       never reads a raw key as a name.</li>
- *   <li>At least one of {@code path} and {@code name} is required, and {@code reason} is mandatory:
- *       every row of this section asserts the spec name is not where the user finds the window.</li>
+ *   <li>{@code records} — a JSON boolean; {@code false} says the page does not open a record by
+ *       its id, so the spec's records get no link ({@link #recordPath}).</li>
+ *   <li>At least one of {@code path}, {@code name} and {@code records} is required, and
+ *       {@code reason} is mandatory: every row of this section asserts the spec name is not where
+ *       the user finds the window or its records.</li>
  *   <li>Read at spec level only ({@link McpEntityConfig#forSpec}): the window belongs to the
  *       spec.</li>
- *   <li>Fails closed: when the spec's configuration is unusable there is no {@code windowUrl}, as a
- *       wrong link is worse than none.</li>
+ *   <li>Fails closed: when the spec's configuration is unusable there is no {@code windowUrl} and
+ *       no record link, as a wrong link is worse than none.</li>
  * </ul>
  */
 final class McpWindowSection {
@@ -74,9 +82,11 @@ final class McpWindowSection {
 
   static final String KEY_PATH = "path";
   static final String KEY_NAME = "name";
+  static final String KEY_RECORDS = "records";
   static final String KEY_REASON = "reason";
 
-  private static final Set<String> ALLOWED_KEYS = Set.of(KEY_PATH, KEY_NAME, KEY_REASON);
+  private static final Set<String> ALLOWED_KEYS =
+      Set.of(KEY_PATH, KEY_NAME, KEY_RECORDS, KEY_REASON);
 
   /** A route relative to the app base URL: no leading slash, no scheme, no blanks. */
   private static final Pattern RELATIVE_PATH = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._~/?=&%-]*");
@@ -104,26 +114,31 @@ final class McpWindowSection {
    */
   static List<String> validate(JSONObject body) {
     List<String> problems = new ArrayList<>();
-    if (!body.has(KEY_PATH) && !body.has(KEY_NAME)) {
-      problems.add("names neither " + KEY_PATH + " nor " + KEY_NAME
+    if (!body.has(KEY_PATH) && !body.has(KEY_NAME) && !body.has(KEY_RECORDS)) {
+      problems.add("names none of " + KEY_PATH + ", " + KEY_NAME + ", " + KEY_RECORDS
           + " - declare at least one, or remove the section");
     }
-    if (body.has(KEY_PATH)) {
-      Object path = body.opt(KEY_PATH);
-      if (!(path instanceof String) || !RELATIVE_PATH.matcher((String) path).matches()
-          || ((String) path).contains("//")) {
-        problems.add(KEY_PATH + " must be the page route relative to the app base URL (e.g. "
-            + "\"fiscal-config\": no leading slash, no scheme), not " + path);
-      }
+    if (body.has(KEY_PATH) && !isRelativePath(body.opt(KEY_PATH))) {
+      problems.add(KEY_PATH + " must be the page route relative to the app base URL (e.g. "
+          + "\"fiscal-config\": no leading slash, no scheme), not " + body.opt(KEY_PATH));
     }
     if (body.has(KEY_NAME) && !(body.opt(KEY_NAME) instanceof String
         && StringUtils.isNotBlank((String) body.opt(KEY_NAME)))) {
       problems.add(KEY_NAME + " must be a message key, not " + body.opt(KEY_NAME));
     }
+    if (body.has(KEY_RECORDS) && !(body.opt(KEY_RECORDS) instanceof Boolean)) {
+      problems.add(KEY_RECORDS + " must be a JSON boolean (false: the page opens no record by id), "
+          + "not " + body.opt(KEY_RECORDS));
+    }
     if (StringUtils.isBlank(body.optString(KEY_REASON, null))) {
       problems.add(KEY_REASON + " is required, so every relocated window is auditable");
     }
     return problems;
+  }
+
+  private static boolean isRelativePath(Object path) {
+    return path instanceof String && RELATIVE_PATH.matcher((String) path).matches()
+        && !((String) path).contains("//");
   }
 
   /**
@@ -143,6 +158,28 @@ final class McpWindowSection {
         .map(body -> StringUtils.trimToNull(body.optString(KEY_PATH, null)))
         .orElse(null);
     return declared != null ? declared : spec.getName();
+  }
+
+  /**
+   * The route the app opens one of the spec's records at, as {@code {route}/{id}}: the window's
+   * route ({@link #appPath}) when the spec is a window the app shows
+   * ({@link McpDiscoverTool#opensAsWindow}) and its section does not say {@code records:false}.
+   *
+   * @param spec the spec
+   * @return the route relative to the app base URL, or {@code null} when the app opens none of the
+   *     spec's records: not a window spec, an API-only window, a page that ignores the record id,
+   *     or an unusable {@code MCP_CONFIG}
+   */
+  static String recordPath(SFSpec spec) {
+    if (spec == null || !"W".equals(spec.getSpecType()) || !McpDiscoverTool.opensAsWindow(spec)) {
+      return null;
+    }
+    McpEntityConfig.Resolved resolved = McpEntityConfig.forSpec(spec);
+    if (!resolved.isUsable() || resolved.section(NAME)
+        .map(body -> Boolean.FALSE.equals(body.opt(KEY_RECORDS))).orElse(false)) {
+      return null;
+    }
+    return appPath(spec);
   }
 
   /**

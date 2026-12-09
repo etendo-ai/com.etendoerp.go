@@ -18,8 +18,11 @@ package com.etendoerp.go.mcp;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
@@ -51,6 +54,9 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  *       publishes it either way and only the human discovers it is dead.</li>
  *   <li><b>Only a spec's primary entity has a route.</b> A line record has no page of its own, so it
  *       gets no {@code url}; the agent is meant to link to its header instead.</li>
+ *   <li><b>Only a page that opens the record (ETP-6609).</b> A spec the app does not show as a
+ *       window, or shows in a page that ignores the record id, gets no {@code url}; a spec shown
+ *       under another route links its records there ({@link #recordRoute}).</li>
  * </ol>
  *
  * <p>The template is advertised once per session by {@code etendo_discover} rather than repeated on
@@ -59,6 +65,8 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * none.</p>
  */
 public final class McpRecordUrls {
+
+  private static final Logger log = LogManager.getLogger(McpRecordUrls.class);
 
   /** Key holding the app metadata block inside the {@code etendo_discover} result. */
   static final String KEY_APP = "app";
@@ -73,6 +81,11 @@ public final class McpRecordUrls {
 
   /** Key holding a window spec's link in the {@code etendo_discover} result. */
   static final String KEY_WINDOW_URL = "windowUrl";
+  /**
+   * Key a W spec row of {@code etendo_discover} carries, set to {@code false}, when the app opens
+   * none of its records (ETP-6609): {@link #RECORD_URL_TEMPLATE} does not apply to it.
+   */
+  static final String KEY_RECORD_LINKS = "recordLinks";
 
   private static final String KEY_DATA = "data";
   private static final String KEY_ID = "id";
@@ -91,7 +104,9 @@ public final class McpRecordUrls {
 
   static final String APP_HINT = "Build a link to any record as " + RECORD_URL_TEMPLATE
       + ", where {spec} is the spec name you pass to the tools and {id} is the record id. "
-      + "Only a spec's primaryEntity has a page of its own — link a line record to its header. "
+      + "Only a window spec (type W) has record pages, and only its primaryEntity — link a line "
+      + "record to its header. A spec row with its own recordUrlTemplate uses that one instead; "
+      + "a row with recordLinks:false has no record pages, so link its window (windowUrl) instead. "
       + "These links open only for users of the app (login required): never send one to a "
       + "customer or supplier; a customer's link to their documents is the contacts action "
       + "portalLink.";
@@ -121,20 +136,59 @@ public final class McpRecordUrls {
   /**
    * Builds the Etendo Go link for one record.
    *
-   * @param specName the spec name, which doubles as the app's window segment
+   * @param route    the route the app opens the spec's records at ({@link #recordRoute})
    * @param recordId the record id
    * @return the absolute record URL, or {@code null} when the app base URL is not configured or
    *     either argument is blank
    */
-  static String buildRecordUrl(String specName, String recordId) {
-    if (StringUtils.isAnyBlank(specName, recordId)) {
+  static String buildRecordUrl(String route, String recordId) {
+    if (StringUtils.isAnyBlank(route, recordId)) {
       return null;
     }
     String baseUrl = PublicUrlResolver.resolveConfiguredAppBaseUrl();
     if (StringUtils.isBlank(baseUrl)) {
       return null;
     }
-    return PublicUrlResolver.appendPath(baseUrl, specName + "/" + recordId);
+    return PublicUrlResolver.appendPath(baseUrl, route + "/" + recordId);
+  }
+
+  /**
+   * The route the app opens a spec's records at (ETP-6609): its spec name, or the page its
+   * {@code window} section of {@code MCP_CONFIG} declares. Total: a lookup failure yields no link.
+   *
+   * @param spec the spec, may be {@code null}
+   * @return the route, or {@code null} when the app opens none of the spec's records
+   */
+  static String recordRoute(SFSpec spec) {
+    try {
+      return McpWindowSection.recordPath(spec);
+    } catch (RuntimeException e) {
+      log.debug("Could not resolve the record route of spec '{}'",
+          spec == null ? null : spec.getName(), e);
+      return null;
+    }
+  }
+
+  /**
+   * ETP-6609: tells the agent, on a W spec row of {@code etendo_discover}, when the session-wide
+   * {@link #RECORD_URL_TEMPLATE} does not fit the spec: {@code recordLinks:false} when the app opens
+   * none of its records, or the spec's own {@code recordUrlTemplate} when its records live under
+   * another route. Nothing when no app base URL is configured: there is no template then.
+   *
+   * @param specJson the spec row, mutated in place
+   * @param spec     the W spec
+   * @throws JSONException never in practice (plain values)
+   */
+  static void addRecordLinkHints(JSONObject specJson, SFSpec spec) throws JSONException {
+    if (StringUtils.isBlank(PublicUrlResolver.resolveConfiguredAppBaseUrl())) {
+      return;
+    }
+    String route = recordRoute(spec);
+    if (route == null) {
+      specJson.put(KEY_RECORD_LINKS, false);
+    } else if (!route.equals(spec.getName())) {
+      specJson.put(KEY_RECORD_URL_TEMPLATE, "{baseUrl}/" + route + "/{id}");
+    }
   }
 
   /**
@@ -159,24 +213,25 @@ public final class McpRecordUrls {
   /**
    * Adds a {@code url} to a flattened single-record result, when one can be built.
    *
-   * <p>Silently does nothing when the entity is not the spec's primary one, when no base URL is
-   * configured, or when no record id could be determined — all three are ordinary states, not
-   * errors, and none of them should cost the agent a failed call.</p>
+   * <p>Silently does nothing when the entity is not the spec's primary one, when the app opens none
+   * of the spec's records ({@link #recordRoute}), when no base URL is configured, or when no record
+   * id could be determined — all ordinary states, not errors, and none of them should cost the
+   * agent a failed call.</p>
    *
    * @param flatResult      the flattened {@code etendo_get} / {@code etendo_create} result, mutated in
    *                        place; {@code null} is tolerated
-   * @param specName        the spec name
+   * @param spec            the spec
    * @param recordId        the record id, or {@code null} to read it back from {@code flatResult}
    * @param isPrimaryEntity whether the addressed entity is the spec's header-level entity
    * @throws JSONException never in practice (the added value is a plain string)
    */
-  static void addRecordUrl(JSONObject flatResult, String specName, String recordId,
+  static void addRecordUrl(JSONObject flatResult, SFSpec spec, String recordId,
       boolean isPrimaryEntity) throws JSONException {
     if (flatResult == null || !isPrimaryEntity) {
       return;
     }
     String id = StringUtils.isNotBlank(recordId) ? recordId : extractRecordId(flatResult);
-    String url = buildRecordUrl(specName, id);
+    String url = buildRecordUrl(recordRoute(spec), id);
     if (url != null) {
       flatResult.put(KEY_URL, url);
       flatResult.put(KEY_URL_NOTE, URL_NOTE);
@@ -240,13 +295,13 @@ public final class McpRecordUrls {
       return;
     }
     Map<String, JSONObject> byId = indexById(requested);
-    Map<String, Boolean> primary = new HashMap<>();
+    Map<String, Optional<String>> routes = new HashMap<>();
     for (int i = 0; i < done.length(); i++) {
       JSONObject result = done.optJSONObject(i);
       JSONObject op = result == null ? null : byId.get(result.optString(KEY_ID));
       String recordId = result == null ? null : result.optString("recordId", null);
       if (op != null && StringUtils.isNotBlank(recordId)) {
-        addBatchUrl(result, op, recordId, primary);
+        addBatchUrl(result, op, recordId, routes);
       }
     }
   }
@@ -264,26 +319,25 @@ public final class McpRecordUrls {
 
   /** Puts the url on one committed op when its entity is the spec's primary one. */
   private static void addBatchUrl(JSONObject result, JSONObject op, String recordId,
-      Map<String, Boolean> primary) throws JSONException {
+      Map<String, Optional<String>> routes) throws JSONException {
     String spec = op.optString("spec");
     String entity = op.optString("entity");
-    if (!Boolean.TRUE.equals(
-        primary.computeIfAbsent(spec + "/" + entity, k -> isPrimary(spec, entity)))) {
-      return;
-    }
-    String url = buildRecordUrl(spec, recordId);
+    String route = routes.computeIfAbsent(spec + "/" + entity,
+        k -> Optional.ofNullable(primaryRecordRoute(spec, entity))).orElse(null);
+    String url = buildRecordUrl(route, recordId);
     if (url != null) {
       result.put(KEY_URL, url);
     }
   }
 
-  private static boolean isPrimary(String specName, String entityName) {
+  /** The record route of the spec when the entity is its primary one, else {@code null}. */
+  private static String primaryRecordRoute(String specName, String entityName) {
     try {
       SFSpec spec = McpToolRouterSupport.findActiveSpecByName(specName);
       SFEntity entity = McpToolRouterSupport.findIncludedEntity(spec.getId(), entityName);
-      return McpToolRouterSupport.isPrimaryTab(entity.getADTab());
+      return McpToolRouterSupport.isPrimaryTab(entity.getADTab()) ? recordRoute(spec) : null;
     } catch (RuntimeException e) {
-      return false;
+      return null;
     }
   }
 }

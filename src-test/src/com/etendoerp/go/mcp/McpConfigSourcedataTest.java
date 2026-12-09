@@ -96,9 +96,12 @@ class McpConfigSourcedataTest {
 
   private static final String SOURCEDATA = "modules/com.etendoerp.go/src-db/database/sourcedata";
 
-  /** {@code <!--id-->  <MCP_CONFIG><![CDATA[ … ]]></MCP_CONFIG>}, one row at a time. */
+  /**
+   * {@code <!--id-->  <MCP_CONFIG><![CDATA[ … ]]></MCP_CONFIG>}, one row at a time. Ids are
+   * alphanumeric, not just hex: the {@code dashboard} spec row is {@code DA5HB0ARD…}.
+   */
   private static final Pattern ROW = Pattern.compile(
-      "<!--([0-9A-Fa-f]{32})-->\\s*<MCP_CONFIG><!\\[CDATA\\[(.*?)]]></MCP_CONFIG>", Pattern.DOTALL);
+      "<!--([0-9A-Za-z]{32})-->\\s*<MCP_CONFIG><!\\[CDATA\\[(.*?)]]></MCP_CONFIG>", Pattern.DOTALL);
 
   /**
    * Walk up from the working directory until the sourcedata folder appears, so the test runs the
@@ -1476,13 +1479,13 @@ class McpConfigSourcedataTest {
   /**
    * ETP-6609: {@code etendo_discover} linked {@code sii-config} and {@code sii-monitor} to
    * {@code /sii-config} and {@code /sii-monitor}, which the app does not serve; the app shows them
-   * in its Fiscal Configuration and Fiscal Monitor pages. Each spec declares its page in a
-   * {@code window} section, whose name key must exist in both catalogs: an unresolved key is
-   * dropped at runtime, so a typo would silently bring back the AD window name.
+   * in its Fiscal Configuration and Fiscal Monitor pages, which open no record by id. Each spec
+   * declares its page in a {@code window} section, whose name key must exist in both catalogs: an
+   * unresolved key is dropped at runtime, so a typo would silently bring back the AD window name.
    */
   @Test
   @DisplayName("every authored window section validates and names a catalog key in en and es; "
-      + "sii-config and sii-monitor point at the fiscal pages")
+      + "sii-config and sii-monitor point at the fiscal pages and link no record")
   void windowSectionsValidateAndFiscalSpecsPointAtTheirPages() throws IOException, JSONException {
     McpConfigSections.resetForTests();
     List<String> failures = new ArrayList<>();
@@ -1508,10 +1511,12 @@ class McpConfigSourcedataTest {
     assertTrue(failures.isEmpty(), "authored window sections are invalid:\n  "
         + String.join("\n  ", failures));
 
-    assertEquals("fiscal-config", sections.get("ETGO_SF_SPEC.xml#" + SII_CONFIG_SPEC)
-        .getString(McpWindowSection.KEY_PATH));
-    assertEquals("fiscal-monitor", sections.get("ETGO_SF_SPEC.xml#" + SII_MONITOR_SPEC)
-        .getString(McpWindowSection.KEY_PATH));
+    for (String[] page : new String[][] { { SII_CONFIG_SPEC, "fiscal-config" },
+        { SII_MONITOR_SPEC, "fiscal-monitor" } }) {
+      JSONObject section = sections.get("ETGO_SF_SPEC.xml#" + page[0]);
+      assertEquals(page[1], section.getString(McpWindowSection.KEY_PATH));
+      assertFalse(section.getBoolean(McpWindowSection.KEY_RECORDS), page[1]);
+    }
   }
 
   private static ResourceBundle hintsCatalog(String language) {

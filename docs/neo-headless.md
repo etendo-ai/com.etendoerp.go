@@ -6337,6 +6337,12 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
   `APP_CATALOG` entries and the static routes of `runtime-routes.jsx`). Only `sii-config` and
   `sii-monitor` were linked to a route the app does not serve; the other 43 linked specs are
   served under their own name. A new spec whose page has another name needs a `window` section.
+- **Record links (ETP-6609).** Every `W` row also says when the session's
+  `app.recordUrlTemplate` (§4.14) does not fit it (`McpRecordUrls.addRecordLinkHints`):
+  `"recordLinks": false` when the app opens none of the spec's records — an API-only window (the
+  rule above) or a page whose `window` section says `records:false` — and the spec's own
+  `"recordUrlTemplate": "{baseUrl}/<path>/{id}"` when its records live under a declared `path`.
+  Omitted when the session template fits, and when no app base URL is configured.
 - **No menu path.** Go's menu tree lives in the SPA (`menu.json`), not in the backend, so the
   result names the window and links it but does not say under which menu group it sits.
 
@@ -6662,7 +6668,7 @@ metadata.
 | `verbs` | entity (spec applies to every entity without its own) | Hides MCP write verbs the `ETGO_SF_ENTITY` flags still enable for REST and the SPA — `create`, `update`, `delete`, `reason`, `instead` (ETP-5558). |
 | `actions` | entity (spec applies to every entity without its own) | Hides actions (declared handler actions or AD buttons) from the MCP and redirects buttons to the action to use instead — `hidden`, `redirect`, `reason` (ETP-5558). See §4.12.1.3. |
 | `list` | entity (spec applies to every entity without its own) | The columns `etendo_list` returns when the agent names none — `fields` (ETP-5848). Replaces the window's list columns. |
-| `window` | spec | Where the app shows a window spec when it is not the page named after the spec — `path`, `name`, `reason` (ETP-6609). Feeds `windowUrl` / `windowName` of `etendo_discover`. See §4.12.2. |
+| `window` | spec | Where the app shows a window spec and its records when it is not the page named after the spec — `path`, `name`, `records`, `reason` (ETP-6609). Feeds `windowUrl` / `windowName` / `recordLinks` of `etendo_discover` and the record `url`. See §4.12.2 and the section below. |
 
 ##### The `fields` section
 
@@ -6786,32 +6792,56 @@ ask for, so failing open is safe here. REST never reads the section or `GRID_SEQ
   "window": {
     "path": "fiscal-config",
     "name": "ETGO_FiscalConfigWindowName",
-    "reason": "The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page"
+    "records": false,
+    "reason": "The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page, which opens no record by id"
   }
 }
 ```
 
-`etendo_discover` links a window spec at `{app base URL}/{spec name}`, because the app routes a
-window by its spec name. A spec the app shows inside a page of another name declares that page
-here (`McpWindowSection`), so the link goes where the user actually finds it:
+`etendo_discover` links a window spec at `{app base URL}/{spec name}`, and the record links
+(§4.14) put a record at `{app base URL}/{spec name}/{id}`, because the app routes a window by its
+spec name. A spec the app shows inside a page of another name, or in a page that does not open a
+record by its id, declares it here (`McpWindowSection`), so the links go where the user actually
+finds things:
 
 - `path` — the page's route relative to the app base URL, as `menu.json` names it: no leading
-  slash, no scheme, no `//`. Replaces the spec name in `windowUrl`.
+  slash, no scheme, no `//`. Replaces the spec name in `windowUrl` and in the record links.
 - `name` — key of the page's name in the `neo_hints_<lang>.properties` catalog (or an
   `AD_MESSAGE`), resolved in the request language through `NeoMessageText`. Replaces the AD window
   name in `windowName`, and in the `etendo://specs` resources; the header customization's
   `NeoHandler#windowDisplayName` still wins over it. A key no source resolves is ignored, so the
   agent never reads a raw key as a name.
-- At least one of `path` and `name`; `reason` is mandatory.
+- `records` — JSON boolean. `false` says the page opens no record by its id (it ignores the
+  `:recordId` segment, or redirects and drops it): the spec's records get no `url` and its discover
+  row says `recordLinks:false`.
+- At least one of `path`, `name` and `records`; `reason` is mandatory.
 - **Spec level only** (`McpEntityConfig.forSpec`): the window belongs to the spec.
-- **Fails closed:** an unusable spec `MCP_CONFIG` yields no `windowUrl`, never the spec-name
-  guess.
+- **Fails closed:** an unusable spec `MCP_CONFIG` yields no `windowUrl` and no record `url`, never
+  the spec-name guess.
 
-Declared by `sii-config` (`/fiscal-config`, "Configuración Fiscal") and `sii-monitor`
-(`/fiscal-monitor`, "Monitor fiscal"). `McpConfigSourcedataTest` validates every authored
-`window` section and checks its `name` key exists in both catalogs. Record links (`url` of
-`etendo_get` / `etendo_create`, and `recordUrlTemplate`) do not read this section: they still use
-the spec name, so a record of these two specs gets a `url` the app does not open.
+**Which record links open (`McpWindowSection.recordPath`).** A record of a spec gets a `url` (and
+the session template applies to it) only when the spec is a `W` spec, the app shows its window
+(`McpDiscoverTool.opensAsWindow`, the same rule as `windowUrl`), its `MCP_CONFIG` is usable and
+its `window` section does not say `records:false`. The route is then the declared `path`, else the
+spec name. Before ETP-6609 every primary record got `{base}/{spec}/{id}`, including the API-only
+windows (`bp-location`, `tbai-config`, …), which the app does not route at all.
+
+**Declared today**, after checking how each page of the SPA reads the `:recordId` segment
+(ETP-6609 sweep; generated windows and the custom wrappers that pass their props on open the record):
+
+| Spec | `path` | `name` | `records` | Why |
+|---|---|---|---|---|
+| `sii-config` | `fiscal-config` | Configuración Fiscal | `false` | `FiscalConfigPage` ignores the record id |
+| `sii-monitor` | `fiscal-monitor` | Monitor fiscal | `false` | `FiscalMonitorPage` ignores the record id |
+| `fiscal-calendar` | | | `false` | `menu.json` redirects it to `/calendar` without `redirectKeepPath` |
+| `open-close-period-control` | | | `false` | same redirect to `/calendar` |
+| `general-ledger-configuration` | | | `false` | `GeneralLedgerConfigPage` ignores the record id |
+| `not-posted-documents` | | | `false` | the page lists documents of many windows, no record route |
+| `dashboard` | | | `false` | only `/dashboard` is served; widgets have no record page |
+
+`McpConfigSourcedataTest` validates every authored `window` section, checks its `name` key exists
+in both catalogs, and pins the two fiscal specs. A new page that ignores the record id, or a new
+spec shown under another route, needs a `window` section.
 
 ##### The `verbs` section (ETP-5558)
 
@@ -9354,7 +9384,7 @@ Two things now emit it (`McpRecordUrls`):
 "app": {
   "baseUrl": "https://go.experimental.etendo.cloud",
   "recordUrlTemplate": "{baseUrl}/{spec}/{id}",
-  "hint": "Build a link to any record as {baseUrl}/{spec}/{id}, … Only a spec's primaryEntity has a page of its own — link a line record to its header."
+  "hint": "Build a link to any record as {baseUrl}/{spec}/{id}, … Only a window spec (type W) has record pages, and only its primaryEntity — link a line record to its header. A spec row with its own recordUrlTemplate uses that one instead; a row with recordLinks:false has no record pages, so link its window (windowUrl) instead. …"
 }
 ```
 
@@ -9368,7 +9398,7 @@ link to their documents is the contacts action `portalLink`. The discover `hint`
 Asked for "the portal link of customer X, to send by WhatsApp", the agent handed over the contact's
 record url in every pilot run, a link the customer cannot open.
 
-Two rules keep the links honest, and both are enforced in code:
+Three rules keep the links honest, and all are enforced in code:
 
 1. **No configured base, no link.** The base comes from
    `PublicUrlResolver.resolveConfiguredAppBaseUrl()` (`etendo.go.app.baseUrl` / `ETGO_APP_BASE_URL`)
@@ -9379,6 +9409,14 @@ Two rules keep the links honest, and both are enforced in code:
    link, because an agent publishes it either way.
 2. **Only a spec's primary entity (tab level 0) has a route.** A line record gets no `url`; the
    agent is told to link to its header.
+3. **Only a page that opens the record (ETP-6609).** `McpWindowSection.recordPath` decides the
+   route: none for a non-`W` spec, for a window the app does not show (`opensAsWindow`) and for a
+   spec whose `window` section of `MCP_CONFIG` says `records:false` (a page that ignores the
+   record id, or a redirect that drops it); the declared `path` for a spec shown under another
+   route; the spec name otherwise. No route, no `url` (`etendo_get`, `etendo_create`,
+   `etendo_update`, the customization-served writes and `etendo_batch` alike), and the spec's
+   discover row says `recordLinks:false` so the agent does not build one from the template. See
+   §4.12.6, "The `window` section".
 
 A proxied deployment therefore **must** set `etendo.go.app.baseUrl` to the public app URL, the same
 property the image upload URL depends on.

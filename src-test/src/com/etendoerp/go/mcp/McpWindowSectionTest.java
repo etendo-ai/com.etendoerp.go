@@ -73,6 +73,7 @@ class McpWindowSectionTest {
     SFSpec spec = mock(SFSpec.class);
     when(spec.getId()).thenReturn("spec-" + (++seq));
     when(spec.getName()).thenReturn(name);
+    when(spec.getSpecType()).thenReturn("W");
     when(spec.get(McpEntityConfig.PROPERTY_MCP_CONFIG)).thenReturn(mcpConfig);
     return spec;
   }
@@ -98,7 +99,38 @@ class McpWindowSectionTest {
 
       assertEquals(BASE + "/fiscal-config", row.getString(McpRecordUrls.KEY_WINDOW_URL));
       assertEquals("Configuración Fiscal", row.getString(McpToolTitles.KEY_WINDOW_NAME));
+      assertEquals("{baseUrl}/fiscal-config/{id}",
+          row.getString(McpRecordUrls.KEY_RECORD_URL_TEMPLATE));
     }
+  }
+
+  @Test
+  @DisplayName("a page that opens no record by id keeps its window link and says recordLinks:false")
+  void pageWithoutRecordsKeepsItsWindowLinkOnly() throws Exception {
+    SFSpec spec = spec("sii-config", "{\"window\":{\"path\":\"fiscal-config\",\"records\":false,"
+        + "\"reason\":\"shown inside Fiscal Configuration, which ignores the id\"}}");
+
+    JSONObject row = discoverRow(spec);
+
+    assertEquals(BASE + "/fiscal-config", row.getString(McpRecordUrls.KEY_WINDOW_URL));
+    assertFalse(row.getBoolean(McpRecordUrls.KEY_RECORD_LINKS));
+    assertFalse(row.has(McpRecordUrls.KEY_RECORD_URL_TEMPLATE));
+    assertNull(McpWindowSection.recordPath(spec));
+  }
+
+  @Test
+  @DisplayName("an API-only window spec gets no window link and recordLinks:false")
+  void apiOnlyWindowSaysNoRecordLinks() throws Exception {
+    SFSpec spec = spec("bp-location", null);
+    Window inactive = mock(Window.class);
+    when(inactive.getId()).thenReturn("121");
+    when(inactive.isActive()).thenReturn(false);
+    when(spec.getADWindow()).thenReturn(inactive);
+
+    JSONObject row = discoverRow(spec);
+
+    assertFalse(row.has(McpRecordUrls.KEY_WINDOW_URL));
+    assertFalse(row.getBoolean(McpRecordUrls.KEY_RECORD_LINKS));
   }
 
   @Test
@@ -159,6 +191,8 @@ class McpWindowSectionTest {
   void validBodyHasNoProblems() throws Exception {
     assertEquals(List.of(), McpWindowSection.validate(
         new JSONObject(FISCAL_CONFIG).getJSONObject(McpWindowSection.NAME)));
+    assertEquals(List.of(), McpWindowSection.validate(
+        new JSONObject("{\"records\":false,\"reason\":\"page ignores the id\"}")));
   }
 
   @ParameterizedTest
@@ -170,9 +204,10 @@ class McpWindowSectionTest {
       "{\"path\":\"a//b\",\"reason\":\"r\"}",
       "{\"path\":3,\"reason\":\"r\"}",
       "{\"name\":\" \",\"reason\":\"r\"}",
-      "{\"name\":true,\"reason\":\"r\"}"
+      "{\"name\":true,\"reason\":\"r\"}",
+      "{\"records\":\"no\",\"reason\":\"r\"}"
   })
-  @DisplayName("a body without path or name, with a malformed path or name, or without reason is "
+  @DisplayName("a body without path, name or records, with a malformed one, or without reason is "
       + "refused")
   void invalidBodiesAreRefused(String body) throws Exception {
     assertFalse(McpWindowSection.validate(new JSONObject(body)).isEmpty(), body);

@@ -65,7 +65,7 @@
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
-<!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <MCP_CONFIG><![CDATA[{"window":{"path":"fiscal-monitor","name":"ETGO_FiscalMonitorWindowName","reason":"The app has no SII Monitor page: it shows this window inside its Fiscal Monitor page (/fiscal-monitor), together with the Verifactu and TicketBAI monitors"}}]]></MCP_CONFIG>
+<!--07F1C3678BE346C2B1FEFD0C8EDFBC52-->  <MCP_CONFIG><![CDATA[{"window":{"path":"fiscal-monitor","name":"ETGO_FiscalMonitorWindowName","records":false,"reason":"The app has no SII Monitor page: it shows this window inside its Fiscal Monitor page (/fiscal-monitor), together with the Verifactu and TicketBAI monitors, and that page opens no record by id"}}]]></MCP_CONFIG>
 <!--07F1C3678BE346C2B1FEFD0C8EDFBC52--></ETGO_SF_SPEC>
 
 <!--09BD7884E7014713A0AD1D2A3395875E--><ETGO_SF_SPEC>
@@ -315,6 +315,7 @@
 <!--4B056F343EAE4ACCAEB67E1B653CACF3-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--4B056F343EAE4ACCAEB67E1B653CACF3-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--4B056F343EAE4ACCAEB67E1B653CACF3-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--4B056F343EAE4ACCAEB67E1B653CACF3-->  <MCP_CONFIG><![CDATA[{"window":{"records":false,"reason":"The Not Posted Documents page lists documents from many windows and opens no record by id: /not-posted-documents/{id} shows the same list"}}]]></MCP_CONFIG>
 <!--4B056F343EAE4ACCAEB67E1B653CACF3--></ETGO_SF_SPEC>
 
 <!--57A10808C3F34A8195029346B4983494--><ETGO_SF_SPEC>
@@ -526,7 +527,7 @@
 <!--848892BCB26B4B468F056B0C63D8ECF0-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--848892BCB26B4B468F056B0C63D8ECF0-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--848892BCB26B4B468F056B0C63D8ECF0-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
-<!--848892BCB26B4B468F056B0C63D8ECF0-->  <MCP_CONFIG><![CDATA[{"window":{"path":"fiscal-config","name":"ETGO_FiscalConfigWindowName","reason":"The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page (/fiscal-config), together with the Verifactu and TicketBAI configurations"}}]]></MCP_CONFIG>
+<!--848892BCB26B4B468F056B0C63D8ECF0-->  <MCP_CONFIG><![CDATA[{"window":{"path":"fiscal-config","name":"ETGO_FiscalConfigWindowName","records":false,"reason":"The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page (/fiscal-config), together with the Verifactu and TicketBAI configurations, and that page opens no record by id"}}]]></MCP_CONFIG>
 <!--848892BCB26B4B468F056B0C63D8ECF0--></ETGO_SF_SPEC>
 
 <!--8B53F3394C0A443FBB6622869900AE6A--><ETGO_SF_SPEC>
@@ -661,6 +662,7 @@ The contact itself is the `businessPartner` entity: its name, tax ID, email (`et
 <!--A7B0DE60218B4B67B683CADB4FE52E4B-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--A7B0DE60218B4B67B683CADB4FE52E4B-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--A7B0DE60218B4B67B683CADB4FE52E4B-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--A7B0DE60218B4B67B683CADB4FE52E4B-->  <MCP_CONFIG><![CDATA[{"window":{"records":false,"reason":"The General Ledger Configuration page ignores the record id: /general-ledger-configuration/{id} shows the same page as /general-ledger-configuration"}}]]></MCP_CONFIG>
 <!--A7B0DE60218B4B67B683CADB4FE52E4B--></ETGO_SF_SPEC>
 
 <!--AC4970F09D3141CAABD02E52F76AB04D--><ETGO_SF_SPEC>
@@ -805,6 +807,7 @@ The contact itself is the `businessPartner` entity: its name, tax ID, email (`et
 <!--DA5HB0ARD00000000000000000000001-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--DA5HB0ARD00000000000000000000001-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--DA5HB0ARD00000000000000000000001-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--DA5HB0ARD00000000000000000000001-->  <MCP_CONFIG><![CDATA[{"window":{"records":false,"reason":"The dashboard widgets have no record page: the app serves only /dashboard"}}]]></MCP_CONFIG>
 <!--DA5HB0ARD00000000000000000000001--></ETGO_SF_SPEC>
 
 <!--E0AD89F210BD4687AF397206F0735FB5--><ETGO_SF_SPEC>
@@ -859,6 +862,7 @@ The contact itself is the `businessPartner` entity: its name, tax ID, email (`et
 <!--EB6BD6D721284B77B299F618A62A1600-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--EB6BD6D721284B77B299F618A62A1600-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--EB6BD6D721284B77B299F618A62A1600-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--EB6BD6D721284B77B299F618A62A1600-->  <MCP_CONFIG><![CDATA[{"window":{"records":false,"reason":"The app retired the Periods window: /open-close-period-control redirects to the Calendar page and drops the record id"}}]]></MCP_CONFIG>
 <!--EB6BD6D721284B77B299F618A62A1600--></ETGO_SF_SPEC>
 
 <!--ED05C42028074866AE26EFB6685B68E2--><ETGO_SF_SPEC>
@@ -872,6 +876,7 @@ The contact itself is the `businessPartner` entity: its name, tax ID, email (`et
 <!--ED05C42028074866AE26EFB6685B68E2-->  <POPULATE><![CDATA[N]]></POPULATE>
 <!--ED05C42028074866AE26EFB6685B68E2-->  <SPEC_TYPE><![CDATA[W]]></SPEC_TYPE>
 <!--ED05C42028074866AE26EFB6685B68E2-->  <SHOWINMCP><![CDATA[Y]]></SHOWINMCP>
+<!--ED05C42028074866AE26EFB6685B68E2-->  <MCP_CONFIG><![CDATA[{"window":{"records":false,"reason":"The app retired the Fiscal Calendar window: /fiscal-calendar redirects to the Calendar page and drops the record id"}}]]></MCP_CONFIG>
 <!--ED05C42028074866AE26EFB6685B68E2--></ETGO_SF_SPEC>
 
 <!--EE5D449475FA4E928B4B057AAF5B6516--><ETGO_SF_SPEC>

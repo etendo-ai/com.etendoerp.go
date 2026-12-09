@@ -46,6 +46,7 @@ import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFEntity;
+import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAuditTokenRefresh;
 import com.etendoerp.go.schemaforge.util.NeoButtonActionHelper;
 import com.etendoerp.go.schemaforge.handlers.ReactivationUnpost;
@@ -647,15 +648,16 @@ final class McpHookExecutor {
    * entity has a page. Before, the handler's core-shaped {@code {response:{status, data:[…]}}}
    * went out as is. A refusal goes through {@link #neoResponseToMcpResult} unchanged.
    *
+   * @param spec     the spec, for the record's route in the app
    * @param recordId the updated record, or {@code null} on a create (read back from the body)
    */
-  static JSONObject servedRecordResult(NeoResponse served, String specName, String recordId,
+  static JSONObject servedRecordResult(NeoResponse served, SFSpec spec, String recordId,
       Tab adTab) throws JSONException {
     if (isRefusal(served)) {
       return neoResponseToMcpResult(served);
     }
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(served.getBody());
-    McpRecordUrls.addRecordUrl(flat, specName, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
+    McpRecordUrls.addRecordUrl(flat, spec, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
     return McpToolRouter.wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }
 
