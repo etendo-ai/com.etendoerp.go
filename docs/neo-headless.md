@@ -1430,6 +1430,12 @@ router.
 **Fail closed.** A selector that cannot answer (error, unverifiable) refuses the write, exactly like
 one that answered and did not list the id.
 
+**System category and product filters (ETP-6412).** Both filters reuse the request's DAL connection
+without flushing pending writes or borrowing another connection from the pool. The category lookup
+is scoped to the current client. The product lookup applies those category IDs to the selector's
+product candidates. Each lookup uses a savepoint so a recoverable SQL error leaves the transaction
+usable and the affected filter can fall back to the original selector results.
+
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
 with the record's current context.
