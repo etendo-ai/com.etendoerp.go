@@ -29,8 +29,17 @@ final class McpBatchStepsSchema {
   private McpBatchStepsSchema() {
   }
 
-  /** The paragraph of the {@code etendo_batch} description that introduces the steps form. */
-  static final String DESCRIPTION = " ALTERNATIVELY send 'steps' instead of "
+  /** Catalog key of the title of {@code etendo_batch} when it offers the steps form. */
+  static final String TITLE_KEY = "etendo_batch_steps";
+
+  /** Opens the description with both forms, so the first words do not say "creates only". */
+  static final String LEAD = "Runs several calls in one, in one of two forms (never both): "
+      + "'steps', a flow of any MCP verbs (list, get, create, update, delete, action, email...; "
+      + "synchronous and not atomic, described at the end), or 'operations', cross-spec creates. "
+      + "The 'operations' form: ";
+
+  /** The paragraph of the {@code etendo_batch} description that describes the steps form. */
+  static final String DESCRIPTION = " The 'steps' form: send 'steps' instead of "
       + "'operations' (never both): a flow of any MCP verbs (list, get, create, update, delete, "
       + "action, selectors, defaults, generate_<report>, etendo_get_document_pdf, "
       + "etendo_send_document_email), at most " + McpRoutineSteps.MAX_STEPS + " steps. It is NOT "
@@ -44,7 +53,10 @@ final class McpBatchStepsSchema {
       + "If a step is delete, etendo_action or an email, a call without 'mode' only returns a "
       + "plan and a 'confirm' value: nothing runs until you send the same steps with mode:'run' "
       + "and that confirm. At most " + McpRoutineSteps.MAX_FOR_EACH_ITEMS + " items per forEach "
-      + "and " + McpRoutineSteps.MAX_CALLS + " tool calls in total.";
+      + "and " + McpRoutineSteps.MAX_CALLS + " tool calls in total; a call whose literal or "
+      + "'params' lists already exceed them is refused before anything runs. Inside 'when', a "
+      + "path a result does not have reads as null (e.g. {'$ref:find.data[0].id': null} is "
+      + "true when the list found nothing).";
 
   /** Adds the arguments of the steps form (ETP-6567) to the {@code etendo_batch} schema. */
   static void addProps(Map<String, Object> props) {

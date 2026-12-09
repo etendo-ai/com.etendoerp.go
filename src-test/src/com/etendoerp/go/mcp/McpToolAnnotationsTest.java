@@ -54,9 +54,18 @@ class McpToolAnnotationsTest {
         "etendo_list_attachments", "etendo_get_document_pdf", "etendo_extract_invoice_document", "etendo_job_status",
         "etendo_whoami", "etendo_how_to"),
         McpToolAnnotations.READ_ONLY);
-    // ETP-6567: etendo_batch is open-world: a step of its 'steps' form may send an email.
-    assertEquals(Set.of("etendo_send_document_email", "etendo_extract_invoice_document",
-        "etendo_batch"), McpToolAnnotations.OPEN_WORLD);
+    assertEquals(Set.of("etendo_send_document_email", "etendo_extract_invoice_document"),
+        McpToolAnnotations.OPEN_WORLD);
+  }
+
+  @Test
+  void batchIsOpenWorldOnlyWithItsStepsFlag() throws Exception {
+    // ETP-6567: a step of the 'steps' form may send an email; without the flag the tool only creates.
+    assertFalse(McpToolAnnotations.of("etendo_batch", false).getBoolean("openWorldHint"));
+    JSONObject on = McpToolAnnotations.of("etendo_batch", true);
+    assertTrue(on.getBoolean("openWorldHint"));
+    assertTrue(on.getBoolean("destructiveHint"));
+    assertFalse(McpToolAnnotations.of("etendo_create", true).getBoolean("openWorldHint"));
   }
 
   @Test
@@ -136,16 +145,15 @@ class McpToolAnnotationsTest {
 
   private static void assertHints(String tool, boolean readOnly, boolean destructive,
       boolean idempotent) throws Exception {
-    JSONObject hints = McpToolAnnotations.of(tool);
+    JSONObject hints = McpToolAnnotations.of(tool, false);
     assertEquals(readOnly, hints.getBoolean("readOnlyHint"), tool);
     assertEquals(destructive, hints.getBoolean("destructiveHint"), tool);
     assertEquals(idempotent, hints.getBoolean("idempotentHint"), tool);
     // Only the tools that reach outside the ERP are open-world (ETP-5715): the email send (third
     // parties) and the document extraction (an external AI model); the attachment tools hand links
     // to the user and reach nobody else.
-    // ETP-6567: etendo_batch is open-world too: a step of its 'steps' form may send an email.
     assertEquals("etendo_send_document_email".equals(tool)
-        || "etendo_extract_invoice_document".equals(tool) || "etendo_batch".equals(tool),
+        || "etendo_extract_invoice_document".equals(tool),
         hints.getBoolean("openWorldHint"), tool);
   }
 }

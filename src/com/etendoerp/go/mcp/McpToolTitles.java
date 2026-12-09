@@ -108,6 +108,26 @@ final class McpToolTitles {
   }
 
   /**
+   * Catalog title of {@code catalogName} in the current user's language, for a definition that
+   * carries its title explicitly because it differs from the tool's own catalog entry (e.g.
+   * {@code etendo_batch} with its steps form). Total: a failed language lookup reads English.
+   *
+   * @param catalogName the catalog key without the {@code title.} prefix
+   * @return the title
+   */
+  static String forCurrentUser(String catalogName) {
+    String language = null;
+    try {
+      OBContext context = OBContext.getOBContext();
+      language = context != null && context.getLanguage() != null
+          ? context.getLanguage().getLanguage() : null;
+    } catch (RuntimeException e) {
+      log.debug("Could not read the user's language for the title of '{}'", catalogName, e);
+    }
+    return of(catalogName, language);
+  }
+
+  /**
    * Display title of a per-spec tool: the spec's AD_Process (else AD_Window) name in the current
    * user's language. Total by design: a title is cosmetic, so a lookup failure returns
    * {@code null} ({@link #resolve} then humanizes the tool name) instead of dropping the tool.

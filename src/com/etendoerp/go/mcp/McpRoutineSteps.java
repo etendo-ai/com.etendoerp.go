@@ -673,12 +673,12 @@ final class McpRoutineSteps {
     }
   }
 
-  /** Evaluates a step's {@code when} against the current context. */
+  /** Evaluates a step's {@code when} against the current context; a missing path is {@code null}. */
   private static boolean holds(Step step, Ctx ctx) throws Refusal {
     Iterator<?> keys = step.when.keys();
     while (keys.hasNext()) {
       String key = String.valueOf(keys.next());
-      Object actual = McpStepReferences.resolveText(key, ctx);
+      Object actual = McpStepReferences.resolveWhenKey(key, ctx);
       Object condition = resolvedCondition(step, key, ctx);
       try {
         if (!McpStepConditions.matches(actual == ABSENT ? null : actual, condition)) {

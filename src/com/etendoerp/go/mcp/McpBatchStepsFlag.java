@@ -30,9 +30,11 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  *
  * <p><b>Toggle points.</b> {@code ToolRegistry} (whether {@code etendo_batch} declares
  * {@code steps}, {@code params}, {@code return}, {@code mode} and {@code confirm}, both in
- * {@code tools/list} and in the unknown-argument guard) and {@code McpToolRouter} (whether a call
- * with {@code steps} is routed). With the flag off the input schema of {@code etendo_batch} is the
- * one of before ETP-6567 and a call with {@code steps} is refused as an unknown argument.
+ * {@code tools/list} and in the unknown-argument guard, and its description and title),
+ * {@code McpToolAnnotations} (its {@code openWorldHint}), {@code McpHowToTool} (the usage text of
+ * {@code etendo_how_to}) and {@code McpToolRouter} (whether a call with {@code steps} is routed).
+ * With the flag off {@code etendo_batch} is published as before ETP-6567 and a call with
+ * {@code steps} is refused as an unknown argument.
  */
 public final class McpBatchStepsFlag {
 

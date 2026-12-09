@@ -1209,7 +1209,8 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         "etendo_batch",
-        "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
+        (withSteps ? McpBatchStepsSchema.LEAD : "")
+            + "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
             + "returns a jobId at once and the job commits row by row (see 'async' and "
             + "etendo_job_status). With async:false it runs atomically instead: a failure rolls "
             + "the whole batch back, so retry the whole batch after fixing the reported operation. "
@@ -1231,7 +1232,9 @@ public class ToolRegistry {
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
             + "and 'persisted' is non-empty only in the process-commit case above."
             + (withSteps ? McpBatchStepsSchema.DESCRIPTION : ""),
-        buildObjectSchema(props, withSteps ? List.of() : List.of("operations")));
+        buildObjectSchema(props, withSteps ? List.of() : List.of("operations")),
+        // ETP-6567: the catalog title says what the tool does for this account.
+        withSteps ? McpToolTitles.forCurrentUser(McpBatchStepsSchema.TITLE_KEY) : null);
   }
 
   // ── Async batch job tools (ETP-5677) ───────────────────────────────────

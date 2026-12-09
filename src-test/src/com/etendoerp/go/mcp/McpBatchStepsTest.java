@@ -266,41 +266,104 @@ class McpBatchStepsTest {
     assertEquals("R1", body.getJSONArray("completed").getJSONObject(0).getString("recordId"));
   }
 
-  @Test
-  @DisplayName("more than the maximum items in a forEach is refused before any iteration runs")
-  void forEachCap() throws Exception {
+  private static JSONArray items(int count) {
     JSONArray items = new JSONArray();
-    for (int i = 0; i <= McpBatchSteps.MAX_FOR_EACH_ITEMS; i++) {
+    for (int i = 0; i < count; i++) {
       items.put(i);
     }
-    JSONObject result = run(steps(step("many", "etendo_create", obj()).put("forEach", items)),
-        numbering());
-
-    assertTrue(result.getBoolean("isError"));
-    assertTrue(calls.isEmpty());
+    return items;
   }
 
   @Test
-  @DisplayName("the total number of tool calls is capped, and a ref-sourced forEach is checked before its first call")
-  void totalCallCap() throws Exception {
-    JSONArray ninety = new JSONArray();
-    for (int i = 0; i < 90; i++) {
-      ninety.put(i);
+  @DisplayName("more than the maximum items in a literal or $param forEach is refused before anything runs")
+  void forEachCap() throws Exception {
+    JSONObject literal = run(steps(
+        step("first", "etendo_create", obj()),
+        step("many", "etendo_create", obj()).put("forEach",
+            items(McpBatchSteps.MAX_FOR_EACH_ITEMS + 1))), numbering());
+    JSONObject param = run(steps(
+        step("first", "etendo_create", obj()),
+        step("many", "etendo_create", obj()).put("forEach", "$param.list")).put("params",
+            obj().put("list", items(McpBatchSteps.MAX_FOR_EACH_ITEMS + 1))), numbering());
+
+    for (JSONObject result : List.of(literal, param)) {
+      assertTrue(result.getBoolean("isError"));
+      JSONObject body = bodyOf(result);
+      assertEquals(422, body.getInt("status"));
+      assertTrue(body.getString("detail").contains("Nothing was run"), body.getString("detail"));
     }
+    assertTrue(events.isEmpty(), "the step before the oversized forEach must not run either");
+  }
+
+  @Test
+  @DisplayName("an exact call count over the maximum is refused before the first step, also as a plan")
+  void exactCallCountOverCapRefusedUpFront() throws Exception {
+    JSONObject flow = steps(
+        step("a", "etendo_create", obj()).put("forEach", items(90)),
+        step("b", "etendo_create", obj()).put("forEach", "$param.more")).put("params",
+            obj().put("more", items(20)));
+
+    JSONObject result = run(flow, numbering());
+    JSONObject plan = run(new JSONObject(flow.toString()).put("mode", "plan"), numbering());
+
+    for (JSONObject refused : List.of(result, plan)) {
+      assertTrue(refused.getBoolean("isError"));
+      JSONObject body = bodyOf(refused);
+      assertEquals(422, body.getInt("status"));
+      assertTrue(body.getString("detail").contains("110"), body.getString("detail"));
+    }
+    assertTrue(events.isEmpty(), "90 + 20 > 100: nothing may be written");
+  }
+
+  @Test
+  @DisplayName("a single step with a when may be skipped, so it does not count towards the exact total")
+  void conditionalStepDoesNotCountUpFront() throws Exception {
+    JSONObject result = run(steps(
+        step("a", "etendo_create", obj()).put("forEach", items(McpBatchSteps.MAX_CALLS)),
+        step("b", "etendo_update", obj()).put("when", obj().put("$param.go", true)))
+        .put("params", obj().put("go", false)), numbering());
+
+    assertFalse(result.optBoolean("isError", false), result.toString());
+    assertEquals(McpBatchSteps.MAX_CALLS, calls.size());
+  }
+
+  @Test
+  @DisplayName("a $ref-sourced forEach that would exceed the total is checked before its first call")
+  void totalCallCap() throws Exception {
     JSONArray twenty = new JSONArray();
     for (int i = 0; i < 20; i++) {
-      twenty.put(i);
+      twenty.put(obj().put("id", "P" + i));
     }
+    int[] next = { 0 };
     JSONObject result = run(steps(
-        step("a", "etendo_create", obj()).put("forEach", ninety),
-        step("b", "etendo_create", obj()).put("forEach", "$param.more")).put("params",
-            obj().put("more", twenty)), numbering());
+        step("a", "etendo_create", obj()).put("forEach", items(90)),
+        step("found", "etendo_list", obj()),
+        step("b", "etendo_create", obj()).put("forEach", "$ref:found.data")),
+        runner(args -> {
+          try {
+            return ++next[0] == 91 ? answer(twenty) : created("R" + next[0]);
+          } catch (Exception e) {
+            throw new IllegalStateException(e);
+          }
+        }));
 
     assertTrue(result.getBoolean("isError"));
-    assertEquals(90, calls.size(), "the second step must not start: 90 + 20 > 100");
+    assertEquals(91, calls.size(), "the third step must not start: 91 + 20 > 100");
     JSONObject body = bodyOf(result);
     assertEquals("b", body.getJSONObject("failedAt").getString("id"));
-    assertTrue(body.getString("detail").contains("1 earlier step(s)"), body.getString("detail"));
+    assertTrue(body.getString("detail").contains("2 earlier step(s)"), body.getString("detail"));
+  }
+
+  @Test
+  @DisplayName("the plan reports the real maximum of calls, a $ref list counted at its cap, not clipped")
+  void planReportsRealMaxCalls() throws Exception {
+    JSONObject plan = bodyOf(run(steps(
+        step("found", "etendo_list", obj()),
+        step("each", "etendo_update", obj().put("id", "$item.id")).put("forEach",
+            "$ref:found.data")).put("mode", "plan"), numbering()));
+
+    assertEquals(1 + McpBatchSteps.MAX_FOR_EACH_ITEMS, plan.getInt("maxCalls"));
+    assertTrue(calls.isEmpty());
   }
 
   @Test
@@ -359,6 +422,24 @@ class McpBatchStepsTest {
     assertEquals(2, calls.size());
     assertEquals("B", calls.get(0).getString("p"));
     assertEquals("C", calls.get(1).getString("p"));
+  }
+
+  @Test
+  @DisplayName("inside when, a path the result does not have is null: create-if-missing works on an empty list")
+  void whenOnMissingPathIsNull() throws Exception {
+    int[] next = { 0 };
+    JSONObject[] replies = { answer(new JSONArray()), created("NEW") };
+    JSONObject result = run(steps(
+        step("find", "etendo_list", obj()),
+        step("create", "etendo_create", obj()).put("when",
+            obj().put("$ref:find.data[0].id", JSONObject.NULL)),
+        step("skip", "etendo_update", obj()).put("when",
+            obj().put("$ref:find.data[0].id", obj().put("gte", "A")))),
+        runner(args -> replies[next[0]++]));
+
+    assertFalse(result.optBoolean("isError", false), result.toString());
+    assertEquals(List.of("etendo_list", "commit", "etendo_create", "commit"), events);
+    assertTrue(bodyOf(result).getJSONArray("steps").getJSONObject(2).getBoolean("skipped"));
   }
 
   @Test

@@ -83,26 +83,45 @@ final class McpStepReferences {
   }
 
   static Object resolveText(String text, McpRoutineSteps.Ctx ctx) throws McpRoutineSteps.Refusal {
+    return resolveText(text, ctx, false);
+  }
+
+  /**
+   * Resolves the reference a {@code when} key names. A path the result or the item does not have
+   * is {@link McpRoutineSteps#ABSENT} (the condition sees {@code null}), not a failure: "create it
+   * if the list found nothing" tests {@code $ref:find.data[0].id} on an empty list. A reference to
+   * a step that did not run, or was skipped, still fails: that is an error of the flow, not data.
+   */
+  static Object resolveWhenKey(String text, McpRoutineSteps.Ctx ctx) throws McpRoutineSteps.Refusal {
+    return resolveText(text, ctx, true);
+  }
+
+  private static Object resolveText(String text, McpRoutineSteps.Ctx ctx, boolean missingIsAbsent)
+      throws McpRoutineSteps.Refusal {
     if (text.startsWith(McpRoutineSteps.REF_PREFIX)) {
-      return valueOf(text, ctx);
+      return valueOf(text, ctx, missingIsAbsent);
     }
     if (text.startsWith(McpRoutineSteps.PARAM_PREFIX)) {
       String name = text.substring(McpRoutineSteps.PARAM_PREFIX.length());
       return ctx.run.params.containsKey(name) ? ctx.run.params.get(name) : McpRoutineSteps.ABSENT;
     }
     if (ctx.run.profile.advanced && ctx.hasItem && McpRoutineSteps.isItemRef(text)) {
-      return itemValue(text, ctx);
+      return itemValue(text, ctx, missingIsAbsent);
     }
     return text;
   }
 
   /** {@code $item} is the current item, {@code $item.<path>} a value of it. */
-  private static Object itemValue(String reference, McpRoutineSteps.Ctx ctx) throws McpRoutineSteps.Refusal {
+  private static Object itemValue(String reference, McpRoutineSteps.Ctx ctx, boolean missingIsAbsent)
+      throws McpRoutineSteps.Refusal {
     String path = reference.substring(McpRoutineSteps.ITEM_REF.length());
     if (path.isEmpty()) {
       return ctx.item == null ? JSONObject.NULL : ctx.item;
     }
     Object found = walk(ctx.item, McpRoutineSteps.segments(path), 0, true);
+    if (found instanceof Missing && missingIsAbsent) {
+      return McpRoutineSteps.ABSENT;
+    }
     if (found instanceof Missing) {
       throw McpRoutineSteps.refusal(ctx.run.profile, McpRoutineSteps.FIELD_STEPS, McpRoutineSteps.STEP + ctx.step.id + McpRoutineSteps.USES + reference
           + "', but the item has nothing at '" + ((Missing) found).segment + "'.");
@@ -115,7 +134,8 @@ final class McpStepReferences {
    * $ref:<id>.<path>} a value of its result. Path segments are keys, {@code [n]} or {@code .n}
    * array positions; in {@code etendo_batch} {@code [*]} maps the rest of the path over an array.
    */
-  private static Object valueOf(String reference, McpRoutineSteps.Ctx ctx) throws McpRoutineSteps.Refusal {
+  private static Object valueOf(String reference, McpRoutineSteps.Ctx ctx, boolean missingIsAbsent)
+      throws McpRoutineSteps.Refusal {
     String target = McpRoutineSteps.targetOf(reference);
     McpRoutineSteps.Done source = ctx.run.done.get(target);
     McpRoutineSteps.Profile profile = ctx.run.profile;
@@ -137,6 +157,9 @@ final class McpStepReferences {
       return source.recordId;
     }
     Object found = walk(source.body, McpRoutineSteps.segments(path), 0, profile.advanced);
+    if (found instanceof Missing && missingIsAbsent) {
+      return McpRoutineSteps.ABSENT;
+    }
     if (found instanceof Missing) {
       throw McpRoutineSteps.refusal(profile, McpRoutineSteps.FIELD_STEPS, McpRoutineSteps.STEP + ctx.step.id + McpRoutineSteps.USES + reference + "', but the "
           + "result of step '" + target + "' has nothing at '" + ((Missing) found).segment

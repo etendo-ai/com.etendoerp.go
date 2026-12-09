@@ -3221,6 +3221,47 @@ class McpToolRouterRouteTest {
     }
 
     @Test
+    @DisplayName("a step is authorized again when it runs: a '$param' spec without access stops "
+        + "the flow there and the earlier step stays committed")
+    void stepReauthorizedAtExecution() throws Exception {
+      SFSpec allowed = mockSpec();
+      SFEntity entity = mockEntity();
+      setupSpecLookup(allowed);
+      setupEntityLookup(entity, mockTab());
+      SFSpec forbidden = mock(SFSpec.class);
+      when(forbidden.getName()).thenReturn("secret-spec");
+      when(forbidden.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName("secret-spec"))
+          .thenReturn(forbidden);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(eq(forbidden), anyString(),
+          anyString())).thenReturn(false);
+      obContextMock.when(OBContext::getOBContext).thenReturn(mock(OBContext.class));
+      defaultsMock.when(() -> NeoDefaultsService.resolveDefaults(any(), isNull()))
+          .thenReturn(NeoResponse.ok(new JSONObject().put("documentNo", "<auto>")));
+      JSONArray steps = new JSONArray()
+          .put(new JSONObject().put("id", "first").put("tool", "etendo_defaults")
+              .put("args", new JSONObject().put("spec", SPEC_NAME).put("entity", ENTITY_NAME)))
+          .put(new JSONObject().put("id", "second").put("tool", "etendo_defaults")
+              .put("args", new JSONObject().put("spec", "$param.s").put("entity", ENTITY_NAME)));
+      JSONObject args = new JSONObject().put("steps", steps)
+          .put("params", new JSONObject().put("s", "secret-spec"));
+      try (MockedStatic<McpBatchStepsFlag> flag = mockStatic(McpBatchStepsFlag.class)) {
+        flag.when(McpBatchStepsFlag::isEnabled).thenReturn(true);
+
+        JSONObject result = router.route("etendo_batch", args, WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        JSONObject body = new JSONObject(contentText(result));
+        assertEquals("second", body.getJSONObject("failedAt").getString("id"));
+        assertEquals("first", body.getJSONArray("completed").getJSONObject(0).getString("id"));
+        assertTrue(body.toString().contains("Access denied"), body.toString());
+        defaultsMock.verify(() -> NeoDefaultsService.resolveDefaults(any(), isNull()),
+            org.mockito.Mockito.times(1));
+        org.mockito.Mockito.verify(mockOBDal).commitAndClose();
+      }
+    }
+
+    @Test
     @DisplayName("with the flag on a call with 'operations' still reaches the operations form")
     void operationsStillReachBatchService() throws Exception {
       JSONObject op = new JSONObject().put("id", "op1").put("spec", SPEC_NAME)

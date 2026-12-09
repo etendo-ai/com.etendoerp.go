@@ -1145,10 +1145,17 @@ Gates the `steps` form of the MCP tool `etendo_batch` (any verb as a step, `$ref
 - `ToolRegistry` — `etendo_batch` declares `steps`, `params`, `return`, `mode` and `confirm` (and `operations`
   stops being `required`) only while the flag is on, in `tools/list` and in the unknown-argument guard
   (`declaredArgumentNames`), so with it off a call carrying `steps` answers `unknown_argument`.
+- `ToolRegistry` — the description of `etendo_batch` opens with both forms and ends with the steps form, and
+  its title is the catalog's `title.etendo_batch_steps` ("Run a batch of operations") instead of
+  `title.etendo_batch` ("Create records in batch"), only while the flag is on.
+- `McpToolAnnotations` — `etendo_batch` is `openWorldHint:true` (a step may send an email) only while the flag
+  is on.
+- `McpHowToTool` — the usage text of `etendo_how_to` describes the steps form of `etendo_batch` only while the
+  flag is on; with it off it says `etendo_batch` creates many records as a job, as before.
 - `McpToolRouter` — a call carrying `steps` is routed to the steps form only while the flag is on.
 
-**Not gated:** the `operations` form (atomic sync, async job), REST `/sws/neo/batch`, the tool's title and its
-`openWorldHint` annotation (a step may send an email), and `etendo_routine` (`mcp-routines`, independent).
+**Not gated:** the `operations` form (atomic sync, async job), REST `/sws/neo/batch`, and `etendo_routine`
+(`mcp-routines`, independent).
 
 **Turning it on locally:** `etendo.go.flags.mcp-batch-steps=true` in `Openbravo.properties` (or
 `ETGO_FLAG_MCP_BATCH_STEPS=true`) and restart Tomcat. On a shared environment, create the `mcp-batch-steps`

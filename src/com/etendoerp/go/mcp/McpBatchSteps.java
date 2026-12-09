@@ -88,6 +88,8 @@ final class McpBatchSteps {
   static final int MAX_STEPS = McpRoutineSteps.MAX_STEPS;
   static final int MAX_FOR_EACH_ITEMS = McpRoutineSteps.MAX_FOR_EACH_ITEMS;
   static final int MAX_CALLS = McpRoutineSteps.MAX_CALLS;
+  /** {@link #exactCalls} of a step whose call count depends on the result of an earlier step. */
+  private static final int UNKNOWN = -1;
 
   private static final String KEY_HINT = McpConstants.KEY_HINT;
 
@@ -187,6 +189,7 @@ final class McpBatchSteps {
     List<String> irreversible = irreversibleSteps(steps);
     String hash = planHash(args.opt(PARAM_STEPS), args.opt(PARAM_PARAMS), args.opt(PARAM_RETURN));
     checkSteps(steps, checker);
+    checkBudget(steps, values);
     if (MODE_PLAN.equals(mode) || (mode == null && !irreversible.isEmpty())) {
       return plan(steps, irreversible, hash, values);
     }
@@ -271,7 +274,8 @@ final class McpBatchSteps {
       int maxCalls = 0;
       for (McpRoutineSteps.Step step : steps) {
         boolean write = WRITES.contains(step.tool);
-        int calls = callsOf(step, values);
+        int exact = exactCalls(step, values);
+        int calls = exact == UNKNOWN ? MAX_FOR_EACH_ITEMS : exact;
         maxCalls += calls;
         writes += write ? calls : 0;
         JSONObject entry = new JSONObject();
@@ -295,7 +299,7 @@ final class McpBatchSteps {
       body.put("ran", false);
       body.put(PARAM_STEPS, described);
       body.put("writes", writes);
-      body.put("maxCalls", Math.min(maxCalls, MAX_CALLS));
+      body.put("maxCalls", maxCalls);
       body.put("irreversible", new JSONArray(irreversible));
       if (irreversible.isEmpty()) {
         body.put(KEY_HINT, "Nothing was run. Send the same call with mode:'run' (or without "
@@ -312,8 +316,13 @@ final class McpBatchSteps {
     }
   }
 
-  /** Tool calls a step makes: one, or one per item of a literal or {@code $param} list; the cap for a {@code $ref} list. */
-  private static int callsOf(McpRoutineSteps.Step step, Map<String, Object> values) {
+  /**
+   * Tool calls a step makes when the call alone says how many: one, or one per item of a literal
+   * or {@code $param} list. A {@code $ref} list is known only once its step has run.
+   *
+   * @return the count, or {@link #UNKNOWN}
+   */
+  private static int exactCalls(McpRoutineSteps.Step step, Map<String, Object> values) {
     if (step.forEach == null) {
       return 1;
     }
@@ -327,7 +336,36 @@ final class McpBatchSteps {
         return ((JSONArray) list).length();
       }
     }
-    return MAX_FOR_EACH_ITEMS;
+    return UNKNOWN;
+  }
+
+  /**
+   * Refuses, before anything runs (and before a plan), a flow the caps are certain to stop half
+   * way: a literal or {@code $param} {@code forEach} longer than {@link #MAX_FOR_EACH_ITEMS}, or
+   * more than {@link #MAX_CALLS} tool calls known from the call alone. A known {@code forEach}
+   * counts whole even with a {@code when} (the engine reserves the whole list before its first
+   * iteration); a single step with a {@code when} may be skipped and a {@code $ref} list is
+   * unknown, so neither counts. The engine still enforces both caps while running.
+   */
+  private static void checkBudget(List<McpRoutineSteps.Step> steps, Map<String, Object> values)
+      throws McpRoutineSteps.Refusal {
+    int certain = 0;
+    for (McpRoutineSteps.Step step : steps) {
+      int exact = exactCalls(step, values);
+      if (step.forEach != null && exact > MAX_FOR_EACH_ITEMS) {
+        throw refusal(PARAM_STEPS, "Step '" + step.id + "': 'forEach' has " + exact + " items and "
+            + "the maximum is " + MAX_FOR_EACH_ITEMS + ". Nothing was run; use the 'operations' "
+            + "form for volumes.");
+      }
+      if (exact != UNKNOWN && (step.forEach != null || step.when == null)) {
+        certain += exact;
+      }
+    }
+    if (certain > MAX_CALLS) {
+      throw refusal(PARAM_STEPS, "These steps make " + certain + " tool calls and the maximum is "
+          + MAX_CALLS + " per call. Nothing was run; split the flow or use the 'operations' form "
+          + "for volumes.");
+    }
   }
 
   // ── Confirm token ───────────────────────────────────────────────────────

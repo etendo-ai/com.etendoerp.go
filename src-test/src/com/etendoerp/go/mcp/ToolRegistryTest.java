@@ -308,6 +308,13 @@ public class ToolRegistryTest {
     assertEquals(List.of("id", "tool", "args"), item.get("required"));
     assertTrue(on.getDescription().contains("'steps'"));
     assertFalse(new ToolRegistry().buildBatchTool(false).getDescription().contains("'steps'"));
+    // The first words and the title name both forms only when the flag offers them.
+    assertTrue(on.getDescription().startsWith(McpBatchStepsSchema.LEAD));
+    assertTrue(new ToolRegistry().buildBatchTool(false).getDescription()
+        .startsWith("Run a sequence of cross-spec create operations"));
+    assertEquals("Run a batch of operations", McpToolTitles.resolve(on, "en_US"));
+    assertEquals("Create records in batch",
+        McpToolTitles.resolve(new ToolRegistry().buildBatchTool(false), "en_US"));
   }
 
   /** ETP-5677: the job tools address a job, not a spec, and require a jobId. */
