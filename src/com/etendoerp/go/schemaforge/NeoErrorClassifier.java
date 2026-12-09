@@ -127,9 +127,23 @@ public final class NeoErrorClassifier {
    * @param code        the machine-readable {@code error.code}
    * @param rawMessage  the untranslated source text for the display message; may be {@code null}
    * @param messageKeys the AD message keys the exception carried, in order; never {@code null}
+   * @param keyedText   the display text of a {@link MessageKeyedException}, resolved when it was
+   *                    classified without the database; {@code null} for every other failure
    */
   public record Classification(int status, String code, String rawMessage,
-      List<String> messageKeys) {
+      List<String> messageKeys, String keyedText) {
+
+    /**
+     * A classification whose display text is derived from {@code rawMessage}.
+     *
+     * @param status      the HTTP status
+     * @param code        the machine-readable {@code error.code}
+     * @param rawMessage  the untranslated source text for the display message; may be {@code null}
+     * @param messageKeys the AD message keys the exception carried, in order; never {@code null}
+     */
+    public Classification(int status, String code, String rawMessage, List<String> messageKeys) {
+      this(status, code, rawMessage, messageKeys, null);
+    }
 
     /** @return whether this is a 5xx answer (logged as ERROR, never a caller's mistake) */
     public boolean isServerSide() {
@@ -189,6 +203,11 @@ public final class NeoErrorClassifier {
    * @return the message for the response body
    */
   public static String displayMessage(Classification c) {
+    if (c.keyedText() != null) {
+      // Shown after the failed write was rolled back: a database read here ran on a connection
+      // that failure may have left unusable, so a keyed refusal is worded without one.
+      return NeoErrorSanitizer.stripRowDump(NeoErrorSanitizer.redactObjectReferences(c.keyedText()));
+    }
     String message;
     switch (c.code()) {
       case CODE_BUSINESS_RULE:
@@ -243,10 +262,36 @@ public final class NeoErrorClassifier {
     if (keys.size() != 1 || !("@" + keys.get(0) + "@").equals(c.rawMessage())) {
       return MSG_BUSINESS_RULE;
     }
-    String text = NeoMessageText.catalogText(keys.get(0));
-    // A pattern with placeholders needs arguments the classification does not carry: formatted
-    // without them it would show a literal {0}, so the generic sentence is the safer answer.
-    return text != null && !text.isBlank() && text.indexOf('{') < 0 ? text : MSG_BUSINESS_RULE;
+    String text = catalogTextWithoutPlaceholders(keys.get(0));
+    return text != null ? text : MSG_BUSINESS_RULE;
+  }
+
+  /**
+   * The catalog text of {@code key} in the request language, or {@code null}. A pattern with
+   * placeholders needs arguments the classification does not carry: formatted without them it
+   * would show a literal {0}, so it counts as no text.
+   */
+  private static String catalogTextWithoutPlaceholders(String key) {
+    String text = NeoMessageText.catalogText(key);
+    return text != null && !text.isBlank() && text.indexOf('{') < 0 ? text : null;
+  }
+
+  /**
+   * The display text of a keyed refusal, without the database: the catalog text in the request
+   * language; else the text the exception was resolved to when it was thrown, on a healthy session
+   * ({@link MessageKeyedException#withArgs} words it in the request language, with its arguments);
+   * else the generic sentence. A text that is the key itself or still holds an {@code @Key@} token
+   * was never resolved and is not shown.
+   */
+  private static String keyedText(MessageKeyedException keyed) {
+    String catalog = catalogTextWithoutPlaceholders(keyed.getMessageKey());
+    if (catalog != null) {
+      return catalog;
+    }
+    String own = keyed.getMessage();
+    boolean resolved = own != null && !own.isBlank() && !own.equals(keyed.getMessageKey())
+        && own.indexOf('@') < 0;
+    return resolved ? own : MSG_BUSINESS_RULE;
   }
 
   private static Classification classifySqlState(SQLException sql, boolean delete) {
@@ -301,7 +346,7 @@ public final class NeoErrorClassifier {
         // The key, not the message: getMessage() is already translated (or echoes the key), so
         // there is nothing left to translate and it would fall back to the generic text.
         return new Classification(STATUS_UNPROCESSABLE, CODE_BUSINESS_RULE,
-            "@" + keyed.getMessageKey() + "@", List.of(keyed.getMessageKey()));
+            "@" + keyed.getMessageKey() + "@", List.of(keyed.getMessageKey()), keyedText(keyed));
       }
     }
     Throwable head = chain.get(0);

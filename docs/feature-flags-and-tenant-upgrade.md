@@ -195,6 +195,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `psd2-sync-refresh` | `etendo.go.flags.psd2-sync-refresh` | `ETGO_FLAG_PSD2_SYNC_REFRESH` | absent ⇒ **`false`** (manual bank sync reads what Salt Edge already holds, as before ETP-6500; on: it asks Salt Edge to refresh first; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
@@ -241,7 +242,7 @@ evaluated account-less and gets the default (off). Only behaviour is gated: the 
 columns of `M_Transaction`, their triggers and the `ETGO_SF_*` configuration ship unconditionally, so
 run `update.database` and check `ad_scd_check` = 0 before targeting any account. The flag is not access control: with it off the `/transactions` rows (and the new `etgoWarehouse`, `etgoDocKind` and `etgoDocHeaderId` fields) stay readable under the role's entity and organization access; it only withholds `etgoStockAfter`, `etgoProcessTime` and `etgoUomSymbol` and hides the tab.
 
-`etgoProcessTime` is the time of day under each movement's date: `M_TRANSACTION.TRXPROCESSDATE` (timestamp without time zone, the server wall clock) as an ISO local date-time string `yyyy-MM-ddTHH:mm:ss`, fractions dropped and no time-zone conversion. It comes from the same statement as `etgoStockAfter` (no extra query), is display only (it changes neither ordering nor any other field), and is absent from a row with no process date.
+`etgoProcessTime` is the date and time of each movement, the one date the Movements tab and the side panel use: `M_TRANSACTION.TRXPROCESSDATE` (`timestamp without time zone`, the server wall clock) rendered as an **instant with the server's real offset**, `yyyy-MM-dd'T'HH:mm:ss+HH:mm` (e.g. `2026-12-05T01:30:00+00:00`), fractions dropped, byte for byte what core gives `created`/`updated` (ETP-6620; before it the field was the bare wall clock `yyyy-MM-ddTHH:mm:ss`, which a client in another zone showed shifted). It is produced by `NeoDateFormat.toWireInstant` (core's own `JsonUtils` writer) in the JVM default zone (`ZoneId.systemDefault()`), never hardcoded to UTC, and the offset is the one in force at that instant, so it follows DST. The client converts it to the user's zone. It is NOT a business-date civil value (`toWireDateTime`, offset-free by design): it is a moment, and a client in another zone can only show the right time and day by converting it. It comes from the same statement as `etgoStockAfter` (no extra query), is display only (it changes neither ordering nor any other field), and is absent from a row with no process date. Filtering is the client's half of the same contract: a `transactionProcessDate` date-only criterion must carry `minutesTimezoneOffset` (the client's offset in minutes east of UTC, e.g. `-180` for Córdoba); core's `AdvancedQueryBuilder` converts the client's calendar day to the server wall clock with it and expands a date-only value to `00:00:00`..`23:59:59.999` of that day. Without the key the day is taken in the server zone. Core reads the server's own offset at "now", so on a server whose zone observes DST a bound beyond a server DST change can be off by that shift (production runs in UTC; not worked around).
 
 The email reaches each call site in one of two ways, and the split is the point — resolving it
 implicitly inside the shared evaluator would be wrong for the second group:
@@ -849,6 +850,84 @@ the flag gate from `InvoiceInboxHeaderHandler` (the handler stays: it serves `di
 `InvoiceInboxFlag.java` and its test, delete `FLAG_INVOICE_INBOX` from `GoFeatureFlags`, remove this
 section and the configuration-table row, and delete the hosted setting. Keep the registry feature
 entry in `etendo_schema_forge`.
+
+### `custom-fields` (ETP-6587) — backend-only, per account, off by default
+
+Gates the **behaviour** of custom fields (etendo-ai/etendo-ai#12, built on the ETP-5977
+configurable-attributes PoC), never its schema. Positive polarity: `true` = custom fields are
+enabled. Default and every failure = `false`. The `ETGO_ATTR_*` tables, their AD rows and the
+`attribute-definition` spec ship unconditionally.
+
+**What it gates** (403 `feature_disabled`, `messageKeys = [ETGO_CustomFieldsDisabled]`, a
+catalog-only key in `neo_hints_{en,es}.properties`):
+- every request on the `attribute-definition` spec, on every surface and channel (REST single and
+  batch, MCP): reads, creates, updates and deletes of `attributeDefinition` (including
+  `?attributeTargets=true` and `?attrSpec=`), `attributeValue` and `enumOption`;
+- any NEO CRUD request of **any** spec that carries one of the attribute list parameters `attrGrid`,
+  `attrFilters`, `attrFilterDef`, `attrFilterMin`, `attrFilterMax`, `attrFilterPrefix`,
+  `attrFilterEq`, `attrSortDef` or `attrSortDir`. Presence is enough, whatever the value: the
+  parameters are refused, never silently ignored. A request without them is untouched and does not
+  even evaluate the flag;
+- `SFWindowAccessMap`, which publishes `capabilities.customFields` (per account, outside the admin
+  branch, `false` on any error) for the Settings entry (ETP-6589), the tab (ETP-6590) and the grid
+  columns (ETP-6591). The SPA never evaluates the flag and has no key for it.
+
+**The toggle points.** All call `CustomFieldsFlag`, never the key:
+- `AttributeDefinitionReadHandler`, `AttributeValueHandler` and `AttributeEnumOptionHandler`
+  (`com.etendoerp.go.schemaforge.handlers`), the `@NeoExtension(spec = "attribute-definition", ...)`
+  customizations of the spec's three entities, return `CustomFieldsFlag.refusalIfDisabled()` from
+  `handle`. The pre-hook short-circuits on `>= 400`, so nothing of the spec is served while off.
+- The same three classes return `CustomFieldsFlag.readPredicatesIfDisabled()` from
+  `readPredicates`: off, an always-false predicate. It exists for the `?_distinct=<field>` value
+  fetch, which `NeoCrudHandler` serves without running the pre-hooks; off, it answers an empty
+  value list instead of leaking definition names.
+- `NeoServletSupport.handleWithDefaultStep`, the one shared call:
+  `CustomFieldsFlag.refusalForListParameters(context)`. It names no spec or entity. When on, the
+  same call also refuses parameters the list would ignore (orphans, a combination with `criteria`
+  or `_sortBy`; see `product-attributes.md`). The feature's list page and grid are reached through
+  the generic `NeoListContributor` hook, not a direct call.
+- `SFWindowAccessMap`: `CustomFieldsFlag.isEnabledFor(accountEmail)`.
+
+**Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
+(ETP-5785), so with the flag off a write on the spec is refused by the preflight first when it fails
+one of its checks, and only a write that passes it gets the `403 feature_disabled`:
+- `422 REFERENCE_NOT_ALLOWED` for **any** `POST` or `PUT` that carries a reference checked against a
+  selector the gate itself hides: `spec` (or `table`) of an `attributeDefinition`, and
+  `attributeDefinition` of an `attributeValue` or an `enumOption`. Off, those selectors answer no
+  rows, so the reference "cannot be verified" and the preflight refuses it before the 403;
+- `404 Record not found` for a `PUT`/`DELETE` of a row that is not there;
+- `400 unknown_reference` for a reference to a record that does not exist.
+
+Nothing is persisted on any of these paths, REST single or batch; the answers differ only in the
+status. A client must therefore treat `403 feature_disabled` **and** these preflight refusals as
+"custom fields are not available", and decide availability from `capabilities.customFields`, never
+from the status of a write.
+
+**The one gate.** `CustomFieldsFlag` (`com.etendoerp.go.attributes`) is the only reader of
+`GoFeatureFlags.FLAG_CUSTOM_FIELDS`, with the same shape as `InvoiceInboxFlag`: `isEnabled()` (request
+account via `GoAccountResolver.currentAccountEmail()` plus the `OBContext` tenant), `isEnabled(email,
+clientId)` for callers that do not run as the account owner, and `isEnabledFor(email)` for
+`SFWindowAccessMap`. It caches nothing. Evaluate it at request entry only.
+
+**Targeting.** Per account on the hosted arms: `FeatureFlagContext.forAccount(<ETGO_ACCOUNT email>)`
+plus `clientId`. Write Datadog rules on the lowercase `email` attribute only, against lowercase
+values. With no resolvable account the context carries `clientId` only and the default stays off.
+
+**Turning it on locally:** `etendo.go.flags.custom-fields=true` in `Openbravo.properties` (or
+`-Detendo.go.flags.custom-fields=true`, or `ETGO_FLAG_CUSTOM_FIELDS=true` in Tomcat's environment),
+with no Datadog/ConfigCat arm selected, then restart Tomcat.
+
+**Rollout prerequisite:** before targeting anyone on a shared environment, create the
+`custom-fields` **boolean** setting in Datadog Experimental/Production with default `false`, then add
+rules on the lowercase `email` attribute (ETP-6592). An undefined key resolves to `false`.
+
+**Retirement (TTL 2027-03-31, placeholder until ETP-6592 plans the alpha):** custom fields then ship
+to everyone. Unwrap the toggle points (the `refusalIfDisabled` call of the three handlers, deleting
+`AttributeValueHandler` and `AttributeEnumOptionHandler` if they do nothing else, the
+`refusalForListParameters` call in `NeoServletSupport`, the `SFWindowAccessMap` capability), delete
+`CustomFieldsFlag.java`, its test and the `ETGO_CustomFieldsDisabled` catalog key, delete
+`FLAG_CUSTOM_FIELDS` from `GoFeatureFlags`, remove this section and the configuration-table row, and
+delete the hosted setting. Keep the registry feature entry in `etendo_schema_forge`.
 
 ### `sepa-remittances` (ETP-6148) — backend-only, per account, off by default
 

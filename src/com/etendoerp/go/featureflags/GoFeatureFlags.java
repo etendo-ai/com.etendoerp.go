@@ -388,6 +388,19 @@ public final class GoFeatureFlags {
   public static final String FLAG_INVOICE_INBOX = "invoice-inbox";
 
   /**
+   * ETP-6587 — whether custom fields (etendo-ai/etendo-ai#12) are switched on for an account: the
+   * {@code attribute-definition} spec and the {@code customFields} capability of
+   * {@code SFWindowAccessMap}. Gates behaviour only: the {@code ETGO_ATTR_*} tables ship
+   * unconditionally.
+   *
+   * <p><b>Targeted per account</b>, as {@link #FLAG_INVOICE_INBOX}: the context carries the account
+   * email and {@code clientId}. The local arm is {@code etendo.go.flags.custom-fields} /
+   * {@code ETGO_FLAG_CUSTOM_FIELDS}. Backend-only; TTL 2027-03-31, a placeholder until the alpha
+   * rollout (ETP-6592) is planned with product.
+   */
+  public static final String FLAG_CUSTOM_FIELDS = "custom-fields";
+
+  /**
    * ETP-5889 — whether the Product window's "Movements" tab (the history of stock movements of a
    * product) is switched on for an account. Gates behaviour only: the two stored computed columns of
    * {@code M_Transaction} ({@code EM_Etgo_Warehouse_ID}, {@code EM_Etgo_Doc_Kind}), their triggers, the

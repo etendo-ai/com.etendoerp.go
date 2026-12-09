@@ -130,6 +130,29 @@ public final class NeoDateFormat {
   }
 
   /**
+   * Renders a real <b>instant</b> (a process timestamp, a "when did this happen" moment) as an ISO
+   * datetime that carries its offset, {@code yyyy-MM-dd'T'HH:mm:ss+HH:mm}, second precision, in the
+   * server's own zone — byte for byte what core's {@code DataToJsonConverter} gives {@code created} /
+   * {@code updated} (e.g. {@code 2026-12-05T01:30:00+00:00}): core's own writer
+   * ({@code JsonUtils.createDateTimeFormat} + {@code convertToCorrectXSDFormat}, the pair
+   * {@link #toAuditToken} also uses), so no pattern of ours.
+   *
+   * <p>This is the opposite choice to {@link #toWireDateTime}, on purpose. A business date is a civil
+   * datum and asserting a zone on it is wrong (ETP-5100). A process timestamp such as
+   * {@code M_Transaction.TrxProcessDate} is a moment: its column is {@code timestamp without time zone}
+   * holding the server wall clock, and a client in another zone can only show the right time and day by
+   * converting an instant. The offset comes from the JDK for that very instant in the server zone (never
+   * hardcoded to UTC), so DST is right on both sides of a change. It is not {@link #toAuditToken}: that
+   * one is a concurrency token (milliseconds, takes a raw {@code updated}).
+   *
+   * @param ts the moment to render, read in the server's zone; may be {@code null}
+   * @return the offset-bearing wire datetime, or {@code null} when {@code ts} is {@code null}
+   */
+  public static String toWireInstant(java.util.Date ts) {
+    return ts == null ? null : JsonUtils.convertToCorrectXSDFormat(JsonUtils.createDateTimeFormat().format(ts));
+  }
+
+  /**
    * Renders a business timestamp as the canonical wire date {@value #ISO_DATE} (day only),
    * in the server's own zone. Same rationale as {@link #toWireDateTime}, for the callers
    * whose payload carries no time half.
