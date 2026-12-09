@@ -492,6 +492,10 @@ public class McpToolRouter {
     // Position is ETP-5405's and is load-bearing: AFTER the parent gate above, so a provider
     // cannot serve rows belonging to a parent the caller never asked about (IMP-40), and before
     // getAdTabOrThrow, so a tab-less entity is reached at all.
+    //
+    // ETP-6248: such a list skips buildWhereFromFilters below, so the caller's filters and orderBy
+    // are settled on the provided rows instead (McpProvidedListQuery): the customization's own
+    // inputs are left to it, the rest are applied before paging or refused, never dropped.
     JSONObject handled = McpHookExecutor.runReadProvider(specName, entityName, null, sfEntity,
         McpHookExecutor.buildReadProviderParams(filters, parentId, offset, limit, orderBy), args,
         offset, limit);

@@ -7758,8 +7758,9 @@ Other MCP-only refusals declared in §4.12.6:
 | a handler's 403 refusal, e.g. an aging report the role may not run (ETP-5852, M-154) | `403` with the handler's body | `error:"forbidden"` (`McpSupportInternals#errorCodeForStatus`, also for batch rows); it read `validation_error`, as if the request could be fixed |
 | `etendo_action` refused because the period is not open (`PeriodNotAvailable` / `PeriodNotValid`) (ETP-5852, M-193) | the refusal text only | also `period`: the record's `accountingDate` and the period that covers it in the calendar of the organization that controls periods — `id` (the `open-close-period-control/periodControl` record), `name`, `documentCategory` and its `status` for that category (`open`, `closed`, `neverOpened`, `permanentlyClosed`), or `exists:false` (`McpPeriodRefusal`); the keyed hint points at `period.id` |
 | `totalRows` of a paged list (ETP-5852, M-1) | core's default: while more rows remain it is an estimate, rows shown + 1 (the grid only needs to know there is more) | the real count of the records matching the filters and read predicates, on every page: `etendo_list` sends `_noCount=false`, one count query per call |
-| `etendo_list` / list `GET` with an offset at or past the end (ETP-5837, QA CP-16) | core's grid behaviour (`DefaultJsonDataService.fetch`): an empty page with `startRow > 0` is fetched again from row 0, so the first page comes back with `startRow: 0` | an empty page: `data: []`, `startRow` = the requested `offset`, `endRow` = `offset - 1` (no row served), `totalRows` unchanged (`McpListPaging#emptyPageWhenPastEnd`, applied in `handleList` right after the fetch, before the read hook). Detected structurally: core's `startRow` differs from the requested offset only when it restarted. Before, `etendo_list(offset:7)` over 7 rows answered the same 7 rows, so an agent paging until an empty page never got one. The REST list keeps core's answer. A customization that serves the list itself (read provider) pages on its own and is not affected |
+| `etendo_list` / list `GET` with an offset at or past the end (ETP-5837, QA CP-16) | core's grid behaviour (`DefaultJsonDataService.fetch`): an empty page with `startRow > 0` is fetched again from row 0, so the first page comes back with `startRow: 0` | an empty page: `data: []`, `startRow` = the requested `offset`, `endRow` = `offset - 1` (no row served), `totalRows` unchanged (`McpListPaging#emptyPageWhenPastEnd`, applied in `handleList` right after the fetch, before the read hook). Detected structurally: core's `startRow` differs from the requested offset only when it restarted. Before, `etendo_list(offset:7)` over 7 rows answered the same 7 rows, so an agent paging until an empty page never got one. The REST list keeps core's answer. A customization that serves the list itself (read provider) and pages it on its own is not affected; one that does not is paged by `McpProvidedReadShaper#page`, which answers the same empty page (ETP-6248) |
 | `etendo_list` filter value of the wrong type — a word on a number, a date that is not `YYYY-MM-DD`, a boolean other than `true`/`false`, on equality, `gt/gte/lt/lte`, `between` and every `in` element (ETP-5914, ETP-5852) | n/a (the REST list takes core's criteria) | **422 `validation_error`** with `field`, `expectedType` and `received`, nothing read (`McpBusinessFilters#formatHqlValue`). Before: a number answered 500 `DataException`, a date was cleaned to empty and the filter matched everything, a boolean read as `false` |
+| `etendo_list` `filters` / `orderBy` on a list a customization serves in its READ pre-phase — `product/stock`, `product/price`, `purchase-invoice/paymentDetails`, the invoices' `accounting`, `financial-account/accountingConfiguration`, `general-ledger-configuration/General`, `not-posted-documents/header` and every other one (ETP-6248) | the handler's own body: query params it does not read are ignored, as any REST query string param is | a filter the customization reads is its input and is left to it; any other is applied to the rows before paging with the generic operators, or refused with **422 `unknown_filter_field`** when no row carries it; `orderBy` likewise sorts the rows or is refused. `totalRows` is the count after filtering (§4.12.46) |
 | list of `contacts/customer` or `contacts/vendorCreditor` without `parentId` (ETP-5852) | every business partner — the role tabs carry no AD filter | only the partners holding the role (`isCustomer` / `isVendor`), via the `readPredicates` of `handlers.ContactCustomerTabHandler` / `ContactVendorTabHandler` (`ContactRoleListScope`, MCP origin only; the same classes carry the contact type guard); a list with `parentId` is unchanged |
 | payment header buttons `aPRMAddScheduledpayments`, `aprmExecutepayment`, `aPRMReversePayment`, `aPRMReconcilePayment`, `aeatsiiSend`, `etblkpBulkposting`, `posted`, `psd2GenerateBankPayment`, and `retryPisPayment` / `pisPaymentStatus` on the payment record | served | **405** (`MCP_CONFIG.actions.hidden`), absent from `view:"actions"` |
 | payment header *Eliminar* (`eTPRRemovePayment`) on a void (`RPVOID`) or `pisLocked` payment | **served** — the handler does not refuse it; the SPA simply does not offer the button there | **422**, nothing changed (`ReactivatePaymentHandler`, MCP origin only). On any other status it reactivates and deletes on both channels |
@@ -18594,3 +18595,66 @@ documentation describe Etendo Classic.
   - Telemetry verb `how_to`.
 - Nothing reaches a claude.ai/desktop model that answers without searching any tool; the connector's
   display name, chosen by the user, is the only text it sees up front.
+
+#### 4.12.46 `etendo_list` filters and sorts a list a customization serves (ETP-6248)
+
+**The problem.** A customization that answers a list GET in its READ pre-phase
+(`McpHookExecutor#runReadProvider`) — to enrich the rows, or because the entity has no tab — takes
+the list out of the generic query, which is where `McpQuerySupport#buildWhereFromFilters` applies
+and validates `filters`. `McpProvidedReadShaper` paged and projected such a list (ETP-5852) but did
+not filter it, so on `product/stock`, `product/price`, `purchase-invoice/paymentDetails`,
+`purchase-invoice/accounting`, `sales-invoice/accounting`,
+`financial-account/accountingConfiguration`, `general-ledger-configuration/General` and
+`not-posted-documents/header`, `filters:{nope:1}` answered 200 with every row and `orderBy` did
+nothing — the silent drop ETP-5184 had closed on the generic path.
+
+**What happens now** (`McpProvidedListQuery`, MCP only). The params the customization is handed are
+an `McpReadProviderInputs` map that records which keys it looks up. After it answers, each filter
+key is settled in this order:
+
+1. **The customization read it** — it is its own input (`businessPartnerId` and `months` of
+   `contacts/bp-stats`, `document` / `dateFrom` / `dateTo` / `accountingStatus` of
+   `not-posted-documents/header`, `selectedOrgId` of `general-ledger-configuration/General`) and is
+   left to it. Only plain values reach a customization, so an operator on one of its inputs is refused
+   (`422 validation_error`, "send it as a plain value").
+2. **It is the parent link naming the `parentId` the customization read** — the scope it already
+   applied, not a row condition (the stock rows do not name their product).
+3. **A row carries it** — applied to the rows **before paging**, with the generic path's operators:
+   exact match, `gt` / `gte` / `lt` / `lte`, `between`, `in`, `contains`. The type is read from the
+   rows: a number compares by value, a boolean as a boolean, an ISO date or date-time by its date,
+   a field with a `$_identifier` companion is a reference compared by id (and `contains` on it is
+   refused, as on the generic path), anything else as exact text. A value of the wrong type, an
+   unknown operator or a malformed `between` / `in` gets the generic path's 422.
+4. **Otherwise** — **422 `unknown_filter_field`**, with `available` naming the fields the rows
+   carry and the inputs the customization reads. A `$` companion key is always refused this way,
+   even when every row carries it (`warehouse$_identifier`): it is display data, not a field, and
+   the generic path refuses it with the same code and message. Filter on the field itself
+   (`warehouse`, by id) instead.
+
+`orderBy` (comma-separated, `-field` or `field desc`) is left to a customization that read
+`_sortBy`; otherwise it sorts the rows before paging — a reference by its identifier, nulls last
+ascending and first descending, `id` as the tie-break — or is refused (`orderBy` not available)
+when no row carries the field. A named `status` filter is an HQL fragment and cannot be evaluated on
+rows: on these lists `status` is a plain row field, as on an entity that declares no named filters
+(none of the eight above declares any).
+
+**Edge cases.**
+- **Empty list.** With no rows to read fields from, a key is judged against the fields the spec
+  declares for the entity (`McpQuerySupport#availableFilterNames`). A tab-less entity declares none,
+  so nothing is judged there and the answer stays the empty list.
+- **A customization that paged itself** (it read `_startRow` / `_endRow`) returned a page; filtering
+  or sorting that page would not give the right page of the whole list, so a filter or sort it did
+  not take is refused instead.
+- **A customization that read the params as a whole** (`entrySet`, `keySet`, a copy) saw every
+  filter; nothing is applied after it, and it is paged as before.
+- **A body that is not a row list** (a summary object) has nothing to filter: every filter and the
+  sort must be the customization's inputs, or they are refused.
+
+**`totalRows`.** On these lists it is now the number of rows **after** filtering, before paging —
+the same meaning as on the generic list (§4.12.9, ETP-5852 M-1). Without filters it is unchanged:
+the larger of the rows returned and the customization's own total. Paging is also applied whenever
+the customization did not read the paging params; before, a list of at most `limit` rows ignored
+`offset`.
+
+**REST is unchanged**: the SPA reads the customization's own body; the map, the filtering and the
+refusals exist only on `etendo_list` (declared in §4.12.9).

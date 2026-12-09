@@ -64,6 +64,8 @@ final class McpHookExecutor {
   /** {@code 202 Accepted}: the handler queued the request; for DELETE, not yet deleted. */
   private static final int HTTP_ACCEPTED = 202;
   private static final String HTTP_METHOD_GET = "GET";
+  private static final String PARAM_FILTERS = "filters";
+  private static final String PARAM_ORDER_BY = "orderBy";
 
   private McpHookExecutor() {
   }
@@ -135,17 +137,21 @@ final class McpHookExecutor {
    * @param sfEntity   the entity configuration, whose {@code Java_Qualifier} is resolved
    * @param queryParams the provider's inputs, built by {@link #buildReadProviderParams}; never
    *                   {@code null}
-   * @param args       the tool arguments, for the {@code fields} projection (ETP-5852)
+   * @param args       the tool arguments, for the {@code fields} projection (ETP-5852) and, on a
+   *                   list, the caller's {@code filters} and {@code orderBy} (ETP-6248)
    * @param offset     the caller's first row on {@code etendo_list}, {@code null} on a get
    * @param limit      the caller's page size on {@code etendo_list}, {@code null} on a get
    * @return the MCP result when the customization served the read — in the generic read's shape,
-   *         paged and projected ({@link McpProvidedReadShaper}) — or {@code null} to carry on
-   *         with the generic path
+   *         filtered, sorted, paged and projected ({@link McpProvidedReadShaper}) — or {@code null}
+   *         to carry on with the generic path
    * @throws JSONException when the customization's response cannot be converted
    */
   static JSONObject runReadProvider(String specName, String entityName, String recordId,
       SFEntity sfEntity, Map<String, String> queryParams, JSONObject args, Integer offset,
       Integer limit) throws JSONException {
+    // ETP-6248: records which params the customization reads, so the caller's filters it does
+    // not take as inputs can be applied to its rows — or refused — instead of dropped.
+    McpReadProviderInputs inputs = new McpReadProviderInputs(queryParams);
     NeoContext ctx = NeoContext.builder()
         .specName(specName)
         .entityName(entityName)
@@ -158,7 +164,7 @@ final class McpHookExecutor {
         // ETP-5852: the read's pre-phase is an MCP call like the others built here; without the
         // flag a customization could not tell an agent's read from the app's.
         .mcpOrigin(true)
-        .queryParams(queryParams)
+        .queryParams(inputs)
         .build();
     NeoExtensionResult result = NeoExtensionDispatcher.dispatch(NeoExtensionRequest.builder()
         .qualifier(sfEntity.getJavaQualifier())
@@ -169,7 +175,31 @@ final class McpHookExecutor {
         .context(ctx)
         .build());
     NeoResponse response = result.response();
-    return response != null ? McpProvidedReadShaper.shape(response, args, offset, limit) : null;
+    if (response == null) {
+      return null;
+    }
+    McpProvidedListQuery query = recordId == null && offset != null && limit != null
+        ? listQuery(sfEntity, args, inputs) : null;
+    return McpProvidedReadShaper.shape(response, args, offset, limit, query);
+  }
+
+  /**
+   * ETP-6248: the caller's {@code filters} and {@code orderBy} over a list the customization served,
+   * judged against what it read ({@code inputs}) and, on an empty list, the entity's declared fields.
+   */
+  private static McpProvidedListQuery listQuery(SFEntity sfEntity, JSONObject args,
+      McpReadProviderInputs inputs) {
+    JSONObject filters = null;
+    String orderBy = null;
+    if (args != null) {
+      filters = args.optJSONObject(PARAM_FILTERS);
+      orderBy = args.optString(PARAM_ORDER_BY, null);
+    }
+    return new McpProvidedListQuery(filters, orderBy, inputs, sfEntity.getName(), () -> {
+      org.openbravo.base.model.Entity dalEntity = McpQuerySupport.dalEntityOf(sfEntity);
+      return dalEntity == null ? java.util.List.of()
+          : McpQuerySupport.availableFilterNames(sfEntity, dalEntity);
+    }, McpParentScope.forEntity(sfEntity).getParentField());
   }
 
   /**
