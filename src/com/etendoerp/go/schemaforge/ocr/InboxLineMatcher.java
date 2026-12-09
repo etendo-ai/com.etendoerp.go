@@ -121,6 +121,12 @@ public final class InboxLineMatcher {
 
   /**
    * Resolves OCR products in line order for the linked vendor, without changing tax or line data.
+   *
+   * @param lookups the catalog and optional OCR memory lookups
+   * @param vendorId the linked vendor identifier, or {@code null} if unresolved
+   * @param descriptions the OCR line descriptions, in document order
+   * @return the product decisions in the same order as the descriptions
+   * @throws JSONException if a product decision cannot be serialized
    */
   public static List<JSONObject> resolveProducts(OcrLookups lookups, String vendorId,
       List<String> descriptions) throws JSONException {

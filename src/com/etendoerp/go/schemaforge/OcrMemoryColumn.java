@@ -28,7 +28,7 @@ import org.openbravo.dal.service.OBDal;
 
 /** Resolves the optional internal text column configured for an OCR line entity. */
 final class OcrMemoryColumn {
-  private static final Pattern IDENTIFIER = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
+  private static final Pattern IDENTIFIER = Pattern.compile("[a-zA-Z_]\\w*");
   private static final String CONFIG_SQL = "SELECT c.columnname FROM etgo_sf_entity e"
       + " JOIN etgo_sf_spec s ON s.etgo_sf_spec_id = e.etgo_sf_spec_id"
       + " JOIN ad_tab tab ON tab.ad_tab_id = e.ad_tab_id"
