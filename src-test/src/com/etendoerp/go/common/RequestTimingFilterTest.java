@@ -246,6 +246,85 @@ class RequestTimingFilterTest {
     verify(httpRequest, never()).getMethod();
   }
 
+  // --- onboarding has its own threshold ---------------------------------------------------------
+
+  private static final long DEFAULT_MS = 10_000L;
+  private static final long ONBOARDING_MS = 120_000L;
+  private static final long LLM_MS = 60_000L;
+
+  @Test
+  @DisplayName("POST /sws/go/onboarding is compared against the onboarding threshold")
+  void onboardingStreamUsesItsOwnThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(ONBOARDING_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding", "/etendo"));
+  }
+
+  @Test
+  @DisplayName("The onboarding route matches with a trailing slash and without a context path")
+  void onboardingStreamTrailingSlashMatches() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(ONBOARDING_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding/", "/etendo"));
+    assertEquals(ONBOARDING_MS, filter.thresholdMillisFor("post", "/sws/go/onboarding", null));
+  }
+
+  @Test
+  @DisplayName("Onboarding sub-paths, other methods and other endpoints keep the default threshold")
+  void everythingElseKeepsDefaultThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding/draft", "/etendo"));
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding/first-steps", "/etendo"));
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("GET", "/etendo/sws/go/onboarding", "/etendo"));
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/neo/sales-order", "/etendo"));
+    assertEquals(DEFAULT_MS, filter.thresholdMillisFor(null, null, null));
+  }
+
+  @Test
+  @DisplayName("The support-chat turns keep the LLM threshold next to the onboarding one")
+  void supportChatKeepsLlmThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(LLM_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/support/conversations", "/etendo"));
+    assertEquals(LLM_MS, filter.thresholdMillisFor("POST",
+        "/etendo/sws/support/conversations/abc/messages", "/etendo"));
+  }
+
+  @Test
+  @DisplayName("An onboarding run under its own threshold is not reported even if the default is exceeded")
+  void onboardingBelowOwnThresholdIsNotReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
+    when(httpRequest.getContextPath()).thenReturn("/etendo");
+    RequestTimingFilter filter = new RequestTimingFilter(ALWAYS_SLOW, ALWAYS_SLOW, NEVER_SLOW);
+
+    filter.doFilter(httpRequest, httpResponse, chain);
+
+    verify(chain, times(1)).doFilter(httpRequest, httpResponse);
+    verify(httpRequest, never()).getQueryString();
+  }
+
+  @Test
+  @DisplayName("An onboarding run over its own threshold is still reported")
+  void onboardingAboveOwnThresholdIsReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
+    when(httpRequest.getContextPath()).thenReturn("/etendo");
+    RequestTimingFilter filter = new RequestTimingFilter(NEVER_SLOW, NEVER_SLOW, ALWAYS_SLOW);
+
+    filter.doFilter(httpRequest, httpResponse, chain);
+
+    verify(httpRequest).getQueryString();
+  }
+
   // --- request id (ValerIA capa 2) ------------------------------------------------------------
 
   @AfterEach

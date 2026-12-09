@@ -194,6 +194,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `sii-import-dua` | `etendo.go.flags.sii-import-dua` | `ETGO_FLAG_SII_IMPORT_DUA` | absent ⇒ **`false`** (no imports with DUA: turning `etgoImportDua` on, purchase-invoice tax-line writes and `siiDeferredVat` refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `psd2-statement-import-settings` | `etendo.go.flags.psd2-statement-import-settings` | `ETGO_FLAG_PSD2_STATEMENT_IMPORT_SETTINGS` | absent ⇒ **`false`** (PSD2 import settings, `maxFetchInterval` on `accounts` and deleting statements of connected accounts all as before ETP-6151; per account on a hosted arm only; placeholder TTL 2026-12-31). Registered before any code reads it — see its section below |
 | `currency-conversion-v2` | `etendo.go.flags.currency-conversion-v2` | `ETGO_FLAG_CURRENCY_CONVERSION_V2` | absent ⇒ **`false`** (Currency Conversion as before ETP-6365: read-only; the manual rate writes, their preview and delete refused with 403 `feature_disabled`; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
+| `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
@@ -285,6 +286,12 @@ the targeting key to its user *identifier* and only an attribute named exactly `
 *email* — so a dashboard rule written against Email (the obvious one to write) matches, and so does
 one written against Identifier. Publishing only the targeting key is the trap: the obvious rule would
 match nobody, and a flag that silently resolves false is indistinguishable from one deliberately off.
+
+`GoAccountResolver.currentAccountEmail()` resolves the request account identity through the
+request's default DAL session. This lets the lookup share the connection already held by
+the request, including when the read-only pool uses the same datasource. A missing active account
+produces an empty identity. A database error in this read is subject to the request transaction
+rollback rules.
 
 **There is no local per-account mechanism, and that is a decision rather than a gap.** An earlier
 iteration of ETP-5267 added an `etendo.go.flags.<key>.emails` allowlist to
@@ -988,6 +995,40 @@ list of gated requests is `ConversionRateFlagGate`):
 `etgoRateStatus` column. **Known gap:** the entity's `DELETE` method comes from configuration
 (`ETGO_SF_ENTITY`), so `etendo_delete` still lists the spec while the flag is off; the call is
 refused with the 403 above.
+
+### `dynamic-tax-report` (ETP-6618) — backend-only, per account, off by default
+
+Gates the **Tax Report on the dynamic report engine**. Positive polarity: `true` = the dynamic
+view. Default and every failure = `false`, the Tax Report as it was before ETP-6618. One
+evaluator, `TaxReportFlag`, at request entry:
+`FeatureFlagContext.forAccount(GoAccountResolver.currentAccountEmail())`; write Datadog/ConfigCat
+rules on the lowercase `email` attribute. Locally `etendo.go.flags.dynamic-tax-report=true` /
+`ETGO_FLAG_DYNAMIC_TAX_REPORT=true` (Tomcat restart).
+
+**What it gates** (on every channel — REST and MCP reach the same `TaxReportHandler`):
+- the answer: on, `data.view` alone (groups per side, KPIs, Etendo document-type names; the
+  classic `data.purchase` / `data.sales` sections are not built) and the view parameters
+  `groupBy`, `taxIds`, `taxCategoryIds`, `search`, `sort`, `sortDirection` are honoured; `taxId`,
+  `showDetails`, `groupByBp` and `bpNameType` are ignored (always the Razón Social). Off, the view
+  parameters are ignored and the answer is byte-for-byte the pre-ETP-6618 one;
+- what the MCP is told: while the flag is on, `reportParameters()` declares the view parameters and
+  drops `taxId`, `showDetails`, `groupByBp` and `bpNameType`, so `generate_tax_report` advertises
+  the dynamic surface only then;
+- `SFWindowAccessMap`, which publishes `capabilities.dynamicTaxReport`. The SPA report viewer opens
+  the Tax Report on the dynamic layout when it is `true` and on the old viewer otherwise. The SPA
+  never evaluates the flag and has no key for it.
+
+**Not gated** (ships with ETP-6618 whatever the flag says): the `@NeoExtension` migration of
+`TaxReportHandler`, whose one visible effect is that the MCP resource attribute `reportHandler`
+changes from `taxReportHandler` to `TaxReportHandler` (as in ETP-5581); the `doc_base_type` /
+`doc_is_rectificative` columns of the query (unused while off); the `tax-category` selector and the
+`tax` / `tax-category` `ids` lookups of `ReportSelectorsServlet`.
+
+**Independent** of `dynamic-reports` and `dynamic-balance-reports` (SPA flags): toggling those
+changes no Tax Report behaviour, and this one changes no Finance report. Full answer shape:
+`docs/neo-headless.md` (*Tax Report dynamic view*). **Retire:** keep the view branch, delete
+`TaxReportFlag` and `FLAG_DYNAMIC_TAX_REPORT`, the `bpNameType` branch of `reportParameters()` and
+`capabilities.dynamicTaxReport` (after the SPA stops reading it).
 
 ### `mcp-routines` (ETP-6236) — backend-only, per account, off by default
 
