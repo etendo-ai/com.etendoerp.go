@@ -340,7 +340,7 @@ precedes a **real** presentation treats it as "no answer", so the presentation f
 filing service itself (PresBasicaDos) is `AEAT_UNAVAILABLE`, see "Filing service unavailable" below. The presentation that goes ahead without a verdict —
 a validator service failure or no answer at all — answers with `"preValidation": "NOT_VALIDATED"`, on
 success and on failure alike (`200 SUCCESS` / `200 ERROR` / `502 SUBMISSION_FAILED` /
-`AEAT_UNAVAILABLE`); an accepted
+`AEAT_UNAVAILABLE` / `AEAT_UNCONFIRMED`); an accepted
 validation, and test mode, leave the field out (`FiscalAeatSubmissionSupport.withPreValidation`,
 shared with `/fiscal303/submit`).
 
@@ -372,7 +372,7 @@ leaves a row in the append-only attempt log (`ETGO_Fiscal_AEAT_Attempt`, path `d
 ## `POST /fiscal390/submit` — AEAT telematic filing
 
 Every call that reaches the AEAT — an answer or a connection failure (`502 AEAT_UNAVAILABLE` /
-`SUBMISSION_FAILED`) —
+`AEAT_UNCONFIRMED` / `SUBMISSION_FAILED`) —
 leaves a row in the append-only attempt log (`ETGO_Fiscal_AEAT_Attempt`): path
 `direct_submission`, or `manual_validation` in test mode. The guards below write none. See
 `aeat-attempt-log.md`.
@@ -423,20 +423,30 @@ Flow of a production filing:
    | `500` | `SUBMISSION_FAILED` | the file could not be generated |
    | `500` | `SNAPSHOT_FAILED` | the figures could not be frozen — nothing was sent to the AEAT |
    | `502` | `SUBMISSION_FAILED` | non-JSON answer, or any other failure of the AEAT call that is not a connection one |
-   | `502` | `AEAT_UNAVAILABLE` | real filing (`testMode = false`) that got no answer: an `IOException` (timeout, refused, unknown host) in the cause chain — see "Filing service unavailable" |
+   | `502` | `AEAT_UNAVAILABLE` | real filing (`testMode = false`) that failed in the connect phase — refused, unknown host, no route, TLS handshake, "Connect timed out": it never reached the AEAT — see "Filing service unavailable" |
+   | `502` | `AEAT_UNCONFIRMED` | real filing sent but unanswered — read timeout, reset after sending, or any transport failure that cannot be placed in the connect phase: the AEAT may have it — see "Filing service unavailable" |
    | `200` | `AEAT_UNAVAILABLE` | real filing answered only with the filing service's own outage (`EV0` + a service-failure marker); `errors` carries the AEAT text |
 
    **Filing service unavailable (ETP-5716).** A real presentation that reached an AEAT filing
    service failing on its side — no answer, or only `EV0` errors with a service-failure marker
    (`FiscalAeatValidationOutcome.isAeatServiceFailure`, the validator's rule;
-   `FiscalAeatSubmissionSupport.isFilingServiceFailure` / `isFilingConnectionFailure`) — is no
-   verdict about the declaration: `errorCode: AEAT_UNAVAILABLE` (`status: ERROR`, `testMode:
+   `FiscalAeatSubmissionSupport.isFilingServiceFailure`), or a connect-phase failure
+   (`classifyFilingNoAnswer` → `NOT_SENT`) — is no verdict about the declaration: `errorCode: AEAT_UNAVAILABLE` (`status: ERROR`, `testMode:
    false`), the declaration stays a draft, **no AEAT incident is written** (the previous ones are
    kept: nothing new was judged) and the attempt row is `not_validated` (code `EV0`) or
    `connection_failure`. `preValidation` still applies. The front end shows it amber ("the AEAT
    service is not available, try again later"), never as AEAT errors. A genuine rejection (any
    real error code, or a service failure next to one) keeps today's behaviour: `200 ERROR`, red,
    incidents stored, draft. Shared with `/fiscal303/submit`.
+
+   **Sent but unanswered (review W1).** A transport failure AFTER the request may have left —
+   read timeout, reset/EOF after sending, or any `IOException` that is not a connect-phase one
+   (`classifyFilingNoAnswer` → `UNCONFIRMED`; the outermost `IOException` of the cause chain
+   decides, full rule in `aeat-303-submit-endpoint.md`) — answers `502 AEAT_UNCONFIRMED`: the
+   AEAT may have registered it, so the user is never told to simply retry. Draft, no incident,
+   attempt row `connection_failure` (the closest existing outcome). The front end shows an amber
+   "Presentación sin confirmar" banner: check the AEAT Sede; if it appears as filed, register it
+   through "Registrar presentación", otherwise send it again.
 
 2. The file is generated server-side from the declaration's **stored** `manualData.aeatInputs`
    (never from the request): the frontend saves pending changes before opening the flow, so the

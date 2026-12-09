@@ -442,16 +442,17 @@ public class Fiscal390SubmissionSupportTest {
   }
 
   /**
-   * ETP-5716: the REAL filing gets no answer (a timeout in the cause chain): {@code 502
-   * AEAT_UNAVAILABLE}, not the red {@code SUBMISSION_FAILED}; draft, no incident, the attempt row
-   * is {@code connection_failure}. A failure that is not a connection one stays SUBMISSION_FAILED
+   * ETP-5716: the REAL filing could not even connect (refused): the request certainly never
+   * reached the AEAT — {@code 502 AEAT_UNAVAILABLE} ("try again later"), not the red
+   * {@code SUBMISSION_FAILED}; draft, no incident, the attempt row is {@code connection_failure}.
+   * A failure that is not a connection one stays SUBMISSION_FAILED
    * ({@link #testServiceExceptionIs502}).
    */
   @Test
-  public void testProductionConnectionFailureIsUnavailable() throws Exception {
+  public void testProductionConnectFailureIsUnavailable() throws Exception {
     validatorAnswers(acceptedByTheValidator());
     when(service.submitProduction(any())).thenThrow(
-        new OBException("timeout", new SocketTimeoutException("read timed out")));
+        new OBException("refused", new java.net.ConnectException("Connection refused")));
     StringWriter out = new StringWriter();
     HttpServletResponse resp = response(out);
 
@@ -459,6 +460,33 @@ public class Fiscal390SubmissionSupportTest {
 
     verify(resp).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
     assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, json.getString("errorCode"));
+    assertFalse(json.getBoolean("testMode"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(2, VALIDATION_ENDPOINT,
+        PRODUCTION_ENDPOINT);
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+  }
+
+  /**
+   * ETP-5716 (review W1): the REAL filing was sent but no answer came back (read timeout). The
+   * AEAT may have received it, so "try again" would risk a double filing: {@code 502
+   * AEAT_UNCONFIRMED} (check the Sede), draft, no incident, attempt row
+   * {@code connection_failure}.
+   */
+  @Test
+  public void testProductionReadTimeoutIsUnconfirmed() throws Exception {
+    validatorAnswers(acceptedByTheValidator());
+    when(service.submitProduction(any())).thenThrow(
+        new OBException("timeout", new SocketTimeoutException("Read timed out")));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED, json.getString("errorCode"));
+    assertEquals("ERROR", json.getString("status"));
     assertFalse(json.getBoolean("testMode"));
     verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
     verify(decl, never()).setDeclarationStatus(anyString());
@@ -482,12 +510,49 @@ public class Fiscal390SubmissionSupportTest {
     assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, genuine));
     assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, null));
     assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, success(false)));
-    assertTrue(FiscalAeatSubmissionSupport.isFilingConnectionFailure(false,
-        new OBException("x", new SocketTimeoutException())));
-    assertFalse(FiscalAeatSubmissionSupport.isFilingConnectionFailure(true,
-        new OBException("x", new SocketTimeoutException())));
-    assertFalse(FiscalAeatSubmissionSupport.isFilingConnectionFailure(false,
-        new OBException("connection refused")));
+  }
+
+  private static FiscalAeatSubmissionSupport.FilingNoAnswer noAnswer(Throwable io) {
+    return FiscalAeatSubmissionSupport.classifyFilingNoAnswer(false,
+        new OBException("AEAT communication error", io));
+  }
+
+  /**
+   * Review W1: a real filing without an answer is split by the phase the transport failed in.
+   * Connect phase (the request never left) → NOT_SENT; anything after it, or an IO failure that
+   * cannot be placed → UNCONFIRMED (the AEAT may have the filing). No IO cause, or test mode →
+   * NONE.
+   */
+  @Test
+  public void testClassifyFilingNoAnswerSplitsConnectFromAfterSend() {
+    FiscalAeatSubmissionSupport.FilingNoAnswer notSent =
+        FiscalAeatSubmissionSupport.FilingNoAnswer.NOT_SENT;
+    FiscalAeatSubmissionSupport.FilingNoAnswer unconfirmed =
+        FiscalAeatSubmissionSupport.FilingNoAnswer.UNCONFIRMED;
+    assertEquals(notSent, noAnswer(new java.net.ConnectException("Connection refused")));
+    assertEquals(notSent, noAnswer(new java.net.UnknownHostException("www1.agenciatributaria.gob.es")));
+    assertEquals(notSent, noAnswer(new java.net.NoRouteToHostException("No route to host")));
+    assertEquals(notSent, noAnswer(new SocketTimeoutException("Connect timed out")));
+    assertEquals(notSent, noAnswer(new SocketTimeoutException("connect timed out")));
+    assertEquals(notSent, noAnswer(new javax.net.ssl.SSLHandshakeException("handshake")));
+    assertEquals(unconfirmed, noAnswer(new SocketTimeoutException("Read timed out")));
+    assertEquals(unconfirmed, noAnswer(new SocketTimeoutException()));
+    assertEquals(unconfirmed, noAnswer(new java.net.SocketException("Connection reset")));
+    assertEquals(unconfirmed, noAnswer(new java.io.EOFException()));
+    assertEquals(unconfirmed, noAnswer(new java.io.IOException("Premature EOF")));
+    // The OUTERMOST IOException decides: a handshake failure caused by a reset is still
+    // connect-phase; a read failure caused by a connect-looking exception is not.
+    assertEquals(notSent, noAnswer(new javax.net.ssl.SSLHandshakeException("closed") {
+      { initCause(new java.net.SocketException("Connection reset")); }
+    }));
+    assertEquals(unconfirmed, noAnswer(new java.net.SocketException("reset") {
+      { initCause(new java.net.ConnectException("x")); }
+    }));
+    assertEquals(FiscalAeatSubmissionSupport.FilingNoAnswer.NONE,
+        FiscalAeatSubmissionSupport.classifyFilingNoAnswer(false, new OBException("no IO")));
+    assertEquals(FiscalAeatSubmissionSupport.FilingNoAnswer.NONE,
+        FiscalAeatSubmissionSupport.classifyFilingNoAnswer(true,
+            new OBException("x", new java.net.ConnectException("refused"))));
   }
 
   // ── guards ──────────────────────────────────────────────────────────

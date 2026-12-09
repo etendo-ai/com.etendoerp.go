@@ -398,12 +398,13 @@ class Fiscal303SubmissionSupport {
           path, testMode, endpoint, call);
     } catch (OBException e) {
       AbstractFiscalHandler.log.error("AEAT 303 submission failed (decl=" + declId + ")", e);
-      // No answer from the filing service (timeout, refused): "AEAT unavailable, retry", not a
-      // generic failure. Draft, no incident (nothing was judged).
-      JSONObject failure = FiscalAeatSubmissionSupport.isFilingConnectionFailure(testMode, e)
-          ? FiscalAeatSubmissionSupport.aeatUnavailableJson(null)
-          : owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
-              NeoMessageTranslator.safeParseTranslation(e.getMessage()));
+      // No answer from the filing service: never sent → "AEAT unavailable, retry"; sent but
+      // unanswered → "not confirmed, check the Sede". Draft, no incident (nothing was judged).
+      JSONObject failure = FiscalAeatSubmissionSupport.noAnswerFilingJson(testMode, e);
+      if (failure == null) {
+        failure = owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
+            NeoMessageTranslator.safeParseTranslation(e.getMessage()));
+      }
       writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
           FiscalAeatSubmissionSupport.withPreValidation(failure, validation));
       return;

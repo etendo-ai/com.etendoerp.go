@@ -13,7 +13,7 @@ A row is written only when a call to the AEAT was actually tried — answered or
 
 | Path (`Attempt_Path`) | Where | Recorded on |
 |---|---|---|
-| `direct_submission` | `Fiscal303SubmissionSupport.handleSubmit`, `Fiscal390SubmissionSupport.handleSubmit` with `testMode = false` | the AEAT answer (accepted / rejected / `not_validated` for the filing service's own `EV0` outage, answered `AEAT_UNAVAILABLE`) and the `OBException` branch (502 `SUBMISSION_FAILED`, or `AEAT_UNAVAILABLE` + `connection_failure` when an `IOException` is in the cause chain) |
+| `direct_submission` | `Fiscal303SubmissionSupport.handleSubmit`, `Fiscal390SubmissionSupport.handleSubmit` with `testMode = false` | the AEAT answer (accepted / rejected / `not_validated` for the filing service's own `EV0` outage, answered `AEAT_UNAVAILABLE`) and the `OBException` branch (502 `SUBMISSION_FAILED`, or `connection_failure` when an `IOException` is in the cause chain — answered `AEAT_UNAVAILABLE` when it failed while connecting, `AEAT_UNCONFIRMED` when the filing may have been sent; both are `connection_failure` here, there is no finer outcome) |
 | `manual_validation` | the same two handlers with `testMode = true` ("Validar sin presentar") | same two branches |
 | `pre_submission_validation` | the validation the server runs right before a real presentation (`FiscalAeatSubmissionSupport.validateBeforeSubmission`, 303 and 390) | every outcome; a presentation it stops leaves only this row, one that goes ahead also leaves its `direct_submission` row |
 | `download` | `Fiscal390FileValidationSupport#recordOutcome` (`POST /fiscal390/generate-validated`) | every outcome |

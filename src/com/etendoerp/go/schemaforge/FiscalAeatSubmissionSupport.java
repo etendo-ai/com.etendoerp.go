@@ -18,6 +18,12 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.PortUnreachableException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileAttribute;
@@ -29,7 +35,9 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 
+import javax.net.ssl.SSLHandshakeException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
@@ -326,8 +334,9 @@ final class FiscalAeatSubmissionSupport {
 
   /**
    * {@code errorCode} of a REAL presentation that did not reach a verdict because the AEAT filing
-   * service (PresBasicaDos) is unavailable ({@link #isFilingServiceFailure},
-   * {@link #isFilingConnectionFailure}). Nothing was presented and nothing was judged: the
+   * service (PresBasicaDos) is unavailable: it answered with its own outage
+   * ({@link #isFilingServiceFailure}) or could not be connected to
+   * ({@link FilingNoAnswer#NOT_SENT}). Nothing was presented and nothing was judged: the
    * declaration stays a draft, no AEAT incident is written (the previous ones are kept) and the
    * user is told to try again later — never "the AEAT found errors".
    */
@@ -345,12 +354,106 @@ final class FiscalAeatSubmissionSupport {
   }
 
   /**
-   * True when a REAL filing got no answer from the AEAT: an {@link java.io.IOException}
-   * (timeout, refused connection, unknown host) in the cause chain — the attempt log's
-   * {@code connection_failure}. Any other failure stays {@code SUBMISSION_FAILED}.
+   * {@code errorCode} of a REAL presentation that was SENT but got no answer (a read timeout, a
+   * connection reset after the request went out): the AEAT may have received and registered it,
+   * so it must not be presented as "not submitted, try again" — that risks a double filing. The
+   * declaration stays a draft, no AEAT incident is written, and the user is told to check the AEAT
+   * Sede and register it if it was filed ({@link #classifyFilingNoAnswer}).
    */
-  static boolean isFilingConnectionFailure(boolean testMode, Throwable failure) {
-    return !testMode && FiscalAeatValidationOutcome.hasIoCause(failure);
+  static final String ERR_AEAT_UNCONFIRMED = "AEAT_UNCONFIRMED";
+
+  /** Where a REAL filing without an answer failed ({@link #classifyFilingNoAnswer}). */
+  enum FilingNoAnswer {
+    /** Not a transport failure (or test mode): the caller's usual failure applies. */
+    NONE,
+    /** Failed while connecting: the request certainly never reached the AEAT. */
+    NOT_SENT,
+    /** Failed after the request may have been sent: the AEAT may have the filing. */
+    UNCONFIRMED
+  }
+
+  /** Message of the JDK's {@link SocketTimeoutException} for a CONNECT timeout ("Connect timed out"). */
+  private static final Pattern CONNECT_TIMEOUT_MESSAGE =
+      Pattern.compile("connect\\s+timed\\s+out", Pattern.CASE_INSENSITIVE);
+
+  /**
+   * Classifies a REAL filing (not test mode) that got no answer, by the transport phase it failed
+   * in. The classic service wraps the {@link IOException} of its {@code HttpURLConnection} in an
+   * {@code OBException}; the OUTERMOST {@link IOException} of the cause chain — the one the
+   * connection threw — decides (a nested cause only says why it was thrown):
+   * <ul>
+   *   <li>{@link FilingNoAnswer#NOT_SENT} — connect phase, before any byte of the request left:
+   *       {@link ConnectException} (refused), {@link UnknownHostException},
+   *       {@link NoRouteToHostException}, {@link PortUnreachableException}, a TLS
+   *       {@link SSLHandshakeException} (the request is written only after the handshake) and a
+   *       {@link SocketTimeoutException} whose message is the JDK's "Connect timed out";</li>
+   *   <li>{@link FilingNoAnswer#UNCONFIRMED} — any other {@link IOException}: a read timeout, a
+   *       reset or EOF after sending, or anything that cannot be placed. Deliberately the default:
+   *       telling the user "not submitted, try again" when the AEAT may have the filing is the
+   *       costly mistake;</li>
+   *   <li>{@link FilingNoAnswer#NONE} — no {@link IOException} at all, or test mode.</li>
+   * </ul>
+   * Both no-answer cases are logged {@code connection_failure} in the attempt log
+   * ({@link FiscalAeatValidationOutcome#unanswered}).
+   */
+  static FilingNoAnswer classifyFilingNoAnswer(boolean testMode, Throwable failure) {
+    if (testMode) {
+      return FilingNoAnswer.NONE;
+    }
+    IOException io = outermostIoException(failure);
+    if (io == null) {
+      return FilingNoAnswer.NONE;
+    }
+    return isConnectPhase(io) ? FilingNoAnswer.NOT_SENT : FilingNoAnswer.UNCONFIRMED;
+  }
+
+  private static IOException outermostIoException(Throwable failure) {
+    Set<Throwable> seen = new java.util.HashSet<>();
+    for (Throwable t = failure; t != null && seen.add(t); t = t.getCause()) {
+      if (t instanceof IOException) {
+        return (IOException) t;
+      }
+    }
+    return null;
+  }
+
+  private static boolean isConnectPhase(IOException io) {
+    if (io instanceof ConnectException || io instanceof UnknownHostException
+        || io instanceof NoRouteToHostException || io instanceof PortUnreachableException
+        || io instanceof SSLHandshakeException) {
+      return true;
+    }
+    return io instanceof SocketTimeoutException && io.getMessage() != null
+        && CONNECT_TIMEOUT_MESSAGE.matcher(io.getMessage()).find();
+  }
+
+  /**
+   * The answer of a REAL filing without an answer ({@link #classifyFilingNoAnswer}):
+   * {@link #aeatUnavailableJson} when it was never sent, {@link #aeatUnconfirmedJson} when it may
+   * have been; {@code null} when it is not a transport failure (the caller answers
+   * {@code SUBMISSION_FAILED}).
+   */
+  static JSONObject noAnswerFilingJson(boolean testMode, Throwable failure) throws Exception {
+    switch (classifyFilingNoAnswer(testMode, failure)) {
+      case NOT_SENT:
+        return aeatUnavailableJson(null);
+      case UNCONFIRMED:
+        return aeatUnconfirmedJson();
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * The answer of a real presentation that was sent without an answer ({@link #ERR_AEAT_UNCONFIRMED}):
+   * {@code status ERROR}, {@code testMode false}, no AEAT text.
+   */
+  static JSONObject aeatUnconfirmedJson() throws Exception {
+    JSONObject o = failureJson(false, ERR_AEAT_UNCONFIRMED,
+        "The declaration was sent but the AEAT did not answer: check in the AEAT Sede whether it"
+            + " was filed before sending it again.");
+    o.put(ERRORS_KEY, new JSONArray());
+    return o;
   }
 
   /**

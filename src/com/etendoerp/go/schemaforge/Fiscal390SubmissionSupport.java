@@ -124,7 +124,7 @@ class Fiscal390SubmissionSupport {
     String presenterNif = StringUtils.trimToEmpty(body.optString("presenterNif", ""));
     String presenterName = StringUtils.trimToEmpty(body.optString("presenterName", ""));
 
-    if (rejectProductionPreconditions(orgId, year, decl, testMode, presenterNif, presenterName,
+    if (rejectPreconditions(orgId, year, decl, testMode, presenterNif, presenterName,
         response)) {
       return;
     }
@@ -207,12 +207,13 @@ class Fiscal390SubmissionSupport {
           path, testMode, endpoint, call);
     } catch (OBException e) {
       AbstractFiscalHandler.log.error("AEAT 390 submission failed (decl=" + declId + ")", e);
-      // No answer from the filing service (timeout, refused): "AEAT unavailable, retry", not a
-      // generic failure. Draft, no incident (nothing was judged).
-      JSONObject failure = FiscalAeatSubmissionSupport.isFilingConnectionFailure(testMode, e)
-          ? FiscalAeatSubmissionSupport.aeatUnavailableJson(null)
-          : FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
-              translatedMessage(e));
+      // No answer from the filing service: never sent → "AEAT unavailable, retry"; sent but
+      // unanswered → "not confirmed, check the Sede". Draft, no incident (nothing was judged).
+      JSONObject failure = FiscalAeatSubmissionSupport.noAnswerFilingJson(testMode, e);
+      if (failure == null) {
+        failure = FiscalAeatSubmissionSupport.failureJson(testMode, ERR_SUBMISSION_FAILED,
+            translatedMessage(e));
+      }
       FiscalAeatSubmissionSupport.writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
           FiscalAeatSubmissionSupport.withPreValidation(failure, validation));
       return;
@@ -351,7 +352,7 @@ class Fiscal390SubmissionSupport {
    * 200 while the SPA asks for both fields (DIR-04, ETP-5716). Writes the error and returns
    * {@code true} when the request was rejected.
    */
-  private boolean rejectProductionPreconditions(String orgId, int year, FiscalDecl decl,
+  private boolean rejectPreconditions(String orgId, int year, FiscalDecl decl,
       boolean testMode, String presenterNif, String presenterName, HttpServletResponse response)
       throws Exception {
     if (!testMode && rejectAlreadySubmittedOrBlocked(orgId, year, decl, response)) {

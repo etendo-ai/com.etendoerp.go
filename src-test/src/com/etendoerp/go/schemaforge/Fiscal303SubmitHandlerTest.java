@@ -1093,11 +1093,11 @@ public class Fiscal303SubmitHandlerTest {
   }
 
   /**
-   * ETP-5716: the REAL filing gets no answer (a timeout in the cause chain): {@code 502
+   * ETP-5716: the REAL filing could not connect (refused — it never reached the AEAT): {@code 502
    * AEAT_UNAVAILABLE} instead of the red {@code SUBMISSION_FAILED}; draft, no incident written.
    */
   @Test
-  public void testHandleSubmit_productionConnectionFailure_isUnavailableAndStoresNoIncident()
+  public void testHandleSubmit_productionConnectFailure_isUnavailableAndStoresNoIncident()
       throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
@@ -1106,13 +1106,37 @@ public class Fiscal303SubmitHandlerTest {
 
     JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
         service -> when(service.submitProduction(any())).thenThrow(
-            new OBException("timeout", new java.net.SocketTimeoutException("read timed out"))));
+            new OBException("refused", new java.net.ConnectException("Connection refused"))));
 
     verify(res).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
     assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, body.getString("errorCode"));
     verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
         anyString());
     verify(decl, never()).setDeclarationStatus(anyString());
+  }
+
+  /**
+   * ETP-5716 (review W1): the REAL filing was sent and the answer never came (read timeout): the
+   * AEAT may have it — {@code 502 AEAT_UNCONFIRMED}, draft, no incident written.
+   */
+  @Test
+  public void testHandleSubmit_productionReadTimeout_isUnconfirmedAndStoresNoIncident()
+      throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+    OBDal obDal = mock(OBDal.class);
+
+    JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
+        service -> when(service.submitProduction(any())).thenThrow(
+            new OBException("timeout", new java.net.SocketTimeoutException("Read timed out"))));
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED, body.getString("errorCode"));
+    verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+        anyString());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    verify(decl, never()).setSubmissionMethod(anyString());
   }
 
   /**
@@ -3096,8 +3120,9 @@ public class Fiscal303SubmitHandlerTest {
     });
 
     verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
-    // ETP-5716: no answer from the filing service is "AEAT unavailable, retry".
-    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE,
+    // ETP-5716 (review W1): a timeout that cannot be placed in the connect phase may have
+    // reached the AEAT — "not confirmed, check the Sede", never "retry".
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED,
         run.body.getString("errorCode"));
     verify(run.decl, never()).setDeclarationStatus(anyString());
 
