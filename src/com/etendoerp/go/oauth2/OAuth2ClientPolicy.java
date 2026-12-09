@@ -125,12 +125,19 @@ final class OAuth2ClientPolicy {
       return false;
     }
   }
+
   /**
-   * Checks whether a redirect URI is present in the registered redirect URI JSON array.
+   * Checks whether a redirect URI is registered for the client.
+   *
+   * <p>An exact match always counts. A loopback redirect ({@code http://127.0.0.1} or
+   * {@code http://localhost}) also matches a registered loopback URI that differs only in the
+   * port: native clients such as Claude Code listen on an ephemeral port chosen per session and
+   * register the redirect without it (RFC 8252 §7.3; ETP-6583). Scheme, host, path and query must
+   * still be identical, so {@code localhost} does not stand in for {@code 127.0.0.1}.</p>
    *
    * @param redirectUrisJson JSON array string with registered redirect URIs
    * @param redirectUri redirect URI to validate
-   * @return {@code true} when the URI is explicitly registered for the client
+   * @return {@code true} when the URI is registered for the client
    */
   static boolean isRegisteredRedirectUri(String redirectUrisJson, String redirectUri) {
     if (redirectUri == null || redirectUri.isEmpty()
@@ -140,7 +147,8 @@ final class OAuth2ClientPolicy {
     try {
       JSONArray redirectUris = new JSONArray(redirectUrisJson);
       for (int i = 0; i < redirectUris.length(); i++) {
-        if (redirectUri.equals(redirectUris.getString(i))) {
+        String registered = redirectUris.getString(i);
+        if (redirectUri.equals(registered) || sameLoopbackIgnoringPort(registered, redirectUri)) {
           return true;
         }
       }
@@ -148,6 +156,29 @@ final class OAuth2ClientPolicy {
     } catch (JSONException e) {
       log.error("Invalid JSON format for redirect URIs: {}", redirectUrisJson, e);
       return false;
+    }
+  }
+
+  private static boolean sameLoopbackIgnoringPort(String registered, String requested) {
+    java.net.URI a = loopbackUri(registered);
+    java.net.URI b = loopbackUri(requested);
+    return a != null && b != null
+        && a.getHost().equalsIgnoreCase(b.getHost())
+        && java.util.Objects.equals(a.getRawPath(), b.getRawPath())
+        && java.util.Objects.equals(a.getRawQuery(), b.getRawQuery())
+        && a.getRawFragment() == null && b.getRawFragment() == null
+        && a.getRawUserInfo() == null && b.getRawUserInfo() == null;
+  }
+
+  /** The URI when it is an {@code http} loopback redirect, otherwise {@code null}. */
+  private static java.net.URI loopbackUri(String value) {
+    try {
+      java.net.URI uri = new java.net.URI(value);
+      String host = uri.getHost();
+      boolean loopback = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host);
+      return "http".equalsIgnoreCase(uri.getScheme()) && loopback ? uri : null;
+    } catch (java.net.URISyntaxException e) {
+      return null;
     }
   }
 

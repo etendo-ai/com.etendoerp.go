@@ -201,6 +201,42 @@ public class OAuth2ClientPolicyTest {
     OAuth2ClientPolicy.normalizeRedirectUris(null);
   }
 
+  /** Claude Code registers the loopback redirect without a port and calls back on any port. */
+  @Test
+  public void isRegisteredRedirectUriMatchesLoopbackOnAnyPort() {
+    String registered = "[\"http://localhost/callback\",\"http://127.0.0.1/callback\"]";
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://localhost:3118/callback"));
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://127.0.0.1:54321/callback"));
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(
+        "[\"http://127.0.0.1:8080/callback\"]", "http://127.0.0.1:9090/callback"));
+  }
+
+  @Test
+  public void isRegisteredRedirectUriKeepsLoopbackPathHostAndSchemeStrict() {
+    String registered = "[\"http://127.0.0.1/callback\"]";
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://127.0.0.1:3118/other"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://localhost:3118/callback"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "https://127.0.0.1:3118/callback"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://127.0.0.1:3118/callback?x=1"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://evil@127.0.0.1:3118/callback"));
+  }
+
+  @Test
+  public void isRegisteredRedirectUriKeepsHttpsRedirectsExact() {
+    String registered = "[\"https://claude.ai/api/mcp/auth_callback\"]";
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "https://claude.ai/api/mcp/auth_callback"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "https://claude.ai:8443/api/mcp/auth_callback"));
+  }
+
   @Test
   public void isPublicApiKeyRecognizesTheMarkerAmongOtherScopes() {
     assertTrue(PublicApiKeyPolicy.isPublicApiKey("neo:public-api-key"));
