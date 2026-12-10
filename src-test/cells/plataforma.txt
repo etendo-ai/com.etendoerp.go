@@ -4,7 +4,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (704)
+# --- con mocks (706)
 com.etendoerp.go.mcp.McpBatchStepsTest
 com.etendoerp.go.mcp.McpStepConditionsTest
 com.etendoerp.go.attributes.AttributeDefinitionEventHandlerTest
@@ -25,6 +25,7 @@ com.etendoerp.go.accounts.AccessGrantServiceTest
 com.etendoerp.go.accounts.AccountDemoExpiryHandlerTest
 com.etendoerp.go.accounts.AccountGroupKeyHandlerTest
 com.etendoerp.go.accounts.AccessPassesTest
+com.etendoerp.go.accounts.InternalAccountsTest
 com.etendoerp.go.agentchat.AgentChatConversationsServletTest
 com.etendoerp.go.apps.AppsServletTest
 com.etendoerp.go.apps.JwtIssuerServiceTest
@@ -56,6 +57,7 @@ com.etendoerp.go.hubspot.HubSpotEventSenderTest
 com.etendoerp.go.hubspot.HubSpotOutboxTest
 com.etendoerp.go.hubspot.HubSpotSyncProcessTest
 com.etendoerp.go.hubspot.HubSpotSyncServiceTest
+com.etendoerp.go.hubspot.HubSpotValuesTest
 com.etendoerp.go.hubspot.StripeSubscriptionEventsTest
 com.etendoerp.go.llm.LlmDeciderTest
 com.etendoerp.go.mcp.Context7DocsClientTest
