@@ -204,6 +204,7 @@ public class AttributeRecordValuesTest {
     targets.when(() -> CustomFieldTargets.table(spec)).thenReturn(table);
     targets.when(() -> CustomFieldTargets.windowFilter(any(SFSpec.class))).thenReturn(FILTER);
     targets.when(() -> CustomFieldTargets.windowNotAllowed(anyInt())).thenCallRealMethod();
+    targets.when(() -> CustomFieldTargets.lock("sales-order")).thenReturn(CustomFieldLock.DOCUMENT);
 
     access = mockStatic(NeoAccessHelper.class);
     access.when(() -> NeoAccessHelper.hasWindowAccess(anyString(), anyString())).thenAnswer(i -> {
@@ -219,7 +220,7 @@ public class AttributeRecordValuesTest {
           flushesAtLastLookup = flushes;
           return i.getArgument(4) == null ? unfilteredRecord : filteredRecord;
         });
-    resolver.when(() -> AttributeTargetResolver.isEditable(any())).thenAnswer(i -> editable);
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenAnswer(i -> editable);
 
     OBProvider provider = mock(OBProvider.class);
     when(provider.get(ETGOAttrRecordValue.class)).thenAnswer(i -> {
@@ -482,6 +483,15 @@ public class AttributeRecordValuesTest {
     assertEquals(0, data.getJSONArray("definitions").length());
     assertEquals(0, data.getJSONObject("_attributes").length());
     verify(valueQuery, never()).list();
+  }
+
+  @Test
+  public void editableIsDecidedByTheLockRuleOfTheRecordsWindow() throws Exception {
+    targets.when(() -> CustomFieldTargets.lock("sales-order")).thenReturn(CustomFieldLock.PROCESSED);
+
+    row(AttributeRecordValues.read(params("sales-order", RECORD_ID)));
+
+    resolver.verify(() -> AttributeTargetResolver.isEditable(record, CustomFieldLock.PROCESSED));
   }
 
   @Test

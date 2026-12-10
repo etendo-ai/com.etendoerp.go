@@ -353,4 +353,62 @@ public class CustomFieldTargetsTest {
           () -> CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION_ID, RECORD_ID));
     }
   }
+
+  // --- the lock rule of each window ----------------------------------------------------------------
+
+  private static java.util.Set<String> windowsLockedBy(CustomFieldLock lock) {
+    java.util.Set<String> result = new java.util.TreeSet<>();
+    for (String spec : CustomFieldTargets.allowedSpecs()) {
+      if (CustomFieldTargets.lock(spec) == lock) {
+        result.add(spec);
+      }
+    }
+    return result;
+  }
+
+  @Test
+  public void everyAllowedWindowDeclaresItsLockRule() throws Exception {
+    java.lang.reflect.Field declared = CustomFieldTargets.class.getDeclaredField("LOCK_BY_SPEC");
+    declared.setAccessible(true);
+
+    assertEquals("a window cannot be allowed without a declared rule",
+        new java.util.TreeSet<>(CustomFieldTargets.HEADER_ENTITY_BY_SPEC.keySet()),
+        new java.util.TreeSet<>(((java.util.Map<?, ?>) declared.get(null)).keySet()));
+  }
+
+  @Test
+  public void documentsLockOnDocStatus() {
+    assertEquals(new java.util.TreeSet<>(java.util.List.of("goods-receipt", "goods-shipment", "purchase-invoice",
+        "purchase-order", "return-from-customer", "return-material-receipt", "return-to-vendor",
+        "return-to-vendor-shipment", "sales-invoice", "sales-order", "sales-quotation")),
+        windowsLockedBy(CustomFieldLock.DOCUMENT));
+  }
+
+  @Test
+  public void documentsWithoutADocStatusLockOnProcessedOnly() {
+    assertEquals(new java.util.TreeSet<>(java.util.List.of("goods-movements", "internal-consumption",
+        "payment-in", "payment-out", "physical-inventory")), windowsLockedBy(CustomFieldLock.PROCESSED));
+  }
+
+  @Test
+  public void mastersAssetsAndProjectsAreNeverLocked() {
+    assertEquals(new java.util.TreeSet<>(java.util.List.of("asset-group", "assets", "business-partner-category",
+        "contacts", "cost-center", "financial-account", "payment-term", "price-list", "product",
+        "product-category", "service-project", "warehouse")), windowsLockedBy(CustomFieldLock.NONE));
+  }
+
+  @Test
+  public void everyAllowedWindowIsInExactlyOneGroup() {
+    int grouped = windowsLockedBy(CustomFieldLock.DOCUMENT).size() + windowsLockedBy(CustomFieldLock.PROCESSED).size()
+        + windowsLockedBy(CustomFieldLock.NONE).size();
+
+    assertEquals(CustomFieldTargets.HEADER_ENTITY_BY_SPEC.size(), grouped);
+  }
+
+  @Test
+  public void aWindowOutsideTheAllowlistOrNoWindowGetsTheStrictestRule() {
+    assertEquals(CustomFieldLock.DOCUMENT, CustomFieldTargets.lock("bank-statement"));
+    assertEquals(CustomFieldLock.DOCUMENT, CustomFieldTargets.lock(""));
+    assertEquals(CustomFieldLock.DOCUMENT, CustomFieldTargets.lock(null));
+  }
 }

@@ -156,7 +156,7 @@ public class AttributeValueEventHandlerTest {
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
         .thenReturn(targetRecord);
     resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
-    resolver.when(() -> AttributeTargetResolver.isEditable(any())).thenReturn(true); // a draft (ETP-6588)
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(true); // a draft (ETP-6588)
     current.put("attributeDefinition", definition);
     current.put("recordId", "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");
     current.put("client", owner);
@@ -201,7 +201,7 @@ public class AttributeValueEventHandlerTest {
   // --- the draft rule (a record out of draft takes no value write) ----------------------------------
 
   private void recordIsEditable(boolean editable) {
-    resolver.when(() -> AttributeTargetResolver.isEditable(any())).thenReturn(editable);
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(editable);
   }
 
   private static void assertRefusedWith(Runnable action, String expectedKey) {
@@ -242,27 +242,102 @@ public class AttributeValueEventHandlerTest {
     assertRefusedWith(() -> handler.onUpdate(event), CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
   }
 
-  /** Past the draft rule the next refusal is the value's own: the definition here has no data type. */
-  @Test
-  public void aDraftRecordPassesTheDraftRule() {
+  /** Makes the rest of the value's own rules pass, so only the lifecycle rule can refuse the update. */
+  private EntityUpdateEvent passingUpdate() {
     EntityUpdateEvent event = updateOf(OWN_CLIENT, OWN_ORG);
-    recordIsEditable(true);
     when(definition.isActive()).thenReturn(true);
     when(definition.getId()).thenReturn("DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
     when(definition.getDataType()).thenReturn("T");
     current.put("textValue", "red");
     when(event.getPreviousState(any(Property.class)))
         .thenAnswer(i -> current.get(((Property) i.getArgument(0)).getName())); // identity unchanged
-    Property text = mock(Property.class);
-    when(text.getName()).thenReturn("textValue");
-    when(entity.getProperty("textValue")).thenReturn(text);
-    for (String name : new String[] { "numberValue", "dateValue" }) {
+    for (String name : new String[] { "textValue", "numberValue", "dateValue" }) {
       Property property = mock(Property.class);
       when(property.getName()).thenReturn(name);
       when(entity.getProperty(name)).thenReturn(property);
     }
+    return event;
+  }
+
+  /** Past the draft rule the next refusal is the value's own: here there is none. */
+  @Test
+  public void aDraftRecordPassesTheDraftRule() {
+    EntityUpdateEvent event = passingUpdate();
+    recordIsEditable(true);
 
     handler.onUpdate(event);
+  }
+
+  private void definitionOfWindow(String windowName) {
+    SFSpec window = mock(SFSpec.class);
+    when(window.getName()).thenReturn(windowName);
+    when(definition.getSpec()).thenReturn(window);
+  }
+
+  @Test
+  public void theRuleOfTheDefinitionsWindowIsTheOneApplied() {
+    EntityUpdateEvent event = passingUpdate();
+    definitionOfWindow("payment-in");
+    targets.when(() -> CustomFieldTargets.lock("payment-in")).thenReturn(CustomFieldLock.PROCESSED);
+    recordIsEditable(true);
+
+    handler.onUpdate(event);
+
+    resolver.verify(() -> AttributeTargetResolver.isEditable(any(), org.mockito.ArgumentMatchers.eq(CustomFieldLock.PROCESSED)));
+  }
+
+  @Test
+  public void aDefinitionWithoutAWindowNameGetsTheStrictestRule() {
+    EntityUpdateEvent event = passingUpdate();
+    when(definition.getSpec()).thenReturn(null); // never happens past the definition check; the lock lookup must not NPE
+    targets.when(() -> CustomFieldTargets.lock(null)).thenReturn(CustomFieldLock.DOCUMENT);
+
+    try {
+      handler.onUpdate(event);
+    } catch (MessageKeyedException e) {
+      assertEquals(ConfigurableAttributeRules.MSG_DEFINITION_REQUIRED, e.getMessageKey());
+    }
+  }
+
+  /**
+   * End to end through the real lock table and the real column rule: a processed asset (NONE) takes a value, a
+   * processed payment (PROCESSED) does not.
+   */
+  @Test
+  public void aProcessedAssetIsAcceptedAndAProcessedPaymentRefused() {
+    BaseOBObject processed = recordWithProcessed("Y");
+    EntityUpdateEvent asset = passingUpdate();
+    definitionOfWindow("assets");
+    useRealLockRule(processed);
+    handler.onUpdate(asset);
+
+    EntityUpdateEvent payment = passingUpdate();
+    definitionOfWindow("payment-in");
+    useRealLockRule(processed);
+    assertRefusedWith(() -> handler.onUpdate(payment), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+  }
+
+  /** Stubs set after {@link #updateOf}, which installs its own: the real rule on the given record. */
+  private void useRealLockRule(BaseOBObject record) {
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenCallRealMethod();
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
+    resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(record);
+  }
+
+  /** A record of the definition's client with a {@code Processed} column. */
+  private BaseOBObject recordWithProcessed(Object flag) {
+    Property column = mock(Property.class);
+    when(column.getColumnName()).thenReturn("Processed");
+    when(column.getName()).thenReturn("processed");
+    Entity recordEntity = mock(Entity.class);
+    when(recordEntity.getProperties()).thenReturn(List.of(column));
+    BaseOBObject record = mock(BaseOBObject.class);
+    when(record.getEntity()).thenReturn(recordEntity);
+    when(record.get("processed")).thenReturn(flag);
+    Client owner = client(OWN_CLIENT);
+    when(record.get("client")).thenReturn(owner);
+    return record;
   }
 
   // --- deleting a value ----------------------------------------------------------------------------
