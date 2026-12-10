@@ -126,6 +126,7 @@ com.etendoerp.go.mcp.McpSelectorUnknownColumnTest
 com.etendoerp.go.mcp.McpServletMetadataTest
 com.etendoerp.go.mcp.McpServletTest
 com.etendoerp.go.mcp.McpSessionManagerTest
+com.etendoerp.go.mcp.McpSlowRequestDetailTest
 com.etendoerp.go.mcp.McpSupersededDefaultsReportTest
 com.etendoerp.go.mcp.McpToolAnnotationsTest
 com.etendoerp.go.mcp.McpToolDefinitionTest

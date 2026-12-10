@@ -113,7 +113,7 @@ public class McpServlet extends HttpServlet {
   private static final String ENVIRONMENT_UNVERIFIED =
       "The environment of this credential could not be verified; retry later";
   /** The only JSON-RPC method that produces a telemetry row (B1). */
-  private static final String TOOLS_CALL = "tools/call";
+  static final String TOOLS_CALL = "tools/call";
   // Browser sessions use the validated legacy JWT path. RBAC still filters the
   // catalog and authorizes each operation by the user's role and window access.
   private static final String LEGACY_JWT_FALLBACK_SCOPES = String.join(" ",
@@ -242,6 +242,8 @@ public class McpServlet extends HttpServlet {
       toolName = TOOLS_CALL.equals(method) && callParams != null
           ? callParams.optString("name", null)
           : null;
+      // Before routing, so a call that throws or never returns still names itself in the slow line.
+      McpSlowRequestDetail.publish(request, method, toolName, callParams);
 
       log.debug("MCP request: method={}, id={}", method, id);
 
