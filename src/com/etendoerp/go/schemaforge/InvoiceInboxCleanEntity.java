@@ -19,6 +19,8 @@
 package com.etendoerp.go.schemaforge;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -194,9 +196,11 @@ public class InvoiceInboxCleanEntity extends CleanEntity {
     if (!file.toPath().toAbsolutePath().normalize().toString().startsWith(rootPath)) {
       throw new OBException("The attachment path leaves the attachments folder");
     }
-    if (file.exists() && !file.delete()) {
+    try {
+      Files.deleteIfExists(file.toPath());
+    } catch (IOException e) {
       log.warn("Invoice inbox purge: the file of attachment {} could not be deleted",
-          attachment.getId());
+          attachment.getId(), e);
     }
   }
 

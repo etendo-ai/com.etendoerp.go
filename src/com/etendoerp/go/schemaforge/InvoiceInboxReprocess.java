@@ -89,6 +89,7 @@ final class InvoiceInboxReprocess {
   private static final String P_STATES = "states";
   private static final String P_USER = "user";
   private static final String K_STATUS = "status";
+  private static final String K_OUTCOME = "outcome";
   private static final Set<String> REPROCESSABLE = Set.of("PENDING_REVIEW", "READY", "ERROR");
   private static final Logger log = LogManager.getLogger(InvoiceInboxReprocess.class);
 
@@ -144,7 +145,7 @@ final class InvoiceInboxReprocess {
    */
   static NeoResponse reprocess(String text) {
     List<String> ids = parseIds(text);
-    if (ids == null || ids.isEmpty() || ids.size() > MAX_DOCUMENTS) {
+    if (ids.isEmpty() || ids.size() > MAX_DOCUMENTS) {
       return refuseIds(ids);
     }
     JSONArray results = new JSONArray();
@@ -153,7 +154,7 @@ final class InvoiceInboxReprocess {
       for (String id : ids) {
         JSONObject result = requeue(id);
         results.put(result);
-        if (OUTCOME_QUEUED.equals(result.getString("outcome"))) {
+        if (OUTCOME_QUEUED.equals(result.getString(K_OUTCOME))) {
           queued.add(id);
         }
       }
@@ -168,39 +169,39 @@ final class InvoiceInboxReprocess {
     }
     queued.forEach(InvoiceInboxProcessor::submit);
     try {
-      return NeoResponse.ok(new JSONObject().put("queued", queued.size())
-          .put("skipped", ids.size() - queued.size()).put("results", results));
+      return NeoResponse.ok(new JSONObject().put(OUTCOME_QUEUED, queued.size())
+          .put(OUTCOME_SKIPPED, ids.size() - queued.size()).put("results", results));
     } catch (JSONException e) {
       throw new IllegalStateException("Could not build the reprocess answer", e);
     }
   }
 
-  /** The distinct ids of the body in request order; {@code null} when the body is not the contract's. */
+  /** The distinct ids of the body in request order; empty when the body is not the contract's. */
   static List<String> parseIds(String text) {
     if (text == null || text.isBlank()) {
-      return null;
+      return List.of();
     }
     try {
       JSONArray array = BoundedJsonParser.parseObject(text).optJSONArray("ids");
       if (array == null) {
-        return null;
+        return List.of();
       }
       Set<String> ids = new LinkedHashSet<>();
       for (int i = 0; i < array.length(); i++) {
         Object value = array.get(i);
         if (!(value instanceof String) || ((String) value).isBlank()) {
-          return null;
+          return List.of();
         }
         ids.add(((String) value).trim());
       }
       return new ArrayList<>(ids);
     } catch (JSONException e) {
-      return null;
+      return List.of();
     }
   }
 
   private static NeoResponse refuseIds(List<String> ids) {
-    if (ids != null && ids.size() > MAX_DOCUMENTS) {
+    if (ids.size() > MAX_DOCUMENTS) {
       return NeoErrorResponses.toResponse(400, CODE_TOO_MANY,
           InvoiceInboxMessages.text(InvoiceInboxMessages.REPROCESS_TOO_MANY, "max",
               String.valueOf(MAX_DOCUMENTS), "count", String.valueOf(ids.size())),
@@ -223,7 +224,7 @@ final class InvoiceInboxReprocess {
       return skipped(id, REASON_ORG_NOT_ALLOWED, status);
     }
     if (REPROCESSABLE.contains(status) && claim(id) == 1) {
-      return new JSONObject().put(P_ID, id).put("outcome", OUTCOME_QUEUED)
+      return new JSONObject().put(P_ID, id).put(K_OUTCOME, OUTCOME_QUEUED)
           .put(K_STATUS, "PROCESSING");
     }
     // Not reprocessable, or another request moved it first: judge by the state it has now.
@@ -244,7 +245,7 @@ final class InvoiceInboxReprocess {
   }
 
   private static JSONObject skipped(String id, String reason, String status) throws JSONException {
-    JSONObject out = new JSONObject().put(P_ID, id).put("outcome", OUTCOME_SKIPPED)
+    JSONObject out = new JSONObject().put(P_ID, id).put(K_OUTCOME, OUTCOME_SKIPPED)
         .put("reason", reason);
     if (status != null) {
       out.put(K_STATUS, status);

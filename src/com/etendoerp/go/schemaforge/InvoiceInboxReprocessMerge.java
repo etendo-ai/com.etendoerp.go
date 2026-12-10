@@ -413,19 +413,22 @@ final class InvoiceInboxReprocessMerge {
       return sameObjects((JSONObject) x, (JSONObject) y);
     }
     if (x instanceof JSONArray && y instanceof JSONArray) {
-      JSONArray left = (JSONArray) x;
-      JSONArray right = (JSONArray) y;
-      if (left.length() != right.length()) {
-        return false;
-      }
-      for (int i = 0; i < left.length(); i++) {
-        if (!same(left.opt(i), right.opt(i))) {
-          return false;
-        }
-      }
-      return true;
+      return sameArrays((JSONArray) x, (JSONArray) y);
     }
     return x.equals(y);
+  }
+
+  /** Two arrays are the same when they have the same length and the same values in the same order. */
+  private static boolean sameArrays(JSONArray left, JSONArray right) {
+    if (left.length() != right.length()) {
+      return false;
+    }
+    for (int i = 0; i < left.length(); i++) {
+      if (!same(left.opt(i), right.opt(i))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean sameObjects(JSONObject left, JSONObject right) {

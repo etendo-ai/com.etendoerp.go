@@ -50,24 +50,43 @@ class InvoiceInboxWorkStore {
     private final String targetType;
     private final long attempts;
     private final String extractedData;
-    private final String currentData;
-    private final boolean reprocess;
+    /** Set only when this pass is a reprocess: the stored (possibly edited) document, maybe {@code null}. */
+    private final Requeued requeued;
 
-    Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
-        String extractedData) {
-      this(userId, clientId, orgId, targetType, attempts, extractedData, null, false);
+    /** The part of a claimed row that only a reprocess pass reads. */
+    private static final class Requeued {
+      private final String currentData;
+
+      Requeued(String currentData) {
+        this.currentData = currentData;
+      }
     }
 
     Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
-        String extractedData, String currentData, boolean reprocess) {
+        String extractedData) {
+      this(userId, clientId, orgId, targetType, attempts, extractedData, null);
+    }
+
+    private Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
+        String extractedData, Requeued requeued) {
       this.userId = userId;
       this.clientId = clientId;
       this.orgId = orgId;
       this.targetType = targetType;
       this.attempts = attempts;
       this.extractedData = extractedData;
-      this.currentData = currentData;
-      this.reprocess = reprocess;
+      this.requeued = requeued;
+    }
+
+    /**
+     * A claim for a REPROCESS pass (ETP-6361): the row was requeued by the user.
+     *
+     * @param currentData the stored (possibly edited) document, {@code null} when there is none
+     */
+    static Claimed reprocessing(String userId, String clientId, String orgId, String targetType,
+        long attempts, String extractedData, String currentData) {
+      return new Claimed(userId, clientId, orgId, targetType, attempts, extractedData,
+          new Requeued(currentData));
     }
 
     String userId() {
@@ -97,7 +116,7 @@ class InvoiceInboxWorkStore {
 
     /** The stored (possibly edited) document, {@code null} when there is none. Read for a reprocess. */
     String currentData() {
-      return currentData;
+      return requeued == null ? null : requeued.currentData;
     }
 
     /**
@@ -105,7 +124,7 @@ class InvoiceInboxWorkStore {
      * read again with a new OCR call and the user's edits are re-applied on top of the new reading.
      */
     boolean reprocess() {
-      return reprocess;
+      return requeued != null;
     }
   }
 
@@ -135,9 +154,12 @@ class InvoiceInboxWorkStore {
         + " etgo_incoming_document"
         + " WHERE etgo_incoming_document_id = :id").setParameter(P_ID, id).uniqueResult();
     OBDal.getInstance().commitAndClose();
+    if (InvoiceInboxReprocess.isMarker((String) row[7])) {
+      return Claimed.reprocessing((String) row[0], (String) row[1], (String) row[2],
+          (String) row[3], ((Number) row[4]).longValue(), (String) row[5], (String) row[6]);
+    }
     return new Claimed((String) row[0], (String) row[1], (String) row[2], (String) row[3],
-        ((Number) row[4]).longValue(), (String) row[5], (String) row[6],
-        InvoiceInboxReprocess.isMarker((String) row[7]));
+        ((Number) row[4]).longValue(), (String) row[5]);
   }
 
   /**

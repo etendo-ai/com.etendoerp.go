@@ -304,8 +304,8 @@ class InvoiceInboxProcessorTest {
         .build(previous);
     JSONObject edited = new JSONObject(baseline.toString());
     edited.getJSONObject("header").put("documentNo", "MINE-1");
-    return new Claimed(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
-        previous.toString(), edited.toString(), true);
+    return Claimed.reprocessing(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
+        previous.toString(), edited.toString());
   }
 
   private void readableOrganizations() {
@@ -350,8 +350,8 @@ class InvoiceInboxProcessorTest {
     JSONObject previous = answerWith(ORG_TAX_ID);
     JSONObject baseline = new com.etendoerp.go.schemaforge.ocr.InboxMatcher(lookups, ORG)
         .build(previous);
-    Claimed claim = new Claimed(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
-        previous.toString(), baseline.toString(), true);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, previous.toString(), baseline.toString());
     when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
 
     processor.runOne(ID);
@@ -368,8 +368,8 @@ class InvoiceInboxProcessorTest {
     readableOrganizations();
     JSONObject typed = InvoiceInboxReview.skeleton();
     typed.getJSONObject("header").put("documentNo", "HAND-7").put("discount", 5);
-    Claimed claim = new Claimed(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
-        null, typed.toString(), true);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, null, typed.toString());
     when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
 
     processor.runOne(ID);
@@ -395,18 +395,18 @@ class InvoiceInboxProcessorTest {
         .put("extracted", baseline.getJSONObject("header").getJSONObject("vendor")
             .getJSONObject("extracted"));
     stored.getJSONObject("header").put("vendor", stale);
-    Claimed claim = new Claimed(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
-        previous.toString(), stored.toString(), true);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, previous.toString(), stored.toString());
     when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
 
     processor.runOne(ID);
 
     ArgumentCaptor<String> current = ArgumentCaptor.forClass(String.class);
     verify(row).setCurrentData(current.capture());
-    JSONObject vendor = new JSONObject(current.getValue()).getJSONObject("header")
+    JSONObject storedVendor = new JSONObject(current.getValue()).getJSONObject("header")
         .getJSONObject("vendor");
-    assertEquals("linked", vendor.getString("state"));
-    assertEquals("V1", vendor.getString("id"));
+    assertEquals("linked", storedVendor.getString("state"));
+    assertEquals("V1", storedVendor.getString("id"));
   }
 
   @Test
@@ -421,8 +421,8 @@ class InvoiceInboxProcessorTest {
         .put("candidates", new JSONArray()).put("userCreated", true)
         .put("extracted", baseline.getJSONObject("header").getJSONObject("vendor")
             .getJSONObject("extracted")));
-    Claimed claim = new Claimed(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
-        previous.toString(), asked.toString(), true);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, previous.toString(), asked.toString());
     when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
 
     processor.runOne(ID);

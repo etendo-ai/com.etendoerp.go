@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -56,15 +55,15 @@ class InvoiceInboxReprocessTest {
   @Test
   @DisplayName("a body that is not the contract's has no ids")
   void badBodies() {
-    assertNull(InvoiceInboxReprocess.parseIds(null));
-    assertNull(InvoiceInboxReprocess.parseIds(""));
-    assertNull(InvoiceInboxReprocess.parseIds("not json"));
-    assertNull(InvoiceInboxReprocess.parseIds("[\"A\"]"));
-    assertNull(InvoiceInboxReprocess.parseIds("{}"));
-    assertNull(InvoiceInboxReprocess.parseIds("{\"ids\":\"A\"}"));
-    assertNull(InvoiceInboxReprocess.parseIds("{\"ids\":[1,2]}"));
-    assertNull(InvoiceInboxReprocess.parseIds("{\"ids\":[\"A\",\"\"]}"));
-    assertNull(InvoiceInboxReprocess.parseIds("{\"ids\":[\"A\",null]}"));
+    assertTrue(InvoiceInboxReprocess.parseIds(null).isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("not json").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("[\"A\"]").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("{}").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("{\"ids\":\"A\"}").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("{\"ids\":[1,2]}").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("{\"ids\":[\"A\",\"\"]}").isEmpty());
+    assertTrue(InvoiceInboxReprocess.parseIds("{\"ids\":[\"A\",null]}").isEmpty());
     assertTrue(InvoiceInboxReprocess.parseIds("{\"ids\":[]}").isEmpty());
   }
 

@@ -22,6 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -188,37 +189,51 @@ final class InvoiceInboxVendorSearch {
     Set<String> found = sofar;
     for (int i = 0; i < nodes.length(); i++) {
       JSONObject node = nodes.optJSONObject(i);
-      if (node == null) {
-        continue;
-      }
-      JSONArray nested = node.optJSONArray(K_CRITERIA);
-      if (nested != null) {
-        if ("and".equalsIgnoreCase(node.optString(K_OPERATOR, "and"))) {
-          found = collectStatuses(nested, found);
-        }
-        continue;
-      }
-      if (!K_STATUS.equals(node.optString(K_FIELD_NAME, ""))) {
-        continue;
-      }
-      Set<String> values = new LinkedHashSet<>();
-      Object value = node.opt(K_VALUE);
-      if ("equals".equals(node.optString(K_OPERATOR, "")) && value != null) {
-        values.add(String.valueOf(value));
-      } else if ("inSet".equals(node.optString(K_OPERATOR, "")) && value instanceof JSONArray) {
-        for (int k = 0; k < ((JSONArray) value).length(); k++) {
-          values.add(((JSONArray) value).getString(k));
-        }
-      } else {
-        continue;
-      }
-      if (found == null) {
-        found = values;
-      } else {
-        found.retainAll(values);
+      if (node != null) {
+        found = collectFromNode(node, found);
       }
     }
     return found;
+  }
+
+  /** The statuses so far narrowed by one node: a group is walked when it is an {@code and}. */
+  private static Set<String> collectFromNode(JSONObject node, Set<String> found)
+      throws JSONException {
+    JSONArray nested = node.optJSONArray(K_CRITERIA);
+    if (nested != null) {
+      return "and".equalsIgnoreCase(node.optString(K_OPERATOR, "and"))
+          ? collectStatuses(nested, found) : found;
+    }
+    if (!K_STATUS.equals(node.optString(K_FIELD_NAME, ""))) {
+      return found;
+    }
+    Optional<Set<String>> values = statusLeafValues(node);
+    if (values.isEmpty()) {
+      return found;
+    }
+    if (found == null) {
+      return values.get();
+    }
+    found.retainAll(values.get());
+    return found;
+  }
+
+  /** The statuses a {@code status} leaf names ({@code equals} / {@code inSet}); empty for any other leaf. */
+  private static Optional<Set<String>> statusLeafValues(JSONObject leaf) throws JSONException {
+    String operator = leaf.optString(K_OPERATOR, "");
+    Object value = leaf.opt(K_VALUE);
+    Set<String> values = new LinkedHashSet<>();
+    if ("equals".equals(operator) && value != null) {
+      values.add(String.valueOf(value));
+    } else if ("inSet".equals(operator) && value instanceof JSONArray) {
+      JSONArray array = (JSONArray) value;
+      for (int k = 0; k < array.length(); k++) {
+        values.add(array.getString(k));
+      }
+    } else {
+      return Optional.empty();
+    }
+    return Optional.of(values);
   }
 
   /** The documents (readable by the caller) whose linked vendor's name, search key or tax id contain the text. */
