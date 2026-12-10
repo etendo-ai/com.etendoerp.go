@@ -47,6 +47,7 @@ import com.etendoerp.go.schemaforge.util.NeoBooleanFormat;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
 import com.etendoerp.go.schemaforge.util.NeoReportCallability;
+import com.etendoerp.go.schemaforge.util.NeoReportContract;
 
 final class McpToolRouterSupport {
 
@@ -105,7 +106,7 @@ final class McpToolRouterSupport {
    * is and what to do:</p>
    * <ul>
    *   <li>callable report (NEO-native handler, ETP-4255) → point the agent at the
-   *       {@code etendo_generate_<snake>} report tool;</li>
+   *       {@code etendo_report} tool with that spec (ETP-6568);</li>
    *   <li>non-callable report → the stable {@link NeoReportCallability#buildNotConfiguredMessage}
    *       {@code not_configured_for_report_generation} text.</li>
    * </ul>
@@ -123,10 +124,10 @@ final class McpToolRouterSupport {
   static SFEntity resolveIncludedEntityOrExplain(SFSpec spec, String entityName) {
     if ("R".equals(spec.getSpecType())) {
       if (NeoReportCallability.isReportCallable(spec)) {
-        String snakeTool = McpConstants.GENERATE_PREFIX + ToolRegistry.kebabToSnake(spec.getName());
         throw McpRoutingException.notCrudCapable("Spec '" + spec.getName()
-            + "' is a report type (R) and does not expose listable entities. Use the etendo_"
-            + snakeTool + " tool to produce this report.");
+            + "' is a report type (R) and does not expose listable entities. Use "
+            + McpConstants.TOOL_NEO_REPORT + " with spec '" + spec.getName()
+            + "' to produce this report.");
       }
       throw McpRoutingException.notCrudCapable(
           NeoReportCallability.buildNotConfiguredMessage(spec.getName()));
@@ -533,10 +534,7 @@ final class McpToolRouterSupport {
       java.util.Optional<NeoActionContract.SpecActions> declared = callable
           ? java.util.Optional.empty() : NeoActionContract.resolve(spec);
       if (callable) {
-        // Surface the concrete report tool so the agent can call it directly instead of
-        // guessing an entity for etendo_list (ETP-4257). Client sees it as etendo_<reportTool>.
-        specObj.put("reportTool",
-            McpConstants.GENERATE_PREFIX + ToolRegistry.kebabToSnake(spec.getName()));
+        McpReportTool.putDiscoverEntry(specObj, spec);
       } else if (declared.isPresent()) {
         String entity = declared.get().getEntityName();
         specObj.put("status", STATUS_ACTIONS_ONLY);

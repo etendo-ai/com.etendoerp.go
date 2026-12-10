@@ -35,8 +35,10 @@ import com.etendoerp.go.schemaforge.util.NeoImageHelper;
 import com.etendoerp.go.schemaforge.util.NeoImageUploadTickets;
 
 /**
- * The MCP image-upload tools (ETP-5184): {@code etendo_request_image_upload} (primary),
- * {@code etendo_upload_image} (base64 fallback) and {@code etendo_get_image_upload} (status lookup).
+ * The MCP image-upload flows (ETP-5184): the upload-ticket request (primary), the base64 fallback
+ * and the status lookup. Since ETP-6568 they are published as {@code etendo_request_upload}
+ * ({@code purpose:"image"}, with {@code data_base64} for the fallback) and {@code etendo_get_upload}
+ * ({@link McpUploadTools} dispatches here); the three old tool names still run this same code.
  *
  * <p><b>Why two write tools and not one.</b> A tool argument is model <i>output</i>, generated token
  * by token; no MCP client elides argument content, and there is no way to mark an argument as
@@ -90,10 +92,11 @@ final class McpImageTools {
    * makes the error self-correctable: the agent can act on it with no human in the loop.
    */
   static final String OVER_CAP_ADVICE =
-      "Use " + McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD + " instead: it returns a single-use "
+      "Call " + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " with purpose:'" + McpConstants.PURPOSE_IMAGE
+      + "' and no " + PARAM_DATA_BASE64 + " instead: it returns a single-use "
       + "upload URL and a ready-to-run curl command, so the bytes never pass through the "
-      + "conversation and there is no size problem. Only fall back to "
-      + McpConstants.TOOL_NEO_UPLOAD_IMAGE + " for an image under 256 KB.";
+      + "conversation and there is no size problem. Only send " + PARAM_DATA_BASE64
+      + " for an image under 256 KB.";
 
   // ── etendo_request_image_upload ──────────────────────────────────────────
 
@@ -142,7 +145,7 @@ final class McpImageTools {
     result.put(McpConstants.KEY_HINT, "PUT the raw image bytes to uploadUrl — no auth header is "
         + "needed, the URL itself is the credential, and it works exactly once. The response of "
         + "that PUT carries the imageId; if you miss it, call "
-        + McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD + " with this token. Then write the imageId to "
+        + McpConstants.TOOL_NEO_GET_UPLOAD + " with this token. Then write the imageId to "
         + "the image field with etendo_update. Do not read the file into this conversation.");
     return result;
   }
@@ -281,8 +284,9 @@ final class McpImageTools {
       case "malformed_base64":
         return "Re-encode the file as base64 and send just that string in " + PARAM_DATA_BASE64 + ".";
       default:
-        return "Send the image as base64 in " + PARAM_DATA_BASE64 + ", or use "
-            + McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD + " to upload it out of band.";
+        return "Send the image as base64 in " + PARAM_DATA_BASE64 + ", or call "
+            + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " with purpose:'" + McpConstants.PURPOSE_IMAGE
+            + "' and no " + PARAM_DATA_BASE64 + " to upload it out of band.";
     }
   }
 
@@ -303,7 +307,7 @@ final class McpImageTools {
     if (token == null) {
       return errorEnvelope(McpConstants.STATUS_UNPROCESSABLE, McpConstants.ERROR_VALIDATION,
           "'" + PARAM_TOKEN + "' is required.",
-          "Pass the token " + McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD + " returned.");
+          "Pass the token " + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " returned.");
     }
     OBContext context = OBContext.getOBContext();
     Optional<NeoImageUploadTickets.PendingUpload> found =
@@ -315,8 +319,8 @@ final class McpImageTools {
     if (found.isEmpty()) {
       return errorEnvelope(McpConstants.STATUS_NOT_FOUND, McpConstants.ERROR_NOT_FOUND,
           "This upload token is not valid, or has expired.",
-          "Request a new one with " + McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD
-              + " and upload the file again.");
+          "Request a new one with " + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'"
+              + McpConstants.PURPOSE_IMAGE + "') and upload the file again.");
     }
     NeoImageUploadTickets.PendingUpload ticket = found.get();
     boolean completed = ticket.getStatus() == NeoImageUploadTickets.Status.COMPLETED;
