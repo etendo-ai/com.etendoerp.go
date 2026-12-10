@@ -102,11 +102,12 @@ class HubSpotOutboxTest {
   }
 
   @Test
-  void theCheckboxStateJoinsTheSignUpOnlyWithTheLabelTheVisitorSaw() throws Exception {
+  void theCheckboxStateAlwaysJoinsTheSignUp() throws Exception {
     Account ticked = mock(Account.class);
     when(ticked.isMarketingConsent()).thenReturn(true);
     Account unticked = mock(Account.class);
     when(unticked.isMarketingConsent()).thenReturn(false);
+    Account unrecorded = mock(Account.class);
     String withLabel = new JSONObject().put("hutk", "0123456789abcdef0123456789abcdef")
         .put("communicationsText", "Acepto recibir comunicaciones").toString();
 
@@ -114,9 +115,16 @@ class HubSpotOutboxTest {
         .getBoolean("marketingConsent"));
     assertFalse(new JSONObject(HubSpotOutbox.withMarketingConsent(withLabel, unticked))
         .getBoolean("marketingConsent"));
-    String withoutLabel = "{\"consentText\":\"Al crear tu cuenta\"}";
-    assertEquals(withoutLabel, HubSpotOutbox.withMarketingConsent(withoutLabel, ticked));
-    assertNull(HubSpotOutbox.withMarketingConsent(null, ticked));
+    // Marketing's explicit si/no field needs the state even without the label or any context.
+    JSONObject withoutLabel = new JSONObject(
+        HubSpotOutbox.withMarketingConsent("{\"consentText\":\"Al crear tu cuenta\"}", ticked));
+    assertEquals("Al crear tu cuenta", withoutLabel.getString("consentText"));
+    assertTrue(withoutLabel.getBoolean("marketingConsent"));
+    assertTrue(new JSONObject(HubSpotOutbox.withMarketingConsent(null, ticked))
+        .getBoolean("marketingConsent"));
+    // No recorded state is never taken for consent.
+    assertFalse(new JSONObject(HubSpotOutbox.withMarketingConsent(null, unrecorded))
+        .getBoolean("marketingConsent"));
   }
 
   @Test
