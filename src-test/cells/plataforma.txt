@@ -712,7 +712,7 @@ com.etendoerp.go.usageevents.UsageEventTypesTest
 com.etendoerp.go.usageevents.UsageEventWriterJdbcTest
 com.etendoerp.go.usageevents.UsageEventWriterTest
 
-# --- integración (BD) (59)
+# --- integración (BD) (60)
 com.etendoerp.go.accounts.AccessGrantIntegrationTest
 com.etendoerp.go.accounts.AccountGroupServiceIntegrationTest
 com.etendoerp.go.accounts.DemoExpiryIntegrationTest
@@ -765,6 +765,7 @@ com.etendoerp.go.schemaforge.SelectorSearchIntegrationTest
 com.etendoerp.go.schemaforge.TenantReadIsolationIntegrationTest
 com.etendoerp.go.schemaforge.email.DocShareLinkServiceIntegrationTest
 com.etendoerp.go.schemaforge.handlers.NeoListAggregateQueryIntegrationTest
+com.etendoerp.go.schemaforge.util.NeoAccessHelperReportOrgIntegrationTest
 com.etendoerp.go.schemaforge.webhooks.McpFeedbackTriageWebhooksIntegrationTest
 com.etendoerp.go.session.JdbcGoSessionStoreIntegrationTest
 com.etendoerp.go.startup.TemplateRoleSyncStoreIntegrationTest
