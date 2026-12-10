@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +29,7 @@ import java.util.LinkedHashSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -81,14 +83,7 @@ final class RemittanceLineOutstanding {
    */
   static void apply(JSONArray rows) {
     try {
-      List<String> ids = new ArrayList<>();
-      for (int i = 0; i < rows.length(); i++) {
-        JSONObject row = rows.optJSONObject(i);
-        String id = row != null ? row.optString("id", null) : null;
-        if (id != null && !id.isEmpty() && row.has(KEY_DUE_OUTSTANDING)) {
-          ids.add(id);
-        }
-      }
+      List<String> ids = idsWithOutstanding(rows);
       if (ids.isEmpty()) {
         return;
       }
@@ -98,17 +93,36 @@ final class RemittanceLineOutstanding {
       }
       Map<String, BigDecimal[]> amounts =
           InvoicePaymentPlanHandler.amountsOf(new LinkedHashSet<>(dueByLine.values()));
-      for (int i = 0; i < rows.length(); i++) {
-        JSONObject row = rows.optJSONObject(i);
-        String due = row == null ? null : dueByLine.get(row.optString("id", null));
-        BigDecimal[] pair = due == null ? null : amounts.get(due);
-        if (pair != null) {
-          row.put(KEY_DUE_OUTSTANDING, pair[0]);
-        }
-      }
+      overrideOutstanding(rows, dueByLine, amounts);
     } catch (Exception e) {
       log.error("Could not compute the lines' Pendiente from the free part of their dues; "
           + "keeping the stored amounts", e);
+    }
+  }
+
+  /** Ids of the rows that carry the field this class may override. */
+  private static List<String> idsWithOutstanding(JSONArray rows) {
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject row = rows.optJSONObject(i);
+      String id = row != null ? row.optString("id", null) : null;
+      if (id != null && !id.isEmpty() && row.has(KEY_DUE_OUTSTANDING)) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  /** Writes the due's free amount over the stored value of each row that has a due. */
+  private static void overrideOutstanding(JSONArray rows, Map<String, String> dueByLine,
+      Map<String, BigDecimal[]> amounts) throws JSONException {
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject row = rows.optJSONObject(i);
+      String due = row == null ? null : dueByLine.get(row.optString("id", null));
+      BigDecimal[] pair = due == null ? null : amounts.get(due);
+      if (pair != null) {
+        row.put(KEY_DUE_OUTSTANDING, pair[0]);
+      }
     }
   }
 
@@ -146,9 +160,7 @@ final class RemittanceLineOutstanding {
   private static Set<String> clientsOf(String[] readable) {
     Set<String> clients = new LinkedHashSet<>();
     if (readable != null) {
-      for (String client : readable) {
-        clients.add(client);
-      }
+      Collections.addAll(clients, readable);
     }
     if (clients.isEmpty()) {
       clients.add("-");

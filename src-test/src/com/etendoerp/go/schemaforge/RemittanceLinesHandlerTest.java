@@ -530,4 +530,30 @@ class RemittanceLinesHandlerTest {
     assertEquals(false, afterRead(noField, new ArrayList<>(), Map.of()).getBody()
         .getJSONObject("response").getJSONArray("data").getJSONObject(0).has("dueOutstanding"));
   }
+
+  /** A session with no readable client matches nothing: the query gets a placeholder, never an empty IN. */
+  @Test
+  void noReadableClientQueriesWithAPlaceholderNeverAnEmptyList() {
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableClients()).thenReturn(new String[0]);
+    contextStatic.when(OBContext::getOBContext).thenReturn(obContext);
+    Session session = mock(Session.class);
+    @SuppressWarnings("unchecked")
+    Query<Object[]> query = mock(Query.class);
+    when(session.createQuery(org.mockito.ArgumentMatchers.anyString(),
+        org.mockito.ArgumentMatchers.eq(Object[].class))).thenReturn(query);
+    when(query.setParameterList(org.mockito.ArgumentMatchers.anyString(),
+        org.mockito.ArgumentMatchers.anyCollection())).thenReturn(query);
+    when(query.list()).thenReturn(new ArrayList<>());
+    OBDal dal = mock(OBDal.class);
+    when(dal.getSession()).thenReturn(session);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+
+      Map<String, String> due = RemittanceLineOutstanding.dueOfNonPendingLines(List.of("L1"));
+
+      assertEquals(0, due.size());
+      verify(query).setParameterList("clients", java.util.Set.of("-"));
+    }
+  }
 }
