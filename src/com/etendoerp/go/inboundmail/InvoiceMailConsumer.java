@@ -38,12 +38,14 @@ import com.etendoerp.go.inboundmail.InboundMailWorker.Config;
 import com.etendoerp.go.inboundmail.InboundMailWorker.Database;
 import com.etendoerp.go.inboundmail.InvoiceMailDeliveryStore.Delivery;
 import com.etendoerp.go.schemaforge.InvoiceInboxEmailIntake;
+import com.etendoerp.go.schemaforge.InvoiceInboxEmailIntake.DeliveryContext;
 import com.etendoerp.go.schemaforge.InvoiceInboxEmailIntake.Outcome;
 
 /** Consumes only messages accepted and scoped by Platform. */
 final class InvoiceMailConsumer {
   private static final Logger LOG = LogManager.getLogger(InvoiceMailConsumer.class);
   private static final int MAX_ATTACHMENTS = 20;
+  private static final String REJECTED_INVOICE = "REJECTED_INVOICE";
   private final Config config;
   private final S3Client originals;
   private final Database database;
@@ -72,7 +74,7 @@ final class InvoiceMailConsumer {
 
   private void consume(Delivery delivery) throws SQLException, IOException, JSONException {
     if (!(config.prefix() + delivery.messageId()).equals(delivery.objectKey())) {
-      complete(delivery, "REJECTED_INVOICE", null, null, "invalid_object_key");
+      complete(delivery, REJECTED_INVOICE, null, null, "invalid_object_key");
       return;
     }
     InboundMimeMessage original;
@@ -80,14 +82,14 @@ final class InvoiceMailConsumer {
         .bucket(config.bucket()).key(delivery.objectKey()).build())) {
       original = InboundMimeMessage.parse(stream);
     } catch (InboundMimeMessage.Rejected e) {
-      complete(delivery, "REJECTED_INVOICE", null, null, e.getMessage());
+      complete(delivery, REJECTED_INVOICE, null, null, e.getMessage());
       return;
     } catch (MessagingException e) {
-      complete(delivery, "REJECTED_INVOICE", null, null, "invalid_mime");
+      complete(delivery, REJECTED_INVOICE, null, null, "invalid_mime");
       return;
     }
     if (!allowed(original.sender(), delivery.senderAllowlist())) {
-      complete(delivery, "REJECTED_INVOICE", original.sender(), null, "sender_not_allowed");
+      complete(delivery, REJECTED_INVOICE, original.sender(), null, "sender_not_allowed");
       return;
     }
     consumeAttachments(delivery, original);
@@ -113,7 +115,7 @@ final class InvoiceMailConsumer {
       database.commit(connection -> store.recordProgress(connection, delivery, original.sender(),
           progress));
     }
-    complete(delivery, accepted == 0 ? "REJECTED_INVOICE" : "DELIVERED", original.sender(),
+    complete(delivery, accepted == 0 ? REJECTED_INVOICE : "DELIVERED", original.sender(),
         results.toString(), accepted == 0 ? "no_valid_attachments" : null);
   }
 
@@ -133,8 +135,9 @@ final class InvoiceMailConsumer {
     if (bytes.length > limit) {
       return reject(attachment, "attachment_too_large");
     }
-    Outcome outcome = InvoiceInboxEmailIntake.accept(delivery.clientId(), delivery.orgId(),
-        delivery.userId(), config.environment(), delivery.messageId(), attachment.path(), sender,
+    Outcome outcome = InvoiceInboxEmailIntake.accept(
+        new DeliveryContext(delivery.clientId(), delivery.orgId(), delivery.userId(),
+            config.environment(), delivery.messageId(), attachment.path(), sender),
         attachment.name(), bytes);
     if ("store_failed".equals(outcome.rejectionCode())) {
       throw new IOException("Invoice attachment store unavailable");

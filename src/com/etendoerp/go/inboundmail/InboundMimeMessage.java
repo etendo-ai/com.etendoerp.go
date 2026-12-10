@@ -37,6 +37,7 @@ final class InboundMimeMessage {
   static final int MAX_ORIGINAL_BYTES = 30 * 1024 * 1024;
   private static final int MAX_MIME_DEPTH = 12;
   private static final int MAX_MIME_PARTS = 200;
+  private static final String INVALID_SENDER = "invalid_sender";
 
   record Attachment(String path, String name, Part part) {
     byte[] read(int limit) throws IOException, MessagingException {
@@ -70,7 +71,7 @@ final class InboundMimeMessage {
     MimeMessage message = new MimeMessage(null, new ByteArrayInputStream(bytes));
     String[] from = message.getHeader("From");
     if (from == null || from.length != 1) {
-      throw new Rejected("invalid_sender");
+      throw new Rejected(INVALID_SENDER);
     }
     InboundMimeMessage parsed = new InboundMimeMessage(mailbox(from[0]));
     parsed.walk(message, "1", 0);
@@ -81,18 +82,18 @@ final class InboundMimeMessage {
     try {
       InternetAddress[] addresses = InternetAddress.parse(value, true);
       if (addresses.length != 1 || addresses[0].isGroup()) {
-        throw new Rejected("invalid_sender");
+        throw new Rejected(INVALID_SENDER);
       }
       addresses[0].validate();
       String address = addresses[0].getAddress();
       int domainAt = address.lastIndexOf('@');
       if (domainAt < 1 || address.length() > 255) {
-        throw new Rejected("invalid_sender");
+        throw new Rejected(INVALID_SENDER);
       }
       return address.substring(0, domainAt + 1)
           + address.substring(domainAt + 1).toLowerCase(Locale.ROOT);
     } catch (AddressException e) {
-      throw new Rejected("invalid_sender");
+      throw new Rejected(INVALID_SENDER);
     }
   }
 

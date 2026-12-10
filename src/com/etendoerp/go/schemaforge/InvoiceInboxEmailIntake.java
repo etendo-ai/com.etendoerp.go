@@ -19,7 +19,9 @@
 package com.etendoerp.go.schemaforge;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Set;
 
 import org.openbravo.dal.core.OBContext;
@@ -30,26 +32,59 @@ public final class InvoiceInboxEmailIntake {
   private InvoiceInboxEmailIntake() {
   }
 
+  /** Result of the shared intake, with a document ID on success or a rejection reason. */
   public record Outcome(String fileName, String incomingDocumentId, String rejectionCode) {
   }
 
+  /**
+   * Returns the same decoded attachment limit used by the manual upload.
+   *
+   * @return maximum allowed bytes
+   */
   public static int maxAttachmentBytes() {
     return Math.toIntExact(NeoAttachmentPolicy.MAX_FILE_BYTES);
   }
 
-  /** The same sanitized name is used to validate, persist and report the file. */
+  /**
+   * Sanitizes the filename used to validate, persist and report the file.
+   *
+   * @param name submitted filename
+   * @return filename normalized by Invoice Inbox intake
+   */
   public static String attachmentName(String name) {
     return InvoiceInboxIntake.cleanFileName(name);
   }
 
+  /**
+   * Determines whether the filename is eligible for Invoice Inbox intake.
+   *
+   * @param name submitted filename
+   * @return whether the sanitized extension is supported
+   */
   public static boolean supports(String name) {
     return InvoiceInboxIntake.SUPPORTED_EXTENSIONS.contains(
         NeoAttachmentPolicy.extensionOf(attachmentName(name)));
   }
 
-  /** Must start with no open application transaction. */
-  public static Outcome accept(String clientId, String orgId, String userId, String environment,
-      String messageId, String mimePath, String sender, String fileName, byte[] bytes) {
+  /** The resolved organization, worker identity and receipt needed to deduplicate a MIME part. */
+  public record DeliveryContext(String clientId, String orgId, String userId, String environment,
+                                String messageId, String mimePath, String sender) {
+  }
+
+  /**
+   * Commits an email attachment through the shared intake, starting with no open transaction.
+   *
+   * @param delivery resolved delivery scope and idempotency metadata
+   * @param fileName submitted filename
+   * @param bytes decoded attachment
+   * @return committed document or attachment rejection
+   * @throws IOException if the attachment stream cannot be closed
+   */
+  public static Outcome accept(DeliveryContext delivery, String fileName, byte[] bytes)
+      throws IOException {
+    String userId = delivery.userId();
+    String clientId = delivery.clientId();
+    String orgId = delivery.orgId();
     try {
       OBContext.setOBContext("0", "0", "0", "0");
       String role = new InvoiceInboxWorkStore().roleFor(userId, clientId);
@@ -64,10 +99,11 @@ public final class InvoiceInboxEmailIntake {
       }
 
       OBContext.setAdminMode(true);
-      try {
+      try (var stream = new ByteArrayInputStream(bytes)) {
         InvoiceInboxIntake.Result result = InvoiceInboxIntake.ingestEmail(
-            () -> new ByteArrayInputStream(bytes), bytes.length, fileName, clientId, orgId,
-            new InvoiceInboxIntake.EmailDelivery(environment, messageId, mimePath, sender));
+            () -> stream, bytes.length, fileName, clientId, orgId,
+            new InvoiceInboxIntake.EmailDelivery(delivery.environment(), delivery.messageId(),
+                delivery.mimePath(), delivery.sender()));
         if (result.isAccepted()) {
           InvoiceInboxProcessor.submit(result.getIncomingDocumentId());
         }
@@ -82,8 +118,12 @@ public final class InvoiceInboxEmailIntake {
   }
 
   static boolean supportsMailScope(OBContext context, String orgId) {
-    Set<String> scope = Set.of("0", orgId);
-    return InvoiceInboxUploadEndpoint.isWritableOrganization(context, orgId)
-        && Arrays.stream(context.getReadableOrganizations()).allMatch(scope::contains);
+    if ("0".equals(orgId) || !context.getWritableOrganizations().equals(Set.of(orgId))) {
+      return false;
+    }
+    Set<String> scope = new HashSet<>(
+        context.getOrganizationStructureProvider().getNaturalTree(orgId));
+    scope.add("0");
+    return Arrays.stream(context.getReadableOrganizations()).allMatch(scope::contains);
   }
 }

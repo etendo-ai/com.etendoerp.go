@@ -8,6 +8,7 @@
 
 # --- con mocks (59)
 com.etendoerp.go.inboundmail.InboundMimeMessageTest
+com.etendoerp.go.inboundmail.InvoiceMailSettingsEndpointTest
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerTest

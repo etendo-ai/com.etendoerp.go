@@ -22,6 +22,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
@@ -49,6 +50,7 @@ import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.Role;
+import org.openbravo.model.ad.access.RoleOrganization;
 import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.access.UserRoles;
 import org.openbravo.model.ad.system.Client;
@@ -81,6 +83,7 @@ import com.etendoerp.go.schemaforge.data.IncomingDocument;
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxIntake
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxProcessor
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxEmailIntake
  */
 public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
 
@@ -92,6 +95,8 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
 
   private String technicalUserId;
   private String technicalAssignmentId;
+  private String technicalRoleId;
+  private String technicalRoleAccessId;
 
   @Before
   public void prepareContext() {
@@ -252,20 +257,18 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
   @Test
   public void emailAttachmentRunsThroughTheWorkerWithItsOrganizationRole() throws Exception {
     createTechnicalUser();
-    OBContext.setOBContext(technicalUserId, TestConstants.Roles.ESP_ADMIN, CLIENT_ID, ORG_ID);
     Part file = pdf("worker.pdf");
-    InvoiceInboxIntake.EmailDelivery delivery = new InvoiceInboxIntake.EmailDelivery(
-        "integration-test", marker, "1", "supplier@example.org");
-
-    OBContext.setAdminMode(true);
-    InvoiceInboxIntake.Result result;
-    try {
-      result = InvoiceInboxIntake.ingestEmail(file::getInputStream, file.getSize(),
-          file.getSubmittedFileName(), CLIENT_ID, ORG_ID, delivery);
-    } finally {
-      OBContext.restorePreviousMode();
+    InvoiceInboxEmailIntake.Outcome result;
+    // Drive OCR with a controlled provider after the actual entry point commits the attachment.
+    try (var processor = mockStatic(InvoiceInboxProcessor.class)) {
+      result = InvoiceInboxEmailIntake.accept(
+          new InvoiceInboxEmailIntake.DeliveryContext(CLIENT_ID, ORG_ID, technicalUserId,
+              "integration-test", marker, "1", "supplier@example.org"),
+          file.getSubmittedFileName(), file.getInputStream().readAllBytes());
+      String id = result.incomingDocumentId();
+      assertTrue(String.valueOf(result.rejectionCode()), id != null);
+      processor.verify(() -> InvoiceInboxProcessor.submit(id));
     }
-    assertTrue(String.valueOf(result.getCode()), result.isAccepted());
 
     JSONObject answer = new JSONObject().put("answer", new JSONObject()
         .put("vendor_name", "ETP-6522 fixture supplier").put("document_no", marker)
@@ -274,32 +277,47 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
         (attachment, type) -> {
           OBContext context = OBContext.getOBContext();
           assertEquals(technicalUserId, context.getUser().getId());
-          assertEquals(TestConstants.Roles.ESP_ADMIN, context.getRole().getId());
+          assertEquals(technicalRoleId, context.getRole().getId());
           assertEquals(CLIENT_ID, context.getCurrentClient().getId());
           assertEquals(ORG_ID, context.getCurrentOrganization().getId());
           assertFalse(Arrays.asList(context.getReadableOrganizations()).contains(TestConstants.Orgs.US));
           assertTrue(attachment.isFile());
           return answer;
         }, seconds -> { });
-    processor.runOne(result.getIncomingDocumentId());
+    processor.runOne(result.incomingDocumentId());
 
     login();
     assertEquals(1L, count("SELECT count(*) FROM etgo_incoming_document"
         + " WHERE etgo_incoming_document_id = :id AND createdby = :uid AND source = 'EMAIL'"
         + " AND extracted_data IS NOT NULL AND current_data IS NOT NULL AND processed_at IS NOT NULL",
-        "id", result.getIncomingDocumentId(), "uid", technicalUserId));
+        "id", result.incomingDocumentId(), "uid", technicalUserId));
   }
 
   private void createTechnicalUser() {
     OBContext.setAdminMode(false);
     try {
       OBDal dal = OBDal.getInstance();
-      Role role = dal.get(Role.class, TestConstants.Roles.ESP_ADMIN);
       Client client = dal.get(Client.class, CLIENT_ID);
       Organization org = dal.get(Organization.class, ORG_ID);
+      Organization star = dal.get(Organization.class, TestConstants.Orgs.MAIN);
+      Role role = OBProvider.getInstance().get(Role.class);
+      role.setClient(client);
+      role.setOrganization(star);
+      role.setName(marker + "technical role");
+      role.setUserLevel("  O");
+      role.setManual(true);
+      role.setClientAdmin(false);
+      dal.save(role);
+      RoleOrganization access = OBProvider.getInstance().get(RoleOrganization.class);
+      access.setClient(client);
+      access.setOrganization(org);
+      access.setRole(role);
+      access.setOrgAdmin(false);
+      dal.save(access);
+
       User user = OBProvider.getInstance().get(User.class);
       user.setClient(client);
-      user.setOrganization(dal.get(Organization.class, TestConstants.Orgs.MAIN));
+      user.setOrganization(star);
       user.setName(marker + "technical");
       user.setDefaultRole(role);
       user.setDefaultOrganization(org);
@@ -314,6 +332,8 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
       dal.commitAndClose();
       technicalUserId = user.getId();
       technicalAssignmentId = assignment.getId();
+      technicalRoleId = role.getId();
+      technicalRoleAccessId = access.getId();
     } catch (RuntimeException e) {
       OBDal.getInstance().rollbackAndClose();
       throw e;
@@ -332,6 +352,8 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
       OBDal dal = OBDal.getInstance();
       dal.remove(dal.get(UserRoles.class, technicalAssignmentId));
       dal.remove(dal.get(User.class, technicalUserId));
+      dal.remove(dal.get(RoleOrganization.class, technicalRoleAccessId));
+      dal.remove(dal.get(Role.class, technicalRoleId));
       dal.commitAndClose();
     } finally {
       OBContext.restorePreviousMode();
