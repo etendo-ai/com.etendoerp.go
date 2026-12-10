@@ -61,10 +61,10 @@ public final class CustomFieldTargets {
   /** The message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_WINDOW_NOT_ALLOWED = "ETGO_CustomFieldsWindowNotAllowed";
 
-  /** The {@code error.code} of a value write for a record outside the definition's window. */
   /** HTTP 422: the status of every keyed custom-field refusal (the servlet API has no constant for it). */
   public static final int HTTP_UNPROCESSABLE = 422;
 
+  /** The {@code error.code} of a value write for a record outside the definition's window. */
   public static final String CODE_RECORD_OUTSIDE_WINDOW = "custom_field_record_outside_window";
 
   /** The message key of that refusal ({@code neo_hints_*.properties}). */
@@ -76,43 +76,58 @@ public final class CustomFieldTargets {
   /** Allowed spec name to its header entity name, in menu order. */
   static final Map<String, String> HEADER_ENTITY_BY_SPEC;
 
+  /** Allowed spec name to the rule that locks its records' custom fields (ETP-6588, review W1). */
+  private static final Map<String, CustomFieldLock> LOCK_BY_SPEC;
+
   static {
     Map<String, String> m = new LinkedHashMap<>();
+    Map<String, CustomFieldLock> locks = new LinkedHashMap<>();
+    // Lock rules: DOCUMENT = DocStatus + Processed, PROCESSED = Processed only (no DocStatus column; payments keep
+    // their lifecycle in Status, which is Processed=N only at RPAP), NONE = masters, assets and projects, whose
+    // Processed flag is no lifecycle the user sees as "closed" (decision 2026-12-10).
     // People / Inventory masters (validated 2026-12-04)
-    m.put("contacts", "businessPartner");
-    m.put("product", "product");
-    m.put("business-partner-category", "businessPartnerCategory");
-    m.put("product-category", "productCategory");
-    m.put("price-list", "priceList");
-    m.put("warehouse", "warehouse");
+    allow(m, locks, "contacts", "businessPartner", CustomFieldLock.NONE);
+    allow(m, locks, "product", "product", CustomFieldLock.NONE);
+    allow(m, locks, "business-partner-category", "businessPartnerCategory", CustomFieldLock.NONE);
+    allow(m, locks, "product-category", "productCategory", CustomFieldLock.NONE);
+    allow(m, locks, "price-list", "priceList", CustomFieldLock.NONE);
+    allow(m, locks, "warehouse", "warehouse", CustomFieldLock.NONE);
     // Sales
-    m.put("sales-quotation", "quotation");
-    m.put("sales-order", HEADER_ENTITY);
-    m.put("goods-shipment", "goodsShipment");
-    m.put("return-material-receipt", "returnMaterialReceipt");
-    m.put("sales-invoice", HEADER_ENTITY);
-    m.put("return-from-customer", "customerReturn");
+    allow(m, locks, "sales-quotation", "quotation", CustomFieldLock.DOCUMENT);
+    allow(m, locks, "sales-order", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
+    allow(m, locks, "goods-shipment", "goodsShipment", CustomFieldLock.DOCUMENT);
+    allow(m, locks, "return-material-receipt", "returnMaterialReceipt", CustomFieldLock.DOCUMENT);
+    allow(m, locks, "sales-invoice", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
+    allow(m, locks, "return-from-customer", "customerReturn", CustomFieldLock.DOCUMENT);
     // Purchases
-    m.put("purchase-order", HEADER_ENTITY);
-    m.put("goods-receipt", "goodsReceipt");
-    m.put("return-to-vendor-shipment", "returnToVendorShipment");
-    m.put("purchase-invoice", HEADER_ENTITY);
-    m.put("return-to-vendor", HEADER_ENTITY);
+    allow(m, locks, "purchase-order", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
+    allow(m, locks, "goods-receipt", "goodsReceipt", CustomFieldLock.DOCUMENT);
+    allow(m, locks, "return-to-vendor-shipment", "returnToVendorShipment", CustomFieldLock.DOCUMENT);
+    allow(m, locks, "purchase-invoice", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
+    allow(m, locks, "return-to-vendor", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
     // Inventory documents
-    m.put("goods-movements", "movement");
-    m.put("internal-consumption", "internalConsumption");
-    m.put("physical-inventory", "inventory");
+    allow(m, locks, "goods-movements", "movement", CustomFieldLock.PROCESSED);
+    allow(m, locks, "internal-consumption", "internalConsumption", CustomFieldLock.PROCESSED);
+    allow(m, locks, "physical-inventory", "inventory", CustomFieldLock.PROCESSED);
     // Treasury documents and masters
-    m.put("payment-in", "finPayment");
-    m.put("payment-out", HEADER_ENTITY);
-    m.put("financial-account", "account");
-    m.put("payment-term", HEADER_ENTITY);
+    allow(m, locks, "payment-in", "finPayment", CustomFieldLock.PROCESSED);
+    allow(m, locks, "payment-out", HEADER_ENTITY, CustomFieldLock.PROCESSED);
+    allow(m, locks, "financial-account", "account", CustomFieldLock.NONE);
+    allow(m, locks, "payment-term", HEADER_ENTITY, CustomFieldLock.NONE);
     // Finance masters / projects
-    m.put("assets", "assets");
-    m.put("service-project", "serviceProject");
-    m.put("asset-group", "assetCategory");
-    m.put("cost-center", "costCenter");
+    allow(m, locks, "assets", "assets", CustomFieldLock.NONE);
+    allow(m, locks, "service-project", "serviceProject", CustomFieldLock.NONE);
+    allow(m, locks, "asset-group", "assetCategory", CustomFieldLock.NONE);
+    allow(m, locks, "cost-center", "costCenter", CustomFieldLock.NONE);
     HEADER_ENTITY_BY_SPEC = java.util.Collections.unmodifiableMap(m);
+    LOCK_BY_SPEC = java.util.Collections.unmodifiableMap(locks);
+  }
+
+  /** Declares one window: its header entity and its lock rule, together so neither map can miss a spec. */
+  private static void allow(Map<String, String> m, Map<String, CustomFieldLock> locks, String spec, String entity,
+      CustomFieldLock lock) {
+    m.put(spec, entity);
+    locks.put(spec, lock);
   }
 
   private CustomFieldTargets() {
@@ -121,6 +136,17 @@ public final class CustomFieldTargets {
   /** @return the allowed spec names, in menu order */
   public static Iterable<String> allowedSpecs() {
     return HEADER_ENTITY_BY_SPEC.keySet();
+  }
+
+  /**
+   * The rule that locks the custom fields of a window's records.
+   *
+   * @param specName an allowed spec name
+   * @return its declared rule; {@link CustomFieldLock#DOCUMENT}, the strictest, for a name outside the allowlist
+   */
+  public static CustomFieldLock lock(String specName) {
+    CustomFieldLock lock = specName == null ? null : LOCK_BY_SPEC.get(specName);
+    return lock == null ? CustomFieldLock.DOCUMENT : lock;
   }
 
   /**

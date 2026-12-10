@@ -147,7 +147,7 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   | `ETGO_CustomFieldEnumValueNotOption` | a list value that is not the key of an active option |
   | `ETGO_CustomFieldOptionNeedsList` / `ETGO_CustomFieldOptionKeyRequired` | an option on a non-list field, or without a key |
   | `ETGO_CustomFieldOptionInUse` | renaming the key of, deactivating or deleting an option a value uses (relabelling `name` is allowed) |
-  | `ETGO_CustomFieldRecordNotEditable` | creating, changing or deleting a value of a document out of draft or processed (ETP-6588) |
+  | `ETGO_CustomFieldRecordNotEditable` | creating, changing or deleting a value of a record its window's lock rule closes (ETP-6588) |
   | `ETGO_CustomFieldDefinitionInUse` | deleting a definition that has values; deactivate it instead (ETP-6588) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
@@ -198,15 +198,22 @@ organization, active, and inside the window's header-tab where clause. The recor
 `definitions` are the active definitions of the record's window only: a sales order and a purchase order share
 `C_Order` but not their fields. `_attributes` holds the active values of those definitions; `{}` when there are none.
 
-**Editable only in draft.** A table with a document status column (`DocStatus`) accepts value writes only while the
-record is in draft (`DR`), the criterion of the SPA's `isEditableStatus` (`tools/app-shell/src/lib/docStatus.js`). A
-table with a `Processed` column accepts them only while the record is not processed (`Processed = 'Y'` refuses):
-payments, physical inventories and internal consumptions, which have no `DocStatus`, are covered this way, and a
-document needs both conditions. A table with neither column (contacts, products) always does. Decided by structure,
-no entity named
-(`AttributeTargetResolver#isEditable`). `editable` in the response is that answer. The value event handler enforces
-the same rule on create, update and delete of a value through every path, the single-value endpoint and batch
-included.
+**When a record's custom fields lock** is declared per window, next to the window itself in the allowlist
+(`CustomFieldTargets`, `CustomFieldLock`), not inferred from whatever columns the table has (decision 2026-12-10):
+assets and service projects carry a `Processed` flag that is no lifecycle the user sees as closed, so a column-based
+guess locked them. The evaluation is generic (`AttributeTargetResolver#isEditable` reads the columns the rule names,
+never an entity); a column the rule requires and the table lacks fails closed.
+
+| Rule | Editable while | Windows |
+|---|---|---|
+| `DOCUMENT` | `DocStatus = 'DR'` (the SPA's `isEditableStatus`, `tools/app-shell/src/lib/docStatus.js`) and, when the table has it, `Processed <> 'Y'` | sales-quotation, sales-order, goods-shipment, return-material-receipt, sales-invoice, return-from-customer, purchase-order, goods-receipt, return-to-vendor-shipment, purchase-invoice, return-to-vendor |
+| `PROCESSED` | `Processed <> 'Y'` (the table has no `DocStatus`) | goods-movements, internal-consumption, physical-inventory, payment-in, payment-out |
+| `NONE` | always | contacts, product, business-partner-category, product-category, price-list, warehouse, financial-account, payment-term, assets, service-project, asset-group, cost-center |
+
+Payments keep their lifecycle in `Status`; `Processed` is `N` only while it is `RPAP` (awaiting payment), so it is the
+lock. Internal consumptions keep `Status` (`DR`/`CO`) in step with `Processed`. A new window in the allowlist must
+declare its rule. `editable` in the response is that answer. The value event handler enforces the same rule on create,
+update and delete of a value through every path, the single-value endpoint and batch included.
 
 | Case | Answer |
 |---|---|
@@ -217,7 +224,7 @@ included.
 | no access to the window (write needs read-write) | 403 `forbidden` |
 | missing record, another client's, an unreadable organization or an inactive record | 404 `Record not found`, identical in every case |
 | a readable record of the table outside the window (a purchase order for Sales Order) | 422 `custom_field_record_outside_window` |
-| document out of draft or processed (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`) |
+| record locked by its window's rule (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`) |
 | a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
 | an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |

@@ -29,10 +29,7 @@ import org.openbravo.model.ad.datamodel.Table;
 /** Resolves configurable-attribute targets from trusted AD metadata and enforces tenant visibility. */
 public final class AttributeTargetResolver {
 
-  /**
-   * The column a document table keeps its lifecycle status in. Its presence is structure: a table without it
-   * (contacts, products) has no document lifecycle.
-   */
+  /** The column a document table keeps its lifecycle status in ({@link CustomFieldLock#DOCUMENT}). */
   static final String DOCUMENT_STATUS_COLUMN = "DocStatus";
 
   /**
@@ -42,31 +39,41 @@ public final class AttributeTargetResolver {
    */
   static final String EDITABLE_DOCUMENT_STATUS = "DR";
 
-  /**
-   * The column a table marks a processed record with. A processed record is not editable, also on tables with no
-   * document status (payments, physical inventories, internal consumptions).
-   */
+  /** The column a table marks a processed record with ({@link CustomFieldLock#DOCUMENT} and {@code PROCESSED}). */
   static final String PROCESSED_COLUMN = "Processed";
 
   private AttributeTargetResolver() { }
 
   /**
-   * Whether the custom fields of a record can be written now, decided by the table's structure, never by naming an
-   * entity: a record with a document status column ({@value #DOCUMENT_STATUS_COLUMN}) must be in draft
-   * ({@value #EDITABLE_DOCUMENT_STATUS}), and a record with a {@value #PROCESSED_COLUMN} column must not be processed.
-   * A record of a table with neither (contacts, products) always is editable.
+   * Whether the custom fields of a record can be written now, by the lock rule its window declares
+   * ({@link CustomFieldTargets#lock}). The rule names columns, never an entity:
+   * <ul>
+   *   <li>{@link CustomFieldLock#DOCUMENT}: {@value #DOCUMENT_STATUS_COLUMN} must be {@value #EDITABLE_DOCUMENT_STATUS}
+   *   and, when the table has it, {@value #PROCESSED_COLUMN} must not be Y;</li>
+   *   <li>{@link CustomFieldLock#PROCESSED}: {@value #PROCESSED_COLUMN} must not be Y;</li>
+   *   <li>{@link CustomFieldLock#NONE}: always editable.</li>
+   * </ul>
+   * A column the rule requires and the table lacks fails closed (not editable): the declaration is wrong, and a
+   * write must not slip through it.
    *
    * @param record the target record
+   * @param lock   the lock rule of the record's window
    * @return {@code true} when the record's custom fields can be written
    */
-  public static boolean isEditable(BaseOBObject record) {
-    Entity entity = record.getEntity();
-    Property status = columnProperty(entity, DOCUMENT_STATUS_COLUMN);
-    if (status != null && !EDITABLE_DOCUMENT_STATUS.equals(record.get(status.getName()))) {
-      return false;
+  public static boolean isEditable(BaseOBObject record, CustomFieldLock lock) {
+    if (lock == CustomFieldLock.NONE) {
+      return true;
     }
+    Entity entity = record.getEntity();
     Property processed = columnProperty(entity, PROCESSED_COLUMN);
-    return processed == null || !isYes(record.get(processed.getName()));
+    if (lock == CustomFieldLock.DOCUMENT) {
+      Property status = columnProperty(entity, DOCUMENT_STATUS_COLUMN);
+      if (status == null || !EDITABLE_DOCUMENT_STATUS.equals(record.get(status.getName()))) {
+        return false;
+      }
+      return processed == null || !isYes(record.get(processed.getName()));
+    }
+    return processed != null && !isYes(record.get(processed.getName()));
   }
 
   /** Whether a Yes/No value is yes, whether the DAL maps it as a boolean or as the {@code Y} text. */

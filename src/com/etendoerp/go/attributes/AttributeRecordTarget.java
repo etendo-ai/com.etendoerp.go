@@ -140,8 +140,11 @@ final class AttributeRecordTarget {
     return record;
   }
 
-  /** @return whether the record's custom fields can be written now ({@link AttributeTargetResolver#isEditable}) */
+  /**
+   * @return whether the record's custom fields can be written now, by its window's lock rule
+   *     ({@link AttributeTargetResolver#isEditable})
+   */
   boolean editable() {
-    return AttributeTargetResolver.isEditable(record);
+    return AttributeTargetResolver.isEditable(record, CustomFieldTargets.lock(spec.getName()));
   }
 }

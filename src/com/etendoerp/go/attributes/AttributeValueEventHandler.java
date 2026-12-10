@@ -97,7 +97,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(),
         (String) value.get("recordId"), def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         null);
-    if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord)) {
+    if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord, lockOf(def))) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
     }
   }
@@ -134,7 +134,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
     }
     // after ownership: a foreign client or org must not learn the record's lifecycle state
-    if (!AttributeTargetResolver.isEditable(targetRecord)) {
+    if (!AttributeTargetResolver.isEditable(targetRecord, lockOf(def))) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
     }
     if (update) {
@@ -188,5 +188,10 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     if (messageKey != null) {
       throw MessageKeyedException.withArgs(messageKey);
     }
+  }
+
+  /** The lock rule of the definition's window ({@link CustomFieldTargets#lock}). */
+  private static CustomFieldLock lockOf(ETGOAttrDef def) {
+    return CustomFieldTargets.lock(def.getSpec() == null ? null : def.getSpec().getName());
   }
 }
