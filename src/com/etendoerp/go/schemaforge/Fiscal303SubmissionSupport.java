@@ -337,6 +337,15 @@ class Fiscal303SubmissionSupport {
    * declaration, so the org/service construction between the two guard groups — and therefore the
    * split point itself — must stay exactly where it already was.</p>
    */
+  /**
+   * The {@code errorCode} of a rejected submission input: {@link #ERR_INVALID_BOX_INPUT} for an
+   * invalid box [112] ({@link #normalizeFuelAdvancePayment}), else {@link #ERR_INVALID_DECL_TYPE}
+   * (the declaration type, {@code resolveDeclType}).
+   */
+  static String invalidInputErrorCode(IllegalArgumentException e) {
+    return e instanceof InvalidBoxInputException ? ERR_INVALID_BOX_INPUT : ERR_INVALID_DECL_TYPE;
+  }
+
   void handleSubmit(String orgId, int year, String period, String tipo, String declId,
       HttpServletRequest request, HttpServletResponse response) throws Exception {
     if (StringUtils.isBlank(declId)) {
@@ -406,10 +415,8 @@ class Fiscal303SubmissionSupport {
       // ETP-5187 — resolveDeclType rejects a missing/blank/unrecognized declaration type
       // instead of silently defaulting it to "N"; a clean 400 here, not the generic 500 below,
       // which is reserved for genuine generation failures.
-      // An invalid box [112] is reported with its own code (normalizeFuelAdvancePayment).
       writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
-          owner.buildFailureJson(testMode, e instanceof InvalidBoxInputException
-              ? ERR_INVALID_BOX_INPUT : ERR_INVALID_DECL_TYPE, e.getMessage()));
+          owner.buildFailureJson(testMode, invalidInputErrorCode(e), e.getMessage()));
       return;
     } catch (Exception e) {
       AbstractFiscalHandler.log.error("Could not generate the 303 electronic file for submission (decl=" + declId

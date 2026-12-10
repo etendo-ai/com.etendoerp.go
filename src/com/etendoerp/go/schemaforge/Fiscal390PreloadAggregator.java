@@ -400,13 +400,7 @@ final class Fiscal390PreloadAggregator {
   static Result aggregate(List<Decl303> winners, boolean monthlyReturn) {
     Result r = new Result();
     Set<Decl303> ignored = draftsCoveredBySubmitted(winners);
-    List<Decl303> ordered = new ArrayList<>();
-    for (Decl303 d : winners) {
-      if (!ignored.contains(d)) {
-        ordered.add(d);
-      }
-    }
-    ordered.sort(PERIOD_ORDER);
+    List<Decl303> ordered = countedInCalendarOrder(winners, ignored);
     r.declarations.addAll(ordered);
     reportIgnoredDrafts(r, ignored);
 
@@ -418,12 +412,7 @@ final class Fiscal390PreloadAggregator {
     }
     reportDraftsAndFailures(r, ordered);
 
-    List<Decl303> usable = new ArrayList<>();
-    for (Decl303 d : ordered) {
-      if (!isComputeFailure(d)) {
-        usable.add(d);
-      }
-    }
+    List<Decl303> usable = withoutComputeFailures(ordered);
     if (usable.isEmpty()) {
       return r;
     }
@@ -456,6 +445,30 @@ final class Fiscal390PreloadAggregator {
     r.inputs.put(Fiscal390DerivedBoxes.INVESTMENT_REGULARIZATION, r2(investmentRegularization));
     r.fuelAdvancePayment = r2(fuelAdvancePayment);
     return r;
+  }
+
+  /** The winners that count (not in {@code ignored}), in calendar order ({@link #PERIOD_ORDER}). */
+  private static List<Decl303> countedInCalendarOrder(List<Decl303> winners,
+      Set<Decl303> ignored) {
+    List<Decl303> ordered = new ArrayList<>();
+    for (Decl303 d : winners) {
+      if (!ignored.contains(d)) {
+        ordered.add(d);
+      }
+    }
+    ordered.sort(PERIOD_ORDER);
+    return ordered;
+  }
+
+  /** The declarations whose boxes could be computed ({@link #isComputeFailure} left out). */
+  private static List<Decl303> withoutComputeFailures(List<Decl303> ordered) {
+    List<Decl303> usable = new ArrayList<>();
+    for (Decl303 d : ordered) {
+      if (!isComputeFailure(d)) {
+        usable.add(d);
+      }
+    }
+    return usable;
   }
 
   /**
