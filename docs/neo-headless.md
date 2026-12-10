@@ -1193,7 +1193,9 @@ Rules every funnel follows:
   is committed yet, so there it is classified as usual. A customization or process that commits
   internally *before* throwing is not detectable structurally; its refusal is still classified.
 - **One log line per refusal.** A 4xx logs one `WARN` with the class and keys, no stack trace. A 5xx
-  logs `ERROR` with the stack trace.
+  logs `ERROR` with the stack trace. The line names the spec, entity and route kind of the request
+  (`NEO GET request [spec=sales-order entity=header route=record] failed: 500 server_error`, built by
+  `NeoErrorResponses.requestContext`), never the record id, query string or body (ETP-6276).
 - **Translation in the request's language.** `NeoMessageTranslator.translateDbMessage` translates
   through core's `translateError` with the `OBContext` language, after the rollback so it reads
   `AD_Message` on a usable session. Inside `/batch` the refusal is translated again once the batch

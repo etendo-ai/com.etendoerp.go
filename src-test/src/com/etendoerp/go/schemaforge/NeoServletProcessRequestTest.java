@@ -41,6 +41,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -550,6 +555,139 @@ class NeoServletProcessRequestTest {
     });
 
     verify(usageCounter, never()).count(any(), any());
+  }
+
+  // ── ETP-6276: the failure log line names the request ──
+
+  /** The ERROR/WARN lines {@link NeoErrorResponses} logs while {@code call} runs, fully formatted. */
+  private static List<String> loggedWhile(Level level, ThrowingRunnable call) throws Exception {
+    List<String> lines = new java.util.ArrayList<>();
+    Logger logger = (Logger) LogManager.getLogger(NeoErrorResponses.class);
+    AbstractAppender capture = new AbstractAppender("capture-etp-6276", null, null, true,
+        org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+      @Override
+      public void append(LogEvent event) {
+        if (event.getLevel() == level) {
+          lines.add(event.getMessage().getFormattedMessage());
+        }
+      }
+    };
+    capture.start();
+    logger.addAppender(capture);
+    try {
+      call.run();
+    } finally {
+      logger.removeAppender(capture);
+      capture.stop();
+    }
+    return lines;
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private void routeTo(NeoServlet.NeoPathInfo path) throws Exception {
+    when(routers.constructed().get(0).parseRequestPath(any(), any())).thenReturn(path);
+  }
+
+  @Test
+  void aServerErrorLogNamesTheSpecEntityAndRouteOfTheRequest() throws Exception {
+    routeTo(new NeoServlet.NeoPathInfo("sales-order", "header", "ABC123"));
+    routedCallThrows(new IllegalStateException("boom"));
+
+    List<String> lines = loggedWhile(Level.ERROR,
+        () -> servlet.doGet(mock(HttpServletRequest.class), response));
+
+    assertEquals(1, lines.size(), lines.toString());
+    assertEquals("NEO GET request [spec=sales-order entity=header route=record] failed: 500 "
+        + "server_error", lines.get(0));
+  }
+
+  @Test
+  void theFailureLogNeverCarriesTheRecordIdOrTheRequestData() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getQueryString()).thenReturn("filter=" + SECRET);
+    when(request.getPathInfo()).thenReturn("/sales-order/header/SECRET-ID");
+    routedCallThrows(new IllegalStateException("password=" + SECRET));
+    String[] paths = { "record", "selector", "action", "callout" };
+    List<NeoServlet.NeoPathInfo> routes = List.of(
+        new NeoServlet.NeoPathInfo("sales-order", "header", "SECRET-ID"),
+        new NeoServlet.NeoPathInfo("sales-order", "header", "SECRET-ID", true, "partner field"),
+        new NeoServlet.NeoPathInfo("sales-order", "header", "SECRET-ID", false, null, true,
+            "post\nact"),
+        new NeoServlet.NeoPathInfo("sales-order", "header", "SECRET-ID", false, null, false, null,
+            false, true));
+
+    for (int i = 0; i < routes.size(); i++) {
+      routeTo(routes.get(i));
+      List<String> lines = loggedWhile(Level.ERROR, () -> servlet.doPost(request, response));
+      assertEquals(1, lines.size());
+      String line = lines.get(0);
+      assertTrue(line.contains("route=" + paths[i]), line);
+      assertFalse(line.contains("SECRET"), line);
+      assertFalse(line.contains(SECRET), line);
+      assertFalse(line.contains("\n") || line.contains("partner field"),
+          line);
+    }
+  }
+
+  @Test
+  void aPathSegmentCannotInjectALogLine() throws Exception {
+    routeTo(new NeoServlet.NeoPathInfo("x\nFAKE ERROR\r", "e".repeat(200), null));
+    routedCallThrows(new IllegalStateException("boom"));
+
+    List<String> lines = loggedWhile(Level.ERROR,
+        () -> servlet.doGet(mock(HttpServletRequest.class), response));
+
+    String line = lines.get(0);
+    assertFalse(line.contains("\n") || line.contains("\r"), line);
+    assertTrue(line.contains("spec=x_FAKE_ERROR_ "), line);
+    assertTrue(line.contains("entity=" + "e".repeat(64) + " "), line);
+  }
+
+  @Test
+  void aRefusalWarnAlsoNamesTheRequest() throws Exception {
+    routeTo(new NeoServlet.NeoPathInfo("sales-order", "lines", null));
+    routedCallThrows(new org.openbravo.base.exception.OBSecurityException("not writable"));
+
+    List<String> lines = loggedWhile(Level.WARN,
+        () -> servlet.doPut(mock(HttpServletRequest.class), response));
+
+    assertEquals(1, lines.size(), lines.toString());
+    assertTrue(lines.get(0).startsWith("NEO PUT request [spec=sales-order entity=lines "
+        + "route=list] refused: 403"), lines.get(0));
+  }
+
+  @Test
+  void theContextIsTotalForPartialOrMissingPaths() {
+    assertEquals("NEO GET request [spec=sales-order entity=- route=spec]",
+        NeoErrorResponses.requestContext("NEO GET request",
+            new NeoServlet.NeoPathInfo("sales-order", null, null)));
+    assertEquals("NEO GET request", NeoErrorResponses.requestContext("NEO GET request", null));
+    assertEquals("op [spec=- entity=- route=spec]", NeoErrorResponses.requestContext("op",
+        new NeoServlet.NeoPathInfo(null, null, null)));
+    assertEquals("op [spec=- entity=- route=spec]", NeoErrorResponses.requestContext("op",
+        new NeoServlet.NeoPathInfo("", "", null)));
+    String huge = "s".repeat(10_000);
+    assertEquals("op [spec=" + "s".repeat(64) + " entity=- route=spec]",
+        NeoErrorResponses.requestContext("op", new NeoServlet.NeoPathInfo(huge, null, null)));
+  }
+
+  @Test
+  void theAnswerIsUnchangedByTheLogContext() throws Exception {
+    routeTo(new NeoServlet.NeoPathInfo("sales-order", "header", "ABC123"));
+    IllegalStateException failure = new IllegalStateException("boom");
+    routedCallThrows(failure);
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    NeoResponse expected = NeoErrorResponses.fromException(failure, "GET", "x", null);
+    verify(response).setStatus(expected.getHttpStatus());
+    assertEquals(expected.getBody().toString(), new JSONObject(body.toString()).toString());
+    assertEquals("server_error",
+        new JSONObject(body.toString()).getJSONObject("error").getString("code"));
   }
 
   // ── ETP-6456: Content-Language / Vary on authenticated answers ──

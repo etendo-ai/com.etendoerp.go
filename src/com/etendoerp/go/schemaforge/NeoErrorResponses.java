@@ -54,7 +54,8 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  * </ul>
  *
  * <p>Logging: a 4xx is the caller's to fix — one WARN line, no stack trace. A 5xx is ours — ERROR
- * with the stack trace.
+ * with the stack trace. The {@code where} of a request-level failure carries the request context
+ * built by {@link #requestContext}.
  */
 public final class NeoErrorResponses {
 
@@ -366,6 +367,77 @@ public final class NeoErrorResponses {
         || NeoErrorClassifier.MSG_INVALID_VALUE.equals(message)
         || NeoErrorClassifier.MSG_FORBIDDEN.equals(message)
         || NeoErrorClassifier.MSG_STALE_RECORD.equals(message);
+  }
+
+  /** Longest value of a request-context field (a spec, entity or action name is far shorter). */
+  private static final int CONTEXT_VALUE_MAX = 64;
+
+  /**
+   * ETP-6276 — the single format of the request context of a NEO failure log line:
+   * {@code "<operation> [spec=<s> entity=<e> route=<kind>[ action=<a>| field=<f>]]"}. Only metadata
+   * names are written: never the record id, query string, filters, body or headers. Every value is
+   * filtered (see {@link #logSafe}), because the path segments are caller input. The method is
+   * total: it never throws, so the answer of a failed request cannot be replaced by a logging
+   * error. The HTTP answer is not affected.
+   *
+   * <p>follow-up: Add request context to the remaining NEO failure log lines
+   *
+   * @param operation the operation label, e.g. {@code "NEO GET request"}
+   * @param path      the parsed request path; may be null
+   * @return {@code operation} unchanged when {@code path} is null, else with the context appended
+   */
+  static String requestContext(String operation, NeoServlet.NeoPathInfo path) {
+    if (path == null) {
+      return operation;
+    }
+    StringBuilder sb = new StringBuilder(operation).append(" [spec=").append(logSafe(path.specName))
+        .append(" entity=").append(logSafe(path.entityName))
+        .append(" route=").append(routeKind(path));
+    if (path.isAction && path.actionName != null) {
+      sb.append(" action=").append(logSafe(path.actionName));
+    } else if (path.isSelector && path.selectorField != null) {
+      sb.append(" field=").append(logSafe(path.selectorField));
+    }
+    return sb.append(']').toString();
+  }
+
+  /** The kind of route, from the path flags and the presence of an id (never its value). */
+  private static String routeKind(NeoServlet.NeoPathInfo path) {
+    if (path.isSelector) {
+      return "selector";
+    }
+    if (path.isAction) {
+      return "action";
+    }
+    if (path.isCallout) {
+      return "callout";
+    }
+    if (path.isDefaults) {
+      return "defaults";
+    }
+    if (path.isEvaluateDisplay) {
+      return "evaluateDisplay";
+    }
+    if (path.entityName == null || path.entityName.isEmpty()) {
+      return "spec";
+    }
+    return path.recordId == null ? "list" : "record";
+  }
+
+  /** Keeps {@code [A-Za-z0-9_.:-]}, replaces the rest with {@code _}, caps the length; null is {@code -}. */
+  private static String logSafe(String value) {
+    if (value == null || value.isEmpty()) {
+      return "-";
+    }
+    int n = Math.min(value.length(), CONTEXT_VALUE_MAX);
+    StringBuilder sb = new StringBuilder(n);
+    for (int i = 0; i < n; i++) {
+      char ch = value.charAt(i);
+      boolean ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+          || ch == '_' || ch == '.' || ch == ':' || ch == '-';
+      sb.append(ok ? ch : '_');
+    }
+    return sb.toString();
   }
 
   private static void logClassified(Classification c, Throwable t, String where) {
