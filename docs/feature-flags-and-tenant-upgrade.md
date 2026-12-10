@@ -1089,10 +1089,13 @@ rules on the lowercase `email` attribute. Locally `etendo.go.flags.dynamic-tax-r
 - the answer: on, `data.view` alone (groups per side, KPIs, Etendo document-type names; the
   classic `data.purchase` / `data.sales` sections are not built) and the view parameters
   `groupBy`, `taxIds`, `taxCategoryIds`, `search`, `sort`, `sortDirection` are honoured; `taxId`,
-  `showDetails`, `groupByBp` and `bpNameType` are ignored (always the Razón Social). Off, the view
+  `showDetails`, `groupByBp` and `bpNameType` are ignored (always the Razón Social), and so are
+  `taxType` (always the deductible taxes) and `currencyId` (always the organization's currency);
+  `transactionType` defaults to `S`. Off, the view
   parameters are ignored and the answer is byte-for-byte the pre-ETP-6618 one;
 - what the MCP is told: while the flag is on, `reportParameters()` declares the view parameters and
-  drops `taxId`, `showDetails`, `groupByBp` and `bpNameType`, so `generate_tax_report` advertises
+  drops `taxId`, `showDetails`, `groupByBp`, `bpNameType`, `taxType` and `currencyId` (and
+  describes `transactionType` with default `S`), so `generate_tax_report` advertises
   the dynamic surface only then;
 - `SFWindowAccessMap`, which publishes `capabilities.dynamicTaxReport`. The SPA report viewer opens
   the Tax Report on the dynamic layout when it is `true` and on the old viewer otherwise. The SPA
@@ -1102,7 +1105,8 @@ rules on the lowercase `email` attribute. Locally `etendo.go.flags.dynamic-tax-r
 `TaxReportHandler`, whose one visible effect is that the MCP resource attribute `reportHandler`
 changes from `taxReportHandler` to `TaxReportHandler` (as in ETP-5581); the `doc_base_type` /
 `doc_is_rectificative` columns of the query (unused while off); the `tax-category` selector and the
-`tax` / `tax-category` `ids` lookups of `ReportSelectorsServlet`.
+`tax` / `tax-category` `ids` lookups of `ReportSelectorsServlet`, those two selectors listing
+active rows only, and the additive `identifier` key of the `bpartner` selector.
 
 **Independent** of `dynamic-reports` and `dynamic-balance-reports` (SPA flags): toggling those
 changes no Tax Report behaviour, and this one changes no Finance report. Full answer shape:

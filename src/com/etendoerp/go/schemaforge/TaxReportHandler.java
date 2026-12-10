@@ -60,7 +60,10 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * filters, the invoice order, the KPI cards and the Etendo document-type names. The contact is
  * always the Razón Social ({@code c_bpartner.name}). The classic {@code purchase} / {@code sales}
  * sections are not built, and their inputs ({@code taxId}, {@code showDetails}, {@code groupByBp},
- * {@code bpNameType}) are neither declared nor read, on every channel (REST and MCP alike). Off,
+ * {@code bpNameType}) are neither declared nor read, on every channel (REST and MCP alike). Nor are
+ * {@code taxType} (the report is always the deductible taxes: non-deductible ones, flagged
+ * {@code istaxundeductable}, are excluded) and {@code currencyId} (every amount is in the
+ * organization's currency); {@code transactionType} defaults to {@code S}, as the screen. Off,
  * the answer and the declared parameters are exactly the pre-ETP-6618 ones.
  *
  * <p>Bound by {@code @NeoExtension} since ETP-6618 (was {@code @Named("taxReportHandler")} through
@@ -100,6 +103,13 @@ public class TaxReportHandler implements NeoHandler {
   private static final String PARAM_SHOW_DETAILS = "showDetails";
   private static final String PARAM_GROUP_BY_BP  = "groupByBp";
   private static final String PARAM_BP_NAME_TYPE = "bpNameType";
+
+  /** {@code transactionType} defaults: off both sides, on Ventas / Cobros (the view's default). */
+  private static final String TX_TYPE_BOTH = "B";
+  private static final String TX_TYPE_SALES = "S";
+
+  /** The {@code taxType} of the deductible taxes; the only one the dynamic view reports. */
+  private static final String TAX_TYPE_TAX = "tax";
 
   /** The {@code bpNameType} that reads {@code c_bpartner.name}, the Razón Social GO shows. */
   private static final String BP_NAME_COMMERCIAL = "commercial";
@@ -144,13 +154,17 @@ public class TaxReportHandler implements NeoHandler {
     params.add(NeoReportParam.required(PARAM_DATE_TO, NeoReportParam.TYPE_DATE,
         "End of the reporting period, inclusive."));
     params.add(TaxReportView.dateTypeParameter(PARAM_DATE_TYPE, dynamic));
+    // The dynamic view opens on Ventas / Cobros, so its MCP default is S as well; off, B.
     params.add(NeoReportParam.options(PARAM_TX_TYPE,
-        "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: B).",
+        "Transactions to include: 'B' both, 'P' purchases only, 'S' sales only (default: "
+            + (dynamic ? TX_TYPE_SALES : TX_TYPE_BOTH) + ").",
         List.of("B", "P", "S")));
-    params.add(NeoReportParam.options(PARAM_TAX_TYPE,
-        "Tax family: 'tax' VAT and similar, 'withholding' withholdings (default: tax).",
-        List.of("tax", "withholding")));
     if (!dynamic) {
+      // On, the report is always the deductible taxes (non-deductible ones such as RE in
+      // purchases, REBU or IGIC implicito are excluded): taxType is neither offered nor read.
+      params.add(NeoReportParam.options(PARAM_TAX_TYPE,
+          "Tax family: 'tax' VAT and similar, 'withholding' withholdings (default: tax).",
+          List.of(TAX_TYPE_TAX, "withholding")));
       params.add(NeoReportParam.optional(PARAM_TAX_ID, NeoReportParam.TYPE_STRING,
           "Restrict to one C_Tax id. Default: every tax."));
     }
@@ -160,10 +174,13 @@ public class TaxReportHandler implements NeoHandler {
     params.add(NeoReportParam.optional(PARAM_ORG_ID, NeoReportParam.TYPE_STRING,
         "Organization id to report on, readable by your role. Default: the session's "
             + "organization."));
-    params.add(NeoReportParam.optional(PARAM_CURRENCY_ID, NeoReportParam.TYPE_STRING,
-        "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
-            + "currencies are summed in one currency (same as Classic and the SPA). Default: "
-            + "the organization's general-ledger currency, else the client's currency."));
+    if (!dynamic) {
+      // On, every amount is in the organization's currency: currencyId is neither offered nor read.
+      params.add(NeoReportParam.optional(PARAM_CURRENCY_ID, NeoReportParam.TYPE_STRING,
+          "Currency id (C_Currency) every amount is CONVERTED to, so invoices issued in other "
+              + "currencies are summed in one currency (same as Classic and the SPA). Default: "
+              + "the organization's general-ledger currency, else the client's currency."));
+    }
     if (dynamic) {
       params.addAll(TaxReportView.parameters());
     } else {
@@ -243,7 +260,7 @@ public class TaxReportHandler implements NeoHandler {
 
       // ETP-6618: evaluated once, at request entry. Off, nothing below differs from before.
       boolean dynamic = dynamicViewEnabled();
-      ReportParams p = parseParams(body);
+      ReportParams p = parseParams(body, dynamic);
       if (p.dateFrom.isEmpty() || p.dateTo.isEmpty()) {
         return NeoResponse.error(400, "dateFrom and dateTo are required");
       }
@@ -296,20 +313,28 @@ public class TaxReportHandler implements NeoHandler {
   // Parameter parsing
   // -------------------------------------------------------------------------
 
-  private ReportParams parseParams(JSONObject body) {
+  /**
+   * Reads the request body. With the dynamic view on ({@code dynamic}) {@code taxType} and
+   * {@code currencyId} are not declared, so a sent value is ignored: the report is always the
+   * deductible taxes, in the organization's currency (the same default an omitted
+   * {@code currencyId} resolves to off). {@code transactionType} defaults to {@code S} on, {@code B}
+   * off.
+   */
+  private ReportParams parseParams(JSONObject body, boolean dynamic) {
     ReportParams p     = new ReportParams();
     p.dateFrom         = body.optString(PARAM_DATE_FROM, "");
     p.dateTo           = body.optString(PARAM_DATE_TO, "");
     p.dateType         = body.optString(PARAM_DATE_TYPE, "acct");
-    p.transactionType  = body.optString(PARAM_TX_TYPE, "B");
-    p.taxType          = body.optString(PARAM_TAX_TYPE, "tax");
+    p.transactionType  = body.optString(PARAM_TX_TYPE,
+        dynamic ? TX_TYPE_SALES : TX_TYPE_BOTH);
+    p.taxType          = dynamic ? TAX_TYPE_TAX : body.optString(PARAM_TAX_TYPE, TAX_TYPE_TAX);
     p.taxId            = body.optString(PARAM_TAX_ID, "");
     p.bPartnerRaw      = body.optString(PARAM_BP_ID, "");
     p.showDetails      = body.optBoolean(PARAM_SHOW_DETAILS, false);
     p.groupByBp        = body.optBoolean(PARAM_GROUP_BY_BP, false);
     p.bpNameType       = body.optString(PARAM_BP_NAME_TYPE, BP_NAME_COMMERCIAL);
     p.orgId            = resolveOrgId(body);
-    p.currencyId       = body.optString(PARAM_CURRENCY_ID, "");
+    p.currencyId       = dynamic ? "" : body.optString(PARAM_CURRENCY_ID, "");
     if (p.currencyId.isEmpty()) {
       // Without a target currency nothing is converted and a USD invoice is added to a EUR
       // one as if they were the same money. The SPA always sends one; an MCP caller that
@@ -753,13 +778,13 @@ public class TaxReportHandler implements NeoHandler {
     meta.put(PARAM_DATE_TO,      p.dateTo);
     meta.put(PARAM_DATE_TYPE,    p.dateType);
     meta.put(PARAM_TX_TYPE,      p.transactionType);
-    meta.put(PARAM_TAX_TYPE,     p.taxType);
     // The currency every amount was converted to (the caller's, or the resolved default —
     // the org's general-ledger currency, else the client's), so a caller can tell which
     // money the figures are in without guessing from the symbol.
     meta.put(PARAM_CURRENCY_ID,  p.currencyId);
     meta.put("currencySymbol",   p.currencySymbol);
     if (!dynamic) {
+      meta.put(PARAM_TAX_TYPE,     p.taxType);
       meta.put(PARAM_SHOW_DETAILS, p.showDetails);
       meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
       meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);

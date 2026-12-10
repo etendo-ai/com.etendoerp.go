@@ -821,41 +821,39 @@ class ReportSelectorsServletTest {
 
     @ParameterizedTest
     @ValueSource(strings = { "tax", "tax-category" })
-    @DisplayName("tax and tax-category read the client's and System's rows, inactive ones listed last and flagged")
+    @DisplayName("tax and tax-category read the client's and System's active rows only, by name")
     @SuppressWarnings("unchecked")
-    void taxSelectorsIncludeSystemAndInactiveRows(String type) throws Exception {
+    void taxSelectorsListSystemRowsButOnlyActiveOnes(String type) throws Exception {
       configureAuthenticatedGet(type);
-      when(countQuery.uniqueResult()).thenReturn(2);
-      when(dataQuery.list()).thenReturn(Arrays.asList(
-          new Object[]{ "AA11BB22", "IVA 21%", "IVA 21%", "Y" },
-          new Object[]{ "CC33DD44", "IVA Normal", "IVA Normal", "N" }));
+      when(countQuery.uniqueResult()).thenReturn(1);
+      when(dataQuery.list()).thenReturn(Collections.singletonList(
+          new Object[]{ "AA11BB22", "IVA 21%", "IVA 21%" }));
 
       servlet.doGet(request, response);
 
       List<String> sql = sqlRun();
       for (String q : sql) {
         assertTrue(q.contains("ad_client_id IN (:clientId, '0')"), q);
-        assertFalse(q.contains("isactive='Y'"), q);
+        assertTrue(q.contains("isactive='Y'"), q);
       }
-      assertTrue(sql.get(1).contains("ORDER BY isactive DESC, name"), sql.get(1));
+      assertTrue(sql.get(1).contains("ORDER BY name, id"), sql.get(1));
       // Another client's rows stay out: the only client bound is the caller's own (plus '0').
       verify(countQuery).setParameter("clientId", TEST_CLIENT_ID);
       verify(dataQuery).setParameter("clientId", TEST_CLIENT_ID);
-      JSONArray items = new JSONObject(getResponseBody()).getJSONArray("items");
-      assertEquals("Y", items.getJSONObject(0).getString("active"));
-      assertEquals("N", items.getJSONObject(1).getString("active"));
+      JSONObject item = new JSONObject(getResponseBody()).getJSONArray("items").getJSONObject(0);
+      assertFalse(item.has("active"), item.toString());
     }
 
     @ParameterizedTest
     @ValueSource(strings = { "tax", "tax-category" })
-    @DisplayName("tax and tax-category ids bind IN (:ids) under the client-or-System scope and return active")
+    @DisplayName("tax and tax-category ids bind IN (:ids) under the client-or-System scope, inactive ones too")
     @SuppressWarnings("unchecked")
-    void taxSelectorIdsKeepTheScopeAndTheActiveFlag(String type) throws Exception {
+    void taxSelectorIdsKeepTheScopeAndResolveInactiveRows(String type) throws Exception {
       configureAuthenticatedGet(type);
       when(request.getParameter("ids")).thenReturn("AA11BB22, CC33DD44");
       when(countQuery.uniqueResult()).thenReturn(1);
       when(dataQuery.list()).thenReturn(Collections.singletonList(
-          new Object[]{ "CC33DD44", "IVA Viejo", "IVA Viejo", "N" }));
+          new Object[]{ "CC33DD44", "IVA Viejo", "IVA Viejo" }));
 
       servlet.doGet(request, response);
 
@@ -863,12 +861,13 @@ class ReportSelectorsServletTest {
       for (String sql : sqlRun()) {
         assertTrue(sql.contains(pk + " IN (:ids)"), sql);
         assertTrue(sql.contains("ad_client_id IN (:clientId, '0')"), sql);
+        assertFalse(sql.contains("isactive"), sql);
       }
       verify(dataQuery).setParameterList("ids", Arrays.asList("AA11BB22", "CC33DD44"));
       verify(dataQuery).setParameter("clientId", TEST_CLIENT_ID);
       JSONObject item = new JSONObject(getResponseBody()).getJSONArray("items").getJSONObject(0);
       assertEquals("CC33DD44", item.getString("id"));
-      assertEquals("N", item.getString("active"));
+      assertEquals("IVA Viejo", item.getString("name"));
     }
 
     @Test
