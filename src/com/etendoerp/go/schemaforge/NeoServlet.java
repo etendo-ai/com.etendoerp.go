@@ -229,9 +229,10 @@ public class NeoServlet extends HttpBaseServlet {
     } catch (Exception e) {
       // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
       // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
-      // stays a sanitized 500.
+      // stays a sanitized 500. ETP-6276: the log line names spec, entity and route kind.
+      // follow-up: Classify the NEO GET 500 once its source is logged
       writeResponse(response, NeoErrorResponses.fromException(e, method,
-          "NEO " + method + " request", null));
+          NeoErrorResponses.requestContext("NEO " + method + " request", pathInfo), null));
     } finally {
       OBContext.restorePreviousMode();
       AccountingKpiTelemetry.endRestRequest();
