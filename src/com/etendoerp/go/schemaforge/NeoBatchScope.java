@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,8 +41,13 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * parameter — the same reason {@link BatchService} keeps its transaction claim in a
  * {@link ThreadLocal}. This class follows that precedent: {@link BatchService} opens the scope
  * before the first operation and closes it in a {@code finally}, so nothing here can outlive the
- * request or leak into the next one served by the pooled thread. Outside a batch
+ * request (or, for an async job, the job) or leak into the next one served by the pooled thread. Outside a batch
  * {@link #current()} is {@code null} and every reader behaves exactly as before.</p>
+ *
+ * <p>One exception, ETP-6540: the rows of an asynchronous job each run their own scope, and a
+ * {@link JobCarry} opened by {@link BatchJobService} lets the <em>committed</em> rows hand their
+ * callout-discard decisions and session-independent memo answers to the next row. The carry dies
+ * with the job ({@link #closeJob}), never with a row.</p>
  *
  * <p>What it holds is generic: the request's options ({@code _onlyReturnIds},
  * {@code _skipRedundantCallouts}), the per-batch callout-discard memory, a lookup memo
@@ -57,6 +63,8 @@ public final class NeoBatchScope {
 
   private static final Logger log = LogManager.getLogger(NeoBatchScope.class);
   private static final ThreadLocal<NeoBatchScope> CURRENT = new ThreadLocal<>();
+  /** The async job whose rows run on this thread, see {@link JobCarry}; {@code null} otherwise. */
+  private static final ThreadLocal<JobCarry> CURRENT_JOB = new ThreadLocal<>();
   /** The kill switch is environment level: no targeting key, no attributes. */
   private static final FeatureFlagContext ENVIRONMENT = FeatureFlagContext.environment();
 
@@ -66,16 +74,31 @@ public final class NeoBatchScope {
   private final Map<String, Object> memo = new HashMap<>();
   /** The DAL session the memo's values were loaded in; see {@link #memoize}. */
   private Object memoSession;
-  /** Namespace to {hits, misses}, reported once when the batch closes. Insertion-ordered. */
+  /** Namespace to {hits, misses, loadMs}, reported once when the batch closes. Insertion-ordered. */
   private final Map<String, int[]> memoStats = new LinkedHashMap<>();
+  /** Memo answers a committed row of an async job handed on (read-only, never cleared). */
+  private final Map<String, Object> carriedMemo = new HashMap<>();
+  /** Session-independent answers this scope loaded itself, for the job carry; see {@link #close}. */
+  private final Map<String, Object> newCarriable = new LinkedHashMap<>();
+  /** Set by {@link #markCommitted()} once the scope's batch is durable. */
+  private boolean committed;
   /** Actions to run once the batch has committed; dropped when it rolls back. */
   private final List<Runnable> afterCommitActions = new ArrayList<>();
 
   private NeoBatchScope(boolean onlyReturnIds, boolean skipRedundantCallouts) {
     this.onlyReturnIds = onlyReturnIds;
-    this.calloutDiscardMemory = skipRedundantCallouts && !calloutSkipKillSwitchOn()
-        ? new NeoCalloutDiscardMemory()
+    JobCarry job = CURRENT_JOB.get();
+    if (job == null) {
+      this.calloutDiscardMemory = skipRedundantCallouts && !calloutSkipKillSwitchOn()
+          ? new NeoCalloutDiscardMemory()
+          : null;
+      return;
+    }
+    // ETP-6540: a row of an async job starts from what the committed rows of the job learned.
+    this.calloutDiscardMemory = skipRedundantCallouts && !job.killSwitchOn()
+        ? job.discardMemoryForRow()
         : null;
+    this.carriedMemo.putAll(job.memo);
   }
 
   /**
@@ -105,6 +128,105 @@ public final class NeoBatchScope {
   }
 
   /**
+   * Opens the state shared by the rows of one async batch job (ETP-6540). <b>Must be paired with
+   * {@link #closeJob(JobCarry)} in a finally block</b>, in the same {@code finally} that releases the
+   * worker thread, so a pooled thread never carries one user's state into another user's job.
+   *
+   * @return the carry, to pass to {@link #closeJob(JobCarry)}
+   */
+  static JobCarry openJob() {
+    JobCarry carry = new JobCarry();
+    CURRENT_JOB.set(carry);
+    return carry;
+  }
+
+  /**
+   * Closes the job state opened by {@link #openJob()}: removes it from the thread whatever happens
+   * and logs, once per job, the callout-skip and memo summaries the rows would have logged.
+   *
+   * @param carry what {@link #openJob()} returned; {@code null} is tolerated
+   */
+  static void closeJob(JobCarry carry) {
+    try {
+      if (carry != null) {
+        if (carry.discard != null) {
+          carry.discard.logSummary();
+        }
+        logMemoSummary(carry.stats);
+      }
+    } catch (RuntimeException e) {
+      log.warn("[BATCH] could not log the batch job summary: {}", e.getMessage());
+    } finally {
+      CURRENT_JOB.remove();
+    }
+  }
+
+  /** @return the job state open on this thread, or {@code null}; for tests */
+  static JobCarry currentJob() {
+    return CURRENT_JOB.get();
+  }
+
+  /**
+   * Marks the current scope's batch as durable (called right after its commit). Only a committed
+   * row of an async job hands what it learned to the next rows; outside a job this is a no-op.
+   */
+  static void markCommitted() {
+    NeoBatchScope scope = CURRENT.get();
+    if (scope != null) {
+      scope.committed = true;
+    }
+  }
+
+  /**
+   * What the committed rows of one async job share (ETP-6540), the lifetime extension of the state
+   * a synchronous batch already shares across its rows: the callout-discard decisions, the memo
+   * answers that do not depend on a DAL session, the kill-switch answer (read once per job) and the
+   * summaries. A row that failed or rolled back contributes nothing but its counters.
+   */
+  static final class JobCarry {
+    private Boolean killSwitch;
+    private NeoCalloutDiscardMemory discard;
+    private final Map<String, Object> memo = new HashMap<>();
+    private final Map<String, int[]> stats = new LinkedHashMap<>();
+
+    private JobCarry() {
+    }
+
+    boolean killSwitchOn() {
+      if (killSwitch == null) {
+        killSwitch = calloutSkipKillSwitchOn();
+      }
+      return killSwitch;
+    }
+
+    NeoCalloutDiscardMemory discardMemoryForRow() {
+      if (discard == null) {
+        discard = new NeoCalloutDiscardMemory();
+      }
+      return discard.copyDecisions();
+    }
+
+    /** @return the memo answers carried so far, for tests */
+    Map<String, Object> memoAnswers() {
+      return Collections.unmodifiableMap(new HashMap<>(memo));
+    }
+  }
+
+  /**
+   * Whether a memo answer may cross a row boundary: only a value that does not belong to a DAL
+   * session. Decided on the value actually stored, never on its key.
+   *
+   * @param value
+   *          the answer a memo loader produced, possibly {@code null}
+   * @return whether the answer is safe to reuse in the session of another row
+   * follow-up: Carry DAL-bound batch memo answers across the rows of an async job
+   */
+  static boolean isCarriable(Object value) {
+    return value == null || value instanceof String || value instanceof Boolean
+        || value instanceof Number || value instanceof Enum;
+  }
+
+  /**
    * Toggle point of {@link GoFeatureFlags#FLAG_BATCH_CALLOUT_SKIP_DISABLED}. Evaluated once per
    * batch, when the scope opens. A missing flag or an unreachable control plane resolves to
    * {@code false}, which leaves the skip available to requests that ask for it.
@@ -130,10 +252,15 @@ public final class NeoBatchScope {
     NeoBatchScope closing = CURRENT.get();
     try {
       if (closing != null) {
-        if (closing.calloutDiscardMemory != null) {
-          closing.calloutDiscardMemory.logSummary();
+        JobCarry job = CURRENT_JOB.get();
+        if (job != null) {
+          closing.handToJob(job);
+        } else {
+          if (closing.calloutDiscardMemory != null) {
+            closing.calloutDiscardMemory.logSummary();
+          }
+          logMemoSummary(closing.memoStats);
         }
-        closing.logMemoSummary();
       }
     } catch (RuntimeException e) {
       // The summaries are diagnostics: a failure there must not keep the scope on a pooled thread
@@ -145,6 +272,26 @@ public final class NeoBatchScope {
       } else {
         CURRENT.set(previous);
       }
+    }
+  }
+
+  /**
+   * ETP-6540: merges this row into its async job. Counters always (they happened, and only this
+   * row's own are added, never the seeded ones); learnings only when the row committed, so a row
+   * that was refused or rolled back leaves nothing that points at its undone writes.
+   */
+  private void handToJob(JobCarry job) {
+    memoStats.forEach((namespace, row) -> {
+      int[] total = job.stats.computeIfAbsent(namespace, k -> new int[3]);
+      for (int i = 0; i < total.length; i++) {
+        total[i] += row[i];
+      }
+    });
+    if (calloutDiscardMemory != null && job.discard != null) {
+      job.discard.absorb(calloutDiscardMemory, committed);
+    }
+    if (committed) {
+      job.memo.putAll(newCarriable);
     }
   }
 
@@ -228,19 +375,32 @@ public final class NeoBatchScope {
     if (scope == null) {
       return loader.get();
     }
+    if (scope.carriedMemo.containsKey(key)) {
+      scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new int[3])[0]++;
+      return (T) scope.carriedMemo.get(key);
+    }
     Object session = currentSession();
     if (session != scope.memoSession) {
       scope.memo.clear();
       scope.memoSession = session;
     }
-    int[] stats = scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new int[2]);
+    int[] stats = scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new int[3]);
     if (scope.memo.containsKey(key)) {
       stats[0]++;
       return (T) scope.memo.get(key);
     }
     stats[1]++;
+    long started = System.nanoTime();
     T value = loader.get();
+    stats[2] += (int) ((System.nanoTime() - started) / 1_000_000L);
     scope.memo.put(key, value);
+    if (CURRENT_JOB.get() != null) {
+      if (isCarriable(value)) {
+        scope.newCarriable.put(key, value);
+      } else if (log.isDebugEnabled()) {
+        log.debug("[BATCH] memo {} not carried across rows: {}", key, value.getClass().getName());
+      }
+    }
     return value;
   }
 
@@ -255,7 +415,7 @@ public final class NeoBatchScope {
   }
 
   /** Logs one line with the memo's hits and misses per namespace; nothing when it was unused. */
-  private void logMemoSummary() {
+  private static void logMemoSummary(Map<String, int[]> memoStats) {
     if (memoStats.isEmpty()) {
       return;
     }
@@ -267,7 +427,8 @@ public final class NeoBatchScope {
       String namespace = entry.getKey();
       summary.append(namespace.substring(namespace.lastIndexOf('.') + 1))
           .append(" hits=").append(entry.getValue()[0])
-          .append(" misses=").append(entry.getValue()[1]);
+          .append(" misses=").append(entry.getValue()[1])
+          .append(" loadMs=").append(entry.getValue()[2]);
     }
     log.info("[NEO-PERF] batch memo {}", summary);
   }
