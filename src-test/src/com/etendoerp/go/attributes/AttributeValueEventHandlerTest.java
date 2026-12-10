@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.never;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -304,28 +305,38 @@ public class AttributeValueEventHandlerTest {
 
   /**
    * End to end through the real lock table and the real column rule: a processed asset (NONE) takes a value, a
-   * processed payment (PROCESSED) does not, and its refusal names the processed rule, not a draft it never had.
+   * payment (PROCESSED) takes one while Processed=N and is refused once Processed=Y, and its refusal names the processed
+   * rule, not a draft it never had.
    */
   @Test
   public void aProcessedAssetIsAcceptedAndAProcessedPaymentRefused() {
-    BaseOBObject processed = recordWithProcessed("Y");
     EntityUpdateEvent asset = passingUpdate();
     definitionOfWindow("assets");
-    useRealLockRule(processed);
-    handler.onUpdate(asset);
+    useRealLockRule(recordWithProcessed("Y"));
+    assertDoesNotThrow(() -> handler.onUpdate(asset));
 
-    EntityUpdateEvent payment = passingUpdate();
+    EntityUpdateEvent openPayment = passingUpdate();
     definitionOfWindow("payment-in");
-    useRealLockRule(processed);
-    assertRefusedWith(() -> handler.onUpdate(payment), ConfigurableAttributeRules.MSG_RECORD_PROCESSED);
+    useRealLockRule(recordWithProcessed("N"));
+    assertDoesNotThrow(() -> handler.onUpdate(openPayment));
+
+    EntityUpdateEvent processedPayment = passingUpdate();
+    definitionOfWindow("payment-in");
+    useRealLockRule(recordWithProcessed("Y"));
+    assertRefusedWith(() -> handler.onUpdate(processedPayment), ConfigurableAttributeRules.MSG_RECORD_PROCESSED);
   }
 
-  /** Stubs set after {@link #updateOf}, which installs its own: the real rule on the given record. */
+  /**
+   * Stubs set after {@link #updateOf}: the real lock table and every real resolver method (the column lookup and the
+   * Yes/No reading included) on the given record. Only the record lookup, which needs the DAL, stays faked.
+   */
   private void useRealLockRule(BaseOBObject record) {
-    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenCallRealMethod();
-    targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
+    resolver.close();
+    resolver = mockStatic(AttributeTargetResolver.class, CALLS_REAL_METHODS); // closed by release()
+    resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
         .thenReturn(record);
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
   }
 
   /** A record of the definition's client with a {@code Processed} column. */
