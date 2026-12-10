@@ -106,9 +106,9 @@ public class NeoBatchScopeTest {
         NeoBatchScope.memoize("a.Owner|spec|x", () -> 1);
         NeoBatchScope.memoize("a.Owner|spec|x", () -> 1);
         NeoBatchScope.memoize("a.Owner|spec|y", () -> 2);
-        int[] spec = NeoBatchScope.currentMemoStats().get("a.Owner|spec");
-        assertEquals(1, spec[0]);
-        assertEquals(2, spec[1]);
+        long[] spec = NeoBatchScope.currentMemoStats().get("a.Owner|spec");
+        assertEquals(1L, spec[0]);
+        assertEquals(2L, spec[1]);
       } finally {
         NeoBatchScope.close(previous);
       }
@@ -550,6 +550,10 @@ public class NeoBatchScopeTest {
     }
   }
 
+  /**
+   * The load time of a miss is summed in nanoseconds: three sub-millisecond loads must not each be
+   * truncated to 0 ms, and a hit adds nothing.
+   */
   @Test
   public void testMemoizeReportsLoadTimeOnMissesOnly() {
     try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
@@ -558,18 +562,25 @@ public class NeoBatchScopeTest {
       when(dal.getSession()).thenReturn(mock(Session.class));
       NeoBatchScope previous = NeoBatchScope.open(false);
       try {
-        NeoBatchScope.memoize("a.Owner|slow|x", () -> {
-          try {
-            Thread.sleep(1);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-          }
-          return 1;
-        });
-        int loadAfterMiss = NeoBatchScope.currentMemoStats().get("a.Owner|slow")[2];
-        assertTrue(loadAfterMiss >= 0);
-        NeoBatchScope.memoize("a.Owner|slow|x", () -> 2);
-        assertEquals("a hit adds no load time", loadAfterMiss,
+        long spent = 0;
+        for (String key : new String[] { "x", "y", "z" }) {
+          long started = System.nanoTime();
+          NeoBatchScope.memoize("a.Owner|slow|" + key, () -> {
+            long until = System.nanoTime() + TimeUnit.MICROSECONDS.toNanos(400);
+            while (System.nanoTime() < until) {
+              Thread.onSpinWait();
+            }
+            return key;
+          });
+          spent += System.nanoTime() - started;
+        }
+        long loadAfterMisses = NeoBatchScope.currentMemoStats().get("a.Owner|slow")[2];
+        assertTrue("three 400 us loads add up to at least 1.2 ms, got " + loadAfterMisses + " ns",
+            loadAfterMisses >= TimeUnit.MICROSECONDS.toNanos(1200));
+        assertTrue("the load time never exceeds the time spent in memoize",
+            loadAfterMisses <= spent);
+        NeoBatchScope.memoize("a.Owner|slow|x", () -> "reloaded");
+        assertEquals("a hit adds no load time", loadAfterMisses,
             NeoBatchScope.currentMemoStats().get("a.Owner|slow")[2]);
       } finally {
         NeoBatchScope.close(previous);
@@ -578,7 +589,7 @@ public class NeoBatchScopeTest {
   }
 
   @Test
-  public void testASynchronousScopeIgnoresMarkCommittedAndCloseJobClearsTheThread() {
+  public void testASynchronousScopeIgnoresMarkCommitted() {
     NeoBatchScope previous = NeoBatchScope.open(false);
     try {
       NeoBatchScope.markCommitted();
@@ -586,14 +597,32 @@ public class NeoBatchScopeTest {
     } finally {
       NeoBatchScope.close(previous);
     }
-    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
-    assertNotNull(NeoBatchScope.currentJob());
-    try {
-      throw new IllegalStateException("a row threw");
-    } catch (IllegalStateException expected) {
+  }
+
+  /** What a job's committed rows learned dies with the job: the next job on the thread starts empty. */
+  @Test
+  public void testCloseJobClearsTheThreadAndTheNextJobStartsEmpty() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(false);
+      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+      row(true, () -> NeoBatchScope.memoize("a.Owner|str|1", () -> "id"));
+      assertEquals(Set.of("a.Owner|str|1"), job.memoAnswers().keySet());
+
       NeoBatchScope.closeJob(job);
+
+      assertNull(NeoBatchScope.currentJob());
+      AtomicInteger loads = new AtomicInteger();
+      NeoBatchScope.JobCarry next = NeoBatchScope.openJob();
+      try {
+        row(true, () -> NeoBatchScope.memoize("a.Owner|str|1", () -> "id" + loads.incrementAndGet()));
+        assertEquals("the previous job's answer is not reused", 1, loads.get());
+      } finally {
+        NeoBatchScope.closeJob(next);
+      }
     }
-    assertNull(NeoBatchScope.currentJob());
-    NeoBatchScope.closeJob(null);
   }
 }

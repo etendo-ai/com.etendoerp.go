@@ -74,8 +74,12 @@ public final class NeoBatchScope {
   private final Map<String, Object> memo = new HashMap<>();
   /** The DAL session the memo's values were loaded in; see {@link #memoize}. */
   private Object memoSession;
-  /** Namespace to {hits, misses, loadMs}, reported once when the batch closes. Insertion-ordered. */
-  private final Map<String, int[]> memoStats = new LinkedHashMap<>();
+  /**
+   * Namespace to {hits, misses, load nanoseconds}, reported once when the batch closes (the time
+   * in milliseconds). Nanoseconds are summed so many sub-millisecond loads are not truncated to 0.
+   * Insertion-ordered.
+   */
+  private final Map<String, long[]> memoStats = new LinkedHashMap<>();
   /** Memo answers a committed row of an async job handed on (read-only, never cleared). */
   private final Map<String, Object> carriedMemo = new HashMap<>();
   /** Session-independent answers this scope loaded itself, for the job carry; see {@link #close}. */
@@ -187,7 +191,7 @@ public final class NeoBatchScope {
     private Boolean killSwitch;
     private NeoCalloutDiscardMemory discard;
     private final Map<String, Object> memo = new HashMap<>();
-    private final Map<String, int[]> stats = new LinkedHashMap<>();
+    private final Map<String, long[]> stats = new LinkedHashMap<>();
 
     private JobCarry() {
     }
@@ -282,7 +286,7 @@ public final class NeoBatchScope {
    */
   private void handToJob(JobCarry job) {
     memoStats.forEach((namespace, row) -> {
-      int[] total = job.stats.computeIfAbsent(namespace, k -> new int[3]);
+      long[] total = job.stats.computeIfAbsent(namespace, k -> new long[3]);
       for (int i = 0; i < total.length; i++) {
         total[i] += row[i];
       }
@@ -376,7 +380,7 @@ public final class NeoBatchScope {
       return loader.get();
     }
     if (scope.carriedMemo.containsKey(key)) {
-      scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new int[3])[0]++;
+      scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new long[3])[0]++;
       return (T) scope.carriedMemo.get(key);
     }
     Object session = currentSession();
@@ -384,7 +388,7 @@ public final class NeoBatchScope {
       scope.memo.clear();
       scope.memoSession = session;
     }
-    int[] stats = scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new int[3]);
+    long[] stats = scope.memoStats.computeIfAbsent(namespaceOf(key), k -> new long[3]);
     if (scope.memo.containsKey(key)) {
       stats[0]++;
       return (T) scope.memo.get(key);
@@ -392,7 +396,7 @@ public final class NeoBatchScope {
     stats[1]++;
     long started = System.nanoTime();
     T value = loader.get();
-    stats[2] += (int) ((System.nanoTime() - started) / 1_000_000L);
+    stats[2] += System.nanoTime() - started;
     scope.memo.put(key, value);
     if (CURRENT_JOB.get() != null) {
       if (isCarriable(value)) {
@@ -415,12 +419,12 @@ public final class NeoBatchScope {
   }
 
   /** Logs one line with the memo's hits and misses per namespace; nothing when it was unused. */
-  private static void logMemoSummary(Map<String, int[]> memoStats) {
+  private static void logMemoSummary(Map<String, long[]> memoStats) {
     if (memoStats.isEmpty()) {
       return;
     }
     StringBuilder summary = new StringBuilder();
-    for (Map.Entry<String, int[]> entry : memoStats.entrySet()) {
+    for (Map.Entry<String, long[]> entry : memoStats.entrySet()) {
       if (summary.length() > 0) {
         summary.append(", ");
       }
@@ -428,13 +432,13 @@ public final class NeoBatchScope {
       summary.append(namespace.substring(namespace.lastIndexOf('.') + 1))
           .append(" hits=").append(entry.getValue()[0])
           .append(" misses=").append(entry.getValue()[1])
-          .append(" loadMs=").append(entry.getValue()[2]);
+          .append(" loadMs=").append(entry.getValue()[2] / 1_000_000L);
     }
     log.info("[NEO-PERF] batch memo {}", summary);
   }
 
-  /** @return hits and misses per namespace so far, for tests */
-  static Map<String, int[]> currentMemoStats() {
+  /** @return hits, misses and load nanoseconds per namespace so far, for tests */
+  static Map<String, long[]> currentMemoStats() {
     NeoBatchScope scope = CURRENT.get();
     return scope != null ? scope.memoStats : Map.of();
   }
