@@ -62,10 +62,6 @@ final class McpToolAnnotations {
       McpConstants.TOOL_NEO_VECTOR_SEARCH,
       McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD,
       McpConstants.TOOL_NEO_LIST_ATTACHMENTS,
-      McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
-      // ETP-5715: changes nothing in the ERP (the reading is cached on a temporary staged file) and
-      // reading the same document again gives the same review; see OPEN_WORLD for what it reaches.
-      McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT,
       McpConstants.TOOL_NEO_JOB_STATUS,
       McpConstants.TOOL_NEO_WHOAMI,
       McpConstants.TOOL_NEO_HOW_TO);
@@ -77,7 +73,14 @@ final class McpToolAnnotations {
       McpConstants.TOOL_NEO_UPLOAD_IMAGE,
       McpConstants.TOOL_NEO_FEEDBACK,
       // ETP-5715: stages a temporary file and a link; replaces and deletes nothing.
-      McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD);
+      McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD,
+      // ETP-6583: renders and stores the document's PDF when it is missing or out of date
+      // (ETP-6013). Persisting an artifact is not read-only for the directory reviews; it adds the
+      // generated file and removes nothing the user made.
+      McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
+      // ETP-6583: caches its reading on a temporary staged file — a persisted artifact, so not
+      // read-only; it changes nothing in the ERP. See OPEN_WORLD for what it reaches.
+      McpConstants.TOOL_NEO_EXTRACT_INVOICE_DOCUMENT);
 
   /** The removal tool: destructive, and deleting the same record twice changes nothing more. */
   static final Set<String> DELETE = Set.of(McpConstants.TOOL_NEO_DELETE,
@@ -123,7 +126,7 @@ final class McpToolAnnotations {
       return hints(true, false, true, OPEN_WORLD.contains(toolName));
     }
     if (ADDITIVE.contains(toolName)) {
-      return hints(false, false, false, false);
+      return hints(false, false, false, OPEN_WORLD.contains(toolName));
     }
     return hints(false, true, DELETE.contains(toolName), OPEN_WORLD.contains(toolName));
   }

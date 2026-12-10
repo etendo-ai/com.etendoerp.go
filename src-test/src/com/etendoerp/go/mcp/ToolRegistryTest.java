@@ -83,7 +83,7 @@ public class ToolRegistryTest {
 
     assertTrue(description.contains("windowName"));
     assertTrue(description.contains("windowUrl"));
-    assertTrue(description.contains("do not infer window names or menu paths"));
+    assertTrue(description.contains("differ from Openbravo/Etendo Classic"));
   }
 
   /**
