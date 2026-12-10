@@ -12704,8 +12704,8 @@ reach the same handler:
   (`iswithholdingtax`, e.g. IRPF) are out of this report's scope (separate bug).
 - Selectors the view uses (`/sws/report-selectors`, not gated): `tax` and `tax-category` list only
   active rows (an `ids` lookup still resolves an inactive one, so a restored selection keeps its
-  name) and answer no `active` key; `bpartner` items carry `identifier` — the tax id (CIF / NIF),
-  else the search key — so two contacts with the same name can be told apart (additive: callers
+  name) and answer no `active` key; `bpartner` items carry `identifier` — the tax id (CIF / NIF)
+  only, empty when the contact has none (never the search key) — so two contacts with the same name can be told apart (additive: callers
   that ignore it are unchanged). Every paged selector query ends its `ORDER BY` with `id`.
 
 ---

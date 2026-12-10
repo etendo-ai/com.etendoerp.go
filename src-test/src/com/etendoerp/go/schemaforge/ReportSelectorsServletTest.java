@@ -359,16 +359,16 @@ class ReportSelectorsServletTest {
     }
 
     @Test
-    @DisplayName("bpartner items carry an identifier: the tax id, or the search key when it is empty")
+    @DisplayName("bpartner items carry an identifier: the tax id only, empty when the contact has none")
     @SuppressWarnings("unchecked")
     void bpartnerQueryStructure() throws Exception {
       configureAuthenticatedGet("bpartner");
       when(countQuery.uniqueResult()).thenReturn(2);
 
-      // The tax id / search key fallback is the SQL COALESCE; the 4th column is its result.
+      // The identifier is the SQL NULLIF(taxid, ''); the 4th column is its result, null when there is no tax id.
       List<Object[]> rows = Arrays.asList(
           new Object[]{ "id1", "Partner A", "Partner A", "B12345678" },
-          new Object[]{ "id2", "Partner A", "Partner A", "BP-0002" }
+          new Object[]{ "id2", "Partner A", "Partner A", null }
       );
       when(dataQuery.list()).thenReturn(rows);
 
@@ -379,14 +379,15 @@ class ReportSelectorsServletTest {
       verify(session, times(2)).createNativeQuery(sql.capture());
       String dataSql = sql.getAllValues().get(1);
       assertTrue(dataSql.contains("FROM c_bpartner"), dataSql);
-      assertTrue(dataSql.contains("COALESCE(NULLIF(taxid, ''), value) AS identifier"), dataSql);
+      assertTrue(dataSql.contains("NULLIF(taxid, '') AS identifier"), dataSql);
+      assertFalse(dataSql.contains("COALESCE"), dataSql);
       JSONObject json = new JSONObject(getResponseBody());
       assertEquals(2, json.getInt("totalCount"));
       assertFalse(json.getBoolean("hasMore"));
       JSONArray items = json.getJSONArray("items");
       assertEquals(2, items.length());
       assertEquals("B12345678", items.getJSONObject(0).getString("identifier"));
-      assertEquals("BP-0002", items.getJSONObject(1).getString("identifier"));
+      assertEquals("", items.getJSONObject(1).getString("identifier"));
     }
 
     @Test

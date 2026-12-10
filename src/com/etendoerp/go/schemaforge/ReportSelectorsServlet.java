@@ -359,7 +359,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     appendIdsFilter(fromWhere, "c_bpartner_id", req);
     return new SelectorQuery(
         "SELECT c_bpartner_id AS id, name, name AS label,"
-            + " COALESCE(NULLIF(taxid, ''), value) AS identifier",
+            + " NULLIF(taxid, '') AS identifier",
         fromWhere, ORDER_BY_NAME, true, BPARTNER_EXTRA_KEYS);
   }
 
