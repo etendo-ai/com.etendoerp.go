@@ -77,12 +77,15 @@ public class RequestTimingFilter implements Filter {
 
   /**
    * Slow-request threshold, in SECONDS, for the requests that wait on an LLM turn (ValerIA support
-   * chat: create a conversation, send a message). The 10 s threshold is sized for a normal CRUD
-   * call; a turn depends on the external ADK's inference time, so its normal budget is longer.
+   * chat: create a conversation, send a message; the Copilot tool call behind the invoice OCR). The
+   * 10 s threshold is sized for a normal CRUD call; a turn depends on the external model's
+   * inference time, so its normal budget is longer.
    */
   private static final long LLM_REQUEST_THRESHOLD_SECONDS = 60L;
 
   private static final String SUPPORT_CONVERSATIONS_PATH = "/sws/support/conversations"; // NOSONAR java:S1075 - route path, not a URL
+  /** Copilot tool call (invoice OCR, ETP-6554), bounded by copilot.executeTool.timeout.seconds (55 s). */
+  private static final String COPILOT_EXECUTE_TOOL_PATH = "/sws/copilot/executeTool"; // NOSONAR java:S1075 - route path, not a URL
 
   /**
    * Slow-request threshold of the onboarding stream, in SECONDS (ETP-6482). Production runs take
@@ -225,16 +228,18 @@ public class RequestTimingFilter implements Filter {
   }
 
   /**
-   * True only for the two support-chat POSTs that wait on an LLM turn: create a conversation
-   * ({@code POST .../sws/support/conversations}) and send a message
-   * ({@code POST .../sws/support/conversations/{id}/messages}). Rating, close, reopen, escalate,
+   * True only for the POSTs that wait on an LLM turn: the two support-chat ones, create a
+   * conversation ({@code POST .../sws/support/conversations}) and send a message
+   * ({@code POST .../sws/support/conversations/{id}/messages}), and the Copilot tool call
+   * ({@code POST .../sws/copilot/executeTool}, ETP-6554). Rating, close, reopen, escalate,
    * the Jira webhook, internal routes and every GET keep the general threshold.
    */
   static boolean isLlmBackedRequest(String method, String uri) {
     if (!"POST".equals(method) || uri == null) {
       return false;
     }
-    if (uri.endsWith(SUPPORT_CONVERSATIONS_PATH) || uri.endsWith(SUPPORT_CONVERSATIONS_PATH + "/")) {
+    if (uri.endsWith(SUPPORT_CONVERSATIONS_PATH) || uri.endsWith(SUPPORT_CONVERSATIONS_PATH + "/")
+        || uri.endsWith(COPILOT_EXECUTE_TOOL_PATH)) {
       return true;
     }
     return uri.contains(SUPPORT_CONVERSATIONS_PATH + "/") && uri.endsWith("/messages");
