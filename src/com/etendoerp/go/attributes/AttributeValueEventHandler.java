@@ -124,18 +124,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     if (targetRecord == null) {
       throw MessageKeyedException.withArgs(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
     }
-    Client valueClient = (Client) event.getCurrentState(entity.getProperty(CLIENT));
-    Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
-    String recordClientId = ((BaseOBObject) targetRecord.get(CLIENT)).getId().toString();
-    if (valueClient == null || !recordClientId.equals(valueClient.getId())
-        || !recordClientId.equals(def.getClient().getId())) {
-      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
-    }
-    if (valueOrganization == null
-        || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
-            .contains(valueOrganization.getId())) {
-      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
-    }
+    checkOwnership(event, entity, def, targetRecord);
     // after ownership: a foreign client or org must not learn the record's lifecycle state
     CustomFieldLock lock = lockOf(def);
     if (!AttributeTargetResolver.isEditable(targetRecord, lock)) {
@@ -168,6 +157,22 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       if (option.uniqueResult() == 0) {
         throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ENUM_VALUE_NOT_OPTION);
       }
+    }
+  }
+
+  private static void checkOwnership(EntityPersistenceEvent event, Entity entity, ETGOAttrDef def,
+      BaseOBObject targetRecord) {
+    Client valueClient = (Client) event.getCurrentState(entity.getProperty(CLIENT));
+    Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
+    String recordClientId = ((BaseOBObject) targetRecord.get(CLIENT)).getId().toString();
+    if (valueClient == null || !recordClientId.equals(valueClient.getId())
+        || !recordClientId.equals(def.getClient().getId())) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
+    }
+    if (valueOrganization == null
+        || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
+            .contains(valueOrganization.getId())) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
     }
   }
 
