@@ -97,8 +97,9 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(),
         (String) value.get("recordId"), def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         null);
-    if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord, lockOf(def))) {
-      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+    CustomFieldLock lock = lockOf(def);
+    if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord, lock)) {
+      throw MessageKeyedException.withArgs(lock.messageKey());
     }
   }
 
@@ -134,8 +135,9 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
     }
     // after ownership: a foreign client or org must not learn the record's lifecycle state
-    if (!AttributeTargetResolver.isEditable(targetRecord, lockOf(def))) {
-      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+    CustomFieldLock lock = lockOf(def);
+    if (!AttributeTargetResolver.isEditable(targetRecord, lock)) {
+      throw MessageKeyedException.withArgs(lock.messageKey());
     }
     if (update) {
       rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));

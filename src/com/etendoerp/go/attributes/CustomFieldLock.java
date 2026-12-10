@@ -25,11 +25,22 @@ package com.etendoerp.go.attributes;
 public enum CustomFieldLock {
 
   /** A document: editable only while {@code DocStatus} is draft and, when the table has it, {@code Processed} is not Y. */
-  DOCUMENT,
+  DOCUMENT(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE),
 
   /** A document without a {@code DocStatus} column: editable only while {@code Processed} is not Y. */
-  PROCESSED,
+  PROCESSED(ConfigurableAttributeRules.MSG_RECORD_PROCESSED),
 
-  /** A master, asset or project: always editable. */
-  NONE
+  /** A master, asset or project: always editable, so its key is never shown. */
+  NONE(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+
+  private final String messageKey;
+
+  CustomFieldLock(String messageKey) {
+    this.messageKey = messageKey;
+  }
+
+  /** @return the message key of the refusal of a write on a record this rule closes */
+  public String messageKey() {
+    return messageKey;
+  }
 }

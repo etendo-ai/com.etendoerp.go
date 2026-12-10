@@ -581,6 +581,18 @@ public class AttributeRecordValuesTest {
   }
 
   @Test
+  public void aProcessedRecordOfAWindowWithoutDraftIsRefusedWithTheProcessedKey() throws Exception {
+    typedDefinitions();
+    editable = false;
+    targets.when(() -> CustomFieldTargets.lock("sales-order")).thenReturn(CustomFieldLock.PROCESSED);
+
+    NeoResponse response = AttributeRecordValues.write(write(new JSONObject().put(TEXT_DEF, "x")));
+
+    assertError(response, 422, "business_rule", "ETGO_CustomFieldRecordProcessed");
+    assertNothingWritten();
+  }
+
+  @Test
   public void theDraftCheckComesBeforeTheKeysAreJudged() throws Exception {
     editable = false;
 

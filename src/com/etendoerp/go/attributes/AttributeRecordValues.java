@@ -155,7 +155,7 @@ public final class AttributeRecordValues {
       return target.refusal();
     }
     if (!target.editable()) {
-      return AttributeRecordTarget.notEditable();
+      return target.notEditable();
     }
     Map<String, ETGOAttrDef> definitions = windowDefinitions(target);
     Map<ETGOAttrDef, Object> parsed = new LinkedHashMap<>();

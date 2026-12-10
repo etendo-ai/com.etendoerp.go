@@ -114,6 +114,7 @@ public class AttributeValueEventHandlerTest {
 
     resolver = mockStatic(AttributeTargetResolver.class);
     targets = mockStatic(CustomFieldTargets.class);
+    targets.when(() -> CustomFieldTargets.lock(any())).thenReturn(CustomFieldLock.DOCUMENT); // never null in production
     messages = mockStatic(NeoMessageText.class);
     messages.when(() -> NeoMessageText.text(anyString(), any(Object[].class)))
         .thenAnswer(invocation -> invocation.getArgument(0));
@@ -301,7 +302,7 @@ public class AttributeValueEventHandlerTest {
 
   /**
    * End to end through the real lock table and the real column rule: a processed asset (NONE) takes a value, a
-   * processed payment (PROCESSED) does not.
+   * processed payment (PROCESSED) does not, and its refusal names the processed rule, not a draft it never had.
    */
   @Test
   public void aProcessedAssetIsAcceptedAndAProcessedPaymentRefused() {
@@ -314,7 +315,7 @@ public class AttributeValueEventHandlerTest {
     EntityUpdateEvent payment = passingUpdate();
     definitionOfWindow("payment-in");
     useRealLockRule(processed);
-    assertRefusedWith(() -> handler.onUpdate(payment), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+    assertRefusedWith(() -> handler.onUpdate(payment), ConfigurableAttributeRules.MSG_RECORD_PROCESSED);
   }
 
   /** Stubs set after {@link #updateOf}, which installs its own: the real rule on the given record. */

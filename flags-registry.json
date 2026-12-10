@@ -1168,6 +1168,7 @@
         "CustomFieldsListContributor",
         "AttributeRecordValues",
         "ETGO_CustomFieldRecordNotEditable",
+        "ETGO_CustomFieldRecordProcessed",
         "ETGO_CustomFieldUnknown",
         "ETGO_CustomFieldsInvalidRecordRequest",
         "ETGO_CustomFieldDefinitionInUse",

@@ -147,7 +147,7 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   | `ETGO_CustomFieldEnumValueNotOption` | a list value that is not the key of an active option |
   | `ETGO_CustomFieldOptionNeedsList` / `ETGO_CustomFieldOptionKeyRequired` | an option on a non-list field, or without a key |
   | `ETGO_CustomFieldOptionInUse` | renaming the key of, deactivating or deleting an option a value uses (relabelling `name` is allowed) |
-  | `ETGO_CustomFieldRecordNotEditable` | creating, changing or deleting a value of a record its window's lock rule closes (ETP-6588) |
+  | `ETGO_CustomFieldRecordNotEditable` / `ETGO_CustomFieldRecordProcessed` | creating, changing or deleting a value of a record its window's lock rule closes (ETP-6588): the first for a document out of draft (`DOCUMENT`), the second for a processed record of a window without draft (`PROCESSED`: payments, inventory, consumption, goods movements) |
   | `ETGO_CustomFieldDefinitionInUse` | deleting a definition that has values; deactivate it instead (ETP-6588) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
@@ -224,7 +224,7 @@ update and delete of a value through every path, the single-value endpoint and b
 | no access to the window (write needs read-write) | 403 `forbidden` |
 | missing record, another client's, an unreadable organization or an inactive record | 404 `Record not found`, identical in every case |
 | a readable record of the table outside the window (a purchase order for Sales Order) | 422 `custom_field_record_outside_window` |
-| record locked by its window's rule (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`) |
+| record locked by its window's rule (also on the single-value create, update and delete) | 422 `business_rule` (`ETGO_CustomFieldRecordNotEditable`, or `ETGO_CustomFieldRecordProcessed` for a `PROCESSED` window) |
 | a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
 | an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |

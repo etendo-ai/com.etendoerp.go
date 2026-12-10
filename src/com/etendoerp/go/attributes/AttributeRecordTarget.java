@@ -109,15 +109,15 @@ final class AttributeRecordTarget {
   }
 
   /**
-   * The refusal of a write on a record that is not editable (a document out of draft).
+   * The refusal of a write on a record its window's lock rule closes.
    *
-   * @return 422 {@code business_rule} with {@code messageKeys = [ETGO_CustomFieldRecordNotEditable]}, the answer the
-   *     value event handler gives on the single-value endpoint
+   * @return 422 {@code business_rule} with the rule's {@link CustomFieldLock#messageKey()}, the answer the value event
+   *     handler gives on the single-value endpoint
    */
-  static NeoResponse notEditable() {
+  NeoResponse notEditable() {
+    String key = CustomFieldTargets.lock(spec.getName()).messageKey();
     return NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE, NeoErrorClassifier.CODE_BUSINESS_RULE,
-        NeoMessageText.text(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE),
-        List.of(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE));
+        NeoMessageText.text(key), List.of(key));
   }
 
   /** @return the refusal to answer instead of serving the record, or {@code null} when it resolved */
