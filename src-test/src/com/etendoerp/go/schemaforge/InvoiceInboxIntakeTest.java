@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -183,6 +184,20 @@ class InvoiceInboxIntakeTest {
   }
 
   // ---------------------------------------------------------------- cleanFileName
+
+  @Test
+  void emailDeliveryKeyIdentifiesThePartAndOrganizationIndependentlyOfSender() {
+    InvoiceInboxIntake.EmailDelivery delivery = new InvoiceInboxIntake.EmailDelivery(
+        "staging", "message", "1.2", "sender@example.org");
+
+    assertEquals(delivery.key(ORG_ID), new InvoiceInboxIntake.EmailDelivery(
+        "staging", "message", "1.2", "other@example.org").key(ORG_ID));
+    assertNotEquals(delivery.key(ORG_ID), delivery.key("another-org"));
+    assertNotEquals(delivery.key(ORG_ID), new InvoiceInboxIntake.EmailDelivery(
+        "staging", "message", "1.3", "sender@example.org").key(ORG_ID));
+    assertNotEquals(delivery.key(ORG_ID), new InvoiceInboxIntake.EmailDelivery(
+        "production", "message", "1.2", "sender@example.org").key(ORG_ID));
+  }
 
   @Test
   void cleanFileNameRemovesControlCharactersCrLfAndLineSeparators() {
