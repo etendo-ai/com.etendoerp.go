@@ -239,7 +239,7 @@ public class McpToolRouter {
         // ETP-6278: the route of this call, so every log line it produces (a write failure
         // included) carries neo_spec / neo_entity; the previous values come back on close.
         try (NeoRequestLogContext.Scope routeScope = NeoRequestLogContext.route(specName,
-            arguments == null ? null : arguments.optString(McpConstants.PARAM_ENTITY, null))) {
+            routeEntity(arguments))) {
           switch (toolName) {
             case "etendo_discover":
               return McpDiscoverTool.handle(arguments);
@@ -634,6 +634,11 @@ public class McpToolRouter {
   }
 
   /** ANDs {@code clause} into the list's where clause; a blank clause changes nothing. */
+  /** ETP-6278: the entity argument of a call, for the log route; null when absent. */
+  private static String routeEntity(JSONObject arguments) {
+    return arguments == null ? null : arguments.optString(McpConstants.PARAM_ENTITY, null);
+  }
+
   private static void andWhere(Map<String, String> params, String clause) {
     if (StringUtils.isNotBlank(clause)) {
       params.put(JsonConstants.WHERE_AND_FILTER_CLAUSE, NeoReadPredicates.and(

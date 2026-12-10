@@ -29,14 +29,18 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
+import org.apache.logging.log4j.ThreadContext;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.dal.core.OBContext;
 
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
@@ -1120,16 +1124,16 @@ public class McpToolRouterTest {
 
   /**
    * The route of a dispatched call (neo_spec / neo_entity) is in the log context while the tool
-   * runs, and gone afterwards — also when the tool handler throws (here, an unresolved entity).
+   * runs, and gone afterwards.
    */
   @Test
   public void testRouteScopeIsInTheLogContextDuringTheCallAndGoneAfterwards() throws Exception {
     McpToolRouter router = new McpToolRouter();
     SFSpec spec = mock(SFSpec.class);
-    java.util.concurrent.atomic.AtomicReference<String> specSeen =
-        new java.util.concurrent.atomic.AtomicReference<>();
-    java.util.concurrent.atomic.AtomicReference<String> entitySeen =
-        new java.util.concurrent.atomic.AtomicReference<>();
+    AtomicReference<String> specSeen =
+        new AtomicReference<>();
+    AtomicReference<String> entitySeen =
+        new AtomicReference<>();
 
     try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
         MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
@@ -1140,13 +1144,13 @@ public class McpToolRouterTest {
           .thenReturn(spec);
       supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
           .thenReturn(true);
-      supportMock.when(() -> McpToolRouterSupport.validateArgs(org.mockito.ArgumentMatchers.<JSONObject>any(),
-              org.mockito.ArgumentMatchers.<String>any()))
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
+              ArgumentMatchers.<String>any()))
           .thenAnswer(inv -> {
-            specSeen.set(org.apache.logging.log4j.ThreadContext.get(
-                com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC));
-            entitySeen.set(org.apache.logging.log4j.ThreadContext.get(
-                com.etendoerp.go.common.NeoRequestLogContext.NEO_ENTITY));
+            specSeen.set(ThreadContext.get(
+                NeoRequestLogContext.NEO_SPEC));
+            entitySeen.set(ThreadContext.get(
+                NeoRequestLogContext.NEO_ENTITY));
             return null;
           });
 
@@ -1155,10 +1159,38 @@ public class McpToolRouterTest {
 
       assertEquals(SPEC_SALES_ORDER, specSeen.get());
       assertEquals("header", entitySeen.get());
-      assertNull(org.apache.logging.log4j.ThreadContext.get(
-          com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC));
-      assertNull(org.apache.logging.log4j.ThreadContext.get(
-          com.etendoerp.go.common.NeoRequestLogContext.NEO_ENTITY));
+      assertNull(ThreadContext.get(
+          NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(
+          NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
+  /** ETP-6278: a tool that throws does not leave its route on the thread. */
+  @Test
+  public void testRouteScopeIsGoneWhenTheToolThrows() throws Exception {
+    McpToolRouter router = new McpToolRouter();
+    SFSpec spec = mock(SFSpec.class);
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
+      ctxMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      when(spec.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_SALES_ORDER))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
+              ArgumentMatchers.<String>any()))
+          .thenThrow(new IllegalStateException("boom"));
+
+      JSONObject args = new JSONObject().put("spec", SPEC_SALES_ORDER).put("entity", "header");
+      JSONObject result = router.route(TOOL_NEO_LIST, args, Set.of("neo:*"));
+
+      assertNotNull(result);
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
     }
   }
 

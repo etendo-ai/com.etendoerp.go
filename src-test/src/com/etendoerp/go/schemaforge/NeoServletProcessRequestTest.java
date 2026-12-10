@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -37,10 +38,12 @@ import java.io.StringWriter;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.ThreadContext;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +55,7 @@ import org.openbravo.model.ad.system.Language;
 
 import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.common.MalformedJsonException;
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.oauth2.PublicApiKeyAttribution;
 import com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
@@ -656,21 +660,21 @@ class NeoServletProcessRequestTest {
   }
 
   private static String routeSpec() {
-    return org.apache.logging.log4j.ThreadContext.get(
-        com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC);
+    return ThreadContext.get(
+        NeoRequestLogContext.NEO_SPEC);
   }
 
   private static String routeEntity() {
-    return org.apache.logging.log4j.ThreadContext.get(
-        com.etendoerp.go.common.NeoRequestLogContext.NEO_ENTITY);
+    return ThreadContext.get(
+        NeoRequestLogContext.NEO_ENTITY);
   }
 
   @Test
   void theRouteIsInTheLogContextWhileDispatchingAndGoneAfterwards() throws Exception {
-    java.util.concurrent.atomic.AtomicReference<String> spec =
-        new java.util.concurrent.atomic.AtomicReference<>();
-    java.util.concurrent.atomic.AtomicReference<String> entity =
-        new java.util.concurrent.atomic.AtomicReference<>();
+    AtomicReference<String> spec =
+        new AtomicReference<>();
+    AtomicReference<String> entity =
+        new AtomicReference<>();
     doAnswer(inv -> {
       spec.set(routeSpec());
       entity.set(routeEntity());
@@ -679,20 +683,20 @@ class NeoServletProcessRequestTest {
 
     servlet.doPost(mock(HttpServletRequest.class), response);
 
-    org.junit.jupiter.api.Assertions.assertEquals("spec", spec.get());
-    org.junit.jupiter.api.Assertions.assertEquals("entity", entity.get());
-    org.junit.jupiter.api.Assertions.assertNull(routeSpec());
-    org.junit.jupiter.api.Assertions.assertNull(routeEntity());
+    assertEquals("spec", spec.get());
+    assertEquals("entity", entity.get());
+    assertNull(routeSpec());
+    assertNull(routeEntity());
   }
 
   @Test
   void aBatchRouteHasTheSpecAndNoEntity() throws Exception {
     when(routers.constructed().get(0).parseRequestPath(any(), any()))
         .thenReturn(new NeoServlet.NeoPathInfo("batch", null, null));
-    java.util.concurrent.atomic.AtomicReference<String> spec =
-        new java.util.concurrent.atomic.AtomicReference<>();
-    java.util.concurrent.atomic.AtomicReference<String> entity =
-        new java.util.concurrent.atomic.AtomicReference<>("unset");
+    AtomicReference<String> spec =
+        new AtomicReference<>();
+    AtomicReference<String> entity =
+        new AtomicReference<>("unset");
     doAnswer(inv -> {
       spec.set(routeSpec());
       entity.set(routeEntity());
@@ -701,24 +705,24 @@ class NeoServletProcessRequestTest {
 
     servlet.doPost(mock(HttpServletRequest.class), response);
 
-    org.junit.jupiter.api.Assertions.assertEquals("batch", spec.get());
-    org.junit.jupiter.api.Assertions.assertNull(entity.get());
+    assertEquals("batch", spec.get());
+    assertNull(entity.get());
   }
 
   @Test
-  void theRouteIsGoneAfterADispatchThatThrowsAndTheCatchAllLineCarriedIt() throws Exception {
+  void theRouteThatWasOnTheThreadIsRestoredAfterADispatchThatThrows() throws Exception {
     routedCallThrows(new IllegalStateException("boom"));
-    org.apache.logging.log4j.ThreadContext.put(
-        com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC, "outer");
+    ThreadContext.put(
+        NeoRequestLogContext.NEO_SPEC, "outer");
 
     try {
       servlet.doPost(mock(HttpServletRequest.class), response);
       // the route that was on the thread before the call is restored, not wiped
-      org.junit.jupiter.api.Assertions.assertEquals("outer", routeSpec());
-      org.junit.jupiter.api.Assertions.assertNull(routeEntity());
+      assertEquals("outer", routeSpec());
+      assertNull(routeEntity());
     } finally {
-      org.apache.logging.log4j.ThreadContext.remove(
-          com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC);
+      ThreadContext.remove(
+          NeoRequestLogContext.NEO_SPEC);
     }
   }
 }

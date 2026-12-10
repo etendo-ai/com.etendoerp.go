@@ -374,7 +374,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
     }
     OBDal.getInstance().flush();
 
-    flushSessionUntilClean(content);
+    flushSessionUntilClean();
 
     // Objects might have been modified in DB through triggers, let's force them to be fetched from
     // DB again, to do so session is cleared (any possible modification is already persisted by the
@@ -414,12 +414,10 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
 
   /**
    * Core's dirty-session flush loop, verbatim. Extracted from {@link #persistWithoutCommitting}
-   * purely to reduce its cognitive complexity (Sonar).
-   *
-   * @param content the original request content; no longer part of the giving-up message
-   *                (ETP-6278, see the class Javadoc)
+   * purely to reduce its cognitive complexity (Sonar). The request content is no longer part of
+   * the giving-up message (ETP-6278, see the class Javadoc).
    */
-  private void flushSessionUntilClean(String content) {
+  private void flushSessionUntilClean() {
     // business event handlers can change the data
     // flush again before refreshing, refreshing can
     // potentially remove any in-memory changes
