@@ -218,29 +218,34 @@ public class NeoServlet extends HttpBaseServlet {
     // produces, the catch-all below included; restored on close, also when the dispatch throws.
     try (NeoRequestLogContext.Scope routeScope = NeoRequestLogContext.route(pathInfo.specName,
         pathInfo.entityName)) {
-      AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
-          pathInfo.actionName);
-      try {
-        OBContext.setAdminMode();
-        // ETP-5819: admin mode skips the DAL's tenant check on writes; the guard restores it.
-        NeoTenantWriteGuard.call(() -> {
-          dispatch(pathInfo, method, request, response);
-          return null;
-        });
-      } catch (MalformedJsonException e) {
-        // A body or JSON parameter the client sent could not be parsed, or was larger than the cap
-        // (ETP-4558, stable code REQUEST_TOO_LARGE): its error, not ours.
-        NeoRequestBodyParser.sendInvalidBody(this, response, e);
-      } catch (Exception e) {
-        // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
-        // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
-        // stays a sanitized 500.
-        writeResponse(response, NeoErrorResponses.fromException(e, method,
-            "NEO " + method + " request", null));
-      } finally {
-        OBContext.restorePreviousMode();
-        AccountingKpiTelemetry.endRestRequest();
-      }
+      dispatchWithinRoute(pathInfo, method, request, response);
+    }
+  }
+
+  private void dispatchWithinRoute(NeoPathInfo pathInfo, String method, HttpServletRequest request,
+      HttpServletResponse response) throws IOException {
+    AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
+        pathInfo.actionName);
+    try {
+      OBContext.setAdminMode();
+      // ETP-5819: admin mode skips the DAL's tenant check on writes; the guard restores it.
+      NeoTenantWriteGuard.call(() -> {
+        dispatch(pathInfo, method, request, response);
+        return null;
+      });
+    } catch (MalformedJsonException e) {
+      // A body or JSON parameter the client sent could not be parsed, or was larger than the cap
+      // (ETP-4558, stable code REQUEST_TOO_LARGE): its error, not ours.
+      NeoRequestBodyParser.sendInvalidBody(this, response, e);
+    } catch (Exception e) {
+      // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
+      // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
+      // stays a sanitized 500.
+      writeResponse(response, NeoErrorResponses.fromException(e, method,
+          "NEO " + method + " request", null));
+    } finally {
+      OBContext.restorePreviousMode();
+      AccountingKpiTelemetry.endRestRequest();
     }
   }
 

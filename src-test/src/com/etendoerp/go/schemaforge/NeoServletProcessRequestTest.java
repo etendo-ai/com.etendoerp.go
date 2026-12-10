@@ -660,21 +660,17 @@ class NeoServletProcessRequestTest {
   }
 
   private static String routeSpec() {
-    return ThreadContext.get(
-        NeoRequestLogContext.NEO_SPEC);
+    return ThreadContext.get(NeoRequestLogContext.NEO_SPEC);
   }
 
   private static String routeEntity() {
-    return ThreadContext.get(
-        NeoRequestLogContext.NEO_ENTITY);
+    return ThreadContext.get(NeoRequestLogContext.NEO_ENTITY);
   }
 
   @Test
   void theRouteIsInTheLogContextWhileDispatchingAndGoneAfterwards() throws Exception {
-    AtomicReference<String> spec =
-        new AtomicReference<>();
-    AtomicReference<String> entity =
-        new AtomicReference<>();
+    AtomicReference<String> spec = new AtomicReference<>();
+    AtomicReference<String> entity = new AtomicReference<>();
     doAnswer(inv -> {
       spec.set(routeSpec());
       entity.set(routeEntity());
@@ -693,10 +689,8 @@ class NeoServletProcessRequestTest {
   void aBatchRouteHasTheSpecAndNoEntity() throws Exception {
     when(routers.constructed().get(0).parseRequestPath(any(), any()))
         .thenReturn(new NeoServlet.NeoPathInfo("batch", null, null));
-    AtomicReference<String> spec =
-        new AtomicReference<>();
-    AtomicReference<String> entity =
-        new AtomicReference<>("unset");
+    AtomicReference<String> spec = new AtomicReference<>();
+    AtomicReference<String> entity = new AtomicReference<>("unset");
     doAnswer(inv -> {
       spec.set(routeSpec());
       entity.set(routeEntity());

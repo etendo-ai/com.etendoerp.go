@@ -1130,10 +1130,8 @@ public class McpToolRouterTest {
   public void testRouteScopeIsInTheLogContextDuringTheCallAndGoneAfterwards() throws Exception {
     McpToolRouter router = new McpToolRouter();
     SFSpec spec = mock(SFSpec.class);
-    AtomicReference<String> specSeen =
-        new AtomicReference<>();
-    AtomicReference<String> entitySeen =
-        new AtomicReference<>();
+    AtomicReference<String> specSeen = new AtomicReference<>();
+    AtomicReference<String> entitySeen = new AtomicReference<>();
 
     try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
         MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
@@ -1147,10 +1145,8 @@ public class McpToolRouterTest {
       supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
               ArgumentMatchers.<String>any()))
           .thenAnswer(inv -> {
-            specSeen.set(ThreadContext.get(
-                NeoRequestLogContext.NEO_SPEC));
-            entitySeen.set(ThreadContext.get(
-                NeoRequestLogContext.NEO_ENTITY));
+            specSeen.set(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+            entitySeen.set(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
             return null;
           });
 
@@ -1159,10 +1155,8 @@ public class McpToolRouterTest {
 
       assertEquals(SPEC_SALES_ORDER, specSeen.get());
       assertEquals("header", entitySeen.get());
-      assertNull(ThreadContext.get(
-          NeoRequestLogContext.NEO_SPEC));
-      assertNull(ThreadContext.get(
-          NeoRequestLogContext.NEO_ENTITY));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
     }
   }
 
