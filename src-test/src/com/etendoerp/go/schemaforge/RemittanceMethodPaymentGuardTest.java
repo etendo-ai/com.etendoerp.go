@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.financialmgmt.payment.FIN_Payment;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
@@ -70,6 +72,21 @@ class RemittanceMethodPaymentGuardTest {
   private static String key(NeoResponse response) throws Exception {
     JSONObject error = response.getBody().getJSONObject("error");
     return error.getJSONArray("messageKeys").getString(0);
+  }
+
+  @Test
+  @DisplayName("checkResolved throws when no payment method was resolved")
+  void checkResolvedThrowsOnNullMethod() {
+    OBException ex = assertThrows(OBException.class,
+        () -> RemittanceMethodPaymentGuard.checkResolved(null, true));
+
+    assertEquals("No payment method configured for this financial account.", ex.getMessage());
+  }
+
+  @Test
+  @DisplayName("checkResolved delegates to check and lets a non-remittance method through")
+  void checkResolvedDelegatesForNonRemittanceMethod() {
+    assertNull(RemittanceMethodPaymentGuard.checkResolved(method("pm-other", false), true));
   }
 
   @Test
