@@ -1091,7 +1091,7 @@ Inside one batch request, `NeoCalloutDiscardMemory` (held by `NeoBatchScope`, op
 - a row that leaves one of the kept fields blank, or triggers with another value, has another key
   and runs the callout;
 - the memory exists only when the request opted in and the kill switch is off; it dies with the
-  request (`finally`), is never consulted outside `/sws/neo/batch` and `etendo_batch`, and is wired only into the create cascade (`NeoCrudHandler#executePostCalloutCascade`)
+  request (`finally`) — or, for an async job, with the job whose committed rows it spans (§4.3.7, ETP-6540) — is never consulted outside `/sws/neo/batch` and `etendo_batch`, and is wired only into the create cascade (`NeoCrudHandler#executePostCalloutCascade`)
   — not the `/defaults` endpoint, not the interactive callout, not `executeCalloutsForTriggerFields`.
 
 Logged as `[NEO-PERF] batch callout skip learned key=… outputs=…` when a key becomes skippable, and
@@ -1111,7 +1111,9 @@ the default sales/purchase tariff version (keyed by direction + client + current
 rule for any new use: the key carries everything the lookup reads, namespaced by the owning class, so
 two operations that would get different answers never share one. The memo is dropped whenever the
 DAL session changes — a process committing mid-batch closes it, and a DAL object loaded before that
-is detached.
+is detached. In an async job the answers that do not belong to a session also cross to the next
+committed rows and die with the job, and the DAL answers cross while the job keeps their session
+open (see "Per-job batch state" below).
 When the batch closes it logs one line with the hits and misses per namespace (owning class +
 lookup name), e.g. `[NEO-PERF] batch memo BatchService|spec hits=39 misses=1, BatchService|entity
 hits=36 misses=4, …`; nothing is logged for a batch that memoized nothing.
@@ -1936,6 +1938,42 @@ nothing), so each record is deleted in its own transaction, a record in use fail
 `processedRows` / `totalRows` give the progress. The SPA's grid "Delete selected" uses this path for two
 or more rows (`useBulkRowDelete`): one request instead of one `DELETE` per row, paced by the job workers
 rather than by the browser.
+
+**Per-job batch state (ETP-6540).** Each row of an async job is its own `executeBatch` (own scope, own
+commit), which used to make every row pay the "first row" cost the synchronous batch pays once: a new
+Hibernate session that read the configuration (`SFSpec`, `SFEntity`) and the master data again, and
+an empty callout-discard memory. Two changes give the rows of a job what the rows of a synchronous
+batch share:
+
+- **The session is kept across committed rows.** Inside a job, `executeBatch` commits with
+  `SessionHandler.commitAndStart()` instead of `commitAndClose()`. After the row,
+  `BatchJobService.OBContextBinder.endRow(committed)` keeps that session for the next row: it rolls
+  back whatever ran after the commit (the after-commit actions; a session with pending changes is
+  closed instead) and begins a new transaction. A row that is refused, throws or fails to commit is
+  rolled back and its session closed, so the next row starts from a clean session. The session is
+  also closed every 100 committed rows (`ROWS_PER_SESSION`, bounds the first-level cache) and at the
+  end of the job. Reads see what the session already loaded, the same exposure as a synchronous
+  batch, which keeps one session for all its rows. The commit per row and the per-row result are
+  unchanged.
+- **What the committed rows learned is carried.** `BatchJobService.execute` opens a
+  `NeoBatchScope.JobCarry` around the row loop (closed in the same `finally` as `unbind()`, so a pooled
+  thread never keeps it). A row starts from the callout-discard decisions, the memo answers that do
+  not belong to a DAL session (`null`, `String`, `Boolean`, `Number`, `Enum`, decided on the stored
+  value), the DAL memo answers of the last committed row while their session is still the current
+  one, and the kill-switch answer (read once per job). A row that is refused, throws or fails to
+  commit contributes nothing but its counters (`BatchService` calls `NeoBatchScope.markCommitted()`
+  right after the commit).
+
+A synchronous batch is unchanged. The `[NEO-PERF] batch callout skip…` and `batch memo … loadMs=`
+summaries are logged once per job (`loadMs` is the summed load time of the misses), and each job ends
+with `[NEO-PERF] batch job id=… rows=… ops=… run=…ms store=…ms` (row execution vs
+`readControl`+`flush` store traffic). The SPA import polls a job every 500 ms (`JOB_POLL_INTERVAL_MS`);
+after a failed poll, or a 429 without `Retry-After`, it still waits 2 s, so its outage tolerance is
+unchanged. A caller that sets its own `pollIntervalMs` (bulk delete, 750 ms) waits that interval in
+both cases, as before. Each status `GET` also runs the stale-job sweep (`housekeeping(false)`):
+measured on a local environment, the sweep `UPDATE` matches no row and takes ~0.1 ms through the
+`etgo_batch_job_active` partial index, against ~19 ms for the whole status round trip (mostly the
+request's authentication); a 1000-row import makes ~300 status calls in total. It is not throttled.
 
 #### Failure body: `message` + `messageKeys` (ETP-5316)
 
