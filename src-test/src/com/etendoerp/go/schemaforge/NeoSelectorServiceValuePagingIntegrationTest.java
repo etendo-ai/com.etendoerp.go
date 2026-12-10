@@ -63,6 +63,7 @@ import org.openbravo.test.base.OBBaseTest;
  *
  * @covers com.etendoerp.go.schemaforge.SelectorQueryExecutor
  * @covers com.etendoerp.go.schemaforge.SelectorValidationResolver
+ * @covers com.etendoerp.go.schemaforge.selector.policy.ReferenceOverrideSelectorPolicy
  */
 public class NeoSelectorServiceValuePagingIntegrationTest extends OBBaseTest {
 
@@ -80,6 +81,11 @@ public class NeoSelectorServiceValuePagingIntegrationTest extends OBBaseTest {
   private static final String ORDER_PRICELIST_COLUMN = "2204";
   /** C_Invoice.M_PriceList_ID: the same rule. */
   private static final String INVOICE_PRICELIST_COLUMN = "3789";
+
+  /** C_Order.C_DocTypeTarget_ID: document type reference C_DocType_Trx, validation rule on isSOTrx. */
+  private static final String ORDER_DOCTYPE_COLUMN = "2173";
+  /** C_Invoice.C_DocTypeTarget_ID: the same reference. */
+  private static final String INVOICE_DOCTYPE_COLUMN = "3781";
 
   private static final int SMALL_PAGE = 7;
 
@@ -318,5 +324,93 @@ public class NeoSelectorServiceValuePagingIntegrationTest extends OBBaseTest {
   public void priceListSelectorWithoutSourceEntityOffersPurchaseListsForPurchaseTransactions()
       throws Exception {
     assertOnlyPriceLists(priceListIds(ORDER_PRICELIST_COLUMN, "N"), false);
+  }
+
+  // ── Document type selector (ReferenceOverrideSelectorPolicy, C_DocType_Trx) ───────────────────
+
+  /**
+   * The ids offered by the document type selector of {@code columnId} when it runs without a source
+   * entity (MCP FK-by-name, /defaults). An invalid HQL override made it answer 500 on every call.
+   */
+  private static Set<String> docTypeIds(String columnId, String isSOTrx, String search)
+      throws Exception {
+    useDocTypeContext();
+    Column column = OBDal.getInstance().get(Column.class, columnId);
+    Assume.assumeNotNull(column);
+    java.util.Map<String, String> context = new HashMap<>();
+    context.put("isSOTrx", isSOTrx);
+    // The order rule also compares the document type with the "return material" flag.
+    context.put("isReturnMaterial", "N");
+    NeoResponse response = NeoSelectorService.querySelectorByColumn(column, column.getDBColumnName(),
+        search, 100, 0, context);
+    assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+    JSONArray items = response.getBody().getJSONArray("items");
+    Set<String> ids = new HashSet<>();
+    for (int i = 0; i < items.length(); i++) {
+      ids.add(items.getJSONObject(i).getString("id"));
+    }
+    return ids;
+  }
+
+  /**
+   * The QA Testing client holds its document types in the root organization, readable from any
+   * organization, and among them the "Reversed ..." invoice types the selector must hide. (In the
+   * F&B group they live in child organizations that the main-organization test context cannot read.)
+   */
+  private static void useDocTypeContext() {
+    OBContext.restorePreviousMode(); // leave the admin mode of setUp, tearDown restores the next
+    setQAAdminContext();
+    OBContext.setAdminMode(false);
+  }
+
+  /** Every id is a document type of the right side, and none is a reversed invoice type. */
+  private static void assertDocTypes(Set<String> ids, boolean sales) {
+    Assume.assumeFalse("the database holds no document type for isSOTrx=" + sales, ids.isEmpty());
+    assertOnlyDocTypesOfTheSide(ids, sales);
+  }
+
+  private static void assertOnlyDocTypesOfTheSide(Set<String> ids, boolean sales) {
+    for (String id : ids) {
+      org.openbravo.model.common.enterprise.DocumentType docType =
+          OBDal.getInstance().get(org.openbravo.model.common.enterprise.DocumentType.class, id);
+      assertNotNull("document type " + id, docType);
+      assertEquals("document type " + id + " must follow isSOTrx", sales,
+          Boolean.TRUE.equals(docType.isSalesTransaction()));
+      boolean reversedInvoice = ("ARI".equals(docType.getDocumentCategory())
+          || "API".equals(docType.getDocumentCategory())) && docType.isReturn();
+      assertFalse("document type " + id + " is a reversed invoice type and must be hidden",
+          reversedInvoice);
+    }
+  }
+
+  /**
+   * The order columns must answer 200 (they answered 500 on the invalid HQL). Their items are not
+   * required: the order rule's translated {@code COALESCE(NULL,'N') = e.return} clause returns no
+   * row today, a separate defect. follow-up: Order document type selector returns no item without a
+   * source entity
+   */
+  @Test
+  public void documentTypeSelectorWithoutSourceEntityOffersSalesTypes() throws Exception {
+    assertDocTypes(docTypeIds(INVOICE_DOCTYPE_COLUMN, "Y", null), true);
+    assertOnlyDocTypesOfTheSide(docTypeIds(ORDER_DOCTYPE_COLUMN, "Y", null), true);
+  }
+
+  @Test
+  public void documentTypeSelectorWithoutSourceEntityOffersPurchaseTypes() throws Exception {
+    assertDocTypes(docTypeIds(INVOICE_DOCTYPE_COLUMN, "N", null), false);
+    assertOnlyDocTypesOfTheSide(docTypeIds(ORDER_DOCTYPE_COLUMN, "N", null), false);
+  }
+
+  /** The MCP FK-by-name lookup searches by the document type name. */
+  @Test
+  public void documentTypeSelectorWithoutSourceEntityFindsByName() throws Exception {
+    Set<String> all = docTypeIds(INVOICE_DOCTYPE_COLUMN, "Y", null);
+    Assume.assumeFalse("needs a sales document type", all.isEmpty());
+    String id = all.iterator().next();
+    String name = OBDal.getInstance().get(org.openbravo.model.common.enterprise.DocumentType.class,
+        id).getName();
+    Set<String> found = docTypeIds(INVOICE_DOCTYPE_COLUMN, "Y", name);
+    assertTrue("searching '" + name + "' must find that document type", found.contains(id));
+    assertDocTypes(found, true);
   }
 }
