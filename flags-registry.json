@@ -1203,12 +1203,10 @@
         "unit": [
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeDefinitionValueCountTest.java",
-            "expected": true,
             "note": "ETP-6588, tester-go: valueCount is added to every row of a definition list and of a read by id, 0 for a definition without values, counting only rows of the definition's own client; a record read (attrRecord) and the attributeTargets read are left untouched. Settings (ETP-6589) decides Deactivate vs Delete and the type lock from it, so a wrong count offers a delete the backend will refuse or hides one it would accept."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeDefinitionEventHandlerTest.java",
-            "expected": true,
             "note": "ETP-6588, tester-go (extend the existing class): deleting a definition with values of its own client is refused with ETGO_CustomFieldDefinitionInUse and deletes nothing; one without values is deleted; another client's definition, or one with a cross-client value, keeps answering the neutral Record not found. Without it a regression silently restores the one-click data loss."
           },
           {
@@ -1217,7 +1215,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesTest.java",
-            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; a document out of draft 422 ETGO_CustomFieldRecordNotEditable while a table without DocStatus is always editable; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed."
+            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; editable decided by the lock rule of the record's window: a document out of draft 422 ETGO_CustomFieldRecordNotEditable, a processed record of a window without draft 422 ETGO_CustomFieldRecordProcessed; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldRecordCleanupTest.java",
@@ -1234,10 +1232,6 @@
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeTargetResolverTest.java",
             "note": "ETP-6588: isEditable by column semantics: DocStatus only, Processed only, both, neither, Boolean vs 'Y' text."
-          },
-          {
-            "path": "src-test/src/com/etendoerp/go/attributes/AttributeDefinitionValueCountTest.java",
-            "note": "ETP-6588: valueCount per definition row, own-client counting, zero for unused, nothing queried when there is nothing to count."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",

@@ -24,7 +24,9 @@ client/organization scope. Tenant isolation remains enforced on definitions, opt
 header tables of every allowed window (resolved from `CustomFieldTargets` and the spec metadata, no entity named) and,
 on a record's delete, removes the values of that record, of that record's client, for definitions on that record's
 table, in the delete's own transaction: a delete that fails keeps them. It is not behind the flag (integrity, not
-behaviour). A record deleted without the DAL (raw SQL inside a process) still leaves orphans: an open item of the
+behaviour). The observed tables are resolved on first use and cached; an empty result (a fresh install whose specs
+are pushed later) or a failed resolution is not cached and never fails the unrelated write: the empty case logs one
+warning until tables appear, a failure logs an error and the next event retries. A record deleted without the DAL (raw SQL inside a process) still leaves orphans: an open item of the
 `custom-fields` flag (`raw-sql-delete-orphans`). A definition, in turn, is deleted only when it has no values (see the
 NEO contract below).
 
@@ -158,7 +160,7 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
 **Frozen (decision 2026-12-09):** this contract, the `attribute-definition` spec and the batch shape below are what
 ETP-6584 and Settings (ETP-6589) build on; change them only with a coordinated change on both sides.
 
-The contract ETP-6584 (public API) builds on. Both calls answer the same body, and both resolve the record the way the
+Both calls answer the same body, and both resolve the record the way the
 grid resolves a page: the window must accept custom fields, the role must have access to the window (read for the
 `GET`, read-write for the write), and the record must be a readable row of the session's client, of a readable
 organization, active, and inside the window's header-tab where clause. The record id alone is never trusted.
@@ -212,7 +214,7 @@ never an entity); a column the rule requires and the table lacks fails closed.
 
 Payments keep their lifecycle in `Status`; `Processed` is `N` only while it is `RPAP` (awaiting payment), so it is the
 lock. Internal consumptions keep `Status` (`DR`/`CO`) in step with `Processed`. A new window in the allowlist must
-declare its rule. `editable` in the response is that answer. The value event handler enforces the same rule on create,
+declare its rule; a spec without one gets `DOCUMENT`, the strictest (fail closed). `editable` in the response is that answer. The value event handler enforces the same rule on create,
 update and delete of a value through every path, the single-value endpoint and batch included.
 
 | Case | Answer |
