@@ -382,18 +382,20 @@ public class ProductAttributeValueRulesIntegrationTest extends WeldBaseTest {
    * A standard (non-return) order of client A that the window of the requested side owns: the sales order window
    * lists {@code salesTransaction = true}, the purchase order window {@code salesTransaction = false}, both over
    * the same C_Order table. Existing sample data is used because an order cannot be copied without its lifecycle.
+   * Only completed and processed orders are picked: {@link #cleanUp} restores a drafted order to exactly that state,
+   * so an order that was a draft or voided to begin with can never be left completed by this test.
    */
   private String existingOrder(boolean sales) {
-    String where = sales
+    String where = "o.documentStatus = 'CO' and o.processed = true and " + (sales
         ? "o.salesTransaction = true and o.transactionDocument.return = false"
             + " and o.transactionDocument.sOSubType not like 'OB'"
-        : "o.salesTransaction = false and o.transactionDocument.return = false";
+        : "o.salesTransaction = false and o.transactionDocument.return = false");
     String id = OBDal.getInstance().getSession()
         .createQuery("select o.id from Order o where o.client.id = :c and o.organization.id in (:orgs) and " + where
             + " order by o.id", String.class)
         .setParameter("c", CLIENT_A)
         .setParameterList("orgs", AttributeTargetResolver.readableOrganizations()).setMaxResults(1).uniqueResult();
-    assertTrue("the sample data has a " + (sales ? "sales" : "purchase") + " order in client A", id != null);
+    assertTrue("the sample data has a completed " + (sales ? "sales" : "purchase") + " order in client A", id != null);
     return id;
   }
 

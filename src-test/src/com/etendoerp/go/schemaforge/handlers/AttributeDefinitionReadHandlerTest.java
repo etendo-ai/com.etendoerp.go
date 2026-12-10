@@ -26,6 +26,8 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
@@ -40,9 +42,12 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.service.OBDal;
 
+import com.etendoerp.go.attributes.AttributeDefinitionValueCount;
+import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -275,6 +280,127 @@ public class AttributeDefinitionReadHandlerTest {
       fail("expected an IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("attrSpec"));
+    }
+  }
+
+  // --- one record's custom fields and valueCount ------------------------------------------------
+
+  private static final NeoResponse RECORD = NeoResponse.ok(new JSONObject());
+
+  private static Map<String, String> recordRead(String spec, String record) {
+    Map<String, String> params = new HashMap<>();
+    if (spec != null) {
+      params.put("attrSpec", spec);
+    }
+    params.put("attrRecord", record);
+    return params;
+  }
+
+  private static NeoContext crud(String method, Map<String, String> params, String recordId, NeoResponse previous) {
+    return NeoContext.builder().specName("attribute-definition").entityName("attributeDefinition")
+        .httpMethod(method).endpointType(NeoEndpointType.CRUD).queryParams(params).recordId(recordId)
+        .previousResult(previous).build();
+  }
+
+  @Test
+  public void aListReadWithAttrRecordAnswersTheRecordInsteadOfTheDefinitionList() {
+    flagOn();
+    Map<String, String> params = recordRead("sales-order", "REC1");
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS)) {
+      values.when(() -> AttributeRecordValues.read(any())).thenReturn(RECORD);
+
+      assertSame(RECORD, handler.handle(request("GET", params, null)));
+    }
+  }
+
+  @Test
+  public void aRecordReadWithoutTheWindowStillGoesToTheRecordReadWhichRefusesTheOrphan() {
+    flagOn();
+    Map<String, String> params = recordRead(null, "REC1");
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS)) {
+      values.when(() -> AttributeRecordValues.read(any())).thenReturn(RECORD);
+
+      assertSame(RECORD, handler.handle(request("GET", params, null)));
+    }
+  }
+
+  @Test
+  public void aRecordReadOnAWindowThatDoesNotAcceptCustomFieldsIsRefusedWith400BeforeTheRecordIsRead()
+      throws Exception {
+    flagOn();
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS)) {
+      NeoResponse response = handler.handle(request("GET", recordRead("bank-statement", "REC1"), null));
+
+      assertEquals(400, response.getHttpStatus());
+      assertEquals("custom_fields_window_not_allowed", errorCode(response));
+      values.verify(() -> AttributeRecordValues.read(any()), never());
+    }
+  }
+
+  @Test
+  public void aRecordReadIsOnlyAGetOfTheList() {
+    flagOn();
+    Map<String, String> params = recordRead("sales-order", "REC1");
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS)) {
+      assertNull(handler.handle(request("POST", params, null)));
+      assertNull(handler.handle(NeoContext.builder().specName("attribute-definition")
+          .entityName("attributeDefinition").httpMethod("GET").queryParams(params).recordId("DEF1").build()));
+      values.verify(() -> AttributeRecordValues.read(any()), never());
+    }
+  }
+
+  @Test
+  public void aFlagOffRecordReadIsRefusedLikeEverythingElse() {
+    flagOff();
+
+    assertSame(DISABLED, handler.handle(request("GET", recordRead("sales-order", "REC1"), null)));
+  }
+
+  @Test
+  public void everyDefinitionReadGetsItsValueCount() {
+    NeoResponse previous = NeoResponse.ok(new JSONObject());
+    NeoResponse counted = NeoResponse.ok(new JSONObject());
+    try (MockedStatic<AttributeDefinitionValueCount> count = mockStatic(AttributeDefinitionValueCount.class)) {
+      count.when(() -> AttributeDefinitionValueCount.attach(previous)).thenReturn(counted);
+
+      assertSame("a list", counted, handler.afterHandle(crud("GET", attrSpec("sales-order"), null, previous)));
+      assertSame("a read by id", counted, handler.afterHandle(crud("GET", null, "DEF1", previous)));
+      assertSame("a list without parameters", counted, handler.afterHandle(crud("GET", null, null, previous)));
+    }
+  }
+
+  @Test
+  public void aRecordReadKeepsItsAnswerUntouched() {
+    try (MockedStatic<AttributeDefinitionValueCount> count = mockStatic(AttributeDefinitionValueCount.class)) {
+      assertNull(handler.afterHandle(crud("GET", recordRead("sales-order", "REC1"), null, RECORD)));
+
+      count.verify(() -> AttributeDefinitionValueCount.attach(any()), never());
+    }
+  }
+
+  @Test
+  public void writesAndNonCrudEndpointsGetNoValueCount() {
+    try (MockedStatic<AttributeDefinitionValueCount> count = mockStatic(AttributeDefinitionValueCount.class)) {
+      assertNull(handler.afterHandle(crud("POST", null, null, RECORD)));
+      assertNull(handler.afterHandle(crud("DELETE", null, "DEF1", RECORD)));
+      assertNull(handler.afterHandle(null));
+      assertNull(handler.afterHandle(NeoContext.builder().specName("attribute-definition")
+          .entityName("attributeDefinition").httpMethod("GET").endpointType(NeoEndpointType.ACTION).build()));
+
+      count.verify(() -> AttributeDefinitionValueCount.attach(any()), never());
+    }
+  }
+
+  @Test
+  public void theWindowsListIsNotCountedEither() throws Exception {
+    Map<String, String> params = new HashMap<>();
+    params.put("attributeTargets", "true");
+    targets.when(CustomFieldTargets::allowedSpecs).thenReturn(List.of());
+    try (MockedStatic<AttributeDefinitionValueCount> count = mockStatic(AttributeDefinitionValueCount.class)) {
+      NeoResponse response = handler.afterHandle(crud("GET", params, null, RECORD));
+
+      assertEquals(0, response.getBody().getJSONObject("response").getJSONArray("data").length());
+      count.verify(() -> AttributeDefinitionValueCount.attach(any()), never());
     }
   }
 }
