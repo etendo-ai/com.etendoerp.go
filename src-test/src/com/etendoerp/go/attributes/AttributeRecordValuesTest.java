@@ -122,12 +122,12 @@ public class AttributeRecordValuesTest {
 
   private final SFSpec spec = mock(SFSpec.class);
   private final Table table = mock(Table.class);
-  private final BaseOBObject record = mock(BaseOBObject.class);
+  private final BaseOBObject targetRecord = mock(BaseOBObject.class);
   private final Client recordClient = mock(Client.class);
   private final Organization recordOrg = mock(Organization.class);
 
-  private BaseOBObject filteredRecord = record;
-  private BaseOBObject unfilteredRecord = record;
+  private BaseOBObject filteredRecord = targetRecord;
+  private BaseOBObject unfilteredRecord = targetRecord;
   private boolean editable = true;
   private boolean windowAccess = true;
   private int flushes;
@@ -149,9 +149,9 @@ public class AttributeRecordValuesTest {
     when(spec.getName()).thenReturn("sales-order");
     when(spec.getADWindow()).thenReturn(window);
     when(table.getId()).thenReturn("259");
-    when(record.getId()).thenReturn(RECORD_ID);
-    when(record.get("client")).thenReturn(recordClient);
-    when(record.get("organization")).thenReturn(recordOrg);
+    when(targetRecord.getId()).thenReturn(RECORD_ID);
+    when(targetRecord.get("client")).thenReturn(recordClient);
+    when(targetRecord.get("organization")).thenReturn(recordOrg);
 
     when(windowQuery.list()).thenAnswer(i -> windowDefinitions);
     when(gridQuery.list()).thenAnswer(i -> gridDefinitions);
@@ -491,7 +491,7 @@ public class AttributeRecordValuesTest {
 
     row(AttributeRecordValues.read(params("sales-order", RECORD_ID)));
 
-    resolver.verify(() -> AttributeTargetResolver.isEditable(record, CustomFieldLock.PROCESSED));
+    resolver.verify(() -> AttributeTargetResolver.isEditable(targetRecord, CustomFieldLock.PROCESSED));
   }
 
   @Test

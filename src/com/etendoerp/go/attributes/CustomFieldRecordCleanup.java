@@ -136,12 +136,12 @@ public class CustomFieldRecordCleanup extends EntityPersistenceEventObserver {
     if (!isValidEvent(event)) {
       return;
     }
-    BaseOBObject record = (BaseOBObject) event.getTargetInstance();
-    if (!(record instanceof ClientEnabled)) {
+    BaseOBObject deleted = (BaseOBObject) event.getTargetInstance();
+    if (!(deleted instanceof ClientEnabled)) {
       return; // values are scoped by client: a table without one cannot carry them
     }
-    deleteValues(record.getId().toString(), ((ClientEnabled) record).getClient().getId(),
-        record.getEntity().getTableId());
+    deleteValues(deleted.getId().toString(), ((ClientEnabled) deleted).getClient().getId(),
+        deleted.getEntity().getTableId());
   }
 
   /**

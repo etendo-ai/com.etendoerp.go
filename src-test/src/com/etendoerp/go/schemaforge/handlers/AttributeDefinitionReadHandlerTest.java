@@ -287,12 +287,12 @@ public class AttributeDefinitionReadHandlerTest {
 
   private static final NeoResponse RECORD = NeoResponse.ok(new JSONObject());
 
-  private static Map<String, String> recordRead(String spec, String record) {
+  private static Map<String, String> recordRead(String spec, String recordId) {
     Map<String, String> params = new HashMap<>();
     if (spec != null) {
       params.put("attrSpec", spec);
     }
-    params.put("attrRecord", record);
+    params.put("attrRecord", recordId);
     return params;
   }
 

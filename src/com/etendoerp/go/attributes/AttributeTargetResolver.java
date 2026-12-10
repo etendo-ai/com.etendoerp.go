@@ -56,24 +56,24 @@ public final class AttributeTargetResolver {
    * A column the rule requires and the table lacks fails closed (not editable): the declaration is wrong, and a
    * write must not slip through it.
    *
-   * @param record the target record
+   * @param target the target record
    * @param lock   the lock rule of the record's window
    * @return {@code true} when the record's custom fields can be written
    */
-  public static boolean isEditable(BaseOBObject record, CustomFieldLock lock) {
+  public static boolean isEditable(BaseOBObject target, CustomFieldLock lock) {
     if (lock == CustomFieldLock.NONE) {
       return true;
     }
-    Entity entity = record.getEntity();
+    Entity entity = target.getEntity();
     Property processed = columnProperty(entity, PROCESSED_COLUMN);
     if (lock == CustomFieldLock.DOCUMENT) {
       Property status = columnProperty(entity, DOCUMENT_STATUS_COLUMN);
-      if (status == null || !EDITABLE_DOCUMENT_STATUS.equals(record.get(status.getName()))) {
+      if (status == null || !EDITABLE_DOCUMENT_STATUS.equals(target.get(status.getName()))) {
         return false;
       }
-      return processed == null || !isYes(record.get(processed.getName()));
+      return processed == null || !isYes(target.get(processed.getName()));
     }
-    return processed != null && !isYes(record.get(processed.getName()));
+    return processed != null && !isYes(target.get(processed.getName()));
   }
 
   /** Whether a Yes/No value is yes, whether the DAL maps it as a boolean or as the {@code Y} text. */

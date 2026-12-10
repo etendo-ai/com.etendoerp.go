@@ -145,19 +145,19 @@ public class CustomFieldRecordCleanupTest {
   }
 
   private BaseOBObject recordOf(Entity entity) {
-    BaseOBObject record = mock(BaseOBObject.class, withSettings().extraInterfaces(ClientEnabled.class));
+    BaseOBObject target = mock(BaseOBObject.class, withSettings().extraInterfaces(ClientEnabled.class));
     Client client = mock(Client.class);
     when(client.getId()).thenReturn(CLIENT_ID);
-    when(((ClientEnabled) record).getClient()).thenReturn(client);
-    when(record.getId()).thenReturn(RECORD_ID);
-    when(record.getEntity()).thenReturn(entity);
+    when(((ClientEnabled) target).getClient()).thenReturn(client);
+    when(target.getId()).thenReturn(RECORD_ID);
+    when(target.getEntity()).thenReturn(entity);
     when(entity.getTableId()).thenReturn(TABLE_ID);
-    return record;
+    return target;
   }
 
-  private EntityDeleteEvent deleteOf(BaseOBObject record) {
+  private EntityDeleteEvent deleteOf(BaseOBObject target) {
     EntityDeleteEvent event = mock(EntityDeleteEvent.class);
-    when(event.getTargetInstance()).thenReturn(record);
+    when(event.getTargetInstance()).thenReturn(target);
     return event;
   }
 

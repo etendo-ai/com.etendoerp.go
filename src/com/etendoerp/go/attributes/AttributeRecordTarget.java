@@ -48,13 +48,13 @@ final class AttributeRecordTarget {
 
   private final SFSpec spec;
   private final Table table;
-  private final BaseOBObject record;
+  private final BaseOBObject targetRecord;
   private final NeoResponse refusal;
 
-  private AttributeRecordTarget(SFSpec spec, Table table, BaseOBObject record, NeoResponse refusal) {
+  private AttributeRecordTarget(SFSpec spec, Table table, BaseOBObject targetRecord, NeoResponse refusal) {
     this.spec = spec;
     this.table = table;
-    this.record = record;
+    this.targetRecord = targetRecord;
     this.refusal = refusal;
   }
 
@@ -94,10 +94,10 @@ final class AttributeRecordTarget {
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
     List<String> orgs = AttributeTargetResolver.readableOrganizations();
     OBDal.getInstance().flush();
-    BaseOBObject record = AttributeTargetResolver.findTargetRecord(table, recordId, clientId, orgs,
+    BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(table, recordId, clientId, orgs,
         CustomFieldTargets.windowFilter(spec));
-    if (record != null) {
-      return new AttributeRecordTarget(spec, table, record, null);
+    if (targetRecord != null) {
+      return new AttributeRecordTarget(spec, table, targetRecord, null);
     }
     if (StringUtils.isNotBlank(CustomFieldTargets.windowFilter(spec))
         && AttributeTargetResolver.findTargetRecord(table, recordId, clientId, orgs, null) != null) {
@@ -136,8 +136,8 @@ final class AttributeRecordTarget {
   }
 
   /** @return the record */
-  BaseOBObject record() {
-    return record;
+  BaseOBObject targetRecord() {
+    return targetRecord;
   }
 
   /**
@@ -145,6 +145,6 @@ final class AttributeRecordTarget {
    *     ({@link AttributeTargetResolver#isEditable})
    */
   boolean editable() {
-    return AttributeTargetResolver.isEditable(record, CustomFieldTargets.lock(spec.getName()));
+    return AttributeTargetResolver.isEditable(targetRecord, CustomFieldTargets.lock(spec.getName()));
   }
 }

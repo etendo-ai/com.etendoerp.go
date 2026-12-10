@@ -41,6 +41,7 @@ import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.schemaforge.MessageKeyedException;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
+import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
 
 /**
  * Enforces the value-side rules on the generic record-value entity: the definition's AD table resolves to a
@@ -90,13 +91,13 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       return; // another tenant's row: only the guard's neutral "Record not found" may answer
     }
     BaseOBObject value = (BaseOBObject) event.getTargetInstance();
-    ETGOAttrDef def = (ETGOAttrDef) value.get("attributeDefinition");
+    ETGOAttrDef def = (ETGOAttrDef) value.get(ETGOAttrRecordValue.PROPERTY_ATTRIBUTEDEFINITION);
     if (def == null || def.getTable() == null) {
       return;
     }
     BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(),
-        (String) value.get("recordId"), def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
-        null);
+        (String) value.get(ETGOAttrRecordValue.PROPERTY_RECORDID), def.getClient().getId(),
+        AttributeTargetResolver.readableOrganizations(), null);
     CustomFieldLock lock = lockOf(def);
     if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord, lock)) {
       throw MessageKeyedException.withArgs(lock.messageKey());
@@ -111,11 +112,12 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       return; // another tenant's row: only the guard's neutral "Record not found" may answer, never a rule below
     }
     Entity entity = event.getTargetInstance().getEntity();
-    ETGOAttrDef def = (ETGOAttrDef) event.getCurrentState(entity.getProperty("attributeDefinition"));
+    ETGOAttrDef def = (ETGOAttrDef) event
+        .getCurrentState(entity.getProperty(ETGOAttrRecordValue.PROPERTY_ATTRIBUTEDEFINITION));
     if (def == null || def.getTable() == null || def.getSpec() == null) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_REQUIRED);
     }
-    String recordId = (String) event.getCurrentState(entity.getProperty("recordId"));
+    String recordId = (String) event.getCurrentState(entity.getProperty(ETGOAttrRecordValue.PROPERTY_RECORDID));
     BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(), recordId,
         def.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         CustomFieldTargets.windowFilter(def.getSpec()));
@@ -140,9 +142,9 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       throw MessageKeyedException.withArgs(lock.messageKey());
     }
     if (update) {
-      rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));
+      rejectIfChanged((EntityUpdateEvent) event, entity.getProperty(ETGOAttrRecordValue.PROPERTY_RECORDID));
       rejectIfChanged((EntityUpdateEvent) event,
-          entity.getProperty("attributeDefinition"));
+          entity.getProperty(ETGOAttrRecordValue.PROPERTY_ATTRIBUTEDEFINITION));
     }
     if (!def.isActive()) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_INACTIVE);

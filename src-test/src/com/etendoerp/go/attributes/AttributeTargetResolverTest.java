@@ -41,11 +41,11 @@ public class AttributeTargetResolverTest {
 
   private final List<Property> properties = new ArrayList<>();
   private final Entity entity = mock(Entity.class);
-  private final BaseOBObject record = mock(BaseOBObject.class);
+  private final BaseOBObject target = mock(BaseOBObject.class);
 
   public AttributeTargetResolverTest() {
     when(entity.getProperties()).thenReturn(properties);
-    when(record.getEntity()).thenReturn(entity);
+    when(target.getEntity()).thenReturn(entity);
   }
 
   private void column(String column, String name, Object value) {
@@ -53,7 +53,7 @@ public class AttributeTargetResolverTest {
     when(property.getColumnName()).thenReturn(column);
     when(property.getName()).thenReturn(name);
     properties.add(property);
-    when(record.get(name)).thenReturn(value);
+    when(target.get(name)).thenReturn(value);
   }
 
   private static final CustomFieldLock DOCUMENT = CustomFieldLock.DOCUMENT;
@@ -67,14 +67,14 @@ public class AttributeTargetResolverTest {
     column("DocStatus", "documentStatus", "CO");
     column("Processed", "processed", "Y");
 
-    assertTrue("a processed asset keeps taking custom fields", AttributeTargetResolver.isEditable(record, NONE));
+    assertTrue("a processed asset keeps taking custom fields", AttributeTargetResolver.isEditable(target, NONE));
   }
 
   @Test
   public void noneIsEditableOnATableWithNeitherColumn() {
     column("Name", "name", "anything");
 
-    assertTrue(AttributeTargetResolver.isEditable(record, NONE));
+    assertTrue(AttributeTargetResolver.isEditable(target, NONE));
   }
 
   // --- DOCUMENT ------------------------------------------------------------------------------------
@@ -82,11 +82,11 @@ public class AttributeTargetResolverTest {
   @Test
   public void documentWithDocStatusOnlyIsEditableInDraftOnly() {
     column("DocStatus", "documentStatus", "DR");
-    assertTrue(AttributeTargetResolver.isEditable(record, DOCUMENT));
+    assertTrue(AttributeTargetResolver.isEditable(target, DOCUMENT));
 
     for (String status : new String[] { "CO", "VO", "CL", "IP", "UE", "" }) {
-      when(record.get("documentStatus")).thenReturn(status);
-      assertFalse(status, AttributeTargetResolver.isEditable(record, DOCUMENT));
+      when(target.get("documentStatus")).thenReturn(status);
+      assertFalse(status, AttributeTargetResolver.isEditable(target, DOCUMENT));
     }
   }
 
@@ -94,33 +94,33 @@ public class AttributeTargetResolverTest {
   public void documentWithANullDocStatusIsNotDraft() {
     column("DocStatus", "documentStatus", null);
 
-    assertFalse(AttributeTargetResolver.isEditable(record, DOCUMENT));
+    assertFalse(AttributeTargetResolver.isEditable(target, DOCUMENT));
   }
 
   @Test
   public void documentNeedsBothDraftAndNotProcessedWhenTheTableHasBoth() {
     column("DocStatus", "documentStatus", "DR");
     column("Processed", "processed", Boolean.FALSE);
-    assertTrue(AttributeTargetResolver.isEditable(record, DOCUMENT));
+    assertTrue(AttributeTargetResolver.isEditable(target, DOCUMENT));
 
-    when(record.get("processed")).thenReturn(Boolean.TRUE);
-    assertFalse("draft but processed", AttributeTargetResolver.isEditable(record, DOCUMENT));
+    when(target.get("processed")).thenReturn(Boolean.TRUE);
+    assertFalse("draft but processed", AttributeTargetResolver.isEditable(target, DOCUMENT));
 
-    when(record.get("documentStatus")).thenReturn("CO");
-    assertFalse("completed and processed", AttributeTargetResolver.isEditable(record, DOCUMENT));
+    when(target.get("documentStatus")).thenReturn("CO");
+    assertFalse("completed and processed", AttributeTargetResolver.isEditable(target, DOCUMENT));
 
-    when(record.get("processed")).thenReturn(Boolean.FALSE);
-    assertFalse("completed but not processed", AttributeTargetResolver.isEditable(record, DOCUMENT));
+    when(target.get("processed")).thenReturn(Boolean.FALSE);
+    assertFalse("completed but not processed", AttributeTargetResolver.isEditable(target, DOCUMENT));
   }
 
   @Test
   public void documentOnATableWithoutDocStatusFailsClosed() {
     column("Processed", "processed", Boolean.FALSE);
-    assertFalse("a wrong declaration must not let a write through", AttributeTargetResolver.isEditable(record, DOCUMENT));
+    assertFalse("a wrong declaration must not let a write through", AttributeTargetResolver.isEditable(target, DOCUMENT));
 
     properties.clear();
     column("Name", "name", "anything");
-    assertFalse(AttributeTargetResolver.isEditable(record, DOCUMENT));
+    assertFalse(AttributeTargetResolver.isEditable(target, DOCUMENT));
   }
 
   // --- PROCESSED -----------------------------------------------------------------------------------
@@ -128,10 +128,10 @@ public class AttributeTargetResolverTest {
   @Test
   public void processedIsEditableWhileNotProcessed() {
     column("Processed", "processed", Boolean.FALSE);
-    assertTrue(AttributeTargetResolver.isEditable(record, PROCESSED));
+    assertTrue(AttributeTargetResolver.isEditable(target, PROCESSED));
 
-    when(record.get("processed")).thenReturn(Boolean.TRUE);
-    assertFalse(AttributeTargetResolver.isEditable(record, PROCESSED));
+    when(target.get("processed")).thenReturn(Boolean.TRUE);
+    assertFalse(AttributeTargetResolver.isEditable(target, PROCESSED));
   }
 
   @Test
@@ -140,14 +140,14 @@ public class AttributeTargetResolverTest {
     column("Processed", "processed", Boolean.FALSE);
 
     assertTrue("completed but not processed is editable under PROCESSED",
-        AttributeTargetResolver.isEditable(record, PROCESSED));
+        AttributeTargetResolver.isEditable(target, PROCESSED));
   }
 
   @Test
   public void processedOnATableWithoutTheColumnFailsClosed() {
     column("DocStatus", "documentStatus", "DR");
 
-    assertFalse(AttributeTargetResolver.isEditable(record, PROCESSED));
+    assertFalse(AttributeTargetResolver.isEditable(target, PROCESSED));
   }
 
   // --- how Processed is read -----------------------------------------------------------------------
@@ -155,13 +155,13 @@ public class AttributeTargetResolverTest {
   @Test
   public void processedIsReadWhetherTheDalMapsItAsABooleanOrAsYText() {
     column("Processed", "processed", "Y");
-    assertFalse(AttributeTargetResolver.isEditable(record, PROCESSED));
+    assertFalse(AttributeTargetResolver.isEditable(target, PROCESSED));
 
-    when(record.get("processed")).thenReturn("N");
-    assertTrue(AttributeTargetResolver.isEditable(record, PROCESSED));
+    when(target.get("processed")).thenReturn("N");
+    assertTrue(AttributeTargetResolver.isEditable(target, PROCESSED));
 
-    when(record.get("processed")).thenReturn(null);
-    assertTrue("an unset flag is not processed", AttributeTargetResolver.isEditable(record, PROCESSED));
+    when(target.get("processed")).thenReturn(null);
+    assertTrue("an unset flag is not processed", AttributeTargetResolver.isEditable(target, PROCESSED));
   }
 
   @Test
@@ -169,7 +169,7 @@ public class AttributeTargetResolverTest {
     column("docstatus", "documentStatus", "CO");
     column("PROCESSED", "processed", Boolean.FALSE);
 
-    assertFalse(AttributeTargetResolver.isEditable(record, DOCUMENT));
-    assertTrue(AttributeTargetResolver.isEditable(record, PROCESSED));
+    assertFalse(AttributeTargetResolver.isEditable(target, DOCUMENT));
+    assertTrue(AttributeTargetResolver.isEditable(target, PROCESSED));
   }
 }

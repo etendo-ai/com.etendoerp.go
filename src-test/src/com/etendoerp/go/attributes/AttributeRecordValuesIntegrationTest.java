@@ -248,15 +248,15 @@ public class AttributeRecordValuesIntegrationTest extends WeldBaseTest {
 
   // ---- helpers ----
 
-  private static java.util.Map<String, String> read(String spec, String record) {
+  private static java.util.Map<String, String> read(String spec, String recordId) {
     java.util.Map<String, String> params = new java.util.HashMap<>();
     params.put("attrSpec", spec);
-    params.put("attrRecord", record);
+    params.put("attrRecord", recordId);
     return params;
   }
 
-  private static JSONObject write(String spec, String record, JSONObject values) throws Exception {
-    return new JSONObject().put("attrSpec", spec).put("recordId", record).put("values", values);
+  private static JSONObject write(String spec, String recordId, JSONObject values) throws Exception {
+    return new JSONObject().put("attrSpec", spec).put("recordId", recordId).put("values", values);
   }
 
   private static JSONObject row(NeoResponse response) throws Exception {

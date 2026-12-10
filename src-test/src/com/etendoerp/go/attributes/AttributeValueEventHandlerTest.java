@@ -330,12 +330,12 @@ public class AttributeValueEventHandlerTest {
    * Stubs set after {@link #updateOf}: the real lock table and every real resolver method (the column lookup and the
    * Yes/No reading included) on the given record. Only the record lookup, which needs the DAL, stays faked.
    */
-  private void useRealLockRule(BaseOBObject record) {
+  private void useRealLockRule(BaseOBObject target) {
     resolver.close();
     resolver = mockStatic(AttributeTargetResolver.class, CALLS_REAL_METHODS); // closed by release()
     resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
-        .thenReturn(record);
+        .thenReturn(target);
     targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
   }
 
@@ -346,17 +346,17 @@ public class AttributeValueEventHandlerTest {
     when(column.getName()).thenReturn("processed");
     Entity recordEntity = mock(Entity.class);
     when(recordEntity.getProperties()).thenReturn(List.of(column));
-    BaseOBObject record = mock(BaseOBObject.class);
-    when(record.getEntity()).thenReturn(recordEntity);
-    when(record.get("processed")).thenReturn(flag);
+    BaseOBObject target = mock(BaseOBObject.class);
+    when(target.getEntity()).thenReturn(recordEntity);
+    when(target.get("processed")).thenReturn(flag);
     Client owner = client(OWN_CLIENT);
-    when(record.get("client")).thenReturn(owner);
-    return record;
+    when(target.get("client")).thenReturn(owner);
+    return target;
   }
 
   // --- deleting a value ----------------------------------------------------------------------------
 
-  private EntityDeleteEvent deleteOf(EntityUpdateEvent stubbed) {
+  private EntityDeleteEvent deleteOf() {
     when(value.get("attributeDefinition")).thenReturn(definition);
     when(value.get("recordId")).thenReturn("RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");
     EntityDeleteEvent event = mock(EntityDeleteEvent.class);
@@ -366,7 +366,8 @@ public class AttributeValueEventHandlerTest {
 
   @Test
   public void aValueOfARecordOutOfDraftCannotBeDeleted() {
-    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     recordIsEditable(false);
 
     assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
@@ -378,7 +379,8 @@ public class AttributeValueEventHandlerTest {
    */
   @Test
   public void aSingleValueOfACompletedDocumentCannotBeDeleted() {
-    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     definitionOfWindow("sales-order");
     documentRuleAnswers(false);
 
@@ -409,7 +411,8 @@ public class AttributeValueEventHandlerTest {
 
   @Test
   public void aValueOfADraftRecordCanBeDeleted() {
-    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     recordIsEditable(true);
 
     handler.onDelete(event);
@@ -417,7 +420,8 @@ public class AttributeValueEventHandlerTest {
 
   @Test
   public void aValueWhoseRecordIsGoneOrUnreadableIsLeftToTheDefaultHandling() {
-    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
         .thenReturn(null);
     recordIsEditable(false);
@@ -427,7 +431,8 @@ public class AttributeValueEventHandlerTest {
 
   @Test
   public void theDeleteLookupIsNotRestrictedToTheWindow() {
-    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     recordIsEditable(true);
 
     handler.onDelete(event);
@@ -438,7 +443,8 @@ public class AttributeValueEventHandlerTest {
 
   @Test
   public void aValueWithoutADefinitionTableIsLeftAlone() {
-    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     when(definition.getTable()).thenReturn(null);
 
     handler.onDelete(event);
@@ -448,7 +454,8 @@ public class AttributeValueEventHandlerTest {
 
   @Test
   public void anotherTenantsValueDeleteIsLeftToTheGuardWhichAnswersNotFound() {
-    EntityDeleteEvent event = deleteOf(updateOf(OTHER_CLIENT, OTHER_ORG));
+    updateOf(OTHER_CLIENT, OTHER_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
     recordIsEditable(false);
 
     handler.onDelete(event); // a draft refusal would confirm that the row exists

@@ -86,6 +86,7 @@ public final class AttributeRecordValues {
   static final String CODE_UNKNOWN_FIELD = "custom_field_unknown";
 
   private static final String VALUE_ENTITY = "ETGO_Attr_Record_Value";
+  private static final String CLIENT = "client";
   private static final String KEY_FIELD = "field";
   private static final String KEY_ERROR = "error";
 
@@ -217,7 +218,7 @@ public final class AttributeRecordValues {
             + " and d.client.id = :client and d.organization.id in (:orgs)",
         ETGOAttrDef.class);
     query.setParameter("spec", target.spec().getId());
-    query.setParameter("client", obContext.getCurrentClient().getId());
+    query.setParameter(CLIENT, obContext.getCurrentClient().getId());
     query.setParameterList("orgs", Arrays.asList(obContext.getReadableOrganizations()));
     Map<String, ETGOAttrDef> result = new HashMap<>();
     for (ETGOAttrDef definition : query.list()) {
@@ -234,7 +235,7 @@ public final class AttributeRecordValues {
    * @return the refusal of the first value the event handler refused, or {@code null} when every value was written
    */
   private static NeoResponse apply(AttributeRecordTarget target, Map<ETGOAttrDef, Object> parsed) {
-    String recordId = target.record().getId().toString();
+    String recordId = target.targetRecord().getId().toString();
     Map<String, ETGOAttrRecordValue> existing = parsed.isEmpty() ? Map.of()
         : existingValues(recordId, parsed.keySet().stream().map(ETGOAttrDef::getId).collect(Collectors.toList()));
     for (Map.Entry<ETGOAttrDef, Object> entry : parsed.entrySet()) {
@@ -274,7 +275,7 @@ public final class AttributeRecordValues {
         ETGOAttrRecordValue.class);
     query.setParameter("record", recordId);
     query.setParameterList("definitions", definitionIds);
-    query.setParameter("client", OBContext.getOBContext().getCurrentClient().getId());
+    query.setParameter(CLIENT, OBContext.getOBContext().getCurrentClient().getId());
     Map<String, ETGOAttrRecordValue> result = new HashMap<>();
     for (ETGOAttrRecordValue value : query.list()) {
       result.put(value.getAttributeDefinition().getId(), value);
@@ -288,8 +289,8 @@ public final class AttributeRecordValues {
    */
   private static ETGOAttrRecordValue newValue(AttributeRecordTarget target, ETGOAttrDef definition, String recordId) {
     ETGOAttrRecordValue value = OBProvider.getInstance().get(ETGOAttrRecordValue.class);
-    value.setClient((Client) target.record().get("client"));
-    value.setOrganization((Organization) target.record().get("organization"));
+    value.setClient((Client) target.targetRecord().get(CLIENT));
+    value.setOrganization((Organization) target.targetRecord().get("organization"));
     value.setAttributeDefinition(definition);
     value.setRecordId(recordId);
     return value;
@@ -317,7 +318,7 @@ public final class AttributeRecordValues {
       AttributeGridPayload.attachEnumOptions(definitionsJson,
           AttributeGridPayload.enumOptions(definitionIds, clients, orgs));
 
-      String recordId = target.record().getId().toString();
+      String recordId = target.targetRecord().getId().toString();
       JSONObject row = new JSONObject();
       row.put("id", recordId);
       row.put("spec", target.spec().getName());
