@@ -77,6 +77,19 @@ The five `Triage*` columns are written only by the external triage bot, through 
 `Tool_Name` holds the `neo_*` tool names on rows written before the ETP-5602 deploy and the
 `etendo_*` names after it; a query over both periods must match both prefixes.
 
+**`Verb` of the report and upload tools (ETP-6568).** The nine `generate_<report>` tools and the five upload
+tools became `etendo_report`, `etendo_request_upload` and `etendo_get_upload`. The old names still run, so a
+period holds both. A dashboard that stays comparable across the change reads:
+
+| What | Before | After |
+|---|---|---|
+| Reports | `Verb = report` (`Tool_Name` `generate_*`) | `Verb = report` (`Tool_Name = etendo_report`): the same bucket, no change to the query |
+| Upload requests | `attachment_upload` + `document_extraction_upload` + the three image tools, which had no verb of their own and fell in `process` | `upload` (`Tool_Name = etendo_request_upload`; it is not split by purpose, because the verb is derived from the tool name alone). Sum `upload` + `attachment_upload` + `document_extraction_upload` for the whole period; the image calls before the change sit under `process` with `Tool_Name` `etendo_request_image_upload` / `etendo_upload_image` / `etendo_get_image_upload` |
+| Image ticket lookups | `Tool_Name = etendo_get_image_upload` (verb `process`) | `upload_status` (`Tool_Name = etendo_get_upload`) |
+
+A call that still uses an old name keeps the verb it always had, which is also how to see how much traffic
+has not moved to the new tools yet.
+
 Indexes: `etgo_mcp_usage_cli_created (ad_client_id, created)`, `etgo_mcp_usage_session
 (session_key)` and `etgo_mcp_usage_conversation (conversation_key)`.
 

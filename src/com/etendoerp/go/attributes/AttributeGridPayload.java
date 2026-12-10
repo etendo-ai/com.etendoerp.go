@@ -132,8 +132,15 @@ public final class AttributeGridPayload {
     }
   }
 
-  /** The active definitions of the request's window (spec), never of another window on the same table. */
-  private static List<ETGOAttrDef> definitions(SFSpec targetSpec, List<String> clients, List<String> orgs) {
+  /**
+   * The active definitions of the request's window (spec), never of another window on the same table.
+   *
+   * @param targetSpec the window
+   * @param clients    the readable clients of the session
+   * @param orgs       the readable organizations of the session
+   * @return the active definitions of a supported type, in display order
+   */
+  static List<ETGOAttrDef> definitions(SFSpec targetSpec, List<String> clients, List<String> orgs) {
     if (targetSpec == null || clients.isEmpty() || orgs.isEmpty()) {
       return List.of();
     }
@@ -151,7 +158,15 @@ public final class AttributeGridPayload {
         .collect(Collectors.toList());
   }
 
-  private static JSONArray definitions(List<ETGOAttrDef> definitions) throws JSONException {
+  /**
+   * The JSON of definitions: {@code id}, {@code value} (the code), {@code name}, {@code dataType}, {@code mandatory}
+   * and {@code sequenceNumber}.
+   *
+   * @param definitions the definitions, in display order
+   * @return one JSON object per definition
+   * @throws JSONException when a row cannot be built
+   */
+  static JSONArray definitions(List<ETGOAttrDef> definitions) throws JSONException {
     JSONArray result = new JSONArray();
     for (ETGOAttrDef definition : definitions) {
       JSONObject json = new JSONObject();
@@ -166,7 +181,16 @@ public final class AttributeGridPayload {
     return result;
   }
 
-  private static Map<String, JSONArray> enumOptions(List<String> definitionIds, List<String> clients, List<String> orgs)
+  /**
+   * The active, readable options of the given list definitions.
+   *
+   * @param definitionIds the definitions whose options are read
+   * @param clients       the readable clients of the session
+   * @param orgs          the readable organizations of the session
+   * @return the options ({@code value}, {@code label}) by definition id
+   * @throws JSONException when an option cannot be built
+   */
+  static Map<String, JSONArray> enumOptions(List<String> definitionIds, List<String> clients, List<String> orgs)
       throws JSONException {
     Map<String, JSONArray> result = new HashMap<>();
     if (definitionIds.isEmpty() || clients.isEmpty() || orgs.isEmpty()) {
@@ -192,7 +216,14 @@ public final class AttributeGridPayload {
     return result;
   }
 
-  private static void attachEnumOptions(JSONArray definitions, Map<String, JSONArray> options) throws JSONException {
+  /**
+   * Adds {@code options} to every list definition of {@code definitions}, empty when it has none.
+   *
+   * @param definitions the definitions JSON of {@link #definitions(List)}
+   * @param options     the options by definition id of {@link #enumOptions}
+   * @throws JSONException when a definition cannot be changed
+   */
+  static void attachEnumOptions(JSONArray definitions, Map<String, JSONArray> options) throws JSONException {
     for (int i = 0; i < definitions.length(); i++) {
       JSONObject definition = definitions.optJSONObject(i);
       if (definition != null && ConfigurableAttributeRules.TYPE_ENUM.equals(definition.optString("dataType"))) {
@@ -241,8 +272,14 @@ public final class AttributeGridPayload {
     return ((BaseOBObject) value.get("client")).getId().equals(attributeDefinition.getClient().getId());
   }
 
-  /** Adds the value row to the page row's {@code _attributes} object, keyed by its definition id. */
-  private static void putAttributeValue(JSONObject row, BaseOBObject value) throws JSONException {
+  /**
+   * Adds the value row to the page row's {@code _attributes} object, keyed by its definition id.
+   *
+   * @param row   the record row ({@code id} plus anything else)
+   * @param value the stored value row
+   * @throws JSONException when the entry cannot be built
+   */
+  static void putAttributeValue(JSONObject row, BaseOBObject value) throws JSONException {
     ETGOAttrDef attributeDefinition = (ETGOAttrDef) value.get("attributeDefinition");
     JSONObject attributes = row.optJSONObject("_attributes");
     if (attributes == null) {

@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.mcp;
 
+import java.util.Map;
 import java.util.Set;
 
 final class McpConstants {
@@ -96,6 +97,37 @@ final class McpConstants {
       "etendo_request_document_extraction_upload";
   /** Tool name of the data extraction of a staged supplier-invoice document, read-only (ETP-5715). */
   static final String TOOL_NEO_EXTRACT_INVOICE_DOCUMENT = "etendo_extract_invoice_document";
+  /**
+   * Tool name of the single report tool (ETP-6568). It replaces one {@code generate_<report>} tool
+   * per report spec; the report is chosen by the {@code spec} argument.
+   */
+  static final String TOOL_NEO_REPORT = "etendo_report";
+  /** Tool name of the single upload-request tool, {@code purpose} chooses the flow (ETP-6568). */
+  static final String TOOL_NEO_REQUEST_UPLOAD = "etendo_request_upload";
+  /** Tool name of the status lookup of an image upload ticket (ETP-6568). */
+  static final String TOOL_NEO_GET_UPLOAD = "etendo_get_upload";
+  /** Argument of {@link #TOOL_NEO_REQUEST_UPLOAD} that chooses the upload flow (ETP-6568). */
+  static final String PARAM_PURPOSE = "purpose";
+  /** {@code purpose} value: an image for an image-typed field (ETP-6568). */
+  static final String PURPOSE_IMAGE = "image";
+  /** {@code purpose} value: a file attached to a document (ETP-6568). */
+  static final String PURPOSE_ATTACHMENT = "attachment";
+  /** {@code purpose} value: a supplier document staged to be read into an invoice (ETP-6568). */
+  static final String PURPOSE_INVOICE_EXTRACTION = "invoice_extraction";
+  /**
+   * The tools {@link #TOOL_NEO_REPORT}, {@link #TOOL_NEO_REQUEST_UPLOAD} and
+   * {@link #TOOL_NEO_GET_UPLOAD} replaced in ETP-6568, keyed by their old name. They are no longer
+   * published in {@code tools/list} but still run, and their answer carries a
+   * {@code supersededBy} note ({@link McpSupersededTools}). {@code generate_*} is matched by prefix,
+   * not listed here. Unlike the {@code neo_*} names of ETP-5602 they are not refused, because
+   * prompts and test suites outside this module still call them.
+   */
+  static final Map<String, String> SUPERSEDED_TOOLS = Map.of(
+      TOOL_NEO_REQUEST_IMAGE_UPLOAD, TOOL_NEO_REQUEST_UPLOAD,
+      TOOL_NEO_UPLOAD_IMAGE, TOOL_NEO_REQUEST_UPLOAD,
+      TOOL_NEO_GET_IMAGE_UPLOAD, TOOL_NEO_GET_UPLOAD,
+      TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD, TOOL_NEO_REQUEST_UPLOAD,
+      TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD, TOOL_NEO_REQUEST_UPLOAD);
   /** Error code: the extraction service could not be used (503, ETP-5715). */
   static final String ERROR_OCR_UNAVAILABLE = "ocr_unavailable";
   /** Error code: the staged document exists but its file has not been uploaded yet (409, ETP-5715). */

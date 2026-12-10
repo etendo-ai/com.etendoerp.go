@@ -145,7 +145,7 @@ class McpBatchStepsTest {
   @DisplayName("every verb is accepted as a step and routed with its own arguments")
   void everyVerbIsRouted() throws Exception {
     List<String> tools = List.of("etendo_list", "etendo_get", "etendo_create", "etendo_update",
-        "etendo_selectors", "etendo_defaults", "etendo_get_document_pdf",
+        "etendo_selectors", "etendo_defaults", "etendo_get_document_pdf", "etendo_report",
         "generate_sales_order_report");
     JSONObject[] all = new JSONObject[tools.size()];
     for (int i = 0; i < tools.size(); i++) {

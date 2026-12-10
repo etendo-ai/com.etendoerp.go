@@ -97,8 +97,8 @@ final class McpRoutineSteps {
       McpConstants.TOOL_NEO_ACTION);
 
   /**
-   * The tools a step of {@code etendo_batch} may call: every verb (ETP-6567). A report is any
-   * {@code generate_<spec>} tool. Part C (ETP-6568) adds {@code etendo_report}: allow it here.
+   * The tools a step of {@code etendo_batch} may call: every verb (ETP-6567). A report is
+   * {@code etendo_report} (ETP-6568) or a legacy {@code generate_<spec>} name, still accepted.
    * Nesting is never allowed: {@code etendo_batch}, {@code etendo_routine} and
    * {@code etendo_action_batch} are not steps.
    */
@@ -112,7 +112,8 @@ final class McpRoutineSteps {
       McpConstants.TOOL_NEO_DELETE,
       McpConstants.TOOL_NEO_ACTION,
       McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL,
-      McpConstants.TOOL_NEO_GET_DOCUMENT_PDF);
+      McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
+      McpConstants.TOOL_NEO_REPORT);
 
   /**
    * What a use of the engine allows: which tools and keys a step may have, who owns the refusals,
@@ -378,8 +379,8 @@ final class McpRoutineSteps {
   /** The refusal text of a step whose tool the profile cannot run. */
   private static String toolRefusal(Profile profile, String id, String tool) {
     String who = "etendo_batch";
-    String allowed = BATCH_STEP_TOOLS + " or a report tool (" + McpConstants.GENERATE_PREFIX
-        + "<spec>)";
+    String allowed = BATCH_STEP_TOOLS + " or a legacy report tool ("
+        + McpConstants.GENERATE_PREFIX + "<spec>)";
     if (profile == ROUTINE) {
       who = "a routine";
       allowed = STEP_TOOLS.toString();

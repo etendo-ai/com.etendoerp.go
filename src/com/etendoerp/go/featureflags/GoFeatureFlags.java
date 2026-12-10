@@ -680,7 +680,9 @@ public final class GoFeatureFlags {
    * {@code sortDirection}), answers the {@code view} block only (groups per transaction side,
    * KPIs, Etendo document-type names; no classic {@code purchase} / {@code sales} sections) and
    * declares those parameters to the MCP ({@code generate_tax_report}), dropping {@code taxId},
-   * {@code showDetails}, {@code groupByBp} and {@code bpNameType}; off, the answer and the declared
+   * {@code showDetails}, {@code groupByBp}, {@code bpNameType}, {@code taxType} (always the
+   * deductible taxes) and {@code currencyId} (always the organization's currency), with
+   * {@code transactionType} defaulting to {@code S}; off, the answer and the declared
    * parameters are exactly the pre-ETP-6618 ones. Independent of {@code dynamic-reports} and
    * {@code dynamic-balance-reports}: neither turns the Tax Report dynamic, and this one turns no
    * Finance report dynamic.

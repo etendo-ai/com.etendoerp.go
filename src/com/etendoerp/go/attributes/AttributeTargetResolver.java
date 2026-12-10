@@ -20,6 +20,7 @@ import org.hibernate.query.Query;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -27,7 +28,74 @@ import org.openbravo.model.ad.datamodel.Table;
 
 /** Resolves configurable-attribute targets from trusted AD metadata and enforces tenant visibility. */
 public final class AttributeTargetResolver {
+
+  /** The column a document table keeps its lifecycle status in ({@link CustomFieldLock#DOCUMENT}). */
+  static final String DOCUMENT_STATUS_COLUMN = "DocStatus";
+
+  /**
+   * The only document status in which a document's custom fields can be written: draft. Mirrors
+   * {@code isEditableStatus} of the SPA ({@code tools/app-shell/src/lib/docStatus.js}), the single home of "editable
+   * only in draft" there.
+   */
+  static final String EDITABLE_DOCUMENT_STATUS = "DR";
+
+  /** The column a table marks a processed record with ({@link CustomFieldLock#DOCUMENT} and {@code PROCESSED}). */
+  static final String PROCESSED_COLUMN = "Processed";
+
   private AttributeTargetResolver() { }
+
+  /**
+   * Whether the custom fields of a record can be written now, by the lock rule its window declares
+   * ({@link CustomFieldTargets#lock}). The rule names columns, never an entity:
+   * <ul>
+   *   <li>{@link CustomFieldLock#DOCUMENT}: {@value #DOCUMENT_STATUS_COLUMN} must be {@value #EDITABLE_DOCUMENT_STATUS}
+   *   and, when the table has it, {@value #PROCESSED_COLUMN} must not be Y;</li>
+   *   <li>{@link CustomFieldLock#PROCESSED}: {@value #PROCESSED_COLUMN} must not be Y;</li>
+   *   <li>{@link CustomFieldLock#NONE}: always editable.</li>
+   * </ul>
+   * A column the rule requires and the table lacks fails closed (not editable): the declaration is wrong, and a
+   * write must not slip through it.
+   *
+   * @param target the target record
+   * @param lock   the lock rule of the record's window
+   * @return {@code true} when the record's custom fields can be written
+   */
+  public static boolean isEditable(BaseOBObject target, CustomFieldLock lock) {
+    if (lock == CustomFieldLock.NONE) {
+      return true;
+    }
+    Entity entity = target.getEntity();
+    Property processed = columnProperty(entity, PROCESSED_COLUMN);
+    if (lock == CustomFieldLock.DOCUMENT) {
+      Property status = columnProperty(entity, DOCUMENT_STATUS_COLUMN);
+      if (status == null || !EDITABLE_DOCUMENT_STATUS.equals(target.get(status.getName()))) {
+        return false;
+      }
+      return processed == null || !isYes(target.get(processed.getName()));
+    }
+    return processed != null && !isYes(target.get(processed.getName()));
+  }
+
+  /** Whether a Yes/No value is yes, whether the DAL maps it as a boolean or as the {@code Y} text. */
+  private static boolean isYes(Object value) {
+    return Boolean.TRUE.equals(value) || "Y".equals(value);
+  }
+
+  /**
+   * The property of an entity mapped to a column.
+   *
+   * @param entity     a DAL entity
+   * @param columnName the database column name, compared ignoring case
+   * @return the property, or {@code null} when the entity has no such column
+   */
+  static Property columnProperty(Entity entity, String columnName) {
+    for (Property property : entity.getProperties()) {
+      if (columnName.equalsIgnoreCase(property.getColumnName())) {
+        return property;
+      }
+    }
+    return null;
+  }
 
   /**
    * Resolve a business table only when its DAL entity has the standard tenant ownership properties.

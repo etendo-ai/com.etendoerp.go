@@ -18,10 +18,15 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.never;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -40,6 +45,7 @@ import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.client.kernel.event.EntityDeleteEvent;
 import org.openbravo.client.kernel.event.EntityUpdateEvent;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.TriggerHandler;
@@ -111,6 +117,7 @@ public class AttributeValueEventHandlerTest {
 
     resolver = mockStatic(AttributeTargetResolver.class);
     targets = mockStatic(CustomFieldTargets.class);
+    targets.when(() -> CustomFieldTargets.lock(any())).thenReturn(CustomFieldLock.DOCUMENT); // never null in production
     messages = mockStatic(NeoMessageText.class);
     messages.when(() -> NeoMessageText.text(anyString(), any(Object[].class)))
         .thenAnswer(invocation -> invocation.getArgument(0));
@@ -153,6 +160,7 @@ public class AttributeValueEventHandlerTest {
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
         .thenReturn(targetRecord);
     resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(true); // a draft (ETP-6588)
     current.put("attributeDefinition", definition);
     current.put("recordId", "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");
     current.put("client", owner);
@@ -192,5 +200,268 @@ public class AttributeValueEventHandlerTest {
     } catch (MessageKeyedException e) {
       assertEquals(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE, e.getMessageKey());
     }
+  }
+
+  // --- the draft rule (a record out of draft takes no value write) ----------------------------------
+
+  private void recordIsEditable(boolean editable) {
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(editable);
+  }
+
+  private static void assertRefusedWith(Runnable action, String expectedKey) {
+    MessageKeyedException e = assertThrows(MessageKeyedException.class, action::run);
+    assertEquals(expectedKey, e.getMessageKey());
+  }
+
+  @Test
+  public void aValueOfARecordOutOfDraftIsRefusedOnUpdate() {
+    EntityUpdateEvent event = updateOf(OWN_CLIENT, OWN_ORG);
+    recordIsEditable(false);
+
+    assertRefusedWith(() -> handler.onUpdate(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+  }
+
+  /**
+   * A foreign organization or a client mismatch is answered before the lifecycle: the draft refusal would tell whoever
+   * cannot see the record that it exists and what state it is in.
+   */
+  @Test
+  public void ownershipIsCheckedBeforeTheDraftRule() {
+    recordIsEditable(false);
+    EntityUpdateEvent foreignOrg = updateOf(OWN_CLIENT, OTHER_ORG);
+    assertRefusedWith(() -> handler.onUpdate(foreignOrg), ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
+
+    EntityUpdateEvent clientMismatch = updateOf(OWN_CLIENT, OWN_ORG);
+    current.put("client", client(OTHER_CLIENT));
+    assertRefusedWith(() -> handler.onUpdate(clientMismatch), ConfigurableAttributeRules.MSG_CLIENT_MISMATCH);
+  }
+
+  @Test
+  public void aRecordOutsideTheWindowIsAnsweredBeforeTheDraftRule() {
+    EntityUpdateEvent event = updateOf(OWN_CLIENT, OWN_ORG);
+    resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(null);
+    recordIsEditable(false);
+
+    assertRefusedWith(() -> handler.onUpdate(event), CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
+  }
+
+  /** Makes the rest of the value's own rules pass, so only the lifecycle rule can refuse the update. */
+  private EntityUpdateEvent passingUpdate() {
+    EntityUpdateEvent event = updateOf(OWN_CLIENT, OWN_ORG);
+    when(definition.isActive()).thenReturn(true);
+    when(definition.getId()).thenReturn("DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
+    when(definition.getDataType()).thenReturn("T");
+    current.put("textValue", "red");
+    when(event.getPreviousState(any(Property.class)))
+        .thenAnswer(i -> current.get(((Property) i.getArgument(0)).getName())); // identity unchanged
+    for (String name : new String[] { "textValue", "numberValue", "dateValue" }) {
+      Property property = mock(Property.class);
+      when(property.getName()).thenReturn(name);
+      when(entity.getProperty(name)).thenReturn(property);
+    }
+    return event;
+  }
+
+  /** Past the draft rule the next refusal is the value's own: here there is none. */
+  @Test
+  public void aDraftRecordPassesTheDraftRule() {
+    EntityUpdateEvent event = passingUpdate();
+    recordIsEditable(true);
+
+    handler.onUpdate(event);
+  }
+
+  private void definitionOfWindow(String windowName) {
+    SFSpec window = mock(SFSpec.class);
+    when(window.getName()).thenReturn(windowName);
+    when(definition.getSpec()).thenReturn(window);
+  }
+
+  @Test
+  public void theRuleOfTheDefinitionsWindowIsTheOneApplied() {
+    EntityUpdateEvent event = passingUpdate();
+    definitionOfWindow("payment-in");
+    targets.when(() -> CustomFieldTargets.lock("payment-in")).thenReturn(CustomFieldLock.PROCESSED);
+    recordIsEditable(true);
+
+    handler.onUpdate(event);
+
+    resolver.verify(() -> AttributeTargetResolver.isEditable(any(), org.mockito.ArgumentMatchers.eq(CustomFieldLock.PROCESSED)));
+  }
+
+  @Test
+  public void aDefinitionWithoutAWindowNameGetsTheStrictestRule() {
+    EntityUpdateEvent event = passingUpdate();
+    when(definition.getSpec()).thenReturn(null); // never happens past the definition check; the lock lookup must not NPE
+    targets.when(() -> CustomFieldTargets.lock(null)).thenReturn(CustomFieldLock.DOCUMENT);
+
+    try {
+      handler.onUpdate(event);
+    } catch (MessageKeyedException e) {
+      assertEquals(ConfigurableAttributeRules.MSG_DEFINITION_REQUIRED, e.getMessageKey());
+    }
+  }
+
+  /**
+   * End to end through the real lock table and the real column rule: a processed asset (NONE) takes a value, a
+   * payment (PROCESSED) takes one while Processed=N and is refused once Processed=Y, and its refusal names the processed
+   * rule, not a draft it never had.
+   */
+  @Test
+  public void aProcessedAssetIsAcceptedAndAProcessedPaymentRefused() {
+    EntityUpdateEvent asset = passingUpdate();
+    definitionOfWindow("assets");
+    useRealLockRule(recordWithProcessed("Y"));
+    assertDoesNotThrow(() -> handler.onUpdate(asset));
+
+    EntityUpdateEvent openPayment = passingUpdate();
+    definitionOfWindow("payment-in");
+    useRealLockRule(recordWithProcessed("N"));
+    assertDoesNotThrow(() -> handler.onUpdate(openPayment));
+
+    EntityUpdateEvent processedPayment = passingUpdate();
+    definitionOfWindow("payment-in");
+    useRealLockRule(recordWithProcessed("Y"));
+    assertRefusedWith(() -> handler.onUpdate(processedPayment), ConfigurableAttributeRules.MSG_RECORD_PROCESSED);
+  }
+
+  /**
+   * Stubs set after {@link #updateOf}: the real lock table and every real resolver method (the column lookup and the
+   * Yes/No reading included) on the given record. Only the record lookup, which needs the DAL, stays faked.
+   */
+  private void useRealLockRule(BaseOBObject target) {
+    resolver.close();
+    resolver = mockStatic(AttributeTargetResolver.class, CALLS_REAL_METHODS); // closed by release()
+    resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(List.of(OWN_ORG));
+    resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(target);
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
+  }
+
+  /** A record of the definition's client with a {@code Processed} column. */
+  private BaseOBObject recordWithProcessed(Object flag) {
+    Property column = mock(Property.class);
+    when(column.getColumnName()).thenReturn("Processed");
+    when(column.getName()).thenReturn("processed");
+    Entity recordEntity = mock(Entity.class);
+    when(recordEntity.getProperties()).thenReturn(List.of(column));
+    BaseOBObject target = mock(BaseOBObject.class);
+    when(target.getEntity()).thenReturn(recordEntity);
+    when(target.get("processed")).thenReturn(flag);
+    Client owner = client(OWN_CLIENT);
+    when(target.get("client")).thenReturn(owner);
+    return target;
+  }
+
+  // --- deleting a value ----------------------------------------------------------------------------
+
+  private EntityDeleteEvent deleteOf() {
+    when(value.get("attributeDefinition")).thenReturn(definition);
+    when(value.get("recordId")).thenReturn("RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR");
+    EntityDeleteEvent event = mock(EntityDeleteEvent.class);
+    when(event.getTargetInstance()).thenReturn(value);
+    return event;
+  }
+
+  @Test
+  public void aValueOfARecordOutOfDraftCannotBeDeleted() {
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    recordIsEditable(false);
+
+    assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+  }
+
+  /**
+   * A completed order: the real lock table gives its window the DOCUMENT rule, whose answer for a record out of draft
+   * ({@code AttributeTargetResolverTest}) refuses deleting its single value.
+   */
+  @Test
+  public void aSingleValueOfACompletedDocumentCannotBeDeleted() {
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    definitionOfWindow("sales-order");
+    documentRuleAnswers(false);
+
+    assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+    resolver.verify(() -> AttributeTargetResolver.isEditable(any(), eq(CustomFieldLock.DOCUMENT)));
+  }
+
+  /** Re-saving a value unchanged on a draft document passes every rule: nothing refuses a no-op write. */
+  @Test
+  public void aNoOpUpdateOfADraftDocumentPasses() {
+    EntityUpdateEvent event = passingUpdate(); // previous state == current state, value included
+    definitionOfWindow("sales-order");
+    documentRuleAnswers(true);
+
+    assertDoesNotThrow(() -> handler.onUpdate(event));
+    resolver.verify(() -> AttributeTargetResolver.isEditable(any(), eq(CustomFieldLock.DOCUMENT)));
+  }
+
+  /**
+   * The real lock table; only the DOCUMENT rule answers {@code editable}, any other rule refuses, so a wrong lookup
+   * cannot pass.
+   */
+  private void documentRuleAnswers(boolean editable) {
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(false);
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), eq(CustomFieldLock.DOCUMENT))).thenReturn(editable);
+  }
+
+  @Test
+  public void aValueOfADraftRecordCanBeDeleted() {
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    recordIsEditable(true);
+
+    handler.onDelete(event);
+  }
+
+  @Test
+  public void aValueWhoseRecordIsGoneOrUnreadableIsLeftToTheDefaultHandling() {
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(null);
+    recordIsEditable(false);
+
+    handler.onDelete(event);
+  }
+
+  @Test
+  public void theDeleteLookupIsNotRestrictedToTheWindow() {
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    recordIsEditable(true);
+
+    handler.onDelete(event);
+
+    resolver.verify(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(),
+        org.mockito.ArgumentMatchers.isNull()));
+  }
+
+  @Test
+  public void aValueWithoutADefinitionTableIsLeftAlone() {
+    updateOf(OWN_CLIENT, OWN_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    when(definition.getTable()).thenReturn(null);
+
+    handler.onDelete(event);
+
+    resolver.verify(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any()), never());
+  }
+
+  @Test
+  public void anotherTenantsValueDeleteIsLeftToTheGuardWhichAnswersNotFound() {
+    updateOf(OTHER_CLIENT, OTHER_ORG); // stubs the owner and the target record the delete resolves
+    EntityDeleteEvent event = deleteOf();
+    recordIsEditable(false);
+
+    handler.onDelete(event); // a draft refusal would confirm that the row exists
+
+    resolver.verify(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any()), never());
+    OBException refused = assertThrows(OBException.class, () -> guard.onDelete(event));
+    assertEquals("Record not found", refused.getMessage());
   }
 }

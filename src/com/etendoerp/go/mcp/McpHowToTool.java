@@ -113,7 +113,8 @@ final class McpHowToTool {
 
   private static final String USAGE_END = "6) Documents and reports, when listed: the document "
       + "PDF and sending it by email, "
-      + "attachments, reading a supplier invoice from a file, generate_* reports, and etendo_widget "
+      + "attachments and other uploads (etendo_request_upload), reading a supplier invoice from a "
+      + "file, reports (etendo_report), and etendo_widget "
       + "for dashboard figures. "
       + "Rules: never invent ids, resolve them with etendo_list, etendo_selectors or what a call "
       + "returned; read each error, it names what to fix; before an irreversible step the user did "

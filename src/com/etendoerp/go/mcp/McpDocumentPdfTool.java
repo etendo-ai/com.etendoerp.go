@@ -249,7 +249,8 @@ final class McpDocumentPdfTool {
             "This document has no supplier document attached.",
             "This document type has no printable: its PDF is the supplier's own document (their "
                 + "invoice or delivery note), attached as the main attachment. Attach it with "
-                + McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD + " (main:true) and ask again.");
+                + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'" + McpConstants.PURPOSE_ATTACHMENT
+                + "', main:true) and ask again.");
       default:
         return error(McpConstants.STATUS_SERVER_ERROR, McpConstants.ERROR_SERVER,
             StringUtils.defaultIfBlank(result.getMessage(), "The stored PDF could not be looked up."),

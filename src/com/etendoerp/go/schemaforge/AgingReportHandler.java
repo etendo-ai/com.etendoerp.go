@@ -86,6 +86,9 @@ public class AgingReportHandler implements NeoHandler {
   private static final String PARAM_COLUMN4      = "column4";
   private static final String PARAM_BP_ID        = "bPartnerId";
   private static final String PARAM_ORG_ID       = "orgId";
+  private static final String ORG_ACCESS_DENIED_CODE = "ORG_ACCESS_DENIED";
+  private static final String ORG_ACCESS_DENIED_MESSAGE =
+      "The role has no access to the requested organization";
   private static final String PARAM_SHOW_DETAILS = "showDetails";
   private static final String PARAM_GL_ID        = "glId";
   private static final String COL_CURRENT        = "current";
@@ -414,6 +417,14 @@ public class AgingReportHandler implements NeoHandler {
                 + "the session's current organization.",
             null);
       }
+      // ETP-6631: the handler runs in admin mode and expands orgId to its whole subtree, so
+      // nothing else stops a role from reading organizations it cannot. canReportOnOrg is the
+      // report-server's rule (an ancestor of the role's orgs is denied, "0" only when the role's
+      // orgs cover the client). An omitted orgId falls back to the session organization, the
+      // caller's own, so only an explicit one is checked.
+      if (!body.optString(PARAM_ORG_ID, "").isEmpty() && !NeoAccessHelper.canReportOnOrg(orgId)) {
+        return orgAccessDenied();
+      }
       Set<String> orgs      = new OrganizationStructureProvider().getChildTree(orgId, true);
       if (orgs == null || orgs.isEmpty()) {
         return buildActionableError(422, "organization_tree_not_resolved",
@@ -611,6 +622,27 @@ public class AgingReportHandler implements NeoHandler {
     } catch (Exception e) {
       log.warn("Could not build actionable error envelope for '{}': {}", errorCode, e.getMessage());
       return NeoResponse.error(status, detail);
+    }
+  }
+
+  /**
+   * 403 for an organization the role cannot read. Flat body with a top-level {@code code}
+   * ({@code ORG_ACCESS_DENIED}), which is what the SPA's {@code useReportQuery} lowercases into
+   * {@code errorCode === 'org_access_denied'} (the same code the report-server's
+   * {@code /api/reports/:id/render|query} answers). {@code error} is a string, so the MCP funnel
+   * ({@code toMcpHandlerError}) treats the envelope as already canonical.
+   */
+  private static NeoResponse orgAccessDenied() {
+    try {
+      JSONObject envelope = new JSONObject();
+      envelope.put("status", 403);
+      envelope.put("error", "org_access_denied");
+      envelope.put("code", ORG_ACCESS_DENIED_CODE);
+      envelope.put("detail", ORG_ACCESS_DENIED_MESSAGE);
+      return NeoResponse.error(403, envelope);
+    } catch (JSONException e) {
+      log.warn("Could not build the {} envelope: {}", ORG_ACCESS_DENIED_CODE, e.getMessage());
+      return NeoResponse.error(403, ORG_ACCESS_DENIED_MESSAGE);
     }
   }
 
