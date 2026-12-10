@@ -7565,6 +7565,13 @@ row. The construction rule is now declared once per session instead of paid for 
 makes this an Agent Context Economy win as well as a fix (see the ACE index in
 `schema_forge/docs/mcp-evaluation/mcp-improvements-registry.md`).
 
+**Converter artefacts (ETP-6583).** The same pass drops `recordTime` (the moment the row was
+serialised, a number) and `_computedColumns` when it is a plain value (the computed-columns proxy
+rendered as the record's own id). Neither means anything to the user, and the OpenAI plugin review
+asks tool results to carry no internal timestamps or identifiers. A `_computedColumns` object or
+array is kept, and so is `updated`, the concurrency token `etendo_update` requires. REST still
+returns both (`NeoFieldFilter` preserves them for the SPA).
+
 ---
 
 #### 4.12.8 Server-derived mandatory fields on the MCP write path (ETP-5335)
@@ -17852,7 +17859,9 @@ hints therefore say, as their last resort (only once the server could not render
 **Rule for new windows: a window whose preview shows an uploaded document instead of a rendered one must declare `pdf.source:"supplier"`** (data row + `McpConfigSourcedataTest`).
 Both rows already carried an `MCP_CONFIG`; the `pdf` section is merged into it in the sourcedata XML and reaches an instance through `update.database` (no separate SQL is shipped).
 
-**Tool.** `etendo_get_document_pdf({spec, id | ids[], entity?})`, scope `etendo:read`, read-only annotations, titles en/es, telemetry verb
+**Tool.** `etendo_get_document_pdf({spec, id | ids[], entity?})`, scope `etendo:read`, additive-write annotations (`readOnlyHint:false`,
+`destructiveHint:false` since ETP-6583: it renders and stores the PDF when missing or stale, and persisting an artifact is not read-only for the
+directory reviews), titles en/es, telemetry verb
 `document_pdf`. One tool rather than a mode of `etendo_list_attachments`: an agent finds it by the word "PDF", it needs the staleness verdict and
 the "no PDF" errors (which a list cannot express), and it carries the bulk shape. `etendo_action_batch` is for state-changing actions; a read with
 `ids[]` is the bulk path, so nothing is added there.

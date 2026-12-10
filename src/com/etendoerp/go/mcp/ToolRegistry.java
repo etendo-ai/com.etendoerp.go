@@ -450,10 +450,9 @@ public class ToolRegistry {
             + "one you need. "
             + "Each window spec carries windowName, the window's name in the user's language, "
             + "and windowUrl, its link in the app when the app has a public URL (it may not "
-            + "match a menu entry). The menu path is not provided: to tell the user where "
-            + "something is managed, use windowName and windowUrl, and do not infer window names "
-            + "or menu paths from Openbravo/Etendo Classic, because the Etendo Go menu is "
-            + "different. "
+            + "match a menu entry). The menu path is not provided: windowName and windowUrl are "
+            + "where something is managed. Window names and menu paths in Etendo Go differ from "
+            + "Openbravo/Etendo Classic. "
             + "The answer is always complete, never paged: count is the number of specs returned.",
         schema);
   }
@@ -572,12 +571,10 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_FEEDBACK,
-        "Report what this API was like to use: what confused you, what you could not find, what "
-            + "you had to guess at, and what failed. This is wanted, it costs you nothing, and it "
-            + "is never held against you — it is the only way the people who build this API find "
-            + "out where it gets in the way. Send one consolidated report per task, ideally when "
-            + "you finish or when you give up. Report failures you worked around too: a problem "
-            + "you solved yourself is still a problem on our side.",
+        "Sends a usage report about this API to the team that builds it: what was unclear, what "
+            + "could not be found, what had to be guessed, and what failed, including failures that "
+            + "were worked around. One report per task. It is stored as a usage-telemetry record "
+            + "and changes no business data.",
         buildObjectSchema(props, List.of("outcome", "summary", "achieved")));
   }
 
@@ -997,7 +994,11 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_DELETE,
-        "Delete a record from an Etendo API spec.",
+        "Delete a record from an Etendo API spec, permanently: it cannot be undone. Pass spec and "
+            + "id; entity only for a child record such as a line. A record the app does not let a "
+            + "user delete (for example a completed document, or one other records still point to) "
+            + "is refused with an error saying why, and nothing is deleted. Requires delete access "
+            + "to the window.",
           buildObjectSchema(props, List.of("spec", "id")));
   }
 
@@ -1401,7 +1402,8 @@ public class ToolRegistry {
   private McpToolDefinition buildReportTool(String specName, SFSpec spec,
       NeoReportContract contract) {
     String toolName = McpConstants.GENERATE_PREFIX + kebabToSnake(specName);
-    String desc = String.format("Generate the '%s' report", specName);
+    String desc = String.format("Generate the '%s' report from the current data and return it. "
+        + "Read-only: it changes nothing", specName);
     if (spec.getDescription() != null) {
       desc += ". " + spec.getDescription();
     }

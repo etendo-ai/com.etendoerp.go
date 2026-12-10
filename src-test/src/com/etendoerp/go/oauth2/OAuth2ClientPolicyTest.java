@@ -23,8 +23,10 @@ import static org.junit.Assert.assertTrue;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.junit.Test;
 import org.openbravo.base.exception.OBException;
 
@@ -199,6 +201,85 @@ public class OAuth2ClientPolicyTest {
   @Test(expected = OBException.class)
   public void normalizeRedirectUrisRejectsMissingRedirectUris() throws Exception {
     OAuth2ClientPolicy.normalizeRedirectUris(null);
+  }
+
+  /** Claude Code registers the loopback redirect without a port and calls back on any port. */
+  @Test
+  public void isRegisteredRedirectUriMatchesLoopbackOnAnyPort() {
+    String registered = "[\"http://localhost/callback\",\"http://127.0.0.1/callback\"]";
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://localhost:3118/callback"));
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://127.0.0.1:54321/callback"));
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(
+        "[\"http://127.0.0.1:8080/callback\"]", "http://127.0.0.1:9090/callback"));
+  }
+
+  @Test
+  public void isRegisteredRedirectUriKeepsLoopbackPathHostAndSchemeStrict() {
+    String registered = "[\"http://127.0.0.1/callback\"]";
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://127.0.0.1:3118/other"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://localhost:3118/callback"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "https://127.0.0.1:3118/callback"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://127.0.0.1:3118/callback?x=1"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "http://evil@127.0.0.1:3118/callback"));
+  }
+
+  @Test
+  public void isRegisteredRedirectUriKeepsHttpsRedirectsExact() {
+    String registered = "[\"https://claude.ai/api/mcp/auth_callback\"]";
+    assertTrue(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "https://claude.ai/api/mcp/auth_callback"));
+    assertFalse(OAuth2ClientPolicy.isRegisteredRedirectUri(registered,
+        "https://claude.ai:8443/api/mcp/auth_callback"));
+  }
+
+  @Test
+  public void normalizeClientNameStripsHiddenCharactersAndDefaultsWhenBlank() {
+    assertEquals("Claude", OAuth2ClientPolicy.normalizeClientName("  Claude\n"));
+    assertEquals("Etendo Oficial", OAuth2ClientPolicy.normalizeClientName("Etendo\u202E Oficial\u200B"));
+    assertEquals(OAuth2ClientPolicy.DEFAULT_CLIENT_NAME, OAuth2ClientPolicy.normalizeClientName(null));
+    assertEquals(OAuth2ClientPolicy.DEFAULT_CLIENT_NAME, OAuth2ClientPolicy.normalizeClientName(" \t "));
+  }
+
+  @Test
+  public void normalizeClientNameAcceptsTheLimitAndRejectsLonger() {
+    String atLimit = "a".repeat(OAuth2ClientPolicy.MAX_CLIENT_NAME_LENGTH);
+    assertEquals(atLimit, OAuth2ClientPolicy.normalizeClientName(atLimit));
+    try {
+      OAuth2ClientPolicy.normalizeClientName(atLimit + "a");
+      throw new AssertionError("a name over the limit must be refused");
+    } catch (OAuth2ClientPolicy.InvalidClientMetadataException expected) {
+      assertTrue(expected.getMessage().contains("client_name"));
+    }
+  }
+
+  @Test
+  public void normalizeRedirectUrisRefusesTooManyTooLongFragmentAndNonStrings() throws Exception {
+    JSONArray tooMany = new JSONArray();
+    for (int i = 0; i <= OAuth2ClientPolicy.MAX_REDIRECT_URIS; i++) {
+      tooMany.put("https://example.com/cb" + i);
+    }
+    String tooLong = "https://example.com/" + "a".repeat(OAuth2ClientPolicy.MAX_REDIRECT_URI_LENGTH);
+    for (JSONArray refused : List.of(tooMany, new JSONArray().put(tooLong),
+        new JSONArray().put("https://example.com/cb#frag"), new JSONArray().put(1))) {
+      try {
+        OAuth2ClientPolicy.normalizeRedirectUris(refused);
+        throw new AssertionError("must be refused: " + refused);
+      } catch (OAuth2ClientPolicy.InvalidRedirectUriException expected) {
+        // invalid_redirect_uri
+      }
+    }
+    JSONArray atLimit = new JSONArray();
+    for (int i = 0; i < OAuth2ClientPolicy.MAX_REDIRECT_URIS; i++) {
+      atLimit.put("https://example.com/cb" + i);
+    }
+    assertEquals(atLimit.toString(), OAuth2ClientPolicy.normalizeRedirectUris(atLimit));
   }
 
   @Test
