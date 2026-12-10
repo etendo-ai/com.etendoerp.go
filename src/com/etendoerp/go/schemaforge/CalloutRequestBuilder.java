@@ -441,10 +441,9 @@ class CalloutRequestBuilder {
     if (parentTab == null || parentTab.getTable() == null) {
       return;
     }
-    String parentKeyCol = parentTab.getTable().getDBTableName() + "_ID";
-    String inpParentKey = NeoCalloutService.toInpName(parentKeyCol);
-    log.info("[NEO-CALLOUT] Parent key: {} -> {}, already in params: {}",
-        parentKeyCol, inpParentKey, params.containsKey(inpParentKey));
+    String inpParentKey = parentKeyInpName(parentTab);
+    log.info("[NEO-CALLOUT] Parent key: {}, already in params: {}",
+        inpParentKey, params.containsKey(inpParentKey));
     injectParentId(formState, inpParentKey, params);
     String parentId = params.containsKey(inpParentKey) ? params.get(inpParentKey)[0] : null;
     if (parentId != null && !parentId.isEmpty()) {
@@ -453,7 +452,60 @@ class CalloutRequestBuilder {
   }
 
   /**
+   * Whether a callout on this tab would run without the parent record it needs (ETP-6277).
+   *
+   * <p>A line-level callout such as {@code SL_Order_Amt} reads its header by the parent key
+   * ({@code inpcOrderId}) and throws when it finds nothing. Classic never fires one without the
+   * header record; NEO's defaults and create cascades did whenever the request named no parent.
+   * This is {@code true} only for a child tab whose parent tab has a table and for which the
+   * request {@link #buildRequestParams} would build carries a blank parent key. It resolves the
+   * key through the same steps ({@link #mapFormStateToParams}, then {@link #injectParentId}), so
+   * the guard and the real request cannot disagree. A top-level tab, or a child tab whose parent
+   * cannot be found, never lacks one.
+   *
+   * <p>Structural only: it names no entity, only tab level, parent tab and the parent key column.
+   *
+   * @param adTab the tab the callouts belong to
+   * @param formState the form state the request builder would receive (parent id already merged)
+   * @return {@code true} when a callout there would run with an empty parent key
+   */
+  static boolean lacksParentRecord(Tab adTab, JSONObject formState) {
+    if (adTab == null) {
+      return false;
+    }
+    Long tabLevel = adTab.getTabLevel();
+    if (tabLevel == null || tabLevel <= 0) {
+      return false;
+    }
+    Tab parentTab = findParentTab(adTab);
+    if (parentTab == null || parentTab.getTable() == null) {
+      return false;
+    }
+    String inpParentKey = parentKeyInpName(parentTab);
+    if (formState == null) {
+      return true;
+    }
+    if (!formState.optString("id", "").trim().isEmpty()) {
+      // injectParentId falls back to the id: skip the column scan on the common update path.
+      return false;
+    }
+    Map<String, String[]> probe = new HashMap<>();
+    mapFormStateToParams(formState, "", buildColumnLookupMaps(adTab), probe);
+    injectParentId(formState, inpParentKey, probe);
+    String parentId = probe.containsKey(inpParentKey) ? probe.get(inpParentKey)[0] : null;
+    return parentId == null || parentId.trim().isEmpty();
+  }
+
+  /** The {@code inp*} name of the key a child tab's callouts read the parent record by. */
+  static String parentKeyInpName(Tab parentTab) {
+    return NeoCalloutService.toInpName(parentTab.getTable().getDBTableName() + "_ID");
+  }
+
+  /**
    * Inject the parent record ID into params if not already set to a non-empty value.
+   *
+   * <p>follow-up: Do not use the child record id as the parent key in callout requests — on a
+   * child tab {@code formState.id} is the child's own id, not the parent's.
    */
   private static void injectParentId(JSONObject formState, String inpParentKey,
       Map<String, String[]> params) {

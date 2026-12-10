@@ -204,7 +204,7 @@ public class NeoDefaultsCascadeHelper {
     NeoDefaultsService.CalloutCascadeResult result = new NeoDefaultsService.CalloutCascadeResult();
     try {
       List<String> fieldsWithCallouts = collectFieldsWithCallouts(defaults, seqFields, adTab);
-      if (fieldsWithCallouts.isEmpty()) {
+      if (fieldsWithCallouts.isEmpty() || skipForMissingParent(adTab, defaults)) {
         return result;
       }
 
@@ -306,7 +306,7 @@ public class NeoDefaultsCascadeHelper {
           pendingFields.add(fieldName);
         }
       }
-      if (pendingFields.isEmpty()) {
+      if (pendingFields.isEmpty() || skipForMissingParent(adTab, formState)) {
         return result;
       }
       log.info("[NEO-DEFAULTS] Re-firing callouts for trigger fields: {}", pendingFields);
@@ -320,6 +320,22 @@ public class NeoDefaultsCascadeHelper {
           e.getMessage(), e);
     }
     return result;
+  }
+
+  /**
+   * A child tab's callouts need the header record they hang from; Classic never fires one without
+   * it, and core callouts such as {@code SL_Order_Amt} throw on the empty lookup (ETP-6277). When
+   * the form state names no parent record the cascade is skipped. Logged at DEBUG: an MCP agent
+   * may call a parentless {@code /defaults} often, and nothing is wrong when it does.
+   */
+  private static boolean skipForMissingParent(Tab adTab, JSONObject formState) {
+    if (!CalloutRequestBuilder.lacksParentRecord(adTab, formState)) {
+      return false;
+    }
+    log.debug("[NEO-DEFAULTS] Callout cascade skipped on child tab '{}': no parent record ({})",
+        adTab.getName(),
+        CalloutRequestBuilder.parentKeyInpName(CalloutRequestBuilder.findParentTab(adTab)));
+    return true;
   }
 
   /**

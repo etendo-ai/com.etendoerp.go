@@ -32,6 +32,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +40,10 @@ import java.util.Map;
 
 import javax.servlet.http.HttpServletRequest;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -930,5 +935,70 @@ public class NeoCalloutServiceTest {
       seen = request.getRequest();
       return null;
     }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // describeCalloutContext / failure log (ETP-6277)
+  // ─────────────────────────────────────────────────────────────────────
+
+  private static NeoContext contextFor(String spec, String entity, String tabId) {
+    NeoContext ctx = mock(NeoContext.class);
+    when(ctx.getSpecName()).thenReturn(spec);
+    when(ctx.getEntityName()).thenReturn(entity);
+    Tab tab = mock(Tab.class);
+    when(tab.getId()).thenReturn(tabId);
+    when(ctx.getAdTab()).thenReturn(tab);
+    return ctx;
+  }
+
+  @Test
+  public void describeCalloutContext_namesCalloutFieldSpecEntityAndTab() {
+    String described = NeoCalloutService.describeCalloutContext(
+        contextFor("sales-order", "lines", "TAB1"), "orderedQuantity",
+        new NeoCalloutService.CalloutInfo("org.openbravo.erpCommon.ad_callouts.SL_Order_Amt",
+            "inpqtyordered", "QtyOrdered"));
+    assertEquals("callout=org.openbravo.erpCommon.ad_callouts.SL_Order_Amt field=orderedQuantity"
+        + " spec=sales-order entity=lines tab=TAB1", described);
+  }
+
+  @Test
+  public void describeCalloutContext_unresolvedPartsPrintQuestionMark() {
+    assertEquals("callout=? field=? spec=? entity=? tab=?",
+        NeoCalloutService.describeCalloutContext(null, null, null));
+    assertEquals("callout=? field=f spec=s entity=e tab=T",
+        NeoCalloutService.describeCalloutContext(contextFor("s", "e", "T"), "f", null));
+  }
+
+  /**
+   * The Datadog fingerprint is {@code Error executing callout: <exception message>}; the context
+   * is appended after it, so the logged message must still start with that prefix.
+   */
+  @Test
+  public void executeCalloutFailureLog_keepsFingerprintPrefixAndAppendsContext() {
+    Logger logger = (Logger) LogManager.getLogger(NeoCalloutService.class);
+    List<String> messages = new ArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("etp6277", null, null, true,
+            org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            messages.add(event.getMessage().getFormattedMessage());
+          }
+        };
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      // No "field" key: the body is rejected before any callout resolves.
+      NeoResponse response = NeoCalloutService.executeCallout(
+          contextFor("sales-order", "lines", "TAB1"), new JSONObject());
+      assertEquals(500, response.getHttpStatus());
+    } finally {
+      logger.removeAppender(appender);
+      appender.stop();
+    }
+    String logged = messages.stream().filter(m -> m.startsWith("Error executing callout: "))
+        .findFirst().orElse(null);
+    assertNotNull("The failure must be logged with the fingerprint prefix: " + messages, logged);
+    assertTrue(logged, logged.endsWith("(callout=? field=? spec=sales-order entity=lines tab=TAB1)"));
   }
 }

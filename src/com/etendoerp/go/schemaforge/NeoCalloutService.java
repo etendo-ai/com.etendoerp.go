@@ -111,10 +111,13 @@ public class NeoCalloutService {
    */
   public static NeoResponse executeCallout(NeoContext ctx, JSONObject requestBody) {
     long perfStart = System.nanoTime();
+    // Hoisted so the catch blocks can name them; null until resolved (ETP-6277).
+    String fieldName = null;
+    CalloutInfo calloutInfo = null;
     try {
       OBContext.setAdminMode();
       try {
-        String fieldName = requestBody.getString("field");
+        fieldName = requestBody.getString("field");
         Object value = requestBody.opt(VALUE_KEY);
         JSONObject formState = requestBody.optJSONObject("formState");
         if (formState == null) {
@@ -125,7 +128,7 @@ public class NeoCalloutService {
         Tab adTab = ctx.getAdTab();
 
         long perfResolveStart = System.nanoTime();
-        CalloutInfo calloutInfo = resolveCallout(adTab, fieldName);
+        calloutInfo = resolveCallout(adTab, fieldName);
         long perfResolveEnd = System.nanoTime();
         if (calloutInfo == null) {
           // No callout for this field — return empty response (not an error)
@@ -207,10 +210,12 @@ public class NeoCalloutService {
         OBContext.restorePreviousMode();
       }
     } catch (ClassNotFoundException e) {
-      log.error("Callout class not found: {}", e.getMessage());
+      log.error("Callout class not found: {} ({})", e.getMessage(),
+          describeCalloutContext(ctx, fieldName, calloutInfo));
       return NeoResponse.error(500, "Callout class not found: " + e.getMessage());
     } catch (Exception e) {
-      log.error("Error executing callout: {}", e.getMessage(), e);
+      log.error("Error executing callout: {} ({})", e.getMessage(),
+          describeCalloutContext(ctx, fieldName, calloutInfo), e);
       return NeoResponse.error(500, "Callout execution failed: " + e.getMessage());
     }
   }
@@ -269,6 +274,27 @@ public class NeoCalloutService {
   }
 
   // ── Callout resolution ─────────────────────────────────────────────
+
+  /**
+   * The context a callout failure is logged with: which callout ran, for which field, on which
+   * spec, entity and tab (ETP-6277). A bare exception message such as "Index 0 out of bounds for
+   * length 0" could not be traced to its source. Unresolved parts print as {@code ?}.
+   */
+  static String describeCalloutContext(NeoContext ctx, String fieldName, CalloutInfo info) {
+    String tab = null;
+    if (ctx != null && ctx.getAdTab() != null) {
+      tab = ctx.getAdTab().getId();
+    }
+    return "callout=" + orUnknown(info != null ? info.className : null)
+        + " field=" + orUnknown(fieldName)
+        + " spec=" + orUnknown(ctx != null ? ctx.getSpecName() : null)
+        + " entity=" + orUnknown(ctx != null ? ctx.getEntityName() : null)
+        + " tab=" + orUnknown(tab);
+  }
+
+  private static String orUnknown(String value) {
+    return value == null || value.isEmpty() ? "?" : value;
+  }
 
   /**
    * Information about a resolved callout: class name and inp field name.
