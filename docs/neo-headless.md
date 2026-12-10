@@ -8237,7 +8237,24 @@ The parent of a create, per channel: REST single takes body `parentId` (the SPA)
 }
 ```
 
-Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. The row carries nothing that tells F1 from F5 (that lives only in the XML), so plain ids are returned. `aeatsiiFacturaId` is kept for compatibility; TBAI and Verifactu are unchanged. Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
+Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. Plain ids are returned (rows written before record identification carry no type/number). `aeatsiiFacturaId` is kept for compatibility; TBAI and Verifactu are unchanged. Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
+
+##### Per-record SII state — `aeatsiiRecords` (ETP-6284, CP-42/CP-43)
+
+The SII module (`org.openbravo.module.sii`) now writes on every `aeatsii_facturas` row which record it answers: `RECORD_TYPE` (the `TipoFactura` sent: F1, F5, LC…) and `RECORD_NUMBER` (the `NumSerieFacturaEmisor` sent: the DUA for F5/LC, the supplier invoice number for F1), for every send path (manual `MultiEnvioFactura`, `MultiInvoiceSIIModification`, background `SendInvoicesGroupsToAEAT`) and for ordinary single-record invoices too. Its `SIIRecordStatus` derives the latest state per record; the rules (header = worst latest state; "Enviar a SII" on a sent invoice re-sends as A0 only the records that never reached the AEAT while the registral flag is off; the registral flag and `AEATSII_REACTIVATE_INV` read "any record accepted"; a registral send goes A1 for accepted records and A0 for the rest, in two requests) live there and in the module's AD (auxiliary input `AEATSII_AnyRecordAccepted`). Rows without identity (sent before this change, or written by a query / duplicate correction / unsubscription) fall back to the previous one-unit behaviour.
+
+`SifSubRecordAttachments.enrich` stamps that state as `aeatsiiRecords`, latest row per record in first-appearance order, calling `SIIRecordStatus.historyOf` (DAL, not the JDBC lookups above):
+
+```json
+"aeatsiiRecords": [
+  { "type": "F5", "number": "26ES…01", "estado": "CO", "motivo": "", "comunicacion": "A0",
+    "created": "2026-12-10T09:12:01Z", "accepted": true, "pending": false },
+  { "type": "F1", "number": "FWD-77", "estado": "IN", "motivo": "El NIF no está identificado…",
+    "comunicacion": "A0", "created": "2026-12-10T09:12:01Z", "accepted": false, "pending": true }
+]
+```
+
+`accepted` = latest state CO/AE; `pending` = the record never reached the AEAT, so "Enviar a SII" sends it again as A0. The key is **absent** when the invoice has no identified record; the SPA then uses the header status as before. Fail-safe like the other keys (including a runtime whose SII module predates `SIIRecordStatus`: the `LinkageError` is caught). No GO handler changed for the send itself: `SiiSendHandler` still routes to `MultiEnvioFactura` (flag off) or `MultiInvoiceSIIModification` (flag on), and the per-record selection happens inside them, identically on REST, batch and MCP.
 
 ##### Document exchange rate (ETP-5840)
 

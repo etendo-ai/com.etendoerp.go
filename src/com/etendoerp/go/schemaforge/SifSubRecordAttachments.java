@@ -20,6 +20,8 @@ package com.etendoerp.go.schemaforge;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.time.format.DateTimeFormatter;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -27,6 +29,8 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.module.sii.utils.SIIRecordStatus;
 
 /**
  * ETP-4888 — Resolves the most recent fiscal sub-record id for an invoice, so the frontend
@@ -58,6 +62,7 @@ final class SifSubRecordAttachments {
 
   private static final String FIELD_AEATSII_FACTURA_ID = "aeatsiiFacturaId";
   private static final String FIELD_AEATSII_FACTURA_IDS = "aeatsiiFacturaIds";
+  private static final String FIELD_AEATSII_RECORDS = "aeatsiiRecords";
   private static final String FIELD_TBAI_SYNC_INVOICE_ID = "tbaiSyncInvoiceId";
   private static final String FIELD_INVOICE_VERIFACTU_ID = "invoiceVerifactuId";
 
@@ -74,9 +79,11 @@ final class SifSubRecordAttachments {
    * <p>ETP-6284: SII additionally gets {@code aeatsiiFacturaIds} — every active
    * {@code aeatsii_facturas} id of the invoice, oldest first. A purchase invoice with DUA import
    * lines is sent as one F1 plus one F5 per DUA, each its own row with its own request/response
-   * XML, so the single most-recent id hid all but the last record's files. The row itself
-   * carries nothing that tells F1 from F5 (that lives only in the XML), so plain ids are returned.
-   * {@code aeatsiiFacturaId} is kept for compatibility. TBAI and Verifactu are unchanged.
+   * XML, so the single most-recent id hid all but the last record's files. Plain ids are returned
+   * (rows written before record identification carry no type/number). It also gets
+   * {@code aeatsiiRecords}, the latest state of each identified record
+   * ({@link #injectSiiRecords}). {@code aeatsiiFacturaId} is kept for compatibility. TBAI and
+   * Verifactu are unchanged.
    *
    * @param rec       the invoice record JSON object; modified in-place
    * @param invoiceId the C_Invoice id
@@ -87,9 +94,66 @@ final class SifSubRecordAttachments {
     }
     injectLatestId(rec, FIELD_AEATSII_FACTURA_ID, "aeatsii_facturas", "aeatsii_facturas_id", invoiceId);
     injectAllIds(rec, FIELD_AEATSII_FACTURA_IDS, "aeatsii_facturas", "aeatsii_facturas_id", invoiceId);
+    injectSiiRecords(rec, invoiceId);
     injectLatestId(rec, FIELD_TBAI_SYNC_INVOICE_ID, "tbai_syncinvoice", "tbai_syncinvoice_id", invoiceId);
     injectLatestId(rec, FIELD_INVOICE_VERIFACTU_ID, "etvfac_c_invoice_verifactu",
         "etvfac_c_invoice_verifactu_id", invoiceId);
+  }
+
+  /**
+   * ETP-6284 — injects {@code aeatsiiRecords}: the latest state of each SII record of the invoice
+   * (an import invoice with DUA is the forwarder F1 plus one F5 per DUA), as the SII module's
+   * {@link SIIRecordStatus} computes it, so the SIF tab can list them and apply the same send and
+   * registral rules the backend applies. Omitted when the invoice has no identified record (sent
+   * before records were identified, or not sent): the SPA then falls back to the header status.
+   * Fails safe like the other lookups.
+   */
+  private static void injectSiiRecords(JSONObject rec, String invoiceId) {
+    try {
+      Invoice invoice = OBDal.getInstance().get(Invoice.class, invoiceId);
+      if (invoice == null) {
+        return;
+      }
+      JSONArray records = toJson(SIIRecordStatus.historyOf(invoice));
+      if (records.length() > 0) {
+        rec.put(FIELD_AEATSII_RECORDS, records);
+      }
+    } catch (Exception | LinkageError e) {
+      log.debug("Could not resolve {} for invoice {}: {}", FIELD_AEATSII_RECORDS, invoiceId,
+          e.getMessage());
+    }
+  }
+
+  /**
+   * One object per record, in the order the records first appeared: {@code type},
+   * {@code number}, {@code estado}, {@code motivo}, {@code comunicacion}, {@code created} (ISO-8601
+   * instant), {@code accepted} (latest state CO/AE) and {@code pending} (never reached the AEAT:
+   * "Enviar a SII" sends it again as A0).
+   *
+   * @param history the invoice record history; {@code null} yields an empty array
+   */
+  static JSONArray toJson(SIIRecordStatus.History history) throws org.codehaus.jettison.json.JSONException {
+    JSONArray records = new JSONArray();
+    if (history == null) {
+      return records;
+    }
+    Set<SIIRecordStatus.RecordKey> pending = history.getPendingKeys();
+    for (SIIRecordStatus.Row row : history.getLatestRows()) {
+      SIIRecordStatus.RecordKey key = row.getKey();
+      JSONObject json = new JSONObject();
+      json.put("type", key.getType());
+      json.put("number", key.getNumber());
+      json.put("estado", StringUtils.defaultString(row.getStatus()));
+      json.put("motivo", StringUtils.defaultString(row.getReason()));
+      json.put("comunicacion", StringUtils.defaultString(row.getCommunication()));
+      if (row.getCreated() != null) {
+        json.put("created", DateTimeFormatter.ISO_INSTANT.format(row.getCreated().toInstant()));
+      }
+      json.put("accepted", SIIRecordStatus.isAccepted(row.getStatus()));
+      json.put("pending", pending.contains(key));
+      records.put(json);
+    }
+    return records;
   }
 
   /**

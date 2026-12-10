@@ -29,6 +29,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Date;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -38,6 +40,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.module.sii.utils.SIIRecordStatus;
 
 /**
  * Unit tests for {@link SifSubRecordAttachments}.
@@ -51,6 +54,8 @@ import org.openbravo.dal.service.OBDal;
  *   <li>one table's query failing (module not installed) does not prevent the other
  *       two from being injected</li>
  *   <li>SII also gets every {@code aeatsii_facturas} id, oldest first (ETP-6284)</li>
+ *   <li>the per-record SII state ({@code aeatsiiRecords}): latest state per record, accepted
+ *       and pending flags; absent when the invoice has no identified record (ETP-6284)</li>
  *   <li>when {@code OBDal} is entirely unavailable (bare unit-test context, no live
  *       database), the exception is swallowed and no key is added</li>
  * </ul>
@@ -191,6 +196,50 @@ public class SifSubRecordAttachmentsTest {
       assertEquals("sii-f5-b", ids.getString(2));
       assertFalse("TBAI has no list key", rec.has("tbaiSyncInvoiceIds"));
       assertFalse("Verifactu has no list key", rec.has("invoiceVerifactuIds"));
+    }
+  }
+
+  // ── per-record SII state (F1 + F5) — ETP-6284 ────────────────────────────
+
+  @Test
+  public void testToJsonListsTheLatestStateOfEachRecordWithItsFlags() throws Exception {
+    SIIRecordStatus.History history = SIIRecordStatus.of(Arrays.asList(
+        new SIIRecordStatus.Row("F5", "26ES0001", "CO", "", "A0", new Date(1000L)),
+        new SIIRecordStatus.Row("F1", "FWD-77", "IN", "1117 NIF", "A0", new Date(2000L))));
+
+    JSONArray records = SifSubRecordAttachments.toJson(history);
+
+    assertEquals(2, records.length());
+    JSONObject f5 = records.getJSONObject(0);
+    assertEquals("F5", f5.getString("type"));
+    assertEquals("26ES0001", f5.getString("number"));
+    assertEquals("CO", f5.getString("estado"));
+    assertTrue(f5.getBoolean("accepted"));
+    assertFalse(f5.getBoolean("pending"));
+    assertEquals("1970-01-01T00:00:01Z", f5.getString("created"));
+    JSONObject f1 = records.getJSONObject(1);
+    assertEquals("F1", f1.getString("type"));
+    assertEquals("1117 NIF", f1.getString("motivo"));
+    assertFalse(f1.getBoolean("accepted"));
+    assertTrue(f1.getBoolean("pending"));
+  }
+
+  @Test
+  public void testToJsonOfAnInvoiceWithoutIdentifiedRecordsIsEmpty() throws Exception {
+    assertEquals(0, SifSubRecordAttachments.toJson(null).length());
+  }
+
+  @Test
+  public void testEnrichWithoutDalLeavesRecordsOut() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      when(dal.getConnection()).thenReturn(mock(Connection.class));
+
+      JSONObject rec = new JSONObject().put("id", "inv-006");
+      SifSubRecordAttachments.enrich(rec, "inv-006");
+
+      assertFalse(rec.has("aeatsiiRecords"));
     }
   }
 
