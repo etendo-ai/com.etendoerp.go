@@ -332,8 +332,9 @@ public class NeoDefaultsCascadeHelper {
     if (!CalloutRequestBuilder.lacksParentRecord(adTab, formState)) {
       return false;
     }
-    log.debug("[NEO-DEFAULTS] Callout cascade skipped on child tab '{}': no parent record",
-        adTab.getName());
+    log.debug("[NEO-DEFAULTS] Callout cascade skipped on child tab '{}': no parent record ({})",
+        adTab.getName(),
+        CalloutRequestBuilder.parentKeyInpName(CalloutRequestBuilder.findParentTab(adTab)));
     return true;
   }
 

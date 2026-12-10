@@ -470,6 +470,9 @@ class CalloutRequestBuilder {
    * @return {@code true} when a callout there would run with an empty parent key
    */
   static boolean lacksParentRecord(Tab adTab, JSONObject formState) {
+    if (adTab == null) {
+      return false;
+    }
     Long tabLevel = adTab.getTabLevel();
     if (tabLevel == null || tabLevel <= 0) {
       return false;
@@ -481,6 +484,10 @@ class CalloutRequestBuilder {
     String inpParentKey = parentKeyInpName(parentTab);
     if (formState == null) {
       return true;
+    }
+    if (!formState.optString("id", "").trim().isEmpty()) {
+      // injectParentId falls back to the id: skip the column scan on the common update path.
+      return false;
     }
     Map<String, String[]> probe = new HashMap<>();
     mapFormStateToParams(formState, "", buildColumnLookupMaps(adTab), probe);

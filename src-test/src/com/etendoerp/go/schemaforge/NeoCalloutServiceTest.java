@@ -32,6 +32,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +40,10 @@ import java.util.Map;
 
 import javax.servlet.http.HttpServletRequest;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -970,14 +975,13 @@ public class NeoCalloutServiceTest {
    */
   @Test
   public void executeCalloutFailureLog_keepsFingerprintPrefixAndAppendsContext() {
-    org.apache.logging.log4j.core.Logger logger = (org.apache.logging.log4j.core.Logger)
-        org.apache.logging.log4j.LogManager.getLogger(NeoCalloutService.class);
-    List<String> messages = new java.util.ArrayList<>();
-    org.apache.logging.log4j.core.appender.AbstractAppender appender =
-        new org.apache.logging.log4j.core.appender.AbstractAppender("etp6277", null, null, true,
+    Logger logger = (Logger) LogManager.getLogger(NeoCalloutService.class);
+    List<String> messages = new ArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("etp6277", null, null, true,
             org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
           @Override
-          public void append(org.apache.logging.log4j.core.LogEvent event) {
+          public void append(LogEvent event) {
             messages.add(event.getMessage().getFormattedMessage());
           }
         };
