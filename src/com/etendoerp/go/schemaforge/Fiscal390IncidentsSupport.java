@@ -238,6 +238,25 @@ class Fiscal390IncidentsSupport {
     return out;
   }
 
+  /**
+   * Box [112] of the boxes payload, for the PAR016 hint only: {@code null} when absent or not a
+   * number (the hint is then skipped; it never turns the payload into a compute error, which
+   * would hide every other incident).
+   */
+  static BigDecimal fuelAdvancePayment(JSONObject payload) {
+    JSONObject boxes = payload.optJSONObject(Fiscal390BoxesHandler.BOXES);
+    String box112 = boxes != null ? boxes.optString("112", null) : null;
+    if (StringUtils.isBlank(box112)) {
+      return null;
+    }
+    try {
+      return new BigDecimal(box112.trim());
+    } catch (NumberFormatException e) {
+      AbstractFiscalHandler.log.warn("Modelo 390 incidents: box [112] is not a number: " + box112);
+      return null;
+    }
+  }
+
   /** The boxes payload's calculator warnings and result; a failure is {@code computeError}. */
   void loadBoxes(Fiscal390IncidentRules.Facts f, String orgId, int year) {
     try {
@@ -251,11 +270,7 @@ class Fiscal390IncidentsSupport {
       }
       f.calculatorWarnings = warnings;
       f.territoryMode = Fiscal390DerivedBoxes.MODE_TERRITORY.equals(payload.optString("mode"));
-      JSONObject boxes = payload.optJSONObject(Fiscal390BoxesHandler.BOXES);
-      String box112 = boxes != null ? boxes.optString("112", null) : null;
-      if (StringUtils.isNotBlank(box112)) {
-        f.fuelAdvancePayment = new BigDecimal(box112);
-      }
+      f.fuelAdvancePayment = fuelAdvancePayment(payload);
       JSONObject summary = payload.optJSONObject("summary");
       if (summary != null && StringUtils.isNotBlank(summary.optString("annualResult", null))) {
         f.annualResult = new BigDecimal(summary.getString("annualResult"));

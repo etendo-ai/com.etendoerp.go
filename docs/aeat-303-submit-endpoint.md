@@ -159,7 +159,8 @@ manual box, to `/generate` and `/submit`. Before forwarding it, `normalizeFuelAd
   the classic report class; only `AEAT303Report2026` reads it), and drops a blank value;
 - answers `400` (`INVALID_BOX_INPUT` on `/submit`) when it is not a number or is negative — the box
   is unsigned ("Num") and classic `AEAT303Report2026.getFuelAdvancePayment` rejects it too;
-- in a quarter (`T1`–`T4`) or a monthly January (`01`) drops a zero like a blank and answers the
+- in any period other than the canonical monthly `02`–`12` — a quarter (`T1`–`T4`), a monthly
+  January (`01`) or a non-canonical code — drops a zero like a blank and answers the
   same `400` for an amount greater than zero: the record design makes [112] available only to
   MONTHLY declarations from period 02 on (DR303e26v101 page 3 [112] Nota 2 "Sólo para periodo 02
   y siguientes"; page 1 position 130 Nota 8 "0 = Para los periodos 1T, 2T, 3T, 4T y 01"). A typed

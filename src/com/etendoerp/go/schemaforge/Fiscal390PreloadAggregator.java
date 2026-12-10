@@ -314,23 +314,25 @@ final class Fiscal390PreloadAggregator {
    *   66 = 64 × 65 / 100 (65 defaults to 100)  69 = 66 + 77 − 78 + 68 + 108
    *   71 = 69 − 70 + 109 − 112
    * </pre>
-   * [112] is dropped for a period that cannot carry it (a quarter or a monthly January,
-   * {@link Fiscal303SubmissionSupport#isFuelAdvancePaymentPeriod}), as the frontend
-   * ({@code isBox112Unavailable303}) and the file generation do, so a value stored before that rule
-   * is not subtracted here either.
+   * [112] is dropped for an exercise before 2026 and for a period that cannot carry it (a quarter
+   * or a monthly January, {@link Fiscal303SubmissionSupport#isFuelAdvancePaymentPeriod}), as the
+   * frontend ({@code isBox112Unavailable303}) and the file generation do, so a value stored before
+   * that rule is not subtracted here either.
    *
    * @param raw       the backend compute or the submission snapshot
    * @param overrides {@code manualData.manualOverrides}
+   * @param year      the exercise
    * @param period    the declaration's period ({@code T1}-{@code T4}, {@code 01}-{@code 12})
    * @return the effective boxes
    */
   static Map<Integer, BigDecimal> effectiveBoxes(Map<Integer, BigDecimal> raw,
-      Map<Integer, BigDecimal> overrides, String period) {
+      Map<Integer, BigDecimal> overrides, int year, String period) {
     Map<Integer, BigDecimal> b = new HashMap<>(raw != null ? raw : Collections.emptyMap());
     if (overrides != null) {
       b.putAll(overrides);
     }
-    if (!Fiscal303SubmissionSupport.isFuelAdvancePaymentPeriod(period)) {
+    if (year < Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT_FIRST_YEAR
+        || !Fiscal303SubmissionSupport.isFuelAdvancePaymentPeriod(period)) {
       b.remove(FUEL_ADVANCE_PAYMENT_303_BOX);
     }
     for (Integer box : NON_NEGATIVE_303_BOXES) {

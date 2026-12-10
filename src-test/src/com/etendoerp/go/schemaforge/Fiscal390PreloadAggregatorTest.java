@@ -67,7 +67,7 @@ public class Fiscal390PreloadAggregatorTest {
     d.source = Fiscal390PreloadSupport.SOURCE_SNAPSHOT;
     d.tipo = tipo;
     d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(boxes(27, accrued, 29, deductible),
-        overrides, period);
+        overrides, 2026, period);
     return d;
   }
 
@@ -89,7 +89,7 @@ public class Fiscal390PreloadAggregatorTest {
   @Test
   public void testEffectiveBoxesDeriveResultWithOverrides() {
     Map<Integer, BigDecimal> b = Fiscal390PreloadAggregator.effectiveBoxes(
-        boxes(27, "300", 29, "100"), boxes(65, "50", 78, "-5", 77, "10"), "T1");
+        boxes(27, "300", 29, "100"), boxes(65, "50", 78, "-5", 77, "10"), 2026, "T1");
     assertEquals(bd("100.00"), b.get(45));
     assertEquals(bd("200.00"), b.get(46));
     assertEquals(bd("100.00"), b.get(66)); // 200 × 50 %
@@ -131,7 +131,7 @@ public class Fiscal390PreloadAggregatorTest {
   @Test
   public void testNegativeFuelAdvancePaymentIsFloored() {
     Map<Integer, BigDecimal> b = Fiscal390PreloadAggregator.effectiveBoxes(
-        boxes(27, "100", 29, "0"), boxes(112, "-5"), "02");
+        boxes(27, "100", 29, "0"), boxes(112, "-5"), 2026, "02");
     assertEquals(BigDecimal.ZERO, b.get(112));
     assertEquals(bd("100.00"), b.get(71));
   }
@@ -156,6 +156,15 @@ public class Fiscal390PreloadAggregatorTest {
     assertEquals("20.00", in(r, Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT));
     assertEquals("1000.00", in(r, "INGRESAR_01"));
     assertEquals("980.00", in(r, "INGRESAR_02"));
+  }
+
+  /** Before the 2026 design no 303 has [112]: a stored one is dropped, even for a monthly 02. */
+  @Test
+  public void testFuelAdvancePaymentBefore2026IsDropped() {
+    Map<Integer, BigDecimal> b = Fiscal390PreloadAggregator.effectiveBoxes(
+        boxes(27, "1000", 29, "0"), boxes(112, "123.45"), 2025, "02");
+    assertFalse(b.containsKey(112));
+    assertEquals(bd("1000.00"), b.get(71));
   }
 
   /**
@@ -260,7 +269,7 @@ public class Fiscal390PreloadAggregatorTest {
     d.source = Fiscal390PreloadSupport.SOURCE_LIVE;
     d.tipo = "I";
     d.boxes = Fiscal390PreloadAggregator.effectiveBoxes(boxes(27, accrued, 29, deductible),
-        Collections.emptyMap(), period);
+        Collections.emptyMap(), 2026, period);
     return d;
   }
 

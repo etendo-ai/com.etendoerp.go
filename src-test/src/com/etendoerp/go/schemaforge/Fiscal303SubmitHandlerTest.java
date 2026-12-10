@@ -2431,6 +2431,30 @@ public class Fiscal303SubmitHandlerTest {
     }
   }
 
+  /**
+   * Only the canonical monthly codes "02".."12" carry [112]: any other code ("1", "1T", "2",
+   * "13", null) drops a zero and rejects an amount with INVALID_BOX_INPUT, so it never reaches
+   * classic (which would answer a 500).
+   */
+  @Test
+  public void testNormalizeFuelAdvancePayment_nonCanonicalPeriodsAreTreatedAsNoBox112() {
+    for (String period : new String[] { "1", "1T", "2", "13", "00", null }) {
+      Map<String, String> zero = new HashMap<>();
+      zero.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "0");
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(zero, 2026, period);
+      assertFalse(String.valueOf(period),
+          zero.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "10");
+      try {
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+        fail("expected a rejection for " + period);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("period 02"));
+      }
+    }
+  }
+
   /** A monthly declaration from February on keeps [112]. */
   @Test
   public void testNormalizeFuelAdvancePayment_monthlyFromFebruaryKeepsTheAmount() {

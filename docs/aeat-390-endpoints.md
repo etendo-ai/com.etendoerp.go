@@ -556,8 +556,8 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   modelos 319, 2026 design on, `303FUEL_ADVANCE_PAYMENT` in `manualOverrides[112]`) is what the
   303 deducted from it on top. For an ordinary 303, [70] = [109] = 0 and [69] − [112] = [71]; a 303
   without [112] (every one before 2026) counts 0. [112] exists only for a MONTHLY 303 of periods
-  02–12 (DR303e26v101 page 3 [112] Nota 2): `effectiveBoxes` drops a [112] stored on a quarter or
-  on `01` (saved before the rule), so it is taken off neither [71] nor the figure and does not
+  02–12 (DR303e26v101 page 3 [112] Nota 2): `effectiveBoxes` drops a [112] stored on a quarter, on
+  `01` (saved before the rule) or on a 303 of an exercise before 2026, so it is taken off neither [71] nor the figure and does not
   enter Σ[112] — the 303 screen and its file drop it the same way. `tipo_declaracion` (`manualData.identification`)
   tells a credit to compensate from a refund. In the mapping below, "[69]" is this figure.
 - **Periodicity / missing periods:** monthly when the year has any counted monthly 303, else

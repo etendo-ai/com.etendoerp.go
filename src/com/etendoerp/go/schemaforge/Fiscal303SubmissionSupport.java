@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import javax.servlet.http.HttpServletRequest;
@@ -93,10 +94,9 @@ class Fiscal303SubmissionSupport {
   static final String FUEL_ADVANCE_PAYMENT = "303FUEL_ADVANCE_PAYMENT";
   /** First design (exercise) year whose 303 has box [112] (DR303e26v101). */
   static final int FUEL_ADVANCE_PAYMENT_FIRST_YEAR = 2026;
-  /** Monthly January period code: box [112] is available to monthly periods 02-12 only. */
-  static final String MONTHLY_JANUARY = "01";
-  /** Quarterly period codes start with it ({@code T1}-{@code T4}). */
-  static final String QUARTER_PREFIX = "T";
+  /** The canonical monthly period codes that can carry box [112]: {@code 02}-{@code 12}. */
+  private static final Pattern FUEL_ADVANCE_PAYMENT_PERIOD =
+      Pattern.compile("0[2-9]|1[0-2]");
 
   /** A box input the request carries that the 303 cannot take (a clean 400, not a 500). */
   static final class InvalidBoxInputException extends IllegalArgumentException {
@@ -200,13 +200,15 @@ class Fiscal303SubmissionSupport {
 
   /**
    * Whether a 303 period can carry box [112]: a monthly period 02-12 (DR303e26v101 page 3 [112]
-   * Nota 2). Not a quarter, not January.
+   * Nota 2). Only the canonical codes {@code "02".."12"}: a quarter, January and any non-canonical
+   * code ({@code "1"}, {@code "1T"}, {@code null}) cannot, so an amount there is a 400 here and
+   * never reaches classic.
    *
    * @param period the declared period ({@code "T1".."T4"} or {@code "01".."12"})
    * @return {@code true} for {@code "02".."12"}
    */
   static boolean isFuelAdvancePaymentPeriod(String period) {
-    return period != null && !period.startsWith(QUARTER_PREFIX) && !MONTHLY_JANUARY.equals(period);
+    return period != null && FUEL_ADVANCE_PAYMENT_PERIOD.matcher(period).matches();
   }
 
   /**
