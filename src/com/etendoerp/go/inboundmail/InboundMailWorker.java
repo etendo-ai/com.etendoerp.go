@@ -105,6 +105,7 @@ public final class InboundMailWorker {
   private final Clock clock;
   private final Database database;
   private final InboundMailStore store = new InboundMailStore();
+  private final InvoiceMailConsumer invoiceConsumer;
   private String inventoryCursor;
   private Instant nextInventory = Instant.EPOCH;
 
@@ -126,10 +127,12 @@ public final class InboundMailWorker {
     this.originals = Objects.requireNonNull(originals);
     this.clock = Objects.requireNonNull(clock);
     this.database = Objects.requireNonNull(database);
+    this.invoiceConsumer = new InvoiceMailConsumer(config, originals, database);
   }
 
   /** Runs serially on the application scheduler. AWS and database failures retry independently. */
   public void tick() {
+    invoiceConsumer.tick();
     try {
       poll();
     } catch (RuntimeException e) {

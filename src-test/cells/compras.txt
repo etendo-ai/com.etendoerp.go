@@ -7,6 +7,7 @@
 @incluye ventas-compras
 
 # --- con mocks (59)
+com.etendoerp.go.inboundmail.InboundMimeMessageTest
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerTest
