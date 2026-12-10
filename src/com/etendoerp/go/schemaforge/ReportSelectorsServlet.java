@@ -690,9 +690,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       item.put("id", toText(row[0]));
       item.put("name", toText(row[1]));
       item.put("label", toText(row[2]));
-      // A row shorter than the declared keys answers "" for the missing ones, never throws.
       for (int i = 0; i < extraKeys.length; i++) {
-        item.put(extraKeys[i], toText(3 + i < row.length ? row[3 + i] : null));
+        item.put(extraKeys[i], toText(row[3 + i]));
       }
       items.put(item);
     }

@@ -778,13 +778,15 @@ public class TaxReportHandler implements NeoHandler {
     meta.put(PARAM_DATE_TO,      p.dateTo);
     meta.put(PARAM_DATE_TYPE,    p.dateType);
     meta.put(PARAM_TX_TYPE,      p.transactionType);
+    if (!dynamic) {
+      meta.put(PARAM_TAX_TYPE,   p.taxType);
+    }
     // The currency every amount was converted to (the caller's, or the resolved default —
     // the org's general-ledger currency, else the client's), so a caller can tell which
     // money the figures are in without guessing from the symbol.
     meta.put(PARAM_CURRENCY_ID,  p.currencyId);
     meta.put("currencySymbol",   p.currencySymbol);
     if (!dynamic) {
-      meta.put(PARAM_TAX_TYPE,     p.taxType);
       meta.put(PARAM_SHOW_DETAILS, p.showDetails);
       meta.put(PARAM_GROUP_BY_BP,  p.groupByBp);
       meta.put(PARAM_BP_NAME_TYPE, p.bpNameType);
