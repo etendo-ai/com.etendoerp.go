@@ -51,7 +51,6 @@ import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.service.json.DefaultJsonDataService;
 import org.openbravo.service.json.JsonConstants;
 
-import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.AmortizationPlanService;
 import com.etendoerp.go.schemaforge.BatchJobService;
 import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
@@ -237,7 +236,8 @@ public class McpToolRouter {
         McpEntityNames.defaultToPrimary(toolName, specName, arguments);
 
         // ETP-6278: every log line of this call (a write failure included) carries the route.
-        return dispatchToolInRoute(toolName, specName, arguments, scopes);
+        return McpLogRoute.call(specName, arguments,
+            () -> dispatchTool(toolName, specName, arguments, scopes));
       } finally {
         OBContext.restorePreviousMode();
       }
@@ -268,20 +268,6 @@ public class McpToolRouter {
       return wrapAsErrorContent(McpRouterErrorBodies.forbidden(toolName, e.getMessage()));
     } catch (Exception e) {
       return wrapAsErrorContent(buildUnexpectedErrorBody(toolName, e));
-    }
-  }
-
-  /** ETP-6278: the entity argument of a call, for the log route; null when absent. */
-  private static String routeEntity(JSONObject arguments) {
-    return arguments == null ? null : arguments.optString(McpConstants.PARAM_ENTITY, null);
-  }
-
-  /** ETP-6278: runs the tool inside the log route of its call (neo_spec / neo_entity). */
-  private JSONObject dispatchToolInRoute(String toolName, String specName, JSONObject arguments,
-      Set<String> scopes) throws Exception {
-    try (NeoRequestLogContext.Scope routeScope = NeoRequestLogContext.route(specName,
-        routeEntity(arguments))) {
-      return dispatchTool(toolName, specName, arguments, scopes);
     }
   }
 
