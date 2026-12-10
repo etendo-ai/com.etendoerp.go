@@ -20,6 +20,7 @@ package com.etendoerp.go.attributes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -45,6 +46,9 @@ import org.mockito.MockedStatic;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.base.model.Property;
+import org.openbravo.base.exception.OBException;
+import org.openbravo.base.structure.BaseOBObject;
+import org.openbravo.client.kernel.event.EntityDeleteEvent;
 import org.openbravo.client.kernel.event.EntityNewEvent;
 import org.openbravo.client.kernel.event.EntityPersistenceEvent;
 import org.openbravo.client.kernel.event.EntityUpdateEvent;
@@ -362,5 +366,77 @@ public class AttributeDefinitionEventHandlerTest {
 
     verify(valuesQuery, never()).uniqueResult();
     assertSame(requestTable, current.get(ETGOAttrDef.PROPERTY_TABLE));
+  }
+
+  // --- deleting a definition ------------------------------------------------------------------------
+
+  private EntityDeleteEvent deletion() {
+    EntityDeleteEvent event = mock(EntityDeleteEvent.class);
+    when(event.getTargetInstance()).thenReturn(definition);
+    return event;
+  }
+
+  /** Foreign values first, then own values: {@code onDelete} asks the two counts in that order. */
+  private void valuesInOtherClients(long foreign, long own) {
+    when(valuesQuery.uniqueResult()).thenReturn(foreign, own);
+  }
+
+  @Test
+  public void aDefinitionWithValuesCannotBeDeleted() {
+    valuesInOtherClients(0L, 2L);
+
+    assertRefused(() -> handler.onDelete(deletion()), ConfigurableAttributeRules.MSG_DEFINITION_IN_USE);
+  }
+
+  @Test
+  public void aDefinitionWithoutValuesCanBeDeleted() {
+    valuesInOtherClients(0L, 0L);
+
+    handler.onDelete(deletion());
+
+    verify(valuesQuery, org.mockito.Mockito.times(2)).uniqueResult();
+  }
+
+  @Test
+  public void aDefinitionOfAnotherClientAnswersNotFoundBeforeAnyCount() {
+    ownedBy(OTHER_CLIENT);
+    valuesInOtherClients(1L, 1L);
+
+    OBException refused = assertThrows(OBException.class, () -> handler.onDelete(deletion()));
+
+    assertEquals("Record not found", refused.getMessage());
+    verify(valuesQuery, never()).uniqueResult();
+  }
+
+  /** A value of another client on an own definition is corrupt data: it must not turn into a keyed refusal. */
+  @Test
+  public void aCorruptCrossClientValueAnswersNotFoundNeverTheInUseRefusal() {
+    valuesInOtherClients(1L, 1L);
+
+    OBException refused = assertThrows(OBException.class, () -> handler.onDelete(deletion()));
+
+    assertEquals("Record not found", refused.getMessage());
+  }
+
+  @Test
+  public void theForeignValueCountIsBoundToTheOwnersClient() {
+    valuesInOtherClients(0L, 0L);
+
+    handler.onDelete(deletion());
+
+    verify(valuesQuery).setParameter("definition", DEFINITION_ID);
+    verify(valuesQuery).setParameter("client", OWN_CLIENT);
+  }
+
+  @Test
+  public void anotherEntityOfTheObservedTypeIsIgnored() {
+    EntityDeleteEvent event = mock(EntityDeleteEvent.class);
+    BaseOBObject other = mock(BaseOBObject.class);
+    when(other.getEntity()).thenReturn(entity);
+    when(event.getTargetInstance()).thenReturn(other);
+
+    handler.onDelete(event);
+
+    verify(valuesQuery, never()).uniqueResult();
   }
 }

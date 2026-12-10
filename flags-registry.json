@@ -1214,18 +1214,28 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesTest.java",
-            "expected": true,
             "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; a document out of draft 422 ETGO_CustomFieldRecordNotEditable while a table without DocStatus is always editable; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldRecordCleanupTest.java",
-            "expected": true,
             "note": "ETP-6588, tester-go: deleting a record of an observed entity deletes only its values, of its client, on its table; the observed entities are the header tables of the allowlist, each once; a failed resolution is not cached and never fails the unrelated write. Without it an orphan regression is invisible."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesIntegrationTest.java",
             "expected": true,
             "note": "ETP-6588, tester-go: OBBaseTest isolation between clients (read, write and record delete with another client's ids) and draft-only on a real C_Order, plus a record and its values created in one transaction. Mockito cannot prove tenant isolation, which is the point of the scope."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeValueInputTest.java",
+            "note": "ETP-6588: JSON to typed value per type (T/L string, N BigDecimal, D LocalDate with the time part dropped) and the refusal code and message key of each bad input."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeTargetResolverTest.java",
+            "note": "ETP-6588: isEditable by column semantics: DocStatus only, Processed only, both, neither, Boolean vs 'Y' text."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeDefinitionValueCountTest.java",
+            "note": "ETP-6588: valueCount per definition row, own-client counting, zero for unused, nothing queried when there is nothing to count."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",
