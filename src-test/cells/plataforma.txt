@@ -15,6 +15,11 @@ com.etendoerp.go.attributes.ConfigurableAttributeRulesTest
 com.etendoerp.go.attributes.CustomFieldTargetsTest
 com.etendoerp.go.attributes.CustomFieldsFlagTest
 com.etendoerp.go.attributes.AttributeValueEventHandlerTest
+com.etendoerp.go.attributes.AttributeValueInputTest
+com.etendoerp.go.attributes.AttributeTargetResolverTest
+com.etendoerp.go.attributes.AttributeDefinitionValueCountTest
+com.etendoerp.go.attributes.AttributeRecordValuesTest
+com.etendoerp.go.attributes.CustomFieldRecordCleanupTest
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest
@@ -719,6 +724,7 @@ com.etendoerp.go.accounts.DemoExpiryIntegrationTest
 com.etendoerp.go.attributes.AttributeTenantWriteGuardIntegrationTest
 com.etendoerp.go.attributes.ProductAttributeQueryIntegrationTest
 com.etendoerp.go.attributes.ProductAttributeValueRulesIntegrationTest
+com.etendoerp.go.attributes.AttributeRecordValuesIntegrationTest
 com.etendoerp.go.hubspot.DalHubSpotOutboxStoreIntegrationTest
 com.etendoerp.go.mcp.McpPropertyPathFilterIntegrationTest
 com.etendoerp.go.mcp.NeoWidgetMcpIntegrationTest
