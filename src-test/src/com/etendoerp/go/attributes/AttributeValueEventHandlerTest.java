@@ -18,12 +18,14 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.never;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -357,6 +359,41 @@ public class AttributeValueEventHandlerTest {
     recordIsEditable(false);
 
     assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+  }
+
+  /**
+   * A completed order: the real lock table gives its window the DOCUMENT rule, whose answer for a record out of draft
+   * ({@code AttributeTargetResolverTest}) refuses deleting its single value.
+   */
+  @Test
+  public void aSingleValueOfACompletedDocumentCannotBeDeleted() {
+    EntityDeleteEvent event = deleteOf(updateOf(OWN_CLIENT, OWN_ORG));
+    definitionOfWindow("sales-order");
+    documentRuleAnswers(false);
+
+    assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+    resolver.verify(() -> AttributeTargetResolver.isEditable(any(), eq(CustomFieldLock.DOCUMENT)));
+  }
+
+  /** Re-saving a value unchanged on a draft document passes every rule: nothing refuses a no-op write. */
+  @Test
+  public void aNoOpUpdateOfADraftDocumentPasses() {
+    EntityUpdateEvent event = passingUpdate(); // previous state == current state, value included
+    definitionOfWindow("sales-order");
+    documentRuleAnswers(true);
+
+    assertDoesNotThrow(() -> handler.onUpdate(event));
+    resolver.verify(() -> AttributeTargetResolver.isEditable(any(), eq(CustomFieldLock.DOCUMENT)));
+  }
+
+  /**
+   * The real lock table; only the DOCUMENT rule answers {@code editable}, any other rule refuses, so a wrong lookup
+   * cannot pass.
+   */
+  private void documentRuleAnswers(boolean editable) {
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenCallRealMethod();
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(false);
+    resolver.when(() -> AttributeTargetResolver.isEditable(any(), eq(CustomFieldLock.DOCUMENT))).thenReturn(editable);
   }
 
   @Test

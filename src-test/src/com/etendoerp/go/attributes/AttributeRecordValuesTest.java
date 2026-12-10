@@ -547,6 +547,18 @@ public class AttributeRecordValuesTest {
     assertNothingWritten();
   }
 
+  /** A role that can only read the window reads its record's custom fields but cannot write them. */
+  @Test
+  public void readAccessAloneIsRefusedOnWrite() throws Exception {
+    access.when(() -> NeoAccessHelper.hasWindowAccess(anyString(), anyString()))
+        .thenAnswer(i -> "GET".equals(i.getArgument(1)));
+
+    row(AttributeRecordValues.read(params("sales-order", RECORD_ID)));
+    assertError(AttributeRecordValues.write(write(new JSONObject())), 403, "forbidden", null);
+
+    assertNothingWritten();
+  }
+
   @Test
   public void aWriteOnAMissingOrForeignRecordIsTheSame404AsARead() throws Exception {
     filteredRecord = null;

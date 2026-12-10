@@ -279,6 +279,23 @@ public class CustomFieldRecordCleanupTest {
     verify(deleteQuery).executeUpdate();
   }
 
+  /** Cleanup is data integrity, not a feature: gating it on the flag would leave orphans exactly while it is off. */
+  @Test
+  public void valuesAreDeletedEvenWhileTheCustomFieldsFlagIsOff() {
+    when(resolveQuery.list()).thenReturn(rows(row("sales-order", "header", "259")));
+    when(deleteQuery.executeUpdate()).thenReturn(2);
+
+    try (MockedStatic<CustomFieldsFlag> flag = mockStatic(CustomFieldsFlag.class)) {
+      flag.when(CustomFieldsFlag::isEnabled).thenReturn(false);
+      flag.when(() -> CustomFieldsFlag.isEnabled(any(), any())).thenReturn(false);
+
+      cleanup.onDelete(deleteOf(recordOf(orderEntity)));
+    }
+
+    verify(deleteQuery).setParameter("record", RECORD_ID);
+    verify(deleteQuery).executeUpdate();
+  }
+
   @Test
   public void aRecordOfAnEntityThatIsNotObservedKeepsEverythingUntouched() {
     when(resolveQuery.list()).thenReturn(rows(row("sales-order", "header", "259")));
