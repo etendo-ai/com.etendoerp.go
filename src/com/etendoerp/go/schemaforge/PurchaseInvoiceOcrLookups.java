@@ -492,9 +492,10 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
 
   /**
    * The city of each partner's first (oldest) active address, one query for all of them. A failure
-   * only costs the cities: the caller keeps name and tax id.
+   * only costs the cities: the caller keeps name and tax id. Also used by the vendor selector's
+   * tax id and city (ETP-6361, {@code VendorSelectorDetailsPolicy}).
    */
-  private static Map<String, String> firstCities(List<BusinessPartner> partners) {
+  public static Map<String, String> firstCities(List<BusinessPartner> partners) {
     Map<String, String> cities = new HashMap<>();
     if (partners.isEmpty()) {
       return cities;

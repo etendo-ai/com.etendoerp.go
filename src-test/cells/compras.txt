@@ -43,6 +43,13 @@ com.etendoerp.go.schemaforge.InvoiceInboxSummaryTest
 com.etendoerp.go.schemaforge.InvoiceInboxTelemetryTest
 com.etendoerp.go.schemaforge.InvoiceInboxUploadEndpointTest
 com.etendoerp.go.schemaforge.InvoiceInboxValidatorTest
+com.etendoerp.go.schemaforge.InvoiceInboxVendorSearchTest
+com.etendoerp.go.schemaforge.InvoiceInboxCleanEntityTest
+com.etendoerp.go.schemaforge.InvoiceInboxDuplicatesRefreshTest
+com.etendoerp.go.schemaforge.InvoiceInboxListOrderTest
+com.etendoerp.go.schemaforge.InvoiceInboxReprocessMergeTest
+com.etendoerp.go.schemaforge.InvoiceInboxReprocessTest
+com.etendoerp.go.schemaforge.selector.policy.VendorSelectorDetailsPolicyTest
 com.etendoerp.go.schemaforge.NeoOcrConfigEndpointTest
 com.etendoerp.go.schemaforge.PaymentDetailsHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandlerTest

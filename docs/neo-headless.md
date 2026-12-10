@@ -3073,14 +3073,19 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   `step_failed {step, n?, name?, reason, missing?[]}` (`step` is `vendor`, `vendorAddress`, `header`, `line`,
   `product` or `creation`; `n` is the 1-based line, `name` the new product, `reason` the pipeline's own
   message, `missing` the field names it reports), used only when the operation gave a
-  message of its own, `step_refused_status {step, status}` (same `step`, plus `n` for a line step and `name`
+  message of its own (plus `messageKeys[]`, the AD message keys that operation named in its own
+  `error.messageKeys`, when it named any), `step_refused_status {step, status}` (same `step`, plus `n` for a line step and `name`
   for a new product step; `status` is the HTTP status) when a step was refused with NO message, so the only
   text left is the batch's generic "Operation 'x' rejected by server": the user sees the step and the status
   instead of that generic text, and the server logs a WARN with the operation id, the status and ONLY the
   keys and length of the refused body, never its values, `search_key_exists {step, n?, name?}` and the catch-all
   `refused {message}` for text that arrives already built from outside (the `OBException` message of the
   completion, an SIF preset refusal, a classified NEO failure): that one cannot be an identifier, the raw
-  message is kept in `params.message`. If the value would exceed 2000 characters, only `text` and the string
+  message is kept in `params.message`, next to `params.messageKeys[]` (ETP-6361) when the refusal named AD
+  message keys: the completion's business refusal is an `InvoiceCompletionService.CompletionRefusal` (still an
+  `OBException`) that carries the keys of the process answer (a document dated in a period that is not open
+  names `PeriodNotAvailable`), and a classified failure carries its `error.messageKeys`. The keys are the stable
+  identity the SPA translates by (`translateBackendError` with `messageKeys`); the text stays the English default. If the value would exceed 2000 characters, only `text` and the string
   values of `params` are shortened (with `...`), never the JSON itself: the stored value always parses.
   Rows written before this change hold legacy free text (a value that does not start with `{` or lacks `v` and
   `code`): readers return it as it is. The review answer returns `errorDetail` as the raw stored string (back
@@ -3166,6 +3171,99 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   processed or edited, never for a confirmed one). `TOTAL_MISMATCH` is left as it was at confirm (it records
   that the document diverged; nothing reads it for a confirmed row). Rows confirmed BEFORE this change keep
   their old list value (the feature is unreleased behind the flag, no data-fix); their panel is already right.
+
+**Listing, global discount, reprocess, purge and vendor search (ETP-6361).** The wire contract the SPA
+implements is `docs/plans/ETP-6361-api-contract.md`; the behaviour, in short:
+
+- **List record keys `vendorState` / `vendorCandidates`** (ETP-6361). `InvoiceInboxHeaderHandler.afterHandle` adds two keys to every record of a LIST page (not to a single
+  record, not to actions; they are not `ETGO_SF_FIELD` columns, so `responseEnrichedFields()` declares them): `vendorState` (`linked` | `new` | `ambiguous` | `none`) and
+  `vendorCandidates` (only with `ambiguous`, the number of candidate vendors stored in `CURRENT_DATA`) and `vendorCandidatesCapped` (only with `ambiguous`; `true` when that number reached `InboxDocument.VENDOR_CANDIDATE_LIMIT`, the 10 the matcher keeps, so the real number may be higher and the SPA shows "10+"). Only a CRUD list read is enriched (`NeoEndpointType.CRUD` with no record id). `InvoiceInboxVendorState` derives them with no schema change: a row with
+  a linked `businessPartner` is `linked`; a `PROCESSING` row gets no key; a `CONFIRMED` row without a partner gets no key (its vendor may have been created at confirm, so `new`
+  would be false); a row with no `extractedName` is `none` (a tax id alone is not read); otherwise the page's documents are read in one query (`d.id in (:ids)`, the caller's readable
+  clients/organizations) and `header.vendor.state` / `candidates` parsed (a missing or unreadable document, an unknown state or an `ambiguous` with no candidate is `none`). A failure
+  is logged and the page is answered unchanged. The SPA's Proveedor cell reads them ("Proveedor nuevo" / "N Coincidencias").
+- **List order and filters** (`GET /sws/neo/invoice-inbox/header`). `InvoiceInboxHeaderHandler.orderedPage`
+  (`NeoHandler.orderedPage`, the same hook as the product Movements tab) serves the order through
+  `InvoiceInboxListOrder`, a closed table: `_sortBy` (comma separated, `-` = descending, at most three) only
+  selects among `fileName`, `source`, `sender`, `created`, `businessPartner` (linked vendor name, else
+  `extractedName`), `extractedName`, `orderReference`, `invoiceDate`, `grandTotalAmount`, `status`, `errorCode`;
+  an unknown key is ignored and no request text ever reaches the query. Fixed rules: `PROCESSING` rows first,
+  the requested key next with EMPTY values (null or blank) last in both directions, then newest first (`creationDate`
+  desc), then the id; no `_sortBy` = newest first. `ERROR` is no longer first. Filters are the standard `criteria`
+  (nothing new): upload date uses `creationDate` (a `created` criterion is silently ignored, it is only a response
+  alias), origin `source` / `sender`, vendor `businessPartner`, free text as one AdvancedCriteria `or`
+  (`fileName`, `extractedName`, `extractedTaxID`, `orderReference`, `sender`, `businessPartner$_identifier`).
+  Core joins the vendor with an INNER join for a vendor-identifier filter (and for any criterion on `businessPartner`),
+  which would drop from the `or` every document that has no vendor yet, so `InvoiceInboxVendorSearch` rewrites that
+  leaf (`iContains` / `contains`) before the query into `id inSet [ids of the readable documents whose linked vendor's
+  name, search key or tax id contain the text]` (the newest 5000 matches, text bound as a parameter). The lookup only
+  counts documents in the statuses the request restricts the whole list to (a `status` `equals` / `inSet` leaf at the
+  top level or inside an `and`, never inside an `or`; without one, every status but `DISCARDED`), so a heavy vendor's
+  documents in other tabs cannot fill the cap and push an older pending one out. The client keeps sending the
+  identifier leaf and must not send `businessPartner` criteria inside an `or`.
+  `totalRows` is the size of the whole filtered set on every page. `sender` and `created` are in the row payload.
+- **Global discount.** `document.header.discount` (percent 0..100, four decimals) in `CURRENT_DATA`; absent = none.
+  The OCR schema (`ocr-config.json`) asks `global_discount_percent` / `global_discount_amount`; the server derives
+  the percent (`InboxMatcher`: the printed percent wins, an amount becomes `amount / net of the lines x 100`, HALF_UP
+  4 decimals; zero or absent = none). It is edited with `apply` (`{updated, operations:[{op:"setHeader", discount: <number|null>}]}`) (null or 0
+  removes it): out of 0..100 (both included, the limits of the invoice and order windows), negative or not a number
+  answers `422 invalid_discount` (`error.field`, `error.min`, `error.max` inside the `error` object) and persists
+  NOTHING (the request is atomic); a changed value marks the document `ADJUSTED`. An OCR value out of range is kept
+  as read and the validator reports `discount` among `validation.missing`, so the row is `ERROR` /
+  `MISSING_FIELDS` until a person fixes it. Totals (`InvoiceInboxTotals`, shared cases with the SPA in the totals
+  fixtures): per group of lines with the same rate and rounding mode, `D = round(sum(net) x pct / 100)`,
+  `base' = sum(net) - D`, D mode tax `round(base' x rate / 100)`, L mode tax `sum(round(lineNet x rate / 100)) -
+  round(D x rate / 100)`; lines without a rate are not discounted (as `TotalDiscountService`). The document total,
+  the list `grandTotalAmount` and the mismatch banner all use it. **Confirm** sets `etgoTotalDiscount` on the created
+  invoice and calls `TotalDiscountService.recalculate` before completing, as completing a purchase invoice with a
+  total discount does (`InvoiceInboxConfirmWork.applyGlobalDiscount`).
+- **Reprocess** (`POST /sws/neo/invoice-inbox/reprocess`, `InvoiceInboxReprocess`; flag first, then window access).
+  Body `{"ids":[...]}`, 1 to 20 distinct ids (`400 invalid_request` / `400 too_many_documents`, nothing queued).
+  `200 {queued, skipped, results:[{id, outcome: queued|skipped, status, reason}]}` in request order; `reason` is
+  `processing`, `confirmed`, `discarded`, `not_found` (also another client's id) or `org_not_allowed`.
+  `PENDING_REVIEW`, `READY` and `ERROR` rows are requeued in ONE conditional statement (`PROCESSING`, lease and
+  attempts cleared, `error_code` cleared, `reviewed` cleared) and committed before the worker is told. The
+  `ERROR_DETAIL` of the requeued row holds the marker `{"v":1,"code":"reprocess",...}` (no schema change): that is
+  what makes the claimed pass a reprocess. The worker (`InvoiceInboxProcessor.reprocess`) makes ONE new OCR call,
+  builds the new document, and lays the user's edits over it (`InvoiceInboxReprocessMerge`): an edit is whatever the
+  stored `CURRENT_DATA` has that `InboxMatcher.build(previous EXTRACTED_DATA)` (the baseline) would not give. Carried:
+  document number, date, global discount, a vendor the user chose or created, a currency the user chose, changed
+  payment terms, and per line the typed description, quantity, price, rate, discount, a product the user chose or
+  created, a tax the user chose; a removed line stays removed; a line added by hand is kept; a line the new reading
+  lost is kept only if it had been edited. Then taxes of the carried rates, duplicates, totals and the verdict are
+  recomputed (`InvoiceInboxApplyRecompute`). The new reading REPLACES `EXTRACTED_DATA` in the final write; `ADJUSTED` is
+  never cleared; a row ends `PENDING_REVIEW` (or `ERROR` with its code) with `reviewed=false`. A document the new
+  reading finds addressed to another company is not merged. If the OCR fails, the row ends `ERROR`
+  (`UNREADABLE` / `SERVICE_FAILURE`) and keeps its stored document, edits included.
+- **Duplicate warning on open.** `review` asks `InvoiceInboxDuplicates.refreshForOpen` for editable rows: one bounded query
+  (50 rows, not `DISCARDED`, only organizations the role can read) replaces `document.header.duplicate.inbox` and the
+  `duplicate_in_inbox` notice in the ANSWER. Nothing is written.
+- **Purge of discarded documents.** `InvoiceInboxPurgeConfigStartup` makes sure Log Clean Up (`OBULOG_CONFIG`) has
+  one row for `ETGO_INCOMING_DOCUMENT`: column `DISCARDED_AT`, 90 days, `status = 'DISCARDED'`, system level. It is
+  created only when the table has no row (to stop the purge, deactivate the row; do not delete it).
+  `InvoiceInboxCleanEntity` (`@Qualifier("ETGO_Incoming_Document")` over `CleanEntity`) deletes the attachments of
+  the selected rows through `AttachImplementationManager` and then lets the default cleaner delete the WHOLE row
+  (current and extracted data included, no audit kept). **The purge never runs by itself: an administrator must
+  schedule the `Log Clean Up` process** (General Setup > Process Scheduling > Process Request: new request, process
+  `Log Clean Up`, Timing `Scheduled`/daily, then Schedule Process; with the system administrator role, as the
+  process is system level). Without that request discarded documents are never purged. The 90 days live in the
+  `OBULOG_CONFIG` row (column `OLDER_THAN`), not in the list answer: the SPA mirrors the constant (the list does not
+  serve it).
+- **Known limitation of reprocess (baseline).** The baseline is rebuilt at reprocess time with TODAY's matcher and
+  catalog (vendors, products, taxes), not the ones in force when the first reading was stored. If the catalog or the
+  matching rules changed in between, the differences between the stored document and that baseline are treated as the
+  user's edits and carried over the new reading. A row with no earlier reading at all (`UNREADABLE` /
+  `SERVICE_FAILURE`, `EXTRACTED_DATA` empty) uses the empty document as baseline: everything typed by hand counts
+  as an edit. A vendor or product left as `new` by the MATCHER at the previous reading is NOT an edit (it may exist
+  in the catalog by now, and the new reading re-matches it, e.g. by tax id); the user's own creation is: `apply`
+  writes `userCreated: true` on the vendor / product of a `newVendor` / `newProduct` that changed something (a
+  `selectVendor` / `selectProduct` removes it). Rows saved before the marker keep the old rule (a vendor whose
+  `extracted` block differs from the baseline's, a product draft with a `name`).
+- **Vendor selector details.** `GET /sws/neo/purchase-invoice/header/selectors/C_BPartner_ID?isVendor=Y...` also returns
+  `taxId` and `city` per item (`VendorSelectorDetailsPolicy`; city of the partner's first active address). Only keys are
+  added: `id`, `label` and paging are unchanged.
+- New texts (`ETGO_InvoiceInbox*`, English in `InvoiceInboxMessages`, Spanish in `neo_hints_es.properties`):
+  `InvalidDiscount`, `ReprocessInvalidRequest`, `ReprocessTooMany`. The SPA translates the codes of the answers.
 
 **Known limits.** One similarity search per line; AI spend of the worker's OCR calls is probably
 not recorded by `CopilotToolUsageRecorder` (the client calls the service directly; not verified).

@@ -86,6 +86,42 @@ public class InvoiceCompletionServiceTest {
     return result;
   }
 
+  /**
+   * ETP-6361: the refusal also carries the AD message keys the process named (here the period key,
+   * recognised by {@code NeoProcessService.translateClassicResult}), so a caller that records the
+   * reason can publish an identity instead of prose. Still an {@link OBException}.
+   */
+  @Test
+  public void completeInvoiceOrThrow_businessErrorWithKey_carriesTheMessageKeys() {
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+    when(processInvoiceUtil.process(
+        eq("inv-throw-key"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenReturn(errorResult("@PeriodNotAvailable@"));
+
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
+
+      try {
+        InvoiceCompletionService.completeInvoiceOrThrow("inv-throw-key", null);
+        fail("A business rejection must abort the caller, not return normally");
+      } catch (InvoiceCompletionService.CompletionRefusal e) {
+        assertTrue("The refusal is still an OBException", e instanceof OBException);
+        assertTrue("The period key must travel with the refusal: " + e.messageKeys(),
+            e.messageKeys().contains("PeriodNotAvailable"));
+      }
+    }
+  }
+
   /** Builds a business-error {@link OBError}, the shape returned when a rule rejects completion. */
   private static OBError errorResult(String message) {
     OBError result = new OBError();

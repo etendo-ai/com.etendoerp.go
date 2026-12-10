@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_HEADER;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_VALIDATION;
 
 import java.io.File;
@@ -219,6 +220,10 @@ public final class InvoiceInboxProcessor {
     // organizations (OBQuery/OBCriteria apply them in admin mode too), so no other tenant's data
     // is reachable.
     inAdminMode(() -> {
+      if (claimed.reprocess()) {
+        reprocess(id, claimed, type.get());
+        return null;
+      }
       JSONObject extraction = extractionOf(id, claimed, type.get());
       if (extraction != null) {
         matchAndStore(id, extraction, type.get(), claimed.orgId());
@@ -249,6 +254,20 @@ public final class InvoiceInboxProcessor {
     if (claimed.extractedData() != null) {
       return new JSONObject(claimed.extractedData());
     }
+    JSONObject payload = readFresh(id, type);
+    if (payload != null) {
+      store.storeExtracted(id, payload.toString());
+    }
+    return payload;
+  }
+
+  /**
+   * Reads the main attachment with the OCR (one call, retried only when the failure may pass),
+   * outside any transaction. {@code null} when the row was ended as {@code UNREADABLE} or
+   * {@code SERVICE_FAILURE}; the caller stores the answer.
+   */
+  private JSONObject readFresh(String id, OcrDocType type)
+      throws IOException, JSONException, InterruptedException {
     File file = NeoAttachmentsHelper.copyMainAttachmentToTemp(IncomingDocument.TABLE_NAME, id);
     OBDal.getInstance().rollbackAndClose();
     if (file == null) {
@@ -263,7 +282,6 @@ public final class InvoiceInboxProcessor {
       }
       payload.put("_meta", new JSONObject().put("docType", type.getSpec())
           .put("extractedAt", new Date().getTime()));
-      store.storeExtracted(id, payload.toString());
       return payload;
     } catch (OcrUnavailableException e) {
       log.warn("Invoice inbox: the extraction service failed for {} (retryable: {})", id,
@@ -305,6 +323,98 @@ public final class InvoiceInboxProcessor {
     JSONObject document = new InboxMatcher(lookups.get(), orgId).build(extraction);
     OBDal.getInstance().rollbackAndClose();
     persist(id, document);
+  }
+
+  /**
+   * The worker side of a REPROCESS (ETP-6361): one new OCR call, a new match, and the user's edits
+   * laid over it ({@link InvoiceInboxReprocessMerge}). The edits are what the stored document has
+   * that the matcher would not build from the PREVIOUS extraction: the baseline. When the new
+   * reading fails the row ends in {@code ERROR} and keeps its stored document, edits included.
+   */
+  private void reprocess(String id, Claimed claimed, OcrDocType type)
+      throws IOException, JSONException, InterruptedException {
+    JSONObject extraction = readFresh(id, type);
+    if (extraction == null) {
+      return;
+    }
+    Optional<OcrLookups> lookups = OcrLookupsRegistry.forResolver(type.getResolver());
+    if (lookups.isEmpty()) {
+      store.fail(id, ERR_SERVICE);
+      return;
+    }
+    InboxMatcher matcher = new InboxMatcher(lookups.get(), claimed.orgId());
+    JSONObject fresh = matcher.build(extraction);
+    JSONObject baseline = baselineOf(matcher, claimed.extractedData(), id);
+    InvoiceInboxReprocessMerge.Result merged = InvoiceInboxReprocessMerge.merge(
+        parseOrNull(claimed.currentData()), baseline, fresh);
+    OBDal.getInstance().rollbackAndClose();
+    persistReprocessed(id, merged, extraction, lookups.get());
+  }
+
+  /**
+   * What the matcher builds from the previous extraction. A row that never had one (the worker could
+   * not read it: {@code UNREADABLE} / {@code SERVICE_FAILURE} keep {@code EXTRACTED_DATA} empty) has
+   * the empty document as baseline, so everything the person typed on its skeleton counts as an edit.
+   * {@code null} only when the previous extraction exists but cannot be rebuilt: no edit can be told.
+   */
+  private static JSONObject baselineOf(InboxMatcher matcher, String previous, String id) {
+    try {
+      if (previous == null || previous.isBlank()) {
+        return InvoiceInboxReview.skeleton();
+      }
+      return matcher.build(new JSONObject(previous));
+    } catch (JSONException | RuntimeException e) {
+      log.warn("Invoice inbox: the previous reading of {} cannot be rebuilt, no edit can be told: {}",
+          id, e.getClass().getSimpleName());
+      return null;
+    }
+  }
+
+  private static JSONObject parseOrNull(String stored) {
+    try {
+      return stored == null || stored.isBlank() ? null : new JSONObject(stored);
+    } catch (JSONException e) {
+      return null;
+    }
+  }
+
+  /**
+   * The final write of a reprocess: the new reading replaces the stored one, the merged document
+   * becomes the current one with what the carried edits change recomputed, and the row waits for the
+   * review again ({@code reviewed} cleared). {@code ADJUSTED} is not touched: once set it stays.
+   */
+  private void persistReprocessed(String id, InvoiceInboxReprocessMerge.Result merged,
+      JSONObject extraction, OcrLookups lookups) throws JSONException {
+    if (!store.lockIfProcessing(id)) {
+      OBDal.getInstance().rollbackAndClose();
+      return;
+    }
+    IncomingDocument row = OBDal.getInstance().get(IncomingDocument.class, id);
+    JSONObject document = merged.document();
+    if (merged.anyEdit()) {
+      InvoiceInboxApply.Edit edit = new InvoiceInboxApply.Edit(document, lookups, row);
+      edit.vendorChanged = merged.vendorCarried();
+      edit.dateChanged = merged.dateCarried();
+      edit.docNoChanged = merged.docNoCarried();
+      edit.taxLines.addAll(merged.rateEditedLines());
+      InvoiceInboxApplyRecompute.recompute(edit);
+    }
+    InvoiceInboxDuplicates.replaceInbox(document,
+        InvoiceInboxDuplicates.find(row, document.getJSONObject(K_HEADER)));
+    InvoiceInboxValidator.Result verdict = InvoiceInboxLiveChecks.verdict(document, row);
+    document.put(K_VALIDATION, verdict.toJson());
+    row.setExtractedData(extraction.toString());
+    row.setCurrentData(document.toString());
+    InvoiceInboxSummary.syncFrom(document, row);
+    row.setStatus(InvoiceInboxStatusPolicy.PENDING_REVIEW);
+    row.setErrorCode(null);
+    row.setErrorDetail(null);
+    row.setReviewed(false);
+    InvoiceInboxStatusPolicy.apply(row, verdict);
+    row.setProcessingLease(null);
+    row.setProcessedAt(new Date());
+    OBDal.getInstance().save(row);
+    OBDal.getInstance().commitAndClose();
   }
 
   /** The final write: one transaction, only while the row is still {@code PROCESSING}. */

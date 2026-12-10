@@ -50,15 +50,24 @@ class InvoiceInboxWorkStore {
     private final String targetType;
     private final long attempts;
     private final String extractedData;
+    private final String currentData;
+    private final boolean reprocess;
 
     Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
         String extractedData) {
+      this(userId, clientId, orgId, targetType, attempts, extractedData, null, false);
+    }
+
+    Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
+        String extractedData, String currentData, boolean reprocess) {
       this.userId = userId;
       this.clientId = clientId;
       this.orgId = orgId;
       this.targetType = targetType;
       this.attempts = attempts;
       this.extractedData = extractedData;
+      this.currentData = currentData;
+      this.reprocess = reprocess;
     }
 
     String userId() {
@@ -85,6 +94,19 @@ class InvoiceInboxWorkStore {
     String extractedData() {
       return extractedData;
     }
+
+    /** The stored (possibly edited) document, {@code null} when there is none. Read for a reprocess. */
+    String currentData() {
+      return currentData;
+    }
+
+    /**
+     * Whether this pass is a REPROCESS (ETP-6361): the row was requeued by the user, so the file is
+     * read again with a new OCR call and the user's edits are re-applied on top of the new reading.
+     */
+    boolean reprocess() {
+      return reprocess;
+    }
   }
 
   /**
@@ -109,11 +131,13 @@ class InvoiceInboxWorkStore {
       return null;
     }
     Object[] row = (Object[]) session.createNativeQuery("SELECT createdby, ad_client_id, ad_org_id,"
-        + " target_type, processing_attempts, extracted_data FROM etgo_incoming_document"
+        + " target_type, processing_attempts, extracted_data, current_data, error_detail FROM"
+        + " etgo_incoming_document"
         + " WHERE etgo_incoming_document_id = :id").setParameter(P_ID, id).uniqueResult();
     OBDal.getInstance().commitAndClose();
     return new Claimed((String) row[0], (String) row[1], (String) row[2], (String) row[3],
-        ((Number) row[4]).longValue(), (String) row[5]);
+        ((Number) row[4]).longValue(), (String) row[5], (String) row[6],
+        InvoiceInboxReprocess.isMarker((String) row[7]));
   }
 
   /**
@@ -155,7 +179,8 @@ class InvoiceInboxWorkStore {
   /** Ends the row in {@code ERROR} with a code, only while it is still {@code PROCESSING}. */
   void fail(String id, String errorCode) {
     OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document SET status ="
-        + " 'ERROR', error_code = :code, processing_lease = NULL, processed_at = now()"
+        + " 'ERROR', error_code = :code, error_detail = NULL, processing_lease = NULL,"
+        + " processed_at = now()"
         + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'")
         .setParameter("code", errorCode).setParameter(P_ID, id).executeUpdate();
     OBDal.getInstance().commitAndClose();
@@ -168,7 +193,8 @@ class InvoiceInboxWorkStore {
   void failOrRelease(String id, int maxAttempts) {
     Session session = OBDal.getInstance().getSession();
     int failed = session.createNativeQuery("UPDATE etgo_incoming_document SET status = 'ERROR',"
-        + " error_code = 'SERVICE_FAILURE', processing_lease = NULL, processed_at = now()"
+        + " error_code = 'SERVICE_FAILURE', error_detail = NULL, processing_lease = NULL,"
+        + " processed_at = now()"
         + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'"
         + " AND processing_attempts >= :max").setParameter(P_ID, id)
         .setParameter(P_MAX, maxAttempts).executeUpdate();
@@ -194,8 +220,8 @@ class InvoiceInboxWorkStore {
   /** Ends, as {@code SERVICE_FAILURE}, the rows that ran out of passes and have no live lease. */
   int failExhausted(int maxAttempts) {
     int count = OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document"
-        + " SET status = 'ERROR', error_code = 'SERVICE_FAILURE', processing_lease = NULL,"
-        + " processed_at = now() WHERE status = 'PROCESSING' AND processing_attempts >= :max AND "
+        + " SET status = 'ERROR', error_code = 'SERVICE_FAILURE', error_detail = NULL,"
+        + " processing_lease = NULL, processed_at = now() WHERE status = 'PROCESSING' AND processing_attempts >= :max AND "
         + UNLEASED).setParameter(P_MAX, maxAttempts).executeUpdate();
     OBDal.getInstance().commitAndClose();
     return count;
