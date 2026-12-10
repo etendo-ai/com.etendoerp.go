@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -690,6 +691,69 @@ public class CalloutRequestBuilderTest {
 
     // Pre-existing value must NOT be overwritten by formState id
     assertEquals("ALREADY-SET", params.get("inpcOrderId")[0]);
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // lacksParentRecord (ETP-6277)
+  // ─────────────────────────────────────────────────────────────────────
+
+  /** A child tab (level 1) under a C_Order parent tab; the child has no columns of its own. */
+  private Tab childTabUnderOrderParent() {
+    Tab parentTab = mockTab("parent", 10L, 0L);
+    Tab childTab = mockTab("child", 20L, 1L);
+    Window window = mock(Window.class);
+    when(childTab.getWindow()).thenReturn(window);
+    when(window.getADTabList()).thenReturn(Arrays.asList(parentTab, childTab));
+    Table parentTable = mock(Table.class);
+    when(parentTab.getTable()).thenReturn(parentTable);
+    when(parentTable.getDBTableName()).thenReturn("C_Order");
+    when(dal.get(Tab.class, "parent")).thenReturn(parentTab);
+    return childTab;
+  }
+
+  @Test
+  public void lacksParentRecord_topLevelTab_isFalse() throws Exception {
+    Tab tab = mock(Tab.class);
+    when(tab.getTabLevel()).thenReturn(0L);
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(tab, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_nullTabLevel_isFalse() throws Exception {
+    Tab tab = mock(Tab.class);
+    when(tab.getTabLevel()).thenReturn(null);
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(tab, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithNoParentFound_isFalse() throws Exception {
+    Tab childTab = mockTab("child", 20L, 1L);
+    Window window = mock(Window.class);
+    when(childTab.getWindow()).thenReturn(window);
+    when(window.getADTabList()).thenReturn(Collections.singletonList(childTab));
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(childTab, new JSONObject()));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithOwnIdOnly_isFalse() throws Exception {
+    // Same as injectParentId: an update of an existing line carries its id, never skipped.
+    Tab childTab = childTabUnderOrderParent();
+    assertFalse(CalloutRequestBuilder.lacksParentRecord(childTab,
+        new JSONObject().put("id", "LINE-1")));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithNothing_isTrue() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab, new JSONObject()));
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab, null));
+  }
+
+  @Test
+  public void lacksParentRecord_childTabWithBlankId_isTrue() throws Exception {
+    Tab childTab = childTabUnderOrderParent();
+    assertTrue(CalloutRequestBuilder.lacksParentRecord(childTab,
+        new JSONObject().put("id", "  ")));
   }
 
   // ─────────────────────────────────────────────────────────────────────
