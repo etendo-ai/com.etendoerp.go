@@ -239,7 +239,7 @@ class McpDocumentPdfToolTest {
       String hint = result.getString("hint");
       assertTrue(hint.contains("ask again in a few seconds"), hint);
       assertTrue(hint.contains("server could not generate it"), "the report comes last: " + hint);
-      assertTrue(hint.contains("etendo_feedback"), hint);
+      assertFalse(hint.contains("etendo_feedback"), hint);
       assertFalse(hint.contains("preview"), hint);
       assertTrue(hint.contains("draft"), "a draft never has a PDF: " + hint);
       assertFalse(hint.contains("supplier"), "no supplier talk on a rendered document: " + hint);

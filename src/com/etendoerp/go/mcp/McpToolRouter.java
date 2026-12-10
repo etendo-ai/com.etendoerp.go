@@ -506,6 +506,10 @@ public class McpToolRouter {
     // Position is ETP-5405's and is load-bearing: AFTER the parent gate above, so a provider
     // cannot serve rows belonging to a parent the caller never asked about (IMP-40), and before
     // getAdTabOrThrow, so a tab-less entity is reached at all.
+    //
+    // ETP-6248: such a list skips buildWhereFromFilters below, so the caller's filters and orderBy
+    // are settled on the provided rows instead (McpProvidedListQuery): the customization's own
+    // inputs are left to it, the rest are applied before paging or refused, never dropped.
     JSONObject handled = McpHookExecutor.runReadProvider(specName, entityName, null, sfEntity,
         McpHookExecutor.buildReadProviderParams(filters, parentId, offset, limit, orderBy), args,
         offset, limit);
@@ -710,7 +714,7 @@ public class McpToolRouter {
     // IMP-5 clause (iii): see handleList — flatten last, after every stage that reads the wrapper.
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(responseJson);
     // ETP-5200: the link the agent hands the user. Header records only — a line has no app page.
-    McpRecordUrls.addRecordUrl(flat, specName, recordId,
+    McpRecordUrls.addRecordUrl(flat, spec, recordId,
         McpToolRouterSupport.isPrimaryTab(adTab));
     return wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }
@@ -831,13 +835,12 @@ public class McpToolRouter {
     // unmappable link on its own and attach the record to a parent nobody chose.
     McpWriteRequestSupport.requireApplicableParent(sfEntity,
         fields.optString(McpConstants.PARAM_PARENT_ID, null));
-    // ETP-5785: the parent must be a row of the caller's client or of System. Checked before the
-    // selector context, the defaults pass or resolveParentFK read it.
-    JSONObject unownedParent = McpWriteRequestSupport.refuseUnownedReferences(adTab, null,
-        fields.optString(McpConstants.PARAM_PARENT_ID, null),
-        NeoCrudHelper.snapshotBodyFields(fields));
-    if (unownedParent != null) {
-      return wrapAsErrorContent(unownedParent);
+    // ETP-4558 + ETP-5785: the declared field constraints (the same check REST and every batch
+    // create run in NeoWritePreflight), then the parent's ownership — both before the selector
+    // context, the defaults pass, resolveParentFK or any customization read the request.
+    JSONObject createRefusal = McpWritePreflight.createRefusal(sfEntity, adTab, fields);
+    if (createRefusal != null) {
+      return createRefusal;
     }
 
     String dalEntityName = adTab.getTable().getName();
@@ -1005,6 +1008,10 @@ public class McpToolRouter {
       errorObj.put("missingFields", missingFields);
       errorObj.put("hint", "Provide these fields in the request, or use etendo_selectors to find valid values for foreignKey fields");
       errorObj.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);
+      // ETP-6284: one missing field whose selector the entity serves itself is named, with the
+      // values on offer, as the entity's own refusal names it (structural, no entity named).
+      McpRefusalOptions.attachCustomizedOptions(errorObj, sfEntity, filteredBody,
+          parentIdValue);
       return wrapAsErrorContent(errorObj);
     }
 
@@ -1039,7 +1046,7 @@ public class McpToolRouter {
     NeoExtensionResult preDispatch = NeoExtensionDispatcher.dispatch(customizationRequest);
     NeoHandler handler = preDispatch.customization();
     if (preDispatch.response() != null) {
-      return McpHookExecutor.servedRecordResult(preDispatch.response(), specName, null, adTab);
+      return McpHookExecutor.servedRecordResult(preDispatch.response(), spec, null, adTab);
     }
 
     // Wrap for DefaultJsonDataService
@@ -1081,7 +1088,7 @@ public class McpToolRouter {
     // CRUD path a handler was written against; only the body handed to the agent is flattened.
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(responseJson);
     // ETP-5200: the id only exists in the response here, so it is read back from the flat body.
-    McpRecordUrls.addRecordUrl(flat, specName, null,
+    McpRecordUrls.addRecordUrl(flat, spec, null,
         McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
     // IMP-45: `ctx` is the context the callout cascade ran under, so it carries any field where the
@@ -1135,9 +1142,12 @@ public class McpToolRouter {
     if (targetRefusal != null) {
       return McpHookExecutor.neoResponseToMcpResult(targetRefusal);
     }
-    JSONObject updateOutOfScope = McpSpecScope.refusalFor(specName, entityName, adTab, recordId);
-    if (updateOutOfScope != null) {
-      return wrapAsErrorContent(updateOutOfScope);
+    // ETP-4558: the declared field constraints, after the target guard (a caller who cannot write
+    // the row never learns its constraints), on the fields as the agent sent them.
+    JSONObject updateRefusal = McpWritePreflight.updateRefusal(specName, entityName, sfEntity, adTab,
+        recordId, fields);
+    if (updateRefusal != null) {
+      return updateRefusal;
     }
 
 
@@ -1232,12 +1242,18 @@ public class McpToolRouter {
     JSONObject clearedError = McpWriteRequestSupport.rejectClearedMandatoryFields(filteredBody,
         adTab, dalEntity, SYSTEM_COLUMNS, SELECTOR_REFS, sfEntity, NeoLanguage.currentCode());
     if (clearedError != null) {
+      // ETP-6284: same naming of the field and its offered values as the create pre-check.
+      McpRefusalOptions.attachCustomizedOptions(clearedError, sfEntity, filteredBody, null);
       return wrapAsErrorContent(clearedError);
     }
 
     // Run the entity's NeoHandler pre-hook (parity with the REST CRUD path).
     // ETP-5415: routed through NeoExtensionDispatcher so this write is traced. Resolution and the
     // pre-hook contract are unchanged — any non-null response still short-circuits.
+    // ETP-6284: the caller's values as the pre-hook receives them (keys it sent only, not the
+    // callout re-fire's), to report what it rewrites as adjustedFields, as etendo_create does.
+    JSONObject updatePreHookValues = McpSupersededReconciler.snapshotCallerValues(filteredBody,
+        callerSentValues);
     NeoContext hookCtx = McpHookExecutor.buildHookContext(specName, entityName, HTTP_METHOD_PUT, recordId, filteredBody, adTab, sfEntity);
     hookCtx.setAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES, callerSentValues);
     NeoExtensionRequest extensionRequest = NeoExtensionRequest.builder()
@@ -1251,7 +1267,7 @@ public class McpToolRouter {
     NeoExtensionResult preDispatch = NeoExtensionDispatcher.dispatch(extensionRequest);
     NeoHandler handler = preDispatch.customization();
     if (preDispatch.response() != null) {
-      return McpHookExecutor.servedRecordResult(preDispatch.response(), specName, recordId,
+      return McpHookExecutor.servedRecordResult(preDispatch.response(), spec, recordId,
           adTab);
     }
     // ETP-6062: the target guard was waived for a customization that declared this update
@@ -1307,8 +1323,10 @@ public class McpToolRouter {
     JSONObject flat = McpToolRouterSupport.flattenCoreResponse(responseJson);
     // ETP-5945 (in ETP-5852): the record link and the {data:{…}} shape etendo_get and
     // etendo_create answer with.
-    McpRecordUrls.addRecordUrl(flat, specName, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
+    McpRecordUrls.addRecordUrl(flat, spec, recordId, McpToolRouterSupport.isPrimaryTab(adTab));
     McpWriteRequestSupport.reportUnknownFields(flat, unknownWriteFields);
+    McpSupersededReconciler.reportUpdateAdjustments(flat, updatePreHookValues, filteredBody,
+        hookCtx);
     McpWriteRequestSupport.reportServerOwnedFields(flat, serverOwnedFields);
     return wrapAsTextContent(McpRecordUrls.unwrapSingleRecord(flat));
   }

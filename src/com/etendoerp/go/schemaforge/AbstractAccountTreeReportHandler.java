@@ -55,7 +55,9 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * The SQL each subclass ends up running is byte-for-byte the text it ran before this base existed.
  *
  * <p>Org scoping is an org TREE here ({@code ad_isorgincluded}), unlike the exact-match sibling
- * reports — see {@link BalanceSheetReportHandler}'s class javadoc.
+ * reports — see {@link BalanceSheetReportHandler}'s class javadoc. It is evaluated over the
+ * client's {@code ad_org} rows and turned into an {@code fa.ad_org_id IN (...)} list, so its cost
+ * does not grow with the number of accounting lines (ETP-6147).
  *
  * <p>Not a bean (abstract, no {@code @Named}) — see {@link AbstractSqlReportHandler}.
  */
@@ -448,11 +450,15 @@ abstract class AbstractAccountTreeReportHandler extends AbstractSqlReportHandler
    * every value is a real bind parameter, never string-concatenated; (2) the {@code ('__X__' = ''
    * OR ...)} optional-filter pattern is replaced with conditional SQL construction (see {@link
    * #amountCase}); (3) the org filter keeps the contract's own {@code ad_isorgincluded} org-TREE
-   * semantics, only omitted entirely when {@code orgId} is blank.
+   * semantics, only omitted entirely when {@code orgId} is blank. The function runs once per org of
+   * the client, never once per {@code fact_acct} line (ETP-6147): the line-level form made the
+   * report scan every line of the client, and is what the contracts used before.
    */
   private String buildNodeSql(TreeQuery q) {
     String orgFilter = q.orgId.isEmpty() ? "" :
-        "    AND ad_isorgincluded(fa.ad_org_id, :orgId, fa.ad_client_id) <> -1 ";
+        "    AND fa.ad_org_id IN (SELECT o.ad_org_id FROM ad_org o "
+        + "WHERE o.ad_client_id IN (:clientId, '0') "
+        + "AND ad_isorgincluded(o.ad_org_id, :orgId, :clientId) <> -1) ";
 
     String mainCase = amountCase(q.period);
     String refCase = q.compareTo ? amountCase(q.reference) : NO_REFERENCE_AMOUNT;

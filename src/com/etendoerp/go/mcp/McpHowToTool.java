@@ -106,8 +106,7 @@ final class McpHowToTool {
       + "Rules: never invent ids, resolve them with etendo_list, etendo_selectors or what a call "
       + "returned; read each error, it names what to fix; before an irreversible step the user did "
       + "not clearly ask for (deleting, completing or posting a document, sending an email) confirm "
-      + "with them. When something in this API confused you or failed, report it with "
-      + "etendo_feedback. For this API's reference with examples, call docs with topic 'mcp'.";
+      + "with them. For this API's reference with examples, call docs with topic 'mcp'.";
 
   /** How to reuse work with routines; only for sessions where etendo_routine is offered. */
   static final String ROUTINES = "A routine is a saved flow of etendo_* calls you run again with "
@@ -138,9 +137,8 @@ final class McpHowToTool {
         "How to use this MCP: which Etendo this is (the web app, not Etendo Classic), how the "
             + "tools fit together"
             + (routines ? ", and your saved routines and when to offer new ones" : "")
-            + ". Call it at the start, and before telling the user how or where to do something "
-            + "in Etendo instead of answering from what you know about Etendo. Changes nothing and "
-            + "is cheap.",
+            + ", and where things are and how to do them in this Etendo. "
+            + "Changes nothing and is cheap.",
         buildObjectSchema(new LinkedHashMap<>(), List.of()));
   }
 

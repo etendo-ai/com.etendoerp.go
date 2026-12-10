@@ -110,6 +110,7 @@ class ContactTypeRulesTest {
   private static final String RECORD_ID = "REC-1";
 
   private MockedStatic<OBDal> obDalStatic;
+  private OBDal requestDal;
   private MockedStatic<OBMessageUtils> messagesStatic;
   /** The {@code contact-category-type} flag: on by default here, the rules under test. */
   private MockedStatic<GoFeatureFlags> flagsStatic;
@@ -118,10 +119,10 @@ class ContactTypeRulesTest {
   @BeforeEach
   void setUp() {
     conn = mock(Connection.class);
-    OBDal dal = mock(OBDal.class);
-    when(dal.getConnection()).thenReturn(conn);
+    requestDal = mock(OBDal.class);
+    when(requestDal.getConnection()).thenReturn(conn);
     obDalStatic = mockStatic(OBDal.class);
-    obDalStatic.when(OBDal::getInstance).thenReturn(dal);
+    obDalStatic.when(OBDal::getInstance).thenReturn(requestDal);
     messagesStatic = mockStatic(OBMessageUtils.class);
     messagesStatic.when(() -> OBMessageUtils.messageBD(anyString()))
         .thenAnswer(inv -> inv.getArgument(0));
@@ -652,9 +653,7 @@ class ContactTypeRulesTest {
     OBQuery<Account> query = mock(OBQuery.class);
     when(query.setNamedParameter(anyString(), any())).thenReturn(query);
     when(query.uniqueResult()).thenReturn(account);
-    OBDal readOnlyDal = mock(OBDal.class);
-    when(readOnlyDal.createQuery(eq(Account.class), anyString())).thenReturn(query);
-    obDalStatic.when(OBDal::getReadOnlyInstance).thenReturn(readOnlyDal);
+    when(requestDal.createQuery(eq(Account.class), anyString())).thenReturn(query);
   }
 
   /** An OBContext for {@code username} ({@code null} = no user) in tenant {@code clientId}. */

@@ -158,8 +158,9 @@ final class McpReportTool {
       specs.add(report.spec);
       lines.append("\n- ").append(catalogLine(report));
     }
-    String description = "Generate a report. Pass spec (the report), parameters (its inputs) and "
-        + "format. Reports you can run (required parameters in brackets):" + lines
+    String description = "Generate a report from the current data and return it. Read-only: it "
+        + "changes nothing. Pass spec (the report), parameters (its inputs) and format. Reports "
+        + "this session can run (required parameters in brackets):" + lines
         + "\nThe full parameter list, accepted values and the report's own guidance come from "
         + McpConstants.TOOL_NEO_DISCOVER + " with spec:'<report>'; a call with a missing or unknown "
         + "parameter is refused with that same list.";

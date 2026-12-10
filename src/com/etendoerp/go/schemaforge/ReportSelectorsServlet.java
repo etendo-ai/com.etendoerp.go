@@ -49,7 +49,8 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * Mapped to /sws/report-selectors/* via AD_MODEL_OBJECT registration.
  * Provides searchable selector data for report parameter inputs (currency,
- * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, project).
+ * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, tax-category,
+ * project).
  *
  * URL:
  *   GET /sws/report-selectors/{type}?q=&limit=20&offset=0
@@ -61,7 +62,7 @@ import com.etendoerp.go.common.CorsUtils;
  *   categoryIds           — comma-separated product category IDs to filter products (ETP-6417)
  *   roleOrgIds            — comma-separated org IDs accessible to the role
  *   ids                   — comma-separated record IDs (bpartner, product, product-all,
- *                           warehouse, product-category): resolves exactly those
+ *                           warehouse, product-category, tax, tax-category): resolves exactly those
  *                           rows (same client/role scoping as the list), ignoring q and paging; used
  *                           to label a selection restored from a link. A blank or invalid list
  *                           returns no rows, never the whole selector; ids beyond 100 are silently dropped; other
@@ -92,9 +93,21 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final int MAX_IDS = 100;
   /** Selectors that answer `ids`; any other one refuses it rather than ignore it and list everything. */
   private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "product", "product-all",
-      "warehouse", "product-category");
+      "warehouse", "product-category", "tax", "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
+  /**
+   * ETP-6618: taxes and tax categories are mostly System records (client '0') every client uses, so
+   * their selectors read the client's own rows and System's. Inactive rows are listed too (an
+   * invoice may carry a since-deactivated tax), after the active ones and flagged by {@code active}.
+   */
+  private static final String CLIENT_OR_SYSTEM_NAME_SEARCH = " ad_client_id IN (:"
+      + PARAM_CLIENT_ID + ", '0') AND name ILIKE :" + PARAM_SEARCH;
+  private static final String ORDER_BY_ACTIVE_FIRST = "ORDER BY isactive DESC, name";
+  /** The unique last sort key of every paged selector query: its {@code id} output column. */
+  private static final String ORDER_BY_ID_TIE_BREAK = ", id";
+  /** The extra item key of a selector that lists inactive rows: {@code "Y"} or {@code "N"}. */
+  private static final String[] ACTIVE_FLAG_KEY = { "active" };
 
   // ---------------------------------------------------------------------------
   // Value objects
@@ -267,7 +280,10 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
 
     String fromWhereStr = sq.fromWhere.toString();
     String countSql = "SELECT COUNT(*) " + fromWhereStr;
-    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy;
+    // ETP-6618: the data query is paged (LIMIT / OFFSET below), so its order must be total: rows
+    // tied on every sort key (two taxes with the same name) would otherwise land on two pages or
+    // on none. Every selector answers its key as `id` (output column), so it is the last key.
+    String dataSql  = sq.select + " " + fromWhereStr + " " + sq.orderBy + ORDER_BY_ID_TIE_BREAK;
 
     NativeQuery countQuery = OBDal.getInstance().getSession().createNativeQuery(countSql);
     NativeQuery dataQuery  = OBDal.getInstance().getSession().createNativeQuery(dataSql);
@@ -329,7 +345,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       case "acctschema": return buildAcctschemaQuery();
       case "year":       return buildYearQuery(req);
       case "currency":   return buildCurrencyQuery(req);
-      case "tax":        return buildTaxQuery();
+      case "tax":        return buildTaxQuery(req);
+      case "tax-category": return buildTaxCategoryQuery(req);
       default: throw new IllegalArgumentException("Unknown selector type: " + type);
     }
   }
@@ -580,12 +597,24 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
         true);
   }
 
-  private SelectorQuery buildTaxQuery() {
+  /** ETP-6618: the dynamic Tax Report's "+ Impuesto" filter (see {@link #CLIENT_OR_SYSTEM_NAME_SEARCH}). */
+  private SelectorQuery buildTaxQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE" + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    // The view restores its selection from a link through `ids`.
+    appendIdsFilter(fromWhere, "c_tax_id", req);
     return new SelectorQuery(
-        "SELECT c_tax_id AS id, name, name AS label",
-        new StringBuilder("FROM c_tax WHERE isactive='Y'"
-            + ACTIVE_CLIENT_NAME_SEARCH),
-        ORDER_BY_NAME, true);
+        "SELECT c_tax_id AS id, name, name AS label, isactive AS active",
+        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
+  }
+
+  /** ETP-6618: the dynamic Tax Report's "+ Categoría de Impuesto" filter, same scoping as {@code tax}. */
+  private SelectorQuery buildTaxCategoryQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE"
+        + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    appendIdsFilter(fromWhere, "c_taxcategory_id", req);
+    return new SelectorQuery(
+        "SELECT c_taxcategory_id AS id, name, name AS label, isactive AS active",
+        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
   }
 
   // ---------------------------------------------------------------------------
