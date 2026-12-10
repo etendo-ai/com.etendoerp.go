@@ -92,6 +92,7 @@ import com.etendoerp.psd2.bank.integration.utils.BankIntegrationConstants;
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.PaymentRegistrationService
+ * @covers com.etendoerp.go.schemaforge.PaymentAccountMethodsLoader
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -127,6 +128,8 @@ class PaymentRegistrationServiceTest {
     // ETP-5558: invoicePayments checks the URL's invoice is the caller's before listing; a test
     // that needs "not found" stubs null explicitly, which overrides this.
     when(obDal.get(Invoice.class, "inv-1")).thenReturn(mock(Invoice.class));
+    // ETP-6247 (CP-54): no payment method belongs to a remittance unless a test says so.
+    RemittanceMethodTestSupport.stub(obDal, java.util.Set.of());
 
     // paymentListItem (exercised by every handleListPayments test with a non-empty result)
     // calls PisPaymentService.linkedPisPayment for the "viaPis" badge — stub it here once
@@ -480,6 +483,178 @@ class PaymentRegistrationServiceTest {
     assertEquals(400, response.getHttpStatus());
     assertTrue(response.getBody().getJSONObject("error").getString("message")
         .contains("No payment method configured"));
+  }
+
+  /**
+   * ETP-6247 (CP-54): the quick-pay path takes the invoice's own method; on a remittance invoice that
+   * is a remittance method, and a payment registered with it stays "awaiting execution" for ever.
+   * It is refused with the receipt key, before anything is written.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void testDoRegisterPaymentWithARemittanceMethodIsRefusedWithTheReceiptKey() throws Exception {
+    OBCriteria<FIN_PaymentScheduleDetail> psdCriteria = stubQuickPayWithMethod("pm-sepa", false);
+    RemittanceMethodTestSupport.stub(obDal, java.util.Set.of("pm-sepa"));
+
+    NeoResponse response = PaymentRegistrationService.doRegisterPayment(
+        "inv-1", "sched-1", "100.00", "2026-01-15", "acc-1", true);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    verify(obDal, never()).save(any());
+    verify(obDal, never()).flush();
+    verify(psdCriteria).list();
+  }
+
+  /** The payment (purchase) side of the same refusal carries its own key. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void testDoRegisterPaymentWithTheReturnMethodIsRefusedWithThePaymentKey() throws Exception {
+    stubQuickPayWithMethod("pm-return", true);
+
+    NeoResponse response = PaymentRegistrationService.doRegisterPayment(
+        "inv-1", "sched-1", "100.00", "2026-01-15", "acc-1", false);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_PAYMENT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    verify(obDal, never()).save(any());
+  }
+
+  // ── implicit method choice passes over remittance methods (ETP-6247, CP-54) ──
+
+  /** An invoice whose own method is {@code invoiceMethod}, on an account offering {@code links}. */
+  @SuppressWarnings("unchecked")
+  private Invoice invoiceWithMethodOnAccountOffering(FIN_PaymentMethod invoiceMethod,
+      FinAccPaymentMethod... links) {
+    Invoice invoice = mock(Invoice.class);
+    when(invoice.getPaymentMethod()).thenReturn(invoiceMethod);
+    OBCriteria<FinAccPaymentMethod> linkCriteria = mock(OBCriteria.class);
+    when(obDal.createCriteria(FinAccPaymentMethod.class)).thenReturn(linkCriteria);
+    when(linkCriteria.add(any(Criterion.class))).thenReturn(linkCriteria);
+    when(linkCriteria.addOrderBy(anyString(), anyBoolean())).thenReturn(linkCriteria);
+    when(linkCriteria.setMaxResults(anyInt())).thenReturn(linkCriteria);
+    when(linkCriteria.list()).thenReturn(Arrays.asList(links));
+    return invoice;
+  }
+
+  private static FIN_PaymentMethod namedMethod(String id) {
+    FIN_PaymentMethod method = mock(FIN_PaymentMethod.class);
+    when(method.getId()).thenReturn(id);
+    return method;
+  }
+
+  private static FinAccPaymentMethod linkTo(FIN_PaymentMethod method) {
+    FinAccPaymentMethod link = mock(FinAccPaymentMethod.class);
+    when(link.getPaymentMethod()).thenReturn(method);
+    return link;
+  }
+
+  /**
+   * (b) The invoice's own method is inherited, not chosen: when it belongs to a remittance the
+   * account's next allowed method is used instead, so quick-pay and reconciliation do not produce a
+   * payment that no remittance will ever settle.
+   */
+  @Test
+  void testResolvePaymentMethodPassesOverARemittanceInvoiceMethod() {
+    FIN_PaymentMethod sepa = namedMethod("pm-sepa");
+    FIN_PaymentMethod cash = namedMethod("pm-cash");
+    RemittanceMethodTestSupport.stub(obDal, java.util.Set.of("pm-sepa"));
+    Invoice invoice = invoiceWithMethodOnAccountOffering(sepa, linkTo(sepa), linkTo(cash));
+
+    FIN_PaymentMethod resolved = PaymentRegistrationService.resolvePaymentMethod(
+        mock(FIN_FinancialAccount.class), invoice, true);
+
+    assertEquals(cash, resolved);
+  }
+
+  /** The return method is passed over too, and a plain invoice method is still preferred. */
+  @Test
+  void testResolvePaymentMethodSkipsTheReturnMethodAndKeepsAPlainInvoiceMethod() {
+    FIN_PaymentMethod returned = namedMethod("pm-return");
+    when(returned.isEtarIsreturn()).thenReturn(true);
+    FIN_PaymentMethod cash = namedMethod("pm-cash");
+    FIN_PaymentMethod card = namedMethod("pm-card");
+
+    Invoice returnedInvoice =
+        invoiceWithMethodOnAccountOffering(returned, linkTo(returned), linkTo(cash));
+    assertEquals(cash, PaymentRegistrationService.resolvePaymentMethod(
+        mock(FIN_FinancialAccount.class), returnedInvoice, false));
+
+    Invoice cardInvoice = invoiceWithMethodOnAccountOffering(card, linkTo(returned), linkTo(card));
+    assertEquals(card, PaymentRegistrationService.resolvePaymentMethod(
+        mock(FIN_FinancialAccount.class), cardInvoice, false));
+  }
+
+  /** With no invoice method, the account's first method that is not a remittance one wins. */
+  @Test
+  void testResolvePaymentMethodFallbackSkipsRemittanceMethods() {
+    FIN_PaymentMethod sepa = namedMethod("pm-sepa");
+    FIN_PaymentMethod cash = namedMethod("pm-cash");
+    RemittanceMethodTestSupport.stub(obDal, java.util.Set.of("pm-sepa"));
+    Invoice invoice = invoiceWithMethodOnAccountOffering(null, linkTo(sepa), linkTo(cash));
+    when(invoice.getBusinessPartner()).thenReturn(null);
+
+    assertEquals(cash, PaymentRegistrationService.resolvePaymentMethod(
+        mock(FIN_FinancialAccount.class), invoice, true));
+  }
+
+  /** When the account offers nothing else the remittance method is returned, so the guard's 422 fires. */
+  @Test
+  void testResolvePaymentMethodReturnsTheRemittanceMethodWhenNothingElseExists() {
+    FIN_PaymentMethod sepa = namedMethod("pm-sepa");
+    RemittanceMethodTestSupport.stub(obDal, java.util.Set.of("pm-sepa"));
+    Invoice invoice = invoiceWithMethodOnAccountOffering(sepa, linkTo(sepa));
+
+    assertEquals(sepa, PaymentRegistrationService.resolvePaymentMethod(
+        mock(FIN_FinancialAccount.class), invoice, true));
+  }
+
+  /**
+   * An invoice whose own payment method is {@code methodId} (the return method when
+   * {@code returnMethod}), allowed on the account, with one pending installment detail.
+   */
+  @SuppressWarnings("unchecked")
+  private OBCriteria<FIN_PaymentScheduleDetail> stubQuickPayWithMethod(String methodId,
+      boolean returnMethod) {
+    Invoice invoice = mock(Invoice.class);
+    FIN_PaymentSchedule schedule = mock(FIN_PaymentSchedule.class);
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    Organization org = mock(Organization.class);
+    FIN_PaymentMethod method = mock(FIN_PaymentMethod.class);
+    when(method.getId()).thenReturn(methodId);
+    when(method.isEtarIsreturn()).thenReturn(returnMethod);
+    Currency sameCurrency = mock(Currency.class);
+    when(sameCurrency.getId()).thenReturn("USD-ID");
+    when(sameCurrency.getStandardPrecision()).thenReturn(2L);
+    when(invoice.getCurrency()).thenReturn(sameCurrency);
+    when(account.getCurrency()).thenReturn(sameCurrency);
+    when(invoice.getOrganization()).thenReturn(org);
+    when(invoice.getPaymentMethod()).thenReturn(method);
+    when(obDal.get(Invoice.class, "inv-1")).thenReturn(invoice);
+    when(obDal.get(FIN_PaymentSchedule.class, "sched-1")).thenReturn(schedule);
+    linkToInvoice(schedule, invoice);
+    when(obDal.get(FIN_FinancialAccount.class, "acc-1")).thenReturn(account);
+
+    FIN_PaymentScheduleDetail psd = mock(FIN_PaymentScheduleDetail.class);
+    when(psd.getAmount()).thenReturn(new BigDecimal("100.00"));
+    OBCriteria<FIN_PaymentScheduleDetail> psdCriteria = mock(OBCriteria.class);
+    when(obDal.createCriteria(FIN_PaymentScheduleDetail.class)).thenReturn(psdCriteria);
+    when(psdCriteria.add(any(Criterion.class))).thenReturn(psdCriteria);
+    when(psdCriteria.addOrderBy(anyString(), anyBoolean())).thenReturn(psdCriteria);
+    when(psdCriteria.list()).thenReturn(Collections.singletonList(psd));
+
+    // isMethodAllowed: the invoice's method is linked to the account for this direction.
+    OBCriteria<FinAccPaymentMethod> linkCriteria = mock(OBCriteria.class);
+    when(obDal.createCriteria(FinAccPaymentMethod.class)).thenReturn(linkCriteria);
+    when(linkCriteria.add(any(Criterion.class))).thenReturn(linkCriteria);
+    when(linkCriteria.setMaxResults(anyInt())).thenReturn(linkCriteria);
+    // The invoice's method is the only one the account offers, so there is nothing else to pick.
+    FinAccPaymentMethod onlyLink = mock(FinAccPaymentMethod.class);
+    when(onlyLink.getPaymentMethod()).thenReturn(method);
+    when(linkCriteria.list()).thenReturn(Collections.singletonList(onlyLink));
+    return psdCriteria;
   }
 
   /**
@@ -2336,6 +2511,83 @@ class PaymentRegistrationServiceTest {
     when(crit.addOrderBy(anyString(), anyBoolean())).thenReturn(crit);
     when(crit.list()).thenReturn(rows);
     return captor;
+  }
+
+  /**
+   * ETP-6247 (CP-54): the remittance return method is applied by the return process, never picked,
+   * so the option list must exclude it by the {@code etarIsreturn} flag (no id, no name).
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void testHandleListPaymentMethodsExcludesTheRemittanceReturnMethod() throws Exception {
+    stubInvoiceInTree();
+    ArgumentCaptor<Criterion> captor = stubPaymentMethodCriteria(Collections.emptyList());
+
+    PaymentRegistrationService.handleListPaymentMethods(listContext(), true);
+
+    List<String> rendered = renderedCriteria(captor);
+    assertTrue(rendered.stream().anyMatch(
+        s -> s.toLowerCase().contains("etarisreturn") && s.contains("false")),
+        "expected an etarIsreturn=false filter, got: " + rendered);
+  }
+
+  /** ETP-6247 (CP-54): the dialog must know which methods belong to a remittance (never default). */
+  @Test
+  @SuppressWarnings("unchecked")
+  void testHandleListPaymentMethodsFlagsRemittanceMethodsAndOnlyThose() throws Exception {
+    stubInvoiceInTree();
+    FIN_PaymentMethod sepa = mock(FIN_PaymentMethod.class);
+    when(sepa.getId()).thenReturn("pm-sepa");
+    when(sepa.getName()).thenReturn("Remesa de cobro");
+    FIN_PaymentMethod cash = mock(FIN_PaymentMethod.class);
+    when(cash.getId()).thenReturn("pm-cash");
+    when(cash.getName()).thenReturn("Efectivo");
+    stubPaymentMethodCriteria(Arrays.asList(sepa, cash));
+    RemittanceMethodTestSupport.stub(obDal, java.util.Set.of("pm-sepa"));
+
+    NeoResponse response =
+        PaymentRegistrationService.handleListPaymentMethods(listContext(), true);
+
+    assertEquals(200, response.getHttpStatus());
+    JSONArray items = response.getBody().getJSONArray("items");
+    assertEquals(2, items.length());
+    assertTrue(items.getJSONObject(0).getBoolean("isRemittance"));
+    assertFalse(items.getJSONObject(1).getBoolean("isRemittance"));
+  }
+
+  /**
+   * ETP-6247 (CP-54): the remittance return method is applied by the return process; it is never
+   * listed for an account, and being first by name it must not become the account's default.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void testAccountMethodsLoaderSkipsTheRemittanceReturnMethod() {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    when(account.getId()).thenReturn("acc-1");
+    FinAccPaymentMethod cash = linkOf(account, "pm-cash", false);
+    FinAccPaymentMethod returned = linkOf(account, "pm-return", true);
+    OBCriteria<FinAccPaymentMethod> criteria = mock(OBCriteria.class);
+    when(obDal.createCriteria(FinAccPaymentMethod.class)).thenReturn(criteria);
+    when(criteria.add(any(Criterion.class))).thenReturn(criteria);
+    when(criteria.addOrderBy(anyString(), anyBoolean())).thenReturn(criteria);
+    when(criteria.list()).thenReturn(Arrays.asList(returned, cash));
+
+    java.util.Map<String, List<FinAccPaymentMethod>> byAccount =
+        PaymentAccountMethodsLoader.loadAllowedMethodsByAccount(List.of(account),
+            FinAccPaymentMethod.PROPERTY_PAYINALLOW);
+
+    assertEquals(List.of(cash), byAccount.get("acc-1"));
+  }
+
+  private static FinAccPaymentMethod linkOf(FIN_FinancialAccount account, String methodId,
+      boolean returnMethod) {
+    FIN_PaymentMethod method = mock(FIN_PaymentMethod.class);
+    when(method.getId()).thenReturn(methodId);
+    when(method.isEtarIsreturn()).thenReturn(returnMethod);
+    FinAccPaymentMethod link = mock(FinAccPaymentMethod.class);
+    when(link.getAccount()).thenReturn(account);
+    when(link.getPaymentMethod()).thenReturn(method);
+    return link;
   }
 
   /** Renders captured restrictions via {@code toString()} (deterministic for Simple/InExpression). */
