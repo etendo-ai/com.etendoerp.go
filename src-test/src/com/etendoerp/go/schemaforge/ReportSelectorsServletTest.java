@@ -359,25 +359,34 @@ class ReportSelectorsServletTest {
     }
 
     @Test
-    @DisplayName("bpartner query uses c_bpartner table")
+    @DisplayName("bpartner items carry an identifier: the tax id, or the search key when it is empty")
     @SuppressWarnings("unchecked")
     void bpartnerQueryStructure() throws Exception {
       configureAuthenticatedGet("bpartner");
       when(countQuery.uniqueResult()).thenReturn(2);
 
+      // The tax id / search key fallback is the SQL COALESCE; the 4th column is its result.
       List<Object[]> rows = Arrays.asList(
-          new Object[]{ "id1", "Partner A", "Partner A" },
-          new Object[]{ "id2", "Partner B", "Partner B" }
+          new Object[]{ "id1", "Partner A", "Partner A", "B12345678" },
+          new Object[]{ "id2", "Partner A", "Partner A", "BP-0002" }
       );
       when(dataQuery.list()).thenReturn(rows);
 
       servlet.doGet(request, response);
 
       verify(response).setStatus(HttpServletResponse.SC_OK);
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      String dataSql = sql.getAllValues().get(1);
+      assertTrue(dataSql.contains("FROM c_bpartner"), dataSql);
+      assertTrue(dataSql.contains("COALESCE(NULLIF(taxid, ''), value) AS identifier"), dataSql);
       JSONObject json = new JSONObject(getResponseBody());
       assertEquals(2, json.getInt("totalCount"));
-      assertEquals(2, json.getJSONArray("items").length());
       assertFalse(json.getBoolean("hasMore"));
+      JSONArray items = json.getJSONArray("items");
+      assertEquals(2, items.length());
+      assertEquals("B12345678", items.getJSONObject(0).getString("identifier"));
+      assertEquals("BP-0002", items.getJSONObject(1).getString("identifier"));
     }
 
     @Test
@@ -640,9 +649,9 @@ class ReportSelectorsServletTest {
     }
 
     @Test
-    @DisplayName("non-year selectors keep the id/name/label shape")
+    @DisplayName("selectors without extra keys keep the id/name/label shape")
     void otherSelectorsHaveNoExtraKeys() throws Exception {
-      configureAuthenticatedGet("bpartner");
+      configureAuthenticatedGet("project");
       when(countQuery.uniqueResult()).thenReturn(1);
       when(dataQuery.list()).thenReturn(Collections.singletonList(new Object[]{ "id1", "A", "A" }));
 
@@ -662,8 +671,8 @@ class ReportSelectorsServletTest {
       when(countQuery.uniqueResult()).thenReturn(5);
 
       List<Object[]> rows = Arrays.asList(
-          new Object[]{ "id1", "A", "A" },
-          new Object[]{ "id2", "B", "B" }
+          new Object[]{ "id1", "A", "A", "T1" },
+          new Object[]{ "id2", "B", "B", "T2" }
       );
       when(dataQuery.list()).thenReturn(rows);
 
@@ -788,7 +797,7 @@ class ReportSelectorsServletTest {
       when(request.getParameter("limit")).thenReturn("1");
       when(request.getParameter("offset")).thenReturn("50");
       when(countQuery.uniqueResult()).thenReturn(2);
-      when(dataQuery.list()).thenReturn(Arrays.asList(new Object[]{ "AA11BB22", "A", "A" }, new Object[]{ "CC33DD44", "B", "B" }));
+      when(dataQuery.list()).thenReturn(Arrays.asList(new Object[]{ "AA11BB22", "A", "A", "T1" }, new Object[]{ "CC33DD44", "B", "B", "T2" }));
 
       servlet.doGet(request, response);
 
@@ -1287,9 +1296,9 @@ class ReportSelectorsServletTest {
       when(countQuery.uniqueResult()).thenReturn(3);
 
       List<Object[]> rows = Arrays.asList(
-          new Object[]{ "BP001", "Acme Corp", "Acme Corp" },
-          new Object[]{ "BP002", "Beta Inc", "Beta Inc" },
-          new Object[]{ "BP003", "Gamma Ltd", "Gamma Ltd" }
+          new Object[]{ "BP001", "Acme Corp", "Acme Corp", "A11111111" },
+          new Object[]{ "BP002", "Beta Inc", "Beta Inc", "B22222222" },
+          new Object[]{ "BP003", "Gamma Ltd", "Gamma Ltd", "C33333333" }
       );
       when(dataQuery.list()).thenReturn(rows);
 
