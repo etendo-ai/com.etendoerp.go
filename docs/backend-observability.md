@@ -155,6 +155,12 @@ and the W3C `traceparent`.
 - Per-request log4j2 context keys (`request_id`, `feature_key`, `operation`, `ad_user_id`,
   `ad_client_id`, `frontend_trace_id`) are removed in the filter's `finally`, also on an error status
   or an exception. Work handed to another thread uses `NeoRequestLogContext.wrap(Runnable)`.
+- ETP-6278: two more keys, `neo_spec` and `neo_entity`, name the NEO route being served (the MCP
+  tool's spec and entity for `/sws/mcp`). They are opened by `NeoRequestLogContext.route(...)` in
+  `NeoServlet` and `McpToolRouter`, restored on close, set with or without a feature header, and
+  hold internal opaque identifiers only (a value that is not one is not put). `/sws/neo/batch` has
+  only `neo_spec=batch`. A write-failure line also carries its own context in the message
+  (`neo-headless.md` 4.3.8).
 - One JSON line per request with a feature, logger `com.etendoerp.go.telemetry.NeoRequest`:
   `event=neo_request`, `outcome` (`success` < 400, `rejected` 4xx, `error` 5xx, `rollback` when an
   exception left the chain), `operation` (`read`/`write`), `http_status`, `latency_ms`, `dd.trace_id` /

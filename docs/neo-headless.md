@@ -1193,7 +1193,18 @@ Rules every funnel follows:
   is committed yet, so there it is classified as usual. A customization or process that commits
   internally *before* throwing is not detectable structurally; its refusal is still classified.
 - **One log line per refusal.** A 4xx logs one `WARN` with the class and keys, no stack trace. A 5xx
-  logs `ERROR` with the stack trace.
+  logs `ERROR` with the stack trace. A write-failure line (`Write failed: <status> <code>` /
+  `Write refused: <status> <code>`) carries, appended after that prefix, the context of the write
+  (ETP-6278): ` [operation=PUT entity=Order tab=<AD_Tab_ID> window=<AD_Window_ID> record=<id>
+  batch=true]`. `operation` is `POST`/`PUT`/`DELETE`; `batch=true` appears only inside a caller-owned
+  (batch) transaction; a key with no value (a POST has no `record`) is left out; a value that is not
+  a plain opaque id (`[A-Za-z0-9_-]{1,64}`) is logged as `[invalid]`. The request route comes from the
+  `neo_spec` / `neo_entity` MDC keys (`NeoRequestLogContext.route`, opened by `NeoServlet` and
+  `McpToolRouter`; `/sws/neo/batch` has `neo_spec=batch` and no `neo_entity`). The throwable passed to
+  log4j is unchanged, and `NeoBatchJsonDataService` no longer puts the request body in its
+  "Infinite loop in flushing" message. The exception text of a database failure can still carry data
+  values: follow-up: Redact data values from the exception text of NEO server-error logs.
+  follow-up: Find the root cause of the NEO write server errors from the contextual logs.
 - **Translation in the request's language.** `NeoMessageTranslator.translateDbMessage` translates
   through core's `translateError` with the `OBContext` language, after the rollback so it reads
   `AD_Message` on a usable session. Inside `/batch` the refusal is translated again once the batch

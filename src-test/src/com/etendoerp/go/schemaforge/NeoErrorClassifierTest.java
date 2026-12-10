@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -32,8 +33,11 @@ import static org.mockito.Mockito.when;
 
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
+import org.apache.logging.log4j.core.LogEvent;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.PropertyValueException;
 import org.hibernate.TransientObjectException;
@@ -49,8 +53,10 @@ import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBError;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
+import org.openbravo.service.json.JsonConstants;
 import org.openbravo.service.json.JsonUtils;
 
+import com.etendoerp.go.mcp.LogCapture;
 import com.etendoerp.go.schemaforge.NeoErrorClassifier.Classification;
 import com.etendoerp.go.schemaforge.util.NeoErrorSanitizer;
 
@@ -597,7 +603,7 @@ class NeoErrorClassifierTest {
         json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(coreBody);
 
         RuntimeException fk = dbFailure("23503", "ERROR: still referenced");
-        JSONObject written = new JSONObject(NeoErrorResponses.writeFailure(fk, fk, "DELETE"));
+        JSONObject written = new JSONObject(NeoErrorResponses.writeFailure(fk, fk, "DELETE", null));
         JSONObject inner = written.getJSONObject("response");
 
         assertEquals("m", inner.getJSONObject("error").getString("message"),
@@ -614,6 +620,134 @@ class NeoErrorClassifierTest {
       }
     }
 
+    private Map<String, String> writeParams(String entity, String id) {
+      Map<String, String> params = new HashMap<>();
+      params.put(JsonConstants.ENTITYNAME, entity);
+      params.put(JsonConstants.TAB_PARAMETER, "186");
+      params.put(JsonConstants.WINDOW_ID, "143");
+      if (id != null) {
+        params.put(JsonConstants.ID, id);
+      }
+      return params;
+    }
+
+    private static final String CORE_BODY = "{\"response\":{\"status\":-1,\"error\":{\"message\":\"m\"}}}";
+
+    private LogEvent onlyEvent(LogCapture capture) {
+      assertEquals(1, capture.events().size());
+      return capture.events().get(0);
+    }
+
+    @Test
+    @DisplayName("a server-side write failure names operation, entity, tab, window and record")
+    void writeFailureLogsOperationEntityTabWindowAndRecord() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.writeFailure(boom, boom, "PUT", writeParams("Order", "ABC123"));
+
+        LogEvent event = onlyEvent(capture);
+        String message = event.getMessage().getFormattedMessage();
+        assertTrue(message.startsWith("Write failed: 500 server_error"), message);
+        assertTrue(message.contains("operation=PUT"), message);
+        assertTrue(message.contains("entity=Order"), message);
+        assertTrue(message.contains("tab=186"), message);
+        assertTrue(message.contains("window=143"), message);
+        assertTrue(message.contains("record=ABC123"), message);
+        assertFalse(message.contains("batch="), message);
+        assertSame(boom, event.getThrown(), "the logged error type and stack head stay the same");
+      }
+    }
+
+    @Test
+    @DisplayName("a write failure inside a caller-owned transaction says batch=true")
+    void writeFailureInABatchSaysBatch() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        BatchService.beginCallerOwnedTransaction();
+        try {
+          NullPointerException boom = new NullPointerException("boom");
+          NeoErrorResponses.writeFailure(boom, boom, "POST", writeParams("Order", null));
+        } finally {
+          BatchService.endCallerOwnedTransaction();
+        }
+        assertTrue(onlyEvent(capture).getMessage().getFormattedMessage().contains("batch=true"));
+      }
+    }
+
+    @Test
+    @DisplayName("a create has no record: the key is left out, never null or [invalid]")
+    void writeFailureOmitsAbsentRecordOnCreate() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.writeFailure(boom, boom, "POST", writeParams("Order", null));
+
+        String message = onlyEvent(capture).getMessage().getFormattedMessage();
+        assertTrue(message.contains("operation=POST"), message);
+        assertFalse(message.contains("record="), message);
+        assertFalse(message.contains("null"), message);
+        assertFalse(message.contains("[invalid]"), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a context value that is not an opaque id is logged as [invalid], never as is")
+    void writeFailureLogsInvalidContextValuesAsInvalid() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.writeFailure(boom, boom, "PUT",
+            writeParams("x y {\"taxID\":\"B1\"}", "A".repeat(65)));
+
+        String message = onlyEvent(capture).getMessage().getFormattedMessage();
+        assertTrue(message.contains("entity=[invalid]"), message);
+        assertTrue(message.contains("record=[invalid]"), message);
+        assertFalse(message.contains("taxID"), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a refused write keeps the 'Write refused' prefix and carries the context, no stack")
+    void refusalWarnCarriesTheWriteContext() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        RuntimeException fk = dbFailure("23503", "ERROR: still referenced");
+
+        NeoErrorResponses.writeFailure(fk, fk, "DELETE", writeParams("Order", "ABC123"));
+
+        LogEvent event = onlyEvent(capture);
+        String message = event.getMessage().getFormattedMessage();
+        assertTrue(message.startsWith("Write refused: 409 record_in_use"), message);
+        assertTrue(message.contains("operation=DELETE"), message);
+        assertTrue(message.contains("entity=Order"), message);
+        assertNull(event.getThrown(), "a 4xx logs no stack trace");
+      }
+    }
+
+    @Test
+    @DisplayName("fromException logs a 5xx exactly as before: no write context suffix")
+    void fromExceptionLineIsUnchanged() {
+      try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        obdal.when(OBDal::getInstance).thenReturn(mock(OBDal.class));
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.fromException(boom, "GET", "NEO GET request", null);
+
+        assertEquals("NEO GET request failed: 500 server_error",
+            onlyEvent(capture).getMessage().getFormattedMessage());
+      }
+    }
+
     @Test
     @DisplayName("writeFailure answers a rethrown deadlock as a retryable conflict")
     void writeFailureAnswersARethrownDeadlockAsRetryable() throws Exception {
@@ -622,7 +756,7 @@ class NeoErrorClassifierTest {
         json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(coreBody);
 
         RuntimeException deadlock = dbFailure("P0001", "ERROR: deadlock detected");
-        JSONObject inner = new JSONObject(NeoErrorResponses.writeFailure(deadlock, deadlock, "POST"))
+        JSONObject inner = new JSONObject(NeoErrorResponses.writeFailure(deadlock, deadlock, "POST", null))
             .getJSONObject("response");
 
         JSONObject classification = NeoErrorResponses.classificationOf(inner);

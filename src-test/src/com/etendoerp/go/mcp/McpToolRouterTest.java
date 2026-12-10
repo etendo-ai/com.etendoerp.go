@@ -1118,6 +1118,50 @@ public class McpToolRouterTest {
     }
   }
 
+  /**
+   * The route of a dispatched call (neo_spec / neo_entity) is in the log context while the tool
+   * runs, and gone afterwards — also when the tool handler throws (here, an unresolved entity).
+   */
+  @Test
+  public void testRouteScopeIsInTheLogContextDuringTheCallAndGoneAfterwards() throws Exception {
+    McpToolRouter router = new McpToolRouter();
+    SFSpec spec = mock(SFSpec.class);
+    java.util.concurrent.atomic.AtomicReference<String> specSeen =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    java.util.concurrent.atomic.AtomicReference<String> entitySeen =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
+      ctxMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      when(spec.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_SALES_ORDER))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(org.mockito.ArgumentMatchers.<JSONObject>any(),
+              org.mockito.ArgumentMatchers.<String>any()))
+          .thenAnswer(inv -> {
+            specSeen.set(org.apache.logging.log4j.ThreadContext.get(
+                com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC));
+            entitySeen.set(org.apache.logging.log4j.ThreadContext.get(
+                com.etendoerp.go.common.NeoRequestLogContext.NEO_ENTITY));
+            return null;
+          });
+
+      JSONObject args = new JSONObject().put("spec", SPEC_SALES_ORDER).put("entity", "header");
+      router.route(TOOL_NEO_LIST, args, Set.of("neo:*"));
+
+      assertEquals(SPEC_SALES_ORDER, specSeen.get());
+      assertEquals("header", entitySeen.get());
+      assertNull(org.apache.logging.log4j.ThreadContext.get(
+          com.etendoerp.go.common.NeoRequestLogContext.NEO_SPEC));
+      assertNull(org.apache.logging.log4j.ThreadContext.get(
+          com.etendoerp.go.common.NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
   // ── route() — null args for each tool type ────────────────────────────
 
   /**

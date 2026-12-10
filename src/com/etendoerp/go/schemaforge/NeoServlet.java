@@ -25,6 +25,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.common.MalformedJsonException;
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -213,28 +214,33 @@ public class NeoServlet extends HttpBaseServlet {
       return;
     }
 
-    AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
-        pathInfo.actionName);
-    try {
-      OBContext.setAdminMode();
-      // ETP-5819: admin mode skips the DAL's tenant check on writes; the guard restores it.
-      NeoTenantWriteGuard.call(() -> {
-        dispatch(pathInfo, method, request, response);
-        return null;
-      });
-    } catch (MalformedJsonException e) {
-      // A body or JSON parameter the client sent could not be parsed, or was larger than the cap
-      // (ETP-4558, stable code REQUEST_TOO_LARGE): its error, not ours.
-      NeoRequestBodyParser.sendInvalidBody(this, response, e);
-    } catch (Exception e) {
-      // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
-      // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
-      // stays a sanitized 500.
-      writeResponse(response, NeoErrorResponses.fromException(e, method,
-          "NEO " + method + " request", null));
-    } finally {
-      OBContext.restorePreviousMode();
-      AccountingKpiTelemetry.endRestRequest();
+    // ETP-6278: the route of this request (neo_spec / neo_entity) for every log line it
+    // produces, the catch-all below included; restored on close, also when the dispatch throws.
+    try (NeoRequestLogContext.Scope routeScope = NeoRequestLogContext.route(pathInfo.specName,
+        pathInfo.entityName)) {
+      AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
+          pathInfo.actionName);
+      try {
+        OBContext.setAdminMode();
+        // ETP-5819: admin mode skips the DAL's tenant check on writes; the guard restores it.
+        NeoTenantWriteGuard.call(() -> {
+          dispatch(pathInfo, method, request, response);
+          return null;
+        });
+      } catch (MalformedJsonException e) {
+        // A body or JSON parameter the client sent could not be parsed, or was larger than the cap
+        // (ETP-4558, stable code REQUEST_TOO_LARGE): its error, not ours.
+        NeoRequestBodyParser.sendInvalidBody(this, response, e);
+      } catch (Exception e) {
+        // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
+        // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised
+        // stays a sanitized 500.
+        writeResponse(response, NeoErrorResponses.fromException(e, method,
+            "NEO " + method + " request", null));
+      } finally {
+        OBContext.restorePreviousMode();
+        AccountingKpiTelemetry.endRestRequest();
+      }
     }
   }
 
