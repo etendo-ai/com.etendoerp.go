@@ -49,7 +49,7 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * Mapped to /sws/report-selectors/* via AD_MODEL_OBJECT registration.
  * Provides searchable selector data for report parameter inputs (currency,
- * bpartner, product, product-all, warehouse, org, account, acctschema, year, tax, tax-category,
+ * bpartner, bpartner-customer, bpartner-vendor, product, product-all, warehouse, org, account, acctschema, year, tax, tax-category,
  * project).
  *
  * URL:
@@ -61,7 +61,7 @@ import com.etendoerp.go.common.CorsUtils;
  *   warehouseIds          — comma-separated warehouse IDs to filter product stock (not product-all)
  *   categoryIds           — comma-separated product category IDs to filter products (ETP-6417)
  *   roleOrgIds            — comma-separated org IDs accessible to the role
- *   ids                   — comma-separated record IDs (bpartner, product, product-all,
+ *   ids                   — comma-separated record IDs (bpartner, bpartner-customer, bpartner-vendor, product, product-all,
  *                           warehouse, product-category, tax, tax-category): resolves exactly those
  *                           rows (same client/role scoping as the list), ignoring q and paging; used
  *                           to label a selection restored from a link. A blank or invalid list
@@ -92,8 +92,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   /** The `ids` lookup is capped: a label lookup, not a bulk read. */
   private static final int MAX_IDS = 100;
   /** Selectors that answer `ids`; any other one refuses it rather than ignore it and list everything. */
-  private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "product", "product-all",
-      "warehouse", "product-category", "tax", "tax-category");
+  private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "bpartner-customer",
+      "bpartner-vendor", "product", "product-all", "warehouse", "product-category", "tax", "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
   /**
@@ -332,7 +332,9 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       throw new IllegalArgumentException("ids is not supported for selector: " + type);
     }
     switch (type) {
-      case "bpartner":   return buildBpartnerQuery(req);
+      case "bpartner":   return buildBpartnerQuery(req, null);
+      case "bpartner-customer": return buildBpartnerQuery(req, "iscustomer");
+      case "bpartner-vendor":   return buildBpartnerQuery(req, "isvendor");
       case "product":    return buildProductQuery(req, true);
       case "product-all": return buildProductQuery(req, false);
       case "warehouse":  return buildWarehouseQuery(req);
@@ -351,9 +353,40 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     }
   }
 
-  private SelectorQuery buildBpartnerQuery(SelectorRequest req) {
+  /**
+   * Role predicate for the contact pickers of the aging reports: the partners flagged with the role
+   * ({@code iscustomer} / {@code isvendor}) PLUS any partner that still has an open document on
+   * that side, so a contact that was un-flagged after invoicing (but still shows in the aging
+   * report) can be picked. "Open" matches what the report counts: a payment schedule of a
+   * non-voided, processed invoice of that side ({@code issotrx} 'Y' receivable / 'N' payable) with
+   * {@code outstandingamt <> 0}. Unapplied credits are deliberately not considered (heavy query;
+   * a credit-only partner stays reachable through its flag). Everything here is a fixed literal
+   * chosen by {@link #buildQuery}, never user input.
+   *
+   * @param roleFlagColumn {@code iscustomer} or {@code isvendor}
+   * @param issotrx 'Y' for the receivable side, 'N' for the payable side
+   */
+  private static String bpartnerRolePredicate(String roleFlagColumn, char issotrx) {
+    return " AND (" + roleFlagColumn + "='Y' OR EXISTS (SELECT 1 FROM c_invoice i"
+        + " JOIN fin_payment_schedule ps ON ps.c_invoice_id = i.c_invoice_id"
+        + " WHERE i.c_bpartner_id = c_bpartner.c_bpartner_id AND i.ad_client_id = c_bpartner.ad_client_id"
+        + " AND i.issotrx='" + issotrx + "' AND i.processed='Y' AND i.docstatus <> 'VO'"
+        + " AND ps.outstandingamt <> 0))";
+  }
+
+  /**
+   * @param roleFlagColumn null for every active partner ("bpartner"), or the c_bpartner Y/N flag
+   *     column ("iscustomer" or "isvendor") that narrows the list to that role's partners plus those
+   *     with open documents on that side (see {@link #bpartnerRolePredicate}). Like the active
+   *     predicate, it only applies to the picker list: an `ids` lookup labels a restored
+   *     selection, so a partner that has since lost the flag must still resolve.
+   */
+  private SelectorQuery buildBpartnerQuery(SelectorRequest req, String roleFlagColumn) {
     StringBuilder fromWhere = new StringBuilder("FROM c_bpartner WHERE " + activePredicate(req)
         + ACTIVE_CLIENT_NAME_SEARCH);
+    if (roleFlagColumn != null && !req.idsRequested) {
+      fromWhere.append(bpartnerRolePredicate(roleFlagColumn, "iscustomer".equals(roleFlagColumn) ? 'Y' : 'N'));
+    }
     appendIdsFilter(fromWhere, "c_bpartner_id", req);
     return new SelectorQuery(
         "SELECT c_bpartner_id AS id, name, name AS label", fromWhere, ORDER_BY_NAME, true);

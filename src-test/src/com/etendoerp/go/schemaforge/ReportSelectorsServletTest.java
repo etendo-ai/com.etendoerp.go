@@ -54,6 +54,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -378,6 +379,34 @@ class ReportSelectorsServletTest {
       assertEquals(2, json.getInt("totalCount"));
       assertEquals(2, json.getJSONArray("items").length());
       assertFalse(json.getBoolean("hasMore"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "bpartner,,,", "bpartner-customer,iscustomer='Y',isvendor,i.issotrx='Y'",
+        "bpartner-vendor,isvendor='Y',iscustomer,i.issotrx='N'" })
+    @DisplayName("bpartner list adds (own role flag OR open documents on its side); plain bpartner has neither")
+    void bpartnerRoleFlagPredicate(String type, String present, String absent, String side) throws Exception {
+      configureAuthenticatedGet(type);
+      ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+
+      servlet.doGet(request, response);
+
+      verify(session, times(2)).createNativeQuery(sql.capture());
+      for (String q : sql.getAllValues()) {
+        assertTrue(q.contains("FROM c_bpartner WHERE"), q);
+        assertTrue(q.contains("isactive='Y'"), q);
+        if (present == null) {
+          assertFalse(q.contains("iscustomer") || q.contains("isvendor"), q);
+        } else {
+          assertTrue(q.contains("AND (" + present + " OR EXISTS ("), q);
+          assertTrue(q.contains("FROM c_invoice i JOIN fin_payment_schedule ps"), q);
+          assertTrue(q.contains(side), q);
+          assertTrue(q.contains("ps.outstandingamt <> 0"), q);
+          assertFalse(q.contains(absent), q);
+        }
+      }
+      verify(response, never()).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     }
 
     @Test
@@ -817,6 +846,24 @@ class ReportSelectorsServletTest {
         assertTrue(sqlRun().get(0).contains("isactive='Y'"), type);
         clearInvocations(session);
       }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "bpartner-customer", "bpartner-vendor" })
+    @DisplayName("bpartner-customer and bpartner-vendor ids filter by id and do not apply the role flag")
+    void roleBpartnerIdsSkipTheFlag(String type) throws Exception {
+      configureAuthenticatedGet(type);
+      when(request.getParameter("ids")).thenReturn("AA11BB22, CC33DD44");
+
+      servlet.doGet(request, response);
+
+      for (String sql : sqlRun()) {
+        assertTrue(sql.contains("c_bpartner_id IN (:ids)"), sql);
+        assertFalse(sql.contains("iscustomer"), sql);
+        assertFalse(sql.contains("isvendor"), sql);
+      }
+      verify(response, never()).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+      verify(dataQuery).setParameterList("ids", Arrays.asList("AA11BB22", "CC33DD44"));
     }
 
     @ParameterizedTest
