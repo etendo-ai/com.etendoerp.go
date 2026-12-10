@@ -115,20 +115,36 @@ final class McpToolAnnotations {
   }
 
   /**
-   * The {@code annotations} object for one tool.
+   * The {@code annotations} object for one tool, as the current account sees it.
    *
    * @param toolName the tool's name as {@code tools/list} publishes it
    * @return the four hints, never {@code null}
    * @throws JSONException if the object cannot be built
    */
   static JSONObject of(String toolName) throws JSONException {
+    return of(toolName, McpConstants.TOOL_NEO_BATCH.equals(toolName)
+        && McpBatchStepsFlag.isEnabled());
+  }
+
+  /**
+   * The {@code annotations} object for one tool.
+   *
+   * @param toolName   the tool's name as {@code tools/list} publishes it
+   * @param batchSteps whether the {@code mcp-batch-steps} flag is on: {@code etendo_batch} is then
+   *     open-world too, since a step of its {@code steps} form may send an email (ETP-6567)
+   * @return the four hints, never {@code null}
+   * @throws JSONException if the object cannot be built
+   */
+  static JSONObject of(String toolName, boolean batchSteps) throws JSONException {
+    boolean openWorld = OPEN_WORLD.contains(toolName)
+        || (batchSteps && McpConstants.TOOL_NEO_BATCH.equals(toolName));
     if (isReadOnly(toolName)) {
-      return hints(true, false, true, OPEN_WORLD.contains(toolName));
+      return hints(true, false, true, openWorld);
     }
     if (ADDITIVE.contains(toolName)) {
       return hints(false, false, false, OPEN_WORLD.contains(toolName));
     }
-    return hints(false, true, DELETE.contains(toolName), OPEN_WORLD.contains(toolName));
+    return hints(false, true, DELETE.contains(toolName), openWorld);
   }
 
   static boolean isReadOnly(String toolName) {

@@ -58,6 +58,16 @@ class McpToolAnnotationsTest {
   }
 
   @Test
+  void batchIsOpenWorldOnlyWithItsStepsFlag() throws Exception {
+    // ETP-6567: a step of the 'steps' form may send an email; without the flag the tool only creates.
+    assertFalse(McpToolAnnotations.of("etendo_batch", false).getBoolean("openWorldHint"));
+    JSONObject on = McpToolAnnotations.of("etendo_batch", true);
+    assertTrue(on.getBoolean("openWorldHint"));
+    assertTrue(on.getBoolean("destructiveHint"));
+    assertFalse(McpToolAnnotations.of("etendo_create", true).getBoolean("openWorldHint"));
+  }
+
+  @Test
   void everyFixedToolTakesAnExplicitPosition() {
     Set<String> classified = new HashSet<>();
     for (Set<String> group : List.of(McpToolAnnotations.READ_ONLY, McpToolAnnotations.ADDITIVE,
@@ -136,7 +146,7 @@ class McpToolAnnotationsTest {
 
   private static void assertHints(String tool, boolean readOnly, boolean destructive,
       boolean idempotent) throws Exception {
-    JSONObject hints = McpToolAnnotations.of(tool);
+    JSONObject hints = McpToolAnnotations.of(tool, false);
     assertEquals(readOnly, hints.getBoolean("readOnlyHint"), tool);
     assertEquals(destructive, hints.getBoolean("destructiveHint"), tool);
     assertEquals(idempotent, hints.getBoolean("idempotentHint"), tool);
@@ -144,6 +154,7 @@ class McpToolAnnotationsTest {
     // parties) and the document extraction (an external AI model); the attachment tools hand links
     // to the user and reach nobody else.
     assertEquals("etendo_send_document_email".equals(tool)
-        || "etendo_extract_invoice_document".equals(tool), hints.getBoolean("openWorldHint"), tool);
+        || "etendo_extract_invoice_document".equals(tool),
+        hints.getBoolean("openWorldHint"), tool);
   }
 }

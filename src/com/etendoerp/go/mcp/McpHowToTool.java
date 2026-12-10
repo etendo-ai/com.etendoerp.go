@@ -80,9 +80,10 @@ final class McpHowToTool {
       + "together; if etendo_routine is among your tools, it also explains routines, which you are "
       + "expected to reuse and offer to save.";
 
-  /** How the tools are used, in the order a task uses them. */
-  static final String USAGE = "Every tool runs as the connected user, with that role's permissions "
-      + "and organization. A spec is one window, process or report of the app; a window spec has "
+  /** How the tools are used, in the order a task uses them; {@link #USAGE_END} closes it. */
+  private static final String USAGE_START = "Every tool runs as the connected user, with that "
+      + "role's permissions and organization. A spec is one window, process or report of the app; "
+      + "a window spec has "
       + "entities (header, lines, ...). "
       + "1) Context: etendo_whoami gives the user, role, organization, today's date, currency and "
       + "language; call it when the task depends on them or a call is refused unexpectedly. "
@@ -97,15 +98,33 @@ final class McpHowToTool {
       + "small) and etendo_get for one record. "
       + "5) Write: etendo_create (a line needs parentId, the header's id); etendo_update (read the "
       + "record first: its 'updated' value is required); etendo_delete; etendo_action fires a button "
-      + "such as completing or posting a document; etendo_batch creates many records in one call "
-      + "and runs as a job you follow with etendo_job_status. "
-      + "6) Documents and reports, when listed: the document PDF and sending it by email, "
+      + "such as completing or posting a document; ";
+
+  /** What {@code etendo_batch} does without the {@code mcp-batch-steps} flag. */
+  private static final String BATCH_OPERATIONS = "etendo_batch creates many records in one call "
+      + "and runs as a job you follow with etendo_job_status. ";
+
+  /** What {@code etendo_batch} does with the {@code mcp-batch-steps} flag (ETP-6567). */
+  private static final String BATCH_STEPS = "etendo_batch runs a flow of several calls in one: "
+      + "'steps' (any of the calls above, each able to use what an earlier one returned, with "
+      + "forEach, when and return; a flow with a delete, action or email answers a plan first and "
+      + "runs when you repeat it with mode:'run' and its confirm), or 'operations' to create many "
+      + "records as a job you follow with etendo_job_status. ";
+
+  private static final String USAGE_END = "6) Documents and reports, when listed: the document "
+      + "PDF and sending it by email, "
       + "attachments, reading a supplier invoice from a file, generate_* reports, and etendo_widget "
       + "for dashboard figures. "
       + "Rules: never invent ids, resolve them with etendo_list, etendo_selectors or what a call "
       + "returned; read each error, it names what to fix; before an irreversible step the user did "
       + "not clearly ask for (deleting, completing or posting a document, sending an email) confirm "
       + "with them. For this API's reference with examples, call docs with topic 'mcp'.";
+
+  /** How the tools are used, for a session without the {@code mcp-batch-steps} flag. */
+  static final String USAGE = USAGE_START + BATCH_OPERATIONS + USAGE_END;
+
+  /** How the tools are used, for a session with the {@code mcp-batch-steps} flag. */
+  static final String USAGE_WITH_BATCH_STEPS = USAGE_START + BATCH_STEPS + USAGE_END;
 
   /** How to reuse work with routines; only for sessions where etendo_routine is offered. */
   static final String ROUTINES = "A routine is a saved flow of etendo_* calls you run again with "
@@ -147,7 +166,7 @@ final class McpHowToTool {
    * @return the MCP tool result
    */
   static JSONObject handle() {
-    return handle(McpRoutinesFlag.isEnabled(),
+    return handle(McpRoutinesFlag.isEnabled(), McpBatchStepsFlag.isEnabled(),
         () -> new McpRoutineJdbcStore().list(Owner.current()));
   }
 
@@ -155,14 +174,17 @@ final class McpHowToTool {
    * Builds the answer.
    *
    * @param routinesEnabled whether the {@code mcp-routines} flag is on for this user
+   * @param batchSteps      whether the {@code mcp-batch-steps} flag is on for this user; the usage
+   *     then describes the {@code steps} form of {@code etendo_batch}
    * @param savedRoutines   the user's saved routines; read only when the flag is on
    * @return the MCP tool result
    */
-  static JSONObject handle(boolean routinesEnabled, Supplier<List<Routine>> savedRoutines) {
+  static JSONObject handle(boolean routinesEnabled, boolean batchSteps,
+      Supplier<List<Routine>> savedRoutines) {
     try {
       JSONObject body = new JSONObject();
       body.put(KEY_PRODUCT, PRODUCT);
-      body.put(KEY_USAGE, USAGE);
+      body.put(KEY_USAGE, batchSteps ? USAGE_WITH_BATCH_STEPS : USAGE);
       if (routinesEnabled) {
         body.put(KEY_ROUTINES, routines(savedRoutines));
       }
