@@ -25,6 +25,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
@@ -33,6 +35,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -43,9 +46,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.LazyInitializationException;
 import org.hibernate.Session;
 import org.hibernate.query.NativeQuery;
 import org.junit.After;
@@ -58,6 +64,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.SequenceIdData;
 import org.openbravo.model.ad.system.Client;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.RejectReason;
@@ -78,6 +85,7 @@ import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
  * {@code mockConstruction}, so a test reads which contract was asked to send what.
  *
  * @covers com.etendoerp.go.portal.PortalDecisionService
+ * @covers com.etendoerp.go.portal.PortalQuotationSends
  */
 @SuppressWarnings({ "rawtypes", "unchecked" })
 public class PortalDecisionServiceTest {
@@ -106,10 +114,18 @@ public class PortalDecisionServiceTest {
   private String emailStatus = TransactionalEmailService.STATUS_SENT;
   /** The decision row the table holds (by token or by id), or {@code null}. */
   private Object[] decisionRow;
+  /** A failure the decision row read throws, or {@code null}. */
+  private RuntimeException decisionReadFailure;
   /** Requests made for the quotation inside the cool-down. */
   private long recentRequests;
   /** Other pending requests of the quotation, voided by a confirmation. */
   private List<String> otherPending = new ArrayList<>();
+  /**
+   * The quotation's send history ({@code etgo_email_send_log}), newest first, as
+   * {@code [id, recipients_to, recipients_cc, subject]}: by default one send that reached the
+   * session's email (ETP-6209 QA CP-49).
+   */
+  private List<Object[]> sendLog = new ArrayList<>();
   /** Every native statement run, as {@code [sql, params]}. */
   private final List<Object[]> statements = new ArrayList<>();
 
@@ -147,6 +163,8 @@ public class PortalDecisionServiceTest {
     PortalLink sessionLink = link("first@customer.test", null);
     when(linkService.findLink("LINK-1")).thenReturn(Optional.of(sessionLink));
     session = new PortalSession(sessionLink);
+    sendLog.add(new Object[] { "LOG-1", "not-an-address, first@customer.test, second@customer.test",
+        "cc@customer.test", "Presupuesto de Ventas #PR1" });
     // An open customer unless a test closes it (Optional.empty: not blocked, active, plan current).
     accessChecks = mock(PortalAccessChecks.class);
     when(accessChecks.blockReasonOrClosed(anyString(), anyString())).thenReturn(Optional.empty());
@@ -197,10 +215,16 @@ public class PortalDecisionServiceTest {
     when(quotation.getDocumentStatus()).thenReturn(QuotationDecisions.STATUS_UNDER_EVALUATION);
     when(quotation.getValidUntil()).thenReturn(day(-1));
     assertBlocked(PortalDecisionService.Blocked.EXPIRED);
-    // No To on the root send: a CC alone never confirms.
+    // QA CP-49: never sent to the email the portal was accessed with — only to someone else, or
+    // never sent at all — is readable but not decidable.
     when(quotation.getValidUntil()).thenReturn(null);
-    PortalLink ccOnly = link(null, "cc@customer.test");
-    when(linkService.findLink(ROOT_ID)).thenReturn(Optional.of(ccOnly));
+    sendLog.set(0, new Object[] { "LOG-1", "someone@else.test", null, "S" });
+    assertBlocked(PortalDecisionService.Blocked.NOT_RECIPIENT);
+    sendLog.clear();
+    assertBlocked(PortalDecisionService.Blocked.NOT_RECIPIENT);
+    // The original send reached the session's email in CC but has no valid To: a CC alone never
+    // confirms.
+    sendLog.add(new Object[] { "LOG-1", "not-an-address", "first@customer.test", "S" });
     assertBlocked(PortalDecisionService.Blocked.NO_RECIPIENT);
 
     assertTrue(emails.constructed().isEmpty());
@@ -215,18 +239,72 @@ public class PortalDecisionServiceTest {
     }
   }
 
+  /**
+   * QA CP-45 (as revised): the confirmation goes to every To of the quotation's original send,
+   * never its CC (it went to the first To of the link's root send only); invalid addresses are
+   * dropped, and {@code email} stays the first valid To. The history is read for this tenant, this
+   * quotation, the quotation's own send contract and delivered sends only.
+   */
   @Test
-  public void theConfirmationGoesToTheFirstValidToMaskedAndNeverToCc() throws Exception {
+  public void theConfirmationGoesToEveryToOfTheOriginalSendNeverCc() throws Exception {
     PortalDecisionService.RequestResult result = service().request(session, QUOTATION_ID,
         "REJECT", "PRICE", null);
 
     assertEquals(PortalDecisionService.RequestOutcome.SENT, result.getOutcome());
-    assertEquals("fi•••@customer.test", result.getMaskedEmail());
+    assertEquals("first@customer.test", result.getEmail());
+    assertEquals(Arrays.asList("first@customer.test", "second@customer.test"),
+        result.getRecipients());
+    Map<String, Object> history = firstStatement("FROM etgo_email_send_log");
+    assertEquals(CLIENT_ID, history.get("client"));
+    assertEquals(QUOTATION_ID, history.get("record"));
+    assertEquals("sales-quotation-send", history.get("contract"));
+    assertEquals(TransactionalEmailService.STATUS_SENT, history.get("status"));
+    // The portal's /me address is still the root send's first valid To.
     assertEquals("first@customer.test", service().confirmationRecipient(ROOT_ID));
     JSONObject command = sentCommand(PortalDecisionService.CONFIRM_CONTRACT);
     assertEquals(QUOTATION_ID, command.getString("recordId"));
     assertEquals("REJECT", command.getString(PortalDecisionService.FIELD_DECISION));
     events.verify(() -> PortalDecisionEvents.requested(session, QUOTATION_ID, "REJECT"));
+  }
+
+  /**
+   * QA CP-49: the original send is the newest delivered send of the quotation that shares an
+   * address with the accessing email, compared case-insensitively in To or CC; the confirmation
+   * contract finds it from a link id, with that link's To and CC as the accessing email.
+   */
+  @Test
+  public void theOriginalSendIsTheNewestThatReachedTheAccessingEmailInAnyCase() {
+    // Newest first, as the history query orders it.
+    sendLog.clear();
+    sendLog.add(new Object[] { "LOG-3", "someone@else.test", null, "newest, elsewhere" });
+    sendLog.add(new Object[] { "LOG-2", "x@else.test", " First@Customer.TEST ", "in CC" });
+    sendLog.add(new Object[] { "LOG-1", "first@customer.test", null, "oldest" });
+
+    Optional<PortalQuotationSends.Send> send = PortalQuotationSends.originalSend(session,
+        QUOTATION_ID);
+
+    assertEquals("LOG-2", send.get().getId());
+    assertEquals("in CC", send.get().getSubject());
+    assertTrue(firstStatementSql("FROM etgo_email_send_log").contains("ORDER BY sent_at DESC"));
+    assertEquals("LOG-2", service().originalSend("LINK-1", QUOTATION_ID).get().getId());
+    // No link, or an unknown one: no accessing email, so no original send.
+    assertFalse(service().originalSend(null, QUOTATION_ID).isPresent());
+    when(linkService.findLink("GONE")).thenReturn(Optional.empty());
+    assertFalse(service().originalSend("GONE", QUOTATION_ID).isPresent());
+  }
+
+  /** The list's {@code canDecide} (QA CP-49): exactly the page's quotations nothing blocks. */
+  @Test
+  public void decidableIdsAreThePageQuotationsNothingBlocks() {
+    Order closed = mock(Order.class);
+    when(closed.getId()).thenReturn("Q-2");
+    when(closed.getDocumentStatus()).thenReturn("CO");
+
+    assertEquals(Collections.singleton(QUOTATION_ID),
+        service().decidableIds(session, Arrays.asList(quotation, closed)));
+    sendLog.clear();
+    assertTrue("never sent to this email: none",
+        service().decidableIds(session, Arrays.asList(quotation, closed)).isEmpty());
   }
 
   @Test
@@ -293,20 +371,13 @@ public class PortalDecisionServiceTest {
     assertFalse(executed("SET isactive = 'N'"));
   }
 
-  @Test
-  public void maskShowsTwoCharactersAtMost() {
-    assertEquals("ju•••@example.com", PortalDecisionService.mask("julia@example.com"));
-    assertEquals("j•••@example.com", PortalDecisionService.mask("jo@example.com"));
-    assertEquals("", PortalDecisionService.mask("@example.com"));
-    assertEquals("", PortalDecisionService.mask("not-an-address"));
-    assertEquals("", PortalDecisionService.mask(null));
-  }
-
   // ── mint and view ───────────────────────────────────────────────────────────
 
   @Test
   public void mintStoresOnlyTheTokensHash() {
-    when(quotation.getClient()).thenReturn(mock(Client.class));
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("CLIENT-1");
+    when(quotation.getClient()).thenReturn(client);
     when(quotation.getOrganization()).thenReturn(mock(Organization.class));
     try (MockedStatic<PublicUrlResolver> urls = mockStatic(PublicUrlResolver.class);
         MockedStatic<SequenceIdData> ids = mockStatic(SequenceIdData.class)) {
@@ -319,7 +390,7 @@ public class PortalDecisionServiceTest {
           "REJECT", "PRICE", null, "first@customer.test", "es_ES").get();
 
       assertEquals(DECISION_ID, minted.getId());
-      String token = minted.getUrl().substring("https://app.test/portal/decision/".length());
+      String token = minted.getUrl().substring("https://app.test/portal/CLIENT-1/decision/".length());
       Map<String, Object> inserted = onlyStatement("INSERT INTO etgo_portal_decision");
       assertEquals(PortalTokens.hash(token), inserted.get("hash"));
       assertFalse("the raw token is never stored", inserted.containsValue(token));
@@ -328,6 +399,9 @@ public class PortalDecisionServiceTest {
 
   @Test
   public void mintWithoutAnAppBaseUrlWritesNothing() {
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn(CLIENT_ID);
+    when(quotation.getClient()).thenReturn(client);
     try (MockedStatic<PublicUrlResolver> urls = mockStatic(PublicUrlResolver.class)) {
       urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl).thenReturn(" ");
 
@@ -341,11 +415,17 @@ public class PortalDecisionServiceTest {
   public void viewNeverWritesAndAnUnknownTokenIsInvalid() {
     decisionRow = row("REJECT", "PRICE", null, PortalDecisionService.STATUS_PENDING, true);
 
-    assertEquals(PortalDecisionService.State.PENDING, service().view(TOKEN).getState());
-    assertEquals(PortalDecisionService.State.INVALID, service().view("unknown").getState());
+    assertEquals(PortalDecisionService.State.PENDING, service().view(TOKEN, null).getState());
+    assertEquals(PortalDecisionService.State.INVALID, service().view("unknown", null).getState());
+    // QA CP-43: the landing URL's tenant must be the decision's; another answers as an unknown
+    // token (no oracle), the right one as no tenant at all.
+    assertEquals(PortalDecisionService.State.PENDING,
+        service().view(TOKEN, CLIENT_ID).getState());
+    assertEquals(PortalDecisionService.State.INVALID,
+        service().view(TOKEN, "OTHER-CLIENT").getState());
     // A decision whose email never left is not usable either.
     decisionRow = row("REJECT", "PRICE", null, PortalDecisionService.STATUS_PENDING, false);
-    assertEquals(PortalDecisionService.State.INVALID, service().view(TOKEN).getState());
+    assertEquals(PortalDecisionService.State.INVALID, service().view(TOKEN, null).getState());
 
     assertTrue("view runs no write", statements.stream()
         .allMatch(s -> ((String) s[0]).startsWith("SELECT")));
@@ -371,7 +451,7 @@ public class PortalDecisionServiceTest {
       decisionRow = row("REJECT", (String) c[0], (String) c[1],
           PortalDecisionService.STATUS_PENDING, true);
 
-      PortalDecisionService.View view = service().confirm(TOKEN);
+      PortalDecisionService.View view = service().confirm(TOKEN, null);
 
       assertEquals(PortalDecisionService.State.CONFIRMED, view.getState());
       assertTrue(view.isAppliedNow());
@@ -384,16 +464,16 @@ public class PortalDecisionServiceTest {
       // The portal's reason never becomes the tenant's internal reject reason.
       verify(rejected, never()).setRejectReason(any(RejectReason.class));
     }
-    // The KPI counts each applied rejection once, for the decision's tenant.
-    kpi.verify(() -> PortalKpiTelemetry.portalQuotationDecided(false, CLIENT_ID),
-        times(cases.length));
+    // Each applied rejection is handed to the KPI gate, for the decision's tenant and quotation.
+    kpi.verify(() -> PortalKpiTelemetry.portalQuotationConfirmed(false, CLIENT_ID, DECISION_ID,
+        QUOTATION_ID), times(cases.length));
   }
 
   @Test
   public void aConfirmedAcceptMarksTheQuotationAccepted() {
     decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, true);
 
-    PortalDecisionService.View view = service().confirm(TOKEN);
+    PortalDecisionService.View view = service().confirm(TOKEN, null);
 
     assertEquals(PortalDecisionService.State.CONFIRMED, view.getState());
     verify(quotation).setDocumentStatus(QuotationDecisions.STATUS_ACCEPTED);
@@ -401,7 +481,8 @@ public class PortalDecisionServiceTest {
     verify(quotation, never()).setDescription(anyString());
     assertTrue(executed("SET status = 'CONFIRMED'"));
     assertFalse(view.isCustomerClosed());
-    kpi.verify(() -> PortalKpiTelemetry.portalQuotationDecided(true, CLIENT_ID));
+    kpi.verify(() -> PortalKpiTelemetry.portalQuotationConfirmed(true, CLIENT_ID, DECISION_ID,
+        QUOTATION_ID));
   }
 
   @Test
@@ -410,7 +491,7 @@ public class PortalDecisionServiceTest {
     decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, true);
     otherPending = new ArrayList<>(Arrays.asList("D-2", "D-3"));
 
-    service().confirm(TOKEN);
+    service().confirm(TOKEN, null);
 
     Map<String, Object> voided = onlyStatement("SET status = 'VOIDED'");
     assertEquals(Arrays.asList("D-2", "D-3"), voided.get("ids"));
@@ -425,7 +506,7 @@ public class PortalDecisionServiceTest {
     decisionRow = row("REJECT", "PRICE", null, PortalDecisionService.STATUS_CONFIRMED, true);
     when(quotation.getDocumentStatus()).thenReturn(QuotationDecisions.STATUS_REJECTED);
 
-    PortalDecisionService.View view = service().confirm(TOKEN);
+    PortalDecisionService.View view = service().confirm(TOKEN, null);
 
     assertEquals(PortalDecisionService.State.CONFIRMED, view.getState());
     assertFalse(view.isAppliedNow());
@@ -450,7 +531,7 @@ public class PortalDecisionServiceTest {
       when(quotation.getValidUntil()).thenReturn((Date) c[1]);
       decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, true);
 
-      PortalDecisionService.View view = service().confirm(TOKEN);
+      PortalDecisionService.View view = service().confirm(TOKEN, null);
 
       assertEquals(c[2], view.getState());
       assertFalse(view.isAppliedNow());
@@ -463,6 +544,48 @@ public class PortalDecisionServiceTest {
     kpi.verifyNoInteractions();
   }
 
+  /**
+   * Both paths that commit answer after {@code commitAndClose}, with the quotation detached: its
+   * lazy currency then throws, which answered 500 to the first confirmation. The summary must be
+   * read after the decision is applied and before the session closes.
+   */
+  @Test
+  public void aConfirmationThatCommitsCarriesTheSummaryReadBeforeTheSessionCloses() {
+    AtomicBoolean sessionClosed = new AtomicBoolean();
+    doAnswer(inv -> {
+      sessionClosed.set(true);
+      return null;
+    }).when(obDal).commitAndClose();
+    // Columns: label, status when confirming, expected state, applied now, status in the summary.
+    Object[][] cases = {
+        { "applied", QuotationDecisions.STATUS_UNDER_EVALUATION,
+            PortalDecisionService.State.CONFIRMED, true, QuotationDecisions.STATUS_ACCEPTED },
+        { "no longer decidable", "CO", PortalDecisionService.State.NOT_PENDING, false, "CO" },
+    };
+    for (Object[] c : cases) {
+      String label = (String) c[0];
+      sessionClosed.set(false);
+      Date orderDate = day(-3);
+      BigDecimal grandTotal = new BigDecimal("2450.00");
+      Order detachable = quotationDetachedWhenClosed(sessionClosed, (String) c[1], orderDate,
+          grandTotal);
+      when(obDal.get(Order.class, QUOTATION_ID)).thenReturn(detachable);
+      decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, true);
+
+      PortalDecisionService.View view = service().confirm(TOKEN, null);
+
+      assertTrue(label + ": the session closed", sessionClosed.get());
+      assertEquals(label, c[2], view.getState());
+      assertEquals(label, c[3], view.isAppliedNow());
+      PortalDecisionService.Summary summary = view.getSummary();
+      assertEquals(label, "PR-0042", summary.getDocumentNo());
+      assertEquals(label, orderDate, summary.getDate());
+      assertEquals(label, grandTotal, summary.getGrandTotal());
+      assertEquals(label, "EUR", summary.getCurrency());
+      assertEquals(label, c[4], summary.getDocumentStatus());
+    }
+  }
+
   @Test
   public void aConfirmForAClosedCustomerAppliesNothing() {
     // A decision token never expires: a customer blocked, inactive or out of plan since asking
@@ -473,7 +596,7 @@ public class PortalDecisionServiceTest {
       when(accessChecks.blockReasonOrClosed(CLIENT_ID, "BP-1")).thenReturn(Optional.of(closed));
       decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, true);
 
-      PortalDecisionService.View view = service().confirm(TOKEN);
+      PortalDecisionService.View view = service().confirm(TOKEN, null);
 
       assertEquals(closed, PortalDecisionService.State.NOT_PENDING, view.getState());
       assertFalse(closed, view.isAppliedNow());
@@ -482,7 +605,7 @@ public class PortalDecisionServiceTest {
     }
     // A link that can no longer be read fails closed the same way.
     when(linkService.findLink("LINK-1")).thenReturn(Optional.empty());
-    PortalDecisionService.View unreadable = service().confirm(TOKEN);
+    PortalDecisionService.View unreadable = service().confirm(TOKEN, null);
     assertEquals(PortalDecisionService.State.NOT_PENDING, unreadable.getState());
     assertTrue(unreadable.isCustomerClosed());
     kpi.verifyNoInteractions();
@@ -493,18 +616,121 @@ public class PortalDecisionServiceTest {
   }
 
   @Test
-  public void anUnknownTokenConfirmsNothing() {
-    assertEquals(PortalDecisionService.State.INVALID, service().confirm("unknown").getState());
-    assertEquals(PortalDecisionService.State.INVALID, service().confirm(" ").getState());
+  public void anUnknownTokenOrAnotherTenantsUrlConfirmsNothing() {
+    decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, true);
+
+    assertEquals(PortalDecisionService.State.INVALID, service().confirm("unknown", null).getState());
+    assertEquals(PortalDecisionService.State.INVALID, service().confirm(" ", null).getState());
+    // QA CP-43: a valid token under another tenant's URL is invalid and applies nothing.
+    assertEquals(PortalDecisionService.State.INVALID,
+        service().confirm(TOKEN, "OTHER-CLIENT").getState());
 
     assertTrue(statements.stream().noneMatch(s -> ((String) s[0]).contains("FOR UPDATE")));
     verify(quotation, never()).setDocumentStatus(anyString());
+    // Nothing was applied, so nothing reaches the KPI gate.
+    kpi.verifyNoInteractions();
+  }
+
+  // ── markSent (ETP-6209: the decision email KPI) ─────────────────────────────
+
+  /** With the failure case below: the KPI follows a committed stamp, never a rolled-back one. */
+  @Test
+  public void markSentStampsTheDecisionCommitsAndCountsItsEmail() {
+    // Columns: decision, accepted as the KPI receives it.
+    Object[][] cases = { { "ACCEPT", true }, { "REJECT", false } };
+    for (Object[] c : cases) {
+      decisionRow = row((String) c[0], null, null, PortalDecisionService.STATUS_PENDING, false);
+      boolean accepted = (Boolean) c[1];
+
+      service().markSent(DECISION_ID);
+
+      kpi.verify(() -> PortalKpiTelemetry.decisionEmailSent(accepted, CLIENT_ID));
+    }
+    verify(obDal, times(2)).commitAndClose();
+    verify(obDal, never()).rollbackAndClose();
+    assertTrue("the decision is stamped sent", statements.stream().anyMatch(
+        s -> ((String) s[0]).startsWith("UPDATE etgo_portal_decision SET sent_at")
+            && DECISION_ID.equals(((Map<?, ?>) s[1]).get("id"))));
+  }
+
+  @Test
+  public void aMarkSentThatFailsToCommitRollsBackAndCountsNothing() {
+    decisionRow = row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, false);
+    doThrow(new IllegalStateException("could not commit")).when(obDal).commitAndClose();
+
+    service().markSent(DECISION_ID);
+
+    verify(obDal).rollbackAndClose();
+    kpi.verify(() -> PortalKpiTelemetry.decisionEmailSent(anyBoolean(), any()), never());
+  }
+
+  /**
+   * The decision is read for the KPI only after the stamp committed: whether that read fails or
+   * finds no row, the stamp stays committed, nothing is counted and nothing escapes.
+   */
+  @Test
+  public void aKpiReadThatFailsOrFindsNothingNeverUndoesTheCommittedStamp() {
+    // Columns: label, decision row, failure of the read.
+    Object[][] cases = {
+        { "the read throws", row("ACCEPT", null, null, PortalDecisionService.STATUS_PENDING, false),
+            new IllegalStateException("session closed") },
+        { "no decision row", null, null },
+    };
+    for (Object[] c : cases) {
+      decisionRow = (Object[]) c[1];
+      decisionReadFailure = (RuntimeException) c[2];
+      statements.clear();
+      List<Integer> statementsAtCommit = new ArrayList<>();
+      doAnswer(inv -> {
+        statementsAtCommit.add(statements.size());
+        return null;
+      }).when(obDal).commitAndClose();
+
+      service().markSent(DECISION_ID);
+
+      String label = (String) c[0];
+      assertEquals(label, 2, statements.size());
+      assertTrue(label, ((String) statements.get(0)[0]).startsWith(
+          "UPDATE etgo_portal_decision SET sent_at"));
+      assertTrue(label, ((String) statements.get(1)[0]).startsWith(
+          "SELECT etgo_portal_decision_id"));
+      assertEquals(label + ": committed once, after the UPDATE and before the read",
+          Collections.singletonList(1), statementsAtCommit);
+    }
+    kpi.verify(() -> PortalKpiTelemetry.decisionEmailSent(anyBoolean(), any()), never());
   }
 
   // ── fixtures ────────────────────────────────────────────────────────────────
 
   private PortalDecisionService service() {
     return new PortalDecisionService(linkService, accessChecks);
+  }
+
+  /**
+   * A quotation whose status follows what the confirmation writes, and whose lazy currency stops
+   * loading once the session has closed, as a detached Hibernate proxy does.
+   */
+  private static Order quotationDetachedWhenClosed(AtomicBoolean sessionClosed, String status,
+      Date orderDate, BigDecimal grandTotal) {
+    Currency currency = mock(Currency.class);
+    when(currency.getISOCode()).thenAnswer(inv -> {
+      if (sessionClosed.get()) {
+        throw new LazyInitializationException("could not initialize proxy - no Session");
+      }
+      return "EUR";
+    });
+    AtomicReference<String> currentStatus = new AtomicReference<>(status);
+    Order detachable = mock(Order.class);
+    when(detachable.getDocumentStatus()).thenAnswer(inv -> currentStatus.get());
+    doAnswer(inv -> {
+      currentStatus.set(inv.getArgument(0));
+      return null;
+    }).when(detachable).setDocumentStatus(anyString());
+    when(detachable.getDocumentNo()).thenReturn("PR-0042");
+    when(detachable.getOrderDate()).thenReturn(orderDate);
+    when(detachable.getGrandTotalAmount()).thenReturn(grandTotal);
+    when(detachable.getCurrency()).thenReturn(currency);
+    return detachable;
   }
 
   private void assertBlocked(PortalDecisionService.Blocked expected) {
@@ -554,6 +780,13 @@ public class PortalDecisionServiceTest {
     if (sql.startsWith("SELECT count(*)")) {
       return Collections.singletonList(recentRequests);
     }
+    if (sql.startsWith("SELECT etgo_email_send_log_id")) {
+      return sendLog;
+    }
+    if (sql.startsWith("SELECT etgo_portal_decision_id, ad_client_id")
+        && decisionReadFailure != null) {
+      throw decisionReadFailure;
+    }
     if (sql.startsWith("SELECT etgo_portal_decision_id, ad_client_id") && decisionRow != null) {
       boolean byToken = params.containsKey("hash");
       boolean matches = byToken ? PortalTokens.hash(TOKEN).equals(params.get("hash"))
@@ -572,6 +805,24 @@ public class PortalDecisionServiceTest {
     }
     assertEquals(fragment, 1, matching.size());
     return (Map<String, Object>) matching.get(0)[1];
+  }
+
+  private String firstStatementSql(String fragment) {
+    for (Object[] statement : statements) {
+      if (((String) statement[0]).contains(fragment)) {
+        return (String) statement[0];
+      }
+    }
+    throw new AssertionError("no statement with " + fragment);
+  }
+
+  private Map<String, Object> firstStatement(String fragment) {
+    for (Object[] statement : statements) {
+      if (((String) statement[0]).contains(fragment)) {
+        return (Map<String, Object>) statement[1];
+      }
+    }
+    throw new AssertionError("no statement with " + fragment);
   }
 
   private int indexOf(String fragment) {

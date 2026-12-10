@@ -75,7 +75,11 @@ public final class NeoActionContract {
   public static final String TYPE_DATE = "date";
   /** JSON Schema type for a list parameter; the item type is declared separately. */
   public static final String TYPE_ARRAY = "array";
-  /** JSON Schema type for a nested object item. */
+  /**
+   * A JSON object: as an array item type, or as a parameter of its own ({@code {field: value}}).
+   * A parameter of this type also accepts a string holding a JSON object, because some MCP clients
+   * serialize nested objects; the handler reads it with {@link #asObject(Object)} (ETP-6179).
+   */
   public static final String TYPE_OBJECT = "object";
 
   /** HTTP 422: the call does not match the declared contract. */
@@ -386,6 +390,31 @@ public final class NeoActionContract {
         || (v instanceof JSONArray && ((JSONArray) v).length() == 0);
   }
 
+  /**
+   * The value of a {@link #TYPE_OBJECT} parameter as an object: the object itself, or the object a
+   * string holds when it parses as one.
+   *
+   * @param value the parameter's value as sent
+   * @return the object, or {@code null} when the value is neither
+   */
+  public static JSONObject asObject(Object value) {
+    if (value instanceof JSONObject) {
+      return (JSONObject) value;
+    }
+    if (value instanceof String s) {
+      String trimmed = s.trim();
+      if (!trimmed.startsWith("{")) {
+        return null;
+      }
+      try {
+        return new JSONObject(trimmed);
+      } catch (JSONException e) {
+        return null;
+      }
+    }
+    return null;
+  }
+
   private static JSONObject errorBody(String message) throws JSONException {
     JSONObject err = new JSONObject();
     err.put(KEY_MESSAGE, message);
@@ -462,18 +491,16 @@ public final class NeoActionContract {
     private final String description;
     private final List<String> allowedValues;
     private final String refusalHint;
-    private final boolean blankItemsAllowed;
 
     private Param(String name, String type, String itemType, boolean required, String description,
         List<String> allowedValues) {
-      this(name, type, itemType, required, description, allowedValues, null, false);
+      this(name, type, itemType, required, description, allowedValues, null);
     }
 
-    @SuppressWarnings("java:S107") // one value object: the eight fields are the parameter itself
+    @SuppressWarnings("java:S107") // one value object: the seven fields are the parameter itself
     private Param(String name, String type, String itemType, boolean required, String description,
-        List<String> allowedValues, String refusalHint, boolean blankItemsAllowed) {
+        List<String> allowedValues, String refusalHint) {
       this.refusalHint = refusalHint;
-      this.blankItemsAllowed = blankItemsAllowed;
       this.name = name;
       this.type = type;
       this.itemType = itemType;
@@ -560,19 +587,7 @@ public final class NeoActionContract {
      * @return a copy carrying the hint
      */
     public Param withRefusalHint(String hint) {
-      return new Param(name, type, itemType, required, description, allowedValues, hint,
-          blankItemsAllowed);
-    }
-
-    /**
-     * The same string-array parameter, accepting blank items (ETP-6364): for a list aligned by
-     * index with something else, where a blank entry keeps the position and is answered empty.
-     *
-     * @return a copy accepting blank string items
-     */
-    public Param allowingBlankItems() {
-      return new Param(name, type, itemType, required, description, allowedValues, refusalHint,
-          true);
+      return new Param(name, type, itemType, required, description, allowedValues, hint);
     }
 
     /** @return the body key */
@@ -642,6 +657,8 @@ public final class NeoActionContract {
               : "a date in yyyy-MM-dd format";
         case TYPE_ARRAY:
           return isArrayOf(value) ? null : "an array of " + itemType + "s";
+        case TYPE_OBJECT:
+          return asObject(value) != null ? null : "a JSON object";
         default:
           return value instanceof String ? null : "a string";
       }
@@ -670,8 +687,7 @@ public final class NeoActionContract {
       for (int i = 0; i < arr.length(); i++) {
         Object item = arr.opt(i);
         boolean ok = TYPE_OBJECT.equals(itemType) ? item instanceof JSONObject
-            : item instanceof String
-                && (blankItemsAllowed || StringUtils.isNotBlank((String) item));
+            : item instanceof String && StringUtils.isNotBlank((String) item);
         if (!ok) {
           return false;
         }

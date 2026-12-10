@@ -22,10 +22,23 @@ alongside the environment/role-list payload, for backend-only flags that must be
 tenant or role exists — the signup wizard runs ahead of both, so it cannot use the role-scoped
 `capabilities` map `SFWindowAccessMap` serves elsewhere (§8c of `docs/neo-headless.md`). Today it
 carries a single key, `structuredAddressForSepa` (`GoFeatureFlags.isEnabled(FLAG_STRUCTURED_ADDRESS_FOR_SEPA, ...)`,
-environment-wide, no per-account targeting), which the wizard's Company step reads to decide
-whether to render the structured Street/Number/Building Name/City block or the legacy single
-address field. Add future onboarding-time backend-only flags to this same object rather than
-inventing a second capabilities endpoint.
+per-account targeted, see the ETP-5806 follow-up in `docs/feature-flags-and-tenant-upgrade.md`), which
+the wizard's Company step reads to decide whether to render the structured Street/Number/Building
+Name/City block or the legacy single address field. Add future onboarding-time backend-only flags to
+this same object rather than inventing a second capabilities endpoint.
+
+**`buildSessionCapabilities` is called from every session-creation path, not only session restore
+(ETP-5806 follow-up).** `EtendoGoJwtServlet#writeSessionResponse` — the shared tail of register,
+login and SSO — populates `capabilities` exactly the same way `handleSessionRestore` does. Before
+this fix, only session restore (`GET /sws/go/session`) carried the key: register/login/SSO responses
+omitted it entirely, so `capabilities.structuredAddressForSepa` stayed stuck at its frontend "unknown"
+default (`{}`) for the **entire** onboarding session of a brand-new account — the mount-time
+session-restore call 401s for a not-yet-authenticated visitor, and nothing ever refreshed it after the
+account actually signed up or logged in. Every fresh sign-up therefore saw the legacy single-line
+address field in the Company step regardless of the flag's real value. The frontend
+(`OnboardingFlow.jsx`, `postAuth.js`, `LoginStep.jsx`, `RegisterStep.jsx`) now forwards the
+`capabilities` object from both register (password + SSO) and login (password + SSO) responses into
+`setCapabilities`, matching what session-restore already did.
 
 Client resolution never uses the company name (ETP-5548). The classic path
 creates the client under a **provisioning name** (`ProvisioningClientName`,
@@ -496,8 +509,6 @@ names that the import step processes. Key entries and their rationale:
 
 | Table | Reason |
 |-------|--------|
-| `C_BP_TAXCATEGORY` | Referenced by `C_TAX`; must be imported before tax records |
-| `C_TAX` / `C_TAXCATEGORY` | VAT rates required for invoicing |
 | `C_DOCTYPE` | Document types (invoice, order, etc.) — base names are always **English** |
 | `C_DOCTYPE_TRL` | Document-type translations. Added in ETP-5079: without it a tenant got 49 doc types and **zero** translations, so every document type rendered with its English base name whatever the user's language |
 | `C_PAYMENTTERM` | Payment terms required for invoicing |
@@ -508,6 +519,19 @@ A table that is NOT on this list never reaches a tenant, however much its XML
 file contains — `C_BPARTNER`, for instance, is absent, so onboarding creates no
 sample business partners at all. Editing an XML for a non-listed table changes
 nothing for a new tenant.
+
+**Tax tables are System data, not tenant data.** `C_TAX`, `C_TAXCATEGORY` and
+`C_BP_TAXCATEGORY` (the supplier/customer tax categories that select the
+withholding variants) are NOT on the list: they ship at `ad_client_id = '0'` in
+the `Spanish_Fiscal_Taxes_Go` dataset of `com.etendoerp.go.localization.es.data`
+and every tenant shares them. `C_BP_TAXCATEGORY` was imported per client until
+ETP-4177 moved the taxes to System; a System tax cannot reference a per-client
+category, so the link was lost and `C_GETTAX` proposed a `-24%R` withholding
+variant to every vendor without a category. ETP-6428 moved the 23 categories to
+System (which needs `C_BP_TaxCategory` at access level System/Client, set by the
+`com.etendoerp.go.template` config script), stopped the per-client import, and
+ships the corrective twin `R59-bp-taxcategory-*` in `etendo_schema_forge` for
+tenants created before it.
 
 **Dataset content corrected by ETP-5079.** The bundled data now ships: price
 lists named "Tarifa de venta/compra principal", both shipping `ISDEFAULT='Y'`
@@ -608,6 +632,34 @@ References from sample rows to base rows carry GOClient ids and resolve through 
 | Organization | 4 partners, 3 products, the warehouse and its locator at org `0` | Every row at the tenant's business org. A partner at `0` fails the import: `EM_Etgo_Identifier` is generated from a transactional sequence onboarding only creates for the business org |
 | Per-entity posting accounts | GOClient's `*_ACCT` rows | Provisioned by `OnboardingAccountingWiringService#provisionSampleDataPostingAccounts` from the tenant's defaults (`A_ASSET_ACCT` is imported: the wiring has no asset statement) |
 | Document sequences | Still at 1000000 / 10000000 despite documents up to 1000010 | Moved past the highest imported number, so the first real document never repeats a sample number |
+| Dates (ETP-6495) | Fixed, up to `DATE_ANCHOR` (2026-04-16) | Every date moved by the same number of days so `DATE_ANCHOR` lands on the import date; spacing and time of day are kept, `9999-*` sentinels are not moved. The dashboard widgets measure windows ending now, so fixed dates would leave them empty once they age out |
+| Calendar (ETP-6495) | Has the years its documents fall in | Before the import, `OnboardingPeriodControlService#openPeriodsCovering` ensures every year from `EARLIEST_DATE` (shifted) to the import date and opens its never-opened periods. Needed because the demo trial window runs before the sample-data import and only ensures the trial's years |
+
+**What the dashboard shows (ETP-6495).** The sample data is built so a new demo opens on a green
+dashboard in every range of the period selector (month, 30 / 90 days, year, 12 months): positive
+net result, revenue above the previous period, positive "Caja" balance and more pending collections
+than payments. Its pieces: a large collected sale on the anchor day (it covers the 207 k€ purchase
+of the same day, which a "this month" window opened on the 1st sees alone), small collected sales
+at anchor − 28/30/31/120/365/370 days so every comparison window has a smaller previous period,
+and one draft of each document (sales/purchase order, sales/purchase invoice, goods
+shipment/receipt). `OnboardingSampleDataDefinitionTest#testTheShiftedSampleDataKeepsTheDashboardGreenOnEverySignupDay`
+replays the widget windows over five years of signup days and fails if a dataset change turns any
+of them red.
+
+**Changing the sample data.** Author the documents in GOClient on a throwaway local environment
+(through the NEO API, with explicit dates no later than `DATE_ANCHOR`; the price lists start on
+2026-01-01, so an earlier sale needs explicit line prices), then `./gradlew export.sample.data
+-Dclient=GOClient -Dmodule=com.etendoerp.go`. **Never commit that export as is**: it serializes the
+whole environment, so it also carries drift unrelated to the change (extension columns of other
+modules, role access rows, scheduler state, rows the environment lacks shown as deletions). Keep
+`HEAD` and add only the new rows (minus columns the file does not have) plus the derived totals the
+new documents move (`FIN_FINANCIAL_ACCOUNT.CURRENTBALANCE`, `M_STORAGE_DETAIL.QTYONHAND` /
+`PREQTYONHAND`, `C_BPARTNER.SO_CREDITUSED`). Never take `AD_SEQUENCE.CURRENTNEXT`: sequences must
+ship unused (`OnboardingDatasetCorrectionsSampleDataTest`); the sample-data service moves them past
+the imported numbers after the import. Leave `FACT_ACCT` out and
+the new documents `POSTED='N'`, and move load-day technical dates (`CREATED`, `UPDATED`, SII /
+TicketBAI registration) to the anchor day so the shift never puts them after the import date.
+Update `DATE_ANCHOR` / `EARLIEST_DATE` if the new documents fall outside them (a test enforces it).
 
 **Idempotent.** A tenant whose `AD_REF_DATA_LOADED` already maps any GOClient business partner is
 left untouched (`Outcome.ALREADY_PRESENT`).
@@ -1170,7 +1222,7 @@ A tenant sets its own fiscal identifier at exactly two moments, and both are gua
 The browser runs the same three rules in `tools/app-shell/src/lib/taxIdValidation.js` so the user
 is told before the round trip; the two Java call sites are what make it binding.
 
-The wizard's own step lives in the published `@etendosoftware/etendo-go-core` package, whose
+The wizard's own step lives in the published `@etendo-ai/etendo-go-core` package, whose
 `CompanyStep` takes no validator from `config` — so it is guarded from the consuming repo instead:
 `coreSteps` is a plain `{ id, component }` array and `onNext` is a prop, so
 `pages/onboarding/onboardingSteps.jsx` swaps in a wrapper that validates before delegating.

@@ -124,6 +124,40 @@ public final class NeoTelemetryEvents {
       "backend_bank_bounce_suggestions_applied";
 
   /**
+   * ETP-6247 — a remittance's SEPA file was downloaded («Descargar fichero»; the file is generated
+   * on every download and never stored, so this counts downloads). Emitted by
+   * {@code RemittanceFileTelemetry}, flag
+   * {@code sepa-remittances} on only, once the action has succeeded (inside a batch, after the
+   * batch commits). Carries the direction ({@code AR}
+   * collection, {@code AP} payment), the number of distinct invoices, the channel and the role
+   * groups. Never a record identifier, amount or name.
+   */
+  public static final String BACKEND_REMITTANCE_FILE_GENERATED =
+      "backend_remittance_file_generated";
+
+  /**
+   * ETP-6365 — a manual currency was created («Nueva divisa», {@code createManualCurrency}) on any
+   * channel, once the action succeeded. Emitted by {@code CurrencyConversionKpiTelemetry}, flag
+   * {@code currency-conversion-v2} on only (the action is gated); properties {@code account_id},
+   * {@code currency} (ISO code), {@code channel}, {@code flag_enabled}, {@code role_groups}. The
+   * denominator of the Currency Conversion KPI. Never a record identifier or a rate.
+   */
+  public static final String BACKEND_MANUAL_CURRENCY_CREATED =
+      "backend_manual_currency_created";
+
+  /**
+   * ETP-6365 — a sales or purchase invoice in a currency other than its organization's was
+   * completed through the NEO {@code documentAction} ({@code CO}), flag
+   * {@code currency-conversion-v2} on. Emitted once per completion by
+   * {@code CurrencyConversionKpiTelemetry}; properties {@code account_id}, {@code currency} (ISO
+   * code, joined to {@link #BACKEND_MANUAL_CURRENCY_CREATED}), {@code invoice_type}
+   * ({@code sales|purchase}), {@code currency_origin} ({@code manual|auto}), {@code channel},
+   * {@code flag_enabled}, {@code role_groups}. Never an amount, document number or record id.
+   */
+  public static final String BACKEND_FOREIGN_CURRENCY_INVOICE_COMPLETED =
+      "backend_foreign_currency_invoice_completed";
+
+  /**
    * ETP-6209 — the first portal link of a document was emailed (renewals, decision links and
    * re-sends excluded). Emitted by {@code PortalKpiTelemetry}; properties {@code account_id},
    * {@code type} (the portal document kind). Never a record identifier.
@@ -131,9 +165,10 @@ public final class NeoTelemetryEvents {
   public static final String BACKEND_PORTAL_DOCUMENT_SENT = "backend_portal_document_sent";
 
   /**
-   * ETP-6209 — the first portal download of a document sent with a portal link. Emitted by
-   * {@code PortalKpiTelemetry}; properties {@code account_id}, {@code type}. Never a record
-   * identifier.
+   * ETP-6209 — the first portal download of a document sent with a portal link (the first PDF
+   * served, the detail's automatic preview included). Emitted by {@code PortalKpiTelemetry};
+   * properties {@code account_id}, {@code type}, {@code purpose} ({@code preview|download}). Never a
+   * record identifier.
    */
   public static final String BACKEND_PORTAL_DOCUMENT_DOWNLOADED =
       "backend_portal_document_downloaded";
@@ -144,6 +179,66 @@ public final class NeoTelemetryEvents {
    * ({@code accepted|rejected}), {@code source} ({@code portal|app}). Never a record identifier.
    */
   public static final String BACKEND_QUOTATION_DECIDED = "backend_quotation_decided";
+
+  /**
+   * ETP-6209 — a customer portal session started: once per session ({@code PortalSessionTracker},
+   * 30 minutes idle, 12 hours at most), so a reload does not count again and two tabs opened from
+   * the email are two. Emitted by {@code PortalKpiTelemetry}; properties {@code account_id},
+   * {@code third_party} (keyed pseudonym of the customer), {@code entry_doc_type}, {@code origin}
+   * (the link's: send, renewal, decision, shared), {@code portal_session} (keyed pseudonym of the
+   * session), {@code in_universe} (entered from a send or renewal link with an origin document).
+   * The denominator of the value-session KPI ({@code in_universe = true}). Never a record id.
+   */
+  public static final String BACKEND_PORTAL_OPENED = "backend_portal_opened";
+
+  /**
+   * ETP-6209 — a user opened a document in the portal, once per session and document. Properties
+   * {@code account_id}, {@code portal_session}, {@code in_universe}, {@code origin}
+   * ({@code link|home|search|list|related}), {@code doc_type}, {@code is_origin_doc}.
+   */
+  public static final String BACKEND_PORTAL_DOCUMENT_OPENED = "backend_portal_document_opened";
+
+  /**
+   * ETP-6209 — the first value interaction of its type in a portal session (rule v1): a document
+   * other than the origin opened from Home or the search ({@code home_document}), a related one
+   * ({@code related_document}), a quotation decision request sent ({@code quotation_decision}).
+   * Properties {@code account_id}, {@code portal_session}, {@code in_universe}, {@code interaction},
+   * {@code doc_type}.
+   */
+  public static final String BACKEND_PORTAL_VALUE_INTERACTION =
+      "backend_portal_value_interaction";
+
+  /**
+   * ETP-6209 — a portal session's first value interaction: the numerator of the value-session KPI
+   * ({@code in_universe = true}). Properties {@code account_id}, {@code portal_session},
+   * {@code in_universe}, {@code first_interaction}, {@code entry_doc_type}, {@code rule}
+   * ({@code v1}).
+   */
+  public static final String BACKEND_PORTAL_SESSION_ENGAGED = "backend_portal_session_engaged";
+
+  /**
+   * ETP-6209 — a PDF downloaded on purpose in the portal (never the detail's automatic preview),
+   * once per session and document; never a value interaction. Properties {@code account_id},
+   * {@code portal_session}, {@code in_universe}, {@code doc_type}, {@code is_origin_doc},
+   * {@code origin} ({@code detail|list|unknown}).
+   */
+  public static final String BACKEND_PORTAL_PDF_DOWNLOADED = "backend_portal_pdf_downloaded";
+
+  /**
+   * ETP-6209 — the customer clicked an etendo.ai link of the portal, once per session and link.
+   * Properties {@code account_id}, {@code portal_session}, {@code in_universe}, {@code reference}
+   * ({@code learnMore|startFree}), {@code location} ({@code header|mobile|rail}). No URL, no
+   * recipient data.
+   */
+  public static final String BACKEND_PORTAL_ETENDO_CLICK = "backend_portal_etendo_click";
+
+  /**
+   * ETP-6209 — a portal-related email left: {@code piece} {@code document_send} (with
+   * {@code doc_type}), {@code link_renewal}, {@code decision_accept} or {@code decision_reject}.
+   * Emitted by {@code PortalKpiTelemetry}; properties {@code account_id}, {@code piece},
+   * {@code doc_type}. Never a record identifier.
+   */
+  public static final String BACKEND_PORTAL_EMAIL_SENT = "backend_portal_email_sent";
 
   /**
    * ETP-6230 — a productive tenant finished onboarding (emitted after the onboarding commit).

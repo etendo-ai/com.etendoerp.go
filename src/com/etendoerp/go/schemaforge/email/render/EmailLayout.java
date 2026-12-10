@@ -20,6 +20,8 @@ package com.etendoerp.go.schemaforge.email.render;
 import java.util.List;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
  * Renders {@link EmailContent} into the shared Etendo email document (ETP-5003).
@@ -39,8 +41,17 @@ import org.apache.commons.lang3.StringUtils;
  *   <li><b>The logo is an image plus live text.</b> Images are blocked by default in many clients;
  *   keeping the wordmark as text means the brand still reads when the image never loads.</li>
  * </ul>
+ *
+ * <h2>Two designs, one entry point (ETP-6209)</h2>
+ * <p>{@link #render} is still the only way into the markup. Content with a title is drawn as the
+ * centred card of the customer portal decision confirmations, by the package-private
+ * {@link EmailCardLayout}; everything else is the standard letter below, unchanged. Either can
+ * close with the «Creado con etendo.ai» {@link EmailFooter}, drawn by {@link #appendFooter}, only when
+ * the content asks for it — so no other email changes by a byte.</p>
  */
 public final class EmailLayout {
+
+  private static final Logger log = LogManager.getLogger(EmailLayout.class);
 
   /** Pinned to production: an email is opened long after the environment that sent it may exist. */
   static final String LOGO_URL = "https://app.etendo.ai/favicon.png";
@@ -52,6 +63,18 @@ public final class EmailLayout {
   /** Closes a dark-mode override: every rule in that block has to outrank the inline style. */
   private static final String IMPORTANT_END = " !important}";
 
+  /** Font stack of the ETP-6209 designs: the decision card and the Etendo footer. */
+  static final String CARD_FONT_STACK = "Inter, Arial, Helvetica, sans-serif";
+  /** The footer line's words and link (ETP-6209 QA: #6B7280 read too faint next to the logo). */
+  static final String FOOTER_TEXT_COLOR = "#4B5563";
+  static final String WHITE = "#FFFFFF";
+  static final String PRESENTATION_TABLE =
+      "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"";
+  static final String CENTERED_ROW_OPEN = "<tr><td align=\"center\"";
+  static final String ROW_CLOSE = "</td></tr>";
+  static final String TABLE_CLOSE = "</table>";
+  static final String STYLE_FONT = " style=\"font-family:";
+
   private EmailLayout() {
   }
 
@@ -62,6 +85,9 @@ public final class EmailLayout {
    * @return the email document
    */
   public static String render(EmailContent content) {
+    if (content.isCard()) {
+      return EmailCardLayout.render(content);
+    }
     StringBuilder html = new StringBuilder(4096);
     openDocument(html);
     appendHeader(html);
@@ -71,6 +97,12 @@ public final class EmailLayout {
     appendCta(html, content);
     appendNotes(html, content.getNotes());
     appendSignature(html, content.getSignature());
+    if (content.getFooter() != null) {
+      html.append("<div class=\"sf-divider\" style=\"border-top:1px solid ")
+          .append(EmailPalette.LIGHT_DIVIDER)
+          .append(";margin:32px 0 0 0;font-size:0;line-height:0;\">&nbsp;</div>");
+      appendFooter(html, content.getFooter());
+    }
     closeDocument(html);
     return html.toString();
   }
@@ -167,13 +199,19 @@ public final class EmailLayout {
           .append(EmailPalette.LIGHT_DIVIDER).append(";font-family:").append(FONT_STACK)
           .append(";font-size:14px;line-height:20px;font-weight:600;text-align:right;color:")
           .append(EmailPalette.LIGHT_TEXT_STRONG).append(";\">").append(escape(detail.getValue()))
-          .append("</td></tr>");
+          .append(ROW_CLOSE);
     }
-    html.append("</table>");
+    html.append(TABLE_CLOSE);
   }
 
   private static void appendCta(StringBuilder html, EmailContent content) {
+    // ADR-0005: entity escaping cannot neutralise a javascript:/data: scheme, so the button is
+    // dropped rather than rendered with a live href.
     if (!content.hasCta()) {
+      return;
+    }
+    if (!EmailEscape.isSafeUrl(content.getCtaUrl())) {
+      log.warn("Email call to action dropped: its URL has a scheme outside http, https and mailto");
       return;
     }
     String url = escape(content.getCtaUrl());
@@ -195,7 +233,7 @@ public final class EmailLayout {
         .append(FONT_STACK).append(";font-size:14px;line-height:24px;font-weight:500;color:")
         .append(EmailPalette.LIGHT_CTA_LABEL).append(";text-decoration:none;\">")
         .append(escape(content.getCtaLabel())).append("</a><!--<![endif]-->")
-        .append("</td></tr></table>");
+        .append(ROW_CLOSE).append(TABLE_CLOSE);
     appendLinkFallback(html, content.getLinkFallbackText(), url);
   }
 
@@ -222,6 +260,36 @@ public final class EmailLayout {
     html.append(finePrintOpen()).append(escape(signature)).append("</p>");
   }
 
+  /**
+   * Draws the «Creado con etendo.ai» footer (ETP-6209 marketing spec): one small centred line, the
+   * words «Creado con» and the etendo.ai logo as one link to the home page with the email's UTM
+   * ({@link EmailFooter}).
+   *
+   * @param html the document being written
+   * @param footer the footer to draw
+   */
+  static void appendFooter(StringBuilder html, EmailFooter footer) {
+    // One anchor wraps the words and the logo, so either is the link: no button, no tracking pixel,
+    // the link points straight at its target with no redirect. The logo carries its size both as
+    // attributes (Outlook) and inline, and the brand as alt text for clients that block images.
+    // The logo is baseline-aligned: its wordmark's baseline is the image's bottom edge, so the words
+    // and the wordmark sit on one line. Centring (vertical-align:middle) read as the words dropping
+    // below the logo in Gmail (ETP-6209 QA); the words are 14px to match the wordmark's x-height.
+    html.append(PRESENTATION_TABLE).append(" width=\"100%\" style=\"width:100%;\">")
+        .append(CENTERED_ROW_OPEN).append(" class=\"sf-text\"").append(STYLE_FONT)
+        .append(CARD_FONT_STACK).append(";padding:24px 0 8px 0;font-size:14px;line-height:20px;")
+        .append("font-weight:400;color:").append(FOOTER_TEXT_COLOR).append(";\">")
+        .append("<a href=\"").append(escape(footer.getUrl())).append("\" style=\"color:")
+        .append(FOOTER_TEXT_COLOR).append(";text-decoration:none;\">")
+        .append(escape(footer.getPrefix())).append("&nbsp;<img src=\"")
+        .append(escape(footer.getLogoUrl())).append("\" width=\"").append(EmailFooter.LOGO_WIDTH)
+        .append("\" height=\"").append(EmailFooter.LOGO_HEIGHT).append("\" alt=\"")
+        .append(escape(footer.getBrand())).append("\" style=\"width:")
+        .append(EmailFooter.LOGO_WIDTH).append("px;height:").append(EmailFooter.LOGO_HEIGHT)
+        .append("px;border:0;vertical-align:baseline;\"></a>").append(ROW_CLOSE)
+        .append(TABLE_CLOSE);
+  }
+
   private static String paragraphOpen() {
     return "<p class=\"sf-text\" style=\"margin:0 0 16px 0;font-family:" + FONT_STACK
         + ";font-size:14px;line-height:22px;font-weight:400;color:" + EmailPalette.LIGHT_TEXT + ";\">";
@@ -232,7 +300,7 @@ public final class EmailLayout {
         + ";font-size:12px;line-height:16px;font-weight:500;color:" + EmailPalette.LIGHT_TEXT + ";\">";
   }
 
-  private static String escape(String value) {
+  static String escape(String value) {
     return EmailEscape.escapeHtml(value);
   }
 }

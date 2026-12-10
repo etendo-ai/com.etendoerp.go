@@ -19,13 +19,17 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 
 import javax.servlet.http.HttpServletRequest;
@@ -37,14 +41,18 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.currency.Currency;
+import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
+import org.openbravo.module.remittance.Remittance;
+import org.openbravo.module.remittance.RemittanceType;
 
 import com.etendoerp.go.mcp.McpToolRouterTestAccess;
 
@@ -56,13 +64,20 @@ import com.etendoerp.go.mcp.McpToolRouterTestAccess;
  *   <li><b>Selector.</b> Offered: active Bank accounts with an active link to a remittance payment
  *       method, with or without a valid IBAN, each marked {@code ibanValid}. Not offered: a Bank
  *       account without the links, one whose links are inactive, and an account that is no longer
- *       Bank. Search and paging cut the same list, so {@code totalCount} and {@code hasMore}
+ *       Bank, nor (ETP-6247) an account not in euros, which the lazy provisioning leaves without
+ *       links. Search and paging cut the same list, so {@code totalCount} and {@code hasMore}
  *       describe it. The link condition is the real HQL fragment
  *       ({@link RemittanceSepaProvisioning#activeRemittanceLinkExists}) on real rows.</li>
  *   <li><b>sepaFileData.</b> An organization the tenant does not own (another client's, or an
  *       unknown id) is a 404; without one, a remittance not saved yet ({@code new}) uses the
  *       account's organization; the MCP {@code etendo_action} call with id {@code new} reaches the
  *       action (its record guards let the sentinel id through) and answers the account.</li>
+ *   <li><b>Header writes (ETP-6247).</b> The database no longer copies the account's SEPA values
+ *       onto the remittance, the write customization does: a create with no IBAN, creditor
+ *       identifier or scheme gets the account's IBAN and creditor identifier (its real
+ *       {@code EM_REM_CreditorIdentifier} column) and {@code CORE}; an update that moves it to
+ *       another account gets that account's values. The hook is run directly: the generic write
+ *       behind it (the JSON data service) commits, which a rolled-back test must not do.</li>
  * </ul>
  *
  * <p>Fixtures are built through the DAL in the F&B sample client — the client setup
@@ -76,14 +91,22 @@ import com.etendoerp.go.mcp.McpToolRouterTestAccess;
  * mocked; {@code RemittanceDueItemsQueryIntegrationTest} is about the due items query.
  *
  * @covers com.etendoerp.go.schemaforge.RemittanceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.RemittanceAccountRules
+ * @covers com.etendoerp.go.schemaforge.RemittanceLazyProvisioning
+ * @covers com.etendoerp.go.schemaforge.RemittanceHeaderWrites
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaFileData
  * @covers com.etendoerp.go.schemaforge.RemittanceSepaProvisioning
  */
 public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest {
 
   private static final String EURO_ID = "102";
+  private static final String DOLLAR_ID = "100";
   private static final String SPAIN_ID = "106";
   private static final String VALID_ES_IBAN = "ES9121000418450200051332";
+  private static final String OTHER_ES_IBAN = "ES7921000813610123456789";
+  private static final String CREDITOR_ID = "ES97000B12345678";
+  private static final String OTHER_CREDITOR_ID = "ES82000B87654323";
+  private static final String SPEC = "remittance";
 
   private MockedStatic<SepaRemittancesFlag> flag;
   private Client client;
@@ -123,7 +146,9 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     FIN_FinancialAccount withoutIban = linkedBankAccount("1 sin IBAN");
     FIN_FinancialAccount withIban = linkedBankAccount("2 con IBAN");
     giveIban(withIban, VALID_ES_IBAN);
-    bankAccount("3 sin enlaces");
+    // CP-16 of ETP-6148: a Bank account that never had the remittance methods (created before the
+    // flag) is offered too, and the selector, a pure read, does not provision it.
+    FIN_FinancialAccount neverLinked = bankAccount("3 sin enlaces");
     FIN_FinancialAccount inactive = linkedBankAccount("4 enlaces inactivos");
     assertEquals(2, RemittanceSepaProvisioning.deactivateAccountLinks(inactive));
     FIN_FinancialAccount noLongerBank = linkedBankAccount("5 ahora caja");
@@ -134,8 +159,8 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     JSONObject page = selector(marker, null, null);
 
     JSONArray items = page.getJSONArray("items");
-    assertEquals(items.toString(), 2, items.length());
-    assertEquals(2L, page.getLong("totalCount"));
+    assertEquals(items.toString(), 3, items.length());
+    assertEquals(3L, page.getLong("totalCount"));
     assertFalse(page.getBoolean("hasMore"));
     JSONObject first = items.getJSONObject(0);
     assertEquals(withoutIban.getId(), first.getString("id"));
@@ -145,33 +170,57 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     assertEquals(withIban.getId(), second.getString("id"));
     assertTrue(second.getBoolean("ibanValid"));
     assertEquals(VALID_ES_IBAN, second.getString("iban"));
+    assertEquals("offered", neverLinked.getId(), items.getJSONObject(2).getString("id"));
+    assertFalse("the selector writes nothing",
+        RemittanceSepaProvisioning.hasRemittanceMethodLink(neverLinked));
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(neverLinked));
+    assertFalse("deactivated links: never offered nor re-provisioned",
+        RemittanceLazyProvisioning.isNeverLinkedBankAccount(inactive));
   }
 
+  /**
+   * CP-16 of ETP-6148: the first header write naming a never-linked Bank account provisions it
+   * (the client is already provisioned here, so only the links are created); a second write does
+   * nothing more.
+   */
   @Test
-  public void theSelectorSearchesByNameAndPagesTheSameList() throws Exception {
-    List<String> ids = new ArrayList<>();
-    for (int i = 1; i <= 3; i++) {
-      ids.add(linkedBankAccount("banco " + i).getId());
-    }
-    linkedBankAccount("otra");
+  public void aWriteNamingANeverLinkedBankAccountProvisionsIt() throws Exception {
+    FIN_FinancialAccount account = bankAccount("sin enlaces, escrita");
+    assertTrue(RemittanceLazyProvisioning.isNeverLinkedBankAccount(account));
 
-    JSONObject searched = selector(marker + " otra", null, null);
-    assertEquals(1, searched.getJSONArray("items").length());
+    assertEquals(RemittanceLazyProvisioning.LazyProvisioning.PROVISIONED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(account));
 
-    JSONObject second = selector(marker + " banco", "1", "1");
-    assertEquals(3L, second.getLong("totalCount"));
-    assertEquals(1, second.getJSONArray("items").length());
-    assertEquals(ids.get(1), second.getJSONArray("items").getJSONObject(0).getString("id"));
-    assertTrue(second.getBoolean("hasMore"));
+    assertTrue(RemittanceSepaProvisioning.hasRemittanceMethodLink(account));
+    assertEquals("a second call does nothing",
+        RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(account));
+  }
 
-    JSONObject last = selector(marker + " banco", "2", "2");
-    assertEquals(1, last.getJSONArray("items").length());
-    assertEquals(ids.get(2), last.getJSONArray("items").getJSONObject(0).getString("id"));
-    assertFalse(last.getBoolean("hasMore"));
+  /**
+   * ETP-6247: SEPA remittances are EUR only. A Bank account in dollars is never offered, linked or
+   * not, and the lazy provisioning leaves a never-linked one without links.
+   */
+  @Test
+  public void anAccountNotInEurosIsNeitherOfferedNorProvisioned() throws Exception {
+    FIN_FinancialAccount euro = linkedBankAccount("1 euros");
+    FIN_FinancialAccount linkedDollar = bankAccount("2 dolares enlazada", DOLLAR_ID);
+    RemittanceSepaProvisioning.ensureAccountLinks(linkedDollar);
+    FIN_FinancialAccount neverLinkedDollar = bankAccount("3 dolares sin enlaces", DOLLAR_ID);
 
-    JSONObject past = selector(marker + " banco", "10", "5");
-    assertEquals(0, past.getJSONArray("items").length());
-    assertFalse(past.getBoolean("hasMore"));
+    JSONObject page = selector(marker, null, null);
+
+    JSONArray items = page.getJSONArray("items");
+    assertEquals(items.toString(), 1, items.length());
+    assertEquals(euro.getId(), items.getJSONObject(0).getString("id"));
+    assertEquals(RemittanceLazyProvisioning.LazyProvisioning.NOT_NEEDED,
+        RemittanceLazyProvisioning.provisionIfNeverLinked(neverLinkedDollar));
+    assertTrue("no link was written",
+        RemittanceLazyProvisioning.isNeverLinkedBankAccount(neverLinkedDollar));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR,
+        handler().eligibilityRefusal(neverLinkedDollar));
+    assertEquals(RemittanceHeaderHandler.MSG_ACCOUNT_NOT_EUR,
+        handler().eligibilityRefusal(linkedDollar));
   }
 
   // ---------------------------------------------------------------- sepaFileData
@@ -217,6 +266,42 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     assertTrue(result.toString(), result.toString().contains("creditorIdAvailable"));
   }
 
+  // ---------------------------------------------------------------- header writes
+
+  @Test
+  public void aCreateWithoutSepaValuesTakesTheAccountsIbanCreditorIdAndCore() throws Exception {
+    FIN_FinancialAccount account = sepaAccount("alta", VALID_ES_IBAN, CREDITOR_ID);
+    JSONObject body = new JSONObject()
+        .put(RemittanceHeaderHandler.FIELD_ACCOUNT, account.getId())
+        .put(RemittanceHeaderHandler.FIELD_TYPE, collectionType().getId())
+        .put("dueDate", LocalDate.now().plusDays(10).toString());
+
+    NeoResponse refusal = handler().handle(crud("POST", null, body));
+
+    assertEquals("the write goes on to the generic CRUD", null, refusal);
+    assertEquals(VALID_ES_IBAN, body.getString(RemittanceHeaderHandler.FIELD_IBAN));
+    assertEquals(CREDITOR_ID, body.getString(RemittanceHeaderHandler.FIELD_CREDITOR_ID));
+    assertEquals(RemittanceSepaProvisioning.SCHEME_CORE,
+        body.getString(RemittanceHeaderHandler.FIELD_SCHEME));
+  }
+
+  @Test
+  public void anUpdateThatChangesTheAccountTakesTheNewAccountsIbanAndCreditorId()
+      throws Exception {
+    FIN_FinancialAccount first = sepaAccount("primera", VALID_ES_IBAN, CREDITOR_ID);
+    FIN_FinancialAccount second = sepaAccount("segunda", OTHER_ES_IBAN, OTHER_CREDITOR_ID);
+    Remittance stored = storedCollection(first);
+    JSONObject body = new JSONObject().put(RemittanceHeaderHandler.FIELD_ACCOUNT, second.getId());
+
+    NeoResponse refusal = handler().handle(crud("PUT", stored.getId(), body));
+
+    assertEquals("the write goes on to the generic CRUD", null, refusal);
+    assertEquals(OTHER_ES_IBAN, body.getString(RemittanceHeaderHandler.FIELD_IBAN));
+    assertEquals(OTHER_CREDITOR_ID, body.getString(RemittanceHeaderHandler.FIELD_CREDITOR_ID));
+    assertFalse("the scheme is not the account's: an update leaves it alone",
+        body.has(RemittanceHeaderHandler.FIELD_SCHEME));
+  }
+
   // ---------------------------------------------------------------- helpers
 
   private RemittanceHeaderHandler handler() {
@@ -251,8 +336,12 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
   }
 
   private FIN_FinancialAccount bankAccount(String name) {
+    return bankAccount(name, EURO_ID);
+  }
+
+  private FIN_FinancialAccount bankAccount(String name, String currencyId) {
     return FinancialAccountSupport.createAccount(client, org,
-        OBDal.getInstance().get(Currency.class, EURO_ID), marker + " " + name,
+        OBDal.getInstance().get(Currency.class, currencyId), marker + " " + name,
         FinancialAccountHandler.TYPE_BANK);
   }
 
@@ -268,5 +357,69 @@ public class RemittanceHeaderHandlerAccountsIntegrationTest extends WeldBaseTest
     account.setIBAN(iban);
     OBDal.getInstance().save(account);
     OBDal.getInstance().flush();
+  }
+
+  /** A linked Bank account with a valid IBAN and creditor identifier. */
+  private FIN_FinancialAccount sepaAccount(String name, String iban, String creditorId) {
+    FIN_FinancialAccount account = linkedBankAccount(name);
+    account.set(RemittanceCreditorId.PROPERTY, creditorId);
+    giveIban(account, iban);
+    return account;
+  }
+
+  private RemittanceType collectionType() {
+    RemittanceType type = RemittanceSepaProvisioning.findType(client,
+        RemittanceSepaProvisioning.SCHEME_CORE);
+    assertNotNull("the provisioned CORE type", type);
+    return type;
+  }
+
+  /**
+   * A not processed collection remittance of {@code account} with the account's SEPA values,
+   * saved through the DAL in the test transaction (the trigger copies nothing: they are set here).
+   */
+  private Remittance storedCollection(FIN_FinancialAccount account) {
+    Remittance remittance = OBProvider.getInstance().get(Remittance.class);
+    remittance.setClient(client);
+    remittance.setOrganization(account.getOrganization());
+    remittance.setFinancialAccount(account);
+    remittance.setRemittanceType(collectionType());
+    remittance.setDocumentType(remittanceDocumentType());
+    remittance.setDocumentNo(marker);
+    remittance.setName(marker);
+    remittance.setTransactionDate(day(LocalDate.now()));
+    remittance.setDueDate(day(LocalDate.now().plusDays(10)));
+    remittance.setProcessed(false);
+    remittance.set(RemittanceIban.PROPERTY, account.getIBAN());
+    remittance.set(RemittanceCreditorId.REMITTANCE_PROPERTY,
+        account.get(RemittanceCreditorId.PROPERTY));
+    remittance.set(RemittanceSepaOptions.PROPERTY_SCHEME, RemittanceSepaProvisioning.SCHEME_CORE);
+    OBDal.getInstance().save(remittance);
+    OBDal.getInstance().flush();
+    return remittance;
+  }
+
+  private DocumentType remittanceDocumentType() {
+    DocumentType docType = (DocumentType) OBDal.getInstance().getSession().createQuery(
+        "from DocumentType as d where d.client.id = :client and d.documentCategory = 'REM_REM'"
+            + " and d.active = true")
+        .setParameter("client", client.getId())
+        .setMaxResults(1)
+        .uniqueResult();
+    assertNotNull("the remittance document type", docType);
+    return docType;
+  }
+
+  private static Date day(LocalDate date) {
+    return Date.from(date.atStartOfDay(ZoneId.systemDefault()).toInstant());
+  }
+
+  /**
+   * A REST write of the remittance header as the customization sees it. The hook is run directly:
+   * the generic write behind it (the JSON data service) commits, so it is not run here.
+   */
+  private static NeoContext crud(String method, String id, JSONObject body) {
+    return NeoContext.builder().specName(SPEC).entityName(SPEC).httpMethod(method)
+        .endpointType(NeoEndpointType.CRUD).recordId(id).requestBody(body).build();
   }
 }

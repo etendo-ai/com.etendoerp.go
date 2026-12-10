@@ -33,6 +33,7 @@ class NeoWriteChannelTest {
   @AfterEach
   void clearThread() {
     NeoWriteChannel.restore(null);
+    NeoWriteChannel.restoreCaller(null);
     while (NeoBatchScope.current() != null) {
       NeoBatchScope.close(null);
     }
@@ -85,5 +86,22 @@ class NeoWriteChannelTest {
     assertEquals(NeoWriteChannel.MCP, NeoWriteChannel.current());
     NeoWriteChannel.restore(outer);
     assertEquals(NeoWriteChannel.REST, NeoWriteChannel.current());
+  }
+
+  /** ETP-6557: the MCP caller is bound per call and restored, never leaked to the next request. */
+  @Test
+  void theCallerIsBoundAndRestoredLikeTheMark() {
+    assertEquals(NeoWriteChannel.Caller.NONE, NeoWriteChannel.currentCaller());
+    NeoWriteChannel.Caller copilot = new NeoWriteChannel.Caller("etendo-copilot", "conv-1");
+
+    NeoWriteChannel.Caller previous = NeoWriteChannel.enterCaller(copilot);
+    assertEquals(copilot, NeoWriteChannel.currentCaller());
+    NeoWriteChannel.Caller inner = NeoWriteChannel.enterCaller(null);
+    assertEquals(NeoWriteChannel.Caller.NONE, NeoWriteChannel.currentCaller());
+
+    NeoWriteChannel.restoreCaller(inner);
+    assertEquals(copilot, NeoWriteChannel.currentCaller());
+    NeoWriteChannel.restoreCaller(previous);
+    assertEquals(NeoWriteChannel.Caller.NONE, NeoWriteChannel.currentCaller());
   }
 }

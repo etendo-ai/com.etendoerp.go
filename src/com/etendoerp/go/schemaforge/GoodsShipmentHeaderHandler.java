@@ -50,9 +50,11 @@ import com.etendoerp.go.schemaforge.handlers.GoodsShipmentTelemetry;
 /**
  * Post-hook for the Goods Shipment header entity.
  *
- * Appends {@code invoiceStatus} (0–100 integer) to every GET response by
- * calling the existing {@code C_GETINVOICESTATUSFROMSHIPMENT} DB function.
- * List responses use a single batch IN query to avoid N+1.
+ * Appends {@code invoiceStatus} (0–100 integer) to every GET response, computed by
+ * {@code buildInvoiceStatusSql}: per line, the greatest of the M_MatchSI, direct-link and
+ * order-line arms, capped at what the line moved (ETP-6002), over what the shipment moved. It is
+ * NOT the core {@code C_GETINVOICESTATUSFROMSHIPMENT} function behind the AD column, which counts
+ * M_MatchSI only. List responses use a single batch IN query to avoid N+1.
  *
  * <p><b>Binding (ETP-6002).</b> Bound by {@link NeoExtension} on every channel. The row's
  * {@code Java_Qualifier} ({@code goodsShipmentHeaderHandler}) and the class's {@code @Named} were
@@ -105,6 +107,10 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
   private static final String FIELD_PRICE_LIST_IDENTIFIER = "priceList$_identifier";
   private static final String FIELD_RESOLVED_PRICE_LIST_ID = "resolvedPriceListId";
   private static final String FIELD_RESOLVED_PRICE_LIST_IDENTIFIER = "resolvedPriceList$_identifier";
+  /** The amount "Generar factura" would invoice now (ETP-6323), the sales order's same key. */
+  static final String FIELD_PENDING_INVOICE_AMOUNT =
+      AbstractOrderHeaderHandler.FIELD_PENDING_INVOICE_AMOUNT;
+  private static final String DOC_STATUS_COMPLETED = "CO";
 
   @Inject
   private CreateDraftInvoiceHandler createDraftInvoiceHandler;
@@ -164,12 +170,14 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
    * The keys {@link #afterHandle} adds to a GET record that no spec field backs (ETP-5714):
    * {@code invoiceStatus} (0 to 100: the percentage of the shipment already invoiced),
    * {@code linkedOrders}, {@code linkedInvoices}, {@code returnReceipts}, {@code canCreateReturn},
-   * {@code issuerOrg} and the resolved price list. Declared so an MCP {@code fields:[…]}
-   * projection does not report them in {@code unknownFields} while the same response carries them.
+   * {@code issuerOrg}, the resolved price list and (ETP-6323, single record only)
+   * {@code pendingInvoiceAmount}. Declared so an MCP {@code fields:[…]} projection does not report
+   * them in {@code unknownFields} while the same response carries them.
    */
   static final Set<String> RESPONSE_ENRICHED_FIELDS = Set.of(FIELD_INVOICE_STATUS,
-      FIELD_LINKED_ORDERS, "linkedInvoices", "returnReceipts", "canCreateReturn", "issuerOrg",
-      FIELD_RESOLVED_PRICE_LIST_ID, FIELD_RESOLVED_PRICE_LIST_IDENTIFIER);
+      FIELD_LINKED_ORDERS, FIELD_LINKED_INVOICES, "returnReceipts", "canCreateReturn", "issuerOrg",
+      FIELD_RESOLVED_PRICE_LIST_ID, FIELD_RESOLVED_PRICE_LIST_IDENTIFIER,
+      FIELD_PENDING_INVOICE_AMOUNT);
 
   /**
    * {@inheritDoc} The keys {@link #afterHandle} adds to a GET record (see
@@ -274,6 +282,8 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
         enrichResolvedPriceList(shipmentRec, context.getRecordId());
         enrichReturnReceipts(shipmentRec, context.getRecordId());
         enrichCanCreateReturn(shipmentRec, context.getRecordId());
+        // Last read of the GET: a DB failure in it cannot spoil a later query (ETP-6323).
+        enrichPendingInvoiceAmount(shipmentRec, context.getRecordId());
       } else {
         annotateBatch(dataArr);
         if (context.isMcpOrigin()) {
@@ -615,6 +625,53 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
     }
   }
 
+  /**
+   * Puts {@link #FIELD_PENDING_INVOICE_AMOUNT} on a completed, not fully invoiced shipment's
+   * single-record GET (ETP-6323): the amount "Generar factura" would invoice for it now, so the
+   * modal no longer shows the linked order's total. Same key and same arithmetic as the sales
+   * order's ({@link OrderInvoicePendingAmount}). Advisory, like every {@code enrich*} here: when it
+   * cannot be computed the key is left out and the modal keeps its own figure.
+   */
+  private void enrichPendingInvoiceAmount(JSONObject shipmentRec, String shipmentId) {
+    if (!DOC_STATUS_COMPLETED.equals(shipmentRec.optString(FIELD_DOCUMENT_STATUS, null))
+        || shipmentRec.optInt(FIELD_INVOICE_STATUS, 0) >= 100) {
+      return;
+    }
+    try {
+      BigDecimal amount = pendingInvoiceAmount(shipmentId);
+      if (amount != null) {
+        shipmentRec.put(FIELD_PENDING_INVOICE_AMOUNT, amount);
+      }
+    } catch (Exception e) {
+      log.warn("Could not compute {} for shipment {}: {}", FIELD_PENDING_INVOICE_AMOUNT,
+          shipmentId, e.getMessage());
+    }
+  }
+
+  /**
+   * What {@code createDraftInvoice} would invoice for {@code shipmentId} without explicit
+   * {@code lines}: the action's own draft-aware pending quantities
+   * ({@link CreateDraftInvoiceHandler#computePendingQtyPerLineOrThrow}, the rule behind
+   * {@code pendingInvoiceLines}), priced by {@link OrderInvoicePendingAmount#forShipment}.
+   *
+   * @return the gross amount, or {@code null} when the shipment is missing or has no order
+   */
+  BigDecimal pendingInvoiceAmount(String shipmentId) {
+    OBContext.setAdminMode(true);
+    try {
+      ShipmentInOut shipment = OBDal.getInstance().get(ShipmentInOut.class, shipmentId);
+      if (shipment == null) {
+        return null;
+      }
+      Map<String, BigDecimal> pending = createDraftInvoiceHandler != null
+          ? createDraftInvoiceHandler.computePendingQtyPerLineOrThrow(shipmentId, true)
+          : NeoInvoiceSupport.computePendingQtyPerLineOrThrow(shipmentId, true);
+      return OrderInvoicePendingAmount.forShipment(shipment, pending);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
   private static String buildInvoiceStatusSql(String whereClause) {
     // The requested shipment's lines are resolved once, in a CTE, so `whereClause` keeps its
     // placeholders exactly once and every arm can be restricted to that set. The restriction is
@@ -628,11 +685,15 @@ public class GoodsShipmentHeaderHandler implements NeoHandler {
       "SELECT iol.m_inout_id, " +
       "  CASE WHEN SUM(ABS(iol.movementqty)) = 0 THEN 0 " +
       "       ELSE LEAST(100, ROUND( " +
-      "         COALESCE(SUM(GREATEST( " +
+      // ETP-6002: each line counts at most what it moved. The direct arm reads the whole invoice
+      // line, so a first partial shipment line linked by the column counted the full invoiced
+      // quantity (two lines of 1 on one invoice line of 2 read 2 + 1). Same cap as the goods
+      // receipt header and the line enrichment of AbstractInOutLineHandler.
+      "         COALESCE(SUM(LEAST(GREATEST( " +
       "           COALESCE(msi_qty.qtymatched, 0), " +
       "           COALESCE(direct_qty.qtyinvoiced, 0), " +
       "           COALESCE(ol_qty.qtyinvoiced, 0) " +
-      "         )), 0) / SUM(ABS(iol.movementqty)) * 100 " +
+      "         ), ABS(iol.movementqty))), 0) / SUM(ABS(iol.movementqty)) * 100 " +
       "       )) " +
       "  END " +
       "FROM m_inoutline iol " +

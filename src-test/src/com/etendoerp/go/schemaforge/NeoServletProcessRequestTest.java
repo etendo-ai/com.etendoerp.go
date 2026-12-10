@@ -68,6 +68,7 @@ import com.etendoerp.go.usageevents.PublicApiUsageCounter;
  * @covers com.etendoerp.go.schemaforge.NeoServlet
  * @covers com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry
  * @covers com.etendoerp.go.schemaforge.NeoPublicApiUsage
+ * @covers com.etendoerp.go.schemaforge.util.NeoLanguage
  * @covers com.etendoerp.go.schemaforge.NeoErrorResponses
  * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
  */
@@ -184,6 +185,30 @@ class NeoServletProcessRequestTest {
         + "F3 (issued to replace simplified invoices): add the invoices it corrects in the "
         + "Rectifications tab.", error.getString("message"));
     assertEquals("ETVFAC_reversed_invoice", error.getJSONArray("messageKeys").getString(0));
+  }
+
+  /** ETP-4571 (SEC-12): authenticated NEO JSON is never stored by a browser or proxy cache. */
+  @Test
+  void jsonResponsesCarryNoStore() throws Exception {
+    servlet.writeResponse(response, NeoResponse.error(409, "x"));
+
+    verify(response).setHeader("Cache-Control", "no-store");
+    verify(response).setHeader("X-Content-Type-Options", "nosniff");
+  }
+
+  /** ETP-4571 — the 5xx error path gets the same headers; a handler's own Cache-Control wins. */
+  @Test
+  void errorAndExplicitCachePolicyResponses() throws Exception {
+    servlet.writeResponse(response, NeoResponse.error(500, "boom"));
+    verify(response).setHeader("Cache-Control", "no-store");
+
+    HttpServletResponse own = org.mockito.Mockito.mock(HttpServletResponse.class);
+    when(own.getWriter()).thenReturn(new java.io.PrintWriter(new java.io.StringWriter()));
+    NeoResponse cached = NeoResponse.ok(new JSONObject());
+    cached.getHeaders().put("Cache-Control", "public, max-age=60");
+    servlet.writeResponse(own, cached);
+    verify(own).setHeader("Cache-Control", "public, max-age=60");
+    verify(own, org.mockito.Mockito.never()).setHeader("Cache-Control", "no-store");
   }
 
   // ── ETP-6230: the request context the accounting KPI keeps on the servlet thread ───────────
@@ -497,5 +522,108 @@ class NeoServletProcessRequestTest {
     });
 
     verify(usageCounter, never()).count(any(), any());
+  }
+
+  // ── ETP-6456: Content-Language / Vary on authenticated answers ──
+
+  private void authenticatedInLanguage(String code) {
+    OBContext ctx = mock(OBContext.class);
+    switchLanguage(ctx, code);
+    obContext.when(OBContext::getOBContext).thenReturn(ctx);
+  }
+
+  @Test
+  void aSuccessfulAnswerCarriesTheRequestLanguageAndVary() throws Exception {
+    authenticatedInLanguage("es_ES");
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response).setHeader("Content-Language", "es_ES");
+    verify(response).addHeader("Vary", "Accept-Language");
+  }
+
+  @Test
+  void anErrorAnswerCarriesTheRequestLanguage() throws Exception {
+    authenticatedInLanguage("en_US");
+    routedCallThrows(new IllegalStateException("boom"));
+
+    servlet.doPost(mock(HttpServletRequest.class), response);
+
+    verify(response).setStatus(500);
+    verify(response).setHeader("Content-Language", "en_US");
+  }
+
+  @Test
+  void aSwitchOfTheContextLanguageMidRequestDoesNotChangeTheHeader() throws Exception {
+    authenticatedInLanguage("es_ES");
+    OBContext ctx = OBContext.getOBContext();
+    doAnswer(inv -> {
+      switchLanguage(ctx, "en_US");
+      return null;
+    }).when(routers.constructed().get(0)).handleSpecRequest(any(), anyString(), any(), any());
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response).setHeader("Content-Language", "es_ES");
+    verify(response, never()).setHeader("Content-Language", "en_US");
+  }
+
+  @Test
+  void noContentLanguageWhenThereIsNoRequestLanguageButVaryIsStillAdded() throws Exception {
+    // OBContext.getOBContext() is stubbed to null: no language to name.
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response, never()).setHeader(eq("Content-Language"), any());
+    verify(response).addHeader("Vary", "Accept-Language");
+    verify(response, never()).setHeader(eq("Vary"), any());
+  }
+
+  @Test
+  void aRequestRefusedByAuthenticationGetsNeitherHeader() throws Exception {
+    authenticatedInLanguage("es_ES");
+    when(authenticators.constructed().get(0).authenticateRequest(any(), any()))
+        .thenAnswer(inv -> {
+          response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+          return false;
+        });
+
+    servlet.doGet(mock(HttpServletRequest.class), response);
+
+    verify(response, never()).setHeader(eq("Content-Language"), any());
+    verify(response, never()).addHeader(eq("Vary"), any());
+  }
+
+  @Test
+  void anUnauthenticatedRouteGetsNeitherHeader() throws Exception {
+    authenticatedInLanguage("es_ES");
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getPathInfo()).thenReturn("/attachment/upload/some-token");
+
+    try (MockedStatic<NeoAttachmentUploadEndpoint> endpoint =
+        mockStatic(NeoAttachmentUploadEndpoint.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      endpoint.when(() -> NeoAttachmentUploadEndpoint.handle(any(), any())).thenAnswer(i -> null);
+
+      servlet.doPut(request, response);
+    }
+
+    verify(response, never()).setHeader(eq("Content-Language"), any());
+    verify(response, never()).addHeader(eq("Vary"), any());
+  }
+
+  @Test
+  void theCapturedLanguageDoesNotLeakIntoTheNextRequestOnTheSameThread() throws Exception {
+    authenticatedInLanguage("es_ES");
+    servlet.doGet(mock(HttpServletRequest.class), response);
+    verify(response).setHeader("Content-Language", "es_ES");
+
+    // Second request, same thread, no language in its context.
+    obContext.when(OBContext::getOBContext).thenReturn(null);
+    HttpServletResponse second = mock(HttpServletResponse.class);
+    when(second.getWriter()).thenReturn(new PrintWriter(new StringWriter(), true));
+
+    servlet.doGet(mock(HttpServletRequest.class), second);
+
+    verify(second, never()).setHeader(eq("Content-Language"), any());
+    assertEquals(null, NeoLanguage.requestCode());
   }
 }

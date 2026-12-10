@@ -190,6 +190,15 @@ public class NeoServlet extends HttpBaseServlet {
     }
     // ETP-6158: the language the Classic message remap answers in, fixed before any Classic call.
     String previousLanguage = NeoLanguage.captureRequestCode();
+    // ETP-6456: tell the caller which language the answer (success or error) uses; the public
+    // API gateway relays it to its clients as BCP 47. It names the language captured above: a
+    // handler that switches the OBContext language mid-request (SiiSendHandler) does not change it.
+    String requestLanguage = NeoLanguage.requestCode();
+    if (requestLanguage != null) {
+      response.setHeader("Content-Language", requestLanguage);
+    }
+    // The answer depends on Accept-Language: keep a shared cache from mixing languages.
+    response.addHeader("Vary", "Accept-Language");
     try {
       dispatchAuthenticated(request, response, method);
     } finally {
@@ -319,7 +328,7 @@ public class NeoServlet extends HttpBaseServlet {
     }
     try {
       OBContext.setAdminMode(true);
-      NeoDocumentDownloadService.handle(token, response);
+      NeoDocumentDownloadService.handle(token, request.getHeader("User-Agent"), response);
     } catch (Exception e) {
       log.error("Error processing document download request", e);
       if (!response.isCommitted()) {
@@ -391,6 +400,13 @@ public class NeoServlet extends HttpBaseServlet {
       response.setHeader(header.getKey(), header.getValue());
     }
 
+    // ETP-4571 (SEC-12): NEO JSON is private to the caller; never cached, never sniffed. A
+    // handler that set its own Cache-Control on purpose keeps it.
+    if (!neoResponse.getHeaders().containsKey("Cache-Control")) {
+      NeoDownloadHeaders.markPrivateJson(response);
+    } else {
+      response.setHeader("X-Content-Type-Options", "nosniff");
+    }
     response.setStatus(neoResponse.getHttpStatus());
     // ETP-6230: period refusals, enqueue only.
     AccountingKpiTelemetry.observeRestResponse(neoResponse.getHttpStatus(), neoResponse.getBody());

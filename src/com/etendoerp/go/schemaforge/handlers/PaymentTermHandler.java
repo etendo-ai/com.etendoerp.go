@@ -93,8 +93,8 @@ public class PaymentTermHandler extends AbstractNeoHandler {
   static final String F_FIXED_DUE_DATE = PaymentTerm.PROPERTY_FIXEDDUEDATE;
   static final String F_ORGANIZATION = PaymentTerm.PROPERTY_ORGANIZATION;
 
-  static final int MIN_DAYS = 0;
-  static final int MAX_DAYS = 365;
+  public static final int MIN_DAYS = 0;
+  public static final int MAX_DAYS = 365;
 
   /** Stable identities sent in {@code error.messageKeys} — plain strings, not AD_MESSAGE. */
   static final String MSG_DAYS_INVALID = "ETGO_PaymentTermDaysInvalid";
@@ -420,7 +420,13 @@ public class PaymentTermHandler extends AbstractNeoHandler {
         || fixedDueDate != Boolean.TRUE.equals(stored.isFixedDueDate());
   }
 
-  static boolean isInRange(long days) {
+  /**
+   * True when the days value lies within the accepted payment-term range.
+   *
+   * @param days the payment days to check
+   * @return whether {@code days} is within the minimum and maximum bounds
+   */
+  public static boolean isInRange(long days) {
     return days >= MIN_DAYS && days <= MAX_DAYS;
   }
 

@@ -40,7 +40,7 @@ import com.etendoerp.go.schemaforge.NeoContext;
  * pre-hook and from {@code resolveServerCreateFields}. Not a bean: no CDI scope, no
  * {@code @Named}, no {@code @NeoExtension}.</p>
  */
-final class PaymentTermCreateDefaults {
+public final class PaymentTermCreateDefaults {
 
   static final String IMMEDIATE_NAME = "Inmediato";
   static final String IMMEDIATE_SEARCH_KEY = "I";
@@ -59,7 +59,9 @@ final class PaymentTermCreateDefaults {
    * mandatory-defaults pass first and says what it did: a key in
    * {@link NeoContext#getFallbackDefaults()} is a placeholder (ETP-5669, forwarded to the
    * pre-hook since ETP-5680), and when {@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS} is present
-   * only the keys it lists were sent.
+   * only the keys it lists were sent. {@code etendo_batch} sets that attribute too (ETP-6177, the
+   * keys the agent sent before its preprocessor's injections); it never fills a payment term's
+   * fields, so there the answer is the same as body presence.
    *
    * @param context the request; {@code null} means presence in the body
    */
@@ -111,12 +113,29 @@ final class PaymentTermCreateDefaults {
       body.put(F_OFFSET_MONTH, 0L);
     }
     if (!body.has(F_NEXT_BUSINESS_DAY) || body.isNull(F_NEXT_BUSINESS_DAY)) {
-      body.put(F_NEXT_BUSINESS_DAY, days != 0);
+      body.put(F_NEXT_BUSINESS_DAY, defaultNextBusinessDay(days));
     }
   }
 
-  /** {@code "N Días"}, {@code "1 Día"}, or {@code "Inmediato"} for zero — the seed's naming. */
-  static String deriveName(long days) {
+  /**
+   * The {@code nextBusinessDay} a days-only create derives: on, except for the zero-day
+   * {@code Inmediato} term. Public so a caller that must predict the due date of the term a create
+   * would produce (the invoice inbox) reads the same default the create applies.
+   *
+   * @param days the term's payment days
+   * @return whether the create turns {@code nextBusinessDay} on
+   */
+  public static boolean defaultNextBusinessDay(long days) {
+    return days != 0;
+  }
+
+  /**
+   * {@code "N Días"}, {@code "1 Día"}, or {@code "Inmediato"} for zero — the seed's naming.
+   *
+   * @param days the term's payment days
+   * @return the derived term name
+   */
+  public static String deriveName(long days) {
     if (days == 0) {
       return IMMEDIATE_NAME;
     }

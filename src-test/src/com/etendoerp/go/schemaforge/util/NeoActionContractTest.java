@@ -402,19 +402,6 @@ class NeoActionContractTest {
     }
 
     @Test
-    @DisplayName("ETP-6364: a string array allowing blank items accepts them, still not non-strings")
-    void blankItemsAllowed() throws Exception {
-      Map<String, NeoActionContract> map = Map.of("history", NeoActionContract.read("history",
-          "History.", NeoActionContract.Param.array("descriptions", NeoActionContract.TYPE_STRING,
-              true, "Descriptions.").allowingBlankItems()));
-      assertNull(NeoActionContract.validate(map, "history", new JSONObject()
-          .put("descriptions", new JSONArray().put("Cafe").put(" ").put(""))));
-      JSONObject error = errorOf(NeoActionContract.validate(map, "history", new JSONObject()
-          .put("descriptions", new JSONArray().put(" ").put(7))));
-      assertEquals("descriptions", error.getString("field"));
-    }
-
-    @Test
     @DisplayName("an array param given a scalar → 422")
     void arrayGivenScalar() throws Exception {
       JSONObject body = new JSONObject().put("lineId", "L1").put("ids", "T1");
@@ -450,6 +437,72 @@ class NeoActionContractTest {
       JSONObject error = errorOf(NeoActionContract.validate(catalog(), "apply", body));
       assertEquals("lineId", error.getString("field"));
       assertEquals("string", error.getString("expectedType"));
+    }
+
+    @Test
+    @DisplayName("an object param accepts a JSON object (it was judged as a string)")
+    void objectParamAcceptsObject() throws Exception {
+      assertNull(NeoActionContract.validate(objectCatalog(), "create",
+          new JSONObject().put("fields", new JSONObject().put("k", "R2"))));
+    }
+
+    @Test
+    @DisplayName("an object param accepts a string holding a JSON object")
+    void objectParamAcceptsJsonObjectString() throws Exception {
+      assertNull(NeoActionContract.validate(objectCatalog(), "create",
+          new JSONObject().put("fields", "{\"k\":\"R2\"}")));
+    }
+
+    @Test
+    @DisplayName("an object param rejects a plain string, a number and an array")
+    void objectParamRejectsNonObjects() throws Exception {
+      for (Object value : new Object[] {"R2", "[1]", 7, new JSONArray().put("R2")}) {
+        JSONObject error = errorOf(NeoActionContract.validate(objectCatalog(), "create",
+            new JSONObject().put("fields", value)));
+        assertEquals("fields", error.getString("field"));
+        assertEquals("object", error.getString("expectedType"));
+        assertEquals("Parameter 'fields' must be a JSON object.", error.getString("message"));
+      }
+    }
+
+    @Test
+    @DisplayName("asObject hands back the very object it is given")
+    void asObjectPassesAnObjectThrough() throws Exception {
+      JSONObject value = new JSONObject().put("k", "R2");
+      assertSame(value, NeoActionContract.asObject(value));
+    }
+
+    @Test
+    @DisplayName("asObject parses a string holding a JSON object, surrounding blanks included")
+    void asObjectParsesAPaddedObjectString() throws Exception {
+      JSONObject parsed = NeoActionContract.asObject("  {\"k\":\"R2\"}  ");
+      assertNotNull(parsed);
+      assertEquals("R2", parsed.getString("k"));
+    }
+
+    @Test
+    @DisplayName("asObject reads null, blank, malformed and array strings as no object, never throwing")
+    void asObjectReadsNonObjectsAsNull() {
+      for (Object value : new Object[] {null, JSONObject.NULL, "", "   ", "{not json", "{\"k\":",
+          "[{\"k\":\"R2\"}]", "R2", 7, Boolean.TRUE, new JSONArray()}) {
+        assertNull(NeoActionContract.asObject(value), String.valueOf(value));
+      }
+    }
+
+    @Test
+    @DisplayName("an object param rejects a malformed JSON object string with a 422, not a 500")
+    void objectParamRejectsAMalformedObjectString() throws Exception {
+      JSONObject error = errorOf(NeoActionContract.validate(objectCatalog(), "create",
+          new JSONObject().put("fields", "{\"k\":")));
+      assertEquals("fields", error.getString("field"));
+      assertEquals("object", error.getString("expectedType"));
+    }
+
+    private Map<String, NeoActionContract> objectCatalog() {
+      Map<String, NeoActionContract> map = new LinkedHashMap<>();
+      map.put("create", NeoActionContract.write("create", "Creates.",
+          NeoActionContract.Param.optional("fields", NeoActionContract.TYPE_OBJECT, "Fields.")));
+      return map;
     }
 
     @Test

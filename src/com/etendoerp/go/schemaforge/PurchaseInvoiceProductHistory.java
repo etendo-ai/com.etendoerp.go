@@ -18,27 +18,31 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
+import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 
 /**
- * The products a vendor's completed purchase invoice lines with a given description were booked to
- * (ETP-6364): the first rule of the OCR product match. One query serves the {@code productHistory}
- * action of the purchase-invoice lines and the OCR review ({@link PurchaseInvoiceOcrLookups}).
+ * Matches the stored original OCR text of completed or closed purchase invoice lines by vendor.
+ * The memory column is optional and shared with the invoice inbox confirmation path.
  *
  * <p>Lines count when their invoice is a purchase ({@code IsSOTrx = 'N'}) of the vendor, completed
- * or closed, of the session client, and their product is active. The line description and the term
+ * or closed, of the session client and a readable organization, and their product is active.
+ * The original OCR text and the term
  * are compared after {@link #normalize}: lower-case, whitespace runs collapsed and trimmed, accents
  * folded with the very lists of the similarity search ({@code SimSearch.ACCENTED/UNACCENTED}),
  * n-tilde kept. Products come most frequent first, then the most recently invoiced, at most
@@ -54,16 +58,19 @@ final class PurchaseInvoiceProductHistory {
   static final String UNACCENTED = "aeiouaeiouaeiouaeioucAEIOUAEIOUAEIOUAEIOUC";
 
   private static final String NORMALIZED_DESCRIPTION = "lower(translate(btrim(regexp_replace("
-      + "il.description, '\\s+', ' ', 'g')), :accented, :unaccented))";
+      + "il.%s, '\\s+', ' ', 'g')), :accented, :unaccented))";
 
-  static final String SQL = "SELECT " + NORMALIZED_DESCRIPTION + " AS term,"
+  private static final String SQL = "SELECT %1$s AS term,"
       + " p.m_product_id, p.name, count(*) AS line_count, max(i.dateinvoiced) AS last_date"
       + " FROM c_invoiceline il"
       + " JOIN c_invoice i ON i.c_invoice_id = il.c_invoice_id"
       + " JOIN m_product p ON p.m_product_id = il.m_product_id"
       + " WHERE i.issotrx = 'N' AND i.c_bpartner_id = :vendorId"
       + " AND i.docstatus IN ('CO', 'CL') AND i.ad_client_id = :clientId AND p.isactive = 'Y'"
-      + " AND " + NORMALIZED_DESCRIPTION + " IN (:terms)"
+      + " AND il.isactive = 'Y' AND i.isactive = 'Y' AND il.ad_client_id = i.ad_client_id"
+      + " AND (p.ad_client_id = i.ad_client_id OR p.ad_client_id = '0')"
+      + " AND i.ad_org_id IN (:orgs) AND il.ad_org_id IN (:orgs) AND p.ad_org_id IN (:orgs)"
+      + " AND %1$s IN (:terms)"
       + " GROUP BY 1, p.m_product_id, p.name"
       + " ORDER BY 1, line_count DESC, last_date DESC, p.m_product_id";
 
@@ -92,7 +99,16 @@ final class PurchaseInvoiceProductHistory {
    * @param descriptions one per line; a blank one never matches (no query when all are)
    * @return one list per description, same order, most frequent first, empty when nothing
    */
-  static List<List<HistoryProduct>> find(String vendorId, List<String> descriptions) {
+  static Optional<List<List<HistoryProduct>>> find(String vendorId, List<String> descriptions) {
+    return memoryColumn().map(column -> find(vendorId, descriptions, column));
+  }
+
+  static Optional<Property> memoryColumn() {
+    return OcrMemoryColumn.resolve("purchase-invoice", "lines", InvoiceLine.ENTITY_NAME);
+  }
+
+  private static List<List<HistoryProduct>> find(String vendorId, List<String> descriptions,
+      Property column) {
     List<String> terms = new ArrayList<>(descriptions.size());
     Set<String> distinct = new LinkedHashSet<>();
     for (String description : descriptions) {
@@ -102,8 +118,10 @@ final class PurchaseInvoiceProductHistory {
         distinct.add(term);
       }
     }
+    OBContext context = OBContext.getOBContext();
+    String[] orgs = context.getReadableOrganizations();
     Map<String, List<HistoryProduct>> byTerm = StringUtils.isBlank(vendorId) || distinct.isEmpty()
-        ? Collections.emptyMap() : query(vendorId, distinct);
+        || orgs.length == 0 ? Collections.emptyMap() : query(vendorId, distinct, column, orgs);
     List<List<HistoryProduct>> out = new ArrayList<>(terms.size());
     for (String term : terms) {
       out.add(byTerm.getOrDefault(term, List.of()));
@@ -112,12 +130,17 @@ final class PurchaseInvoiceProductHistory {
   }
 
   @SuppressWarnings("unchecked")
-  private static Map<String, List<HistoryProduct>> query(String vendorId, Set<String> terms) {
-    List<Object[]> rows = OBDal.getInstance().getSession().createNativeQuery(SQL)
+  private static Map<String, List<HistoryProduct>> query(String vendorId, Set<String> terms,
+      Property column, String[] orgs) {
+    // The identifier comes from the validated AD column and DAL property, never from OCR input.
+    String normalized = String.format(Locale.ROOT, NORMALIZED_DESCRIPTION, column.getColumnName());
+    String sql = String.format(Locale.ROOT, SQL, normalized);
+    List<Object[]> rows = OBDal.getInstance().getSession().createNativeQuery(sql)
         .setParameter("accented", ACCENTED)
         .setParameter("unaccented", UNACCENTED)
         .setParameter("vendorId", vendorId)
         .setParameter("clientId", OBContext.getOBContext().getCurrentClient().getId())
+        .setParameterList("orgs", Arrays.asList(orgs))
         .setParameterList("terms", terms)
         .list();
     Map<String, List<HistoryProduct>> byTerm = new HashMap<>();

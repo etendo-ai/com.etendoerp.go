@@ -105,6 +105,41 @@ class OcrConfigTest {
     assertFalse(properties.has("total"), "no totals are read");
   }
 
+  @Test
+  @DisplayName("the purchase OCR exposes optional evidence for printed payment terms and deadlines")
+  void paymentEvidenceUsesStrictNullableFields() throws JSONException {
+    OcrDocType type = purchaseInvoice();
+    JSONObject properties = type.getSchema().getJSONObject("properties");
+    assertEquals(List.of("string", "null"),
+        types(properties, "payment_terms_raw"));
+    assertEquals(List.of("boolean", "null"),
+        types(properties, "mixed_payment_schedule"));
+    assertEquals(List.of("array", "null"),
+        types(properties, "payment_deadlines"));
+    assertEquals(32, properties.getJSONObject("payment_deadlines").getInt("maxItems"),
+        "the schema bounds the array at the cap the Java reader applies");
+    JSONObject deadline = properties.getJSONObject("payment_deadlines")
+        .getJSONObject("items").getJSONObject("properties");
+    assertEquals(List.of("string", "null"), types(deadline, "source"));
+    assertEquals(List.of("string", "null"), types(deadline, "date"));
+    assertEquals(List.of("integer", "null"), types(deadline, "days"));
+    for (String wording : List.of("al contado", "contado", "pago inmediato", "pago al contado")) {
+      assertTrue(deadline.getJSONObject("days").getString("description").contains(wording),
+          "the days schema maps «" + wording + "» to 0 days");
+      assertTrue(type.getQuestion().contains(wording),
+          "the prompt maps «" + wording + "» to 0 days");
+    }
+    assertTrue(deadline.getJSONObject("days").getString("description").contains("0 days"));
+    assertFalse(type.getDataKeys().contains("payment_terms_raw"));
+    assertFalse(type.getDataKeys().contains("payment_deadlines"));
+    assertFalse(type.getDataKeys().contains("mixed_payment_schedule"));
+  }
+
+  private static List<String> types(JSONObject properties, String key) throws JSONException {
+    JSONArray types = properties.getJSONObject(key).getJSONArray("type");
+    return List.of(types.getString(0), types.getString(1));
+  }
+
   private static void assertStrict(JSONObject schema) throws JSONException {
     if (!schema.has("properties")) {
       return;

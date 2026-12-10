@@ -19,12 +19,15 @@ package com.etendoerp.go.schemaforge.handlers;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -32,6 +35,8 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -40,9 +45,11 @@ import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
@@ -60,7 +67,9 @@ import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoWriteChannel;
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
+import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
 
 /**
@@ -69,7 +78,9 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  * {@code backend_contact_type_changed}, their properties, and that no record identifier is sent.
  *
  * <p>The stored contact row is answered by a mock statement; the event is captured on a mock
- * {@link NeoTelemetryService} (sending runs on a background thread, hence the timeouts).</p>
+ * {@link NeoTelemetryService} (sending runs on a background thread, hence the timeouts).
+ * {@code internal} is read on that thread from the {@link NeoInternalTenant} cache, seeded per
+ * tenant so no connection is ever opened.</p>
  *
  * @covers com.etendoerp.go.schemaforge.handlers.ContactTypeTelemetry
  */
@@ -81,10 +92,12 @@ class ContactTypeTelemetryTest {
   private static final long WAIT_MS = 3000L;
 
   private static final Set<String> CREATED_KEYS = new HashSet<>(Arrays.asList(
-      "account_id", "channel", "flag_enabled", "is_customer", "is_vendor", "types_source"));
+      "account_id", "channel", "flag_enabled", "is_customer", "is_vendor", "types_source",
+      "internal"));
   private static final Set<String> CHANGED_KEYS = new HashSet<>(Arrays.asList(
       "account_id", "channel", "flag_enabled", "previous_is_customer", "previous_is_vendor",
-      "is_customer", "is_vendor", "days_since_created", "change_trigger", "change_origin"));
+      "is_customer", "is_vendor", "days_since_created", "change_trigger", "change_origin",
+      "internal"));
 
   private MockedStatic<OBDal> obDalStatic;
   private Connection conn;
@@ -93,7 +106,8 @@ class ContactTypeTelemetryTest {
   private OBContext obContext;
 
   @BeforeEach
-  void setUp() {
+  void setUp() throws Exception {
+    seedInternal(CLIENT_ID, false);
     conn = mock(Connection.class);
     OBDal dal = mock(OBDal.class);
     when(dal.getConnection()).thenReturn(conn);
@@ -109,9 +123,12 @@ class ContactTypeTelemetryTest {
   }
 
   @AfterEach
-  void tearDown() {
+  void tearDown() throws Exception {
     ContactTypeTelemetry.setTelemetryService(null);
     obDalStatic.close();
+    Method reset = NeoInternalTenant.class.getDeclaredMethod("resetForTests");
+    reset.setAccessible(true);
+    reset.invoke(null);
   }
 
   // ── backend_contact_created ──────────────────────────────────────────────────────────────
@@ -158,6 +175,7 @@ class ContactTypeTelemetryTest {
     assertEquals(true, props.get("is_vendor"));
     assertEquals(CLIENT_ID, props.get("account_id"));
     assertEquals(NeoWriteChannel.REST, props.get("channel"));
+    assertEquals(false, props.get("internal"));
     assertEquals(CREATED_KEYS, props.keySet(), "no record identifier may be sent");
   }
 
@@ -234,6 +252,29 @@ class ContactTypeTelemetryTest {
     }
   }
 
+  /**
+   * The KPI reports leave internal tenants out: an internal tenant's event carries
+   * {@code internal = true}, computed on the sender thread (ETP-6365 criterion).
+   */
+  @Test
+  void internalTenantIsFlaggedOnBothEvents() throws Exception {
+    seedInternal(CLIENT_ID, true);
+    JSONObject created = new JSONObject().put("customer", true);
+    NeoContext createCtx = context("POST", null, created, 201);
+    JSONObject changed = new JSONObject().put("vendor", true);
+    NeoContext updateCtx = context("PATCH", RECORD_ID, changed, 200);
+    givenStoredStates(state("Y", "N", "CAT-1", 0), state("Y", "N", "CAT-1", 2),
+        state("Y", "Y", "CAT-1", 2));
+
+    ContactTypeTelemetry.beforeCreate(createCtx, created, true);
+    ContactTypeTelemetry.afterWrite(createCtx, RECORD_ID);
+    ContactTypeTelemetry.beforeUpdate(updateCtx, changed, true, false);
+    ContactTypeTelemetry.afterWrite(updateCtx, RECORD_ID);
+
+    assertEquals(true, emitted(NeoTelemetryEvents.BACKEND_CONTACT_CREATED).get("internal"));
+    assertEquals(true, emitted(NeoTelemetryEvents.BACKEND_CONTACT_TYPE_CHANGED).get("internal"));
+  }
+
   /** A write that sends a type equal to the stored one changed nothing: no event. */
   @Test
   void noEventWhenTheTypesDidNotChange() throws Exception {
@@ -288,6 +329,36 @@ class ContactTypeTelemetryTest {
         .build();
   }
 
+  /**
+   * ETP-6228: the sender thread has no session, so the identity is captured through the service on
+   * the calling thread and handed to the thread that emits.
+   */
+  @Test
+  void theIdentityCapturedOnTheCallingThreadReachesTheSenderThread() throws Exception {
+    NeoTelemetryIdentity identity = new NeoTelemetryIdentity("U1", CLIENT_ID, "OWNER", "demo");
+    AtomicReference<Thread> capturedOn = new AtomicReference<>();
+    AtomicReference<Thread> emittedOn = new AtomicReference<>();
+    AtomicReference<NeoTelemetryIdentity> seen = new AtomicReference<>();
+    when(telemetry.captureIdentity(CLIENT_ID, null)).thenAnswer(invocation -> {
+      capturedOn.set(Thread.currentThread());
+      return identity;
+    });
+    doAnswer(invocation -> {
+      emittedOn.set(Thread.currentThread());
+      seen.set(NeoTelemetryIdentity.handedOff());
+      return null;
+    }).when(telemetry).emit(eq(NeoTelemetryEvents.BACKEND_CONTACT_CREATED), anyMap(), eq(CLIENT_ID));
+
+    ContactTypeTelemetry.send(NeoTelemetryEvents.BACKEND_CONTACT_CREATED,
+        new HashMap<String, Object>(), CLIENT_ID);
+
+    verify(telemetry, timeout(WAIT_MS)).emit(eq(NeoTelemetryEvents.BACKEND_CONTACT_CREATED),
+        anyMap(), eq(CLIENT_ID));
+    assertSame(Thread.currentThread(), capturedOn.get());
+    assertNotSame(Thread.currentThread(), emittedOn.get());
+    assertSame(identity, seen.get());
+  }
+
   @SuppressWarnings("unchecked")
   private Map<String, Object> emitted(String event) {
     ArgumentCaptor<Map<String, Object>> props = ArgumentCaptor.forClass(Map.class);
@@ -316,5 +387,21 @@ class ContactTypeTelemetryTest {
           .thenReturn(stateStatement);
     }
     when(stateStatement.executeQuery()).thenReturn(first, rest);
+  }
+
+  /** Caches {@code internal} for the tenant, so the sender thread opens no connection. */
+  @SuppressWarnings("unchecked")
+  private static void seedInternal(String clientId, boolean internal) throws Exception {
+    if (internal) {
+      ((Set<String>) internalCache("INTERNAL_TRUE")).add(clientId);
+    } else {
+      ((Map<String, Long>) internalCache("INTERNAL_UNTIL")).put(clientId, Long.MAX_VALUE);
+    }
+  }
+
+  private static Object internalCache(String name) throws Exception {
+    Field field = NeoInternalTenant.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(null);
   }
 }

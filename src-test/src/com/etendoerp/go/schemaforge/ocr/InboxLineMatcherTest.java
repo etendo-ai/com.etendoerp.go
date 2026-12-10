@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -50,7 +51,6 @@ class InboxLineMatcherTest {
   private static final String PRODUCT = "product";
   private static final String TAX = "tax";
   private static final String DESCRIPTION = "description";
-  private static final String VENDOR = "V1";
   private static final String LOCATION = "LOC1";
   private static final String DATE = "2026-10-30";
   private static final String HARNESS = "Arnés escalada QA5289 talla M";
@@ -75,7 +75,7 @@ class InboxLineMatcherTest {
 
   private JSONObject product(String description, Candidate... candidates) throws Exception {
     lookups.products = List.<List<Candidate>>of(List.of(candidates));
-    return matcher.review(items(description), VENDOR, LOCATION, DATE).getJSONObject(0)
+    return matcher.review(items(description), LOCATION, DATE).getJSONObject(0)
         .getJSONObject(PRODUCT);
   }
 
@@ -92,7 +92,7 @@ class InboxLineMatcherTest {
     items.put(new JSONObject().put(DESCRIPTION, "Bare"));
     lookups.products = List.of(List.of(), List.of());
 
-    JSONArray lines = matcher.review(items, VENDOR, LOCATION, DATE);
+    JSONArray lines = matcher.review(items, LOCATION, DATE);
 
     JSONObject first = lines.getJSONObject(0);
     assertEquals(0, first.getInt("index"));
@@ -111,8 +111,8 @@ class InboxLineMatcherTest {
   @Test
   @DisplayName("no items, or none at all, give no lines and ask nothing")
   void noItemsGiveNoLines() throws Exception {
-    assertEquals(0, matcher.review(null, VENDOR, LOCATION, DATE).length());
-    assertEquals(0, matcher.review(new JSONArray(), VENDOR, LOCATION, DATE).length());
+    assertEquals(0, matcher.review(null, LOCATION, DATE).length());
+    assertEquals(0, matcher.review(new JSONArray(), LOCATION, DATE).length());
     assertTrue(lookups.productAsks.isEmpty());
   }
 
@@ -121,7 +121,7 @@ class InboxLineMatcherTest {
   void productsAreAskedInOneCall() throws Exception {
     lookups.products = List.of(List.of(), List.of());
 
-    matcher.review(items("First", "Second"), VENDOR, LOCATION, DATE);
+    matcher.review(items("First", "Second"), LOCATION, DATE);
 
     assertEquals(1, lookups.productAsks.size());
     assertEquals(List.of("First", "Second"), lookups.productAsks.get(0));
@@ -132,20 +132,71 @@ class InboxLineMatcherTest {
   void missingCandidateListsAreNone() throws Exception {
     lookups.products = List.of(List.of());
 
-    JSONArray lines = matcher.review(items("First", "Second"), VENDOR, LOCATION, DATE);
+    JSONArray lines = matcher.review(items("First", "Second"), LOCATION, DATE);
 
     assertEquals("new", lines.getJSONObject(1).getJSONObject(PRODUCT).getString(STATE));
+  }
+
+  @Test
+  void aUniqueSupplierMemoryWinsOverTheCatalog() throws Exception {
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("P-MEM", "Catalog A", 1))));
+    lookups.products = List.of(List.of(new Candidate("P-CAT", "Vendor description", "100")));
+
+    JSONObject product = matcher.review(items("Vendor description"), "SUPPLIER", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+
+    assertEquals("SUPPLIER", lookups.historyVendor);
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("P-MEM", product.getString("id"));
+    assertEquals("history", product.getString("matchedBy"));
+  }
+
+  @Test
+  void conflictingHistoryWithNoCertainCatalogResultRequiresAChoice() throws Exception {
+    lookups.history = Optional.of(List.of(List.of(
+        new HistoryProduct("P1", "Catalog A", 2), new HistoryProduct("P2", "Catalog B", 1))));
+
+    JSONObject product = matcher.review(items("Vendor description"), "SUPPLIER", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+    assertEquals(2, product.getJSONArray("candidates").length());
+  }
+
+  @Test
+  void aPartialNameWithOnlyAHighLegacyScoreRemainsUnresolvedWhenOptedIn() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+
+    JSONObject product = product("Meter", new Candidate("P1", "Cubic Meter", "100"));
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+  }
+
+  @Test
+  void wholeStringScoreAndSafeSingleTypoCanLinkWithoutHistory() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+    JSONObject similarity = product("Bolsa de pellets",
+        new Candidate("P1", "Bolsa especial de pellets", "96", "88", "fuzzy"),
+        new Candidate("P2", "Pellets industriales", "95", "73", "fuzzy"));
+    assertEquals("P1", similarity.getString("id"));
+
+    JSONObject typo = product("Tornilo M8", new Candidate("P3", "Tornillo M8", "60"),
+        new Candidate("P4", "Tornillo M9", "60"));
+    assertEquals("P3", typo.getString("id"));
   }
 
   // ---------------------------------------------------------------- products
 
   @Test
-  @DisplayName("ETP-5654: a lookalike that shares only a code is NOT linked (Mosquetón vs Arnés ... QA5289)")
-  void aLookalikeIsNeverLinked() throws Exception {
+  @DisplayName("ETP-6051: a lookalike that shares only a code is never linked as a match, only suggested (Mosquetón vs Arnés ... QA5289)")
+  void aLookalikeIsOnlySuggested() throws Exception {
     JSONObject product = product("Mosquetón HMS QA5289", new Candidate("P9", HARNESS, "72"));
 
-    assertEquals("ambiguous", product.getString(STATE));
-    assertFalse(product.has("id") && !product.isNull("id"), "no product is chosen");
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("suggested", product.getString("matchedBy"), "chosen for the user, not matched");
+    assertEquals("P9", product.getString("id"));
     assertEquals("P9", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
     assertEquals("72", product.getJSONArray("candidates").getJSONObject(0).getString("similarity"));
   }
@@ -164,22 +215,28 @@ class InboxLineMatcherTest {
   }
 
   @Test
-  @DisplayName("two candidates tied at 93 % are only suggested")
+  @DisplayName("ETP-6051: two candidates tied at 93 % are only suggested: the first is chosen, both stay listed")
   void aTieIsOnlySuggested() throws Exception {
     JSONObject product = product("Servicio web", new Candidate("P1", "Servicios web", "93"),
         new Candidate("P2", "Servicio webs", "93"));
 
-    assertEquals("ambiguous", product.getString(STATE));
-    assertTrue(product.isNull("id"));
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("suggested", product.getString("matchedBy"));
+    assertEquals("P1", product.getString("id"));
+    assertEquals("Servicios web", product.getString("name"));
+    assertEquals(2, product.getJSONArray("candidates").length());
   }
 
   @Test
-  @DisplayName("the threshold is 90 %: 90 links, 89.9 does not")
+  @DisplayName("the threshold is 90 %: 90 is a match by similarity, 89.9 only a suggestion")
   void theThresholdIsNinety() throws Exception {
-    assertEquals("linked", product("Servicio web", new Candidate("P1", "Servicios web pro", "90"))
-        .getString(STATE));
-    assertEquals("ambiguous", product("Servicio web",
-        new Candidate("P1", "Servicios web pro", "89.9")).getString(STATE));
+    JSONObject atNinety = product("Servicio web", new Candidate("P1", "Servicios web", "90"));
+    JSONObject belowNinety = product("Servicio web", new Candidate("P1", "Servicios web", "89.9"));
+
+    assertEquals("linked", atNinety.getString(STATE));
+    assertEquals("similarity", atNinety.getString("matchedBy"));
+    assertEquals("linked", belowNinety.getString(STATE));
+    assertEquals("suggested", belowNinety.getString("matchedBy"));
   }
 
   @Test
@@ -194,12 +251,26 @@ class InboxLineMatcherTest {
   }
 
   @Test
-  @DisplayName("two exact names are not decided for the user: ambiguous")
-  void twoExactNamesAreAmbiguous() throws Exception {
+  @DisplayName("ETP-6051: two exact names are only suggested: the first listed is chosen, the other stays a candidate")
+  void twoExactNamesAreOnlySuggested() throws Exception {
     JSONObject product = product(HARNESS, new Candidate("P8", "Arnes escalada QA5289 talla M", "99"),
         new Candidate("P9", HARNESS, "99"));
 
-    assertEquals("ambiguous", product.getString(STATE));
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("suggested", product.getString("matchedBy"));
+    assertEquals("P8", product.getString("id"));
+    assertEquals("P9", product.getJSONArray("candidates").getJSONObject(1).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6051: the chosen suggestion is the first candidate with an id, in the order the search gave")
+  void theSuggestionIsTheFirstCandidateWithAnId() throws Exception {
+    JSONObject product = product("Servicio web", new Candidate(null, "Sin id", "80"),
+        new Candidate("P2", "Servicio webs", "70"), new Candidate("P3", "Servicios", "60"));
+
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("suggested", product.getString("matchedBy"));
+    assertEquals("P2", product.getString("id"));
   }
 
   @Test
@@ -214,119 +285,6 @@ class InboxLineMatcherTest {
         .getString(STATE));
   }
 
-  // ---------------------------------------------------------------- vendor history and typos (ETP-6364)
-
-  @Test
-  @DisplayName("ETP-6364: the one product the vendor's past lines were booked to is linked by history")
-  void theOneHistoryProductIsLinkedByHistory() throws Exception {
-    lookups.history.put("Cafe molido", List.of(new HistoryProduct("H1", "Café molido 1kg", 4)));
-
-    JSONObject product = product("Cafe molido", new Candidate("P1", "Cafe molido", "99"));
-
-    assertEquals("linked", product.getString(STATE));
-    assertEquals("H1", product.getString("id"), "history beats a same-name candidate");
-    assertEquals("Café molido 1kg", product.getString("name"));
-    assertEquals("history", product.getString("matchedBy"));
-    assertEquals(List.of(VENDOR), lookups.historyAsks, "asked once, with the linked vendor");
-  }
-
-  @Test
-  @DisplayName("ETP-6364: two history products are not decided for the user: ambiguous")
-  void twoHistoryProductsAreAmbiguous() throws Exception {
-    lookups.history.put("Cafe molido", List.of(new HistoryProduct("H1", "Café 1kg", 4),
-        new HistoryProduct("H2", "Café 500g", 1)));
-
-    JSONObject product = product("Cafe molido", new Candidate("P1", "Cafe molido", "99"));
-
-    assertEquals("ambiguous", product.getString(STATE));
-    assertTrue(product.isNull("id"));
-  }
-
-  @Test
-  @DisplayName("ETP-6364: without a linked vendor there is no history, the search rules decide")
-  void noVendorNoHistory() throws Exception {
-    lookups.history.put("Cafe molido", List.of(new HistoryProduct("H1", "Café 1kg", 4)));
-    lookups.products = List.<List<Candidate>>of(List.of(new Candidate("P1", "Cafe molido", "99")));
-
-    JSONObject product = matcher.review(items("Cafe molido"), null, LOCATION, DATE).getJSONObject(0)
-        .getJSONObject(PRODUCT);
-
-    assertEquals("P1", product.getString("id"));
-    assertEquals("exact", product.getString("matchedBy"));
-    assertEquals(java.util.Arrays.asList((String) null), lookups.historyAsks);
-  }
-
-  @Test
-  @DisplayName("ETP-6364: the one candidate a typo away is linked by similarity")
-  void theOneTypoAwayIsLinkedBySimilarity() throws Exception {
-    JSONObject product = product("Tornilo hexagonal",
-        found("P1", "Tornillo hexagonal", "80", "70", "fuzzy"),
-        found("P2", "Tuerca hexagonal", "60", "50", "fuzzy"));
-
-    assertEquals("linked", product.getString(STATE));
-    assertEquals("P1", product.getString("id"));
-    assertEquals("similarity", product.getString("matchedBy"));
-  }
-
-  // ---------------------------------------------------------------- whole-string similarity and match type (ETP-5895)
-  // The search now also reports text_similarity_percent and match_type; the cases above, with the
-  // score only, keep the legacy rule.
-
-  private static Candidate found(String id, String name, String score, String text, String matchType) {
-    return new Candidate(id, name, score, text, matchType);
-  }
-
-  @Test
-  @DisplayName("ETP-5895: a name that only CONTAINS the line scores 100 but is only suggested")
-  void aContainingNameIsOnlySuggested() throws Exception {
-    JSONObject product = product("Mantenimiento Web",
-        found("P1", "Servicio de desarrollo y mantenimiento web", "100", "43.9", "fuzzy"));
-
-    assertEquals("ambiguous", product.getString(STATE));
-  }
-
-  @Test
-  @DisplayName("ETP-5895: a near-identical name (missing unit) clearly ahead is linked by similarity")
-  void aNearIdenticalNameClearlyAheadIsLinked() throws Exception {
-    JSONObject product = product("Bebida Energética 0,5",
-        found("P1", "Bebida Energética 0,5L", "95.5", "87.5", "fuzzy"),
-        found("P2", "Bebida Isotónica 0,5L", "70", "60", "fuzzy"));
-
-    assertEquals("linked", product.getString(STATE));
-    assertEquals("P1", product.getString("id"));
-    assertEquals("similarity", product.getString("matchedBy"));
-  }
-
-  @Test
-  @DisplayName("ETP-5895: a runner-up within 10 points of whole-string similarity keeps it ambiguous")
-  void aCloseRunnerUpIsAmbiguous() throws Exception {
-    JSONObject product = product("Cerveza Ale 0,5",
-        found("P1", "Cerveza Ale Tostada 0,5L", "94", "88", "fuzzy"),
-        found("P2", "Cerveza Ale 0,33L", "90", "80", "fuzzy"));
-
-    assertEquals("ambiguous", product.getString(STATE));
-  }
-
-  @Test
-  @DisplayName("ETP-5895: the one product the search marks exact (e.g. by its search key) is linked as exact")
-  void theOneSearchExactIsLinkedAsExact() throws Exception {
-    JSONObject product = product("MTR-001", found("P1", "Cubic Meter", "100", "30", "fuzzy"),
-        found("P2", "Meter", "100", "25", "exact"));
-
-    assertEquals("linked", product.getString(STATE));
-    assertEquals("P2", product.getString("id"));
-    assertEquals("exact", product.getString("matchedBy"));
-  }
-
-  @Test
-  @DisplayName("ETP-5895: two products the search marks exact are ambiguous")
-  void twoSearchExactsAreAmbiguous() throws Exception {
-    JSONObject product = product("MTR-001", found("P1", "Meter", "100", "25", "exact"),
-        found("P2", "Metre", "100", "25", "exact"));
-
-    assertEquals("ambiguous", product.getString(STATE));
-  }
-
   // ---------------------------------------------------------------- the unit and the new-product defaults (ETP-6051)
 
   private static JSONArray itemsWithUnit(String description, Object unit) throws JSONException {
@@ -336,7 +294,7 @@ class InboxLineMatcherTest {
 
   private JSONObject lineWithUnit(Object unit) throws Exception {
     lookups.products = List.of(List.of());
-    return matcher.review(itemsWithUnit("Brand new thing", unit), VENDOR, LOCATION, DATE).getJSONObject(0);
+    return matcher.review(itemsWithUnit("Brand new thing", unit), LOCATION, DATE).getJSONObject(0);
   }
 
   @Test
@@ -345,7 +303,7 @@ class InboxLineMatcherTest {
     assertEquals("kg", lineWithUnit("kg").getString("unitPrinted"));
     assertFalse(lineWithUnit("  ").has("unitPrinted"));
     assertFalse(lineWithUnit(JSONObject.NULL).has("unitPrinted"));
-    assertFalse(matcher.review(items("Widget"), VENDOR, LOCATION, DATE).getJSONObject(0)
+    assertFalse(matcher.review(items("Widget"), LOCATION, DATE).getJSONObject(0)
         .has("unitPrinted"));
   }
 
@@ -402,7 +360,7 @@ class InboxLineMatcherTest {
     lookups.defaultCategory = java.util.Optional.of(new OcrLookups.Party("C-DEF", "General"));
     lookups.products = List.of(List.of(new Candidate("P1", "Widget", "99")));
 
-    JSONObject line = matcher.review(itemsWithUnit("Widget", "kg"), VENDOR, LOCATION, DATE)
+    JSONObject line = matcher.review(itemsWithUnit("Widget", "kg"), LOCATION, DATE)
         .getJSONObject(0);
 
     assertEquals("linked", line.getJSONObject(PRODUCT).getString(STATE));
@@ -412,16 +370,17 @@ class InboxLineMatcherTest {
   }
 
   @Test
-  @DisplayName("an ambiguous product never gets a new block")
-  void anAmbiguousProductHasNoNewBlock() throws Exception {
+  @DisplayName("a suggested product never gets a new block")
+  void aSuggestedProductHasNoNewBlock() throws Exception {
     lookups.defaultCategory = java.util.Optional.of(new OcrLookups.Party("C-DEF", "General"));
     lookups.products = List.of(List.of(new Candidate("P1", "Widget", "99"),
         new Candidate("P2", "Widget", "99")));
 
-    JSONObject product = matcher.review(itemsWithUnit("Widget", "kg"), VENDOR, LOCATION, DATE)
+    JSONObject product = matcher.review(itemsWithUnit("Widget", "kg"), LOCATION, DATE)
         .getJSONObject(0).getJSONObject(PRODUCT);
 
-    assertEquals("ambiguous", product.getString(STATE));
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("suggested", product.getString("matchedBy"));
     assertFalse(product.has("new"));
   }
 
@@ -431,7 +390,7 @@ class InboxLineMatcherTest {
     InboxLineMatcher forOrg = new InboxLineMatcher(lookups, "ROW-ORG");
     lookups.products = List.of(List.of());
 
-    forOrg.review(itemsWithUnit("Brand new thing", "kg"), VENDOR, LOCATION, DATE);
+    forOrg.review(itemsWithUnit("Brand new thing", "kg"), LOCATION, DATE);
 
     assertEquals(List.of("ROW-ORG"), lookups.categoryOrganizations);
   }
@@ -443,7 +402,7 @@ class InboxLineMatcherTest {
   void withoutAnAddressTheTaxIsPending() throws Exception {
     lookups.products = List.of(List.of());
 
-    JSONObject line = matcher.review(items("Widget"), VENDOR, null, DATE).getJSONObject(0);
+    JSONObject line = matcher.review(items("Widget"), null, DATE).getJSONObject(0);
 
     assertEquals("pending_vendor", line.getJSONObject(TAX).getString(STATE));
     assertTrue(lookups.taxAsks.isEmpty());
@@ -456,7 +415,7 @@ class InboxLineMatcherTest {
     lookups.taxByRate.put("21", new TaxAnswer(true, tax("T21", "IVA 21%", "21"),
         List.of(tax("T21", "IVA 21%", "21"), tax("T21R", "IVA 21% rec", "21"))));
 
-    JSONObject taxJson = matcher.review(items("Widget"), VENDOR, LOCATION, DATE).getJSONObject(0)
+    JSONObject taxJson = matcher.review(items("Widget"), LOCATION, DATE).getJSONObject(0)
         .getJSONObject(TAX);
 
     assertEquals("resolved", taxJson.getString(STATE));
@@ -474,7 +433,7 @@ class InboxLineMatcherTest {
     lookups.products = List.of(List.of());
     lookups.taxByRate.put("21", new TaxAnswer(true, null, List.of(tax("T10", "IVA 10%", "10"))));
 
-    JSONObject taxJson = matcher.review(items("Widget"), VENDOR, LOCATION, DATE).getJSONObject(0)
+    JSONObject taxJson = matcher.review(items("Widget"), LOCATION, DATE).getJSONObject(0)
         .getJSONObject(TAX);
 
     assertEquals("no_tax_at_rate", taxJson.getString(STATE));
@@ -488,7 +447,7 @@ class InboxLineMatcherTest {
     lookups.products = List.of(List.of());
     lookups.taxByRate.put("21", new TaxAnswer(false, null, List.of()));
 
-    assertEquals("unknown", matcher.review(items("Widget"), VENDOR, LOCATION, DATE).getJSONObject(0)
+    assertEquals("unknown", matcher.review(items("Widget"), LOCATION, DATE).getJSONObject(0)
         .getJSONObject(TAX).getString(STATE));
   }
 
@@ -503,7 +462,7 @@ class InboxLineMatcherTest {
     items.put(new JSONObject().put(DESCRIPTION, "d"));
     items.put(new JSONObject().put(DESCRIPTION, "e").put("tax_rate", JSONObject.NULL));
 
-    matcher.review(items, VENDOR, LOCATION, DATE);
+    matcher.review(items, LOCATION, DATE);
 
     assertEquals(List.of(LOCATION + "|21", LOCATION + "|10", LOCATION + "|"), lookups.taxAsks);
   }
@@ -515,7 +474,7 @@ class InboxLineMatcherTest {
     lookups.taxByRate.put("", new TaxAnswer(true, tax("TDEF", "IVA default", "21"), List.of()));
     JSONArray items = new JSONArray().put(new JSONObject().put(DESCRIPTION, "a"));
 
-    JSONObject taxJson = matcher.review(items, VENDOR, LOCATION, null).getJSONObject(0).getJSONObject(TAX);
+    JSONObject taxJson = matcher.review(items, LOCATION, null).getJSONObject(0).getJSONObject(TAX);
 
     assertEquals("resolved", taxJson.getString(STATE));
     assertEquals("TDEF", taxJson.getString("id"));
@@ -535,7 +494,7 @@ class InboxLineMatcherTest {
     JSONArray items = new JSONArray().put(new JSONObject().put(DESCRIPTION, "Widget")
         .put("quantity", quantity).put("unit_price", price).put("tax_rate", 21)
         .put("discount_percent", percent).put("discount_amount", amount));
-    return matcher.review(items, VENDOR, LOCATION, DATE).getJSONObject(0);
+    return matcher.review(items, LOCATION, DATE).getJSONObject(0);
   }
 
   @Test
@@ -584,7 +543,7 @@ class InboxLineMatcherTest {
   void aLineWithoutTheKeysHasNoDiscount() throws Exception {
     lookups.products = List.of(List.of());
 
-    JSONObject line = matcher.review(items("Widget"), VENDOR, LOCATION, DATE).getJSONObject(0);
+    JSONObject line = matcher.review(items("Widget"), LOCATION, DATE).getJSONObject(0);
 
     assertFalse(line.has("discount"));
   }

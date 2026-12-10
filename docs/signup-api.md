@@ -32,7 +32,7 @@ Code: `com.etendoerp.go.signup` (`SignupApiServlet`, `SignupRequest`, `SignupAdm
 `AccountGroupService`, ETP-6223) and `com.etendoerp.go.payment.AccountDemoExpiry` on top of `com.etendoerp.go.rest.SignupAccountService` (account lifecycle,
 background worker, login link) and `AccountRegistrationService` (rules shared with `/register`).
 The login link is consumed by `POST /sws/go/session/link` in `EtendoGoJwtServlet`, and the app
-page that receives it is the `login-link` step of `@etendosoftware/etendo-go-core`'s onboarding.
+page that receives it is the `login-link` step of `@etendo-ai/etendo-go-core`'s onboarding.
 
 ## Authentication: API keys
 
@@ -245,6 +245,78 @@ member). An unknown group is `404 GROUP_NOT_FOUND`, an unknown or inactive accou
 `404 ACCOUNT_NOT_FOUND`. A membership deactivated in Classic counts as none, and `PUT` reactivates
 it.
 
+## Extended access (ETP-6515)
+
+For internal environments (QA, demos for sales) that must not be blocked for not paying, and for
+creating a productive environment without a card. Only for accounts whose email is in one of the
+internal domains (`etendo.go.access.grant.allowedDomains`, default
+`smfconsulting.es,etendo.software,etendo.ai`, exact match) and already verified; checked when the
+access is granted and again when it is used. The same rules apply in Classic (window *Etendo GO
+Accounts*, tab *Extended Access*), which edits the same table, `ETGO_ENV_ACCESS_GRANT`.
+
+- **Extended access**: while it lasts, a productive environment is allowed whatever its subscription
+  says, for old environments (no subscription row, the R37 backfill not run yet) and new ones alike.
+  Dates are calendar days in UTC and **included**: access granted until `2026-12-31` ends at
+  `2027-01-01T00:00:00Z`. It never replaces membership: a user still has to belong to the
+  environment.
+- **Pass**: an extended access with no environment yet. The account's next purchase (`/upgrade`) does
+  not go to Stripe: the purchase is recorded as paid, the browser is sent straight to the success
+  page, and the environment it creates gets the pass as its extended access. Its subscription row
+  opens `canceled`, so once the extended access ends the environment is blocked like any unpaid one.
+  A purchase made with a pass does not count as the account having paid: the free trial is still offered.
+  **Known limit:** when the account already has an unpaid Stripe purchase under the same company
+  name, the checkout resumes that purchase and the pass is not used. Cancel the pending purchase,
+  or buy under another company name.
+- **Not shown in the app.** The billing section (*My companies* → subscription) does not mention
+  the extended access: such an environment reads as having no subscription. Deliberate for now, since
+  only internal accounts get it (decided 2026-12-01); the operator sees it in Classic and in
+  `GET /accounts/{id}/environments`.
+
+`grantedUntil` is optional everywhere: **30 days from today** when left out. No reason or grantor is
+recorded: the feature is internal-only (decided 2026-12-01).
+
+### `GET /accounts?email=qa@etendo.ai`
+
+`200 { accountId, email }` for the active account with that email, whichever way it was created;
+`404 ACCOUNT_NOT_FOUND` otherwise.
+
+### `GET /accounts/{id}/environments`
+
+The environments the account **owns** (an invited account sees none of its hosts'): its productive
+ones, old and new, then its running demos, with their access today:
+
+```json
+{ "accountId": "…",
+  "environments": [
+    { "clientId": "…", "name": "QA Prod", "type": "productive", "origin": "legacy",
+      "subscriptionStatus": "EXPIRED", "accessState": "ALLOWED",
+      "accessGrant": { "grantedUntil": "2026-12-31" }, "demoExpiresAt": null },
+    { "clientId": "…", "name": "QA Demo", "type": "demo", "origin": null,
+      "subscriptionStatus": "NONE", "accessState": "ALLOWED",
+      "accessGrant": null, "demoExpiresAt": "2026-12-20" } ],
+  "accessPass": null }
+```
+
+`type` is `productive` or `demo`. For a productive environment, `origin` is `subscription` when it
+has a subscription row and `legacy` when it predates them. A demo has no extended access: its
+`demoExpiresAt` is the day it expires, as [`PATCH /accounts/{id}`](#patch-accountsid-demo-expiry)
+reports and moves it (its access ends at the start of that day, in UTC; that date is the account's,
+shared by every demo it owns). `accessState` is the access check's decision for a member
+(`ALLOWED`, `SUBSCRIPTION_REQUIRED`, `DEMO_TRIAL_EXPIRED`, …); it does not apply the
+`environment-access-enforcement-off` switch.
+
+### `PUT /accounts/{id}/access-grants/{clientId}` and `DELETE …`
+
+Body (optional): `{ "grantedUntil": "YYYY-MM-DD" }`. `PUT` extends the access, or moves the
+date of the active one (an environment has one). `DELETE` deactivates it and keeps it as history; idempotent. Both answer
+`200 { accountId, clientId, accessGrant, changed }`.
+
+### `PUT /accounts/{id}/access-pass` and `DELETE …`
+
+Same body and answer, with `clientId: null`. One pending pass per account: `PUT` again moves its
+date. A pass already used by a purchase is that environment's extended access, revoked through
+`access-grants`.
+
 ## `POST /accounts/{id}/login-link`
 
 Body (optional): `{ "sendEmail": false, "language": "es_ES" }`. Answers `200`:
@@ -289,15 +361,19 @@ are the contract: never rename one.
 | 400 | `INVALID_TAX_ID_CHECK_DIGIT` | `taxId` | check digit mismatch |
 | 400 | `INVALID_HUBSPOT_DEAL_ID` | `hubspotDealId` | not the id of a HubSpot deal (digits only, ≤ 30) |
 | 400 | `RESERVED_COMPANY_NAME` | `companyName` | the name of a client still being provisioned |
-| 400 | `INVALID_DATE` | `demoExpiresAt` | not a `YYYY-MM-DD` calendar date |
+| 400 | `INVALID_DATE` | `demoExpiresAt`, `grantedUntil` | not a `YYYY-MM-DD` calendar date, or a `grantedUntil` before today |
 | 400 | `INVALID_GROUP_KEY` | `key` | not a valid group key |
 | 401 | `INVALID_API_KEY` | — | missing or unknown `X-Api-Key` |
+| 403 | `DOMAIN_NOT_ALLOWED` | — | extended access for an account outside the internal domains |
 | 404 | `ACCOUNT_NOT_FOUND` | — | no account created through this API has that id (`PATCH` and group membership: no active account has it) |
 | 404 | `GROUP_NOT_FOUND` | — | no group has that key |
 | 404 | `NOT_FOUND` | — | unknown path |
 | 405 | `METHOD_NOT_ALLOWED` | — | wrong method for the path |
 | 409 | `EMAIL_ALREADY_REGISTERED` | `email` | the address already has an account |
 | 409 | `EMAIL_PENDING_VERIFICATION` | `email` | the address has an app account still waiting for its confirmation |
+| 409 | `EMAIL_NOT_VERIFIED` | — | extended access for an account that has not verified its email |
+| 409 | `NOT_OWNED_PRODUCTIVE` | — | the environment is not an active productive environment the account owns |
+| 409 | `PASS_ALREADY_PENDING` | — | the account already has a pending pass |
 | 409 | `ENVIRONMENT_NOT_READY` | — | login link before the environment is ready |
 | 409 | `RETRY_NOT_ALLOWED` | — | retry of a creation that did not fail |
 | 409 | `ACCOUNT_HAS_NO_DEMO` | — | demo expiry of an account that owns no running demo |

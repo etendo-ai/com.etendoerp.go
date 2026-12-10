@@ -97,7 +97,7 @@ public class FinancialAccountHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(FinancialAccountHandler.class);
 
-  private static final String SPEC = "financial-account";
+  static final String SPEC = "financial-account";
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
   private static final String METHOD_PUT = "PUT";
@@ -734,10 +734,11 @@ public class FinancialAccountHandler implements NeoHandler {
     injectDefaultMatchingAlgorithm(body);
 
     // ETP-6148: a Bank account created with sepa-remittances on gets the remittance payment
-    // methods. The client setup runs here, last, once every validation passed, so it shares the
-    // account insert's transaction: a failure refuses the create (409 on a provisioning conflict)
-    // and leaves nothing behind. The links follow in afterHandle, which has the account's id.
-    if (remittanceSupport.appliesTo(type)) {
+    // methods; ETP-6247: only when it is in euros (currencyId was validated above). The client
+    // setup runs here, last, once every validation passed, so it shares the account insert's
+    // transaction: a failure refuses the create (409 on a provisioning conflict) and leaves
+    // nothing behind. The links follow in afterHandle, which has the account's id.
+    if (remittanceSupport.appliesTo(type, currencyId)) {
       return remittanceSupport.prepareClient();
     }
     return null;

@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -49,6 +50,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  *
  * @covers com.etendoerp.go.schemaforge.ocr.InboxMatcher
  * @covers com.etendoerp.go.schemaforge.ocr.InboxDocument
+ * @covers com.etendoerp.go.schemaforge.ocr.InvoiceInboxPaymentEvidence
  */
 class InboxMatcherTest {
 
@@ -112,6 +114,107 @@ class InboxMatcherTest {
     return out;
   }
 
+  @Test
+  void choosesTheEarliestPrintedDeadlineRegardlessOfOcrOrder() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_terms_raw", "Two installments")
+        .put("payment_deadlines", new JSONArray()
+            .put(new JSONObject().put("date", "2026-12-29"))
+            .put(new JSONObject().put("date", "2026-11-29")));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 30));
+
+    assertEquals("Two installments", evidence.raw());
+    assertEquals(LocalDate.of(2026, 11, 29), evidence.dueDate());
+    assertTrue(evidence.mixed());
+  }
+
+  @Test
+  void explicitDateWinsOverConflictingRelativeDaysOnTheSameDeadline() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30").put("days", 10)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 30));
+
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+    assertFalse(evidence.mixed());
+  }
+
+  @Test
+  void resolvesRelativeInstallmentsAgainstTheInvoiceDate() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("days", 60))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 30));
+
+    assertEquals(LocalDate.of(2026, 11, 29), evidence.dueDate());
+    assertTrue(evidence.mixed());
+  }
+
+  @Test
+  void aPrintedAndARelativeInstallmentAreAMixedScheduleWhateverTheirExpression()
+      throws JSONException {
+    // 2026-10-31 + 60 days is 2026-12-30: the dated entry is the earliest, the 60-day one is kept
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30").put("days", 30))
+        .put(new JSONObject().put("days", 60)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 31));
+
+    assertTrue(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void theEarliestDeadlineIsChosenAcrossPrintedAndRelativeInstallments() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-12-31"))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 31));
+
+    assertTrue(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void aPrintedAndARelativeEntryThatResolveToTheSameDateAreOneInstallment() throws JSONException {
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30"))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, LocalDate.of(2026, 10, 31));
+
+    assertFalse(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void anInstallmentThatCannotBeResolvedStillMakesTheScheduleMixed() throws JSONException {
+    // no invoice date: the 30-day entry cannot be dated, but it is a second installment
+    JSONObject extraction = new JSONObject().put("payment_deadlines", new JSONArray()
+        .put(new JSONObject().put("date", "2026-11-30"))
+        .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, null);
+
+    assertTrue(evidence.mixed());
+    assertEquals(LocalDate.of(2026, 11, 30), evidence.dueDate());
+  }
+
+  @Test
+  void preservesMixedEvidenceEvenWhenDeadlinesCannotBeResolved() throws JSONException {
+    JSONObject extraction = new JSONObject().put("mixed_payment_schedule", true)
+        .put("payment_deadlines", new JSONArray()
+            .put(new JSONObject().put("date", "2026-02-30"))
+            .put(new JSONObject().put("days", 30)));
+    var evidence = InvoiceInboxPaymentEvidence.read(extraction, null);
+
+    assertNull(evidence.dueDate());
+    assertTrue(evidence.mixed());
+  }
+
+  @Test
+  void absentPaymentEvidenceDoesNotInferAnyDeadline() throws JSONException {
+    var evidence = InvoiceInboxPaymentEvidence.read(new JSONObject(), LocalDate.of(2026, 10, 30));
+
+    assertNull(evidence.dueDate());
+    assertFalse(evidence.mixed());
+  }
+
   // ---------------------------------------------------------------- new-product defaults (ETP-6051)
 
   @Test
@@ -141,34 +244,6 @@ class InboxMatcherTest {
 
     assertFalse(line.has("unitPrinted"));
     assertEquals("linked", line.getJSONObject("product").getString(STATE));
-  }
-
-  // ---------------------------------------------------------------- vendor history (ETP-6364)
-
-  @Test
-  @DisplayName("ETP-6364: the linked vendor's history is asked and its one product is linked by history")
-  void theLinkedVendorsHistoryLinksTheLine() throws Exception {
-    lookups.history.put("Widget", List.of(new OcrLookups.HistoryProduct("H1", "Widget pro", 2)));
-
-    JSONObject product = build(extraction()).getJSONArray("lines").getJSONObject(0)
-        .getJSONObject("product");
-
-    assertEquals(List.of("V1"), lookups.historyAsks);
-    assertEquals("H1", product.getString("id"));
-    assertEquals("history", product.getString("matchedBy"));
-  }
-
-  @Test
-  @DisplayName("ETP-6364: a vendor that is not linked asks no history (null vendor)")
-  void anUnlinkedVendorHasNoHistory() throws Exception {
-    lookups.byTaxId.clear();
-    lookups.history.put("Widget", List.of(new OcrLookups.HistoryProduct("H1", "Widget pro", 2)));
-
-    JSONObject product = build(extraction()).getJSONArray("lines").getJSONObject(0)
-        .getJSONObject("product");
-
-    assertEquals(java.util.Arrays.asList((String) null), lookups.historyAsks);
-    assertEquals("P1", product.getString("id"));
   }
 
   // ---------------------------------------------------------------- the happy path
@@ -523,15 +598,15 @@ class InboxMatcherTest {
   }
 
   @Test
-  @DisplayName("ETP-6050: the header stores the currency of the linked vendor and the computed total follows its decimals (3)")
-  void theComputedTotalFollowsTheScaleOfTheVendorCurrency() throws Exception {
+  @DisplayName("ETP-6050: the header stores the default currency and the computed total follows its decimals (3)")
+  void theComputedTotalFollowsTheScaleOfTheDefaultCurrency() throws Exception {
     lookups.currency = java.util.Optional.of(new OcrLookups.DocCurrency("KWD", "KWD", "K", 3));
 
     JSONObject header = header(build(withoutPrintedTotal(extraction(),
         line("Widget", 1, 0.12345, 21))));
 
     assertEquals("KWD", header.getString("currencyId"));
-    assertEquals(List.of("V1"), lookups.currencyAsks, "asked with the linked vendor");
+    assertEquals(List.of("V1"), lookups.currencyAsks, "asked once; the vendor is only passed along");
     // net 0.123, tax 21 % = 0.026
     assertEquals(0.149, header.getDouble(TOTAL_AMOUNT), 0.0);
   }
@@ -560,8 +635,8 @@ class InboxMatcherTest {
   }
 
   @Test
-  @DisplayName("ETP-6050: a vendor that is not linked asks the document currency with no vendor")
-  void anUnlinkedVendorAsksTheCurrencyWithoutAVendor() throws Exception {
+  @DisplayName("ETP-6050: a vendor that is not linked still asks the default currency, with no vendor")
+  void anUnlinkedVendorStillAsksTheDefaultCurrencyWithoutAVendor() throws Exception {
     lookups.byTaxId.clear();
     lookups.byName = List.of();
 
@@ -569,6 +644,38 @@ class InboxMatcherTest {
 
     assertEquals(1, lookups.currencyAsks.size());
     assertNull(lookups.currencyAsks.get(0));
+  }
+
+  @Test
+  @DisplayName("the default currency is asked with the matcher's organization, for a linked vendor")
+  void theDefaultCurrencyIsAskedWithTheMatchersOrganizationForALinkedVendor() throws Exception {
+    new InboxMatcher(lookups, "ROW-ORG").build(extraction());
+
+    assertEquals(List.of(java.util.Arrays.asList("V1", "ROW-ORG")), lookups.currencyOrgAsks);
+  }
+
+  @Test
+  @DisplayName("the default currency is asked with the matcher's organization, for an unlinked vendor")
+  void theDefaultCurrencyIsAskedWithTheMatchersOrganizationForAnUnlinkedVendor()
+      throws Exception {
+    lookups.byTaxId.clear();
+    lookups.byName = List.of();
+
+    new InboxMatcher(lookups, "ROW-ORG").build(extraction());
+
+    assertEquals(List.of(java.util.Arrays.asList(null, "ROW-ORG")), lookups.currencyOrgAsks);
+  }
+
+  @Test
+  @DisplayName("a printed currency that resolves never asks the default, whatever the organization")
+  void aResolvedPrintedCurrencyNeverAsksTheDefaultWithAnOrganization() throws Exception {
+    lookups.currenciesByCode.put("USD", USD);
+    JSONObject extraction = extraction();
+    extraction.put("currency", "USD").put("currency_raw", "US$");
+
+    new InboxMatcher(lookups, "ROW-ORG").build(extraction);
+
+    assertTrue(lookups.currencyOrgAsks.isEmpty());
   }
 
   @Test
@@ -694,5 +801,125 @@ class InboxMatcherTest {
 
     assertEquals("2026-10-30", lookups.taxDates.get(0));
     assertNull(lookups.taxDates.get(1));
+  }
+
+  // ---------------------------------------------------------------- printed currency (ETP-6051)
+
+  private static final OcrLookups.DocCurrency EUR = new OcrLookups.DocCurrency("EUR-ID", "EUR", "€", 2);
+  private static final OcrLookups.DocCurrency USD = new OcrLookups.DocCurrency("USD-ID", "USD", "$", 2);
+  private static final OcrLookups.DocCurrency CAD = new OcrLookups.DocCurrency("CAD-ID", "CAD", "$", 2);
+
+  private JSONObject withCurrency(Object code, Object raw) throws Exception {
+    JSONObject extraction = extraction();
+    if (code != null) {
+      extraction.put("currency", code);
+    }
+    if (raw != null) {
+      extraction.put("currency_raw", raw);
+    }
+    lookups.currency = java.util.Optional.of(EUR);
+    return header(new InboxMatcher(lookups, "ROW-ORG").build(extraction));
+  }
+
+  @Test
+  @DisplayName("a printed ISO code that resolves is the currency, source printed, vendor default not used")
+  void aPrintedResolvedCodeWins() throws Exception {
+    lookups.currenciesByCode.put("USD", USD);
+
+    JSONObject header = withCurrency("usd", "US$");
+
+    assertEquals("USD-ID", header.getString("currencyId"));
+    assertEquals("printed", header.getString("currencySource"));
+    assertEquals("US$", header.getString("currencyRaw"));
+    assertFalse(header.has("currencyUnavailable"));
+    assertEquals(List.of("USD"), lookups.codeAsks);
+    assertTrue(lookups.currencyAsks.isEmpty(), "the vendor default was not needed");
+  }
+
+  @Test
+  @DisplayName("a printed ISO code that is not a tenant currency keeps the default, flagged unavailable")
+  void anUnresolvedCodeFallsBackAndIsFlagged() throws Exception {
+    JSONObject header = withCurrency("CHF", "CHF");
+
+    assertEquals("EUR-ID", header.getString("currencyId"));
+    assertEquals("default", header.getString("currencySource"));
+    assertEquals("CHF", header.getString("currencyUnavailable"));
+  }
+
+  @Test
+  @DisplayName("an unresolved code wins over the symbol: the symbol is never asked")
+  void anUnresolvedCodeIsNotRescuedByTheSymbol() throws Exception {
+    lookups.currenciesBySymbolMap.put("$", List.of(USD));
+
+    JSONObject header = withCurrency("CHF", "$");
+
+    assertEquals("CHF", header.getString("currencyUnavailable"));
+    assertEquals("default", header.getString("currencySource"));
+    assertEquals("EUR-ID", header.getString("currencyId"));
+    assertTrue(lookups.symbolAsks.isEmpty());
+    assertFalse(notices(new InboxMatcher(lookups).build(extractionWith("CHF", "$")))
+        .contains("currency_symbol_ambiguous"));
+  }
+
+  private JSONObject extractionWith(String code, String raw) throws Exception {
+    return extraction().put("currency", code).put("currency_raw", raw);
+  }
+
+  @Test
+  @DisplayName("code and symbol both printed: the code wins and the symbol is not looked up")
+  void theCodeWinsOverTheSymbol() throws Exception {
+    lookups.currenciesByCode.put("USD", USD);
+    lookups.currenciesBySymbolMap.put("€", List.of(EUR));
+
+    JSONObject header = withCurrency("USD", "€");
+
+    assertEquals("USD-ID", header.getString("currencyId"));
+    assertEquals("€", header.getString("currencyRaw"));
+    assertTrue(lookups.symbolAsks.isEmpty());
+  }
+
+  @Test
+  @DisplayName("a symbol only: one match is printed, with the row organization asked")
+  void aUniqueSymbolIsPrinted() throws Exception {
+    lookups.currenciesBySymbolMap.put("$", List.of(USD));
+
+    JSONObject header = withCurrency(null, "$");
+
+    assertEquals("USD-ID", header.getString("currencyId"));
+    assertEquals("printed", header.getString("currencySource"));
+    assertEquals(List.of("ROW-ORG"), lookups.symbolOrganizations);
+    assertTrue(lookups.codeAsks.isEmpty());
+  }
+
+  @Test
+  @DisplayName("a symbol with several or no matches: notice, default currency, source default")
+  void anAmbiguousOrUnknownSymbolFallsBackWithANotice() throws Exception {
+    lookups.currenciesBySymbolMap.put("$", List.of(USD, CAD));
+    lookups.currency = java.util.Optional.of(EUR);
+    for (String symbol : new String[] { "$", "kr" }) {
+      JSONObject extraction = extraction().put("currency_raw", symbol);
+      JSONObject document = new InboxMatcher(lookups).build(extraction);
+
+      assertTrue(notices(document).contains("currency_symbol_ambiguous"), symbol);
+      assertEquals("EUR-ID", header(document).getString("currencyId"));
+      assertEquals("default", header(document).getString("currencySource"));
+      assertEquals(symbol, header(document).getString("currencyRaw"));
+    }
+  }
+
+  @Test
+  @DisplayName("no printed currency: source default, no raw, no notice, nothing asked")
+  void noPrintedCurrencyIsTheDefault() throws Exception {
+    JSONObject extraction = extraction();
+    lookups.currency = java.util.Optional.of(EUR);
+    JSONObject document = new InboxMatcher(lookups).build(extraction);
+
+    JSONObject header = header(document);
+    assertEquals("default", header.getString("currencySource"));
+    assertFalse(header.has("currencyRaw"));
+    assertFalse(header.has("currencyUnavailable"));
+    assertFalse(notices(document).contains("currency_symbol_ambiguous"));
+    assertTrue(lookups.codeAsks.isEmpty());
+    assertTrue(lookups.symbolAsks.isEmpty());
   }
 }

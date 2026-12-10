@@ -45,7 +45,9 @@ import com.etendoerp.go.schemaforge.NeoBatchScope;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoWriteChannel;
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
+import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
 
 /**
@@ -68,6 +70,11 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  * (telemetry is best-effort and has no retry — {@code NeoTelemetryService} sends each event
  * once; since ETP-5581 the Mixpanel sink adds a random {@code $insert_id} to every event, so
  * Mixpanel drops a duplicate submission of the same emission).</p>
+ *
+ * <p>Both events carry the common identity ({@code tenant_type} included), captured on the request
+ * thread before the send is deferred, and {@code internal} ({@link NeoInternalTenant}), computed on
+ * the sender thread — the criterion the KPI reports filter on (productive tenants, no internal
+ * ones), as in {@code CurrencyConversionKpiTelemetry}.</p>
  *
  * <p>Writes that do not go through NEO's contact CRUD emit nothing: SQL data-fixes, the demo-data
  * copy, onboarding sample data.</p>
@@ -99,6 +106,8 @@ public final class ContactTypeTelemetry {
   static final String ORIGIN_SYSTEM = "system";
 
   static final String ATTR_SNAPSHOT = "etgo.contactTypeTelemetry.snapshot";
+  /** Tenant owner on an internal e-mail domain ({@link NeoInternalTenant}); KPIs exclude it. */
+  static final String PROP_INTERNAL = "internal";
 
   private static final String CONTACT_STATE_SQL =
       "SELECT iscustomer, isvendor, c_bp_group_id, created FROM c_bpartner WHERE c_bpartner_id = ?";
@@ -227,7 +236,11 @@ public final class ContactTypeTelemetry {
       }
       String event = snapshot.create ? NeoTelemetryEvents.BACKEND_CONTACT_CREATED
           : NeoTelemetryEvents.BACKEND_CONTACT_TYPE_CHANGED;
-      NeoBatchScope.runAfterCommit(() -> send(event, properties, snapshot.accountId));
+      // ETP-6228: captured here, on the request thread, before the send can be deferred.
+      NeoTelemetryService service = telemetry();
+      NeoTelemetryIdentity identity = service.captureIdentity(snapshot.accountId, null);
+      NeoBatchScope.runAfterCommit(
+          () -> send(service, identity, event, properties, snapshot.accountId));
     } catch (Exception e) {
       log.debug("Contact telemetry: could not build the event: {}", e.getMessage());
     }
@@ -342,11 +355,35 @@ public final class ContactTypeTelemetry {
     }
   }
 
-  private static void send(String event, Map<String, Object> properties, String clientId) {
+  static void send(String event, Map<String, Object> properties, String clientId) {
+    // ETP-6228: the sender thread has no session, so the identity is captured here.
+    NeoTelemetryService service = telemetry();
+    send(service, service.captureIdentity(clientId, null), event, properties, clientId);
+  }
+
+  /**
+   * Hands the event to the sender thread with the identity captured on the request thread
+   * ({@code tenant_type} included). {@code internal} ({@link NeoInternalTenant}) is computed on
+   * the sender thread, on its own pool connection — never inside the request's transaction.
+   */
+  private static void send(NeoTelemetryService service, NeoTelemetryIdentity identity,
+      String event, Map<String, Object> properties, String clientId) {
     try {
-      SENDER.execute(() -> telemetry().emit(event, properties, clientId));
+      SENDER.execute(() -> emitWithInternal(service, identity, event, properties, clientId));
     } catch (RejectedExecutionException e) {
       log.debug("Contact telemetry queue full; dropping {}", event);
+    }
+  }
+
+  /** Runs on the sender thread: adds {@code internal} and emits. Never throws. */
+  private static void emitWithInternal(NeoTelemetryService service, NeoTelemetryIdentity identity,
+      String event, Map<String, Object> properties, String clientId) {
+    Map<String, Object> withInternal = new LinkedHashMap<>(properties);
+    try {
+      withInternal.put(PROP_INTERNAL, NeoInternalTenant.isInternal(clientId));
+      NeoTelemetryIdentity.runWith(identity, () -> service.emit(event, withInternal, clientId));
+    } catch (RuntimeException e) {
+      log.debug("Contact telemetry: emit failed for {}: {}", event, e.getMessage());
     }
   }
 

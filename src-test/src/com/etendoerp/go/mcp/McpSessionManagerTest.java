@@ -23,19 +23,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.util.concurrent.Callable;
 
 import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
@@ -44,6 +39,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -53,6 +49,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.system.Language;
 
+import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
 import com.smf.securewebservices.utils.SecureWebServicesUtils;
 
@@ -108,22 +105,6 @@ class McpSessionManagerTest {
     }
     if (obDalMock != null) {
       obDalMock.close();
-    }
-  }
-
-  @Nested
-  @DisplayName("Private constructor")
-  class PrivateConstructor {
-
-    @Test
-    @DisplayName("constructor is private and throws when invoked via reflection")
-    void constructorIsPrivate() throws Exception {
-      Constructor<McpSessionManager> ctor = McpSessionManager.class.getDeclaredConstructor();
-      ctor.setAccessible(true);
-      // Should not throw — it's a utility class private ctor
-      McpSessionManager instance = ctor.newInstance();
-      // Just verify it is instantiable (no exception); the private modifier is the guard
-      assertEquals(McpSessionManager.class, instance.getClass());
     }
   }
 
@@ -250,6 +231,55 @@ class McpSessionManagerTest {
   }
 
   @Nested
+  @DisplayName("Accept-Language override (ETP-6401)")
+  class AcceptLanguageOverride {
+
+    @Test
+    @DisplayName("applies the request language before the request code is captured")
+    void appliesTheLanguageBeforeCapture() throws Exception {
+      try (MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class)) {
+        lang.when(NeoLanguage::captureRequestCode).thenReturn("prev");
+
+        McpSessionManager.executeInContext(
+            USER_ID, ROLE_ID, CLIENT_ID, ORG_ID, WAREHOUSE_ID, "en_US", () -> "ok");
+
+        InOrder order = inOrder(NeoLanguage.class);
+        order.verify(lang, () -> NeoLanguage.applyToContext("en_US"));
+        order.verify(lang, NeoLanguage::captureRequestCode);
+        lang.verify(() -> NeoLanguage.restoreRequestCode("prev"));
+      }
+    }
+
+    @Test
+    @DisplayName("null or blank language keeps the user's default language")
+    void nullOrBlankLanguageIsNotApplied() throws Exception {
+      try (MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class)) {
+        McpSessionManager.executeInContext(
+            USER_ID, ROLE_ID, CLIENT_ID, ORG_ID, WAREHOUSE_ID, null, () -> "ok");
+        McpSessionManager.executeInContext(
+            USER_ID, ROLE_ID, CLIENT_ID, ORG_ID, WAREHOUSE_ID, " ", () -> "ok");
+
+        lang.verify(() -> NeoLanguage.applyToContext(any()), never());
+      }
+    }
+
+    @Test
+    @DisplayName("restores the previous request code when the callable throws")
+    void restoresOnFailure() {
+      try (MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class)) {
+        lang.when(NeoLanguage::captureRequestCode).thenReturn("prev");
+
+        assertThrows(IllegalStateException.class, () -> McpSessionManager.executeInContext(
+            USER_ID, ROLE_ID, CLIENT_ID, ORG_ID, WAREHOUSE_ID, "en_US", () -> {
+              throw new IllegalStateException("boom");
+            }));
+
+        lang.verify(() -> NeoLanguage.restoreRequestCode("prev"));
+      }
+    }
+  }
+
+  @Nested
   @DisplayName("Telemetry tenant binding (ETP-5594)")
   class TelemetryTenantBinding {
 
@@ -288,6 +318,32 @@ class McpSessionManagerTest {
           }));
 
       assertEquals("resolvedClient", McpUsageTelemetry.currentTenant().getClientId());
+    }
+
+    /**
+     * ETP-6228: the Mixpanel identity is captured here, while the call's context and DAL session
+     * are live, for the call's own client and user, on success and on failure.
+     */
+    @Test
+    @DisplayName("captures the Mixpanel identity of the call's client and user, also when it fails")
+    void capturesTheIdentityOfTheCall() throws Exception {
+      NeoTelemetryIdentity identity = new NeoTelemetryIdentity(USER_ID, CLIENT_ID, "OWNER", "demo");
+      try (MockedStatic<McpUsageLogger> logger = mockStatic(McpUsageLogger.class)) {
+        logger.when(() -> McpUsageLogger.captureIdentity(CLIENT_ID, USER_ID)).thenReturn(identity);
+
+        McpSessionManager.executeInContext(USER_ID, ROLE_ID, CLIENT_ID, ORG_ID, WAREHOUSE_ID,
+            () -> "ok");
+        assertSame(identity, McpUsageTelemetry.currentIdentity());
+
+        McpUsageTelemetry.clearCurrentTenant();
+        assertSame(NeoTelemetryIdentity.NONE, McpUsageTelemetry.currentIdentity());
+
+        assertThrows(IllegalStateException.class, () -> McpSessionManager.executeInContext(
+            USER_ID, ROLE_ID, CLIENT_ID, ORG_ID, WAREHOUSE_ID, () -> {
+              throw new IllegalStateException("boom");
+            }));
+        assertSame(identity, McpUsageTelemetry.currentIdentity());
+      }
     }
   }
 

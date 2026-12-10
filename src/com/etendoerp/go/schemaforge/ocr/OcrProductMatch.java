@@ -120,6 +120,28 @@ final class OcrProductMatch {
     return fromHistory;
   }
 
+  /** Catalog policy for the standalone OCR review. */
+  static OcrProductMatch classify(String description, List<Candidate> candidates) {
+    List<Candidate> usable = candidates.stream().filter(c -> c.id() != null)
+        .collect(Collectors.toList());
+    if (usable.isEmpty()) {
+      return new OcrProductMatch(State.NONE, null);
+    }
+    String wanted = normalizeProductName(description);
+    List<Candidate> exact = wanted.isEmpty() ? List.of() : usable.stream()
+        .filter(c -> normalizeProductName(c.name()).equals(wanted)).collect(Collectors.toList());
+    if (exact.size() == 1) {
+      return new OcrProductMatch(State.AUTO_MATCHED, exact.get(0));
+    }
+    if (exact.isEmpty()) {
+      Candidate bySimilarity = pickBy(usable, Candidate::similarity, LEGACY_MIN_SCORE, 0);
+      if (bySimilarity != null) {
+        return new OcrProductMatch(State.AUTO_MATCHED, bySimilarity);
+      }
+    }
+    return new OcrProductMatch(State.SUGGESTED, usable.get(0));
+  }
+
   /**
    * Classifies the candidates of one description.
    *
@@ -133,9 +155,9 @@ final class OcrProductMatch {
       List<HistoryProduct> history) {
     List<HistoryProduct> booked = history.stream().filter(h -> h.id() != null)
         .collect(Collectors.toList());
-    if (!booked.isEmpty()) {
+    if (booked.size() == 1) {
       HistoryProduct first = booked.get(0);
-      return new OcrProductMatch(booked.size() == 1 ? State.AUTO_MATCHED : State.SUGGESTED,
+      return new OcrProductMatch(State.AUTO_MATCHED,
           new Candidate(first.id(), first.name(), null), true);
     }
     List<Candidate> usable = candidates.stream().filter(c -> c.id() != null)
@@ -159,10 +181,8 @@ final class OcrProductMatch {
           .collect(Collectors.toList());
       return equal.size() == 1 ? new OcrProductMatch(State.AUTO_MATCHED, equal.get(0)) : suggestion;
     }
-    boolean hasTextSimilarity = usable.stream().anyMatch(c -> c.textSimilarity() != null);
-    Candidate bySimilarity = hasTextSimilarity
-        ? pickBy(usable, Candidate::textSimilarity, AUTO_MATCH_MIN_SIMILARITY, AUTO_MATCH_MIN_GAP)
-        : pickBy(usable, Candidate::similarity, LEGACY_MIN_SCORE, 0);
+    Candidate bySimilarity = pickBy(usable, Candidate::textSimilarity, AUTO_MATCH_MIN_SIMILARITY,
+        AUTO_MATCH_MIN_GAP);
     if (bySimilarity != null) {
       return new OcrProductMatch(State.AUTO_MATCHED, bySimilarity);
     }

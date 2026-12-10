@@ -115,6 +115,25 @@ class McpRecordUrlsTest {
   }
 
   @Nested
+  @DisplayName("buildWindowUrl")
+  class BuildWindowUrl {
+
+    @Test
+    @DisplayName("joins the configured app base and the spec name")
+    void buildsTheWindowUrl() throws Exception {
+      assertEquals(APP_BASE + "/" + SPEC,
+          withProperties(configured(), () -> McpRecordUrls.buildWindowUrl(SPEC)));
+    }
+
+    @Test
+    @DisplayName("returns null without an app base or with a blank spec")
+    void noBaseOrBlankMeansNoUrl() throws Exception {
+      assertNull(withProperties(unconfigured(), () -> McpRecordUrls.buildWindowUrl(SPEC)));
+      assertNull(withProperties(configured(), () -> McpRecordUrls.buildWindowUrl(" ")));
+    }
+  }
+
+  @Nested
   @DisplayName("buildRecordUrl")
   class BuildRecordUrl {
 
@@ -197,6 +216,8 @@ class McpRecordUrlsTest {
 
       assertEquals(APP_BASE + "/" + SPEC + "/" + RECORD_ID,
           flat.getString(McpRecordUrls.KEY_URL));
+      assertTrue(flat.getString(McpRecordUrls.KEY_URL_NOTE).contains("portalLink"),
+          "the link says it is not for a customer and names the portal link instead");
     }
 
     @Test

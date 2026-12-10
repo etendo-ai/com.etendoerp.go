@@ -84,23 +84,31 @@ final class RemittanceHeaderSelectors {
 
   /**
    * The accounts a remittance can be made on ({@link RemittanceHeaderHandler#eligibilityRefusal})
-   * that the user can read: active Bank accounts with an active link to a remittance payment
-   * method, WITH OR WITHOUT a valid IBAN — the remittance header lets the user give the account
-   * one. The link condition is {@link RemittanceSepaProvisioning#activeRemittanceLinkExists}, the
-   * one {@link RemittanceSepaProvisioning#hasRemittanceMethodLink} runs, so the selector and the
-   * write check cannot disagree. Every item carries {@code ibanValid}
-   * ({@link RemittanceHeaderHandler#hasValidIban}) and the stored {@code iban} (or {@code null}), so
-   * the SPA can mark the accounts that still need one. A client has a handful of bank accounts:
-   * every candidate is read, and the page is cut from that one list, so {@code totalCount} and
-   * {@code hasMore} describe the same set as the items.
+   * that the user can read: active Bank accounts in euros (ETP-6247: SEPA remittances are EUR
+   * only, {@code a.currency.id = :eur}, the HQL form of
+   * {@link RemittanceSepaProvisioning#isEurAccount}) with an active link to a remittance payment
+   * method, plus (CP-16 of ETP-6148) the never-linked Bank accounts, created before the flag or
+   * with it off, that have no remittance-method link at all; the first header write that names
+   * one provisions it ({@link RemittanceHeaderWrites}). An account whose links were deactivated
+   * when it left Bank is not offered. A pure read: nothing is written here. WITH OR WITHOUT a
+   * valid IBAN: the remittance header lets the user give the account one. The link conditions are
+   * {@link RemittanceSepaProvisioning#activeRemittanceLinkExists} and
+   * {@link RemittanceLazyProvisioning#anyRemittanceLinkExists}, the ones the write checks run, so
+   * the selector and the write cannot disagree. Every item carries {@code ibanValid}
+   * ({@link RemittanceHeaderHandler#hasValidIban}) and the stored {@code iban} (or {@code null}),
+   * so the SPA can mark the accounts that still need one. A client has a handful of bank
+   * accounts: every candidate is read, and the page is cut from that one list, so
+   * {@code totalCount} and {@code hasMore} describe the same set as the items.
    */
   private static NeoResponse accountSelector(RemittanceHeaderHandler handler)
       throws JSONException {
     SelectorPage page = SelectorPage.fromRequest(handler.currentRequest());
     String hql = "select a from " + FIN_FinancialAccount.ENTITY_NAME + " as a"
         + " where a.client.id = :client and a.active = true and a.type = :bank"
+        + " and a.currency.id = :eur"
         + " and a.organization.id in (:orgs)"
-        + " and " + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
+        + " and (" + RemittanceSepaProvisioning.activeRemittanceLinkExists("a")
+        + " or not " + RemittanceLazyProvisioning.anyRemittanceLinkExists("a") + ")"
         + (page.search != null ? " and lower(a.name) like :search" : "")
         + " order by a.name, a.id";
     org.hibernate.query.Query<FIN_FinancialAccount> rows = OBDal.getInstance().getSession()
@@ -111,6 +119,7 @@ final class RemittanceHeaderSelectors {
       rows.setParameter(Q_SEARCH, page.likePattern());
     }
     rows.setParameter("bank", RemittanceHeaderHandler.TYPE_BANK);
+    rows.setParameter("eur", RemittanceFileReadiness.EUR_ID);
     rows.setParameter(RemittanceSepaProvisioning.PARAM_MARKER,
         RemittanceSepaProvisioning.PARAM_SCHEME);
     List<FIN_FinancialAccount> accounts = rows.list();
@@ -129,7 +138,12 @@ final class RemittanceHeaderSelectors {
 
   /**
    * The provisioned remittance types linked to the account the form already holds (parameter
-   * {@value RemittanceHeaderHandler#PARAM_ACCOUNT}). No account, no types. Read from the hook
+   * {@value RemittanceHeaderHandler#PARAM_ACCOUNT}). No account, no types; an account not in euros
+   * (ETP-6247, {@link RemittanceHeaderHandler#isEurAccount}), no types. For a never-linked Bank
+   * account (CP-16 of ETP-6148) the client's provisioned types, without the link condition: the
+   * ones the header write links the account to. A client never provisioned has none, so nothing is
+   * offered; the write that names the account then runs the client setup (see
+   * {@link RemittanceHeaderWrites}). A pure read. Read from the hook
    * context's query parameters first, then from the HTTP request: the MCP's
    * {@code etendo_selectors} has no HTTP request of its own and hands its {@code recordContext}
    * over as query parameters only, so reading the request alone answered no types there (ETP-5850).
@@ -145,13 +159,21 @@ final class RemittanceHeaderSelectors {
     if (accountId == null) {
       return page.response(new JSONArray(), 0L);
     }
+    FIN_FinancialAccount account = handler.loadAccount(accountId);
+    if (account != null && !handler.isEurAccount(account)) {
+      // ETP-6247: SEPA remittances are EUR only; an account in another currency has no types.
+      return page.response(new JSONArray(), 0L);
+    }
+    // CP-16 of ETP-6148: a never-linked Bank account has no link yet; it is offered the client's
+    // provisioned types, the ones the header write will link it to. A pure read.
+    boolean neverLinked = handler.isNeverLinkedBankAccount(account);
     String where = " from " + RemittanceType.ENTITY_NAME + " as t"
         + " where t.client.id = :client and t.active = true"
         + " and exists (select 1 from " + RemittanceTypeParameter.ENTITY_NAME + " as p"
         + "   where p.remittanceType.id = t.id and p.name = :marker)"
-        + " and exists (select 1 from " + FinAccPaymentMethod.ENTITY_NAME + " as l"
-        + "   where l.account.id = :account and l.paymentMethod.id = t.paymentMethod.id"
-        + "   and l.active = true)"
+        + (neverLinked ? "" : " and exists (select 1 from " + FinAccPaymentMethod.ENTITY_NAME
+            + " as l where l.account.id = :account and l.paymentMethod.id = t.paymentMethod.id"
+            + " and l.active = true)")
         + (page.search != null ? " and lower(t.name) like :search" : "");
     org.hibernate.query.Query<Long> count = OBDal.getInstance().getSession()
         .createQuery("select count(t.id)" + where, Long.class);
@@ -161,7 +183,9 @@ final class RemittanceHeaderSelectors {
       query.setParameter(Q_CLIENT, handler.currentClientId());
       query.setParameter(RemittanceSepaProvisioning.PARAM_MARKER,
           RemittanceSepaProvisioning.PARAM_SCHEME);
-      query.setParameter("account", accountId);
+      if (!neverLinked) {
+        query.setParameter("account", accountId);
+      }
       if (page.search != null) {
         query.setParameter(Q_SEARCH, page.likePattern());
       }
@@ -169,10 +193,30 @@ final class RemittanceHeaderSelectors {
     List<RemittanceType> types = rows.setFirstResult(page.offset).setMaxResults(page.limit).list();
     JSONArray items = new JSONArray();
     for (RemittanceType type : types) {
-      items.put(item(type.getId(), type.getIdentifier()));
+      JSONObject item = item(type.getId(), type.getIdentifier());
+      // ETP-6247: lets the SPA show the scheme option of a collection before the
+      // first save. A collection is a type whose payment method allows pay-in, as REM decides.
+      boolean collection = type.getPaymentMethod() != null
+          && Boolean.TRUE.equals(type.getPaymentMethod().isPayinAllow());
+      item.put("direction", collection ? DIRECTION_COLLECTION : DIRECTION_PAYMENT);
+      items.put(item);
     }
-    return page.response(items, count.uniqueResult());
+    NeoResponse response = page.response(items, count.uniqueResult());
+    // ETP-6516: the user chooses the type. Tells the SPA's dependent selector to auto-select an
+    // option only when the account offers exactly one (generic, opt-in by this response key).
+    response.getBody().put(AUTO_SELECT_KEY, AUTO_SELECT_SINGLE);
+    return response;
   }
+
+  /** Response key read by the SPA's dependent selector (EntityForm {@code DependentSelect}). */
+  static final String AUTO_SELECT_KEY = "autoSelect";
+  /** Auto-select an option only when the selector offers exactly one. */
+  static final String AUTO_SELECT_SINGLE = "single";
+
+  /** {@code direction} of a type whose payment method allows pay-in. */
+  static final String DIRECTION_COLLECTION = "collection";
+  /** {@code direction} of any other type. */
+  static final String DIRECTION_PAYMENT = "payment";
 
   private static JSONObject item(String id, String label) throws JSONException {
     JSONObject item = new JSONObject();

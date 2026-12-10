@@ -16,6 +16,7 @@
  */
 package com.etendoerp.go.common;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.never;
@@ -33,18 +34,45 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 /**
  * Unit tests for {@link CorsUtils}.
+ *
+ * @covers com.etendoerp.go.common.CorsUtils
  */
 @ExtendWith(MockitoExtension.class)
 class CorsUtilsTest {
 
   @Mock private HttpServletRequest request;
   @Mock private HttpServletResponse response;
+
+  @Nested
+  @DisplayName("withCorrelationHeaders")
+  class CorrelationHeaders {
+
+    @Test
+    void nullOrEmptyBecomeTheCorrelationHeadersOnly() {
+      assertEquals("X-Etendo-Feature, X-Request-Id", CorsUtils.withCorrelationHeaders(null));
+      assertEquals("X-Etendo-Feature, X-Request-Id", CorsUtils.withCorrelationHeaders(""));
+    }
+
+    @Test
+    void headersAlreadyPresentInAnyCaseAreNotDuplicated() {
+      assertEquals("content-type, x-etendo-feature, X-REQUEST-ID",
+          CorsUtils.withCorrelationHeaders("content-type, x-etendo-feature, X-REQUEST-ID"));
+    }
+
+    @Test
+    void onlyTheMissingOneIsAppendedAndTheResultIsStable() {
+      String once = CorsUtils.withCorrelationHeaders("Authorization, X-Request-Id");
+      assertEquals("Authorization, X-Request-Id, X-Etendo-Feature", once);
+      assertEquals(once, CorsUtils.withCorrelationHeaders(once));
+    }
+  }
 
   @Nested
   @DisplayName("apply")
@@ -77,39 +105,26 @@ class CorsUtilsTest {
 
       verify(response).setHeader("Access-Control-Allow-Origin", "http://localhost:3000");
       verify(response).setHeader("Access-Control-Allow-Methods", "GET,POST");
-      verify(response).setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+      verify(response).setHeader("Access-Control-Allow-Headers",
+          "Content-Type,Authorization, X-Etendo-Feature, X-Request-Id");
       verify(response).setHeader("Access-Control-Max-Age", "86400");
       verify(response).setHeader("Vary", "Origin");
     }
 
-    @Test
-    void sameOriginAsRequestUrlSetsCorsHeaders() {
-      when(request.getHeader("Origin")).thenReturn("http://myserver:8080");
-      when(request.getRequestURL()).thenReturn(new StringBuffer("http://myserver:8080/etendo/api"));
+    /** The request's own origin and the local dev server (vite, port 3100) are echoed back. */
+    @ParameterizedTest(name = "{0} from {1}")
+    @CsvSource({
+        "http://myserver:8080, http://myserver:8080/etendo/api",
+        "http://localhost:3100, http://server:8080/api",
+        "http://127.0.0.1:3100, http://server:8080/api",
+    })
+    void allowedOriginIsEchoedBack(String origin, String requestUrl) {
+      when(request.getHeader("Origin")).thenReturn(origin);
+      when(request.getRequestURL()).thenReturn(new StringBuffer(requestUrl));
 
       CorsUtils.apply(request, response, "GET", "Content-Type", null, false);
 
-      verify(response).setHeader("Access-Control-Allow-Origin", "http://myserver:8080");
-    }
-
-    @Test
-    void viteDevServerOriginIsAllowedByDefault() {
-      when(request.getHeader("Origin")).thenReturn("http://localhost:3100");
-      when(request.getRequestURL()).thenReturn(new StringBuffer("http://server:8080/api"));
-
-      CorsUtils.apply(request, response, "GET", "Content-Type", null, false);
-
-      verify(response).setHeader("Access-Control-Allow-Origin", "http://localhost:3100");
-    }
-
-    @Test
-    void viteDevServerLoopbackOriginIsAllowedByDefault() {
-      when(request.getHeader("Origin")).thenReturn("http://127.0.0.1:3100");
-      when(request.getRequestURL()).thenReturn(new StringBuffer("http://server:8080/api"));
-
-      CorsUtils.apply(request, response, "GET", "Content-Type", null, false);
-
-      verify(response).setHeader("Access-Control-Allow-Origin", "http://127.0.0.1:3100");
+      verify(response).setHeader("Access-Control-Allow-Origin", origin);
     }
 
     @Test

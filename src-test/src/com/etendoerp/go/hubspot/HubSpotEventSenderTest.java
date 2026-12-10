@@ -28,7 +28,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
@@ -123,6 +125,25 @@ class HubSpotEventSenderTest {
     assertEquals("self_serve", properties.getString("etendo_camino_entrada"));
     assertEquals("Ana", properties.getString("firstname"));
     assertEquals("García López", properties.getString("lastname"));
+    // ETP-6363: marketing joins the contact to the product's account, and tells an app sign-up
+    // from the website's self-serve.
+    assertEquals(ACCOUNT, properties.getString("etendo_account_id"));
+    assertEquals("trial_app", properties.getString("canal_entrada"));
+  }
+
+  @Test
+  void aWebsiteSelfServeAccountKeepsTheEntryChannelMarketingGaveIt() throws Exception {
+    PendingEvent event = new PendingEvent("row-7", ACCOUNT, HubSpotOutboxStore.DEMO_READY, CLIENT,
+        "{\"companyName\":\"Empresa SL\",\"country\":\"España\",\"countryCode\":\"ES\"}", 0,
+        null, "ana@empresa.es", "Ana García López", null, null, null, null, "web");
+
+    sender.send(event, NOW);
+
+    JSONObject contact = call("POST", "/batch/upsert").body().getJSONArray("inputs")
+        .getJSONObject(0).getJSONObject("properties");
+    assertEquals("self_serve", contact.getString("etendo_camino_entrada"));
+    assertEquals(ACCOUNT, contact.getString("etendo_account_id"));
+    assertFalse(contact.has("canal_entrada"), "the website's sign-ups get marketing's channel");
   }
 
   @Test
@@ -162,6 +183,45 @@ class HubSpotEventSenderTest {
     assertEquals("distribución_logística", call("POST", "/batch/upsert").body()
         .getJSONArray("inputs").getJSONObject(0).getJSONObject("properties")
         .getString("sector"));
+  }
+
+  @Test
+  void theCountryChosenAtSignUpReachesTheContactInSpanishWithItsCode() throws Exception {
+    sender.send(signedUpIn(HubSpotOutboxStore.ACCOUNT_CREATED, null, "AR"), NOW);
+
+    JSONObject contact = call("POST", "/batch/upsert").body().getJSONArray("inputs")
+        .getJSONObject(0).getJSONObject("properties");
+    assertEquals("Argentina", contact.getString("country"));
+    assertEquals("AR", contact.getString("hs_country_region_code"));
+  }
+
+  @Test
+  void aSignUpCountryThatNamesNoCountryIsLeftOut() throws Exception {
+    sender.send(signedUpIn(HubSpotOutboxStore.ACCOUNT_CREATED, null, "ZZ"), NOW);
+
+    JSONObject contact = call("POST", "/batch/upsert").body().getJSONArray("inputs")
+        .getJSONObject(0).getJSONObject("properties");
+    assertFalse(contact.has("country"));
+    assertFalse(contact.has("hs_country_region_code"));
+  }
+
+  @Test
+  void theSignUpCountryWinsOverTheOrganizationsForContactAndCompany() throws Exception {
+    // ETP-6363: the onboarding fixes the organization to Spain; marketing wants the visitor's.
+    sender.send(signedUpIn(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain", "ES"), "MX"), NOW);
+
+    JSONObject contact = call("POST", "/batch/upsert").body().getJSONArray("inputs")
+        .getJSONObject(0).getJSONObject("properties");
+    assertEquals("México", contact.getString("country"));
+    assertEquals("MX", contact.getString("hs_country_region_code"));
+    assertEquals("México", call("POST", "/crm/v3/objects/companies").properties()
+        .getString("country"));
+  }
+
+  private static PendingEvent signedUpIn(String type, String payload, String countryCode) {
+    return new PendingEvent("row-5", ACCOUNT, type, CLIENT, payload, 0, null, "ana@empresa.es",
+        "Ana García López", null, null, null, countryCode);
   }
 
   @Test
@@ -213,10 +273,14 @@ class HubSpotEventSenderTest {
     assertEquals("2026-10-29", contact.getString("etendo_fin_prueba"));
     assertEquals("Spain", contact.getString("country"));
     assertFalse(contact.has("lifecyclestage"), "HubSpot derives it from the deal");
+    // ETP-6363: the sign-up form had no company; the onboarding's reaches the contact here.
+    assertEquals("Empresa SL", contact.getString("company"));
 
     JSONObject company = call("POST", "/crm/v3/objects/companies").properties();
     assertEquals("Empresa SL", company.getString("name"));
     assertEquals("Spain", company.getString("country"));
+    // ETP-6363: recorded, so the next sign-up of the same company finds it.
+    assertEquals("empresa.es", company.getString("domain"));
 
     Call deal = call("POST", "/crm/v3/objects/deals");
     assertEquals("Empresa SL — Self-serve", deal.properties().getString("dealname"));
@@ -275,6 +339,47 @@ class HubSpotEventSenderTest {
         && c.path().equals("/crm/v3/objects/deals")));
   }
 
+  // ETP-6363: HubSpot's search finds a new deal only seconds later; DEMO_READY, often sent in the
+  // same run as ACCOUNT_CREATED, created a second deal and HubSpot refused it (400, id taken).
+  @Test
+  void aReadyDemoRightAfterTheAccountsEventUsesItsDealInsteadOfCreatingAnother() throws Exception {
+    when(store.findAccountDealId(ACCOUNT)).thenReturn("deal-1");
+    answers = call -> call.method().equals("GET")
+            && call.path().startsWith("/crm/v3/objects/deals/deal-1")
+        ? new Response(200, "{\"id\":\"deal-1\",\"properties\":{\"pipeline\":\"pipe\"}}")
+        : call.path().endsWith("/deals/deal-1/associations/companies")
+            ? new Response(200, "{\"results\":[]}") : ok(call);
+
+    Outcome outcome = sender.send(event(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain", "ES")), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertEquals("deal-1", outcome.hubSpotObjectId());
+    assertTrue(calls.stream().noneMatch(c -> c.path().endsWith("/deals/search")),
+        "read by id, not searched");
+    assertTrue(calls.stream().noneMatch(c -> c.method().equals("POST")
+        && c.path().equals("/crm/v3/objects/deals")), "no second deal");
+    assertEquals("Empresa SL — Self-serve",
+        call("PATCH", "/deals/deal-1").properties().getString("dealname"));
+    call("PUT", "/deals/deal-1/associations/default/companies/company-1");
+  }
+
+  @Test
+  void aRecordedDealDeletedInHubSpotIsSearchedForAndABusyReadRetried() {
+    when(store.findAccountDealId(ACCOUNT)).thenReturn("deal-gone");
+    answers = call -> call.path().startsWith("/crm/v3/objects/deals/deal-gone")
+        ? new Response(404, "{}") : ok(call);
+    sender.send(event(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain")), NOW);
+    call("POST", "/deals/search");
+
+    calls.clear();
+    answers = call -> call.path().startsWith("/crm/v3/objects/deals/deal-gone")
+        ? new Response(503, "") : ok(call);
+    assertEquals(Outcome.Kind.RETRY, sender.send(event(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain")), NOW).kind());
+  }
+
   @Test
   void aRetriedReadyDemoDoesNotCreateASecondCompany() {
     answers = call -> call.path().endsWith("/deals/search")
@@ -288,6 +393,65 @@ class HubSpotEventSenderTest {
 
     assertTrue(calls.stream().noneMatch(c -> c.path().endsWith("/companies")
         && c.method().equals("POST")));
+  }
+
+  // --- ETP-6363: the company is looked up by the address's domain before one is created ---
+
+  @Test
+  void aCompanyHubSpotHasForTheDomainIsReusedInsteadOfCreatingAnother() throws Exception {
+    answers = call -> call.path().endsWith("/companies/search")
+        ? new Response(200, "{\"results\":[{\"id\":\"company-7\"}]}") : ok(call);
+
+    sender.send(event(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain")), NOW);
+
+    JSONObject filter = call("POST", "/companies/search").body().getJSONArray("filterGroups")
+        .getJSONObject(0).getJSONArray("filters").getJSONObject(0);
+    assertEquals("domain", filter.getString("propertyName"));
+    assertEquals("empresa.es", filter.getString("value"));
+    assertTrue(calls.stream().noneMatch(c -> c.method().equals("POST")
+        && c.path().equals("/crm/v3/objects/companies")), "no second company");
+    call("PUT", "/crm/v4/objects/companies/company-7/associations/default/contacts/contact-1");
+    assertTrue(call("POST", "/crm/v3/objects/deals").body().getJSONArray("associations")
+        .toString().contains("company-7"));
+  }
+
+  @Test
+  void aPersonalAddressGetsACompanyOfItsOwnWithoutLookingItUp() throws Exception {
+    PendingEvent event = new PendingEvent("row-8", ACCOUNT, HubSpotOutboxStore.DEMO_READY, CLIENT,
+        HubSpotOutbox.demoPayload("Taller Ana", "Spain"), 0, null, "ana@Gmail.com",
+        "Ana García López", null);
+
+    sender.send(event, NOW);
+
+    assertTrue(calls.stream().noneMatch(c -> c.path().endsWith("/companies/search")));
+    JSONObject company = call("POST", "/crm/v3/objects/companies").properties();
+    assertEquals("Taller Ana", company.getString("name"));
+    assertFalse(company.has("domain"), "gmail.com names no company");
+  }
+
+  @Test
+  void aBusyLookupIsRetriedAndARefusedOneCreatesTheCompanyAllTheSame() {
+    answers = call -> call.path().endsWith("/companies/search")
+        ? new Response(503, "") : ok(call);
+    assertEquals(Outcome.Kind.RETRY, sender.send(event(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain")), NOW).kind());
+
+    calls.clear();
+    answers = call -> call.path().endsWith("/companies/search")
+        ? new Response(403, "{\"category\":\"MISSING_SCOPES\"}") : ok(call);
+    assertEquals(Outcome.Kind.SENT, sender.send(event(HubSpotOutboxStore.DEMO_READY,
+        HubSpotOutbox.demoPayload("Empresa SL", "Spain")), NOW).kind());
+    call("POST", "/crm/v3/objects/companies");
+  }
+
+  @Test
+  void onlyACompanyAddressHasACompanyDomain() {
+    assertEquals("empresa.es", HubSpotCompanies.companyDomain(" Ana@Empresa.ES "));
+    assertNull(HubSpotCompanies.companyDomain("ana@hotmail.com.ar"));
+    assertNull(HubSpotCompanies.companyDomain("ana@localhost"));
+    assertNull(HubSpotCompanies.companyDomain("no-address"));
+    assertNull(HubSpotCompanies.companyDomain(null));
   }
 
   @Test
@@ -914,6 +1078,8 @@ class HubSpotEventSenderTest {
     JSONObject contact = call("POST", "/batch/upsert").body().getJSONArray("inputs")
         .getJSONObject(0).getJSONObject("properties");
     assertFalse(contact.has("etendo_camino_entrada"), "a booked demo's way in is marketing's");
+    assertFalse(contact.has("canal_entrada"), "and so is its entry channel");
+    assertEquals(ACCOUNT, contact.getString("etendo_account_id"));
     assertEquals("España", contact.getString("country"));
   }
 
@@ -980,5 +1146,266 @@ class HubSpotEventSenderTest {
     assertEquals(DEMO_PIPELINE, created.getString("pipeline"));
     assertEquals(HubSpotConfiguration.DEFAULT_DEMO_CARD_STAGE, created.getString("dealstage"));
     assertFalse(created.has("etendo_camino_entrada_deal"));
+  }
+
+  // ETP-6363 — the sign-up through marketing's sign-up form (Forms API), with its attribution.
+
+  private static final HubSpotSignupForm FORM = new HubSpotSignupForm("https://forms.test",
+      "123", "form-1");
+  private static final String HUTK = "0123456789abcdef0123456789abcdef";
+  private static final String FORM_PATH = "/submissions/v3/integration/secure/submit/123/form-1";
+
+  private record FormCall(String baseUrl, String path, JSONObject body) {
+  }
+
+  private final List<FormCall> formCalls = new ArrayList<>();
+  private Response formAnswer = new Response(200, "{\"inlineMessage\":\"Thanks\"}");
+  /** Answers given before {@link #formAnswer}, one per submission. */
+  private final Deque<Response> formAnswers = new ArrayDeque<>();
+
+  private final HubSpotClient formClient = new HubSpotClient() {
+    @Override
+    public Response send(String method, String path, JSONObject body) {
+      Call call = new Call(method, path, body);
+      calls.add(call);
+      return answers.apply(call);
+    }
+
+    @Override
+    public Response send(String baseUrl, String method, String path, JSONObject body) {
+      // A copy: the sender may change the body after sending it.
+      formCalls.add(new FormCall(baseUrl, path, copyOf(body)));
+      return formAnswers.isEmpty() ? formAnswer : formAnswers.poll();
+    }
+  };
+
+  private final HubSpotEventSender formSender = new HubSpotEventSender(formClient, CONFIG, store,
+      trials, FORM);
+
+  private static JSONObject copyOf(JSONObject body) {
+    try {
+      return new JSONObject(body.toString());
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static PendingEvent signUp(String type, String payload, int attempts) {
+    return new PendingEvent("row-6", ACCOUNT, type, CLIENT, payload, attempts, null,
+        "ana@empresa.es", "Ana García López", null, "+34 600123456", "servicios", "AR");
+  }
+
+  private static JSONObject fieldsByName(JSONObject body) throws Exception {
+    JSONObject byName = new JSONObject();
+    for (int i = 0; i < body.getJSONArray("fields").length(); i++) {
+      JSONObject field = body.getJSONArray("fields").getJSONObject(i);
+      assertEquals("0-1", field.getString("objectTypeId"));
+      byName.put(field.getString("name"), field.getString("value"));
+    }
+    return byName;
+  }
+
+  @Test
+  void aSignUpReachesTheFormWithWhatIsKnownAtSignUpAndItsAttribution() throws Exception {
+    Outcome outcome = formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, new JSONObject()
+        .put("hutk", HUTK).put("pageUri", "https://app.etendo.ai/?utm_source=google")
+        .put("pageName", "Etendo").toString(), 0), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertTrue(calls.isEmpty(), "the form creates the contact, not the CRM API");
+    FormCall submitted = formCalls.get(0);
+    assertEquals("https://forms.test", submitted.baseUrl());
+    assertEquals(FORM_PATH, submitted.path());
+    JSONObject fields = fieldsByName(submitted.body());
+    assertEquals("ana@empresa.es", fields.getString("email"));
+    assertEquals("Ana", fields.getString("firstname"));
+    assertEquals("García López", fields.getString("lastname"));
+    assertEquals("Argentina", fields.getString("country"));
+    assertEquals("self_serve", fields.getString("etendo_camino_entrada"));
+    assertEquals(ACCOUNT, fields.getString("etendo_account_id"));
+    // Not fields of the form: the account's event writes them right after.
+    assertFalse(fields.has("canal_entrada"));
+    assertFalse(fields.has("phone"));
+    assertFalse(fields.has("sector"));
+    assertFalse(fields.has("hs_country_region_code"));
+    JSONObject context = submitted.body().getJSONObject("context");
+    assertEquals(HUTK, context.getString("hutk"));
+    assertEquals("https://app.etendo.ai/?utm_source=google", context.getString("pageUri"));
+    assertEquals("Etendo", context.getString("pageName"));
+  }
+
+  @Test
+  void aVisitorWhoRefusedTheCookiesSignsUpWithoutAttribution() throws Exception {
+    formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM,
+        "{\"pageUri\":\"https://app.etendo.ai/\"}", 0), NOW);
+    formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, null, 0), NOW);
+
+    assertFalse(formCalls.get(0).body().getJSONObject("context").has("hutk"));
+    assertFalse(formCalls.get(1).body().has("context"));
+  }
+
+  @Test
+  void withoutAFormTheSignUpFormEventIsSkipped() {
+    Outcome outcome = sender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, null, 0), NOW);
+
+    assertEquals(Outcome.Kind.SKIPPED, outcome.kind());
+    assertTrue(calls.isEmpty());
+  }
+
+  @Test
+  void aRefusedFormIsFinalButAnOutageIsRetried() {
+    formAnswer = new Response(400, "{\"errors\":[{\"errorType\":\"FIELD_NOT_IN_FORM\"}]}");
+    assertEquals(Outcome.Kind.FAILED,
+        formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, null, 0), NOW).kind());
+
+    formAnswer = new Response(503, "");
+    assertEquals(Outcome.Kind.RETRY,
+        formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, null, 0), NOW).kind());
+  }
+
+  // ETP-6363 — the consent of the sign-up (marketing's request): the notice and the
+  // promotional-mail checkbox, with the texts the visitor was shown.
+
+  private static final long MARKETING_SUBSCRIPTION = 123456789L;
+  private static final String NOTICE = "Al crear tu cuenta, aceptas los Términos y Condiciones y "
+      + "confirmas que has leído la Política de Privacidad.";
+  private static final String CHECKBOX = "Acepto recibir comunicaciones comerciales y material "
+      + "promocional de Etendo por correo electrónico.";
+
+  private HubSpotEventSender consentSender(Long subscription) {
+    return new HubSpotEventSender(formClient, CONFIG, store, trials,
+        new HubSpotSignupForm("https://forms.test", "123", "form-1", subscription));
+  }
+
+  private static String consented(Boolean marketing) throws Exception {
+    JSONObject context = new JSONObject().put("hutk", HUTK).put("consentText", NOTICE)
+        .put("communicationsText", CHECKBOX);
+    return (marketing == null ? context : context.put("marketingConsent", marketing.booleanValue()))
+        .toString();
+  }
+
+  @Test
+  void theSignUpCarriesTheConsentAndTheCheckboxAsTheVisitorLeftIt() throws Exception {
+    HubSpotEventSender consenting = consentSender(MARKETING_SUBSCRIPTION);
+    consenting.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, consented(true), 0), NOW);
+    consenting.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, consented(false), 0), NOW);
+
+    JSONObject consent = formCalls.get(0).body().getJSONObject("legalConsentOptions")
+        .getJSONObject("consent");
+    assertTrue(consent.getBoolean("consentToProcess"));
+    assertEquals(NOTICE, consent.getString("text"));
+    JSONObject communication = consent.getJSONArray("communications").getJSONObject(0);
+    assertTrue(communication.getBoolean("value"));
+    assertEquals(MARKETING_SUBSCRIPTION, communication.getLong("subscriptionTypeId"));
+    assertEquals(CHECKBOX, communication.getString("text"));
+    // Unticked is sent too, never left out.
+    assertFalse(formCalls.get(1).body().getJSONObject("legalConsentOptions")
+        .getJSONObject("consent").getJSONArray("communications").getJSONObject(0)
+        .getBoolean("value"));
+    // The texts are not part of the page context.
+    assertFalse(formCalls.get(0).body().getJSONObject("context").has("consentText"));
+  }
+
+  @Test
+  void withoutTheSubscriptionTypeOnlyTheConsentToProcessIsSent() throws Exception {
+    consentSender(null).send(signUp(HubSpotOutboxStore.SIGNUP_FORM, consented(true), 0), NOW);
+
+    JSONObject consent = formCalls.get(0).body().getJSONObject("legalConsentOptions")
+        .getJSONObject("consent");
+    assertEquals(NOTICE, consent.getString("text"));
+    assertFalse(consent.has("communications"));
+  }
+
+  @Test
+  void aSignUpThatKeptNoNoticeClaimsNoConsent() throws Exception {
+    consentSender(MARKETING_SUBSCRIPTION).send(signUp(HubSpotOutboxStore.SIGNUP_FORM,
+        new JSONObject().put("hutk", HUTK).put("communicationsText", CHECKBOX).toString(), 0), NOW);
+
+    assertFalse(formCalls.get(0).body().has("legalConsentOptions"));
+  }
+
+  @Test
+  void aRefusedConsentDoesNotCostTheContactItsSource() throws Exception {
+    formAnswers.add(new Response(400, "{\"errors\":[{\"errorType\":\"INVALID_SUBSCRIPTION\"}]}"));
+
+    Outcome outcome = consentSender(MARKETING_SUBSCRIPTION)
+        .send(signUp(HubSpotOutboxStore.SIGNUP_FORM, consented(true), 0), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertEquals(2, formCalls.size());
+    assertTrue(formCalls.get(0).body().has("legalConsentOptions"));
+    assertFalse(formCalls.get(1).body().has("legalConsentOptions"));
+    assertEquals(HUTK, formCalls.get(1).body().getJSONObject("context").getString("hutk"));
+  }
+
+  @Test
+  void aBusyHubSpotRetriesTheSignUpWithItsConsent() throws Exception {
+    formAnswer = new Response(503, "");
+
+    Outcome outcome = consentSender(MARKETING_SUBSCRIPTION)
+        .send(signUp(HubSpotOutboxStore.SIGNUP_FORM, consented(true), 0), NOW);
+
+    assertEquals(Outcome.Kind.RETRY, outcome.kind());
+    assertEquals(1, formCalls.size(), "a retry keeps the consent for the next attempt");
+  }
+
+  @Test
+  void aSubscriptionTypeIsANumber() {
+    assertEquals(Long.valueOf(MARKETING_SUBSCRIPTION),
+        HubSpotSignupForm.subscriptionTypeIdOf("123456789"));
+    assertNull(HubSpotSignupForm.subscriptionTypeIdOf(null));
+    assertNull(HubSpotSignupForm.subscriptionTypeIdOf("Marketing Information"));
+  }
+
+  @Test
+  void theAccountWaitsForTheContactTheFormCreates() {
+    when(store.findStatus(ACCOUNT, HubSpotOutboxStore.SIGNUP_FORM))
+        .thenReturn(HubSpotOutboxStore.STATUS_SENT);
+    answers = call -> call.method().equals("GET") ? new Response(404, "") : ok(call);
+
+    Outcome outcome = formSender.send(signUp(HubSpotOutboxStore.ACCOUNT_CREATED, null, 0), NOW);
+
+    assertEquals(Outcome.Kind.RETRY, outcome.kind());
+    assertTrue(calls.stream().noneMatch(c -> c.path().endsWith("/batch/upsert")),
+        "a contact upserted now would have no source");
+  }
+
+  @Test
+  void theAccountCompletesTheFormsContactOnceHubSpotHasIt() throws Exception {
+    when(store.findStatus(ACCOUNT, HubSpotOutboxStore.SIGNUP_FORM))
+        .thenReturn(HubSpotOutboxStore.STATUS_SENT);
+
+    Outcome outcome = formSender.send(signUp(HubSpotOutboxStore.ACCOUNT_CREATED, null, 0), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertEquals("/crm/v3/objects/contacts/ana%40empresa.es?idProperty=email",
+        calls.get(0).path());
+    JSONObject contact = call("POST", "/batch/upsert").body().getJSONArray("inputs")
+        .getJSONObject(0).getJSONObject("properties");
+    assertEquals("servicios", contact.getString("sector"));
+    assertEquals("AR", contact.getString("hs_country_region_code"));
+  }
+
+  @Test
+  void theAccountStopsWaitingForAContactHubSpotNeverCreates() {
+    when(store.findStatus(ACCOUNT, HubSpotOutboxStore.SIGNUP_FORM))
+        .thenReturn(HubSpotOutboxStore.STATUS_SENT);
+
+    Outcome outcome = formSender.send(signUp(HubSpotOutboxStore.ACCOUNT_CREATED, null,
+        HubSpotEventSender.FORM_CONTACT_WAIT_ATTEMPTS), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertTrue(calls.stream().noneMatch(c -> c.method().equals("GET")));
+  }
+
+  @Test
+  void anAccountWhoseFormWasRefusedCreatesTheContactAtOnce() {
+    when(store.findStatus(ACCOUNT, HubSpotOutboxStore.SIGNUP_FORM))
+        .thenReturn(HubSpotOutboxStore.STATUS_FAILED);
+
+    formSender.send(signUp(HubSpotOutboxStore.ACCOUNT_CREATED, null, 0), NOW);
+
+    assertTrue(calls.stream().noneMatch(c -> c.method().equals("GET")));
+    call("POST", "/batch/upsert");
   }
 }

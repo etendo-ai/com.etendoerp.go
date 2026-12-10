@@ -20,11 +20,13 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,11 +35,15 @@ import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.hibernate.Session;
 import org.junit.After;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
@@ -58,6 +64,13 @@ import org.openbravo.model.ad.ui.Process;
  * there they assert the <em>delegation</em> from the handler — they are not duplicates.
  *
  * <p>Everything is exercised with {@link MockedStatic}: no CDI container, no database.
+ *
+ * <p>ETP-6365: every completion run here hands its status before and its answer to
+ * {@link CurrencyConversionKpiTelemetry#invoiceCompleted} exactly once (the single emission point
+ * of {@code backend_foreign_currency_invoice_completed}), and none when the completion is refused
+ * by a plan quota or fails; the answer is returned unchanged.
+ *
+ * @covers com.etendoerp.go.schemaforge.InvoiceCompletionService
  */
 public class InvoiceCompletionServiceTest {
 
@@ -80,6 +93,17 @@ public class InvoiceCompletionServiceTest {
     result.setTitle("Error");
     result.setMessage(message);
     return result;
+  }
+
+  /**
+   * An {@link OBDal} mock with a session: the completion flushes and clears it before running the
+   * process (ETP-6414). Stubbed outside any {@code thenReturn(...)} so it is never nested stubbing.
+   */
+  private static OBDal mockDal() {
+    OBDal dal = mock(OBDal.class);
+    Session session = mock(Session.class);
+    when(dal.getSession()).thenReturn(session);
+    return dal;
   }
 
   /**
@@ -132,7 +156,7 @@ public class InvoiceCompletionServiceTest {
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
 
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
 
@@ -166,7 +190,7 @@ public class InvoiceCompletionServiceTest {
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
 
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
 
@@ -212,7 +236,7 @@ public class InvoiceCompletionServiceTest {
           .recognizeMessageKeys(eq("El Periodo no existe o no está abierto"), any()))
           .thenReturn(java.util.List.of("PeriodNotAvailable"));
 
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
 
@@ -242,7 +266,7 @@ public class InvoiceCompletionServiceTest {
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
 
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(null);
 
@@ -272,6 +296,50 @@ public class InvoiceCompletionServiceTest {
     }
   }
 
+  /**
+   * The creation flows flush line changes whose triggers rewrite {@code C_InvoiceTax}, leaving a
+   * stale {@code InvoiceTax} in the session; the process then failed on it ("No row with the given
+   * identifier exists") and rolled the creation back. The session must be flushed and cleared
+   * before anything else touches the invoice (the Verifactu native UPDATE included) and before the
+   * process runs.
+   */
+  @Test
+  public void completeInvoiceOrThrow_flushesAndClearsSessionBeforeTheProcess() {
+    RectificativeSupport.setColumnPresentForTests(false);
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+    when(processInvoiceUtil.process(
+        eq("inv-stale-tax"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenReturn(successResult("Document completed"));
+    Session session = mock(Session.class);
+    Connection conn = mock(Connection.class);
+
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(session);
+      when(dal.getConnection()).thenReturn(conn);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
+
+      InvoiceCompletionService.completeInvoiceOrThrow("inv-stale-tax", null);
+
+      InOrder order = Mockito.inOrder(dal, session, processInvoiceUtil);
+      order.verify(dal).flush();
+      order.verify(session).clear();
+      // every read of the invoice comes after the clear: the KPI status read (ETP-6365) and the
+      // Verifactu native UPDATE both take the connection
+      order.verify(dal, atLeastOnce()).getConnection();
+      order.verify(processInvoiceUtil).process(
+          eq("inv-stale-tax"), eq("CO"), eq(""), eq(""), eq(""), any(), any());
+    }
+  }
+
   // ── completeInvoiceOrThrow ───────────────────────────────────────────────────
 
   /**
@@ -296,7 +364,7 @@ public class InvoiceCompletionServiceTest {
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
 
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
 
@@ -353,7 +421,7 @@ public class InvoiceCompletionServiceTest {
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
 
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(mock(Process.class));
 
@@ -399,8 +467,7 @@ public class InvoiceCompletionServiceTest {
             sql -> sql != null && sql.contains("em_etsg_isrectificative"))))
         .thenReturn(rectifPs);
 
-    // The main UPDATE — executeUpdate() returns 0 so the post-update cache-eviction branch
-    // (which would need OBDal.getInstance().getSession()) is never reached.
+    // The main UPDATE — only the SQL text matters here; executeUpdate() returns 0.
     PreparedStatement updatePs = mock(PreparedStatement.class);
     when(updatePs.executeUpdate()).thenReturn(0);
     when(conn.prepareStatement(argThat(sql -> sql != null && sql.startsWith("UPDATE c_invoice"))))
@@ -528,7 +595,7 @@ public class InvoiceCompletionServiceTest {
           .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
-      OBDal dal = mock(OBDal.class);
+      OBDal dal = mockDal();
       dalMock.when(OBDal::getInstance).thenReturn(dal);
 
       NeoResponse result = InvoiceCompletionService.completeInvoice("inv-quota", null);
@@ -554,7 +621,8 @@ public class InvoiceCompletionServiceTest {
           .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
       weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
           .thenReturn(processInvoiceUtil);
-      dalMock.when(OBDal::getInstance).thenReturn(mock(OBDal.class));
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
 
       try {
         InvoiceCompletionService.completeInvoiceOrThrow("inv-quota-throw", null);
@@ -562,6 +630,110 @@ public class InvoiceCompletionServiceTest {
       } catch (NeoQuotaCreateCheck.Refused refused) {
         assertEquals(403, refused.response().getHttpStatus());
       }
+    }
+  }
+
+  // ── ETP-6365: the Currency Conversion KPI hears every completion once ─────────
+
+  /** Runs {@code body} with the completion's static collaborators stubbed around {@code util}. */
+  private static void withCompletionMocks(ProcessInvoiceUtil util, Runnable body) {
+    try (MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+        MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+        MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      defaultsMock.when(() -> NeoDefaultsService.buildVariablesSecureApp(any()))
+          .thenReturn(new VariablesSecureApp("u", "c", "o", "r", "en_US"));
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(util);
+      OBDal dal = mockDal();
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      Process process = mock(Process.class);
+      when(dal.get(Process.class, PROCESS_ID_COMPLETE_INVOICE)).thenReturn(process);
+      body.run();
+    }
+  }
+
+  private static ProcessInvoiceUtil processAnswering(String invoiceId, OBError result) {
+    ProcessInvoiceUtil util = mock(ProcessInvoiceUtil.class);
+    when(util.process(eq(invoiceId), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenReturn(result);
+    return util;
+  }
+
+  @Test
+  public void completeInvoice_reportsTheStatusBeforeAndItsOwnAnswerToTheKpiOnce() {
+    ProcessInvoiceUtil util = processAnswering("inv-kpi", successResult("Document completed"));
+    AtomicReference<NeoResponse> returned = new AtomicReference<>();
+
+    try (MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+        Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      kpi.when(() -> CurrencyConversionKpiTelemetry.statusBeforeCompletion("inv-kpi"))
+          .thenReturn("DR");
+
+      withCompletionMocks(util,
+          () -> returned.set(InvoiceCompletionService.completeInvoice("inv-kpi", null)));
+
+      ArgumentCaptor<NeoResponse> heard = ArgumentCaptor.forClass(NeoResponse.class);
+      kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(eq("inv-kpi"), eq("DR"),
+          heard.capture()), Mockito.times(1));
+      assertEquals(HttpServletResponse.SC_OK, returned.get().getHttpStatus());
+      assertSame("the answer is returned unchanged", heard.getValue(), returned.get());
+    }
+  }
+
+  /** The create-and-complete flows go through the same single emission point. */
+  @Test
+  public void completeInvoiceOrThrow_reportsTheCompletionToTheKpiOnce() {
+    ProcessInvoiceUtil util = processAnswering("inv-kpi-throw",
+        successResult("Document completed"));
+
+    try (MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+        Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      kpi.when(() -> CurrencyConversionKpiTelemetry.statusBeforeCompletion("inv-kpi-throw"))
+          .thenReturn("");
+
+      withCompletionMocks(util,
+          () -> InvoiceCompletionService.completeInvoiceOrThrow("inv-kpi-throw", null));
+
+      ArgumentCaptor<NeoResponse> heard = ArgumentCaptor.forClass(NeoResponse.class);
+      kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(eq("inv-kpi-throw"),
+          eq(""), heard.capture()), Mockito.times(1));
+      assertEquals(HttpServletResponse.SC_OK, heard.getValue().getHttpStatus());
+    }
+  }
+
+  /**
+   * No completion to count when a plan quota refuses it (on both entry points) or the process
+   * throws: the refusal and the 500 are answered as before, and the KPI hears nothing.
+   */
+  @Test
+  public void aQuotaRefusalOrAFailedProcessReportsNothingToTheKpi() {
+    ProcessInvoiceUtil failing = mock(ProcessInvoiceUtil.class);
+    when(failing.process(eq("inv-kpi-boom"), eq("CO"), eq(""), eq(""), eq(""), any(), any()))
+        .thenThrow(new IllegalStateException("connection reset"));
+
+    try (MockedStatic<CurrencyConversionKpiTelemetry> kpi =
+        Mockito.mockStatic(CurrencyConversionKpiTelemetry.class)) {
+      AtomicReference<NeoResponse> refused = new AtomicReference<>();
+      withCompletionMocks(processRefusedByTheQuotaHook("inv-kpi-quota"),
+          () -> refused.set(InvoiceCompletionService.completeInvoice("inv-kpi-quota", null)));
+      assertEquals(403, refused.get().getHttpStatus());
+
+      withCompletionMocks(processRefusedByTheQuotaHook("inv-kpi-quota-throw"), () -> {
+        try {
+          InvoiceCompletionService.completeInvoiceOrThrow("inv-kpi-quota-throw", null);
+          fail("expected the quota refusal");
+        } catch (NeoQuotaCreateCheck.Refused expected) {
+          assertEquals(403, expected.response().getHttpStatus());
+        }
+      });
+
+      AtomicReference<NeoResponse> failed = new AtomicReference<>();
+      withCompletionMocks(failing,
+          () -> failed.set(InvoiceCompletionService.completeInvoice("inv-kpi-boom", null)));
+      assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, failed.get().getHttpStatus());
+
+      kpi.verify(() -> CurrencyConversionKpiTelemetry.invoiceCompleted(any(), any(), any()),
+          Mockito.never());
     }
   }
 }
