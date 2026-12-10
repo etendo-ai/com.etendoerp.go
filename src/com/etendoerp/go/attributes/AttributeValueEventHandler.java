@@ -121,9 +121,6 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     if (targetRecord == null) {
       throw MessageKeyedException.withArgs(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW);
     }
-    if (!AttributeTargetResolver.isEditable(targetRecord)) {
-      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
-    }
     Client valueClient = (Client) event.getCurrentState(entity.getProperty(CLIENT));
     Organization valueOrganization = (Organization) event.getCurrentState(entity.getProperty("organization"));
     String recordClientId = ((BaseOBObject) targetRecord.get(CLIENT)).getId().toString();
@@ -135,6 +132,10 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
         || !Arrays.asList(OBContext.getOBContext().getReadableOrganizations())
             .contains(valueOrganization.getId())) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
+    }
+    // after ownership: a foreign client or org must not learn the record's lifecycle state
+    if (!AttributeTargetResolver.isEditable(targetRecord)) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
     }
     if (update) {
       rejectIfChanged((EntityUpdateEvent) event, entity.getProperty("recordId"));

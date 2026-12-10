@@ -150,7 +150,7 @@ public final class AttributeRecordValues {
     if (values == null || StringUtils.isBlank(specName) || StringUtils.isBlank(recordId)) {
       return invalidRecordWrite();
     }
-    AttributeRecordTarget target = AttributeRecordTarget.resolve(specName, recordId, "PUT", 422);
+    AttributeRecordTarget target = AttributeRecordTarget.resolve(specName, recordId, "PUT", CustomFieldTargets.HTTP_UNPROCESSABLE);
     if (target.refusal() != null) {
       return target.refusal();
     }
@@ -190,10 +190,10 @@ public final class AttributeRecordValues {
   private static NeoResponse parseInto(Map<ETGOAttrDef, Object> parsed, ETGOAttrDef definition, String key,
       Object raw) {
     if (definition == null) {
-      return refusal(422, CODE_UNKNOWN_FIELD, ConfigurableAttributeRules.MSG_UNKNOWN_FIELD, key);
+      return refusal(CustomFieldTargets.HTTP_UNPROCESSABLE, CODE_UNKNOWN_FIELD, ConfigurableAttributeRules.MSG_UNKNOWN_FIELD, key);
     }
     if (!definition.isActive()) {
-      return refusal(422, NeoErrorClassifier.CODE_BUSINESS_RULE, ConfigurableAttributeRules.MSG_DEFINITION_INACTIVE,
+      return refusal(CustomFieldTargets.HTTP_UNPROCESSABLE, NeoErrorClassifier.CODE_BUSINESS_RULE, ConfigurableAttributeRules.MSG_DEFINITION_INACTIVE,
           key);
     }
     if (raw == null || JSONObject.NULL.equals(raw)) {
@@ -203,7 +203,7 @@ public final class AttributeRecordValues {
     Object typed = AttributeValueInput.typed(definition.getDataType(), raw);
     if (typed instanceof AttributeValueInput.Refusal) {
       AttributeValueInput.Refusal refused = (AttributeValueInput.Refusal) typed;
-      return refusal(422, refused.code(), refused.messageKey(), key);
+      return refusal(CustomFieldTargets.HTTP_UNPROCESSABLE, refused.code(), refused.messageKey(), key);
     }
     parsed.put(definition, typed);
     return null;

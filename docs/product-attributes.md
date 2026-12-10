@@ -230,6 +230,8 @@ A refusal tied to one key of `values` names it in `error.field`.
 the session runs with `FlushMode.COMMIT`, so both lookups (the record write and the single-value pre-hook's
 `refusalIfRecordOutsideWindow`) flush pending writes first. Before ETP-6588 the single-value path refused such a value
 with `custom_field_record_outside_window`.
+That flush writes the earlier operations of the batch, so a constraint error of operation n-1 can surface on the
+custom-field operation n. The rollback is still the whole batch; only the operation the error is reported on moves.
 
 ## Implementation and proof
 

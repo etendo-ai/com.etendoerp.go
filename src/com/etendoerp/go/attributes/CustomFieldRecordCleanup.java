@@ -58,6 +58,9 @@ public class CustomFieldRecordCleanup extends EntityPersistenceEventObserver {
 
   private static volatile Entity[] entities;
 
+  /** Whether the empty-resolution warning was already logged; reset once tables are found. */
+  private static volatile boolean warnedEmpty;
+
   @Override
   protected Entity[] getObservedEntities() {
     return observedEntities();
@@ -65,7 +68,8 @@ public class CustomFieldRecordCleanup extends EntityPersistenceEventObserver {
 
   /**
    * The DAL entities of the header tables of the windows that accept custom fields, resolved from metadata on first
-   * use and cached for every instance. A table shared by several windows ({@code C_Order}) appears once.
+   * use and cached for every instance. A table shared by several windows ({@code C_Order}) appears once. An empty
+   * result is not cached (a fresh install pushes its specs later), so cleanup starts as soon as they exist.
    */
   private static Entity[] observedEntities() {
     Entity[] cached = entities;
@@ -74,6 +78,15 @@ public class CustomFieldRecordCleanup extends EntityPersistenceEventObserver {
     }
     try {
       cached = resolveEntities();
+      if (cached.length == 0) {
+        if (!warnedEmpty) {
+          warnedEmpty = true;
+          log.warn("No table accepts custom fields yet: deleting a record does not delete custom field values until"
+              + " the custom-field windows are configured");
+        }
+        return cached;
+      }
+      warnedEmpty = false;
       entities = cached;
       return cached;
     } catch (RuntimeException e) {
@@ -124,6 +137,9 @@ public class CustomFieldRecordCleanup extends EntityPersistenceEventObserver {
       return;
     }
     BaseOBObject record = (BaseOBObject) event.getTargetInstance();
+    if (!(record instanceof ClientEnabled)) {
+      return; // values are scoped by client: a table without one cannot carry them
+    }
     deleteValues(record.getId().toString(), ((ClientEnabled) record).getClient().getId(),
         record.getEntity().getTableId());
   }
@@ -144,6 +160,7 @@ public class CustomFieldRecordCleanup extends EntityPersistenceEventObserver {
     delete.setParameter("record", recordId);
     delete.setParameter("client", clientId);
     delete.setParameter("table", tableId);
+    delete.setHibernateFlushMode(FlushMode.MANUAL); // runs inside the delete event: must not trigger a flush
     return delete.executeUpdate();
   }
 }

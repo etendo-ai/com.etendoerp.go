@@ -98,7 +98,7 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     }
     String specId = specIdOf(context.getRequestBody().opt(SPEC_FIELD));
     SFSpec spec = StringUtils.isBlank(specId) ? null : OBDal.getInstance().get(SFSpec.class, specId);
-    return CustomFieldTargets.isAllowed(spec) ? null : CustomFieldTargets.windowNotAllowed(422);
+    return CustomFieldTargets.isAllowed(spec) ? null : CustomFieldTargets.windowNotAllowed(CustomFieldTargets.HTTP_UNPROCESSABLE);
   }
 
   /** The spec id a write body carries: a reference object's {@code id}, a plain id, or {@code null}. */

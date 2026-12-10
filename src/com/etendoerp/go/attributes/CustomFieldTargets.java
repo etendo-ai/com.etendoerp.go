@@ -62,6 +62,9 @@ public final class CustomFieldTargets {
   public static final String MSG_WINDOW_NOT_ALLOWED = "ETGO_CustomFieldsWindowNotAllowed";
 
   /** The {@code error.code} of a value write for a record outside the definition's window. */
+  /** HTTP 422: the status of every keyed custom-field refusal (the servlet API has no constant for it). */
+  public static final int HTTP_UNPROCESSABLE = 422;
+
   public static final String CODE_RECORD_OUTSIDE_WINDOW = "custom_field_record_outside_window";
 
   /** The message key of that refusal ({@code neo_hints_*.properties}). */
@@ -200,7 +203,7 @@ public final class CustomFieldTargets {
     boolean inWindow = AttributeTargetResolver.findTargetRecord(definition.getTable(), recordId,
         definition.getClient().getId(), AttributeTargetResolver.readableOrganizations(),
         windowFilter(definition.getSpec())) != null;
-    return inWindow ? null : NeoErrorResponses.toResponse(422, CODE_RECORD_OUTSIDE_WINDOW,
+    return inWindow ? null : NeoErrorResponses.toResponse(HTTP_UNPROCESSABLE, CODE_RECORD_OUTSIDE_WINDOW,
         NeoMessageText.text(MSG_RECORD_OUTSIDE_WINDOW), List.of(MSG_RECORD_OUTSIDE_WINDOW));
   }
 

@@ -101,7 +101,7 @@ final class AttributeRecordTarget {
     }
     if (StringUtils.isNotBlank(CustomFieldTargets.windowFilter(spec))
         && AttributeTargetResolver.findTargetRecord(table, recordId, clientId, orgs, null) != null) {
-      return refused(NeoErrorResponses.toResponse(422, CustomFieldTargets.CODE_RECORD_OUTSIDE_WINDOW,
+      return refused(NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE, CustomFieldTargets.CODE_RECORD_OUTSIDE_WINDOW,
           NeoMessageText.text(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW),
           List.of(CustomFieldTargets.MSG_RECORD_OUTSIDE_WINDOW)));
     }
@@ -115,7 +115,7 @@ final class AttributeRecordTarget {
    *     value event handler gives on the single-value endpoint
    */
   static NeoResponse notEditable() {
-    return NeoErrorResponses.toResponse(422, NeoErrorClassifier.CODE_BUSINESS_RULE,
+    return NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE, NeoErrorClassifier.CODE_BUSINESS_RULE,
         NeoMessageText.text(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE),
         List.of(ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE));
   }

@@ -69,7 +69,7 @@ public class AttributeValueHandler implements NeoHandler {
     String invalid = ConfigurableAttributeRules.checkValueInput(present(body, "numberValue"),
         present(body, "dateValue"));
     if (invalid != null) {
-      return NeoErrorResponses.toResponse(422, NeoErrorClassifier.CODE_INVALID_VALUE, NeoMessageText.text(invalid),
+      return NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE, NeoErrorClassifier.CODE_INVALID_VALUE, NeoMessageText.text(invalid),
           List.of(invalid));
     }
     return CustomFieldTargets.refusalIfRecordOutsideWindow(idOf(body.opt("attributeDefinition")),
