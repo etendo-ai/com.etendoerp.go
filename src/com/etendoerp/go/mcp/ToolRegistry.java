@@ -300,7 +300,8 @@ public class ToolRegistry {
       // the constant, so a partial rebuild cannot leave this class publishing a tool the router
       // still refuses. See McpConstants#batchToolEnabled.
       if (McpConstants.batchToolEnabled()) {
-        tools.add(buildBatchTool());
+        // ETP-6567: the steps form, per account.
+        tools.add(buildBatchTool(McpBatchStepsFlag.isEnabled()));
         // ETP-5677: the follow-up of etendo_batch {async:true}; published with it.
         tools.add(buildJobStatusTool());
         tools.add(buildJobCancelTool());
@@ -450,10 +451,9 @@ public class ToolRegistry {
             + "one you need. "
             + "Each window spec carries windowName, the window's name in the user's language, "
             + "and windowUrl, its link in the app when the app has a public URL (it may not "
-            + "match a menu entry). The menu path is not provided: to tell the user where "
-            + "something is managed, use windowName and windowUrl, and do not infer window names "
-            + "or menu paths from Openbravo/Etendo Classic, because the Etendo Go menu is "
-            + "different. "
+            + "match a menu entry). The menu path is not provided: windowName and windowUrl are "
+            + "where something is managed. Window names and menu paths in Etendo Go differ from "
+            + "Openbravo/Etendo Classic. "
             + "The answer is always complete, never paged: count is the number of specs returned.",
         schema);
   }
@@ -572,12 +572,10 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_FEEDBACK,
-        "Report what this API was like to use: what confused you, what you could not find, what "
-            + "you had to guess at, and what failed. This is wanted, it costs you nothing, and it "
-            + "is never held against you — it is the only way the people who build this API find "
-            + "out where it gets in the way. Send one consolidated report per task, ideally when "
-            + "you finish or when you give up. Report failures you worked around too: a problem "
-            + "you solved yourself is still a problem on our side.",
+        "Sends a usage report about this API to the team that builds it: what was unclear, what "
+            + "could not be found, what had to be guessed, and what failed, including failures that "
+            + "were worked around. One report per task. It is stored as a usage-telemetry record "
+            + "and changes no business data.",
         buildObjectSchema(props, List.of("outcome", "summary", "achieved")));
   }
 
@@ -769,7 +767,8 @@ public class ToolRegistry {
       case McpConstants.TOOL_NEO_DISCOVER: definition = registry.buildDiscoverTool(); break;
       // ETP-5810: a mistyped root argument ('asyn:false') was dropped and the batch ran async,
       // row by row, instead of as the one atomic transaction the agent asked for.
-      case McpConstants.TOOL_NEO_BATCH: definition = registry.buildBatchTool(); break;
+      case McpConstants.TOOL_NEO_BATCH:
+        definition = registry.buildBatchTool(McpBatchStepsFlag.isEnabled()); break;
       // ETP-5669: a top-level docAction was silently ignored and the call fell through to the
       // generic executor; the action's own parameters belong under 'parameters'.
       case McpConstants.TOOL_NEO_ACTION: definition = registry.buildActionTool(List.of()); break;
@@ -997,7 +996,11 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_DELETE,
-        "Delete a record from an Etendo API spec.",
+        "Delete a record from an Etendo API spec, permanently: it cannot be undone. Pass spec and "
+            + "id; entity only for a child record such as a line. A record the app does not let a "
+            + "user delete (for example a completed document, or one other records still point to) "
+            + "is refused with an error saying why, and nothing is deleted. Requires delete access "
+            + "to the window.",
           buildObjectSchema(props, List.of("spec", "id")));
   }
 
@@ -1121,8 +1124,14 @@ public class ToolRegistry {
    * all-or-nothing, which is worse than saying nothing: an agent that believes a failed batch
    * wrote nothing has no reason to look for the records it left behind, and one such orphan
    * survived five days in this project's own benchmark evidence.</p>
+   *
+   * <p>ETP-6567: optionally with the {@code steps} form: every verb as a step, {@code params},
+   * {@code return}, {@code mode} and {@code confirm}. With {@code withSteps} false the input
+   * schema is exactly the one of before the form existed.</p>
+   *
+   * @param withSteps whether the account has the {@code mcp-batch-steps} flag
    */
-  McpToolDefinition buildBatchTool() {
+  McpToolDefinition buildBatchTool(boolean withSteps) {
     Map<String, Object> opProps = new LinkedHashMap<>();
     Map<String, Object> idProp = new LinkedHashMap<>();
     idProp.put("type", McpConstants.TYPE_STRING);
@@ -1195,9 +1204,14 @@ public class ToolRegistry {
             + "the whole batch as ONE atomic transaction and wait for its answer: only for small "
             + "batches that must be all-or-nothing."));
 
+    if (withSteps) {
+      McpBatchStepsSchema.addProps(props);
+    }
+
     return new McpToolDefinition(
         "etendo_batch",
-        "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
+        (withSteps ? McpBatchStepsSchema.LEAD : "")
+            + "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
             + "returns a jobId at once and the job commits row by row (see 'async' and "
             + "etendo_job_status). With async:false it runs atomically instead: a failure rolls "
             + "the whole batch back, so retry the whole batch after fixing the reported operation. "
@@ -1217,8 +1231,11 @@ public class ToolRegistry {
             + "or {committed:false, atomic:true, failedAt:{id,index}, persisted:[], hint, "
             + "error:{status,error,detail,seeAlso}} on failure, where 'error' is a stable code "
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
-            + "and 'persisted' is non-empty only in the process-commit case above.",
-        buildObjectSchema(props, List.of("operations")));
+            + "and 'persisted' is non-empty only in the process-commit case above."
+            + (withSteps ? McpBatchStepsSchema.DESCRIPTION : ""),
+        buildObjectSchema(props, withSteps ? List.of() : List.of("operations")),
+        // ETP-6567: the catalog title says what the tool does for this account.
+        withSteps ? McpToolTitles.forCurrentUser(McpBatchStepsSchema.TITLE_KEY) : null);
   }
 
   // ── Async batch job tools (ETP-5677) ───────────────────────────────────
@@ -1401,7 +1418,8 @@ public class ToolRegistry {
   private McpToolDefinition buildReportTool(String specName, SFSpec spec,
       NeoReportContract contract) {
     String toolName = McpConstants.GENERATE_PREFIX + kebabToSnake(specName);
-    String desc = String.format("Generate the '%s' report", specName);
+    String desc = String.format("Generate the '%s' report from the current data and return it. "
+        + "Read-only: it changes nothing", specName);
     if (spec.getDescription() != null) {
       desc += ". " + spec.getDescription();
     }

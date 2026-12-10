@@ -705,8 +705,10 @@ class McpConfigSourcedataTest {
 
     // ETP-5714 follow-up: no Etendo GO screen renders Create Lines From (Create_POLines) or Pick
     // from Receipt, so no order or quotation tab leaves them invokable
+    // ETP-6583: the purchase order also hides its PIS button, as the purchase invoice does
     assertEquals(Set.of("RM_Pickfromreceipt", "Cancelandreplace", "Confirmcancelandreplace",
-        "Create_POLines"), setOf(purchase.getJSONArray(McpActionsSection.KEY_HIDDEN)));
+        "Create_POLines", "EM_Psd2_Generate_Bank_Payment"),
+        setOf(purchase.getJSONArray(McpActionsSection.KEY_HIDDEN)));
     assertEquals(Set.of("Cancelandreplace", "Confirmcancelandreplace", "Create_POLines",
         "RM_Pickfromreceipt"), setOf(sales.getJSONArray(McpActionsSection.KEY_HIDDEN)));
     // ETP-6026: the quotation window offers no orphan-line or payment button either, so the four
@@ -1137,7 +1139,7 @@ class McpConfigSourcedataTest {
     reasoned.addAll(hidden);
     assertEquals(reasoned, keysOf(actions.getJSONObject(McpActionsSection.KEY_REASONS)));
     assertEquals(Set.of("RM_Pickfromreceipt", "Cancelandreplace", "Confirmcancelandreplace",
-        "Create_POLines"), hidden);
+        "Create_POLines", "EM_Psd2_Generate_Bank_Payment"), hidden);
   }
 
   @Test

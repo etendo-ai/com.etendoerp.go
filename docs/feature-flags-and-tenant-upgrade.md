@@ -198,6 +198,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `custom-fields` | `etendo.go.flags.custom-fields` | `ETGO_FLAG_CUSTOM_FIELDS` | absent ⇒ **`false`** (no custom fields: the `attribute-definition` spec and any list request carrying `attrGrid`/`attrFilters`/`attrSortDef`/`attrSortDir` refused with 403 `feature_disabled` — a write carrying a reference gets the preflight's 422 `REFERENCE_NOT_ALLOWED` first, see its section —, `capabilities.customFields` false; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `dynamic-tax-report` | `etendo.go.flags.dynamic-tax-report` | `ETGO_FLAG_DYNAMIC_TAX_REPORT` | absent ⇒ **`false`** (Tax Report as before ETP-6618: no `data.view`, no view parameters, `bpNameType` declared; per account on a hosted arm only; TTL 2027-03-31, placeholder) — see its section below |
 | `mcp-routines` | `etendo.go.flags.mcp-routines` | `ETGO_FLAG_MCP_ROUTINES` | absent ⇒ **`false`** (`etendo_routine` neither listed nor routed: the MCP as before ETP-6236; per account on a hosted arm only; TTL 2026-12-01) — see its section below |
+| `mcp-batch-steps` | `etendo.go.flags.mcp-batch-steps` | `ETGO_FLAG_MCP_BATCH_STEPS` | absent ⇒ **`false`** (`etendo_batch` declares no `steps` and a call with `steps` is refused as an unknown argument: the input schema as before ETP-6567; per account on a hosted arm only; TTL 2027-03-01) — see its section below |
 | `unified-support-copilot` | `etendo.go.flags.unified-support-copilot` | `ETGO_FLAG_UNIFIED_SUPPORT_COPILOT` | absent ⇒ **`false`** (legacy support chat; the Copilot without support). Per account on a hosted arm; placeholder TTL 2027-03-31. See its section below |
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
@@ -1136,6 +1137,34 @@ when it is turned on again.
 `mcp-routines` **boolean** setting in Datadog (ConfigCat while it is the fallback) and target the
 accounts that should see the tool. The mcp-tests harness needs it on for a target with
 `routines = true`: without the tool the run is refused before anything is measured.
+
+### `mcp-batch-steps` (ETP-6567) — backend-only, per account, off by default
+
+> Registry entry `mcp-batch-steps` in `etendo_schema_forge` `flags-registry.json`. The only evaluator is
+> `McpBatchStepsFlag` (`GoFeatureFlags.FLAG_MCP_BATCH_STEPS`), evaluated per request for the
+> `ETGO_ACCOUNT` email of the request user; no account, or a failed evaluation, reads off.
+
+Gates the `steps` form of the MCP tool `etendo_batch` (any verb as a step, `$ref`/`$item`/`$param`, `forEach`,
+`when`, `return` and the plan-then-confirm dry-run — `docs/neo-headless.md` §4.12.47). Toggle points:
+
+- `ToolRegistry` — `etendo_batch` declares `steps`, `params`, `return`, `mode` and `confirm` (and `operations`
+  stops being `required`) only while the flag is on, in `tools/list` and in the unknown-argument guard
+  (`declaredArgumentNames`), so with it off a call carrying `steps` answers `unknown_argument`.
+- `ToolRegistry` — the description of `etendo_batch` opens with both forms and ends with the steps form, and
+  its title is the catalog's `title.etendo_batch_steps` ("Run a batch of operations") instead of
+  `title.etendo_batch` ("Create records in batch"), only while the flag is on.
+- `McpToolAnnotations` — `etendo_batch` is `openWorldHint:true` (a step may send an email) only while the flag
+  is on.
+- `McpHowToTool` — the usage text of `etendo_how_to` describes the steps form of `etendo_batch` only while the
+  flag is on; with it off it says `etendo_batch` creates many records as a job, as before.
+- `McpToolRouter` — a call carrying `steps` is routed to the steps form only while the flag is on.
+
+**Not gated:** the `operations` form (atomic sync, async job), REST `/sws/neo/batch`, and `etendo_routine`
+(`mcp-routines`, independent).
+
+**Turning it on locally:** `etendo.go.flags.mcp-batch-steps=true` in `Openbravo.properties` (or
+`ETGO_FLAG_MCP_BATCH_STEPS=true`) and restart Tomcat. On a shared environment, create the `mcp-batch-steps`
+**boolean** setting in Datadog (ConfigCat while it is the fallback) and target the accounts that should have it.
 
 ### `psd2-sync-refresh` (ETP-6500) — backend-only, per account, off by default
 

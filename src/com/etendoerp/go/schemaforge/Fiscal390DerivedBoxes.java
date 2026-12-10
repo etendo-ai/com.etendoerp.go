@@ -43,11 +43,11 @@ import org.apache.commons.lang3.StringUtils;
  * LIQUIDATION mode (no territory percentage given):
  *   [84] = [65] + [658]
  *   [85] = LIQANUAL_COMPENSATION (only when &gt;= 0.01)
- *   [86] = [84] + [659] - LIQANUAL_COMPENSATION
+ *   [86] = [84] + [659] - LIQANUAL_COMPENSATION - [112]
  * TERRITORY mode (any of [87]-[91] &gt; 0):
  *   [84] = [65] + [661] + [658]                (classic does not take [661] off this slot)
  *   [92] = round2([84] * [87] / 100)            (HALF_UP)
- *   [94] = [92] + [659] - [93]
+ *   [94] = [92] + [659] - [93] - [112]
  * [95]  = INGRESAR_01 + ... + INGRESAR_12
  * [96]  = DEVOLVER_01 + ... + DEVOLVER_12   (only with ISMONTHLYRETURN = 'Y')
  * [108] = invoice volume ([99]+[653]+[103]+[104]+[105]+[110]+[125]+[126] - [106] - [107])
@@ -68,6 +68,13 @@ import org.apache.commons.lang3.StringUtils;
  * into the bean ({@code AEAT390Report2014#generateOperacionesRegimenGeneral}: {@code
  * RegularizInversiones} and {@code SumDeducciones}), so it is part of {@code ResRegGeneral} and
  * flows into [64], [65] and both the liquidation and the territory [84] with no quirk.
+ *
+ * <p>[112] (pago a cuenta deducido por entregas de gasolinas, gasóleos y biocarburantes, from
+ * exercise 2026) is a user input too (it comes from modelo 319, which Etendo does not keep). Classic
+ * {@code AEAT390Report2026#generateTXTPage6} prints it in the active block only and takes it off
+ * the result of that block: [86] in liquidation mode, [94] in territory mode. Before 2026 the
+ * model has no [112] and classic ignores the input, so {@link #dropInputsNotInExercise} removes it
+ * for earlier exercises and the preview keeps matching the file.
  */
 final class Fiscal390DerivedBoxes {
 
@@ -82,6 +89,10 @@ final class Fiscal390DerivedBoxes {
   static final String LIQANUAL_NO_CURRENT_TYPE_AMOUNT = "LIQANUAL_NoCurrentTypeAMOUNT";
   /** [63], read by classic {@code AEAT390Utility.getInvestmentRegularization}. */
   static final String INVESTMENT_REGULARIZATION = "390INVESTMENT_REGULARIZATION";
+  /** [112], read by classic {@code AEAT390Utility.getFuelAdvancePayment} (exercise 2026+). */
+  static final String FUEL_ADVANCE_PAYMENT = "390FUEL_ADVANCE_PAYMENT";
+  /** First exercise whose 390 has box [112] (design DR390e2026). */
+  static final int FUEL_ADVANCE_PAYMENT_FIRST_YEAR = 2026;
   static final String COMMON_TERRITORY = "COMMON_TERRITORY";
   static final String COMMON_TERRITORY_COMPENSATION = "COMMON_TERRITORY_COMPENSATION";
   static final String OPS_SUJETAS_OSS = "390OPSUJETASCONOSS";
@@ -159,6 +170,8 @@ final class Fiscal390DerivedBoxes {
 
     BigDecimal regularization = in(inputs, LIQANUAL_VAT_LAW_REGULARIZATION);
     BigDecimal vatImport = in(inputs, LIQANUAL_VAT_IMPORT);
+    // [112] is taken off the result of the active block only (classic AEAT390Report2026).
+    BigDecimal fuelAdvancePayment = in(inputs, FUEL_ADVANCE_PAYMENT);
     String mode = isTerritoryMode(inputs) ? MODE_TERRITORY : MODE_LIQUIDATION;
     if (MODE_TERRITORY.equals(mode)) {
       for (Map.Entry<String, Integer> echo : TERRITORY_ECHO_BOXES.entrySet()) {
@@ -169,7 +182,8 @@ final class Fiscal390DerivedBoxes {
           .divide(ONE_HUNDRED, 2, RoundingMode.HALF_UP);
       put(boxes, 84, box84);
       put(boxes, 92, box92);
-      put(boxes, 94, box92.add(vatImport).subtract(in(inputs, COMMON_TERRITORY_COMPENSATION)));
+      put(boxes, 94, box92.add(vatImport).subtract(in(inputs, COMMON_TERRITORY_COMPENSATION))
+          .subtract(fuelAdvancePayment));
     } else {
       BigDecimal compensation = in(inputs, LIQANUAL_COMPENSATION);
       BigDecimal box84 = box65.add(regularization);
@@ -177,7 +191,7 @@ final class Fiscal390DerivedBoxes {
       if (compensation.compareTo(ONE_CENT) >= 0) {
         put(boxes, 85, compensation);
       }
-      put(boxes, 86, box84.add(vatImport).subtract(compensation));
+      put(boxes, 86, box84.add(vatImport).subtract(compensation).subtract(fuelAdvancePayment));
     }
 
     putIfNonZero(boxes, 95, sumByPrefix(inputs, INGRESAR_PREFIX));
@@ -207,7 +221,8 @@ final class Fiscal390DerivedBoxes {
   /**
    * Parses raw inputs (request query params or the stored {@code manualData.aeatInputs}) into
    * numbers, keeping only {@link #INPUT_KEYS}. Mirrors classic {@code AEAT390Utility
-   * .getNumericInput}: a decimal comma is accepted, blank means absent.
+   * .getNumericInput}: a decimal comma is accepted, blank means absent. [112] must not be
+   * negative.
    *
    * @throws IllegalArgumentException naming the key when a value is not a number
    */
@@ -221,14 +236,38 @@ final class Fiscal390DerivedBoxes {
           || (!monthlyReturn && e.getKey().startsWith(DEVOLVER_PREFIX))) {
         continue;
       }
+      BigDecimal value;
       try {
-        parsed.put(e.getKey(), new BigDecimal(e.getValue().trim().replace(",", ".")));
+        value = new BigDecimal(e.getValue().trim().replace(",", "."));
       } catch (NumberFormatException ex) {
         throw new IllegalArgumentException(
             "Invalid numeric value for Modelo 390 input " + e.getKey() + ": " + e.getValue(), ex);
       }
+      // [112] cannot be negative: classic AEAT390Utility.getFuelAdvancePayment rejects it too.
+      if (FUEL_ADVANCE_PAYMENT.equals(e.getKey()) && value.signum() < 0) {
+        throw new IllegalArgumentException(
+            "Modelo 390 input " + e.getKey() + " cannot be negative: " + e.getValue());
+      }
+      parsed.put(e.getKey(), value);
     }
     return parsed;
+  }
+
+  /**
+   * Removes, in place, the inputs whose box the exercise's model does not have: [112] before
+   * {@link #FUEL_ADVANCE_PAYMENT_FIRST_YEAR}. Classic's report of those years never reads it, so
+   * leaving it in would make the preview differ from the file.
+   *
+   * @param inputs parsed inputs (see {@link #parseInputs}); modified in place
+   * @param year   the layout year of the 390 tax report the file is built with
+   * @return {@code inputs}
+   */
+  static Map<String, BigDecimal> dropInputsNotInExercise(Map<String, BigDecimal> inputs,
+      int year) {
+    if (year < FUEL_ADVANCE_PAYMENT_FIRST_YEAR) {
+      inputs.remove(FUEL_ADVANCE_PAYMENT);
+    }
+    return inputs;
   }
 
   /** {@code ISMONTHLYRETURN = 'Y'}: inscribed in the monthly-refund register. */
@@ -264,6 +303,7 @@ final class Fiscal390DerivedBoxes {
     m.put("LIQANUAL_NoCurrentTypeBASE", 660);
     m.put(LIQANUAL_NO_CURRENT_TYPE_AMOUNT, 661);
     m.put(INVESTMENT_REGULARIZATION, 63);
+    m.put(FUEL_ADVANCE_PAYMENT, 112);
     m.put(LIQANUAL_VAT_LAW_REGULARIZATION, 658);
     m.put(LIQANUAL_VAT_IMPORT, 659);
     m.put("TOTAL_LASTPERIOD", 97);
