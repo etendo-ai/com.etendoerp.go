@@ -719,6 +719,7 @@ com.etendoerp.go.accounts.DemoExpiryIntegrationTest
 com.etendoerp.go.attributes.AttributeTenantWriteGuardIntegrationTest
 com.etendoerp.go.attributes.ProductAttributeQueryIntegrationTest
 com.etendoerp.go.attributes.ProductAttributeValueRulesIntegrationTest
+com.etendoerp.go.attributes.AttributeRecordValuesIntegrationTest
 com.etendoerp.go.hubspot.DalHubSpotOutboxStoreIntegrationTest
 com.etendoerp.go.mcp.McpPropertyPathFilterIntegrationTest
 com.etendoerp.go.mcp.NeoWidgetMcpIntegrationTest
