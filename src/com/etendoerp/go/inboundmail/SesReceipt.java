@@ -45,8 +45,9 @@ record SesReceipt(String messageId, String objectKey, List<String> recipients, V
     JSONObject action = receipt.getJSONObject("action");
     String id = mail.getString("messageId");
     String key = action.getString("objectKey");
-    if (!id.matches("[A-Za-z0-9-]{1,128}") || !"S3".equals(action.getString("type"))
-        || !bucket.equals(action.getString("bucketName")) || !key.equals(prefix + id)) {
+    if (!isMessageId(id) || !"S3".equals(action.getString("type"))
+        || !bucket.equals(action.getString("bucketName"))
+        || !(key.equals(id) || key.equals(prefix + id))) {
       throw new JSONException("Unexpected SES object location");
     }
     JSONArray envelope = receipt.getJSONArray("recipients");
@@ -61,7 +62,12 @@ record SesReceipt(String messageId, String objectKey, List<String> recipients, V
     if (addresses.isEmpty()) {
       throw new JSONException("Missing SES envelope recipients");
     }
-    return new SesReceipt(id, key, List.copyOf(addresses), evaluate(mail, receipt));
+    // The SES notification may report the bare message ID; the rule owns the storage prefix.
+    return new SesReceipt(id, prefix + id, List.copyOf(addresses), evaluate(mail, receipt));
+  }
+
+  static boolean isMessageId(String value) {
+    return value.matches("[A-Za-z0-9-]{1,128}");
   }
 
   private static Verdict evaluate(JSONObject mail, JSONObject receipt) {
@@ -101,7 +107,7 @@ record SesReceipt(String messageId, String objectKey, List<String> recipients, V
   }
 
   private static String domain(String address) {
-    if (!address.matches("[^\\s<>@,;]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+")) {
+    if (!address.matches("[^\\s<>@,;]+@[A-Za-z0-9-]++(?:\\.[A-Za-z0-9-]++)++")) {
       return null;
     }
     return address.substring(address.lastIndexOf('@') + 1).toLowerCase(Locale.ROOT);

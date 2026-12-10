@@ -1,0 +1,197 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Etendo organization inbound mail transport
+
+Parameters:
+  ReceiptRuleSetName:
+    Type: String
+    Description: Existing SES receipt rule set in this account and Region
+  ReceiptRuleName:
+    Type: String
+    Default: etendo-inbound-mail
+  InboundDomain:
+    Type: String
+    Description: Dedicated receiving subdomain with MX directed to SES
+  OriginalRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 15
+  ApplicationRoleName:
+    Type: String
+    Description: Existing workload IAM role used by the Etendo inbound worker
+  ActivateReceiptRule:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+Conditions:
+  RuleEnabled: !Equals [!Ref ActivateReceiptRule, 'true']
+
+Resources:
+  Originals:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOriginals
+            Status: Enabled
+            Prefix: mail/
+            ExpirationInDays: !Ref OriginalRetentionDays
+
+  OriginalsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Originals
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSesWrite
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${Originals.Arn}/mail/*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ReceiptRuleSetName}:receipt-rule/${ReceiptRuleName}'
+          - Sid: RequireSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Originals.Arn, !Sub '${Originals.Arn}/*']
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  ReceiptTopic:
+    Type: AWS::SNS::Topic
+
+  ReceiptTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref ReceiptTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSesNotification
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref ReceiptTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ReceiptRuleSetName}:receipt-rule/${ReceiptRuleName}'
+
+  DeliveryDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  ProcessingDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  Receipts:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 345600
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDeadLetters.Arn
+        maxReceiveCount: 5
+
+  ReceiptQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref Receipts, !Ref DeliveryDeadLetters]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowDedicatedTopic
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: [!GetAtt Receipts.Arn, !GetAtt DeliveryDeadLetters.Arn]
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref ReceiptTopic
+
+  ReceiptSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: ReceiptQueuePolicy
+    Properties:
+      TopicArn: !Ref ReceiptTopic
+      Protocol: sqs
+      Endpoint: !GetAtt Receipts.Arn
+      RawMessageDelivery: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeliveryDeadLetters.Arn
+
+  ReceiptRule:
+    Type: AWS::SES::ReceiptRule
+    DependsOn: [OriginalsPolicy, ReceiptTopicPolicy, ReceiptSubscription]
+    Properties:
+      RuleSetName: !Ref ReceiptRuleSetName
+      Rule:
+        Name: !Ref ReceiptRuleName
+        Enabled: !If [RuleEnabled, true, false]
+        ScanEnabled: true
+        Recipients: [!Ref InboundDomain]
+        Actions:
+          - S3Action:
+              BucketName: !Ref Originals
+              ObjectKeyPrefix: mail/
+              TopicArn: !Ref ReceiptTopic
+
+  WorkerPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-inbound-worker'
+      Roles: [!Ref ApplicationRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ['sqs:ReceiveMessage', 'sqs:DeleteMessage']
+            Resource: !GetAtt Receipts.Arn
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Originals.Arn
+            Condition:
+              StringLike:
+                s3:prefix: 'mail/*'
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${Originals.Arn}/mail/*'
+
+Outputs:
+  QueueUrl:
+    Value: !Ref Receipts
+  OriginalBucket:
+    Value: !Ref Originals
+  ObjectPrefix:
+    Value: mail/
+  ReceiptRegion:
+    Value: !Ref 'AWS::Region'
+  DeliveryDeadLetterQueue:
+    Value: !Ref DeliveryDeadLetters
+  ProcessingDeadLetterQueue:
+    Value: !Ref ProcessingDeadLetters

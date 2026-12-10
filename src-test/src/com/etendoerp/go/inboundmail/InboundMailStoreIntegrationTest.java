@@ -19,10 +19,20 @@
 package com.etendoerp.go.inboundmail;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 
@@ -33,11 +43,24 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.test.base.OBBaseTest;
 import org.openbravo.test.base.TestConstants;
 
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
+import software.amazon.awssdk.services.sqs.model.Message;
+import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
+import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
+
 import com.etendoerp.go.inboundmail.InboundMailStore.Organization;
 import com.etendoerp.go.inboundmail.InboundMailStore.Receipt;
 import com.etendoerp.go.inboundmail.InboundMailStore.State;
 
-/** @covers com.etendoerp.go.inboundmail.InboundMailStore */
+/**
+ * @covers com.etendoerp.go.inboundmail.InboundMailStore
+ * @covers com.etendoerp.go.inboundmail.InboundMailWorker
+ */
 public class InboundMailStoreIntegrationTest extends OBBaseTest {
   private static final Organization SPAIN =
       new Organization(TestConstants.Clients.FB_GRP, TestConstants.Orgs.ESP);
@@ -98,6 +121,79 @@ public class InboundMailStoreIntegrationTest extends OBBaseTest {
         notification("unknown", List.of("unknown@inbound.example.org")));
     assertEquals(State.INVALID_ALIAS, receipt.state());
     assertEquals("0", receipt.organization().clientId());
+  }
+
+  @Test
+  public void queueAcknowledgementFollowsSuccessfulRegistration() throws SQLException {
+    String alias = store.enableAlias(connection, SPAIN, "inbound.example.org");
+    SqsClient queue = mock(SqsClient.class);
+    Message message = Message.builder().receiptHandle("receipt").body("""
+        {
+          "notificationType": "Received",
+          "mail": { "messageId": "sqs-id" },
+          "receipt": {
+            "recipients": ["%s"],
+            "dmarcVerdict": { "status": "PASS" },
+            "spamVerdict": { "status": "PASS" },
+            "virusVerdict": { "status": "PASS" },
+            "action": { "type": "S3", "bucketName": "bucket", "objectKey": "sqs-id" }
+          }
+        }
+        """.formatted(alias)).build();
+    when(queue.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(ReceiveMessageResponse.builder().messages(message).build());
+
+    worker(queue, mock(S3Client.class), write -> {
+      throw new SQLException("simulated database failure");
+    }).poll();
+    verify(queue, never()).deleteMessage(any(DeleteMessageRequest.class));
+
+    worker(queue, mock(S3Client.class), write -> write.run(connection)).poll();
+    verify(queue).deleteMessage(any(DeleteMessageRequest.class));
+    Receipt receipt =
+        store.registerMissingNotification(connection, environment, "sqs-id", "mail/sqs-id");
+    assertEquals(State.READY, receipt.state());
+    assertEquals(SPAIN, receipt.organization());
+  }
+
+  @Test
+  public void inventoryDetectsOldObjectsWithoutReplacingKnownReceipts() throws SQLException {
+    String alias = store.enableAlias(connection, SPAIN, "inbound.example.org");
+    store.register(connection, environment, notification("known", List.of(alias)));
+    S3Client originals = mock(S3Client.class);
+    Instant old = Instant.parse("2026-12-10T11:45:00Z");
+    when(originals.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(
+        ListObjectsV2Response.builder().isTruncated(false).contents(
+            S3Object.builder().key("mail/known").lastModified(old).build(),
+            S3Object.builder().key("mail/orphan").lastModified(old).build()).build());
+
+    worker(mock(SqsClient.class), originals, write -> write.run(connection)).reconcilePage();
+
+    try (var statement = connection.prepareStatement("""
+        SELECT ses_message_id, receipt_state, ad_org_id
+          FROM etgo_mail_receipt WHERE environment_key = ? ORDER BY ses_message_id
+        """)) {
+      statement.setString(1, environment);
+      try (var rows = statement.executeQuery()) {
+        assertTrue(rows.next());
+        assertEquals("known", rows.getString(1));
+        assertEquals(State.READY.name(), rows.getString(2));
+        assertEquals(SPAIN.orgId(), rows.getString(3));
+        assertTrue(rows.next());
+        assertEquals("orphan", rows.getString(1));
+        assertEquals(State.MISSING_NOTIFICATION.name(), rows.getString(2));
+        assertEquals("0", rows.getString(3));
+        assertFalse(rows.next());
+      }
+    }
+  }
+
+  private InboundMailWorker worker(SqsClient queue, S3Client originals,
+      InboundMailWorker.Database database) {
+    return new InboundMailWorker(
+        new InboundMailWorker.Config(environment, "queue", "bucket", "mail/", "us-east-1"),
+        queue, originals, Clock.fixed(Instant.parse("2026-12-10T12:00:00Z"), ZoneOffset.UTC),
+        database);
   }
 
   private static SesReceipt notification(String id, List<String> recipients) {

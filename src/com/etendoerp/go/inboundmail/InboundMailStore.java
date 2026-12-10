@@ -148,7 +148,7 @@ final class InboundMailStore {
       throws SQLException {
     String normalizedDomain = domain.toLowerCase(Locale.ROOT);
     if (normalizedDomain.length() > 221
-        || !normalizedDomain.matches("[a-z0-9-]+(?:\\.[a-z0-9-]+)+")) {
+        || !normalizedDomain.matches("[a-z0-9-]++(?:\\.[a-z0-9-]++)++")) {
       throw new IllegalArgumentException("Invalid inbound mail domain");
     }
     try (PreparedStatement statement = connection.prepareStatement("""

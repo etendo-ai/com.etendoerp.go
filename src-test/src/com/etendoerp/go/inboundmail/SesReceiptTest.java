@@ -37,6 +37,13 @@ class SesReceiptTest {
   }
 
   @Test
+  void resolvesTheConfiguredPrefixWhenSesReportsOnlyTheMessageId() throws JSONException {
+    String body = notification("PASS", "PASS", "sender@example.org")
+        .replace("mail/ses-id", "ses-id");
+    assertEquals("mail/ses-id", SesReceipt.parse(body, "inbound-bucket", "mail/").objectKey());
+  }
+
+  @Test
   void rejectsFailedAuthenticationAndContentScans() throws JSONException {
     assertEquals(SesReceipt.Verdict.REJECTED_AUTHENTICATION,
         parse("FAIL", "PASS", "sender@example.org").verdict());
