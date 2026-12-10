@@ -6,7 +6,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 
 ## Policy
 
-- `Content-Security-Policy-Report-Only`: `default-src 'self'; object-src 'none'; base-uri 'self';
+- `Content-Security-Policy-Report-Only`: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self';
   form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data: https://track.hubspot.com https://d1uuj3mi6rzwpm.cloudfront.net; frame-src 'self' blob:;
   connect-src 'self' <AWS RUM> <marketing origins> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
@@ -42,8 +42,16 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | PSD2 bank logos from Salt Edge | `https://d1uuj3mi6rzwpm.cloudfront.net` in `img-src`, matching the provider logo host accepted by the backend | Allowed in the baseline |
 | Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
+| WebAssembly compilation (observed in RUM, etendo-ai/etendo-ai#291; source not yet attributed) | `'wasm-unsafe-eval'` in `script-src`; never `'unsafe-eval'` | Allowed in the baseline |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |
 | Anything else | triage during soak | `UNEXPECTED` |
 
 Not covered here: attaching the headers at the edge (ETP-4573) and the staging Playwright soak
 (login, SSO, OCR, attachments, telemetry), which needs a deployed staging with the header applied.
+
+follow-up: Roll out the wasm-unsafe-eval Report-Only update to production CloudFront. The edge planner
+(`schema_forge/scripts/cloudfront-security-headers.mjs`) now proposes `'wasm-unsafe-eval'`; applying it
+to the production policy needs the production owner's approval.
+
+follow-up: Attribute the script that compiles WebAssembly on /dashboard and /onboarding. The RUM event
+does not carry the source file; if it is only a browser extension, reconsider the allowance.

@@ -574,6 +574,8 @@ This is also simply what the rest of the platform does. Core's own serializers
 the server's zone — and the datetime one emits the real offset (`ZZZZZ`), never a fixed `Z`. The
 five formatters were the outliers, not the norm.
 
+**A real moment is the opposite case: `NeoDateFormat.toWireInstant`.** A process timestamp (e.g. `M_Transaction.TrxProcessDate`, exposed as `etgoProcessTime`) is not a civil date: it is an instant stored as the server wall clock, and a client in another zone can only show its right time and day by converting it. `toWireInstant` renders it as `yyyy-MM-dd'T'HH:mm:ss+HH:mm` in the server's own zone (`ZoneId.systemDefault()`, the same shape as core's `created`/`updated`; UTC is `+00:00`, never `Z`, and it is never hardcoded to UTC), with the offset in force at that instant. A date filter on such a field must send `minutesTimezoneOffset` per criterion (see `docs/feature-flags-and-tenant-upgrade.md`, ETP-6620). Use `toWireDateTime` only for civil business dates.
+
 Inbound counterpart: `BankStatementsSupport.parseIsoDate` accepts a zone-less ISO string as well
 as an instant, so a value NEO emitted and a client echoed back round-trips instead of collapsing
 to its fallback (`new Date()` — i.e. silently substituting today for the statement's real day).
@@ -1144,19 +1146,23 @@ answer in one place, `NeoErrorResponses`:
 
 **Classified by what failed, never by its text.** The decision reads the exception: its type, the
 SQLState of the last `SQLException` in the cause chain (causes and `getNextException`), and whether
-it carries an AD message key. The message text is only displayed, never matched.
+it carries an AD message key. The message text is only displayed, never matched — with one
+exception: a `P0001` whose primary line is exactly `deadlock detected`, or starts with
+`could not serialize access due to `, is a deadlock/serialization failure that a PL/pgSQL function
+rethrew (`WHEN OTHERS … RAISE EXCEPTION '%', SQLERRM` loses the original `40P01`/`40001`), so it is
+`retryable_conflict` (ETP-6604). It needs an English server `lc_messages`; a localised server keeps `422`.
 
 | what failed | status | `error.code` | `error.message` |
 |---|---|---|---|
 | `RAISE_APPLICATION_ERROR` in a trigger/function (SQLState `P0001`) | `422` | `business_rule` | the rule's message, translated (`@20502@` → *"Cannot change business partner or price list if there are lines."*) |
-| an exception carrying an AD message key: `MessageKeyedException`, or an `OBException` chain whose message is `@Key@` tokens | `422` | `business_rule` | translated |
+| an exception carrying an AD message key: `MessageKeyedException`, or an `OBException` chain whose message is `@Key@` tokens | `422` | `business_rule` | translated. A `MessageKeyedException` is worded **without any database read** (ETP-6587; reading `AD_MESSAGE` after the rollback was the HTML 500 site of ETP-6634): the `neo_hints` catalog text in the request language, else the text the exception carried when thrown, else the generic sentence. The thrown text was resolved in the `OBContext` language at throw time, which normally equals the request language but can differ after a Classic call switched it (ETP-6158): throw with `MessageKeyedException.withArgs` or add the key to the catalog to stay in the request language. `@Key@` chains are still translated as before |
 | unique violation (`23505`) | `409` | `duplicate_key` | the existing duplicate-key wording (unchanged): core's own translated sentence when core swallowed the failure (*"Ya existe … debe ser único."*), in the request language — decided by the code, not by matching the English *must be unique* (ETP-5953) — and `NeoErrorSanitizer.DUPLICATE_KEY_ERROR` when it was thrown |
 | not-null violation (`23502`), Hibernate `PropertyValueException` | `400` | `missing_required_value` | generic |
 | FK violation (`23503`) on a `DELETE` | `409` | `record_in_use` | translated constraint or `ForeignKeyViolation` AD message, generic if unavailable |
 | FK violation on any other verb, Hibernate `TransientObjectException`, an unknown id in the body (core's import-set error keyed `id`, recognised by its fixed `New object … refered to but not present in the import set` template — core's body has no category, and `id` alone also carries invalid property paths) | `400` | `unknown_reference` | generic, **byte-identical for a missing and a foreign id** |
 | check violation (`23514`), data exception (class `22`) | `422` | `invalid_value` | translated constraint or AD message, generic if unavailable |
 | `OBSecurityException` / `SecurityException` | `403` | `forbidden` | generic |
-| deadlock (`40P01`), serialization failure (`40001`) | `409` | `retryable_conflict` | generic — retry |
+| deadlock (`40P01`), serialization failure (`40001`), or a `P0001` whose primary line is PostgreSQL's deadlock / serialization text (a PL/pgSQL function rethrew it) | `409` | `retryable_conflict` | generic — retry. follow-up: Investigate the C_OrderLine insert deadlock on concurrent sales order line creation |
 | statement timeout (`57014`), connection (class `08`), resources (class `53`), shutdown (`57P0x`) | `503` | `service_unavailable` | generic — retry later |
 | anything else (a plain `OBException` without a key, NPE, unknown SQLState, …) | `500` | `server_error` | sanitized: no SQL, no row dump, no object references |
 
@@ -1427,6 +1433,12 @@ router.
 
 **Fail closed.** A selector that cannot answer (error, unverifiable) refuses the write, exactly like
 one that answered and did not list the id.
+
+**System category and product filters (ETP-6412).** Both filters reuse the request's DAL connection
+without flushing pending writes or borrowing another connection from the pool. The category lookup
+is scoped to the current client. The product lookup applies those category IDs to the selector's
+product candidates. Each lookup uses a savepoint so a recoverable SQL error leaves the transaction
+usable and the affected filter can fall back to the original selector results.
 
 **The refusal.** REST and MCP answer **422** `REFERENCE_NOT_ALLOWED` (`NeoInvalidReferenceResponse`,
 `McpNotOfferedReference`) with `field`, `value`, `detail` and a `hint` to query the selector again
@@ -6003,6 +6015,91 @@ English only, so they are never relayed. `code` is the stable identity a client 
 `message` is prose. `lastSyncDate` is `EM_PSD2_LAST_SYNC_DATE`, read from the instance the PSD2
 module just stamped (ETP-5582).
 
+**Refresh first (ETP-6500, flag `psd2-sync-refresh`).** Salt Edge fetches from the bank once a
+night, so a payment of today used to show about 24 h later. With the flag **on for the caller's
+account** (`Psd2SyncRefreshFlag`, per account, off by default; section `psd2-sync-refresh` of
+`docs/feature-flags-and-tenant-upgrade.md`), `sync` first asks Salt Edge to refresh the connection
+and then imports what it holds. A refresh requested by the user is not charged and does not count
+against the PSD2 limit of 4 per day. The handler passes `refreshFirst` to
+`AccountTransactionsSync.fetchAccountTransactionsWithResult(finAcc, messages, true)`; the PSD2
+module does not know the flag. Everything runs inside the same account lock: read the id of the
+connection's last attempt, request the refresh (`ConnectionRefresher.refreshForSync`), wait for the
+new attempt at most **20 s** (`MANUAL_SYNC_MAX_WAIT_MS`, the wait budget only), import as before
+(duplicates: Salt Edge transaction id plus the account's import range; pending movements are not
+imported). A refresh that does not complete **never blocks the import**; there is no background
+follow-up and no notification. With the flag **off** the call, the answer and `syncStatus` are
+exactly those above (no refresh, no new field, no code stored, no `MS` log row). The scheduled
+process and Classic's *Get Bank Statement* never refresh, flag or no flag.
+
+The answer keeps `status`, `message`, `lastSyncDate` and `code`, and adds `importedCount`,
+`refreshOutcome` (`REFRESHED`, `COOLDOWN`, `ALREADY_PROCESSING`, `STILL_RUNNING`,
+`RECONNECT_REQUIRED`, `FAILED`) and `nextRefreshInMinutes` (null unless the cooldown told it):
+
+| Case | `status` | `code` | `message` key |
+|---|---|---|---|
+| Refreshed, X > 0 imported | `OK` (`WARNING` with the module's reason when it warned) | absent | `psd2BankSyncImportedOne` / `Many` (+ module reason) |
+| Refreshed, nothing new | `OK` (`WARNING` with the module's reason when it warned) | `BANK_SYNC_NO_NEW_TRANSACTIONS` | `psd2BankSyncNoNewTransactions` (+ module reason) |
+| Still running after 20 s, or Salt Edge 409 | `WARNING` | `BANK_REFRESH_IN_PROGRESS` | `psd2BankSyncRefreshInProgress` (+ imported text when X > 0) |
+| Cooldown (class `ConnectionCannotBeRefreshed`) | `WARNING` | `BANK_REFRESH_COOLDOWN` | `psd2BankSyncCooldown` with the minutes, else `...CooldownUnknown` (+ imported text) |
+| The attempt ended with `fail_at`, `BackgroundRefreshNotAllowed` (the bank refuses an unattended refresh; no reconnect is asked), or any other refresh error | `WARNING` | `BANK_REFRESH_FAILED` | `psd2BankSyncRefreshFailed` (+ imported text) |
+| Consent expired or revoked (`ConsentExpired`, `ConsentRevoked`, `InvalidConsent`), `InvalidCredentials`, `ConnectionDisabled` | `ERROR` | `BANK_RECONNECT_REQUIRED` | `psd2BankSyncReconnectRequired` |
+| The import itself failed | `ERROR` | absent | the PSD2 module's lines, as before |
+| Lock taken / lock unavailable / duplicate check failed | unchanged | unchanged | unchanged |
+
+**How a refusal is classified.** By the Salt Edge **error class first**, never by the HTTP status
+alone: Salt Edge answers 406 for many business errors (`ConnectionDisabled`, `InvalidCredentials`,
+consent expired or revoked, fetch limits), so only `ConnectionCannotBeRefreshed` is a cooldown. A
+409, or `ConnectionAlreadyProcessing`, is "already processing". A 406 with **no** class at all is
+taken as a cooldown, as the last fallback. Any other class is `FAILED`. A refused refresh is logged
+once, at WARN without a stack trace (`ConnectionRefresher`); Classic's own paths keep their logging.
+
+**The module's reason is kept.** The module's own warning lines of the run (the connection is stale
+or went inactive, a per-connection fetch error, the fetch-interval warning of ETP-5181, the
+line-date warning) follow the sentence of the answer, in **every** branch whose final status is
+`WARNING`: imported with a module warning, nothing new with a module warning (the status then
+becomes `WARNING`, the code stays `BANK_SYNC_NO_NEW_TRANSACTIONS`), cooldown, in progress, failed.
+The lines that only say what the answer already says are dropped, recognised by their resolved text
+for the account: `PSD2_TransactionsObtained` ("transactions obtained") and
+`PSD2_NoNewTransactionsFound`. The reconnect branch (`ERROR`) and an import `ERROR` do not append:
+the first has its own sentence, the second already is the module's text. The module's
+`AD_MESSAGE`s are English (or Classic's language), so the ones that can reach the user here are
+reworded by `ClassicMessageRemap` (§4.17, group D) in the request language:
+`PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`,
+`PSD2_ErrorRetrievingRransactionsForTheAccount` (a per-connection fetch error that can accompany the
+first two) and `PSD2_NoActiveConnectionForAccount`. Their parameters (account name, connection id,
+interval) are kept; the provider free text inside them (`{1}` of the stale message, `{2}` of the
+fetch error) is kept as received, in the provider's language. **Double period:** a provider text
+that already ends in a period, followed by the period of the reworded sentence, would read
+`later..`; `ClassicMessageRemap.collapseDoubledPeriod` collapses it to one, only right after such an
+argument. The fetch-error template (`Error: %2.`) closes with a single period after `{2}`; when
+that period repeats right away (`Timeout..`), the closing one is the LAST of the run, so the argument
+keeps the provider's own (`Timeout.`) and the collapse above gives `Error: Timeout.`. A provider
+text with a period in the middle (`Timeout. Retry`) is still cut at its first period (a single
+period is not a run), and the rest stays after the reworded sentence. The line-date warning is not reworded (it only appears on runs that import
+lines).
+
+**Not gated by the flag:** the group D entries of `ClassicMessageRemap` apply on every NEO and MCP
+exit whether or not `psd2-sync-refresh` is on, so any answer carrying those five module messages
+(for example the `sync` answer with the flag off) is reworded too. This is intended.
+
+**Cost and limits.** The wait holds the account's lock, a request and a Tomcat thread up to about
+20 s longer per sync. `psd2.sync.maxConcurrent` (default 10 per node) therefore caps concurrent
+syncs sooner: expect more `BANK_SYNC_LOCK_UNAVAILABLE` under load, and watch it at rollout. The 20 s
+is the wait budget only: the total adds the HTTP calls to Salt Edge and the import, so the SPA's
+45 s client cut can be exceeded; the SPA then falls back to polling `syncStatus` and degrades
+safely (the run still finishes and records its result).
+
+**The `MS` log row** is committed with the imported lines, inside the lock, so a run that never took
+the lock (`IN_PROGRESS`, `BANK_SYNC_LOCK_UNAVAILABLE`) writes no `MS` row. A failure to write the
+row is logged and swallowed (`logManualSync`): it never breaks the sync.
+
+"Salt Edge is still refreshing" is never `IN_PROGRESS`: to the SPA that status means "this account's
+lock is taken, poll `syncStatus`". With the flag on, `syncStatus.lastResult` also carries the `code`
+of the last answer (only then), so a reload shows the same message. **MCP:** `syncBank` calls this
+same endpoint, so it refreshes too (not a divergence of §4.12.9). Each refresh-first run writes one
+`PSD2_FINACC_LOG` row, source `MS` ("Manual sync"), with user and date from the row's own audit
+columns.
+
 *REST: `syncStatus`*, in two forms with the same answer:
 
 - `POST ?action=syncStatus` with body `{"financialAccountIds": ["<id>", ...]}`
@@ -6297,10 +6394,10 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
     `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS`** (`RoleAccessMatrix.isShownInUi`). That leaves out
     `bp-location` (window 121 is inactive), `transaction-type` (only created inline from Match
     Rule), `conversion-rate-downloader-log` (dropped from the menu, ETP-5068), and the Verifactu and
-    TicketBAI windows the Fiscal Monitor / Fiscal Configuration pages aggregate. Known gap:
-    `sii-config` and `sii-monitor` are those pages' representative windows in the matrix, so they
-    stay in the set and keep their links. A window GO stops showing goes into that set, which hides
-    it from the matrix and from these links at once;
+    TicketBAI windows the Fiscal Monitor / Fiscal Configuration pages aggregate. `sii-config` and
+    `sii-monitor` are those pages' representative windows in the matrix, so they stay in the set;
+    their link and name come from their `window` section (below). A window GO stops showing goes
+    into that set, which hides it from the matrix and from these links at once;
   - a spec with no `AD_Window` is a page the app builds itself (`not-posted-documents`,
     `dashboard`) and opens; its name comes from the header customization's
     `NeoHandler#windowDisplayName` (QA CP-12: `not-posted-documents` declares "Documentos no
@@ -6313,15 +6410,36 @@ Resolution rules (`McpToolRouterSupport.resolvePrimaryEntityName`):
   is not a translation module, so the Spanish names of its own windows (and of a window from a
   module that ships no Spanish, like Remittance) are written by `EnsureWindowNameTranslationsScript`
   on every `update.database` (QA CP-11: Invoice Inbox, Match Rule, Remittance). The key is
-  omitted when the spec has no window or the lookup fails. **Exception (ETP-6365):** when the
-  customization of the spec's header (level 0) entity declares another name
-  (`NeoHandler#windowDisplayName`, empty by default) that name wins, here and in the
-  `windowName` of the `etendo://specs` resources. `conversion-rates` uses it: "Conversión de
-  divisas" / "Currency Conversion" while `currency-conversion-v2` is on (as the SPA names it), the
-  AD name ("Rangos de conversión") while it is off.
-- `windowUrl` is `{app base URL}/{spec name}` (`McpRecordUrls.buildWindowUrl`): the spec name is
-  the app's window segment. It is omitted when no app base URL is configured. A `routeOnly` or
-  hidden spec still gets the link the record links use.
+  omitted when the spec has no window or the lookup fails. **Exceptions:** when the customization
+  of the spec's header (level 0) entity declares another name (`NeoHandler#windowDisplayName`,
+  empty by default, ETP-6365) that name wins, here and in the `windowName` of the `etendo://specs`
+  resources. `conversion-rates` uses it: "Conversión de divisas" / "Currency Conversion" while
+  `currency-conversion-v2` is on (as the SPA names it), the AD name ("Rangos de conversión") while
+  it is off. Without one, the `name` of the spec's `window` section of `MCP_CONFIG` wins (ETP-6609,
+  `McpToolTitles.declaredWindowName`): `sii-config` is named "Configuración Fiscal" / "Fiscal
+  Configuration" and `sii-monitor` "Monitor fiscal" / "Fiscal Monitor", the pages that show them.
+- `windowUrl` is `{app base URL}/{route}` (`McpRecordUrls.buildWindowUrl`). The route is the spec
+  name, which is the app's window segment (`:windowName` in `runtime-routes.jsx`), unless the spec
+  declares the page that shows it in the `path` of its `window` section of `MCP_CONFIG`
+  (ETP-6609, `McpWindowSection.appPath`): `sii-config` → `/fiscal-config`, `sii-monitor` →
+  `/fiscal-monitor`. The app serves no `/sii-config` or `/sii-monitor`, and the backend cannot read
+  the SPA's `menu.json`, so the spec carries its page as data instead of shared code naming it. The
+  key is omitted when no app base URL is configured, and when the spec's `MCP_CONFIG` is unusable
+  (no link rather than the spec-name guess). A spec whose menu item is hidden still opens when the
+  item is a `redirect` or `routeOnly` one (`fiscal-calendar` and `open-close-period-control`
+  redirect to `/calendar`, `match-rule` is `routeOnly`).
+
+  **Sweep (ETP-6609, 2026-12-09).** Every linked `W` spec of `ETGO_SF_SPEC.xml` was compared with
+  the routes the SPA serves (`menu.json` items that are visible, `redirect` or `routeOnly`, the
+  `APP_CATALOG` entries and the static routes of `runtime-routes.jsx`). Only `sii-config` and
+  `sii-monitor` were linked to a route the app does not serve; the other 43 linked specs are
+  served under their own name. A new spec whose page has another name needs a `window` section.
+- **Record links (ETP-6609).** Every `W` row also says when the session's
+  `app.recordUrlTemplate` (§4.14) does not fit it (`McpRecordUrls.addRecordLinkHints`):
+  `"recordLinks": false` when the app opens none of the spec's records — an API-only window (the
+  rule above) or a page whose `window` section says `records:false` — and the spec's own
+  `"recordUrlTemplate": "{baseUrl}/<path>/{id}"` when its records live under a declared `path`.
+  Omitted when the session template fits, and when no app base URL is configured.
 - **No menu path.** Go's menu tree lives in the SPA (`menu.json`), not in the backend, so the
   result names the window and links it but does not say under which menu group it sits.
 
@@ -6647,6 +6765,7 @@ metadata.
 | `verbs` | entity (spec applies to every entity without its own) | Hides MCP write verbs the `ETGO_SF_ENTITY` flags still enable for REST and the SPA — `create`, `update`, `delete`, `reason`, `instead` (ETP-5558). |
 | `actions` | entity (spec applies to every entity without its own) | Hides actions (declared handler actions or AD buttons) from the MCP and redirects buttons to the action to use instead — `hidden`, `redirect`, `reason` (ETP-5558). See §4.12.1.3. |
 | `list` | entity (spec applies to every entity without its own) | The columns `etendo_list` returns when the agent names none — `fields` (ETP-5848). Replaces the window's list columns. |
+| `window` | spec | Where the app shows a window spec and its records when it is not the page named after the spec — `path`, `name`, `records`, `reason` (ETP-6609). Feeds `windowUrl` / `windowName` / `recordLinks` of `etendo_discover` and the record `url`. See §4.12.2 and the section below. |
 
 ##### The `fields` section
 
@@ -6762,6 +6881,64 @@ Precedence on `etendo_list`, first match wins:
 `etendo_get` is not affected: one record is read whole. An unusable `MCP_CONFIG` is logged and read
 as unconfigured, falling back to the window's list columns — nothing is hidden that `fields` cannot
 ask for, so failing open is safe here. REST never reads the section or `GRID_SEQNO`.
+
+##### The `window` section (ETP-6609)
+
+```json
+{
+  "window": {
+    "path": "fiscal-config",
+    "name": "ETGO_FiscalConfigWindowName",
+    "records": false,
+    "reason": "The app has no SII Configuration page: it shows this window inside its Fiscal Configuration page, which opens no record by id"
+  }
+}
+```
+
+`etendo_discover` links a window spec at `{app base URL}/{spec name}`, and the record links
+(§4.14) put a record at `{app base URL}/{spec name}/{id}`, because the app routes a window by its
+spec name. A spec the app shows inside a page of another name, or in a page that does not open a
+record by its id, declares it here (`McpWindowSection`), so the links go where the user actually
+finds things:
+
+- `path` — the page's route relative to the app base URL, as `menu.json` names it: no leading
+  slash, no scheme, no `//`. Replaces the spec name in `windowUrl` and in the record links.
+- `name` — key of the page's name in the `neo_hints_<lang>.properties` catalog (or an
+  `AD_MESSAGE`), resolved in the request language through `NeoMessageText`. Replaces the AD window
+  name in `windowName`, and in the `etendo://specs` resources; the header customization's
+  `NeoHandler#windowDisplayName` still wins over it. A key no source resolves is ignored, so the
+  agent never reads a raw key as a name.
+- `records` — JSON boolean. `false` says the page opens no record by its id (it ignores the
+  `:recordId` segment, or redirects and drops it): the spec's records get no `url` and its discover
+  row says `recordLinks:false`.
+- At least one of `path`, `name` and `records`; `reason` is mandatory.
+- **Spec level only** (`McpEntityConfig.forSpec`): the window belongs to the spec.
+- **Fails closed:** an unusable spec `MCP_CONFIG` yields no `windowUrl` and no record `url`, never
+  the spec-name guess.
+
+**Which record links open (`McpWindowSection.recordPath`).** A record of a spec gets a `url` (and
+the session template applies to it) only when the spec is a `W` spec, the app shows its window
+(`McpDiscoverTool.opensAsWindow`, the same rule as `windowUrl`), its `MCP_CONFIG` is usable and
+its `window` section does not say `records:false`. The route is then the declared `path`, else the
+spec name. Before ETP-6609 every primary record got `{base}/{spec}/{id}`, including the API-only
+windows (`bp-location`, `tbai-config`, …), which the app does not route at all.
+
+**Declared today**, after checking how each page of the SPA reads the `:recordId` segment
+(ETP-6609 sweep; generated windows and the custom wrappers that pass their props on open the record):
+
+| Spec | `path` | `name` | `records` | Why |
+|---|---|---|---|---|
+| `sii-config` | `fiscal-config` | Configuración Fiscal | `false` | `FiscalConfigPage` ignores the record id |
+| `sii-monitor` | `fiscal-monitor` | Monitor fiscal | `false` | `FiscalMonitorPage` ignores the record id |
+| `fiscal-calendar` | | | `false` | `menu.json` redirects it to `/calendar` without `redirectKeepPath` |
+| `open-close-period-control` | | | `false` | same redirect to `/calendar` |
+| `general-ledger-configuration` | | | `false` | `GeneralLedgerConfigPage` ignores the record id |
+| `not-posted-documents` | | | `false` | the page lists documents of many windows, no record route |
+| `dashboard` | | | `false` | only `/dashboard` is served; widgets have no record page |
+
+`McpConfigSourcedataTest` validates every authored `window` section, checks its `name` key exists
+in both catalogs, and pins the two fiscal specs. A new page that ignores the record id, or a new
+spec shown under another route, needs a `window` section.
 
 ##### The `verbs` section (ETP-5558)
 
@@ -7756,8 +7933,9 @@ Other MCP-only refusals declared in §4.12.6:
 | a handler's 403 refusal, e.g. an aging report the role may not run (ETP-5852, M-154) | `403` with the handler's body | `error:"forbidden"` (`McpSupportInternals#errorCodeForStatus`, also for batch rows); it read `validation_error`, as if the request could be fixed |
 | `etendo_action` refused because the period is not open (`PeriodNotAvailable` / `PeriodNotValid`) (ETP-5852, M-193) | the refusal text only | also `period`: the record's `accountingDate` and the period that covers it in the calendar of the organization that controls periods — `id` (the `open-close-period-control/periodControl` record), `name`, `documentCategory` and its `status` for that category (`open`, `closed`, `neverOpened`, `permanentlyClosed`), or `exists:false` (`McpPeriodRefusal`); the keyed hint points at `period.id` |
 | `totalRows` of a paged list (ETP-5852, M-1) | core's default: while more rows remain it is an estimate, rows shown + 1 (the grid only needs to know there is more) | the real count of the records matching the filters and read predicates, on every page: `etendo_list` sends `_noCount=false`, one count query per call |
-| `etendo_list` / list `GET` with an offset at or past the end (ETP-5837, QA CP-16) | core's grid behaviour (`DefaultJsonDataService.fetch`): an empty page with `startRow > 0` is fetched again from row 0, so the first page comes back with `startRow: 0` | an empty page: `data: []`, `startRow` = the requested `offset`, `endRow` = `offset - 1` (no row served), `totalRows` unchanged (`McpListPaging#emptyPageWhenPastEnd`, applied in `handleList` right after the fetch, before the read hook). Detected structurally: core's `startRow` differs from the requested offset only when it restarted. Before, `etendo_list(offset:7)` over 7 rows answered the same 7 rows, so an agent paging until an empty page never got one. The REST list keeps core's answer. A customization that serves the list itself (read provider) pages on its own and is not affected |
+| `etendo_list` / list `GET` with an offset at or past the end (ETP-5837, QA CP-16) | core's grid behaviour (`DefaultJsonDataService.fetch`): an empty page with `startRow > 0` is fetched again from row 0, so the first page comes back with `startRow: 0` | an empty page: `data: []`, `startRow` = the requested `offset`, `endRow` = `offset - 1` (no row served), `totalRows` unchanged (`McpListPaging#emptyPageWhenPastEnd`, applied in `handleList` right after the fetch, before the read hook). Detected structurally: core's `startRow` differs from the requested offset only when it restarted. Before, `etendo_list(offset:7)` over 7 rows answered the same 7 rows, so an agent paging until an empty page never got one. The REST list keeps core's answer. A customization that serves the list itself (read provider) and pages it on its own is not affected; one that does not is paged by `McpProvidedReadShaper#page`, which answers the same empty page (ETP-6248) |
 | `etendo_list` filter value of the wrong type — a word on a number, a date that is not `YYYY-MM-DD`, a boolean other than `true`/`false`, on equality, `gt/gte/lt/lte`, `between` and every `in` element (ETP-5914, ETP-5852) | n/a (the REST list takes core's criteria) | **422 `validation_error`** with `field`, `expectedType` and `received`, nothing read (`McpBusinessFilters#formatHqlValue`). Before: a number answered 500 `DataException`, a date was cleaned to empty and the filter matched everything, a boolean read as `false` |
+| `etendo_list` `filters` / `orderBy` on a list a customization serves in its READ pre-phase — `product/stock`, `product/price`, `purchase-invoice/paymentDetails`, the invoices' `accounting`, `financial-account/accountingConfiguration`, `general-ledger-configuration/General`, `not-posted-documents/header` and every other one (ETP-6248) | the handler's own body: query params it does not read are ignored, as any REST query string param is | a filter the customization reads is its input and is left to it; any other is applied to the rows before paging with the generic operators, or refused with **422 `unknown_filter_field`** when no row carries it; `orderBy` likewise sorts the rows or is refused. `totalRows` is the count after filtering (§4.12.46) |
 | list of `contacts/customer` or `contacts/vendorCreditor` without `parentId` (ETP-5852) | every business partner — the role tabs carry no AD filter | only the partners holding the role (`isCustomer` / `isVendor`), via the `readPredicates` of `handlers.ContactCustomerTabHandler` / `ContactVendorTabHandler` (`ContactRoleListScope`, MCP origin only; the same classes carry the contact type guard); a list with `parentId` is unchanged |
 | payment header buttons `aPRMAddScheduledpayments`, `aprmExecutepayment`, `aPRMReversePayment`, `aPRMReconcilePayment`, `aeatsiiSend`, `etblkpBulkposting`, `posted`, `psd2GenerateBankPayment`, and `retryPisPayment` / `pisPaymentStatus` on the payment record | served | **405** (`MCP_CONFIG.actions.hidden`), absent from `view:"actions"` |
 | payment header *Eliminar* (`eTPRRemovePayment`) on a void (`RPVOID`) or `pisLocked` payment | **served** — the handler does not refuse it; the SPA simply does not offer the button there | **422**, nothing changed (`ReactivatePaymentHandler`, MCP origin only). On any other status it reactivates and deletes on both channels |
@@ -9304,7 +9482,7 @@ Two things now emit it (`McpRecordUrls`):
 "app": {
   "baseUrl": "https://go.experimental.etendo.cloud",
   "recordUrlTemplate": "{baseUrl}/{spec}/{id}",
-  "hint": "Build a link to any record as {baseUrl}/{spec}/{id}, … Only a spec's primaryEntity has a page of its own — link a line record to its header."
+  "hint": "Build a link to any record as {baseUrl}/{spec}/{id}, … Only a window spec (type W) has record pages, and only its primaryEntity — link a line record to its header. A spec row with its own recordUrlTemplate uses that one instead; a row with recordLinks:false has no record pages, so link its window (windowUrl) instead. …"
 }
 ```
 
@@ -9318,7 +9496,7 @@ link to their documents is the contacts action `portalLink`. The discover `hint`
 Asked for "the portal link of customer X, to send by WhatsApp", the agent handed over the contact's
 record url in every pilot run, a link the customer cannot open.
 
-Two rules keep the links honest, and both are enforced in code:
+Three rules keep the links honest, and all are enforced in code:
 
 1. **No configured base, no link.** The base comes from
    `PublicUrlResolver.resolveConfiguredAppBaseUrl()` (`etendo.go.app.baseUrl` / `ETGO_APP_BASE_URL`)
@@ -9329,6 +9507,14 @@ Two rules keep the links honest, and both are enforced in code:
    link, because an agent publishes it either way.
 2. **Only a spec's primary entity (tab level 0) has a route.** A line record gets no `url`; the
    agent is told to link to its header.
+3. **Only a page that opens the record (ETP-6609).** `McpWindowSection.recordPath` decides the
+   route: none for a non-`W` spec, for a window the app does not show (`opensAsWindow`) and for a
+   spec whose `window` section of `MCP_CONFIG` says `records:false` (a page that ignores the
+   record id, or a redirect that drops it); the declared `path` for a spec shown under another
+   route; the spec name otherwise. No route, no `url` (`etendo_get`, `etendo_create`,
+   `etendo_update`, the customization-served writes and `etendo_batch` alike), and the spec's
+   discover row says `recordLinks:false` so the agent does not build one from the template. See
+   §4.12.6, "The `window` section".
 
 A proxied deployment therefore **must** set `etendo.go.app.baseUrl` to the public app URL, the same
 property the image upload URL depends on.
@@ -9727,6 +9913,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Names Classic-only UI | `ETVFAC_invoice_type_rectifying`, `ETVFAC_reversed_invoice`, `AEAT349_CINVREV_CHECK`, `AEATSII_EmptyCertificatePath`, `TBAI_CertificateNotValid`, `AEATSII_InvoiceManualSending`, `AEAT390_MARSHALLERROR`, `AEAT303_Periodicity_NotValid`, `AEAT349_Periodicity_NotValid`, `AEAT303_Period_NotDetected`, `AEAT349_Period_NotDetected`, `ETVFAC_Missing_DocType_Config`, `AEATSII_SII_ACCRUAL_DATE_EMPTY`, `TBAI_ConfigNotFound` |
 | Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
+| PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
 
 `ENTRIES` is the source of truth; keep this table in step with it.
@@ -16741,7 +16928,7 @@ verdict. Shared code names no entity; the handlers' customizations declare their
 | goods receipt, goods shipment, return to vendor, customer return | `documentAction` (contract): `DR` only, `valuesByStatus` `DR` → CO, `CO` → none, with the "corrected with a return" note; a `docAction` outside `CO` answers 422 with that sentence as `hint`. `importOrderLines` / `importReceiptLines` / `importShipmentLines` and their `available*` lists: `DR` (the `id` is the draft target; ETP-5713). `createPurchaseInvoice`, `createDraftInvoice`, `createPurchaseReturn`, `createReturn`, `rectifiableInvoices`, `createReturnInvoice`: `CO`. `cloneRecord`: any state |
 | goods receipt, goods shipment | **derived** (ETP-5714 follow-up, `InOutInvoiceAvailability`): `createPurchaseInvoice` / `createDraftInvoice` is `availableNow:false` when `NeoInvoiceSupport.computePendingQtyPerLineOrThrow(id, true)` is empty, i.e. everything is invoiced ("Nothing is left to invoice") or only a draft invoice covers it (the same question as `pendingExists`, and the call's own "has nothing left to invoice" refusal); a failed lookup answers "nothing derived" and is logged by `McpDeclaredActions.unavailableFor` |
 | return documents | `createReturnInvoice` is also **derived**: a completed return with a non-voided factura rectificativa is `availableNow:false` ("calling it again is refused with 409 `returnInvoiceAlreadyExists` and creates nothing, unless `allowDuplicate:true` is passed" on the return to vendor; "…: one per return, as on the screen." on the customer return, ETP-6026), from `ReturnShipmentUtils.fetchPreviousReturnInvoices`, the query behind `hasReturnInvoice` |
-| purchase and sales invoice | `post`: `CO` and `posted` not `Y`; `unpost`: `CO` and `posted` = `Y`; import actions: `DR`. `documentAction` (AD button, `MCP_CONFIG.valuesByStatus`): `DR` → CO, `IP` → CO, `CO` → RE only: the screen offers Reactivate and nothing else on a completed invoice, and Confirm on a draft (its menu, the bulk bar and every custom component were searched: none sends RC or VO), and a classic reversal of an issued invoice is a fiscal risk next to the factura rectificativa flow. `valuesByStatus` itself is advisory, so the invoice header entities also carry `MCP_CONFIG.actions.values: {"DocAction": ["CO","RE"]}`, which IS enforced: `etendo_action` and each item of `etendo_action_batch` (both go through `McpDeclaredActions.precheck`) answer **422** `422 validation_error` listing `allowedValues` for any other `docAction` (RC, VO, PR, AP, CL, XL...), and the actions view narrows `actionValues` to the two. `etendo_update` cannot run a document action (the CRUD layer never calls a process; `documentAction` is a system field there). MCP-only: the REST and SPA layers never read `MCP_CONFIG`. Derived: RE is ruled out (`unavailableValues`) when `InvoiceReactivationGuard` would refuse it (fiscally accepted and already rectified). `RE` on a posted invoice un-posts it first, on the server, for every channel (ETP-5684, §4.12.36); when RE is ruled out nothing is un-posted |
+| purchase and sales invoice | `post`: `CO` and `posted` not `Y`; `unpost`: `CO` and `posted` = `Y`; import actions: `DR`. `documentAction` (AD button, `MCP_CONFIG.valuesByStatus`): `DR` → CO, `IP` → CO, `CO` → RE only: the screen offers Reactivate and nothing else on a completed invoice, and Confirm on a draft (its menu, the bulk bar and every custom component were searched: none sends RC or VO), and a classic reversal of an issued invoice is a fiscal risk next to the factura rectificativa flow. `valuesByStatus` itself is advisory, so the invoice header entities also carry `MCP_CONFIG.actions.values: {"DocAction": ["CO","RE"]}`, which IS enforced: `etendo_action` and each item of `etendo_action_batch` (both go through `McpDeclaredActions.precheck`) answer **422** `422 validation_error` listing `allowedValues` for any other `docAction` (RC, VO, PR, AP, CL, XL...), and the actions view narrows `actionValues` to the two. `etendo_update` cannot run a document action (the CRUD layer never calls a process; `documentAction` is a system field there). MCP-only: the REST and SPA layers never read `MCP_CONFIG`. Derived: RE is ruled out (`unavailableValues`) when `InvoiceReactivationGuard` would refuse it (fiscally accepted and already rectified, or held by a remittance, ETP-6247 CP-43). `RE` on a posted invoice un-posts it first, on the server, for every channel (ETP-5684, §4.12.36); when RE is ruled out nothing is un-posted |
 | purchase and sales order | `createGoodsReceipt` / `createShipment`, `createPurchaseInvoice` / `createDraftInvoice`: `CO`; **derived** (ETP-5714 follow-up, `OrderDocumentAvailability.unavailable(subject, Flow)`): the goods action is `availableNow:false` when no line has quantity left to receive/ship (`InOutLineFromOrderFactory.collectPendingLines`, the call's own rule) or a draft receipt/shipment covers it (the reason names the draft), the invoice action when no line has quantity left to invoice (ordered minus invoiced with the ordered sign) or a draft invoice of the order exists (HQL over active `Invoice`s and lines by `salesOrder` or by its lines, restricted to the clients and organizations the role reads inside the query itself, since `Session.createQuery` applies no readable filter, the app's "needs an invoice" rule), each with a reason that says what to do instead; each action is judged on its own, so a failure in one is logged at warn and does not drop the Reactivate advice or the other action. Advisory, and the calls agree: the invoice actions refuse a linked draft with 409 `draftInvoiceExists` unless `allowDuplicate:true` (see "From an order" in §4.12.9). `documentAction` (`MCP_CONFIG.valuesByStatus`): `DR` → CO; `IP` → CO; `CO` → RE, on the sales order (ETP-5704 QA, ETP-6026) and on the purchase order (ETP-6108): the app does not offer Close, Void or Prepare on either. Derived: RE is ruled out while the order has linked shipments, receipts or invoices (`AbstractOrderHeaderHandler.hasLinkedDocuments`, the query behind the UI flag; enforced on the sales order and, since ETP-6108, the purchase order by `OrderReactivationGuard`); on the **sales order** and the **purchase order** every `documentAction` value outside the allow-list of the record's status is ruled out (CL and VO with their own reasons; `SalesOrderHeaderHandler` / `PurchaseOrderHeaderHandler.unavailableActions` over `OrderDocActionPolicy`, ETP-5704 QA, ETP-6026, ETP-6108: the app does not offer Close; enforced by `DocActionRefusalGuard`). Reactivate with linked documents is advised and enforced (`OrderReactivationGuard`, 400) on both; the purchase order answers with its own `ETGO_PurchaseOrderReactivateLinkedDocs` (goods receipts or invoices; sales keeps `ETGO_OrderReactivateLinkedDocs`) Sales quotation: `documentAction:RE` is ruled out on any quotation whose `documentStatus` is not `VO` (`SalesQuotationHeaderHandler.unavailableActions`, enforced in its pre-hook) |
 
 The `documentAction` values come from core's `ActionButtonUtility.docAction` (the real transitions), not from the AD list:
@@ -16989,6 +17176,40 @@ a generic comma join — `tools/app-shell/src/lib/backendErrors.js`'s `joinWithC
 `Block#fiscalSystems` now, not the comma-joined string it used to be, so its two SPA consumers can apply
 the same conjunction join. `rectificativas` stays a plain comma-joined-on-render array throughout. Same
 code path on every channel, so no divergence to declare here.
+
+**ETP-6247 CP-43 — `InvoiceReactivationGuard` has a second, independent reason: the invoice is in a remittance.**
+Reactivating (`documentAction=RE`) a sales or purchase invoice whose payment-schedule detail is held by a
+remittance is refused **before anything is touched** (before `ReactivationUnpost`): until now the SPA
+un-posted, then `RE` died on the `rem_remline_finpayschdet` foreign key (or Classic answered "La factura tiene
+pagos relacionados. <payment no>", the number of the payment, not of the remittance). The fiscal reason
+(ETP-5745) is evaluated first; the remittance one only when the fiscal one does not apply. Condition: an
+**active** `REM_RemittanceLine` of a remittance whose `remittanceStatus` is not `AN` that points to the invoice
+by either path: `FIN_Payment_ScheduleDetail_ID` (draft remittance, `PE`) or `FIN_Payment_ID` (processed: the
+payment's details link back to the invoice's schedule details). It is a data fact, so it applies with or
+without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
+- **422** (`checkReactivation`, same flat shape as the fiscal one): `messageKeys=["ETGO_InvoiceReactivateInRemittance"]`
+  (a plain string key, not an `AD_MESSAGE`, ETP-5692 precedent); `messageParams.remittances` (array of document
+  numbers, ordered), `messageParams.remittanceStatuses` (status code of each, same order), `messageParams.remittanceStatus` and `messageParams.remittanceId` (status code and id of the
+  first, which the SPA opens); English `message` fallback, e.g. "Invoice is in remittance 1000028 (PE). Remove it
+  from the remittance to edit it."; with several, each carries its own status: "Invoice is in remittances 1000006 (CP), 1000045 (PE). ...".
+  The closing sentence follows the status of the **first** remittance (`Block#remittanceHint`, mirroring the SPA wording):
+  `PE` (or any other) "Remove it from the remittance to edit it."; `PR`/`SB` "Reactivate the remittance and remove the invoice
+  from it to edit it."; `CT`/`CP` "The invoice is already collected in that remittance and cannot be edited."; `PT`/`PP` the same
+  with "paid" (with several remittances, "the first remittance"). A collected/paid remittance offers no removal advice, so an
+  agent does not try to delete its line. `messageKeys`/`messageParams` do not change with it. The availability advisory below
+  shares the same sentence.
+- **Query cost.** `REMITTANCES_HOLDING_INVOICE_HQL` runs on every single-invoice GET of a processed invoice; it is restricted to
+  the invoice's tenant (`rl.client.id = :client`) and resolves the invoice's schedule details / payments first
+  (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
+  still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
+  because it only holds remittance lines.
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` whenever
+  `reactivationBlocked` is `true` (it stays `true` for either reason); for `remittance`,
+  `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
+  are absent. The fiscal reason keeps its fields unchanged.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with the advisory
+  "This invoice cannot be reactivated: it is in remittance 1000028 (PE). Remove it from the remittance to edit it." (the closing sentence follows the first remittance's status, as above).
+Same guard and same code path on REST and MCP, so no divergence to declare in §4.12.9.
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the
@@ -18558,3 +18779,66 @@ documentation describe Etendo Classic.
   - Telemetry verb `how_to`.
 - Nothing reaches a claude.ai/desktop model that answers without searching any tool; the connector's
   display name, chosen by the user, is the only text it sees up front.
+
+#### 4.12.46 `etendo_list` filters and sorts a list a customization serves (ETP-6248)
+
+**The problem.** A customization that answers a list GET in its READ pre-phase
+(`McpHookExecutor#runReadProvider`) — to enrich the rows, or because the entity has no tab — takes
+the list out of the generic query, which is where `McpQuerySupport#buildWhereFromFilters` applies
+and validates `filters`. `McpProvidedReadShaper` paged and projected such a list (ETP-5852) but did
+not filter it, so on `product/stock`, `product/price`, `purchase-invoice/paymentDetails`,
+`purchase-invoice/accounting`, `sales-invoice/accounting`,
+`financial-account/accountingConfiguration`, `general-ledger-configuration/General` and
+`not-posted-documents/header`, `filters:{nope:1}` answered 200 with every row and `orderBy` did
+nothing — the silent drop ETP-5184 had closed on the generic path.
+
+**What happens now** (`McpProvidedListQuery`, MCP only). The params the customization is handed are
+an `McpReadProviderInputs` map that records which keys it looks up. After it answers, each filter
+key is settled in this order:
+
+1. **The customization read it** — it is its own input (`businessPartnerId` and `months` of
+   `contacts/bp-stats`, `document` / `dateFrom` / `dateTo` / `accountingStatus` of
+   `not-posted-documents/header`, `selectedOrgId` of `general-ledger-configuration/General`) and is
+   left to it. Only plain values reach a customization, so an operator on one of its inputs is refused
+   (`422 validation_error`, "send it as a plain value").
+2. **It is the parent link naming the `parentId` the customization read** — the scope it already
+   applied, not a row condition (the stock rows do not name their product).
+3. **A row carries it** — applied to the rows **before paging**, with the generic path's operators:
+   exact match, `gt` / `gte` / `lt` / `lte`, `between`, `in`, `contains`. The type is read from the
+   rows: a number compares by value, a boolean as a boolean, an ISO date or date-time by its date,
+   a field with a `$_identifier` companion is a reference compared by id (and `contains` on it is
+   refused, as on the generic path), anything else as exact text. A value of the wrong type, an
+   unknown operator or a malformed `between` / `in` gets the generic path's 422.
+4. **Otherwise** — **422 `unknown_filter_field`**, with `available` naming the fields the rows
+   carry and the inputs the customization reads. A `$` companion key is always refused this way,
+   even when every row carries it (`warehouse$_identifier`): it is display data, not a field, and
+   the generic path refuses it with the same code and message. Filter on the field itself
+   (`warehouse`, by id) instead.
+
+`orderBy` (comma-separated, `-field` or `field desc`) is left to a customization that read
+`_sortBy`; otherwise it sorts the rows before paging — a reference by its identifier, nulls last
+ascending and first descending, `id` as the tie-break — or is refused (`orderBy` not available)
+when no row carries the field. A named `status` filter is an HQL fragment and cannot be evaluated on
+rows: on these lists `status` is a plain row field, as on an entity that declares no named filters
+(none of the eight above declares any).
+
+**Edge cases.**
+- **Empty list.** With no rows to read fields from, a key is judged against the fields the spec
+  declares for the entity (`McpQuerySupport#availableFilterNames`). A tab-less entity declares none,
+  so nothing is judged there and the answer stays the empty list.
+- **A customization that paged itself** (it read `_startRow` / `_endRow`) returned a page; filtering
+  or sorting that page would not give the right page of the whole list, so a filter or sort it did
+  not take is refused instead.
+- **A customization that read the params as a whole** (`entrySet`, `keySet`, a copy) saw every
+  filter; nothing is applied after it, and it is paged as before.
+- **A body that is not a row list** (a summary object) has nothing to filter: every filter and the
+  sort must be the customization's inputs, or they are refused.
+
+**`totalRows`.** On these lists it is now the number of rows **after** filtering, before paging —
+the same meaning as on the generic list (§4.12.9, ETP-5852 M-1). Without filters it is unchanged:
+the larger of the rows returned and the customization's own total. Paging is also applied whenever
+the customization did not read the paging params; before, a list of at most `limit` rows ignored
+`offset`.
+
+**REST is unchanged**: the SPA reads the customization's own body; the map, the filtering and the
+refusals exist only on `etendo_list` (declared in §4.12.9).
