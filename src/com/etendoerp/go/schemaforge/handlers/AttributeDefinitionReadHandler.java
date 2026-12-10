@@ -28,7 +28,9 @@ import org.codehaus.jettison.json.JSONObject;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.attributes.AttributeTargetResolver;
+import com.etendoerp.go.attributes.AttributeDefinitionValueCount;
 import com.etendoerp.go.attributes.AttributeListRequest;
+import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
@@ -66,7 +68,8 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
    * while it is off. With the flag on, a write naming a window that does not accept custom fields is
    * refused with 422 {@code custom_fields_window_not_allowed} (the definition event handler enforces
    * the same rule as a backstop for every write path), and {@code ?attrSpec=} naming such a window
-   * with 400.
+   * with 400. A list read with {@code ?attrRecord=<id>} (and {@code attrSpec}) answers the custom fields of that one
+   * record instead of the definition list ({@link AttributeRecordValues#read}, ETP-6588).
    */
   @Override
   public NeoResponse handle(NeoContext context) {
@@ -85,13 +88,17 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     if (StringUtils.isNotBlank(attrSpec) && !CustomFieldTargets.isAllowed(attrSpec)) {
       return CustomFieldTargets.windowNotAllowed(400);
     }
+    if ("GET".equals(context.getHttpMethod()) && !context.isReadById()
+        && AttributeRecordValues.isRecordRead(context.getQueryParams())) {
+      return AttributeRecordValues.read(context.getQueryParams());
+    }
     if (context.getRequestBody() == null || "GET".equals(context.getHttpMethod())
         || !context.getRequestBody().has(SPEC_FIELD)) {
       return null;
     }
     String specId = specIdOf(context.getRequestBody().opt(SPEC_FIELD));
     SFSpec spec = StringUtils.isBlank(specId) ? null : OBDal.getInstance().get(SFSpec.class, specId);
-    return CustomFieldTargets.isAllowed(spec) ? null : CustomFieldTargets.windowNotAllowed(422);
+    return CustomFieldTargets.isAllowed(spec) ? null : CustomFieldTargets.windowNotAllowed(CustomFieldTargets.HTTP_UNPROCESSABLE);
   }
 
   /** The spec id a write body carries: a reference object's {@code id}, a plain id, or {@code null}. */
@@ -102,13 +109,21 @@ public class AttributeDefinitionReadHandler implements NeoHandler {
     return value == null || JSONObject.NULL.equals(value) ? null : String.valueOf(value);
   }
 
+  /**
+   * Replaces a {@code ?attributeTargets=true} read with the windows that accept custom fields, and adds
+   * {@code valueCount} to every row of any other definition read, list or by id
+   * ({@link AttributeDefinitionValueCount}, ETP-6588). A record read ({@code ?attrRecord=}) is left as it is.
+   */
   @Override
   public NeoResponse afterHandle(NeoContext context) {
     if (context == null || context.getEndpointType() != NeoEndpointType.CRUD
-        || !"GET".equals(context.getHttpMethod()) || context.isReadById()
-        || context.getQueryParams() == null
-        || !"true".equalsIgnoreCase(context.getQueryParams().get(TARGETS_PARAM))) {
+        || !"GET".equals(context.getHttpMethod())
+        || AttributeRecordValues.isRecordRead(context.getQueryParams())) {
       return null;
+    }
+    if (context.isReadById() || context.getQueryParams() == null
+        || !"true".equalsIgnoreCase(context.getQueryParams().get(TARGETS_PARAM))) {
+      return AttributeDefinitionValueCount.attach(context.getPreviousResult());
     }
     try {
       JSONArray rows = new JSONArray();

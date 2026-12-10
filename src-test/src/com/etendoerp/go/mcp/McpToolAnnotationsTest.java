@@ -45,13 +45,16 @@ class McpToolAnnotationsTest {
       "etendo_list_attachments", "etendo_delete_attachment", "etendo_get_document_pdf",
       "etendo_send_document_email", "etendo_request_document_extraction_upload",
       "etendo_extract_invoice_document", "etendo_generate_amortization_plan", "etendo_feedback", "docs",
-      "etendo_job_status", "etendo_job_cancel", "etendo_whoami", "etendo_how_to", "etendo_routine");
+      "etendo_job_status", "etendo_job_cancel", "etendo_whoami", "etendo_how_to", "etendo_routine",
+      // ETP-6568: the consolidated report and upload tools.
+      "etendo_report", "etendo_request_upload", "etendo_get_upload");
 
   @Test
   void readOnlySetIsPinned() {
     assertEquals(Set.of("etendo_list", "etendo_get", "etendo_schema", "etendo_discover", "etendo_selectors",
         "etendo_defaults", "docs", "etendo_widget", "etendo_vector_search", "etendo_get_image_upload",
-        "etendo_list_attachments", "etendo_job_status", "etendo_whoami", "etendo_how_to"),
+        "etendo_list_attachments", "etendo_job_status", "etendo_whoami", "etendo_how_to",
+        "etendo_report", "etendo_get_upload"),
         McpToolAnnotations.READ_ONLY);
     assertEquals(Set.of("etendo_send_document_email", "etendo_extract_invoice_document"),
         McpToolAnnotations.OPEN_WORLD);
@@ -111,6 +114,12 @@ class McpToolAnnotationsTest {
     // email (or a DUPLICATE refusal), and what was delivered cannot be taken back.
     assertHints("etendo_send_document_email", false, true, false);
     assertHints("etendo_request_attachment_upload", false, true, false);
+    // ETP-6568: one report tool, read-only like every generate_* it replaced; the ticket lookup
+    // reads. etendo_request_upload is NOT additive: purpose:"attachment", main:true replaces the
+    // previous main file, the same reason etendo_request_attachment_upload is not.
+    assertHints("etendo_report", true, false, true);
+    assertHints("etendo_get_upload", true, false, true);
+    assertHints("etendo_request_upload", false, true, false);
     // ETP-5715: staging a PDF adds a temporary file and a link and replaces nothing.
     assertHints("etendo_request_document_extraction_upload", false, false, false);
     // ETP-6583: caches its reading on a staged file (not read-only) and sends the PDF to an

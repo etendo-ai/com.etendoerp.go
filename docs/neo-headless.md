@@ -201,9 +201,9 @@ OAuth2 tokens (MCP clients, API keys, `client_credentials`) carry these scopes:
 | Scope | Grants |
 |-------|--------|
 | `etendo:read` | REST `GET`/`HEAD`; MCP read tools and resources |
-| `etendo:write` | REST writes **except** action routes and process specs (below); MCP write tools (`etendo_create`, `etendo_update`, `etendo_delete`, image upload) |
+| `etendo:write` | REST writes **except** action routes and process specs (below); MCP write tools (`etendo_create`, `etendo_update`, `etendo_delete`, `etendo_request_upload` and `etendo_get_upload`, ETP-6568) |
 | `etendo:process` | REST action routes `POST /{spec}/{entity}/{id}/action/{name}` and `POST` on a process spec; MCP `etendo_action` and per-spec process tools (ETP-5783: same scope as the REST action route) |
-| `etendo:report` | MCP `generate_*` report tools |
+| `etendo:report` | MCP `etendo_report` (ETP-6568; the legacy `generate_*` names, no longer listed, still ask for it) |
 | `etendo:*` | everything above |
 
 **Deprecated aliases.** The scopes were called `neo:read`, `neo:write`, `neo:process`,
@@ -1091,7 +1091,7 @@ Inside one batch request, `NeoCalloutDiscardMemory` (held by `NeoBatchScope`, op
 - a row that leaves one of the kept fields blank, or triggers with another value, has another key
   and runs the callout;
 - the memory exists only when the request opted in and the kill switch is off; it dies with the
-  request (`finally`), is never consulted outside `/sws/neo/batch` and `etendo_batch`, and is wired only into the create cascade (`NeoCrudHandler#executePostCalloutCascade`)
+  request (`finally`) — or, for an async job, with the job whose committed rows it spans (§4.3.7, ETP-6540) — is never consulted outside `/sws/neo/batch` and `etendo_batch`, and is wired only into the create cascade (`NeoCrudHandler#executePostCalloutCascade`)
   — not the `/defaults` endpoint, not the interactive callout, not `executeCalloutsForTriggerFields`.
 
 Logged as `[NEO-PERF] batch callout skip learned key=… outputs=…` when a key becomes skippable, and
@@ -1111,7 +1111,9 @@ the default sales/purchase tariff version (keyed by direction + client + current
 rule for any new use: the key carries everything the lookup reads, namespaced by the owning class, so
 two operations that would get different answers never share one. The memo is dropped whenever the
 DAL session changes — a process committing mid-batch closes it, and a DAL object loaded before that
-is detached.
+is detached. In an async job the answers that do not belong to a session also cross to the next
+committed rows and die with the job, and the DAL answers cross while the job keeps their session
+open (see "Per-job batch state" below).
 When the batch closes it logs one line with the hits and misses per namespace (owning class +
 lookup name), e.g. `[NEO-PERF] batch memo BatchService|spec hits=39 misses=1, BatchService|entity
 hits=36 misses=4, …`; nothing is logged for a batch that memoized nothing.
@@ -1936,6 +1938,42 @@ nothing), so each record is deleted in its own transaction, a record in use fail
 `processedRows` / `totalRows` give the progress. The SPA's grid "Delete selected" uses this path for two
 or more rows (`useBulkRowDelete`): one request instead of one `DELETE` per row, paced by the job workers
 rather than by the browser.
+
+**Per-job batch state (ETP-6540).** Each row of an async job is its own `executeBatch` (own scope, own
+commit), which used to make every row pay the "first row" cost the synchronous batch pays once: a new
+Hibernate session that read the configuration (`SFSpec`, `SFEntity`) and the master data again, and
+an empty callout-discard memory. Two changes give the rows of a job what the rows of a synchronous
+batch share:
+
+- **The session is kept across committed rows.** Inside a job, `executeBatch` commits with
+  `SessionHandler.commitAndStart()` instead of `commitAndClose()`. After the row,
+  `BatchJobService.OBContextBinder.endRow(committed)` keeps that session for the next row: it rolls
+  back whatever ran after the commit (the after-commit actions; a session with pending changes is
+  closed instead) and begins a new transaction. A row that is refused, throws or fails to commit is
+  rolled back and its session closed, so the next row starts from a clean session. The session is
+  also closed every 100 committed rows (`ROWS_PER_SESSION`, bounds the first-level cache) and at the
+  end of the job. Reads see what the session already loaded, the same exposure as a synchronous
+  batch, which keeps one session for all its rows. The commit per row and the per-row result are
+  unchanged.
+- **What the committed rows learned is carried.** `BatchJobService.execute` opens a
+  `NeoBatchScope.JobCarry` around the row loop (closed in the same `finally` as `unbind()`, so a pooled
+  thread never keeps it). A row starts from the callout-discard decisions, the memo answers that do
+  not belong to a DAL session (`null`, `String`, `Boolean`, `Number`, `Enum`, decided on the stored
+  value), the DAL memo answers of the last committed row while their session is still the current
+  one, and the kill-switch answer (read once per job). A row that is refused, throws or fails to
+  commit contributes nothing but its counters (`BatchService` calls `NeoBatchScope.markCommitted()`
+  right after the commit).
+
+A synchronous batch is unchanged. The `[NEO-PERF] batch callout skip…` and `batch memo … loadMs=`
+summaries are logged once per job (`loadMs` is the summed load time of the misses), and each job ends
+with `[NEO-PERF] batch job id=… rows=… ops=… run=…ms store=…ms` (row execution vs
+`readControl`+`flush` store traffic). The SPA import polls a job every 500 ms (`JOB_POLL_INTERVAL_MS`);
+after a failed poll, or a 429 without `Retry-After`, it still waits 2 s, so its outage tolerance is
+unchanged. A caller that sets its own `pollIntervalMs` (bulk delete, 750 ms) waits that interval in
+both cases, as before. Each status `GET` also runs the stale-job sweep (`housekeeping(false)`):
+measured on a local environment, the sweep `UPDATE` matches no row and takes ~0.1 ms through the
+`etgo_batch_job_active` partial index, against ~19 ms for the whole status round trip (mostly the
+request's authentication); a 1000-row import makes ~300 status calls in total. It is not throttled.
 
 #### Failure body: `message` + `messageKeys` (ETP-5316)
 
@@ -4704,8 +4742,8 @@ record (complete, cancel, post, …), not the full editable/read-only column lis
 
 Some actions have no AD button column behind them: they are served by a `NeoHandler` on a spec
 whose routes are its own. The first one is **`bank-reconciliation`** (`ReconciliationHandler`), a
-report spec (`SPEC_TYPE=R`) the SPA drives through `?action=` query routes. Its `generate_*` tool
-stays retired (IMP-19: it is not a report generator); its actions are published instead.
+report spec (`SPEC_TYPE=R`) the SPA drives through `?action=` query routes. It is not offered in
+the `etendo_report` spec enum (it used to get no `generate_*` tool either) and stays retired (IMP-19: it is not a report generator); its actions are published instead.
 
 - **Declaration.** `NeoHandler#actionContracts()` returns `Map<String, NeoActionContract>` (empty by
   default). `NeoActionContract` (`schemaforge/util`) carries the name, a description, whether it
@@ -7938,7 +7976,7 @@ Other MCP-only refusals declared in §4.12.6:
 | context of a read's pre-phase (ETP-5852) | n/a | `McpHookExecutor#runReadProvider` marks it `mcpOrigin`, like every other MCP hook context |
 | journal entries of a sales invoice (ETP-5852, M-81) | neither invoice window shows an accounting tab | `sales-invoice/accounting` is published read-only like `purchase-invoice/accounting` (`FactAcctHandler`, `parentId` = the invoice); `renderTab:false`, so the app is unchanged |
 | a user's roles (ETP-5852, M-201) | the Users window's role chips (`SFUserRoleAssignments`) | read-only declared action `user/user` → `roles`: `{userId, administrator, roles:[{id,name}]}` (applied template roles + client admin), administrators only (403 otherwise); assigning stays in the app (`UserRolesReadAction`) |
-| a report spec's `AGENT_PROMPT` (ETP-5852, M-228) | n/a | appended to the `generate_<report>` tool description, as a window's reaches `etendo_discover` (`ToolRegistry#buildReportTool`) |
+| a report spec's `AGENT_PROMPT` (ETP-5852, M-228) | n/a | in the report's `etendo_discover({spec})` entry (`agentPrompt`), as a window's does. Until ETP-6568 it was appended to the `generate_<report>` tool description; the one `etendo_report` tool carries no per-report text, only one catalog line per report (§4.12.48) |
 | organization signing certificate status (ETP-5852, M-170) | the fiscal configuration's expiry warning (`GET /sws/neo/certificate`) | read-only declared action `organization/organization` → `certificate`: `{exists, validTo, daysLeft}`, never the file or its password; an organization outside the role's readable organizations answers 404 (`OrganizationCertificateAction`, `@NeoExtension`; both read `NeoCertificateHelper#activeCertificateExpiry`, and both return `validTo` as ISO `yyyy-MM-dd` — the REST endpoint returned a localized `dd/MM/yyyy` until ETP-6053, which the browser read month-first; the day is the calendar day of the stored instant in the server's default timezone on both paths, so servers in different zones can differ by one day at a UTC-midnight edge — decided and kept, pinned by `NeoCertificateHelperTest`) |
 | billing preferences sent on a contact create (ETP-5852, M-106) — `priceList`, `paymentTerms`, `paymentMethod`, `account`, `customerBlocking` and their purchase twins | cleared by `BusinessPartnerHandler` (the form fills them after the contact exists) | a value the agent itself sent is kept, the defaults pass's are still cleared; the handler declares them in `NeoHandler#createUnsetFields`, so `view:"create"` no longer marks them `serverDefaulted` and `etendo_defaults` no longer offers them (`McpServerResolvedFields#unsetOnCreate`, `McpDefaultsView#withoutExcluded`) |
 | `etendo_defaults` on a field the agent surface excludes, e.g. `goods-receipt/goodsReceiptLine.operativeUOM` (field `MCP_CONFIG` `included:false`) (ETP-5852, M-119) | served with every included field | dropped, with its `$_identifier` (`McpDefaultsView#withoutExcluded`): a field the agent may not send is not a default to offer |
@@ -9294,7 +9332,8 @@ else the user's default language, §4.12.45). Only the title is localized; the
 | Tool kind | Title source |
 |---|---|
 | Fixed (`etendo_list`, `docs`, ...) | `mcp/messages/mcp_titles_<lang>.properties` (`en`, `es`), English fallback |
-| Process (`complete_order`) and report (`generate_*`) | Translated name of the spec's AD_Process, else its AD_Window |
+| Process (`complete_order`) | Translated name of the spec's AD_Process, else its AD_Window |
+| `etendo_report`, `etendo_request_upload`, `etendo_get_upload` (ETP-6568) | the `mcp_titles_{en,es}.properties` catalog, like every fixed tool; the catalog line of each report carries the translated name of its spec |
 | Anything else | The name humanized, `neo_` prefix dropped |
 
 A title never mentions `neo`. A new fixed tool needs a `title.<tool name>` key in **both** catalogs
@@ -9374,7 +9413,7 @@ contract to the field descriptor in `etendo_schema`, `formState` and the create 
   "type": "image",
   "format": "etendo-image-id",
   "valueType": "string",
-  "hint": "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send a URL here ... call etendo_request_image_upload ... or etendo_upload_image for an image under 256 KB ... Then write the returned imageId to this field with etendo_update."
+  "hint": "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send a URL here ... call etendo_request_upload with purpose:'image' ... or the same call with data_base64 for an image under 256 KB ... Then write the returned imageId to this field with etendo_update."
 }
 ```
 
@@ -9400,7 +9439,12 @@ elicitation — i.e. it formalizes the ticket pattern. Server-side fetching of a
 considered and **rejected**: it would make the ERP an outbound HTTP client. The ticket is inbound,
 the same direction as every other NEO call.
 
-#### `etendo_request_image_upload` — the primary path (~50 tokens)
+> **Legacy names (ETP-6568).** The image flow is published as `etendo_request_upload {purpose:"image"}`
+> (the ticket; with `data_base64` the inline fallback) and `etendo_get_upload {token}`. The former
+> `etendo_request_image_upload`, `etendo_upload_image` and `etendo_get_image_upload` still run, with a
+> `supersededBy` note, and are the same code (`McpImageTools`). See §4.12.48.
+
+#### `etendo_request_upload {purpose:"image"}` — the primary path (~50 tokens)
 
 | Param | Required | Notes |
 |---|---|---|
@@ -9444,7 +9488,7 @@ an expired one. If Etendo GO ever runs multi-node, or behind a load balancer tha
 client to a node, that class must be replaced by a small AD table; the class Javadoc states the
 condition and the replacement.
 
-#### `etendo_upload_image` — the base64 fallback
+#### `etendo_request_upload {purpose:"image", data_base64}` — the base64 fallback
 
 | Param | Required | Notes |
 |---|---|---|
@@ -9454,10 +9498,10 @@ condition and the replacement.
 
 **Hard limit: 256 KB decoded** — deliberately far below the servlet's 10 MB, so nobody discovers
 the token cost by paying it. Over the cap the call is rejected with a message naming
-`etendo_request_image_upload`. Type is sniffed from magic bytes and cross-checked against a supplied
+`etendo_request_upload` (without `data_base64`). Type is sniffed from magic bytes and cross-checked against a supplied
 `mime_type`, so a lying `mime_type` cannot store an arbitrary blob.
 
-#### `etendo_get_image_upload`
+#### `etendo_get_upload`
 
 Takes the `token` and returns `{ status: "pending" | "completed", expiresAt }` plus `imageId` once
 completed — for an agent that did not see the PUT's own output. Read-only, same token.
@@ -9966,7 +10010,7 @@ condition here: the catalog is keyed by message only.
 ### 4.18 Report selectors endpoint and its `ids` lookup (ETP-6239)
 
 `ReportSelectorsServlet` (`GET /sws/report-selectors/{type}`, entry point `report-selectors`) feeds the
-searchable pickers of report parameters (`currency`, `bpartner`, `product`, `warehouse`, `org`, `account`,
+searchable pickers of report parameters (`currency`, `bpartner`, `bpartner-customer` / `bpartner-vendor` (partners flagged customer / vendor PLUS any partner with an open receivable / payable invoice installment, i.e. a non-voided processed invoice of that side with `fin_payment_schedule.outstandingamt <> 0`, so a partner un-flagged after invoicing stays pickable; unapplied credits are not considered; `ids` resolves regardless of the flag), `product`, `warehouse`, `org`, `account`,
 `acctschema`, `year`, `tax`, `tax-category` (ETP-6618), `project`). It is a standalone servlet, not a NEO spec. The normal call is
 `?q=&limit=20&offset=0` and answers `{ items: [{ id, name, label }], totalCount, hasMore }`; the optional
 `selectedOrgId`, `selectedAcctSchemaId` and `warehouseIds` narrow some types (see the class Javadoc); `categoryIds` narrows the `product` / `product-all` pickers to those categories (ETP-6417).
@@ -9982,7 +10026,7 @@ GET /sws/report-selectors/bpartner?ids=4028E6C72959682B01295A070DC80D06,B81EE5C5
 
 | Case | Answer |
 |------|--------|
-| Type other than `bpartner` / `product` / `product-all` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
+| Type other than `bpartner` / `bpartner-customer` / `bpartner-vendor` / `product` / `product-all` / `warehouse` / `product-category` / `tax` / `tax-category` (the last two since ETP-6618, for the dynamic Tax Report) | `400` (`ids is not supported for selector: <type>`), checked before anything else, so a blank `ids` on `org` is also a 400 |
 | `ids` present but blank, or with no valid id (`ids=`, `ids=,,`, `ids=not-an-id`) | `200` with no items. It never falls back to the whole selector |
 | A mix of valid and invalid ids | Each invalid one is dropped on its own (valid ids are hex and hyphens, at most 36 characters); the valid ones resolve |
 | More than 100 ids | The first 100 are kept, the rest silently dropped (`MAX_IDS`; the SPA caps a filter at the same number) |
@@ -11776,7 +11820,7 @@ NEO Headless enforces security at multiple levels:
 
 6. **OBUIAPP process access for report handlers:** report-type specs with no `AD_Process` and no backing `AD_Window` (`not-posted-documents`, `aging-receivable`, and — since ETP-5483 gave the payables side its own spec/handler — `aging-payable`) previously had zero access control. Their `NeoHandler.handle()` now gates access via `NeoAccessHelper.hasObuiappProcessAccess(processId)` against the real OBUIAPP process, resolved through the `AD_Menu.em_obuiapp_process_id` FK (never by name-matching).
 
-7. **Aging report prerequisites:** before `aging-receivable` delegates to Core's `AgingDao`, its NEO handler validates the resolved organization, organization tree, accounting schema/currency, and confirmed-payment-status reference. A missing derived prerequisite returns an actionable `400` or `422`; it does not surface as a generic `500` from the Core DAO.
+7. **Aging report prerequisites:** before `aging-receivable` delegates to Core's `AgingDao`, its NEO handler validates the resolved organization, organization tree, accounting schema/currency, and confirmed-payment-status reference. A missing derived prerequisite returns an actionable `400` or `422`; it does not surface as a generic `500` from the Core DAO. An explicit `orgId` the current role may not report on answers `403` with the flat body `{ status: 403, error: "org_access_denied", code: "ORG_ACCESS_DENIED", detail }` before any SQL runs (ETP-6631); the SPA's `useReportQuery` lowercases `code` into `errorCode: 'org_access_denied'`. The rule is `NeoAccessHelper.canReportOnOrg`, the same one the report-server applies to its own SQL reports (`assertReportOrgAccess`): a role with org `0` in its access may report on any org of its client; otherwise the org must be one of the role's own orgs or a descendant of one, and an *ancestor* of them is denied (the report expands `orgId` to its whole subtree, so a parent would expose sibling orgs); `"0"` ("every org") passes only when the role's orgs and their descendants cover every org of the client, inactive ones included. `/api/reports/:id/render` does not check NEO-sourced reports, so this handler check is the only gate for the UI, the exports and MCP. It lives in `AgingReportHandler`, so `AgingPayableReportHandler` inherits it, and the MCP `generate_aging_*` tools reach the same `handle()` (`McpToolRouter#handleReport`). An omitted `orgId` keeps defaulting to the session organization and is not checked.
 
 8. **Method-level control:** Each HTTP method must be explicitly enabled on the entity record. Disabled methods return `405 Method Not Allowed`.
 
@@ -12377,7 +12421,8 @@ resolved via whichever mechanism its own NEO handler actually gates on:
 `balance-sheet` (ETP-5483 slice 4), `profit-loss` (ETP-5483 slice 5) and `report-general-ledger`
 (ETP-5483 slice 6, the last one) are the five rows that ALSO have their own `ETGO_SF_SPEC`/
 `ETGO_SF_ENTITY` row and their own MCP report tool —
-`generate_report_trial_balance` (`TrialBalanceReportHandler`, `@Named(
+`generate_report_trial_balance` (since ETP-6568 read every `generate_<x>` of this section as `etendo_report`
+with `spec:"<x with dashes>"`; the old names still run) (`TrialBalanceReportHandler`, `@Named(
 "trialBalanceReportHandler")`), `generate_report_journal_entries` (`JournalEntriesReportHandler`,
 `@Named("journalEntriesReportHandler")`), `generate_balance_sheet` (`BalanceSheetReportHandler`,
 `@Named("balanceSheetReportHandler")`), `generate_profit_loss` (`ProfitLossReportHandler`,
@@ -12644,7 +12689,14 @@ reach the same handler:
 - `reportParameters()` declares only what the dynamic view offers. It drops the classic-only
   inputs `taxId`, `showDetails`, `groupByBp` and `bpNameType` (the contact is always the Razón
   Social, `c_bpartner.name`); any of them sent anyway is ignored
-  (`ReportParams.ignoreClassicOnlyInputs`), so it changes neither the rows nor the answer. It adds
+  (`ReportParams.ignoreClassicOnlyInputs`), so it changes neither the rows nor the answer. It also
+  drops `taxType` and `currencyId` (QA pass 1, PO decision): the report is always the deductible
+  taxes (the `tax` predicate, so non-deductible taxes flagged `istaxundeductable` — RE in
+  purchases, REBU, IGIC implícito — are excluded) and every amount is in the organization's
+  currency (its general-ledger currency, else the client's: the default an omitted `currencyId`
+  resolves to off); a `taxType` / `currencyId` sent anyway is ignored. `transactionType` defaults
+  to `S` (Ventas / Cobros, what the screen opens on) and its description says so; off it stays
+  `B`. It adds
   `groupBy` (`tax` default | `category` | `rateContact`), `taxIds` and `taxCategoryIds`
   (comma-separated ids or a JSON array; empty = all), `search` (document number,
   contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
@@ -12661,8 +12713,9 @@ reach the same handler:
   declared value while the flag is off) keeps working: on, it is read as `operation` and a blank
   value as `acct` (`TaxReportView.normalizeDateType`), and `meta.dateType` echoes the normalised
   value; off, nothing changes (any value other than `acct` filters on the invoice date).
-- `meta` leaves out `showDetails`, `groupByBp` and `bpNameType` (the view neither offers nor reads
-  them); off, it lists them as before.
+- `meta` leaves out `taxType`, `showDetails`, `groupByBp` and `bpNameType` (the view neither offers
+  nor reads them; `currencyId` / `currencySymbol` stay, naming the organization's currency the
+  amounts are in); off, it lists them as before.
 - `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
   before anything is grouped, so the groups, the side totals and the KPIs all describe the same
   rows.
@@ -12703,8 +12756,14 @@ reach the same handler:
   `sales` sections. GO stores its rectificativas (`ARI` / `API`, return invoices included, see
   `ReturnShipmentUtils.findReturnInvoiceDocType`) negative, so they subtract. `ARC` / `APC` credit
   memos are only recognised as a legacy category (named rectificative); GO does not produce them.
-- `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
-  `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
+- `taxType` (flag off only) keeps its pre-ETP-6618 predicate (`istaxundeductable`), isolated in
+  `ReportParams#taxTypePredicate`; on, the predicate is always the `tax` one. Withholdings proper
+  (`iswithholdingtax`, e.g. IRPF) are out of this report's scope (separate bug).
+- Selectors the view uses (`/sws/report-selectors`, not gated): `tax` and `tax-category` list only
+  active rows (an `ids` lookup still resolves an inactive one, so a restored selection keeps its
+  name) and answer no `active` key; `bpartner` items carry `identifier` — the tax id (CIF / NIF)
+  only, empty when the contact has none (never the search key) — so two contacts with the same name can be told apart (additive: callers
+  that ignore it are unchanged). Every paged selector query ends its `ORDER BY` with `id`.
 
 ---
 
@@ -15444,10 +15503,10 @@ hand links to the user and reach nobody else, so they stay closed-world.
 
 | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` |
 |---|---|---|---|
-| `etendo_list`, `etendo_get`, `etendo_schema`, `etendo_discover`, `etendo_selectors`, `etendo_defaults`, `docs`, `etendo_widget`, `etendo_vector_search`, `etendo_get_image_upload`, `etendo_list_attachments`, `etendo_get_document_pdf`, `etendo_extract_invoice_document`, `etendo_job_status`, `etendo_whoami`, `etendo_how_to`, every `generate_*` report | true | false | true |
+| `etendo_list`, `etendo_get`, `etendo_schema`, `etendo_discover`, `etendo_selectors`, `etendo_defaults`, `docs`, `etendo_widget`, `etendo_vector_search`, `etendo_get_image_upload`, `etendo_get_upload`, `etendo_list_attachments`, `etendo_get_document_pdf`, `etendo_extract_invoice_document`, `etendo_job_status`, `etendo_whoami`, `etendo_how_to`, `etendo_report`, every legacy `generate_*` report | true | false | true |
 | `etendo_create`, `etendo_request_image_upload`, `etendo_upload_image`, `etendo_feedback`, `etendo_request_document_extraction_upload` | false | false | false |
 | `etendo_delete`, `etendo_delete_attachment` | false | true | true |
-| `etendo_update`, `etendo_batch`, `etendo_job_cancel`, `etendo_action`, `etendo_action_batch`, `etendo_routine` (its steps may update and complete documents), `etendo_request_attachment_upload` (`main:true` replaces the previous main file), `etendo_send_document_email` (two calls are two emails), `etendo_generate_amortization_plan`, every process tool (`complete_order` …) | false | true (conservative) | false |
+| `etendo_update`, `etendo_batch`, `etendo_job_cancel`, `etendo_action`, `etendo_action_batch`, `etendo_routine` (its steps may update and complete documents), `etendo_request_attachment_upload` and `etendo_request_upload` (`main:true` of `purpose:"attachment"` replaces the previous main file), `etendo_send_document_email` (two calls are two emails), `etendo_generate_amortization_plan`, every process tool (`complete_order` …) | false | true (conservative) | false |
 
 Fixed in code (`McpToolAnnotations`), with **no `MCP_CONFIG` override**: annotations are per tool,
 and the shared `etendo_update` / `etendo_batch` / `etendo_action` serve every entity, so a per-entity setting
@@ -17667,6 +17726,9 @@ new accounting write nobody asked for. The note tells the agent to post again if
 
 #### 4.12.37 Attachments of a document: `etendo_request_attachment_upload`, `etendo_list_attachments`, `etendo_delete_attachment` (ETP-5715)
 
+> **ETP-6568.** The upload request is published as `etendo_request_upload {purpose:"attachment", spec, id, name, …}`;
+> `etendo_request_attachment_upload` below still runs, with a `supersededBy` note. Same handler, same checks (§4.12.48).
+
 Three MCP tools that do what the SPA's **Adjuntos** tab does, on the document itself and in **any status** (the SPA also
 attaches to completed documents). Piece A of ETP-5715 stage 2; obtaining the document's PDF and emailing it reuse this.
 
@@ -18186,6 +18248,9 @@ the ETP-5715 prompts SQL (guarded by the previous value of each row).
 `McpToolTitlesTest`, `McpAuthorizationServiceVectorTest`, `McpUsageTenantQaTest`, `McpAttachmentToolsTest`.
 
 #### 4.12.40 Creating a purchase invoice from a supplier's document (PDF or image): `etendo_request_document_extraction_upload`, `etendo_extract_invoice_document` (ETP-5715)
+
+> **ETP-6568.** The staging request is published as `etendo_request_upload {purpose:"invoice_extraction", spec, name}`;
+> `etendo_request_document_extraction_upload` below still runs, with a `supersededBy` note (§4.12.48).
 
 Piece E of ETP-5715 stage 2: the application's purchase-invoice **"Subir factura" → "Extraer y completar"**, for an agent, **with mandatory human
 supervision**. It reuses piece A (§4.12.37: the upload link, `NeoAttachmentStore`, `NeoAttachmentTarget`). Nothing is created by these tools:
@@ -18882,7 +18947,7 @@ declares no `steps`, and a call carrying one is refused by the unknown-argument 
 
 **Steps.** `tool` is any of `etendo_list`, `etendo_get`, `etendo_create`, `etendo_update`, `etendo_delete`,
 `etendo_action`, `etendo_selectors`, `etendo_defaults`, `etendo_get_document_pdf`,
-`etendo_send_document_email` or a report `generate_<spec>`. `etendo_batch`, `etendo_routine` and
+`etendo_send_document_email` or a report: `etendo_report` (ETP-6568) or a legacy `generate_<spec>`. `etendo_batch`, `etendo_routine` and
 `etendo_action_batch` are not steps (no nesting). Every step runs through `McpToolRouter.route`, exactly as
 the separate call: the scope of its tool, access to its spec, the unknown-argument guard, hooks, `McpWriteUsage`,
 `McpPrintTrigger` and the error envelopes are the ones a direct call gets. The call itself needs the scope of `etendo_batch`
@@ -18971,4 +19036,59 @@ follow-up: Asynchronous mode for etendo_batch steps); every `etendo_action` forc
 Per-action reversibility for the batch dry-run); `forEach`, `when`, `return` and the dry-run are not offered to
 saved routines (follow-up: forEach, when, return and dry-run in saved routines); the `pipelineId` is in the
 answer and the logs but not in the usage events of the writes (follow-up: pipelineId in MCP usage telemetry).
-When part C (ETP-6568) adds `etendo_report`, it joins the allowed step tools in `McpRoutineSteps.BATCH`.
+Part C (ETP-6568, §4.12.48) added `etendo_report` to the allowed step tools (`McpRoutineSteps.BATCH_STEP_TOOLS`);
+the legacy `generate_<spec>` names stay accepted as steps.
+
+#### 4.12.48 One report tool and one upload tool pair (ETP-6568, etendo-ai#51 part C)
+
+The catalog used to grow with each report (`generate_<report>`, nine of them on the F&B role, about 28 K
+characters of schema) and with each upload flow (five tools). It now holds:
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `etendo_report {spec, parameters, format}` | `etendo:report` | runs the report `spec`. The `spec` enum holds exactly the specs that used to get a `generate_*` tool: same access gate (`hasReportSpecAccess`) and same contract gate (`NeoReportCallability.resolveReportContract`), both in `McpReportTool#entryFor`. A new report adds an enum value, not a tool |
+| `etendo_request_upload {purpose, …}` | `etendo:write` | `purpose` picks the flow, see below |
+| `etendo_get_upload {token}` | `etendo:write` | looks up an **image** upload ticket (the pair of `purpose:"image"`) |
+
+**Reports.** The run is unchanged (`McpToolRouter#handleReport`). The per-report schema left `tools/list`:
+the description has one line per report (`spec - title [required parameters]`); the full schema comes from
+`etendo_discover({spec})` (`reportTool:"etendo_report"`, `reportArguments:{spec}`, `reportParameters` — the
+JSON schema of the parameters —, `formats`, plus the spec's `description` and `agentPrompt`) and from the
+422 of a bad call. All three read `McpReportTool#parametersSchema`, so they cannot drift (IMP-19).
+A call to `etendo_report` is refused with a 422 `validation_error` carrying `parameters` when it misses
+a required parameter (`missingParameters`) **or names one the report's contract does not declare**
+(`unknownParameters`); the per-report schema is no longer where the agent reads the names, so a misspelt
+one must not be dropped in silence (the IMP-40 rule, one level down). A `spec` that is not a report this role can run
+(unknown, a window, a report without a handler, or one the role cannot reach) is a 404 `not_found` with
+`available`, the reports it can run.
+
+**Uploads.** `purpose` is `image`, `attachment` or `invoice_extraction`, and each one is offered in the
+schema only when the session can serve it: `image` always; `attachment` when a window spec is reachable;
+`invoice_extraction` when `OcrConfig` declares a reachable spec. `McpUploadTools` is a dispatcher with
+no upload logic of its own:
+
+| `purpose` | Arguments | Handler | Checks kept as they were |
+|---|---|---|---|
+| `image` | `name`, `mime_type`; `data_base64` for the inline fallback (≤ 256 KB) | `McpImageTools.requestUpload` / `uploadImage` | ticket per session, magic-byte check |
+| `attachment` | `spec`, `id`, `entity`, `name`, `main`, `staged_document_id` | `McpAttachmentTools` | write tier, tenant and record check (`NeoAttachmentTarget`) |
+| `invoice_extraction` | `spec`, `name` | `McpOcrTools` | OCR spec allow-list |
+
+An argument that does not belong to the chosen purpose is refused with a 422 listing the arguments the
+purpose accepts. **Inline `data_base64` exists for `image` only**: attachments and staged invoices
+accept the presigned PUT only (a scope decision of ETP-6568; an inline path for them would be new upload
+logic). `etendo_get_upload` knows image tickets only: an attachment upload is checked with
+`etendo_list_attachments`, a staged invoice with `etendo_extract_invoice_document`.
+
+**Old names.** The nine `generate_*` names and the five upload names are no longer in `tools/list` but
+still run exactly as before (an undeclared report parameter sent to a `generate_*` name is still
+ignored), and their result gets a second `text` content item
+`{"supersededBy":{"tool":…,"arguments":{…},"hint":…}}` (`McpSupersededTools`; the first item is the
+handler's answer, untouched). An error result from the handler is annotated too; a refusal thrown before
+the handler (unknown argument, spec access) is not. They are not refused with `tool_renamed` (ETP-5602)
+because prompts and test suites still call them; refusing them is a follow-up once usage telemetry
+shows no more old-name calls.
+
+**Telemetry and annotations.** `etendo_report` counts as `report` (with the `generate_*` calls),
+`etendo_request_upload` as `upload`, `etendo_get_upload` as `upload_status`
+(`docs/mcp-usage-telemetry.md`). `etendo_report` and `etendo_get_upload` are read-only;
+`etendo_request_upload` is not additive (`main:true` replaces the previous main attachment).

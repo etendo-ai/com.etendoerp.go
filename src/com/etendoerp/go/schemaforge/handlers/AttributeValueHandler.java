@@ -21,6 +21,7 @@ import java.util.List;
 
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.ConfigurableAttributeRules;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
@@ -48,7 +49,9 @@ public class AttributeValueHandler implements NeoHandler {
    * Off: 403 {@code feature_disabled}. On: a create or update naming a record outside the definition's window
    * answers 422 {@code custom_field_record_outside_window} ({@link CustomFieldTargets#refusalIfRecordOutsideWindow}),
    * and a {@code numberValue} that is not a number or a {@code dateValue} that is not a real {@code yyyy-MM-dd}
-   * answers 422 {@code invalid_value} ({@link ConfigurableAttributeRules#checkValueInput}).
+   * answers 422 {@code invalid_value} ({@link ConfigurableAttributeRules#checkValueInput}). A {@code POST} whose body
+   * carries {@code values} is a record write (ETP-6588): every value of one record in one transaction, answered by
+   * {@link AttributeRecordValues#write}; the same body on another method answers 400.
    */
   @Override
   public NeoResponse handle(NeoContext context) {
@@ -58,11 +61,15 @@ public class AttributeValueHandler implements NeoHandler {
       return disabled;
     }
     JSONObject body = context.getRequestBody();
+    if (AttributeRecordValues.isRecordWrite(body)) {
+      return "POST".equals(context.getHttpMethod()) ? AttributeRecordValues.write(body)
+          : AttributeRecordValues.invalidRecordWrite();
+    }
     // Before core converts the text: its lenient date parse would store an impossible date rolled over.
     String invalid = ConfigurableAttributeRules.checkValueInput(present(body, "numberValue"),
         present(body, "dateValue"));
     if (invalid != null) {
-      return NeoErrorResponses.toResponse(422, NeoErrorClassifier.CODE_INVALID_VALUE, NeoMessageText.text(invalid),
+      return NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE, NeoErrorClassifier.CODE_INVALID_VALUE, NeoMessageText.text(invalid),
           List.of(invalid));
     }
     return CustomFieldTargets.refusalIfRecordOutsideWindow(idOf(body.opt("attributeDefinition")),

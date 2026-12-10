@@ -37,6 +37,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -315,8 +317,9 @@ class TaxReportHandlerTest {
   /**
    * {@code dateType} declares the report contract's values with the flag on, the old ones off. On,
    * the classic-only inputs ({@code taxId}, {@code showDetails}, {@code groupByBp},
-   * {@code bpNameType}) are not declared to the MCP; off, the declared list is the pre-ETP-6618 one
-   * in its pre-ETP-6618 order.
+   * {@code bpNameType}) and the fixed ones ({@code taxType}, {@code currencyId}) are not declared to
+   * the MCP, and {@code transactionType} declares its default as S; off, the declared list is the
+   * pre-ETP-6618 one in its pre-ETP-6618 order, defaulting to B.
    */
   @Test
   void testDateTypeDeclarationFollowsTheFlag() {
@@ -329,14 +332,62 @@ class TaxReportHandlerTest {
 
     List<String> onNames = dynamicHandler().reportParameters().orElseThrow().stream()
         .map(NeoReportParam::getName).collect(Collectors.toList());
-    for (String classicOnly : List.of("taxId", "showDetails", "groupByBp", "bpNameType")) {
-      assertFalse(onNames.contains(classicOnly),
-          classicOnly + " declared with the flag on: " + onNames);
+    for (String undeclared : List.of("taxId", "showDetails", "groupByBp", "bpNameType", "taxType",
+        "currencyId")) {
+      assertFalse(onNames.contains(undeclared),
+          undeclared + " declared with the flag on: " + onNames);
     }
     List<String> offNames = legacyHandler().reportParameters().orElseThrow().stream()
         .map(NeoReportParam::getName).collect(Collectors.toList());
     assertEquals(List.of("dateFrom", "dateTo", "dateType", "transactionType", "taxType", "taxId",
         "bPartnerId", "orgId", "currencyId", "showDetails", "groupByBp", "bpNameType"), offNames);
+
+    String onTxType = dynamicHandler().reportParameters().orElseThrow().stream()
+        .filter(p -> "transactionType".equals(p.getName())).findFirst().orElseThrow()
+        .getDescription();
+    assertTrue(onTxType.contains("(default: S)"), onTxType);
+    String offTxType = legacyHandler().reportParameters().orElseThrow().stream()
+        .filter(p -> "transactionType".equals(p.getName())).findFirst().orElseThrow()
+        .getDescription();
+    assertTrue(offTxType.contains("(default: B)"), offTxType);
+  }
+
+  /**
+   * With the dynamic view on, {@code taxType} and {@code currencyId} are not read even when sent:
+   * a {@code withholding} request still reports the deductible taxes, a sent currency gives way to
+   * the organization's (here the client's, the org having no ledger currency), and an omitted
+   * {@code transactionType} queries the sales side only. {@code meta} echoes the resolved
+   * currency, {@code S}, and no {@code taxType}.
+   */
+  @Test
+  void testDynamicViewIgnoresTaxTypeAndCurrencyAndDefaultsToSales() throws Exception {
+    Currency clientCurrency = mock(Currency.class);
+    when(clientCurrency.getId()).thenReturn("client-curr");
+    when(client.getCurrency()).thenReturn(clientCurrency);
+    mockResultSetRows(0);
+    JSONObject body = buildValidBody("B", false, false);
+    body.remove("transactionType");
+    body.put("taxType", "withholding");
+    body.put("currencyId", "sent-curr");
+
+    NeoResponse response = dynamicHandler().handle(buildPostContext(body));
+
+    assertEquals(200, response.getHttpStatus());
+    // captureSql verifies a single statement: the sales side alone, never the purchase one.
+    String sql = captureSql();
+    assertTrue(sql.contains("AND (t.istaxundeductable IS NULL OR t.istaxundeductable = 'N')"), sql);
+    assertFalse(sql.contains("t.istaxundeductable = 'Y'"), sql);
+    List<Object> binds = captureBinds();
+    assertEquals("client-curr", binds.get(0), "the org/client currency is bound, not the sent one");
+    assertFalse(binds.contains("sent-curr"), binds.toString());
+    assertTrue(binds.contains("Y"), "issotrx of the sales side: " + binds);
+    assertFalse(binds.contains("N"), "no purchase-side query: " + binds);
+
+    JSONObject meta = response.getBody().getJSONObject("response").getJSONObject("meta");
+    assertEquals(List.of("dateFrom", "dateTo", "dateType", "transactionType", "currencyId",
+        "currencySymbol"), metaKeys(meta));
+    assertEquals("S", meta.getString("transactionType"));
+    assertEquals("client-curr", meta.getString("currencyId"));
   }
 
   // ---- Helper methods -------------------------------------------------------
@@ -1338,15 +1389,20 @@ class TaxReportHandlerTest {
   // ---- Meta structure -------------------------------------------------------
 
   /**
-   * Verifies that the meta object contains all expected fields.
+   * Verifies that the meta object contains all expected fields, in the pre-ETP-6618 order, and that
+   * with the flag off an omitted {@code transactionType} defaults to B.
    */
   @Test
   void testMetaContainsAllExpectedFields() throws Exception {
     mockResultSetRows(0);
     JSONObject body = buildValidBody("B", true, true);
+    body.remove("transactionType"); // flag off, an omitted transactionType still defaults to B
     NeoResponse response = handler.handle(buildPostContext(body));
 
     JSONObject meta = response.getBody().getJSONObject("response").getJSONObject("meta");
+    // Flag off the meta keeps its pre-ETP-6618 key order.
+    assertEquals(List.of("dateFrom", "dateTo", "dateType", "transactionType", "taxType",
+        "currencyId", "currencySymbol", "showDetails", "groupByBp", "bpNameType"), metaKeys(meta));
     assertEquals("2025-01-01", meta.getString("dateFrom"));
     assertEquals("2025-12-31", meta.getString("dateTo"));
     assertEquals("acct", meta.getString("dateType"));
@@ -1996,6 +2052,16 @@ class TaxReportHandlerTest {
     ArgumentCaptor<Object> valueCaptor = ArgumentCaptor.forClass(Object.class);
     verify(preparedStatement, atLeastOnce()).setObject(anyInt(), valueCaptor.capture());
     return valueCaptor.getAllValues();
+  }
+
+  /** The keys of a Jettison object in insertion order (it is backed by a LinkedHashMap). */
+  private static List<String> metaKeys(JSONObject meta) {
+    List<String> keys = new ArrayList<>();
+    Iterator<?> it = meta.keys();
+    while (it.hasNext()) {
+      keys.add(it.next().toString());
+    }
+    return keys;
   }
 
   private static int countOccurrences(String haystack, String needle) {

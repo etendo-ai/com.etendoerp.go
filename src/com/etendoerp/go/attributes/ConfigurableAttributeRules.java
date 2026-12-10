@@ -68,6 +68,14 @@ public final class ConfigurableAttributeRules {
   public static final String MSG_OPTION_NEEDS_LIST = "ETGO_CustomFieldOptionNeedsList";
   /** An option without key or label. */
   public static final String MSG_OPTION_KEY_REQUIRED = "ETGO_CustomFieldOptionKeyRequired";
+  /** Deleting a definition that has values: deactivate it instead (ETP-6588). */
+  public static final String MSG_DEFINITION_IN_USE = "ETGO_CustomFieldDefinitionInUse";
+  /** Writing a value of a record that is not editable: a document out of draft (ETP-6588). */
+  public static final String MSG_RECORD_NOT_EDITABLE = "ETGO_CustomFieldRecordNotEditable";
+  /** Writing a value of a processed record of a window without draft ({@link CustomFieldLock#PROCESSED}). */
+  public static final String MSG_RECORD_PROCESSED = "ETGO_CustomFieldRecordProcessed";
+  /** A key of a record's values that is not a custom field of the record's window (ETP-6588). */
+  public static final String MSG_UNKNOWN_FIELD = "ETGO_CustomFieldUnknown";
   /** Renaming, deactivating or deleting an option key that values use. */
   public static final String MSG_OPTION_IN_USE = "ETGO_CustomFieldOptionInUse";
 
