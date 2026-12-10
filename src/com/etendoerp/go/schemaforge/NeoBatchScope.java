@@ -46,8 +46,9 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  *
  * <p>One exception, ETP-6540: the rows of an asynchronous job each run their own scope, and a
  * {@link JobCarry} opened by {@link BatchJobService} lets the <em>committed</em> rows hand their
- * callout-discard decisions and session-independent memo answers to the next row. The carry dies
- * with the job ({@link #closeJob}), never with a row.</p>
+ * callout-discard decisions and memo answers to the next row (DAL answers only while the job keeps
+ * the session that loaded them open). The carry dies with the job ({@link #closeJob}), never with
+ * a row.</p>
  *
  * <p>What it holds is generic: the request's options ({@code _onlyReturnIds},
  * {@code _skipRedundantCallouts}), the per-batch callout-discard memory, a lookup memo
@@ -103,6 +104,10 @@ public final class NeoBatchScope {
         ? job.discardMemoryForRow()
         : null;
     this.carriedMemo.putAll(job.memo);
+    // DAL answers are valid only in the session that loaded them: memoize drops them on the first
+    // call that sees another session (the previous row rolled back, or the job closed the session).
+    this.memo.putAll(job.sessionMemo);
+    this.memoSession = job.sessionMemoSession;
   }
 
   /**
@@ -184,13 +189,18 @@ public final class NeoBatchScope {
   /**
    * What the committed rows of one async job share (ETP-6540), the lifetime extension of the state
    * a synchronous batch already shares across its rows: the callout-discard decisions, the memo
-   * answers that do not depend on a DAL session, the kill-switch answer (read once per job) and the
-   * summaries. A row that failed or rolled back contributes nothing but its counters.
+   * answers that do not depend on a DAL session, the memo answers of the DAL session the job keeps
+   * open across its committed rows (valid only while that session lives), the kill-switch answer
+   * (read once per job) and the summaries. A row that failed or rolled back contributes nothing but
+   * its counters.
    */
   static final class JobCarry {
     private Boolean killSwitch;
     private NeoCalloutDiscardMemory discard;
     private final Map<String, Object> memo = new HashMap<>();
+    /** The last committed row's memo, DAL objects included, and the session it was loaded in. */
+    private final Map<String, Object> sessionMemo = new HashMap<>();
+    private Object sessionMemoSession;
     private final Map<String, long[]> stats = new LinkedHashMap<>();
 
     private JobCarry() {
@@ -217,17 +227,26 @@ public final class NeoBatchScope {
   }
 
   /**
-   * Whether a memo answer may cross a row boundary: only a value that does not belong to a DAL
-   * session. Decided on the value actually stored, never on its key.
+   * Whether a memo answer may cross a session boundary: only a value that does not belong to a DAL
+   * session. Decided on the value actually stored, never on its key. Any other answer (an
+   * {@code SFSpec}, an {@code SFEntity}) reaches the next row of a job only while the job keeps the
+   * session that loaded it open.
    *
    * @param value
    *          the answer a memo loader produced, possibly {@code null}
-   * @return whether the answer is safe to reuse in the session of another row
-   * follow-up: Carry DAL-bound batch memo answers across the rows of an async job
+   * @return whether the answer is safe to reuse in another DAL session
    */
   static boolean isCarriable(Object value) {
     return value == null || value instanceof String || value instanceof Boolean
         || value instanceof Number || value instanceof Enum;
+  }
+
+  /**
+   * @return whether the batch running on this thread is one row of an async job (ETP-6540); its
+   *     commit then keeps the DAL session open for the job's next row
+   */
+  static boolean inJob() {
+    return CURRENT_JOB.get() != null;
   }
 
   /**
@@ -296,6 +315,9 @@ public final class NeoBatchScope {
     }
     if (committed) {
       job.memo.putAll(newCarriable);
+      job.sessionMemo.clear();
+      job.sessionMemo.putAll(memo);
+      job.sessionMemoSession = memoSession;
     }
   }
 
@@ -402,7 +424,8 @@ public final class NeoBatchScope {
       if (isCarriable(value)) {
         scope.newCarriable.put(key, value);
       } else if (log.isDebugEnabled()) {
-        log.debug("[BATCH] memo {} not carried across rows: {}", key, value.getClass().getName());
+        log.debug("[BATCH] memo {} kept only while its session lives: {}", key,
+            value.getClass().getName());
       }
     }
     return value;

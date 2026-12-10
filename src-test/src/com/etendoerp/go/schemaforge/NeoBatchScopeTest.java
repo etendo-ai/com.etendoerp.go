@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.hibernate.Session;
 import org.junit.After;
@@ -508,7 +509,7 @@ public class NeoBatchScopeTest {
   }
 
   @Test
-  public void testOnlySessionIndependentValuesAreCarriedAcrossRows() {
+  public void testOnlySessionIndependentValuesSurviveANewSession() {
     assertTrue(NeoBatchScope.isCarriable(null));
     assertTrue(NeoBatchScope.isCarriable("s"));
     assertTrue(NeoBatchScope.isCarriable(Boolean.TRUE));
@@ -522,7 +523,8 @@ public class NeoBatchScopeTest {
       flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(false);
       OBDal dal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(dal);
-      when(dal.getSession()).thenReturn(mock(Session.class), mock(Session.class));
+      AtomicReference<Session> session = new AtomicReference<>(mock(Session.class));
+      when(dal.getSession()).thenAnswer(i -> session.get());
       AtomicInteger objectLoads = new AtomicInteger();
       NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
       try {
@@ -535,15 +537,55 @@ public class NeoBatchScopeTest {
           });
         });
         assertEquals(Set.of("a.Owner|str|1", "a.Owner|nil|1"), job.memoAnswers().keySet());
+        session.set(mock(Session.class)); // the job closed the session between the rows
         row(true, () -> {
-          NeoBatchScope.memoize("a.Owner|str|1", () -> "other");
-          NeoBatchScope.memoize("a.Owner|nil|1", () -> "other");
+          assertEquals("id", NeoBatchScope.memoize("a.Owner|str|1", () -> "other"));
+          assertNull(NeoBatchScope.memoize("a.Owner|nil|1", () -> "other"));
           NeoBatchScope.memoize("a.Owner|obj|1", () -> {
             objectLoads.incrementAndGet();
             return new Object();
           });
         });
-        assertEquals("the object is a miss in the next row", 2, objectLoads.get());
+        assertEquals("the DAL-bound answer is a miss in a new session", 2, objectLoads.get());
+      } finally {
+        NeoBatchScope.closeJob(job);
+      }
+    }
+  }
+
+  /**
+   * C4/C3: while the job keeps the DAL session open across committed rows, the next row reuses the
+   * DAL objects the committed row loaded instead of querying them again; a row that rolled back
+   * hands none of its own on.
+   */
+  @Test
+  public void testDalAnswersOfACommittedRowAreReusedWhileItsSessionLives() {
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<GoFeatureFlags> flags = Mockito.mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(any(), any())).thenReturn(false);
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.getSession()).thenReturn(mock(Session.class));
+      Object spec = new Object();
+      AtomicInteger loads = new AtomicInteger();
+      NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+      try {
+        row(true, () -> NeoBatchScope.memoize("a.Owner|spec|x", () -> {
+          loads.incrementAndGet();
+          return spec;
+        }));
+        row(false, () -> NeoBatchScope.memoize("a.Owner|spec|y", () -> {
+          loads.incrementAndGet();
+          return new Object();
+        }));
+        row(true, () -> {
+          assertSame(spec, NeoBatchScope.memoize("a.Owner|spec|x", Object::new));
+          NeoBatchScope.memoize("a.Owner|spec|y", () -> {
+            loads.incrementAndGet();
+            return new Object();
+          });
+        });
+        assertEquals("x loaded once; y once in the failed row and again after it", 3, loads.get());
       } finally {
         NeoBatchScope.closeJob(job);
       }
