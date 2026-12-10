@@ -98,16 +98,18 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
   /**
    * ETP-6618: taxes and tax categories are mostly System records (client '0') every client uses, so
-   * their selectors read the client's own rows and System's. Inactive rows are listed too (an
-   * invoice may carry a since-deactivated tax), after the active ones and flagged by {@code active}.
+   * their selectors read the client's own rows and System's. Only active rows are listed, as every
+   * other selector; an {@code ids} lookup still resolves an inactive one (a restored selection).
    */
   private static final String CLIENT_OR_SYSTEM_NAME_SEARCH = " ad_client_id IN (:"
       + PARAM_CLIENT_ID + ", '0') AND name ILIKE :" + PARAM_SEARCH;
-  private static final String ORDER_BY_ACTIVE_FIRST = "ORDER BY isactive DESC, name";
   /** The unique last sort key of every paged selector query: its {@code id} output column. */
   private static final String ORDER_BY_ID_TIE_BREAK = ", id";
-  /** The extra item key of a selector that lists inactive rows: {@code "Y"} or {@code "N"}. */
-  private static final String[] ACTIVE_FLAG_KEY = { "active" };
+  /**
+   * ETP-6618: the extra item key of the {@code bpartner} selector, what tells two contacts with the
+   * same name apart: the tax id (CIF / NIF), else the search key.
+   */
+  private static final String[] BPARTNER_EXTRA_KEYS = { "identifier" };
 
   // ---------------------------------------------------------------------------
   // Value objects
@@ -389,7 +391,9 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     }
     appendIdsFilter(fromWhere, "c_bpartner_id", req);
     return new SelectorQuery(
-        "SELECT c_bpartner_id AS id, name, name AS label", fromWhere, ORDER_BY_NAME, true);
+        "SELECT c_bpartner_id AS id, name, name AS label,"
+            + " NULLIF(taxid, '') AS identifier",
+        fromWhere, ORDER_BY_NAME, true, BPARTNER_EXTRA_KEYS);
   }
 
   /** An `ids` lookup labels a restored selection, so a since-deactivated record must still resolve. */
@@ -632,22 +636,21 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
 
   /** ETP-6618: the dynamic Tax Report's "+ Impuesto" filter (see {@link #CLIENT_OR_SYSTEM_NAME_SEARCH}). */
   private SelectorQuery buildTaxQuery(SelectorRequest req) {
-    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE" + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    StringBuilder fromWhere = new StringBuilder("FROM c_tax WHERE " + activePredicate(req)
+        + " AND" + CLIENT_OR_SYSTEM_NAME_SEARCH);
     // The view restores its selection from a link through `ids`.
     appendIdsFilter(fromWhere, "c_tax_id", req);
-    return new SelectorQuery(
-        "SELECT c_tax_id AS id, name, name AS label, isactive AS active",
-        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
+    return new SelectorQuery("SELECT c_tax_id AS id, name, name AS label", fromWhere,
+        ORDER_BY_NAME, true);
   }
 
   /** ETP-6618: the dynamic Tax Report's "+ Categoría de Impuesto" filter, same scoping as {@code tax}. */
   private SelectorQuery buildTaxCategoryQuery(SelectorRequest req) {
-    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE"
-        + CLIENT_OR_SYSTEM_NAME_SEARCH);
+    StringBuilder fromWhere = new StringBuilder("FROM c_taxcategory WHERE " + activePredicate(req)
+        + " AND" + CLIENT_OR_SYSTEM_NAME_SEARCH);
     appendIdsFilter(fromWhere, "c_taxcategory_id", req);
-    return new SelectorQuery(
-        "SELECT c_taxcategory_id AS id, name, name AS label, isactive AS active",
-        fromWhere, ORDER_BY_ACTIVE_FIRST, true, ACTIVE_FLAG_KEY);
+    return new SelectorQuery("SELECT c_taxcategory_id AS id, name, name AS label", fromWhere,
+        ORDER_BY_NAME, true);
   }
 
   // ---------------------------------------------------------------------------

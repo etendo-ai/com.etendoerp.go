@@ -12689,7 +12689,14 @@ reach the same handler:
 - `reportParameters()` declares only what the dynamic view offers. It drops the classic-only
   inputs `taxId`, `showDetails`, `groupByBp` and `bpNameType` (the contact is always the Razón
   Social, `c_bpartner.name`); any of them sent anyway is ignored
-  (`ReportParams.ignoreClassicOnlyInputs`), so it changes neither the rows nor the answer. It adds
+  (`ReportParams.ignoreClassicOnlyInputs`), so it changes neither the rows nor the answer. It also
+  drops `taxType` and `currencyId` (QA pass 1, PO decision): the report is always the deductible
+  taxes (the `tax` predicate, so non-deductible taxes flagged `istaxundeductable` — RE in
+  purchases, REBU, IGIC implícito — are excluded) and every amount is in the organization's
+  currency (its general-ledger currency, else the client's: the default an omitted `currencyId`
+  resolves to off); a `taxType` / `currencyId` sent anyway is ignored. `transactionType` defaults
+  to `S` (Ventas / Cobros, what the screen opens on) and its description says so; off it stays
+  `B`. It adds
   `groupBy` (`tax` default | `category` | `rateContact`), `taxIds` and `taxCategoryIds`
   (comma-separated ids or a JSON array; empty = all), `search` (document number,
   contact, NIF/CIF by substring; an amount such as `1.210,50` / `1210.50` matches a base, tax or
@@ -12706,8 +12713,9 @@ reach the same handler:
   declared value while the flag is off) keeps working: on, it is read as `operation` and a blank
   value as `acct` (`TaxReportView.normalizeDateType`), and `meta.dateType` echoes the normalised
   value; off, nothing changes (any value other than `acct` filters on the invoice date).
-- `meta` leaves out `showDetails`, `groupByBp` and `bpNameType` (the view neither offers nor reads
-  them); off, it lists them as before.
+- `meta` leaves out `taxType`, `showDetails`, `groupByBp` and `bpNameType` (the view neither offers
+  nor reads them; `currencyId` / `currencySymbol` stay, naming the organization's currency the
+  amounts are in); off, it lists them as before.
 - `taxIds`, `taxCategoryIds` and `search` are applied in Java over the rows of the one query,
   before anything is grouped, so the groups, the side totals and the KPIs all describe the same
   rows.
@@ -12748,8 +12756,14 @@ reach the same handler:
   `sales` sections. GO stores its rectificativas (`ARI` / `API`, return invoices included, see
   `ReturnShipmentUtils.findReturnInvoiceDocType`) negative, so they subtract. `ARC` / `APC` credit
   memos are only recognised as a legacy category (named rectificative); GO does not produce them.
-- `taxType` keeps its pre-ETP-6618 predicate (`istaxundeductable`), now isolated in
-  `ReportParams#taxTypePredicate` pending a functional decision on `iswithholdingtax`.
+- `taxType` (flag off only) keeps its pre-ETP-6618 predicate (`istaxundeductable`), isolated in
+  `ReportParams#taxTypePredicate`; on, the predicate is always the `tax` one. Withholdings proper
+  (`iswithholdingtax`, e.g. IRPF) are out of this report's scope (separate bug).
+- Selectors the view uses (`/sws/report-selectors`, not gated): `tax` and `tax-category` list only
+  active rows (an `ids` lookup still resolves an inactive one, so a restored selection keeps its
+  name) and answer no `active` key; `bpartner` items carry `identifier` — the tax id (CIF / NIF)
+  only, empty when the contact has none (never the search key) — so two contacts with the same name can be told apart (additive: callers
+  that ignore it are unchanged). Every paged selector query ends its `ORDER BY` with `id`.
 
 ---
 
