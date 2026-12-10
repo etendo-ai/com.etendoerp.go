@@ -59,6 +59,9 @@ import org.apache.logging.log4j.ThreadContext;
  * {@link ThreadContext} under {@value #MDC_KEY} (printed at the end of every log line of the
  * request by log4j2-web.xml) and back to the browser in the same response header, so a failed
  * call seen by the user — and by the support chat — can be found in the server logs.</p>
+ *
+ * <p>A servlet may add context to the slow-request line through the request attribute
+ * {@link #SLOW_REQUEST_DETAIL_ATTRIBUTE}; the filter itself never reads the body.</p>
  */
 @WebFilter(urlPatterns = "/*")
 public class RequestTimingFilter implements Filter {
@@ -74,12 +77,15 @@ public class RequestTimingFilter implements Filter {
 
   /**
    * Slow-request threshold, in SECONDS, for the requests that wait on an LLM turn (ValerIA support
-   * chat: create a conversation, send a message). The 10 s threshold is sized for a normal CRUD
-   * call; a turn depends on the external ADK's inference time, so its normal budget is longer.
+   * chat: create a conversation, send a message; the Copilot tool call behind the invoice OCR). The
+   * 10 s threshold is sized for a normal CRUD call; a turn depends on the external model's
+   * inference time, so its normal budget is longer.
    */
   private static final long LLM_REQUEST_THRESHOLD_SECONDS = 60L;
 
   private static final String SUPPORT_CONVERSATIONS_PATH = "/sws/support/conversations"; // NOSONAR java:S1075 - route path, not a URL
+  /** Copilot tool call (invoice OCR, ETP-6554), bounded by copilot.executeTool.timeout.seconds (55 s). */
+  private static final String COPILOT_EXECUTE_TOOL_PATH = "/sws/copilot/executeTool"; // NOSONAR java:S1075 - route path, not a URL
 
   /**
    * Slow-request threshold of the onboarding stream, in SECONDS (ETP-6482). Production runs take
@@ -87,6 +93,17 @@ public class RequestTimingFilter implements Filter {
    */
   static final long ONBOARDING_THRESHOLD_SECONDS = 120L;
   static final String ONBOARDING_STREAM_PATH = "/sws/go/onboarding"; // NOSONAR java:S1075 - fixed path of the servlet mapping, not a configurable URL
+
+  /**
+   * Optional request attribute: a servlet can set it to a short {@link String} summary of the
+   * call (no arguments, record ids or customer data) so the slow-request line says what was slow.
+   * Read only when the request is slow; absent or blank leaves the line unchanged.
+   */
+  public static final String SLOW_REQUEST_DETAIL_ATTRIBUTE =
+      "com.etendoerp.go.slowRequestDetail";
+  /** Upper bound of the detail, marker included; a cut detail ends in {@code ...}. */
+  static final int MAX_DETAIL_LENGTH = 200;
+  private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
 
   static final String REQUEST_ID_HEADER = "X-Request-Id";
   static final String MDC_KEY = "rid";
@@ -160,8 +177,14 @@ public class RequestTimingFilter implements Filter {
         String uri = httpReq.getRequestURI();
         long limit = thresholdMillisFor(method, uri, httpReq.getContextPath());
         if (elapsedMillis > limit) {
-          log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
-              method, buildFullUrl(uri, httpReq.getQueryString()), elapsedMillis, limit);
+          String detail = readDetail(httpReq);
+          if (detail == null) {
+            log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
+                method, buildFullUrl(uri, httpReq.getQueryString()), elapsedMillis, limit);
+          } else {
+            log.error("Slow Etendo GO request: {} {} [{}] took {} ms (threshold {} ms)",
+                method, buildFullUrl(uri, httpReq.getQueryString()), detail, elapsedMillis, limit);
+          }
         }
       }
       // Pooled threads: never let an id leak into the next request (forwards/includes re-enter
@@ -205,19 +228,35 @@ public class RequestTimingFilter implements Filter {
   }
 
   /**
-   * True only for the two support-chat POSTs that wait on an LLM turn: create a conversation
-   * ({@code POST .../sws/support/conversations}) and send a message
-   * ({@code POST .../sws/support/conversations/{id}/messages}). Rating, close, reopen, escalate,
+   * True only for the POSTs that wait on an LLM turn: the two support-chat ones, create a
+   * conversation ({@code POST .../sws/support/conversations}) and send a message
+   * ({@code POST .../sws/support/conversations/{id}/messages}), and the Copilot tool call
+   * ({@code POST .../sws/copilot/executeTool}, ETP-6554). Rating, close, reopen, escalate,
    * the Jira webhook, internal routes and every GET keep the general threshold.
    */
   static boolean isLlmBackedRequest(String method, String uri) {
     if (!"POST".equals(method) || uri == null) {
       return false;
     }
-    if (uri.endsWith(SUPPORT_CONVERSATIONS_PATH) || uri.endsWith(SUPPORT_CONVERSATIONS_PATH + "/")) {
+    if (uri.endsWith(SUPPORT_CONVERSATIONS_PATH) || uri.endsWith(SUPPORT_CONVERSATIONS_PATH + "/")
+        || uri.endsWith(COPILOT_EXECUTE_TOOL_PATH)) {
       return true;
     }
     return uri.contains(SUPPORT_CONVERSATIONS_PATH + "/") && uri.endsWith("/messages");
+  }
+
+  /** The servlet's detail, control characters removed and bounded; null when absent or blank. */
+  static String readDetail(HttpServletRequest req) {
+    Object raw = req.getAttribute(SLOW_REQUEST_DETAIL_ATTRIBUTE);
+    if (!(raw instanceof String)) {
+      return null;
+    }
+    String detail = CONTROL_CHARS.matcher((String) raw).replaceAll("?").trim();
+    if (detail.isEmpty()) {
+      return null;
+    }
+    return detail.length() <= MAX_DETAIL_LENGTH ? detail
+        : detail.substring(0, MAX_DETAIL_LENGTH - 3) + "...";
   }
 
   /** The front's id if well-formed, else the ALB trace root, else a new UUID. */

@@ -106,7 +106,7 @@ public final class NeoImageHelper {
    */
   static final String INVALID_UPLOAD_LINK_MESSAGE =
       "This upload link is not valid, has already been used, or has expired. Request a new one with "
-      + "etendo_request_image_upload.";
+      + "etendo_request_upload (purpose:image).";
 
   private NeoImageHelper() {
   }

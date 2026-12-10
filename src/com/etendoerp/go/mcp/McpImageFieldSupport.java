@@ -67,15 +67,16 @@ final class McpImageFieldSupport {
    *
    * <p>Written as a prohibition plus a route, because the two failure modes an untyped string invites
    * are exactly "send a URL" and "send base64". Naming
-   * {@link McpConstants#TOOL_NEO_REQUEST_IMAGE_UPLOAD} first is deliberate — it is the path whose
+   * the ticket upload (no {@code data_base64}) first is deliberate — it is the path whose
    * bytes never enter the conversation.
    */
   static final String IMAGE_FIELD_HINT =
       "Holds an AD_Image id (32 hex chars), not the image itself. Do NOT send base64 and do NOT send "
       + "a URL here — neither is what this column stores. Get an id first: call "
-      + McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD + " and upload the file to the URL it returns "
-      + "(cheapest — the bytes never pass through the conversation), or "
-      + McpConstants.TOOL_NEO_UPLOAD_IMAGE + " for an image under 256 KB you already hold in memory. "
+      + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " with purpose:'" + McpConstants.PURPOSE_IMAGE
+      + "' and upload the file to the URL it returns "
+      + "(cheapest — the bytes never pass through the conversation), or the same call with data_base64 "
+      + "for an image under 256 KB you already hold in memory. "
       + "Then write the returned imageId to this field with etendo_update.";
 
   /**
@@ -268,9 +269,10 @@ final class McpImageFieldSupport {
         + "never the image data and never a URL. Nothing was written.");
     error.put("invalidImageFields", rejected);
     error.put(McpConstants.KEY_HINT, "Upload the image first, then write the id it returns. Prefer "
-        + McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD + ": it returns a single-use upload URL and a "
-        + "ready-to-run curl command, so the image bytes never pass through the conversation. Use "
-        + McpConstants.TOOL_NEO_UPLOAD_IMAGE + " only for an image under 256 KB that you already "
+        + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " with purpose:'" + McpConstants.PURPOSE_IMAGE
+        + "': it returns a single-use upload URL and a "
+        + "ready-to-run curl command, so the image bytes never pass through the conversation. Add "
+        + "data_base64 only for an image under 256 KB that you already "
         + "hold in memory and cannot upload with a shell command. Both return an imageId — resend "
         + "this write with that id as the field value.");
     error.put(McpConstants.KEY_SEE_ALSO, McpConstants.SEE_ALSO_WRITING);

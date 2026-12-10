@@ -38,6 +38,9 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.openbravo.base.session.OBPropertiesProvider;
 import org.openbravo.model.ad.ui.Tab;
+import org.openbravo.model.ad.ui.Window;
+
+import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
  * Unit tests for the MCP record-link support (ETP-5200, resolved in ETP-5184).
@@ -111,6 +114,25 @@ class McpRecordUrlsTest {
     data.put(recordJson);
     JSONObject flat = new JSONObject();
     flat.put("data", data);
+    return flat;
+  }
+
+  /** A window spec named {@code name}, with no AD window (a page the app builds) and the config. */
+  private static SFSpec windowSpec(String name, String mcpConfig) {
+    SFSpec spec = mock(SFSpec.class);
+    when(spec.getId()).thenReturn(name + "-" + System.nanoTime());
+    when(spec.getName()).thenReturn(name);
+    when(spec.getSpecType()).thenReturn("W");
+    when(spec.get(McpEntityConfig.PROPERTY_MCP_CONFIG)).thenReturn(mcpConfig);
+    return spec;
+  }
+
+  private JSONObject urlOf(SFSpec spec) throws Exception {
+    JSONObject flat = singleRecordResult(RECORD_ID);
+    withProperties(configured(), () -> {
+      McpRecordUrls.addRecordUrl(flat, spec, RECORD_ID, true);
+      return null;
+    });
     return flat;
   }
 
@@ -210,7 +232,7 @@ class McpRecordUrlsTest {
       JSONObject flat = singleRecordResult(RECORD_ID);
 
       withProperties(configured(), () -> {
-        McpRecordUrls.addRecordUrl(flat, SPEC, RECORD_ID, true);
+        McpRecordUrls.addRecordUrl(flat, windowSpec(SPEC, null), RECORD_ID, true);
         return null;
       });
 
@@ -226,7 +248,7 @@ class McpRecordUrlsTest {
       JSONObject flat = singleRecordResult(RECORD_ID);
 
       withProperties(configured(), () -> {
-        McpRecordUrls.addRecordUrl(flat, SPEC, null, true);
+        McpRecordUrls.addRecordUrl(flat, windowSpec(SPEC, null), null, true);
         return null;
       });
 
@@ -240,7 +262,7 @@ class McpRecordUrlsTest {
       JSONObject flat = singleRecordResult(RECORD_ID);
 
       withProperties(configured(), () -> {
-        McpRecordUrls.addRecordUrl(flat, SPEC, RECORD_ID, false);
+        McpRecordUrls.addRecordUrl(flat, windowSpec(SPEC, null), RECORD_ID, false);
         return null;
       });
 
@@ -253,7 +275,7 @@ class McpRecordUrlsTest {
       JSONObject flat = singleRecordResult(RECORD_ID);
 
       withProperties(unconfigured(), () -> {
-        McpRecordUrls.addRecordUrl(flat, SPEC, RECORD_ID, true);
+        McpRecordUrls.addRecordUrl(flat, windowSpec(SPEC, null), RECORD_ID, true);
         return null;
       });
 
@@ -267,11 +289,80 @@ class McpRecordUrlsTest {
       flat.put("data", new JSONArray());
 
       withProperties(configured(), () -> {
-        McpRecordUrls.addRecordUrl(flat, SPEC, null, true);
+        McpRecordUrls.addRecordUrl(flat, windowSpec(SPEC, null), null, true);
         return null;
       });
 
       assertFalse(flat.has(McpRecordUrls.KEY_URL));
+    }
+
+    @Test
+    @DisplayName("ETP-6609: a record of a spec shown under another route links there")
+    void linksUnderTheDeclaredRoute() throws Exception {
+      JSONObject flat = urlOf(windowSpec(SPEC,
+          "{\"window\":{\"path\":\"orders\",\"reason\":\"shown in the Orders page\"}}"));
+
+      assertEquals(APP_BASE + "/orders/" + RECORD_ID, flat.getString(McpRecordUrls.KEY_URL));
+    }
+
+    @Test
+    @DisplayName("ETP-6609: no url when the page opens no record by id, the window is API-only, "
+        + "the spec is no window spec, or its MCP_CONFIG is unusable")
+    void noUrlWhereTheAppOpensNoRecord() throws Exception {
+      assertFalse(urlOf(windowSpec("sii-config", "{\"window\":{\"path\":\"fiscal-config\","
+          + "\"records\":false,\"reason\":\"page ignores the id\"}}")).has(McpRecordUrls.KEY_URL));
+
+      SFSpec apiOnly = windowSpec("bp-location", null);
+      Window inactive = mock(Window.class);
+      when(inactive.getId()).thenReturn("121");
+      when(inactive.isActive()).thenReturn(false);
+      when(apiOnly.getADWindow()).thenReturn(inactive);
+      assertFalse(urlOf(apiOnly).has(McpRecordUrls.KEY_URL));
+
+      SFSpec process = windowSpec("some-process", null);
+      when(process.getSpecType()).thenReturn("P");
+      assertFalse(urlOf(process).has(McpRecordUrls.KEY_URL));
+
+      assertFalse(urlOf(windowSpec(SPEC, "{not json")).has(McpRecordUrls.KEY_URL));
+    }
+  }
+
+  @Nested
+  @DisplayName("addRecordLinkHints")
+  class AddRecordLinkHints {
+
+    private JSONObject hintsOf(SFSpec spec, Properties props) throws Exception {
+      JSONObject row = new JSONObject();
+      withProperties(props, () -> {
+        McpRecordUrls.addRecordLinkHints(row, spec);
+        return null;
+      });
+      return row;
+    }
+
+    @Test
+    @DisplayName("ETP-6609: recordLinks:false when the app opens none of the spec's records, the "
+        + "spec's own template under another route, nothing when the session template fits")
+    void tellsWhenTheSessionTemplateDoesNotFit() throws Exception {
+      JSONObject none = hintsOf(windowSpec("dashboard",
+          "{\"window\":{\"records\":false,\"reason\":\"no record page\"}}"), configured());
+      assertFalse(none.getBoolean(McpRecordUrls.KEY_RECORD_LINKS));
+      assertFalse(none.has(McpRecordUrls.KEY_RECORD_URL_TEMPLATE));
+
+      JSONObject moved = hintsOf(windowSpec(SPEC,
+          "{\"window\":{\"path\":\"orders\",\"reason\":\"shown in Orders\"}}"), configured());
+      assertEquals("{baseUrl}/orders/{id}", moved.getString(McpRecordUrls.KEY_RECORD_URL_TEMPLATE));
+      assertFalse(moved.has(McpRecordUrls.KEY_RECORD_LINKS));
+
+      assertEquals(0, hintsOf(windowSpec(SPEC, null), configured()).length());
+    }
+
+    @Test
+    @DisplayName("ETP-6609: no hint without an app base URL, as there is no template then")
+    void noHintWithoutABase() throws Exception {
+      assertEquals(0, hintsOf(windowSpec("dashboard",
+          "{\"window\":{\"records\":false,\"reason\":\"no record page\"}}"), unconfigured())
+          .length());
     }
   }
 

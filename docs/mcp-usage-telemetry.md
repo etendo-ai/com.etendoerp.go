@@ -77,6 +77,19 @@ The five `Triage*` columns are written only by the external triage bot, through 
 `Tool_Name` holds the `neo_*` tool names on rows written before the ETP-5602 deploy and the
 `etendo_*` names after it; a query over both periods must match both prefixes.
 
+**`Verb` of the report and upload tools (ETP-6568).** The nine `generate_<report>` tools and the five upload
+tools became `etendo_report`, `etendo_request_upload` and `etendo_get_upload`. The old names still run, so a
+period holds both. A dashboard that stays comparable across the change reads:
+
+| What | Before | After |
+|---|---|---|
+| Reports | `Verb = report` (`Tool_Name` `generate_*`) | `Verb = report` (`Tool_Name = etendo_report`): the same bucket, no change to the query |
+| Upload requests | `attachment_upload` + `document_extraction_upload` + the three image tools, which had no verb of their own and fell in `process` | `upload` (`Tool_Name = etendo_request_upload`; it is not split by purpose, because the verb is derived from the tool name alone). Sum `upload` + `attachment_upload` + `document_extraction_upload` for the whole period; the image calls before the change sit under `process` with `Tool_Name` `etendo_request_image_upload` / `etendo_upload_image` / `etendo_get_image_upload` |
+| Image ticket lookups | `Tool_Name = etendo_get_image_upload` (verb `process`) | `upload_status` (`Tool_Name = etendo_get_upload`) |
+
+A call that still uses an old name keeps the verb it always had, which is also how to see how much traffic
+has not moved to the new tools yet.
+
 Indexes: `etgo_mcp_usage_cli_created (ad_client_id, created)`, `etgo_mcp_usage_session
 (session_key)` and `etgo_mcp_usage_conversation (conversation_key)`.
 
@@ -255,6 +268,50 @@ that reads them (`UPDATE … RETURNING`), so no row can be marked without having
 The `payload` column stays a JSON **string** in the output — it is only populated on `feedback` rows.
 Read those with `jq -r 'select(.row_type=="feedback") | .payload | fromjson'`.
 
+## Which clients use the MCP (ETP-6583)
+
+Two sources answer "who connects to us", and they answer different questions.
+
+**What the agent says it is: `Client_Name` / `Client_Version` on every row.** Self-reported in the
+MCP handshake (`clientInfo`), so it names the product (the Claude or ChatGPT connector, an IDE,
+`etendo-copilot`) but can be spoofed. Per tenant and month:
+
+```sql
+SELECT c.name AS tenant, u.client_name, date_trunc('month', u.created) AS month,
+       count(*) AS calls, count(DISTINCT u.session_key) AS sessions
+FROM etgo_mcp_usage u JOIN ad_client c ON c.ad_client_id = u.ad_client_id
+WHERE u.row_type = 'tool_call'
+GROUP BY 1, 2, 3 ORDER BY 3 DESC, 4 DESC;
+```
+
+**Where the authorization was sent: dynamically registered OAuth clients.** Every MCP client that
+signs in through `POST /oauth2/register` leaves a row in `ETGO_OAUTH2_CLIENT` (created by `0`, no
+secret) with its `client_name`, its `redirect_uris` (`https://claude.ai/api/mcp/auth_callback`,
+`https://chatgpt.com/…`, a loopback for desktop and CLI tools) and, once a user consents, that
+user. The redirect host is the trustworthy half: the authorization code only reaches it.
+
+```sql
+SELECT substring(cl.redirect_uris from '"(https?://[^/:"]+)') AS redirect_origin,
+       cl.name AS client_name, u.username, cl.isactive,
+       cl.created AS registered, max(t.created) AS last_token
+FROM etgo_oauth2_client cl
+LEFT JOIN ad_user u ON u.ad_user_id = cl.ad_user_id AND cl.ad_user_id <> '0'
+LEFT JOIN etgo_oauth2_token t ON t.etgo_oauth2_client_id = cl.etgo_oauth2_client_id
+WHERE cl.createdby = '0' AND COALESCE(cl.client_secret_hash, '') = ''
+GROUP BY 1, 2, 3, 4, 5 ORDER BY last_token DESC NULLS LAST;
+```
+
+**Unused registrations are deactivated, never deleted** (`oauth2/DcrClientJanitor`), so this history
+stays queryable. The sweep runs from `/oauth2/register` itself, at most once an hour per JVM, inside
+a savepoint that cannot fail the registration. It sets `ISACTIVE = 'N'` on a dynamically registered
+client older than 7 days that has no token created in the last 90 days and no access token still
+usable (not revoked, and no expiry or a future one). Every refresh inserts a token row, so an active
+client is never swept; a non-expiring token keeps its client alive. A user whose client was swept
+signs in again. Registration also validates its input: `client_name` is cleaned of control and
+invisible characters and limited to 100 characters (`invalid_client_metadata`), and at most 10
+`redirect_uris` of up to 2048 characters without a fragment are accepted (`invalid_redirect_uri`).
+Rate limiting of `/oauth2/register` is left to the edge (an AWS WAF rate rule), not to the servlet.
+
 ## Code map
 
 | File | Role |
@@ -376,15 +433,13 @@ unidentified flooder is the case the limit exists for.
 
 ### Getting agents to use it
 
-- The **tool description** says plainly that reporting friction is wanted, costs nothing, and is
-  never held against the agent — including failures it worked around itself.
-- **Error envelopes carry the invitation** under a `feedback` key, on the two generic builders in
-  `McpToolResponses`.
-
-> Deviation from the brief, deliberate: the invitation is a **sibling of `seeAlso`, not a reuse of
-> it**. `seeAlso` is single-valued and on the write paths it already carries a `docs` recipe, so
-> writing the invitation there would delete the more actionable pointer at exactly the moment the
-> agent needs it.
+The tool description states what the report is for and when it is useful, as a fact about the tool;
+it does not ask, persuade or reassure. Error envelopes no longer carry a `feedback` invitation, and no
+hint tells the agent to call `etendo_feedback` (ETP-6583). Both directory reviews — the Anthropic
+Connectors Directory and the OpenAI plugin directory — reject tool metadata or results that steer the
+model into calling a tool the user did not ask for, and the server's descriptions are the same for
+every client, the in-app copilot included. Expect fewer reports than before; the ones that arrive
+are the agent's own initiative.
 
 `etendo_feedback` is read-tier (`etendo:read`): gating it behind `etendo:write` would silence exactly the
 read-only sessions most likely to get lost.

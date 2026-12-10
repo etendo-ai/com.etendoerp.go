@@ -34,6 +34,7 @@ import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.access.WindowAccess;
 import org.openbravo.model.ad.ui.Window;
 
+import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.common.GoAccountResolver;
 import com.etendoerp.go.featureflags.FeatureFlagContext;
 import com.etendoerp.go.featureflags.GoFeatureFlags;
@@ -141,6 +142,11 @@ import com.etendoerp.webhookevents.services.BaseWebhookService;
  * {@code conversion-rates} route of the SPA reads this capability to choose between the redesigned
  * Currency Conversion page and the read-only generated window, and never evaluates the flag.</p>
  *
+ * <p>{@code capabilities.customFields} (ETP-6587) mirrors the backend-only {@code custom-fields}
+ * flag. Same shape as {@code invoiceInbox}: per account, outside the admin branch. {@link
+ * CustomFieldsFlag} stays the one evaluator of the key; the custom fields Settings entry, the
+ * custom fields tab and the grid columns read this capability and never evaluate the flag.</p>
+ *
  * <p>{@code capabilities.dynamicTaxReport} (ETP-6618) mirrors the backend-only
  * {@code dynamic-tax-report} flag. Same shape as {@code currencyConversionV2}: per account, outside
  * the admin branch. {@link TaxReportFlag} stays the one evaluator of the key; the report viewer
@@ -214,6 +220,13 @@ public class SFWindowAccessMap extends BaseWebhookService {
    * #SII_IMPORT_DUA}.
    */
   private static final String CURRENCY_CONVERSION_V2 = "currencyConversionV2";
+
+  /**
+   * JSON key used for the {@code custom-fields} backend-only flag's capability signal (ETP-6587).
+   * Per account, same value in both branches of {@link #buildAccessMap}, like {@link
+   * #INVOICE_INBOX}.
+   */
+  private static final String CUSTOM_FIELDS = "customFields";
 
   /**
    * JSON key used for the {@code dynamic-tax-report} backend-only flag's capability signal
@@ -356,6 +369,9 @@ public class SFWindowAccessMap extends BaseWebhookService {
 
     // ETP-6365 — same account, same reasoning; never throws (false on any error).
     capabilities.put(CURRENCY_CONVERSION_V2, CurrencyConversionV2Flag.isEnabledFor(accountEmail));
+
+    // ETP-6587 — same account, same reasoning; CustomFieldsFlag never throws (false on any error).
+    capabilities.put(CUSTOM_FIELDS, CustomFieldsFlag.isEnabledFor(accountEmail));
 
     // ETP-6618 — same account, same reasoning; TaxReportFlag never throws (false on any error).
     capabilities.put(DYNAMIC_TAX_REPORT, TaxReportFlag.isEnabledFor(accountEmail));

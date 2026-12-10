@@ -18,6 +18,7 @@
 package com.etendoerp.go.portal;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -26,6 +27,7 @@ import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Optional;
 import java.util.Properties;
 
 import org.junit.After;
@@ -33,7 +35,10 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.base.session.OBPropertiesProvider;
+import org.openbravo.model.ad.utility.Image;
 
+import com.etendoerp.go.common.CompanyLogoResolver;
+import com.etendoerp.go.common.PublicUrlResolver;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
 
 /**
@@ -137,6 +142,89 @@ public class PortalLogoReferenceTest {
 
       assertFalse(PortalLogoReference.reference(CLIENT_ID, ORG_ID).isPresent());
       assertFalse(PortalLogoReference.resolve(reference).isPresent());
+    }
+  }
+
+  // ── findPath (ETP-6610): the same-origin path the SPA company switcher shows ────
+
+  private static final byte[] PNG = { (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2 };
+  private static final byte[] SVG = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+      .getBytes(StandardCharsets.UTF_8);
+
+  private static Image logoOf(byte[] bytes) {
+    Image image = mock(Image.class);
+    when(image.getBindaryData()).thenReturn(bytes);
+    return image;
+  }
+
+  /** Stubs the resolver with an image built beforehand (no stubbing inside a stubbing). */
+  private static void resolveTo(MockedStatic<CompanyLogoResolver> resolver, String orgId,
+      byte[] bytes) {
+    Image image = bytes == null ? null : logoOf(bytes);
+    resolver.when(() -> CompanyLogoResolver.resolve(CLIENT_ID, orgId)).thenReturn(image);
+  }
+
+  @Test
+  public void findPathIsTheRelativeRouteOfTheReferenceOfThatTenant() {
+    try (MockedStatic<CompanyLogoResolver> resolver = mockStatic(CompanyLogoResolver.class)) {
+      resolveTo(resolver, ORG_ID, PNG);
+      resolveTo(resolver, null, PNG);
+
+      String path = PortalLogoReference.findPath(CLIENT_ID, ORG_ID).orElseThrow(
+          () -> new AssertionError("a PNG logo has a path"));
+      assertTrue(path, path.startsWith("/sws/portal/public-logo/"));
+      assertArrayEquals(new String[] { CLIENT_ID, ORG_ID },
+          PortalLogoReference.resolve(path.substring("/sws/portal/public-logo/".length())).get());
+
+      String noOrg = PortalLogoReference.findPath(CLIENT_ID, "  ").get();
+      assertArrayEquals(new String[] { CLIENT_ID, null },
+          PortalLogoReference.resolve(noOrg.substring("/sws/portal/public-logo/".length())).get());
+    }
+  }
+
+  @Test
+  public void findPathIsEmptyWithoutAServableLogo() {
+    try (MockedStatic<CompanyLogoResolver> resolver = mockStatic(CompanyLogoResolver.class)) {
+      resolveTo(resolver, ORG_ID, null);
+      assertFalse("no logo", PortalLogoReference.findPath(CLIENT_ID, ORG_ID).isPresent());
+
+      resolveTo(resolver, ORG_ID, new byte[0]);
+      assertFalse("empty bytes", PortalLogoReference.findPath(CLIENT_ID, ORG_ID).isPresent());
+
+      resolveTo(resolver, ORG_ID, SVG);
+      assertFalse("an SVG is never served", PortalLogoReference.findPath(CLIENT_ID, ORG_ID)
+          .isPresent());
+
+      assertFalse("blank client", PortalLogoReference.findPath(" ", ORG_ID).isPresent());
+    }
+  }
+
+  @Test
+  public void findPathNeedsNoAppBaseUrlWhileFindDoes() {
+    System.clearProperty(DocumentDownloadTokenService.PROP_DOWNLOAD_BASE_URL);
+    try (MockedStatic<CompanyLogoResolver> resolver = mockStatic(CompanyLogoResolver.class);
+        MockedStatic<PublicUrlResolver> urls =
+            mockStatic(PublicUrlResolver.class)) {
+      resolveTo(resolver, ORG_ID, PNG);
+      urls.when(PublicUrlResolver::resolveConfiguredAppBaseUrl)
+          .thenReturn(null);
+
+      assertTrue(PortalLogoReference.findPath(CLIENT_ID, ORG_ID).isPresent());
+      assertFalse(PortalLogoReference.find(CLIENT_ID, ORG_ID).isPresent());
+    }
+  }
+
+  @Test
+  public void findPathIsEmptyWithoutTheSigningSecret() {
+    OBPropertiesProvider provider = mock(OBPropertiesProvider.class);
+    when(provider.getOpenbravoProperties()).thenReturn(new Properties());
+    try (MockedStatic<OBPropertiesProvider> properties = mockStatic(OBPropertiesProvider.class);
+        MockedStatic<CompanyLogoResolver> resolver = mockStatic(CompanyLogoResolver.class)) {
+      properties.when(OBPropertiesProvider::getInstance).thenReturn(provider);
+      resolveTo(resolver, ORG_ID, PNG);
+      System.clearProperty(DocumentDownloadTokenService.PROP_TOKEN_SECRET);
+
+      assertEquals(Optional.empty(), PortalLogoReference.findPath(CLIENT_ID, ORG_ID));
     }
   }
 

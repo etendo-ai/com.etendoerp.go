@@ -222,7 +222,7 @@ class McpSchemaReportActionsTest {
 
   @Test
   @DisplayName("BUG-4: without declared actions the real generic path answers not-CRUD-capable "
-      + "(the generate_* / not-configured 422)")
+      + "(the etendo_report / not-configured 422)")
   void noActionsSpecRealGenericRefusal() {
     specDeclaresNoActions();
     // Let the real resolveIncludedEntityOrExplain run: for an R spec it refuses before any lookup.
@@ -233,7 +233,8 @@ class McpSchemaReportActionsTest {
       callability.when(() -> NeoReportCallability.isReportCallable(spec)).thenReturn(true);
       McpRoutingException ex = assertThrows(McpRoutingException.class,
           () -> handleSchema(new JSONObject().put("entity", "header")));
-      assertTrue(ex.getMessage().contains("generate_bank_reconciliation"), ex.getMessage());
+      assertTrue(ex.getMessage().contains("etendo_report with spec 'bank-reconciliation'"),
+          ex.getMessage());
     }
     support.verify(() -> McpToolRouterSupport.findIncludedEntity(anyString(), anyString()),
         never());

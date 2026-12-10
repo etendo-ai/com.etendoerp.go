@@ -149,6 +149,9 @@ traffic** — not from assumptions. Normative rules:
   for connections. The HubSpot pixel origin (`https://track.hubspot.com`) is image-only.
 - **Bank logos** use the exact Salt Edge CDN origin (`https://d1uuj3mi6rzwpm.cloudfront.net`) in
   `img-src`, matching the backend's trusted provider logo host.
+- **WebAssembly** compilation needs `'wasm-unsafe-eval'` in `script-src` (CSP3). It was observed in RUM
+  (etendo-ai/etendo-ai#291; source not yet attributed) and is allowed in the baseline. It allows no JS
+  `eval`, `new Function`, inline script or origin; `'unsafe-eval'` stays forbidden.
 - **Mixpanel** is opt-in via `VITE_MIXPANEL_ENABLED`; enumerate its endpoint during report-only.
 - **Google SSO** — the identity flow is verified server-side (`EtendoGoGoogleIdentityVerifier`) and no
   Google Identity Services script was found in `schema_forge/tools/app-shell/src`. Whether a

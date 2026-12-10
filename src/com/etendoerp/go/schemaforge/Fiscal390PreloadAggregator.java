@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,14 +39,22 @@ import java.util.TreeSet;
  *
  * <p><b>Which 303 counts for a period.</b> A period can have several declarations (the
  * rectificativa flow, {@code DECL_SEQ}). The winner is the latest SUBMITTED one; a period with no
- * submitted declaration uses its latest draft ({@link #selectWinners}).
+ * submitted declaration uses its latest draft ({@link #selectWinners}). A submitted declaration
+ * also wins over a draft of an OVERLAPPING period of the other periodicity (a monthly draft 01
+ * under a submitted T1, a draft T1 over a submitted 01): such a draft is ignored entirely
+ * ({@link #draftsCoveredBySubmitted}, warning {@link #W_DRAFT_IGNORED}), so it never adds a month
+ * twice nor flips the year's periodicity.
  *
- * <p><b>The figure of a period</b> is box [69] of the winner, after its manual overrides and the
- * 303 derivation ({@link #effectiveBoxes}, a port of the frontend {@code recomputeDerivedBoxes}):
- * the full result of the period after the compensation [78] it applied. [71] is not used because a
- * rectificativa subtracts in [70] what the replaced declaration already declared — [69] is the
- * period's complete result either way (an ordinary declaration has [70] = [109] = 0, so [69] =
- * [71]).
+ * <p><b>The figure of a period</b> is box [69] of the winner minus its fuel advance payment [112],
+ * after its manual overrides and the 303 derivation ({@link #effectiveBoxes}, a port of the
+ * frontend {@code recomputeDerivedBoxes}): the full result of the period after the compensation
+ * [78] it applied and the modelo 319 advance payments it deducted. [71] is not used because a
+ * rectificativa subtracts in [70] what the replaced declaration already declared — [69] − [112] is
+ * the period's complete result either way (an ordinary declaration has [70] = [109] = 0, so
+ * [69] − [112] = [71]). [112] only exists from the 2026 design on, and only for a MONTHLY 303 of
+ * periods 02-12 (DR303e26v101 page 3 [112] Nota 2): a [112] stored on a quarter or on a monthly
+ * January is dropped ({@link #effectiveBoxes}), like the screen and the file drop it; earlier 303s
+ * have none (0).
  *
  * <p><b>303 → 390 mapping</b> (AEAT "Instrucciones del modelo 390", block 9 and boxes 85/93):
  * <pre>
@@ -63,6 +72,11 @@ import java.util.TreeSet;
  *                                     de inversión: entered by hand in the 303s, it is part of
  *                                     their [45], so the 390 must carry the same amount or its
  *                                     result no longer matches theirs)
+ *   Σ [112]                          → [112] 390FUEL_ADVANCE_PAYMENT (pago a cuenta de entregas de
+ *                                     gasolinas, gasóleos y biocarburantes; 2026 design on only,
+ *                                     {@link #addFuelAdvancePayment}): the 390 takes it off [86] /
+ *                                     [94] exactly as each 303 took it off its result, so block 9
+ *                                     and the annual result keep matching (PAR016)
  * </pre>
  * A quarter's amount goes to its closing month (T1 → 03 … T4 → 12): classic only has per-month
  * inputs and AEAT only reads their sums. A refund outside the last period without the monthly
@@ -99,6 +113,7 @@ final class Fiscal390PreloadAggregator {
   static final String W_MISSING = "MISSING_303";
   static final String W_LAST_PERIOD_MISSING = "LAST_PERIOD_MISSING";
   static final String W_DRAFT = "DRAFT_303";
+  static final String W_DRAFT_IGNORED = "DRAFT_303_IGNORED";
   static final String W_PRIOR_CARRY_UNKNOWN = "PRIOR_CARRY_UNKNOWN";
   static final String W_REFUND_WITHOUT_REGISTER = "REFUND_WITHOUT_MONTHLY_REGISTER";
   static final String W_COMPUTE_FAILED = "COMPUTE_FAILED";
@@ -111,8 +126,11 @@ final class Fiscal390PreloadAggregator {
       Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList("D", "V", "X")));
 
   /** 303 boxes AEAT defines as unsigned (frontend {@code NEGATIVE_NOT_ALLOWED_BOXES}). */
-  static final Set<Integer> NON_NEGATIVE_303_BOXES =
-      Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(111, 77, 70, 78, 109, 110)));
+  static final Set<Integer> NON_NEGATIVE_303_BOXES = Collections.unmodifiableSet(
+      new LinkedHashSet<>(Arrays.asList(111, 77, 70, 78, 109, 110, 112)));
+
+  /** 303 box [112]: pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes (2026 on). */
+  static final int FUEL_ADVANCE_PAYMENT_303_BOX = 112;
 
   private static final int[] DEDUCTIBLE_303_BOXES = { 29, 31, 33, 35, 37, 39, 41, 42, 43, 44 };
   private static final int[] FORAL_303_BOXES = { 89, 90, 91, 92 };
@@ -171,6 +189,8 @@ final class Fiscal390PreloadAggregator {
     boolean carryOverKnown = true;
     /** [95] − [96] − [97] − [98] − [662]; {@code null} when the year has no usable 303. */
     BigDecimal expectedResult;
+    /** Σ [112] of the usable 303s (see {@link #addFuelAdvancePayment}). */
+    BigDecimal fuelAdvancePayment = BigDecimal.ZERO;
     final List<Map<String, String>> warnings = new ArrayList<>();
   }
 
@@ -203,6 +223,32 @@ final class Fiscal390PreloadAggregator {
     }
     winners.sort(PERIOD_ORDER);
     return winners;
+  }
+
+  /**
+   * The draft winners that cover a month a SUBMITTED winner already covers, whatever the
+   * periodicity of either (a quarter covers its three months): a submitted declaration wins over a
+   * draft of any overlapping period, so such a draft is ignored entirely — it never adds a month
+   * twice (a monthly draft 01 over a submitted T1) and never sets the year's periodicity. Identity
+   * set ({@code Decl303} has no equals).
+   *
+   * @param winners the period winners ({@link #selectWinners})
+   * @return the drafts to ignore; empty when none
+   */
+  static Set<Decl303> draftsCoveredBySubmitted(Collection<Decl303> winners) {
+    Set<Integer> submittedMonths = new TreeSet<>();
+    for (Decl303 d : winners) {
+      if (d.submitted) {
+        submittedMonths.addAll(coveredMonths(d.period));
+      }
+    }
+    Set<Decl303> out = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Decl303 d : winners) {
+      if (!d.submitted && !Collections.disjoint(coveredMonths(d.period), submittedMonths)) {
+        out.add(d);
+      }
+    }
+    return out;
   }
 
   private static boolean better(Decl303 candidate, Decl303 current) {
@@ -268,12 +314,26 @@ final class Fiscal390PreloadAggregator {
    *   66 = 64 × 65 / 100 (65 defaults to 100)  69 = 66 + 77 − 78 + 68 + 108
    *   71 = 69 − 70 + 109 − 112
    * </pre>
+   * [112] is dropped for an exercise before 2026 and for a period that cannot carry it (a quarter
+   * or a monthly January, {@link Fiscal303SubmissionSupport#isFuelAdvancePaymentPeriod}), as the
+   * frontend ({@code isBox112Unavailable303}) and the file generation do, so a value stored before
+   * that rule is not subtracted here either.
+   *
+   * @param raw       the backend compute or the submission snapshot
+   * @param overrides {@code manualData.manualOverrides}
+   * @param year      the exercise
+   * @param period    the declaration's period ({@code T1}-{@code T4}, {@code 01}-{@code 12})
+   * @return the effective boxes
    */
   static Map<Integer, BigDecimal> effectiveBoxes(Map<Integer, BigDecimal> raw,
-      Map<Integer, BigDecimal> overrides) {
+      Map<Integer, BigDecimal> overrides, int year, String period) {
     Map<Integer, BigDecimal> b = new HashMap<>(raw != null ? raw : Collections.emptyMap());
     if (overrides != null) {
       b.putAll(overrides);
+    }
+    if (year < Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT_FIRST_YEAR
+        || !Fiscal303SubmissionSupport.isFuelAdvancePaymentPeriod(period)) {
+      b.remove(FUEL_ADVANCE_PAYMENT_303_BOX);
     }
     for (Integer box : NON_NEGATIVE_303_BOXES) {
       BigDecimal v = b.get(box);
@@ -311,9 +371,9 @@ final class Fiscal390PreloadAggregator {
     return v.setScale(2, RoundingMode.HALF_UP);
   }
 
-  /** The figure of a period ({@code [69]}, see the class comment). */
+  /** The figure of a period ({@code [69] − [112]}, see the class comment). */
   static BigDecimal periodResult(Decl303 d) {
-    return get(d.boxes, 69);
+    return get(d.boxes, 69).subtract(get(d.boxes, FUEL_ADVANCE_PAYMENT_303_BOX));
   }
 
   /** {@code pay} / {@code refund} / {@code compensate} / {@code zero} for a period's [69]. */
@@ -339,9 +399,10 @@ final class Fiscal390PreloadAggregator {
    */
   static Result aggregate(List<Decl303> winners, boolean monthlyReturn) {
     Result r = new Result();
-    List<Decl303> ordered = new ArrayList<>(winners);
-    ordered.sort(PERIOD_ORDER);
+    Set<Decl303> ignored = draftsCoveredBySubmitted(winners);
+    List<Decl303> ordered = countedInCalendarOrder(winners, ignored);
     r.declarations.addAll(ordered);
+    reportIgnoredDrafts(r, ignored);
 
     fillPeriodicityAndMissing(r, ordered);
     Decl303 last = lastUsablePeriod(ordered);
@@ -351,12 +412,7 @@ final class Fiscal390PreloadAggregator {
     }
     reportDraftsAndFailures(r, ordered);
 
-    List<Decl303> usable = new ArrayList<>();
-    for (Decl303 d : ordered) {
-      if (!isComputeFailure(d)) {
-        usable.add(d);
-      }
-    }
+    List<Decl303> usable = withoutComputeFailures(ordered);
     if (usable.isEmpty()) {
       return r;
     }
@@ -367,8 +423,10 @@ final class Fiscal390PreloadAggregator {
     r.carryOverKnown = priorLeft != null;
     BigDecimal totalApplied = BigDecimal.ZERO;
     BigDecimal investmentRegularization = BigDecimal.ZERO;
+    BigDecimal fuelAdvancePayment = BigDecimal.ZERO;
     for (Decl303 d : usable) {
       investmentRegularization = investmentRegularization.add(get(d.boxes, 43));
+      fuelAdvancePayment = fuelAdvancePayment.add(get(d.boxes, FUEL_ADVANCE_PAYMENT_303_BOX));
       // [78] of this period: the prior-year carry first, then this year's earlier credits.
       BigDecimal applied = get(d.boxes, 78);
       totalApplied = totalApplied.add(applied);
@@ -385,6 +443,49 @@ final class Fiscal390PreloadAggregator {
     }
     putResults(r, t, last, monthlyReturn);
     r.inputs.put(Fiscal390DerivedBoxes.INVESTMENT_REGULARIZATION, r2(investmentRegularization));
+    r.fuelAdvancePayment = r2(fuelAdvancePayment);
+    return r;
+  }
+
+  /** The winners that count (not in {@code ignored}), in calendar order ({@link #PERIOD_ORDER}). */
+  private static List<Decl303> countedInCalendarOrder(List<Decl303> winners,
+      Set<Decl303> ignored) {
+    List<Decl303> ordered = new ArrayList<>();
+    for (Decl303 d : winners) {
+      if (!ignored.contains(d)) {
+        ordered.add(d);
+      }
+    }
+    ordered.sort(PERIOD_ORDER);
+    return ordered;
+  }
+
+  /** The declarations whose boxes could be computed ({@link #isComputeFailure} left out). */
+  private static List<Decl303> withoutComputeFailures(List<Decl303> ordered) {
+    List<Decl303> usable = new ArrayList<>();
+    for (Decl303 d : ordered) {
+      if (!isComputeFailure(d)) {
+        usable.add(d);
+      }
+    }
+    return usable;
+  }
+
+  /**
+   * Adds the 390 [112] input ({@link Fiscal390DerivedBoxes#FUEL_ADVANCE_PAYMENT}) = Σ 303 [112]
+   * ({@link Result#fuelAdvancePayment}) to the preload, only for an exercise of the 2026 design on
+   * ({@link Fiscal390DerivedBoxes#FUEL_ADVANCE_PAYMENT_FIRST_YEAR}) and only when the year has a
+   * usable 303 ({@link Result#expectedResult} set). A 303 without [112] counts 0, so a zero sum is
+   * preloaded too (it clears an input the user did not change, like every other preloaded key).
+   *
+   * @param r    the aggregation of the year ({@link #aggregate}); its inputs are modified in place
+   * @param year the exercise
+   * @return {@code r}
+   */
+  static Result addFuelAdvancePayment(Result r, int year) {
+    if (year >= Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT_FIRST_YEAR && r.expectedResult != null) {
+      r.inputs.put(Fiscal390DerivedBoxes.FUEL_ADVANCE_PAYMENT, r2(r.fuelAdvancePayment));
+    }
     return r;
   }
 
@@ -408,7 +509,12 @@ final class Fiscal390PreloadAggregator {
     return SOURCE_ERROR.equals(d.source);
   }
 
-  /** Sets {@link Result#periodicity} and the missing periods from the months the 303s cover. */
+  /**
+   * Sets {@link Result#periodicity} and the missing periods from the months the 303s cover: monthly
+   * when any counted 303 is monthly. A draft overlapping a submitted 303 was already left out
+   * ({@link #draftsCoveredBySubmitted}), so it cannot flip the year; a monthly draft of months no
+   * submitted 303 covers does make it monthly, so a month nobody declared is still reported.
+   */
   private static void fillPeriodicityAndMissing(Result r, List<Decl303> ordered) {
     Set<Integer> covered = new TreeSet<>();
     boolean anyMonthly = false;
@@ -530,6 +636,20 @@ final class Fiscal390PreloadAggregator {
     if (!drafts.isEmpty()) {
       r.warnings.add(warning(W_DRAFT, String.join(",", drafts)));
     }
+  }
+
+  /** {@link #W_DRAFT_IGNORED} for the drafts {@link #draftsCoveredBySubmitted} left out. */
+  private static void reportIgnoredDrafts(Result r, Set<Decl303> ignored) {
+    if (ignored.isEmpty()) {
+      return;
+    }
+    List<Decl303> sorted = new ArrayList<>(ignored);
+    sorted.sort(PERIOD_ORDER);
+    List<String> periods = new ArrayList<>();
+    for (Decl303 d : sorted) {
+      periods.add(d.period);
+    }
+    r.warnings.add(warning(W_DRAFT_IGNORED, String.join(",", periods)));
   }
 
   /** The last 303 files to several administrations: any foral percentage [89]-[92] &gt; 0. */

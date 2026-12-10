@@ -47,7 +47,7 @@ final class McpDocumentPdfToolDefinition {
       + "complete it first (and complete a reactivated document again). When it cannot, it "
       + "answers a clear 409 saying what to do (right after completing a document, ask again in a "
       + "few seconds, once; a reactivated document, complete it again and ask again; if it persists, "
-      + "the server could not generate it: report it with etendo_feedback). "
+      + "the server could not generate it). "
       + "A PDF the server generates is in Spanish (" + McpDocumentEmailRequest.DEFAULT_LANGUAGE
       + ") by default, the same default as etendo_send_document_email; a current stored PDF is "
       + "returned as it is, whatever its language. "
