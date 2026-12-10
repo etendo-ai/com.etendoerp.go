@@ -1231,7 +1231,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeTargetResolverTest.java",
-            "note": "ETP-6588: isEditable by column semantics: DocStatus only, Processed only, both, neither, Boolean vs 'Y' text."
+            "note": "ETP-6588: isEditable per lock rule: DOCUMENT (DocStatus DR, Processed not Y), PROCESSED (Processed not Y), NONE (always), fail closed on a missing column, Boolean vs 'Y' text."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",
