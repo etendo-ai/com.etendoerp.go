@@ -62,6 +62,8 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * forced to PAYABLES regardless of any {@code recOrPay} in the request, {@code recOrPay} is not
  * part of its declared parameter contract, and its {@code @Named} qualifier is its own (required
  * for CDI resolution, since {@code @Named} is not {@code @Inherited}).
+ *
+ * @covers com.etendoerp.go.schemaforge.AgingPayableReportHandler
  */
 class AgingPayableReportHandlerTest {
 
@@ -208,6 +210,7 @@ class AgingPayableReportHandlerTest {
                      anyBoolean()))
                  .thenReturn(new org.openbravo.data.FieldProvider[0]))) {
       accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(anyString())).thenReturn(true);
+      accessMock.when(() -> NeoAccessHelper.canReportOnOrg(anyString())).thenReturn(true);
       paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
           .thenReturn(Collections.singletonList("RPR"));
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
@@ -233,6 +236,47 @@ class AgingPayableReportHandlerTest {
 
       JSONObject responseBody = result.getBody().getJSONObject("response");
       assertEquals("PAYABLES", responseBody.getJSONObject("meta").getString("recOrPay"));
+    }
+  }
+
+  /**
+   * ETP-6631: the payables handler inherits the readable-organization gate, so an in-tenant
+   * organization the role cannot read answers the same 403 body, before the DAO is built.
+   */
+  @Test
+  @DisplayName("an organization the role cannot read answers 403 ORG_ACCESS_DENIED")
+  void unreadableOrganizationAnswers403() throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Organization org = mock(Organization.class);
+    org.openbravo.model.ad.system.Client orgClient =
+        mock(org.openbravo.model.ad.system.Client.class);
+    when(orgClient.getId()).thenReturn("own-client");
+    when(org.getClient()).thenReturn(orgClient);
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableClients()).thenReturn(new String[] { "own-client", "0" });
+
+    try (MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
+         MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+         MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+         MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+         MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class)) {
+      accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(anyString())).thenReturn(true);
+      accessMock.when(() -> NeoAccessHelper.canReportOnOrg("restricted-org")).thenReturn(false);
+      contextMock.when(OBContext::getOBContext).thenReturn(obContext);
+      paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
+          .thenReturn(Collections.singletonList("RPR"));
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Organization.class, "restricted-org")).thenReturn(org);
+
+      JSONObject body = new JSONObject();
+      body.put("orgId", "restricted-org");
+      NeoResponse result = handler.handle(
+          NeoContext.builder().httpMethod("POST").requestBody(body).build());
+
+      assertEquals(403, result.getHttpStatus());
+      assertEquals("org_access_denied", result.getBody().getString("error"));
+      assertEquals("ORG_ACCESS_DENIED", result.getBody().getString("code"));
+      assertTrue(daoConstruction.constructed().isEmpty());
     }
   }
 }

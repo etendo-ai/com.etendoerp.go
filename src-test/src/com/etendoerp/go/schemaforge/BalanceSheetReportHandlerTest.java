@@ -163,4 +163,17 @@ class BalanceSheetReportHandlerTest {
 
     assertFalse(sql.contains("NOT IN ('R', 'C')"));
   }
+
+  // -------------------------------------------------------------------------
+  // facts CTE (ETP-6147)
+  // -------------------------------------------------------------------------
+
+  @Test
+  @DisplayName("facts is MATERIALIZED and carries no period bound (the report is cumulative)")
+  void factsIsMaterializedWithoutPeriodBound() {
+    String sql = handler.factsCtes("1", "0", "");
+
+    assertTrue(sql.contains("facts AS MATERIALIZED ("), sql);
+    assertFalse(sql.contains("facts AS ("), sql);
+  }
 }

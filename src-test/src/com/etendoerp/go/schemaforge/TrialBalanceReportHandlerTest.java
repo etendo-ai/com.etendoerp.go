@@ -274,4 +274,16 @@ class TrialBalanceReportHandlerTest {
       verify(schemaQuery).setNamedParameter("orgId", "orgNoLedger");
     }
   }
+
+  @Test
+  @DisplayName("the outer join to c_elementvalue is scoped to the schema's account element")
+  void outerElementValueJoinIsScopedToTheSchemaElement() throws Exception {
+    AbstractAccountTreeReportHandlerTest.Captured c = AbstractAccountTreeReportHandlerTest.run(
+        handler, new JSONObject().put("dateFrom", "2026-01-01").put("dateTo", "2026-09-24"));
+
+    String sql = String.join(" ", c.sql).replaceAll("\\s+", " ");
+    assertTrue(sql.contains("JOIN c_elementvalue ev ON ev.c_elementvalue_id = a.anc_id "
+        + "AND ev.c_element_id = (SELECT ase.c_element_id FROM c_acctschema_element ase "
+        + "WHERE ase.c_acctschema_id = :acctSchemaId AND ase.elementtype = 'AC' LIMIT 1)"), sql);
+  }
 }

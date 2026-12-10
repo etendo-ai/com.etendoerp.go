@@ -12,6 +12,10 @@
       <foreign-key foreignTable="M_WAREHOUSE" name="EM_ETGO_TRX_WAREHOUSE_FK" onDelete="setnull">
         <reference local="EM_ETGO_WAREHOUSE_ID" foreign="M_WAREHOUSE_ID"/>
       </foreign-key>
+      <index name="EM_ETGO_TRX_CLIENT_DATE_IDX" unique="false">
+        <index-column name="AD_CLIENT_ID"/>
+        <index-column name="MOVEMENTDATE"/>
+      </index>
       <index name="EM_ETGO_TRX_DOC_KIND_IDX" unique="false">
         <index-column name="EM_ETGO_DOC_KIND"/>
       </index>

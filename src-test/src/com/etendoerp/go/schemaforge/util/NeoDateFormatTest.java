@@ -61,6 +61,8 @@ import org.openbravo.service.json.JsonUtils;
  * recognise has to yield {@code null} so every caller passes the original value through
  * untouched. A canonicalizer that guesses is more dangerous than the lenient parser it replaces,
  * so the rejection cases below are as load-bearing as the conversion ones.
+ *
+ * @covers com.etendoerp.go.schemaforge.util.NeoDateFormat
  */
 class NeoDateFormatTest {
 
@@ -579,6 +581,73 @@ class NeoDateFormatTest {
       // Only the day is pinned for the datetime rendering: java.sql.Date.valueOf anchors to local
       // midnight, and a midnight that a DST gap skips would legitimately render as 01:00:00.
       assertTrue(NeoDateFormat.toWireDateTime(sqlDate).startsWith(CIVIL_DATE + "T"));
+    }
+  }
+
+  /**
+   * ETP-6620 — {@code toWireInstant}: a process timestamp is an instant, so unlike the civil
+   * {@code toWireDateTime} it carries the server zone's real offset.
+   */
+  @Nested
+  @DisplayName("toWireInstant — an instant with the server offset")
+  class WireInstant {
+
+    private String renderIn(String zone, String literal) {
+      TimeZone.setDefault(TimeZone.getTimeZone(zone));
+      // Built INSIDE the zone: the stored wall clock is read in the server zone.
+      return NeoDateFormat.toWireInstant(Timestamp.valueOf(literal));
+    }
+
+    @Test
+    @DisplayName("null in, null out")
+    void nullYieldsNull() {
+      assertNull(NeoDateFormat.toWireInstant(null));
+    }
+
+    @Test
+    @DisplayName("renders the server offset, never forced to UTC, and UTC is +00:00 not Z")
+    void rendersTheServerOffset() {
+      TimeZone original = TimeZone.getDefault();
+      try {
+        assertEquals("2026-12-05T01:30:00+00:00", renderIn("UTC", "2026-12-05 01:30:00"));
+        assertEquals("2026-12-05T01:30:00-03:00", renderIn("America/Argentina/Cordoba", "2026-12-05 01:30:00"));
+        assertEquals("2026-12-05T01:30:00+05:30", renderIn("Asia/Kolkata", "2026-12-05 01:30:00"));
+      } finally {
+        TimeZone.setDefault(original);
+      }
+    }
+
+    @Test
+    @DisplayName("the offset follows DST for the instant rendered; fractions are dropped")
+    void followsDstAndDropsFractions() {
+      TimeZone original = TimeZone.getDefault();
+      try {
+        assertEquals("2026-07-15T23:30:05+02:00", renderIn("Europe/Madrid", "2026-07-15 23:30:05.987"));
+        assertEquals("2026-01-15T23:30:05+01:00", renderIn("Europe/Madrid", "2026-01-15 23:30:05.987"));
+      } finally {
+        TimeZone.setDefault(original);
+      }
+    }
+
+    @Test
+    @DisplayName("the output is the same instant: parsed back it equals the input, and ECMAScript-parseable")
+    void roundTripsTheInstant() {
+      TimeZone original = TimeZone.getDefault();
+      try {
+        TimeZone.setDefault(TimeZone.getTimeZone("America/Argentina/Cordoba"));
+        Date instant = Date.from(Instant.parse("2026-12-05T01:30:00Z"));
+        String out = NeoDateFormat.toWireInstant(instant);
+        assertEquals("2026-12-04T22:30:00-03:00", out);
+        assertEquals(instant.toInstant(), OffsetDateTime.parse(out).toInstant());
+      } finally {
+        TimeZone.setDefault(original);
+      }
+    }
+
+    @Test
+    @DisplayName("a java.sql.Date argument works")
+    void acceptsSqlDate() {
+      assertTrue(NeoDateFormat.toWireInstant(java.sql.Date.valueOf(CIVIL_DATE)).startsWith(CIVIL_DATE + "T"));
     }
   }
 

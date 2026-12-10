@@ -60,10 +60,12 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.currency.Currency;
+import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
 import org.openbravo.model.financialmgmt.payment.FinAccPaymentMethod;
@@ -227,6 +229,138 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
       assertTrue(data.getBoolean("linked"));
       assertEquals(ACCOUNT_ID, data.getString("financialAccountId"));
       assertEquals(LINK_WARNING, data.getString("warning"));
+    }
+  }
+
+  // ── ETP-6517: a bank account that is already linked is refused ─────────────
+
+  private static final String LINKED_FA_NAME = "Cuenta vieja";
+
+  /**
+   * link refuses a bank account that is already linked (same Salt Edge id, or same IBAN on another
+   * active account of the same organization): 400 naming the account that holds it, carrying the
+   * catalog key, and nothing is linked. The lookup excludes the account being linked and is scoped
+   * to ITS organization ({@code finAcc.getOrganization()}, matched by identity in the stub).
+   */
+  @Test
+  public void testLinkRefusesAnAlreadyLinkedBankAccountAndLinksNothing() throws Exception {
+    JSONObject body = linkBody();
+    FIN_FinancialAccount finAcc = mock(FIN_FinancialAccount.class);
+    Organization faOrg = mock(Organization.class);
+    when(finAcc.getId()).thenReturn(ACCOUNT_ID);
+    when(finAcc.getOrganization()).thenReturn(faOrg);
+    doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(new JSONArray().put(new JSONObject().put("id", SALT_EDGE_ACCOUNT_ID)));
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(
+          eq(SALT_EDGE_ACCOUNT_ID), any(), eq(ACCOUNT_ID), eq(faOrg))).thenReturn(LINKED_FA_NAME);
+
+      NeoResponse response = handler.handle(postContext(ACTION_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      assertTrue(errorMessageOf(response), errorMessageOf(response).contains(LINKED_FA_NAME));
+      assertEquals(FinancialAccountBankConnectionSupport.MSG_ACCOUNT_ALREADY_LINKED,
+          response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.linkAccountToFinancialAccount(any(), any(),
+          any(), any(), any()), never());
+    }
+  }
+
+  /** link fails CLOSED: when the already-linked lookup throws, nothing is linked (400, no link). */
+  @Test
+  public void testLinkFailsClosedWhenTheAlreadyLinkedLookupFails() throws Exception {
+    JSONObject body = linkBody();
+    FIN_FinancialAccount finAcc = mock(FIN_FinancialAccount.class);
+    when(finAcc.getId()).thenReturn(ACCOUNT_ID);
+    doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.getApiKeyForFinAcc(finAcc)).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(new JSONArray().put(new JSONObject().put("id", SALT_EDGE_ACCOUNT_ID)));
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(any(), any(),
+          any(), any())).thenThrow(new OBException("lookup failed"));
+
+      NeoResponse response = handler.handle(postContext(ACTION_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      verify(handler).doRollbackAndClose();
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.linkAccountToFinancialAccount(any(), any(),
+          any(), any(), any()), never());
+    }
+  }
+
+  /**
+   * createAndLink refuses an already-linked bank account BEFORE creating the Financial Account, so
+   * a refusal leaves no orphan account behind. No account exists yet, so the lookup excludes none.
+   */
+  @Test
+  public void testCreateAndLinkRefusesAnAlreadyLinkedBankAccountWithoutCreatingAnAccount()
+      throws Exception {
+    JSONObject body = createAndLinkBody();
+    JSONArray nodes = new JSONArray().put(new JSONObject()
+        .put("id", SALT_EDGE_ACCOUNT_ID).put("name", "Ahorro").put("currency_code", "EUR"));
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<FinancialAccountSupport> support = mockStatic(FinancialAccountSupport.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(nodes);
+      // No account exists yet: scoped to the CURRENT organization, matched by identity.
+      Organization currentOrg = OBContext.getOBContext().getCurrentOrganization();
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(
+          eq(SALT_EDGE_ACCOUNT_ID), any(), isNull(), eq(currentOrg))).thenReturn(LINKED_FA_NAME);
+
+      NeoResponse response = handler.handle(postContext(ACTION_CREATE_AND_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      assertTrue(errorMessageOf(response), errorMessageOf(response).contains(LINKED_FA_NAME));
+      support.verify(() -> FinancialAccountSupport.createAccount(any(), any(), any(), any(), any()),
+          never());
+      linkHelper.verify(() -> SaltEdgeAccountLinkHelper.linkAccountToFinancialAccount(any(), any(),
+          any(), any(), any()), never());
+    }
+  }
+
+  /** createAndLink fails CLOSED too: a failed lookup creates no account and links nothing. */
+  @Test
+  public void testCreateAndLinkFailsClosedWhenTheAlreadyLinkedLookupFails() throws Exception {
+    JSONObject body = createAndLinkBody();
+    JSONArray nodes = new JSONArray().put(new JSONObject()
+        .put("id", SALT_EDGE_ACCOUNT_ID).put("name", "Ahorro").put("currency_code", "EUR"));
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<BankIntegrationUtils> utils = mockStatic(BankIntegrationUtils.class);
+        MockedStatic<FinancialAccountSupport> support = mockStatic(FinancialAccountSupport.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> linkHelper =
+            mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      stubObContext(obContext);
+      utils.when(() -> BankIntegrationUtils.getPsd2ApiKey(any())).thenReturn(API_KEY);
+      utils.when(() -> BankIntegrationUtils.getSaltEdgeAccountsForConnection(CONNECTION_ID, API_KEY))
+          .thenReturn(nodes);
+      linkHelper.when(() -> SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(any(), any(),
+          any(), any())).thenThrow(new OBException("lookup failed"));
+
+      NeoResponse response = handler.handle(postContext(ACTION_CREATE_AND_LINK, body));
+
+      assertEquals(400, response.getHttpStatus());
+      support.verify(() -> FinancialAccountSupport.createAccount(any(), any(), any(), any(), any()),
+          never());
     }
   }
 
@@ -751,8 +885,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
           any())).thenAnswer(invocation -> {
@@ -780,8 +917,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
           any())).thenReturn(new AccountTransactionsSync.SyncResult("OK", false));
@@ -801,8 +941,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
           any())).thenReturn(new AccountTransactionsSync.SyncResult("ERROR", false));
@@ -2192,8 +2335,11 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
 
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
+        MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
             mockStatic(AccountTransactionsSync.class)) {
+      // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
+      refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
       lang.when(NeoLanguage::currentCode).thenReturn(language);
       syncStatic.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(eq(finAcc),
