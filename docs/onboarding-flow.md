@@ -990,7 +990,9 @@ act on held it at 5/7 permanently.
 **Where the plan comes from.** No endpoint answers "what plan is the environment I am inside
 on". `GET /sws/go/onboarding/first-steps` and `/sws/go/me` are account-scoped and do not know
 which client the shell opened; `POST /sws/go/login` returns only a JWT and the role list. So the
-browser derives it: `GET /sws/go/environments` reports `plan` per environment (ETP-4686) and the
+browser derives it: `GET /sws/go/environments` reports `plan` per environment (ETP-4686) (and `logoUrl`, ETP-6610: a
+relative same-origin path to the company logo, JSON `null` when there is no servable logo or no
+secret, and never failing the list) and the
 session's client id is in `localStorage.sf_auth_client_id` — `useTenantPlan` matches the two. It
 uses the same predicate as the company switcher's Demo/Productivo badge, so the badge and the
 checklist length cannot disagree.

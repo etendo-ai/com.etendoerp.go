@@ -587,6 +587,30 @@ public final class GoFeatureFlags {
       "psd2-statement-import-settings";
 
   /**
+   * ETP-6500 — <b>refresh first</b> on the manual bank sync ("Sync now") of a PSD2-connected
+   * financial account. Positive polarity: {@code true} = the new behaviour; the default and every
+   * failure read {@code false}, which is the behaviour before ETP-6500.
+   *
+   * <p><b>What it gates.</b> The {@code sync} action of {@code financial-account-bank-connection}
+   * (REST, and the MCP's {@code syncBank}, which calls the same endpoint). On: Salt Edge is asked to
+   * refresh the connection (waiting at most 20 s), then what it holds is imported, and the answer
+   * adds {@code importedCount}, {@code refreshOutcome} and {@code nextRefreshInMinutes} plus a
+   * translated message and, for the non-OK cases, a {@code code}. Off: no refresh and the answer
+   * is the one before ETP-6500. The scheduled process and Classic's Get Bank Statement never
+   * refresh, flag or no flag.
+   *
+   * <p><b>One reader.</b> Only {@code Psd2SyncRefreshFlag} reads this key, evaluated per request
+   * and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the request
+   * user, resolved as {@link #FLAG_BP_PORTAL_LINK} does; no account, no email or a failed lookup
+   * reads off. Locally {@code etendo.go.flags.psd2-sync-refresh} /
+   * {@code ETGO_FLAG_PSD2_SYNC_REFRESH}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the SPA shows the message the
+   * backend returns. TTL 2027-03-31 (placeholder).
+   */
+  public static final String FLAG_PSD2_SYNC_REFRESH = "psd2-sync-refresh";
+
+  /**
    * ETP-6236 — whether the MCP offers {@code etendo_routine}: several tool calls in one call, and
    * personal, versioned routines saved to run them again. <b>Positive polarity, off by default</b>:
    * unset, unreachable or not a boolean reads {@code false}, and the tool is neither listed in

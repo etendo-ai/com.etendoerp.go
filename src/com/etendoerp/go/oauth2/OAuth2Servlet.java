@@ -1765,7 +1765,12 @@ public class OAuth2Servlet extends HttpBaseServlet {
       if (body == null) {
         return;
       }
-      String clientName = body.optString("client_name", "MCP Client");
+      Object rawName = body.opt("client_name");
+      if (rawName != null && rawName != JSONObject.NULL && !(rawName instanceof String)) {
+        throw new OAuth2ClientPolicy.InvalidClientMetadataException("client_name must be a string");
+      }
+      String clientName = OAuth2ClientPolicy.normalizeClientName(
+          rawName instanceof String ? (String) rawName : null);
       String scopes = OAuth2ClientPolicy.normalizeClientScopes(
           body.optString(FIELD_SCOPE, null), ApiScopes.ALL, VALID_SCOPES);
       String redirectUris = OAuth2ClientPolicy.normalizeRedirectUris(
@@ -1775,6 +1780,7 @@ public class OAuth2Servlet extends HttpBaseServlet {
       String clientIdentifier = OAuth2Utils.generateClientId();
 
       Connection conn = OBDal.getInstance().getConnection();
+      DcrClientJanitor.sweepIfDue(conn, System.currentTimeMillis());
       String generatedId = SequenceIdData.getUUID();
 
       try (PreparedStatement ps = conn.prepareStatement(SQL_INSERT_DCR_CLIENT)) {
@@ -1802,8 +1808,12 @@ public class OAuth2Servlet extends HttpBaseServlet {
       writeJsonResponse(response, HttpServletResponse.SC_CREATED, result);
       log.info("DCR client registered: {} ({})", clientName, clientIdentifier);
 
-    } catch (OAuth2ClientPolicy.InvalidScopeException e) {
+    } catch (OAuth2ClientPolicy.InvalidScopeException
+        | OAuth2ClientPolicy.InvalidClientMetadataException e) {
       writeError(response, HttpServletResponse.SC_BAD_REQUEST, "invalid_client_metadata",
+          e.getMessage());
+    } catch (OAuth2ClientPolicy.InvalidRedirectUriException e) {
+      writeError(response, HttpServletResponse.SC_BAD_REQUEST, "invalid_redirect_uri",
           e.getMessage());
     } catch (IllegalArgumentException | OBException e) {
       writeError(response, HttpServletResponse.SC_BAD_REQUEST, ERROR_INVALID_REQUEST, e.getMessage());

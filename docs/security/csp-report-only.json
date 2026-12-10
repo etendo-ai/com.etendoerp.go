@@ -1,11 +1,12 @@
 {
-  "version": 2,
+  "version": 3,
   "adr": "docs/adr/0002-edge-security-headers.md",
   "header": "Content-Security-Policy-Report-Only",
   "reportPath": "/sws/go/csp-report",
   "reportingGroup": "csp-endpoint",
   "directives": [
     "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

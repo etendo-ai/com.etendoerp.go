@@ -179,6 +179,11 @@ at `error` level when a request takes longer than its threshold:
   `rating`, `close`, `reopen`, `escalate`, `jira-webhook`, `internal/*` and every GET keep 10 s.
   A 10-60 s chat turn is therefore not reported; to follow that latency use the ADK line below or a
   Datadog monitor, not this error.
+- **60 s** also for `POST .../sws/copilot/executeTool` (ETP-6554), the Copilot tool call behind the
+  purchase-invoice OCR. The copilot module bounds it with `copilot.executeTool.timeout.seconds`
+  (default 55 s, then `504 "Copilot tool timed out"` plus a `warn`), so a normal OCR is not reported
+  and a call that reaches this error has outlived its own timeout. `/sws/copilot/file` and the
+  other Copilot routes keep 10 s.
 - **120 s** for `POST <context>/sws/go/onboarding` (with or without a trailing `/`, ETP-6482). It
   provisions a tenant synchronously and streams NDJSON with a heartbeat; observed runs take 14-30 s,
   so the general threshold flagged every successful one. Sub-paths (`/onboarding/draft`,
@@ -188,6 +193,29 @@ at `error` level when a request takes longer than its threshold:
 A new long-running endpoint gets its own explicit entry in the filter, with its reason here; do not
 raise the general threshold, which would hide slow CRUD/NEO calls. The line is observational: the
 request always continues unchanged, and the line carries the threshold it was compared against.
+
+The line can carry an optional `[detail]` between the URL and `took`:
+
+```
+Slow Etendo GO request: POST /sws/go/onboarding took 132034 ms (threshold 120000 ms)
+Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list spec=sales-order] took 20112 ms (threshold 10000 ms)
+```
+
+- A servlet adds the detail by setting the request attribute
+  `RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE` to a short `String`. The filter reads it only when
+  the request exceeded its threshold (it never reads the body), replaces control characters, and cuts it
+  to 200 characters (a cut detail ends in `...`). Without the attribute, or with a blank one, the line is
+  exactly the format above, so searches on non-MCP traffic keep matching.
+- The detail must never hold arguments, filters, record ids, user or tenant data.
+- `McpServlet.doPost` (ETP-6560) sets it right after parsing the JSON-RPC message, before routing:
+  `mcp method=<method>`, plus `tool=<tool> spec=<spec>` for `tools/call` (spec from
+  `ToolRegistry.resolveSpecName`, omitted when the tool has none). Each value is limited to
+  `[A-Za-z0-9/_.:-]` and 64 characters. `resources/read` URIs are not included. A request that fails before
+  the message is parsed (authentication, access check, malformed JSON) carries no detail and logs the plain line.
+  MCP requests keep the general threshold.
+- **Datadog fingerprint change:** MCP slow lines no longer match `Slow Etendo GO request: POST /sws/mcp took`;
+  monitors and saved searches on that text must be adjusted, and Error Tracking may group them per tool/spec.
+  Correlate a slow line with the call's other log lines through the request's `rid`.
 
 `SupportIntegrationClient.sendToAdk` logs each ADK call as `ADK /run for session <id> took N ms (status S)`
 (`info`), and a timeout as `ADK /run timed out after N ms for session <id>` (`warn`); only the duration
