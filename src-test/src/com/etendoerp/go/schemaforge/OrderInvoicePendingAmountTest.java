@@ -128,6 +128,48 @@ public class OrderInvoicePendingAmountTest {
     }
   }
 
+  /**
+   * ETP-6323: {@code lineRate} is the plain tax's own rate, the children's combined rate under a
+   * summary tax (21 and -15 give 6, the parent's own 21 ignored), and null when there is none.
+   */
+  @Test
+  public void lineRate_plainSummaryAndMissing() {
+    TaxRate noRate = simpleTax("noRate", "0");
+    when(noRate.getRate()).thenReturn(null);
+    TaxRate summary = summaryTax("w21-15",
+        List.of(childTax("vat21", "21", 10L, false), childTax("ret15", "-15", 20L, false)));
+    Object[][] cases = {
+        // name, tax, expected (null = no rate)
+        { "no tax", null, null },
+        { "plain tax without a rate", noRate, null },
+        { "plain tax keeps its own rate", simpleTax("s21", "21"), "21" },
+        { "summary tax: children, not the parent's 21", summary, "6" },
+    };
+    for (Object[] c : cases) {
+      BigDecimal actual = TaxAmountCalculator.lineRate((TaxRate) c[1]);
+      if (c[2] == null) {
+        assertNull((String) c[0], actual);
+      } else {
+        assertEquals((String) c[0], 0, new BigDecimal((String) c[2]).compareTo(actual));
+      }
+    }
+  }
+
+  /** ETP-6323: a summary tax whose child nests back on itself is a cycle: {@code lineRate} throws. */
+  @Test
+  public void lineRate_nestingCycleThrows() {
+    TaxRate cycleA = taxOnTax("cycleA", "TAX", null);
+    TaxRate cycleB = taxOnTax("cycleB", "TAX", cycleA);
+    when(cycleA.getTaxBase()).thenReturn(cycleB);
+    TaxRate summary = summaryTax("cyc", List.of(cycleA));
+    try {
+      TaxAmountCalculator.lineRate(summary);
+      fail("a nesting cycle gives no figure");
+    } catch (IllegalStateException expected) {
+      assertTrue(expected.getMessage(), expected.getMessage().startsWith("Tax nesting too deep"));
+    }
+  }
+
   /** A 10 % tax whose {@code BaseAmount} references {@code baseTax}'s amount. */
   private static TaxRate taxOnTax(String id, String baseAmount, TaxRate baseTax) {
     TaxRate tax = simpleTax(id, "10");
