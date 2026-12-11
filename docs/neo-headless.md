@@ -8248,7 +8248,7 @@ Why: an invoice sent with DUA is registered as several SII records (one F1 plus 
 ]
 ```
 
-Each row is one send attempt of one record, so the SIF tab joins every SII attachment to its row by the attachment's record id and shows on it the type, number and state of the attempt that produced it (an older rejected attempt keeps reading "Incorrecto" next to the later accepted one). The generic attachments endpoint is untouched: the join happens in the SPA, from this invoice-specific key. Queried apart from `aeatsiiFacturaIds` on purpose: on an SII module that predates record identification `record_type` does not exist, that query fails and only this key is absent. Not behind any flag.
+Each row is one send attempt of one record, so the SIF tab joins every SII attachment to its row by the attachment's record id and shows on it the type and state of the attempt that produced it — **Tipo** (the invoice type only; `recordNumber` is returned but not displayed) and **Estado** (status badge, with `errorMessage` under the response file only); an older rejected attempt keeps reading "Incorrecto" next to the later accepted one. The generic attachments endpoint is untouched: the join happens in the SPA, from this invoice-specific key. Queried apart from `aeatsiiFacturaIds` on purpose: on an SII module that predates record identification `record_type` does not exist, that query fails and only this key is absent. Not behind any flag.
 
 ##### Per-record SII state — `aeatsiiRecords` (ETP-6284, CP-42/CP-43)
 
@@ -8271,7 +8271,7 @@ The SII module (`org.openbravo.module.sii`) now writes on every `aeatsii_factura
 
 ```json
 { "status": "warning",
-  "message": "Enviada al SII, pero la AEAT rechazó algunos registros: F1: Error en el bloque de la Contraparte…",
+  "message": "Enviado al SII, pero la AEAT rechazó algunos registros: F1: Error en el bloque de la Contraparte…",
   "messages": [{ "type": "warning", "text": "<same text>" }],
   "siiRecordIssues": [{ "type": "F1", "number": "3242342342", "estado": "IN", "motivo": "Error en el bloque…" }] }
 ```
