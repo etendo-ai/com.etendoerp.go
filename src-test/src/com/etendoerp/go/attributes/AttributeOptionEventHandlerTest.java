@@ -37,6 +37,7 @@ import org.hibernate.engine.spi.PersistenceContext;
 import org.hibernate.engine.spi.SessionImplementor;
 import org.hibernate.engine.spi.Status;
 import org.hibernate.query.Query;
+import org.hibernate.query.spi.QueryImplementor;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -118,7 +119,7 @@ public class AttributeOptionEventHandlerTest {
     triggerHandler = mockStatic(TriggerHandler.class);
     triggerHandler.when(TriggerHandler::getInstance).thenReturn(triggers);
 
-    usage = mock(Query.class);
+    usage = mock(QueryImplementor.class); // the session mock also implements SessionImplementor
     Session session = mock(Session.class, withSettings().extraInterfaces(SessionImplementor.class));
     persistence = mock(PersistenceContext.class);
     when(((SessionImplementor) session).getPersistenceContext()).thenReturn(persistence);
@@ -147,11 +148,12 @@ public class AttributeOptionEventHandlerTest {
 
   @After
   public void release() throws Exception {
-    modelProvider.close();
-    triggerHandler.close();
-    dalStatic.close();
-    contextStatic.close();
-    messages.close();
+    for (MockedStatic<?> mocked : new MockedStatic<?>[] { modelProvider, triggerHandler, dalStatic, contextStatic,
+        messages }) {
+      if (mocked != null) {
+        mocked.close();
+      }
+    }
     setObservedEntityCache(null);
   }
 

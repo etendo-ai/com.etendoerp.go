@@ -134,8 +134,9 @@ public class NeoRecordProcessGuardsTest {
       JSONObject params, NeoRecordProcessGuard guard) {
     Table table = mock(Table.class);
     when(table.getName()).thenReturn("Doc");
-    when(table.getADColumnList()).thenReturn(List.of(button("DocAction", docActionProc),
-        button("UpdateLines", otherProc), button("Description", null)));
+    List<Column> columns = List.of(button("DocAction", docActionProc), button("UpdateLines", otherProc),
+        button("Description", null));
+    when(table.getADColumnList()).thenReturn(columns);
     Tab tab = mock(Tab.class);
     when(tab.getTable()).thenReturn(table);
     Entity entity = mock(Entity.class);
@@ -144,13 +145,14 @@ public class NeoRecordProcessGuardsTest {
     when(draft.getEntity()).thenReturn(entity);
     when(draft.get("documentAction")).thenReturn("CO");
     OBDal obDal = mock(OBDal.class);
+    BeanManager beanManager = mock(BeanManager.class);
     when(obDal.get(Tab.class, TAB_ID)).thenReturn(tab);
     when(obDal.get("Doc", RECORD)).thenReturn(draft);
     try (MockedStatic<OBDal> dal = mockStatic(OBDal.class);
         MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
         MockedStatic<WeldUtils> weld = mockStatic(WeldUtils.class)) {
       dal.when(OBDal::getInstance).thenReturn(obDal);
-      weld.when(WeldUtils::getStaticInstanceBeanManager).thenReturn(mock(BeanManager.class));
+      weld.when(WeldUtils::getStaticInstanceBeanManager).thenReturn(beanManager);
       weld.when(() -> WeldUtils.getInstances(NeoRecordProcessGuard.class)).thenReturn(List.of(guard));
       return NeoRecordProcessGuards.beforeDocAction(TAB_ID, RECORD, params, running);
     }
@@ -218,7 +220,8 @@ public class NeoRecordProcessGuardsTest {
     Process post = process("P_POST");
     Process other = process("P_OTHER");
     Table table = mock(Table.class);
-    when(table.getADColumnList()).thenReturn(List.of(button("Processing", post), button("GenerateList", other)));
+    List<Column> columns = List.of(button("Processing", post), button("GenerateList", other));
+    when(table.getADColumnList()).thenReturn(columns);
     Tab tab = mock(Tab.class);
     when(tab.getTable()).thenReturn(table);
 
