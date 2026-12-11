@@ -8239,6 +8239,17 @@ The parent of a create, per channel: REST single takes body `parentId` (the SPA)
 
 Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. Plain ids are returned (rows written before record identification carry no type/number). `aeatsiiFacturaId` is kept for compatibility; TBAI and Verifactu are unchanged. Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
 
+**The record of each row — `aeatsiiFacturaRecords`.** Alongside the ids, `enrich` stamps one object per active `aeatsii_facturas` row, oldest first: `id` (the row id, which is the `c_file.ad_record_id` of the `…_EnvioNNN.xml` / `…_RespuestaNNN.xml` attached to it), `recordType`, `recordNumber`, `status` (the `estado` code) and `errorMessage` (the AEAT `motivo`); missing values are empty strings.
+
+```json
+"aeatsiiFacturaRecords": [
+  { "id": "A1…", "recordType": "F1", "recordNumber": "FWD-77", "status": "CO", "errorMessage": "" },
+  { "id": "B2…", "recordType": "F5", "recordNumber": "26ES…01", "status": "IN", "errorMessage": "El NIF no está identificado…" }
+]
+```
+
+Each row is one send attempt of one record, so the SIF tab joins every SII attachment to its row by the attachment's record id and shows on it the type, number and state of the attempt that produced it (an older rejected attempt keeps reading "Incorrecto" next to the later accepted one). The generic attachments endpoint is untouched: the join happens in the SPA, from this invoice-specific key. Queried apart from `aeatsiiFacturaIds` on purpose: on an SII module that predates record identification `record_type` does not exist, that query fails and only this key is absent. Not behind any flag.
+
 ##### Per-record SII state — `aeatsiiRecords` (ETP-6284, CP-42/CP-43)
 
 The SII module (`org.openbravo.module.sii`) now writes on every `aeatsii_facturas` row which record it answers: `RECORD_TYPE` (the `TipoFactura` sent: F1, F5, LC…) and `RECORD_NUMBER` (the `NumSerieFacturaEmisor` sent: the DUA for F5/LC, the supplier invoice number for F1), for every send path (manual `MultiEnvioFactura`, `MultiInvoiceSIIModification`, background `SendInvoicesGroupsToAEAT`) and for ordinary single-record invoices too. Its `SIIRecordStatus` derives the latest state per record; the rules (header = worst latest state; "Enviar a SII" on a sent invoice re-sends as A0 only the records that never reached the AEAT while the registral flag is off; the registral flag and `AEATSII_REACTIVATE_INV` read "any record accepted"; a registral send goes A1 for accepted records and A0 for the rest, in two requests) live there and in the module's AD (auxiliary input `AEATSII_AnyRecordAccepted`). Rows without identity (sent before this change, or written by a query / duplicate correction / unsubscription) fall back to the previous one-unit behaviour.

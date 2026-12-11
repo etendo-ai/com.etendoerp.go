@@ -63,6 +63,7 @@ final class SifSubRecordAttachments {
   private static final String FIELD_AEATSII_FACTURA_ID = "aeatsiiFacturaId";
   private static final String FIELD_AEATSII_FACTURA_IDS = "aeatsiiFacturaIds";
   private static final String FIELD_AEATSII_RECORDS = "aeatsiiRecords";
+  private static final String FIELD_AEATSII_FACTURA_RECORDS = "aeatsiiFacturaRecords";
   private static final String FIELD_TBAI_SYNC_INVOICE_ID = "tbaiSyncInvoiceId";
   private static final String FIELD_INVOICE_VERIFACTU_ID = "invoiceVerifactuId";
 
@@ -82,8 +83,10 @@ final class SifSubRecordAttachments {
    * XML, so the single most-recent id hid all but the last record's files. Plain ids are returned
    * (rows written before record identification carry no type/number). It also gets
    * {@code aeatsiiRecords}, the latest state of each identified record
-   * ({@link #injectSiiRecords}). {@code aeatsiiFacturaId} is kept for compatibility. TBAI and
-   * Verifactu are unchanged.
+   * ({@link #injectSiiRecords}), and {@code aeatsiiFacturaRecords}, the record each
+   * {@code aeatsii_facturas} row belongs to ({@link #injectSiiRowRecords}), so the SIF tab can show
+   * on every attachment the type and state of the send it came from. {@code aeatsiiFacturaId} is
+   * kept for compatibility. TBAI and Verifactu are unchanged.
    *
    * @param rec       the invoice record JSON object; modified in-place
    * @param invoiceId the C_Invoice id
@@ -94,6 +97,7 @@ final class SifSubRecordAttachments {
     }
     injectLatestId(rec, FIELD_AEATSII_FACTURA_ID, "aeatsii_facturas", "aeatsii_facturas_id", invoiceId);
     injectAllIds(rec, FIELD_AEATSII_FACTURA_IDS, "aeatsii_facturas", "aeatsii_facturas_id", invoiceId);
+    injectSiiRowRecords(rec, invoiceId);
     injectSiiRecords(rec, invoiceId);
     injectLatestId(rec, FIELD_TBAI_SYNC_INVOICE_ID, "tbai_syncinvoice", "tbai_syncinvoice_id", invoiceId);
     injectLatestId(rec, FIELD_INVOICE_VERIFACTU_ID, "etvfac_c_invoice_verifactu",
@@ -103,7 +107,7 @@ final class SifSubRecordAttachments {
   /**
    * ETP-6284 — injects {@code aeatsiiRecords}: the latest state of each SII record of the invoice
    * (an import invoice with DUA is the forwarder F1 plus one F5 per DUA), as the SII module's
-   * {@link SIIRecordStatus} computes it, so the SIF tab can list them and apply the same send and
+   * {@link SIIRecordStatus} computes it, so the SIF tab can apply the same send and
    * registral rules the backend applies. Omitted when the invoice has no identified record (sent
    * before records were identified, or not sent): the SPA then falls back to the header status.
    * Fails safe like the other lookups.
@@ -154,6 +158,45 @@ final class SifSubRecordAttachments {
       records.put(json);
     }
     return records;
+  }
+
+  /**
+   * ETP-6284 — injects {@code aeatsiiFacturaRecords}: one object per active {@code aeatsii_facturas}
+   * row of the invoice, oldest first, with {@code id} (the row id, which is the
+   * {@code c_file.ad_record_id} of the request/response XML attached to it), {@code recordType},
+   * {@code recordNumber}, {@code status} (estado code) and {@code errorMessage} (the AEAT motivo).
+   * Each row is one send attempt of one record, so an attachment shows the state of the attempt
+   * that produced it. Queried apart from {@link #injectAllIds} on purpose: on an SII module that
+   * predates record identification the {@code record_type} column does not exist, this query
+   * fails, and only this key is lost (the attachment list keeps working).
+   */
+  private static void injectSiiRowRecords(JSONObject rec, String invoiceId) {
+    String sql = "SELECT aeatsii_facturas_id, record_type, record_number, estado, motivo"
+        + " FROM aeatsii_facturas WHERE c_invoice_id = ? AND isactive = 'Y' ORDER BY created ASC";
+    try {
+      Connection conn = OBDal.getReadOnlyInstance().getConnection();
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setString(1, invoiceId);
+        try (ResultSet rs = ps.executeQuery()) {
+          JSONArray rows = new JSONArray();
+          while (rs.next()) {
+            JSONObject row = new JSONObject();
+            row.put("id", rs.getString(1));
+            row.put("recordType", StringUtils.defaultString(rs.getString(2)));
+            row.put("recordNumber", StringUtils.defaultString(rs.getString(3)));
+            row.put("status", StringUtils.defaultString(rs.getString(4)));
+            row.put("errorMessage", StringUtils.defaultString(rs.getString(5)));
+            rows.put(row);
+          }
+          if (rows.length() > 0) {
+            rec.put(FIELD_AEATSII_FACTURA_RECORDS, rows);
+          }
+        }
+      }
+    } catch (Exception e) {
+      log.debug("Could not resolve {} for invoice {}: {}", FIELD_AEATSII_FACTURA_RECORDS,
+          invoiceId, e.getMessage());
+    }
   }
 
   /**
