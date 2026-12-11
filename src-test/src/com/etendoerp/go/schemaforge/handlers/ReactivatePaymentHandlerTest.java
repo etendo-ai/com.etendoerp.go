@@ -122,13 +122,28 @@ public class ReactivatePaymentHandlerTest {
   /**
    * The payment has no bank-transfer attempts ({@code PSD2_PIS_PAYMENT}): a Compras payment paid by
    * transfer does, and {@code handleRemove} detaches them before deleting the payment (ETP-6247).
+   * Also stubs {@link #stubNoRemittanceLines}, which Eliminar needs since ETP-6658.
    */
   @SuppressWarnings("unchecked")
   private static void stubNoBankTransferAttempts(OBDal dal) {
+    stubNoRemittanceLines(dal);
     OBCriteria<PisPayment> none = mock(OBCriteria.class);
     when(dal.createCriteria(PisPayment.class)).thenReturn(none);
     when(none.add(any(Criterion.class))).thenReturn(none);
     when(none.list()).thenReturn(new ArrayList<>());
+  }
+
+  /**
+   * No remittance line references the payment, by itself or through its schedule details: Eliminar
+   * runs two {@code RemittanceLine} lookups, so the criteria answers {@code null} on every call.
+   */
+  @SuppressWarnings("unchecked")
+  private static void stubNoRemittanceLines(OBDal dal) {
+    OBCriteria<RemittanceLine> none = mock(OBCriteria.class);
+    when(dal.createCriteria(RemittanceLine.class)).thenReturn(none);
+    when(none.add(any(Criterion.class))).thenReturn(none);
+    when(none.createAlias(anyString(), anyString())).thenReturn(none);
+    when(none.uniqueResult()).thenReturn(null);
   }
 
   private static NeoContext getCtx(String recordId, String method) {
@@ -1921,6 +1936,7 @@ public class ReactivatePaymentHandlerTest {
       OBDal dal = mock(OBDal.class);
       obDalMock.when(OBDal::getInstance).thenReturn(dal);
       when(dal.get(FIN_Payment.class, "pay-out-1")).thenReturn(payment);
+      stubNoRemittanceLines(dal);
       OBCriteria<PisPayment> attempts = mock(OBCriteria.class);
       when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
       when(attempts.add(any(Criterion.class))).thenReturn(attempts);
@@ -1965,6 +1981,7 @@ public class ReactivatePaymentHandlerTest {
         OBDal dal = mock(OBDal.class);
         obDalMock.when(OBDal::getInstance).thenReturn(dal);
         when(dal.get(FIN_Payment.class, "pay-pis")).thenReturn(payment);
+        stubNoRemittanceLines(dal);
         OBCriteria<PisPayment> attempts = mock(OBCriteria.class);
         when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
         when(attempts.add(any(Criterion.class))).thenReturn(attempts);
@@ -2462,6 +2479,98 @@ public class ReactivatePaymentHandlerTest {
       assertRefusedAsInRemittance(result);
       removal.verifyNoInteractions();
       pis.verifyNoInteractions();
+    }
+  }
+
+  // ── ETP-6658: Eliminar refuses a payment a remittance line references ──
+
+  /** A criteria whose {@code uniqueResult()} is {@code line}; it records which aliases it got. */
+  @SuppressWarnings("unchecked")
+  private static OBCriteria<RemittanceLine> lineLookup(RemittanceLine line) {
+    OBCriteria<RemittanceLine> crit = mock(OBCriteria.class);
+    when(crit.add(any(Criterion.class))).thenReturn(crit);
+    when(crit.createAlias(anyString(), anyString())).thenReturn(crit);
+    when(crit.uniqueResult()).thenReturn(line);
+    return crit;
+  }
+
+  private static RemittanceLine remittanceLine() {
+    Remittance remittance = mock(Remittance.class);
+    when(remittance.getId()).thenReturn("rem-1");
+    when(remittance.getDocumentNo()).thenReturn("REM-0042");
+    RemittanceLine line = mock(RemittanceLine.class);
+    when(line.getRemittance()).thenReturn(remittance);
+    return line;
+  }
+
+  /**
+   * Runs {@code ctx} on a processed payment in {@code status}; the by-payment lookup answers
+   * {@code byPayment} and the by-detail one {@code byDetail}, in the order Eliminar asks them.
+   */
+  private static NeoResponse runWithLookups(NeoContext ctx, String status,
+      OBCriteria<RemittanceLine> byPayment, OBCriteria<RemittanceLine> byDetail) {
+    FIN_Payment payment = processedPayment(REMITTED_PAYMENT, status);
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBDal dal = mock(OBDal.class);
+      stubNoBankTransferAttempts(dal);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(FIN_Payment.class, REMITTED_PAYMENT)).thenReturn(payment);
+      when(dal.createCriteria(RemittanceLine.class)).thenReturn(byPayment, byDetail);
+      return new ReactivatePaymentHandler().handle(ctx);
+    }
+  }
+
+  /**
+   * Regression (ETP-6658): the payment is not REM_SENT, but a remittance line points at one of its
+   * schedule details. Before the fix the flow went on, reactivated it, and failed deleting the
+   * detail on {@code REM_REMLINE_FINPAYSCHDET} with a 500 showing raw SQL.
+   */
+  @Test
+  public void handleRemoveRefusesPaymentWhoseScheduleDetailIsInARemittanceLine()
+      throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lineLookup(null);
+    OBCriteria<RemittanceLine> byDetail = lineLookup(remittanceLine());
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class)) {
+      NeoResponse result = runWithLookups(removeActionCtx(REMITTED_PAYMENT), "RPR", byPayment,
+          byDetail);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      verify(byDetail).createAlias("paymentScheduleDetail", "psd");
+      verify(byDetail).createAlias("psd.paymentDetails", "pd");
+      verify(byPayment, never()).createAlias(anyString(), anyString());
+    }
+  }
+
+  @Test
+  public void handleRemoveRefusesAPaymentCreatedByACollectedRemittance() throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lineLookup(remittanceLine());
+    OBCriteria<RemittanceLine> byDetail = lineLookup(null);
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class)) {
+      NeoResponse result = runWithLookups(removeActionCtx(REMITTED_PAYMENT), "RPR", byPayment,
+          byDetail);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      verify(byPayment, never()).createAlias(anyString(), anyString());
+    }
+  }
+
+  @Test
+  public void mcpRemoveRefusesPaymentWhoseScheduleDetailIsInARemittanceLine() throws Exception {
+    OBCriteria<RemittanceLine> byPayment = lineLookup(null);
+    OBCriteria<RemittanceLine> byDetail = lineLookup(remittanceLine());
+    try (MockedStatic<PaymentRemovalUtil> removal = Mockito.mockStatic(PaymentRemovalUtil.class);
+        MockedStatic<PisDeferredPaymentService> pis =
+            Mockito.mockStatic(PisDeferredPaymentService.class)) {
+      NeoResponse result = runWithLookups(mcpRemoveCtx(REMITTED_PAYMENT), "RPR", byPayment,
+          byDetail);
+
+      assertRefusedAsInRemittance(result);
+      removal.verifyNoInteractions();
+      pis.verifyNoInteractions();
+      verify(byDetail).createAlias("paymentScheduleDetail", "psd");
     }
   }
 

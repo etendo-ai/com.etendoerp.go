@@ -17,11 +17,15 @@
 
 package com.etendoerp.go.schemaforge.handlers;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
 
@@ -29,6 +33,8 @@ import org.hibernate.criterion.Restrictions;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.base.provider.OBProvider;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
@@ -38,8 +44,24 @@ import org.openbravo.model.financialmgmt.payment.FIN_FinaccTransaction;
 import org.openbravo.model.financialmgmt.payment.FIN_Payment;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
+import org.openbravo.model.common.enterprise.DocumentType;
+import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
+import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
+import org.openbravo.module.remittance.Remittance;
+import org.openbravo.module.remittance.RemittanceLine;
+import org.openbravo.client.kernel.RequestContext;
+import org.openbravo.advpaymentmngt.dao.AdvPaymentMngtDao;
+import org.openbravo.advpaymentmngt.process.FIN_AddPayment;
+import org.openbravo.advpaymentmngt.utility.FIN_Utility;
 import org.openbravo.test.base.OBBaseTest;
 
+import com.etendoerp.go.schemaforge.InvoiceRemittance;
+import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoDefaultsService;
+import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.RemittanceSampleDataFixtures;
+import com.etendoerp.go.schemaforge.RemittanceSepaProvisioning;
 import com.etendoerp.payment.removal.util.PaymentRemovalUtil;
 
 /**
@@ -122,6 +144,9 @@ import com.etendoerp.payment.removal.util.PaymentRemovalUtil;
  * reactivatesProcessedPaymentThenRemovesItAgainstRealSession} below replaces it with real,
  * still-valuable coverage of the current design: the full reactivate-then-cleanup-then-remove
  * sequence against a real processed payment and a real session.
+ *
+ * @covers com.etendoerp.go.schemaforge.handlers.ReactivatePaymentHandler
+ * @covers com.etendoerp.go.schemaforge.InvoiceRemittance
  */
 public class ReactivatePaymentHandlerRemoveIntegrationTest extends OBBaseTest {
 
@@ -172,6 +197,121 @@ public class ReactivatePaymentHandlerRemoveIntegrationTest extends OBBaseTest {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * ETP-6658: a payment whose schedule detail a {@code REM_RemittanceLine} points at is refused
+   * with the 422 {@code ETGO_PaymentInRemittance} before anything is touched. Before the fix the
+   * handler went on to delete the detail and failed on {@code REM_REMLINE_FINPAYSCHDET} with a
+   * 500. The case is a draft remittance that selected an installment, after which a manual
+   * payment took the same installment. Runs through {@link PaymentInReactivateHandler}, the class
+   * bound to the entity.
+   *
+   * <p>Built on the F&B sample data only (a new sales invoice, as the remittance tests do). The
+   * control runs against the real join: with no line the same payment is let through, which a
+   * mocked criteria cannot prove (no false positive of the alias query).
+   */
+  @Test
+  public void refusesRemovingAPaymentWhoseDetailIsInARemittanceLineWithoutTouchingIt()
+      throws Exception {
+    RemittanceSampleDataFixtures.asSampleAdmin(RemittanceSampleDataFixtures.SPAIN_ORG_ID);
+    FIN_FinancialAccount account =
+        RemittanceSampleDataFixtures.eurBankAccount("ES9121000418450200051332");
+    FIN_PaymentScheduleDetail due = RemittanceSampleDataFixtures.openSalesDue(account,
+        LocalDate.now());
+    Remittance remittance = draftRemittance(account);
+    RemittanceLine line = OBProvider.getInstance().get(RemittanceLine.class);
+    line.setClient(remittance.getClient());
+    line.setOrganization(remittance.getOrganization());
+    line.setRemittance(remittance);
+    line.setLineNo(10L);
+    line.setPaymentScheduleDetail(due);
+    line.setAmount(due.getAmount());
+    OBDal.getInstance().save(line);
+    OBDal.getInstance().flush();
+
+    FIN_Payment payment = draftPaymentTaking(due, account);
+    String paymentId = payment.getId();
+    String dueId = due.getId();
+    String lineId = line.getId();
+
+    NeoResponse response = new PaymentInReactivateHandler().handle(NeoContext.builder()
+        .specName("payment-in")
+        .entityName("finPayment")
+        .httpMethod("POST")
+        .endpointType(NeoEndpointType.ACTION)
+        .fieldName("eTPRRemovePayment")
+        .recordId(paymentId)
+        .build());
+
+    assertNotNull(response);
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+        error.getJSONArray("messageKeys").getString(0));
+    assertEquals(remittance.getId(), error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+
+    // Nothing was touched: a flush does not fail on the foreign key and the rows are still there.
+    OBDal.getInstance().flush();
+    assertNotNull(OBDal.getInstance().get(FIN_Payment.class, paymentId));
+    assertNotNull(OBDal.getInstance().get(FIN_PaymentScheduleDetail.class, dueId));
+    assertNotNull(OBDal.getInstance().get(RemittanceLine.class, lineId));
+
+    // Control against the real join: without the line the same payment is let through.
+    OBDal.getInstance().remove(OBDal.getInstance().get(RemittanceLine.class, lineId));
+    OBDal.getInstance().flush();
+    assertNull(InvoiceRemittance.paymentRemovalRefusal(
+        OBDal.getInstance().get(FIN_Payment.class, paymentId)));
+  }
+
+  /** An unprocessed remittance without lines on {@code account}. */
+  private static Remittance draftRemittance(FIN_FinancialAccount account) {
+    org.openbravo.model.ad.system.Client client = account.getClient();
+    RemittanceSepaProvisioning.ensureClient(client);
+    DocumentType docType = (DocumentType) OBDal.getInstance().getSession().createQuery(
+        "from DocumentType as d where d.client.id = :client and d.documentCategory = 'REM_REM'"
+            + " and d.active = true")
+        .setParameter("client", client.getId())
+        .setMaxResults(1)
+        .uniqueResult();
+    assertNotNull("the remittance document type", docType);
+    Remittance remittance = OBProvider.getInstance().get(Remittance.class);
+    remittance.setClient(client);
+    remittance.setOrganization(account.getOrganization());
+    remittance.setFinancialAccount(account);
+    remittance.setRemittanceType(
+        RemittanceSepaProvisioning.findType(client, RemittanceSepaProvisioning.SCHEME_CORE));
+    remittance.setDocumentType(docType);
+    remittance.setDocumentNo("SF-6658-IT");
+    remittance.setName("SF 6658 IT");
+    remittance.setTransactionDate(RemittanceSampleDataFixtures.day(LocalDate.now()));
+    remittance.setDueDate(RemittanceSampleDataFixtures.day(LocalDate.now().plusDays(10)));
+    remittance.setProcessed(false);
+    OBDal.getInstance().save(remittance);
+    OBDal.getInstance().flush();
+    return remittance;
+  }
+
+  /** A draft (unprocessed) receipt that takes {@code due}, built with the core payment DAO. */
+  private static FIN_Payment draftPaymentTaking(FIN_PaymentScheduleDetail due,
+      FIN_FinancialAccount account) throws Exception {
+    org.openbravo.model.common.invoice.Invoice invoice =
+        due.getInvoicePaymentSchedule().getInvoice();
+    DocumentType docType = FIN_Utility.getDocumentType(invoice.getOrganization(), "ARR");
+    assertNotNull("the receipt document type", docType);
+    RequestContext.get().setVariableSecureApp(
+        NeoDefaultsService.buildVariablesSecureApp(OBContext.getOBContext()));
+    // Not FIN_Utility.getDocumentNo: it needs the Weld bean manager, which this test does not run.
+    String docNo = "SF-6658-PAY";
+    FIN_PaymentMethod method = invoice.getPaymentMethod();
+    FIN_Payment payment = new AdvPaymentMngtDao().getNewPayment(true, invoice.getOrganization(),
+        docType, docNo, invoice.getBusinessPartner(), method, account, "0", new java.util.Date(),
+        "", invoice.getCurrency(), BigDecimal.ONE, due.getAmount());
+    payment.setAmount(due.getAmount());
+    OBDal.getInstance().save(payment);
+    FIN_AddPayment.updatePaymentDetail(due, payment, due.getAmount(), false);
+    OBDal.getInstance().flush();
+    return payment;
   }
 
   /**

@@ -969,7 +969,8 @@ observer cannot read a per-account flag, and remittance methods only exist where
 Nor the **invoice side of a confirmed remittance** (ETP-6247, `InvoiceRemittance`, `neo-headless.md`
 §4.6c): the stored computed column `C_Invoice.EM_ETGO_Remitted_Amt`, the paymentPlan
 `remittedAmount`/`payableAmount`, the `ETGO_InvoiceInRemittance` / `ETGO_PaymentInRemittance`
-refusals and the `invoicePayments` remittance keys. They read `REM_SENT` payments, which exist only
+refusals (and, for Eliminar, the refusal of a payment a remittance line references, ETP-6658) and the
+`invoicePayments` remittance keys. They read `REM_SENT` payments, which exist only
 where a remittance was confirmed (flag on, or Classic); gating them would re-open the double
 collection for a tenant whose flag was switched off after remitting.
 That invoice column is the only one the module adds for remittances.
