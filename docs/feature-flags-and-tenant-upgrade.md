@@ -872,6 +872,8 @@ catalog-only key in `neo_hints_{en,es}.properties`):
 - `SFWindowAccessMap`, which publishes `capabilities.customFields` (per account, outside the admin
   branch, `false` on any error) for the Settings entry (ETP-6589), the tab (ETP-6590) and the grid
   columns (ETP-6591). The SPA never evaluates the flag and has no key for it.
+- the mandatory completion check (ETP-6693): off, `CustomFieldsCompletionGuard` declines before the record
+  is read, so completing a document or processing a record never answers `ETGO_CustomFieldMandatoryMissing`.
 
 **The toggle points.** All call `CustomFieldsFlag`, never the key:
 - `AttributeDefinitionReadHandler`, `AttributeValueHandler` and `AttributeEnumOptionHandler`
@@ -887,6 +889,10 @@ catalog-only key in `neo_hints_{en,es}.properties`):
   same call also refuses parameters the list would ignore (orphans, a combination with `criteria`
   or `_sortBy`; see `product-attributes.md`). The feature's list page and grid are reached through
   the generic `NeoListContributor` hook, not a direct call.
+- `CustomFieldsCompletionGuard#isActive` (`CustomFieldsFlag.isEnabled()`), read by the generic
+  `NeoRecordProcessGuards` runner before it loads the record (`neo-headless.md` §5.3.8). The shared
+  call sites (`NeoProcessService`, the invoice header handlers, `NeoButtonActionHelper`) never read
+  the flag.
 - `SFWindowAccessMap`: `CustomFieldsFlag.isEnabledFor(accountEmail)`.
 
 **Known ordering on REST writes (off).** `NeoWritePreflight` runs before any customization
