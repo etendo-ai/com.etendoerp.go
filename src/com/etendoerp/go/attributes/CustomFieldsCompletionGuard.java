@@ -110,7 +110,7 @@ public class CustomFieldsCompletionGuard implements NeoRecordProcessGuard {
       if (!missing.isEmpty()) {
         String names = missing.stream().map(ETGOAttrDef::getName).collect(Collectors.joining(NAME_SEPARATOR));
         return new Refusal(ConfigurableAttributeRules.MSG_MANDATORY_MISSING,
-            NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY_MISSING, names), missing.get(0).getId());
+            NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY_MISSING, (Object) names), missing.get(0).getId());
       }
     }
     return null;

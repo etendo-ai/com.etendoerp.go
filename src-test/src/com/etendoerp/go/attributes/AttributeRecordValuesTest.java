@@ -884,6 +884,8 @@ public class AttributeRecordValuesTest {
     assertError(response, 422, "business_rule", ConfigurableAttributeRules.MSG_MANDATORY);
     assertEquals(TEXT_DEF, error(response).getString("field"));
     assertNothingWritten();
+    // The name fills {0}: a lone String argument would bind to text(key, language, args) and be read as a language.
+    messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, (Object) ("name " + TEXT_DEF)));
   }
 
   @Test
@@ -896,6 +898,7 @@ public class AttributeRecordValuesTest {
     assertError(response, 422, "business_rule", ConfigurableAttributeRules.MSG_MANDATORY);
     assertEquals(NUMBER_DEF, error(response).getString("field"));
     assertNothingWritten();
+    messages.verify(() -> NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, (Object) ("name " + NUMBER_DEF)));
   }
 
   @Test

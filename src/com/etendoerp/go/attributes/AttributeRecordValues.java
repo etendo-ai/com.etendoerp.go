@@ -220,7 +220,7 @@ public final class AttributeRecordValues {
   static NeoResponse mandatoryRefusal(ETGOAttrDef definition) {
     NeoResponse response = NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE,
         NeoErrorClassifier.CODE_BUSINESS_RULE,
-        NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, definition.getName()),
+        NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, (Object) definition.getName()),
         List.of(ConfigurableAttributeRules.MSG_MANDATORY));
     withField(response, definition.getId());
     return response;
