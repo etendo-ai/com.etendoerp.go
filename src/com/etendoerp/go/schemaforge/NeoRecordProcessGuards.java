@@ -79,28 +79,33 @@ public final class NeoRecordProcessGuards {
     if (StringUtils.isBlank(tabId) || StringUtils.isBlank(recordId)) {
       return null;
     }
+    Tab tab;
+    List<NeoRecordProcessGuard> guards;
+    String docAction;
     OBContext.setAdminMode(true);
     try {
-      Tab tab = OBDal.getInstance().get(Tab.class, tabId);
+      tab = OBDal.getInstance().get(Tab.class, tabId);
       if (tab == null || (DocActionResolution.requestedDocAction(params) == null && !isDocActionProcess(tab, process))) {
         return null;
       }
-      List<NeoRecordProcessGuard> guards = active(discover());
+      guards = active(discover());
       if (guards.isEmpty()) {
         return null;
       }
-      String docAction = DocActionResolution.docActionToRun(tabId, recordId, params);
-      if (StringUtils.isBlank(docAction)) {
-        return null;
-      }
-      return first(guards, guard -> guard.beforeDocAction(tab, recordId, docAction));
+      docAction = DocActionResolution.docActionToRun(tabId, recordId, params);
     } catch (RuntimeException e) {
-      // Not a DocAction record (or not one this call can read): there is no DocAction to guard.
+      // Only the lookup: not a DocAction record (or not one this call can read), so there is no DocAction to guard.
       log.debug("No DocAction to guard for record {}: {}", recordId, e.getMessage());
       return null;
     } finally {
       OBContext.restorePreviousMode();
     }
+    if (StringUtils.isBlank(docAction)) {
+      return null;
+    }
+    // Outside the catch: a guard that fails (a pending write that cannot flush, a query error) must fail the
+    // process, never let it run unchecked.
+    return first(guards, guard -> guard.beforeDocAction(tab, recordId, docAction));
   }
 
   /**

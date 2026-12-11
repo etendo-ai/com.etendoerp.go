@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.fail;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -184,6 +185,22 @@ public class NeoRecordProcessGuardsTest {
     NeoResponse requested = runDbProcedure(docActionProc, updateLines, updateLines,
         new JSONObject().put("docAction", "CO"), refusingEveryCompletion());
     assertEquals(422, requested.getHttpStatus());
+  }
+
+  @Test
+  public void aGuardThatFailsOnTheDbProcedurePathFailsTheProcess() {
+    // ETP-6693 review W5: only the DocAction lookup may be swallowed, never the guard's own failure.
+    Process docActionProc = process("P_DOC");
+    NeoRecordProcessGuard failing = mock(NeoRecordProcessGuard.class);
+    when(failing.isActive()).thenReturn(true);
+    when(failing.beforeDocAction(any(), any(), any())).thenThrow(new IllegalStateException("flush failed"));
+
+    try {
+      runDbProcedure(docActionProc, process("P_UPD"), docActionProc, new JSONObject(), failing);
+      fail("The guard's failure was swallowed and the procedure would run unchecked");
+    } catch (IllegalStateException e) {
+      assertEquals("flush failed", e.getMessage());
+    }
   }
 
   @Test

@@ -99,7 +99,7 @@ public class CustomFieldsCompletionGuard implements NeoRecordProcessGuard {
       return null;
     }
     // A batch may have written values earlier in this transaction; the session flushes only on commit. A pending
-    // invalid write surfaces here as an exception, before the process runs, as it would at the procedure's flush.
+    // invalid write surfaces here as an exception that the runner propagates: the process fails, it never runs.
     OBDal.getInstance().flush();
     for (Map.Entry<SFSpec, List<ETGOAttrDef>> window : byWindow.entrySet()) {
       SFSpec spec = window.getKey();
