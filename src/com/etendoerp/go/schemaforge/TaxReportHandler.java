@@ -308,8 +308,8 @@ public class TaxReportHandler implements NeoHandler {
       return NeoResponse.ok(wrapper);
 
     } catch (Exception e) {
-      // ETP-6659: classified (a missing exchange rate is a 422 business_rule the caller can fix);
-      // an unrecognised failure stays a 500 and is logged at ERROR with its stack.
+      // ETP-6659: the failure is classified, so a missing exchange rate answers 422 business_rule,
+      // which the caller can fix. An unrecognised failure stays a 500 logged at ERROR with its stack.
       return NeoErrorResponses.fromException(e, context.getHttpMethod(), "Tax report", null);
     }
   }
