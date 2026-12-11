@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 
 import java.util.List;
@@ -31,6 +32,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 
+import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.ConfigurableAttributeRules;
 import com.etendoerp.go.attributes.CustomFieldTargets;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
@@ -187,5 +189,64 @@ public class AttributeValueHandlerTest {
 
     flagOn();
     assertTrue(handler.readPredicates(request("GET", null)).isEmpty());
+  }
+
+  // --- a record write: {"attrSpec", "recordId", "values"} -----------------------------------------
+
+  private static final NeoResponse WRITTEN = NeoResponse.ok(new JSONObject());
+
+  private static JSONObject recordWrite() throws Exception {
+    return new JSONObject().put("attrSpec", "sales-order").put("recordId", RECORD).put("values",
+        new JSONObject().put(DEFINITION, "red"));
+  }
+
+  @Test
+  public void aPostWithValuesIsARecordWriteAndNeverReachesTheSingleValueChecks() throws Exception {
+    flagOn();
+    JSONObject body = recordWrite();
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS)) {
+      values.when(() -> AttributeRecordValues.write(org.mockito.ArgumentMatchers.any(JSONObject.class)))
+          .thenReturn(WRITTEN);
+
+      assertSame(WRITTEN, handler.handle(request("POST", body)));
+    }
+    targets.verifyNoInteractions();
+  }
+
+  @Test
+  public void theSameBodyOnAnotherMethodIsAnInvalidRequest() throws Exception {
+    flagOn();
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS);
+        MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(org.mockito.ArgumentMatchers.anyString()))
+          .thenAnswer(invocation -> invocation.getArgument(0));
+      for (String method : new String[] { "PUT", "PATCH" }) {
+        NeoResponse response = handler.handle(request(method, recordWrite()));
+
+        assertEquals(400, response.getHttpStatus());
+        assertEquals("custom_fields_invalid_request", response.getBody().getJSONObject("error").getString("code"));
+      }
+      values.verify(() -> AttributeRecordValues.write(org.mockito.ArgumentMatchers.any()),
+          org.mockito.Mockito.never());
+    }
+  }
+
+  @Test
+  public void aRecordWriteWhileTheFlagIsOffIsRefusedBeforeAnythingIsRead() throws Exception {
+    flagOff();
+    try (MockedStatic<AttributeRecordValues> values = mockStatic(AttributeRecordValues.class, CALLS_REAL_METHODS)) {
+      assertSame(DISABLED, handler.handle(request("POST", recordWrite())));
+
+      values.verify(() -> AttributeRecordValues.write(org.mockito.ArgumentMatchers.any()),
+          org.mockito.Mockito.never());
+    }
+  }
+
+  @Test
+  public void aBodyWithoutValuesIsStillTheSingleValueWrite() throws Exception {
+    flagOn();
+    targets.when(() -> CustomFieldTargets.refusalIfRecordOutsideWindow(DEFINITION, RECORD)).thenReturn(null);
+
+    assertNull(handler.handle(request("POST", body(DEFINITION, RECORD))));
   }
 }

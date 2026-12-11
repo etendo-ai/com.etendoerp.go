@@ -44,7 +44,8 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
 /**
  * Definition-side rules of ETP-5977/ETP-6587: a definition belongs to a window (NEO spec) that accepts custom
  * fields ({@link CustomFieldTargets}); its AD table is derived from that window's header and never taken from the
- * request. Its type and window cannot change once values exist. It applies to every record of its window.
+ * request. Its type and window cannot change once values exist, and it cannot be deleted while it has values
+ * (ETP-6588): deactivate it instead. It applies to every record of its window.
  */
 public class AttributeDefinitionEventHandler extends EntityPersistenceEventObserver {
 
@@ -75,12 +76,13 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
   }
 
   /**
-   * Removes attribute value rows before the definition DELETE reaches its foreign key.
+   * Refuses deleting a definition that has values (ETP-6588): the values would be lost in one click, so a definition
+   * in use is deactivated instead, and deleted only once it has none.
    *
-   * <p>The child rows and the definition are deleted by the same NEO/DAL transaction. The bulk
-   * delete is limited to the definition's owning client after repeating the readable-client guard
-   * here; a corrupt cross-client value makes the delete fail closed rather than deleting another
-   * tenant's row or leaving an orphan.</p>
+   * <p>The readable-client guard is repeated here: a definition of another client, or one carrying a corrupt
+   * cross-client value, answers the neutral "Record not found" before any keyed refusal could reveal it.</p>
+   *
+   * @param event the delete of a definition
    */
   public void onDelete(@Observes @Priority(RUN_BEFORE_UNPRIORITIZED_GUARDS) EntityDeleteEvent event) {
     if (!isValidEvent(event)) {
@@ -105,14 +107,9 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     if (foreignValues.uniqueResult() > 0) {
       throw new OBException("Record not found");
     }
-
-    Query<?> deleteValues = OBDal.getInstance().getSession().createQuery(
-        "delete from ETGO_Attr_Record_Value v where v.attributeDefinition.id = :definition"
-            + " and v.client.id = :client");
-    deleteValues.setParameter("definition", definition.getId());
-    deleteValues.setParameter("client", ownerClientId);
-    deleteValues.setHibernateFlushMode(FlushMode.MANUAL);
-    deleteValues.executeUpdate();
+    if (hasValues(definition.getId())) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_IN_USE);
+    }
   }
 
   private void validate(EntityPersistenceEvent event, boolean update) {

@@ -88,6 +88,9 @@ final class InvoiceInboxMessages {
   static final String PAYMENT_NOTE_MIXED = "ETGO_InvoiceInboxPaymentNoteMixed";
   static final String PAYMENT_NOTE_EARLIEST = "ETGO_InvoiceInboxPaymentNoteEarliest";
   static final String PAYMENT_NOTE_APPLIED = "ETGO_InvoiceInboxPaymentNoteApplied";
+  static final String INVALID_DISCOUNT = "ETGO_InvoiceInboxInvalidDiscount";
+  static final String REPROCESS_INVALID_REQUEST = "ETGO_InvoiceInboxReprocessInvalidRequest";
+  static final String REPROCESS_TOO_MANY = "ETGO_InvoiceInboxReprocessTooMany";
 
   private static final Map<String, String> DEFAULTS = Map.ofEntries(
       Map.entry(DISABLED, "The invoice inbox is not enabled for this user."),
@@ -169,7 +172,12 @@ final class InvoiceInboxMessages {
       Map.entry(PAYMENT_NOTE_MIXED, "The document shows multiple due dates. The inbox supports one "
           + "due date."),
       Map.entry(PAYMENT_NOTE_EARLIEST, "Earliest due date: @date@."),
-      Map.entry(PAYMENT_NOTE_APPLIED, "Applied due date: @date@."));
+      Map.entry(PAYMENT_NOTE_APPLIED, "Applied due date: @date@."),
+      Map.entry(INVALID_DISCOUNT, "The discount must be between 0 and 100 %."),
+      Map.entry(REPROCESS_INVALID_REQUEST, "The request must carry between 1 and @max@ document "
+          + "ids in the ids list."),
+      Map.entry(REPROCESS_TOO_MANY, "At most @max@ documents can be reprocessed at once; @count@ "
+          + "were sent. Nothing was reprocessed."));
 
   private InvoiceInboxMessages() {
   }

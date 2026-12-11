@@ -295,6 +295,176 @@ class InvoiceInboxProcessorTest {
     assertCleanFinish();
   }
 
+  // ---------------------------------------------------------------- reprocess (ETP-6361)
+
+  /** A reprocess claim: the previous reading, and the stored document with the user's edit of the number. */
+  private Claimed reprocessClaim() throws Exception {
+    JSONObject previous = answerWith(ORG_TAX_ID).put("document_no", "F-0");
+    JSONObject baseline = new com.etendoerp.go.schemaforge.ocr.InboxMatcher(lookups, ORG)
+        .build(previous);
+    JSONObject edited = new JSONObject(baseline.toString());
+    edited.getJSONObject("header").put("documentNo", "MINE-1");
+    return Claimed.reprocessing(USER, CLIENT, ORG, InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L,
+        previous.toString(), edited.toString());
+  }
+
+  private void readableOrganizations() {
+    OBContext obContext = mock(OBContext.class);
+    when(obContext.getReadableOrganizations()).thenReturn(new String[] { ORG });
+    context.when(OBContext::getOBContext).thenReturn(obContext);
+  }
+
+  @Test
+  @DisplayName("a reprocess makes one new OCR call, replaces the reading, keeps the user's edit and clears the review")
+  void aReprocessKeepsTheEditsOnTheNewReading() throws Exception {
+    readableOrganizations();
+    Claimed claim = reprocessClaim();
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+
+    processor.runOne(ID);
+
+    verify(client, times(1)).extract(any(File.class), any(OcrDocType.class));
+    verify(store, never()).storeExtracted(anyString(), anyString());
+    ArgumentCaptor<String> extracted = ArgumentCaptor.forClass(String.class);
+    verify(row).setExtractedData(extracted.capture());
+    assertEquals("F-1", new JSONObject(extracted.getValue()).getString("document_no"),
+        "the new reading replaces the previous one");
+    ArgumentCaptor<String> current = ArgumentCaptor.forClass(String.class);
+    verify(row).setCurrentData(current.capture());
+    JSONObject document = new JSONObject(current.getValue());
+    assertEquals("MINE-1", document.getJSONObject("header").getString("documentNo"),
+        "the typed number survives");
+    assertTrue(document.getJSONObject("validation").getBoolean("valid"));
+    verify(row).setReviewed(false);
+    verify(row).setErrorDetail(null);
+    verify(row).setProcessingLease(null);
+    verify(row, never()).setAdjusted(any());
+    verify(dal).commitAndClose();
+    assertTempFileRemoved();
+    assertCleanFinish();
+  }
+
+  @Test
+  @DisplayName("a reprocess of an unedited document is the new reading as it is")
+  void anUneditedReprocessIsTheNewReading() throws Exception {
+    JSONObject previous = answerWith(ORG_TAX_ID);
+    JSONObject baseline = new com.etendoerp.go.schemaforge.ocr.InboxMatcher(lookups, ORG)
+        .build(previous);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, previous.toString(), baseline.toString());
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+
+    processor.runOne(ID);
+
+    ArgumentCaptor<String> current = ArgumentCaptor.forClass(String.class);
+    verify(row).setCurrentData(current.capture());
+    assertEquals("F-1", new JSONObject(current.getValue()).getJSONObject("header")
+        .getString("documentNo"));
+  }
+
+  @Test
+  @DisplayName("an ERROR / SERVICE_FAILURE row with hand-typed data and no earlier reading keeps it when reprocessed")
+  void aRowThatNeverHadAReadingKeepsItsHandTypedData() throws Exception {
+    readableOrganizations();
+    JSONObject typed = InvoiceInboxReview.skeleton();
+    typed.getJSONObject("header").put("documentNo", "HAND-7").put("discount", 5);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, null, typed.toString());
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+
+    processor.runOne(ID);
+
+    ArgumentCaptor<String> current = ArgumentCaptor.forClass(String.class);
+    verify(row).setCurrentData(current.capture());
+    JSONObject header = new JSONObject(current.getValue()).getJSONObject("header");
+    assertEquals("HAND-7", header.getString("documentNo"), "the typed number survives");
+    assertEquals(5, header.getDouble("discount"), 0.0001, "the typed discount survives");
+    verify(row).setExtractedData(anyString());
+    verify(row).setReviewed(false);
+  }
+
+  @Test
+  @DisplayName("a reprocess re-matches a vendor the matcher left as new before the vendor existed")
+  void aReprocessRelinksAStaleNewVendor() throws Exception {
+    readableOrganizations();
+    JSONObject previous = answerWith(ORG_TAX_ID).put("document_no", "F-0");
+    JSONObject baseline = new com.etendoerp.go.schemaforge.ocr.InboxMatcher(lookups, ORG)
+        .build(previous);
+    JSONObject stored = new JSONObject(baseline.toString());
+    JSONObject stale = new JSONObject().put("state", "new").put("candidates", new JSONArray())
+        .put("extracted", baseline.getJSONObject("header").getJSONObject("vendor")
+            .getJSONObject("extracted"));
+    stored.getJSONObject("header").put("vendor", stale);
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, previous.toString(), stored.toString());
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+
+    processor.runOne(ID);
+
+    ArgumentCaptor<String> current = ArgumentCaptor.forClass(String.class);
+    verify(row).setCurrentData(current.capture());
+    JSONObject storedVendor = new JSONObject(current.getValue()).getJSONObject("header")
+        .getJSONObject("vendor");
+    assertEquals("linked", storedVendor.getString("state"));
+    assertEquals("V1", storedVendor.getString("id"));
+  }
+
+  @Test
+  @DisplayName("a reprocess keeps a vendor the user chose by hand and a new vendor the user asked for")
+  void aReprocessKeepsTheUsersVendorChoices() throws Exception {
+    readableOrganizations();
+    JSONObject previous = answerWith(ORG_TAX_ID).put("document_no", "F-0");
+    JSONObject baseline = new com.etendoerp.go.schemaforge.ocr.InboxMatcher(lookups, ORG)
+        .build(previous);
+    JSONObject asked = new JSONObject(baseline.toString());
+    asked.getJSONObject("header").put("vendor", new JSONObject().put("state", "new")
+        .put("candidates", new JSONArray()).put("userCreated", true)
+        .put("extracted", baseline.getJSONObject("header").getJSONObject("vendor")
+            .getJSONObject("extracted")));
+    Claimed claim = Claimed.reprocessing(USER, CLIENT, ORG,
+        InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, 1L, previous.toString(), asked.toString());
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+
+    processor.runOne(ID);
+
+    ArgumentCaptor<String> current = ArgumentCaptor.forClass(String.class);
+    verify(row).setCurrentData(current.capture());
+    assertEquals("new", new JSONObject(current.getValue()).getJSONObject("header")
+        .getJSONObject("vendor").getString("state"));
+  }
+
+  @Test
+  @DisplayName("a reprocess whose OCR fails ends the row in ERROR and never touches its document")
+  void aFailedReprocessKeepsTheStoredDocument() throws Exception {
+    Claimed claim = reprocessClaim();
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+    when(client.extract(any(File.class), any(OcrDocType.class)))
+        .thenThrow(new OcrUnavailableException("bad request", null, false));
+
+    processor.runOne(ID);
+
+    verify(store).fail(ID, SERVICE_FAILURE);
+    verify(row, never()).setCurrentData(any());
+    verify(row, never()).setExtractedData(any());
+    verify(store, never()).lockIfProcessing(anyString());
+    assertTempFileRemoved();
+    assertCleanFinish();
+  }
+
+  @Test
+  @DisplayName("a reprocess row that left PROCESSING meanwhile is not written")
+  void aReprocessOfARowThatMovedIsNotWritten() throws Exception {
+    readableOrganizations();
+    Claimed claim = reprocessClaim();
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+    when(store.lockIfProcessing(ID)).thenReturn(false);
+
+    processor.runOne(ID);
+
+    verify(row, never()).setCurrentData(any());
+    verify(dal, never()).save(any());
+  }
+
   @Test
   @DisplayName("the worker never writes ADJUSTED or REVIEWED: automatic links are not a user adjustment")
   void theWorkerNeverMarksTheRowAdjusted() throws Exception {

@@ -28,6 +28,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -49,6 +50,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
@@ -545,6 +547,103 @@ public class BatchServiceTest {
         assertEquals("commit blew up", expected.getMessage());
       }
 
+      assertNull(NeoBatchScope.current());
+    }
+  }
+
+  /**
+   * ETP-6540: inside an async job a row that committed hands its carriable memo answers to the next
+   * rows, and commits with {@code commitAndStart} so its session stays open for the next row. This
+   * guards that {@code markCommitted()} exists in executeBatch at all; that it runs only after the
+   * commit is guarded by {@link #aRowWhoseCommitFailsLeavesNothingInTheJob}.
+   */
+  @Test
+  public void aCommittedRowLeavesItsMemoAnswersInTheJobAndKeepsItsSession() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    SessionHandler handler = mock(SessionHandler.class);
+    doAnswer(invocation -> NeoBatchScope.memoize("ns|key|1", () -> "answer")).when(handler)
+        .commitAndStart();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<SessionHandler> handlers = mockStatic(SessionHandler.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      handlers.when(SessionHandler::getInstance).thenReturn(handler);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertTrue(result.getBoolean("committed"));
+      // The answer was learned while committing, i.e. before markCommitted: it is carried only
+      // because the row is marked committed once the commit returned.
+      assertEquals("answer", job.memoAnswers().get("ns|key|1"));
+      verify(handler).commitAndStart();
+      verify(obDal, never()).commitAndClose();
+      verify(obDal, never()).rollbackAndClose();
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /**
+   * ETP-6540: the commit gate. {@code markCommitted()} must run only after the commit returned, so
+   * a row whose commit throws hands nothing on, even what it memoized; and since
+   * {@code commitAndStart} leaves the session open on failure, the row rolls it back.
+   */
+  @Test
+  public void aRowWhoseCommitFailsLeavesNothingInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    SessionHandler handler = mock(SessionHandler.class);
+    doAnswer(invocation -> {
+      NeoBatchScope.memoize("ns|key|1", () -> "answer");
+      throw new IllegalStateException("commit failed");
+    }).when(handler).commitAndStart();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<SessionHandler> handlers = mockStatic(SessionHandler.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      handlers.when(SessionHandler::getInstance).thenReturn(handler);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(job.memoAnswers().isEmpty());
+      verify(obDal).rollbackAndClose();
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /** ETP-6540: a row refused and rolled back hands nothing on, even what it had memoized. */
+  @Test
+  public void aRolledBackRowLeavesNothingInTheJob() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    doAnswer(invocation -> NeoBatchScope.memoize("ns|key|1", () -> "answer")).when(obDal)
+        .rollbackAndClose();
+    NeoBatchScope.JobCarry job = NeoBatchScope.openJob();
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      JSONArray ops = new JSONArray().put(new JSONObject().put("id", "op1"));
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(ops, null, true);
+
+      assertFalse(result.getBoolean("committed"));
+      assertTrue(job.memoAnswers().isEmpty());
+    } finally {
+      NeoBatchScope.closeJob(job);
+    }
+  }
+
+  /** ETP-6540: outside a job the batch commits and closes its session as before, carrying nothing. */
+  @Test
+  public void aCommittedRowOutsideAJobCommitsAndClosesAndCarriesNothing() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+
+      JSONObject result = BatchService.forBatchOnly().executeBatch(new JSONArray(), null, true);
+
+      assertTrue(result.getBoolean("committed"));
+      verify(obDal).commitAndClose();
+      assertNull(NeoBatchScope.currentJob());
       assertNull(NeoBatchScope.current());
     }
   }

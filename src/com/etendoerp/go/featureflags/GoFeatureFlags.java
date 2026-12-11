@@ -627,6 +627,23 @@ public final class GoFeatureFlags {
   public static final String FLAG_MCP_ROUTINES = "mcp-routines";
 
   /**
+   * ETP-6567 — whether {@code etendo_batch} accepts the {@code steps} form: any MCP verb as a step,
+   * with {@code $ref}, {@code forEach}, {@code when}, {@code $param}, a {@code return} projection
+   * and a plan-then-confirm handshake for irreversible steps. <b>Positive polarity, off by
+   * default</b>: unset, unreachable or not a boolean reads {@code false}, the tool does not declare
+   * those arguments and a call carrying {@code steps} is refused as an unknown argument. The
+   * {@code operations} form is never affected.
+   *
+   * <p><b>Per account</b> on a hosted arm (Datadog or ConfigCat), evaluated for the
+   * {@code ETGO_ACCOUNT} email of the request user; locally
+   * {@code etendo.go.flags.mcp-batch-steps} / {@code ETGO_FLAG_MCP_BATCH_STEPS} is a plain
+   * per-environment boolean. Its only evaluator is {@code McpBatchStepsFlag}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. TTL 2027-03-01.
+   */
+  public static final String FLAG_MCP_BATCH_STEPS = "mcp-batch-steps";
+
+  /**
    * ETP-6365 — the redesigned <b>Currency Conversion</b> window: manual conversion rates written
    * through the {@code conversion-rates} actions. Positive polarity: {@code true} = the new
    * behaviour; the default and every failure read {@code false}, which is the window as it was
@@ -663,7 +680,9 @@ public final class GoFeatureFlags {
    * {@code sortDirection}), answers the {@code view} block only (groups per transaction side,
    * KPIs, Etendo document-type names; no classic {@code purchase} / {@code sales} sections) and
    * declares those parameters to the MCP ({@code generate_tax_report}), dropping {@code taxId},
-   * {@code showDetails}, {@code groupByBp} and {@code bpNameType}; off, the answer and the declared
+   * {@code showDetails}, {@code groupByBp}, {@code bpNameType}, {@code taxType} (always the
+   * deductible taxes) and {@code currencyId} (always the organization's currency), with
+   * {@code transactionType} defaulting to {@code S}; off, the answer and the declared
    * parameters are exactly the pre-ETP-6618 ones. Independent of {@code dynamic-reports} and
    * {@code dynamic-balance-reports}: neither turns the Tax Report dynamic, and this one turns no
    * Finance report dynamic.

@@ -922,4 +922,66 @@ class InboxMatcherTest {
     assertTrue(lookups.codeAsks.isEmpty());
     assertTrue(lookups.symbolAsks.isEmpty());
   }
+
+  // ---------------------------------------------------------------- the global discount (ETP-6361)
+
+  private JSONObject withDiscount(Object percent, Object amount) throws Exception {
+    JSONObject extraction = extraction().put(TOTAL, JSONObject.NULL);
+    extraction.put("global_discount_percent", percent).put("global_discount_amount", amount);
+    return build(extraction);
+  }
+
+  @Test
+  @DisplayName("a printed global discount percent is stored in the header and the total follows it")
+  void aPrintedPercentIsStored() throws Exception {
+    JSONObject document = withDiscount(10, JSONObject.NULL);
+
+    assertEquals(10.0, header(document).getDouble("discount"), 0.0);
+    assertEquals(108.9, header(document).getDouble(TOTAL_AMOUNT), 0.0, "100 - 10 + 21 % of 90");
+  }
+
+  @Test
+  @DisplayName("a printed global discount amount becomes a percent of the net of the lines")
+  void aPrintedAmountBecomesAPercent() throws Exception {
+    JSONObject document = withDiscount(JSONObject.NULL, 12.5);
+
+    assertEquals(12.5, header(document).getDouble("discount"), 0.0001, "12.5 of a net of 100");
+  }
+
+  @Test
+  @DisplayName("the percent wins when the document printed both, and four decimals are kept")
+  void thePercentWinsAndKeepsFourDecimals() throws Exception {
+    assertEquals(7.0, header(withDiscount(7, 50)).getDouble("discount"), 0.0);
+    assertEquals(33.3333, header(withDiscount(JSONObject.NULL, 33.33333)).getDouble("discount"),
+        0.00001);
+  }
+
+  @Test
+  @DisplayName("no discount, a zero one, or an amount with no lines to compare to stores nothing")
+  void noDiscountStoresNothing() throws Exception {
+    assertFalse(header(withDiscount(JSONObject.NULL, JSONObject.NULL)).has("discount"));
+    assertFalse(header(withDiscount(0, 0)).has("discount"));
+
+    JSONObject noLines = extraction().put(TOTAL, JSONObject.NULL)
+        .put(LINE_ITEMS, new JSONArray()).put("global_discount_amount", 10);
+    assertFalse(header(build(noLines)).has("discount"));
+  }
+
+  @Test
+  @DisplayName("a discount out of range is kept as read so a person looks at it")
+  void anOutOfRangeDiscountIsKept() throws Exception {
+    assertEquals(150.0, header(withDiscount(150, JSONObject.NULL)).getDouble("discount"), 0.0);
+    assertEquals(-5.0, header(withDiscount(-5, JSONObject.NULL)).getDouble("discount"), 0.0);
+  }
+
+  @Test
+  @DisplayName("a printed total stays as printed even when a discount is stored")
+  void aPrintedTotalIsNotRecomputed() throws Exception {
+    JSONObject extraction = extraction().put("global_discount_percent", 10);
+
+    JSONObject document = build(extraction);
+
+    assertEquals(121.0, header(document).getDouble(TOTAL_AMOUNT), 0.0);
+    assertEquals(10.0, header(document).getDouble("discount"), 0.0);
+  }
 }

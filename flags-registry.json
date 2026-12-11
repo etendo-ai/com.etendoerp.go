@@ -876,6 +876,23 @@
       ]
     },
     {
+      "id": "mcp-batch-steps",
+      "flagKey": "mcp-batch-steps",
+      "symbols": [
+        "FLAG_MCP_BATCH_STEPS",
+        "ETGO_FLAG_MCP_BATCH_STEPS",
+        "etendo.go.flags.mcp-batch-steps",
+        "McpBatchStepsFlag"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/mcp/McpBatchSteps.java",
+        "src/com/etendoerp/go/mcp/McpStepConditions.java",
+        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java",
+        "src/com/etendoerp/go/mcp/McpBatchStepsSchema.java",
+        "src/com/etendoerp/go/mcp/McpStepReferences.java"
+      ]
+    },
+    {
       "id": "onboarding-tenant-pool",
       "flagKey": "onboarding-tenant-pool"
     },
@@ -1211,19 +1228,33 @@
         "CUSTOM_FIELDS",
         "ETGO_CustomFieldsOrphanParameter",
         "ETGO_CustomFieldsWithListCriteria",
-        "CustomFieldsListContributor"
+        "CustomFieldsListContributor",
+        "AttributeRecordValues",
+        "ETGO_CustomFieldRecordNotEditable",
+        "ETGO_CustomFieldRecordProcessed",
+        "ETGO_CustomFieldUnknown",
+        "ETGO_CustomFieldsInvalidRecordRequest",
+        "ETGO_CustomFieldDefinitionInUse",
+        "valueCount",
+        "CustomFieldLock"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
+        "src/com/etendoerp/go/attributes/AttributeDefinitionValueCount.java",
         "src/com/etendoerp/go/attributes/AttributeGridPayload.java",
         "src/com/etendoerp/go/attributes/AttributeListHql.java",
         "src/com/etendoerp/go/attributes/AttributeListQuery.java",
         "src/com/etendoerp/go/attributes/AttributeListRequest.java",
         "src/com/etendoerp/go/attributes/AttributeOptionEventHandler.java",
+        "src/com/etendoerp/go/attributes/AttributeRecordTarget.java",
+        "src/com/etendoerp/go/attributes/AttributeRecordValues.java",
         "src/com/etendoerp/go/attributes/AttributeTargetResolver.java",
         "src/com/etendoerp/go/attributes/AttributeTenantWriteGuard.java",
         "src/com/etendoerp/go/attributes/AttributeValueEventHandler.java",
+        "src/com/etendoerp/go/attributes/AttributeValueInput.java",
         "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
+        "src/com/etendoerp/go/attributes/CustomFieldLock.java",
+        "src/com/etendoerp/go/attributes/CustomFieldRecordCleanup.java",
         "src/com/etendoerp/go/attributes/CustomFieldTargets.java",
         "src/com/etendoerp/go/attributes/CustomFieldsFlag.java",
         "src/com/etendoerp/go/attributes/CustomFieldsListContributor.java",
@@ -1234,8 +1265,36 @@
       "testSpecs": {
         "unit": [
           {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeDefinitionValueCountTest.java",
+            "note": "ETP-6588, tester-go: valueCount is added to every row of a definition list and of a read by id, 0 for a definition without values, counting only rows of the definition's own client; a record read (attrRecord) and the attributeTargets read are left untouched. Settings (ETP-6589) decides Deactivate vs Delete and the type lock from it, so a wrong count offers a delete the backend will refuse or hides one it would accept."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeDefinitionEventHandlerTest.java",
+            "note": "ETP-6588, tester-go (extend the existing class): deleting a definition with values of its own client is refused with ETGO_CustomFieldDefinitionInUse and deletes nothing; one without values is deleted; another client's definition, or one with a cross-client value, keeps answering the neutral Record not found. Without it a regression silently restores the one-click data loss."
+          },
+          {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldsFlagTest.java",
             "note": "Mockito over GoFeatureFlags: isEnabled(email, clientId) publishes the custom-fields key with the Email, lowercase email and clientId attributes; blank or null email omits the email; no OBContext or a failing one gives no client id and never throws; featureDisabled() is 403 feature_disabled with messageKeys [ETGO_CustomFieldsDisabled]; refusalIfDisabled and readPredicatesIfDisabled follow the flag; refusalForListParameters answers null without evaluating the flag when no attr* parameter is present, refuses each of the nine list parameters when off, passes each standalone one (attrGrid, attrFilters, attrFilterDef, attrSortDef) on an allowed header list when on, refuses a dependent one sent alone (attrSortDir, attrFilterMin/Max/Prefix/Eq) with 400 custom_fields_orphan_parameter and answers 400 custom_fields_window_not_allowed on a non-allowed spec or a child entity. The provider-level arms (local property, per-account rule) are GoFeatureFlags own and covered by its tests."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesTest.java",
+            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; editable decided by the lock rule of the record's window: a document out of draft 422 ETGO_CustomFieldRecordNotEditable, a processed record of a window without draft 422 ETGO_CustomFieldRecordProcessed; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldRecordCleanupTest.java",
+            "note": "ETP-6588, tester-go: deleting a record of an observed entity deletes only its values, of its client, on its table; the observed entities are the header tables of the allowlist, each once; a failed resolution is not cached and never fails the unrelated write. Without it an orphan regression is invisible."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesIntegrationTest.java",
+            "note": "ETP-6588, tester-go: OBBaseTest isolation between clients (read, write and record delete with another client's ids) and draft-only on a real C_Order, plus a record and its values created in one transaction. Mockito cannot prove tenant isolation, which is the point of the scope."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeValueInputTest.java",
+            "note": "ETP-6588: JSON to typed value per type (T/L string, N BigDecimal, D LocalDate with the time part dropped) and the refusal code and message key of each bad input."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeTargetResolverTest.java",
+            "note": "ETP-6588: isEditable per lock rule: DOCUMENT (DocStatus DR, Processed not Y), PROCESSED (Processed not Y), NONE (always), fail closed on a missing column, Boolean vs 'Y' text."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeListRequestTest.java",
@@ -1258,7 +1317,29 @@
             "note": "PoC (ETP-5977), integration: value persistence rules."
           }
         ]
-      }
+      },
+      "deferredItems": [
+        {
+          "id": "mandatory-not-enforced",
+          "kind": "precondition",
+          "note": "A definition can be marked mandatory, but nothing enforces it: no write path (record save, record completion, the per-record write of ETP-6588, the single-value endpoint, batch) checks it, so a field shown as required can be left empty. Therefore the setting misleads the admins who configure it, and the feature cannot be shown publicly: this blocks the alpha rollout (ETP-6592). Needs validation on record save and on document completion, decided per window structure, not per entity.",
+          "refs": [
+            "docs/product-attributes.md — 'One record's custom fields (ETP-6588)'",
+            "ETGOAttrDef mandatory (ETGO_ATTR_DEF.ISMANDATORY)",
+            "ETP-6592"
+          ]
+        },
+        {
+          "id": "raw-sql-delete-orphans",
+          "kind": "open",
+          "note": "CustomFieldRecordCleanup removes a record's values only when the record is deleted through the DAL. A record deleted with raw SQL inside a process fires no entity event, so its values stay behind as orphans (RECORD_ID has no foreign key). Therefore orphan rows can accumulate unseen: they are not readable through any window, but they count in the table and in valueCount, which then refuses deleting a definition whose only values are orphans.",
+          "refs": [
+            "CustomFieldRecordCleanup",
+            "docs/product-attributes.md — 'Data model and limitations'",
+            "ProductAttributeValueRulesIntegrationTest#aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId"
+          ]
+        }
+      ]
     }
   ]
 }

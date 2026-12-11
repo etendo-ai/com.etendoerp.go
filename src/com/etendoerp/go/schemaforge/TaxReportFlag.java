@@ -40,7 +40,9 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
  * ({@code groupBy}, {@code taxIds}, {@code taxCategoryIds}, {@code search}, {@code sort},
  * {@code sortDirection}), answers the {@code view} block only (no classic {@code purchase} /
  * {@code sales} sections) and declares those parameters to the MCP ({@code generate_tax_report}),
- * dropping {@code taxId}, {@code showDetails}, {@code groupByBp} and {@code bpNameType}. Off, the
+ * dropping {@code taxId}, {@code showDetails}, {@code groupByBp}, {@code bpNameType},
+ * {@code taxType} (always the deductible taxes) and {@code currencyId} (always the organization's
+ * currency), with {@code transactionType} defaulting to {@code S}. Off, the
  * handler answers and declares exactly what it did before ETP-6618. Independent of
  * {@code dynamic-reports} and {@code dynamic-balance-reports}.
  */

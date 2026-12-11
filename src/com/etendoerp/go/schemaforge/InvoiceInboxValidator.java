@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CHECK;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DESCRIPTION;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DISCOUNT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DOCUMENT_NO;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_EXTRACTED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_HEADER;
@@ -55,6 +56,7 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.schemaforge.ocr.InvoiceInboxTotals;
 import com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheck;
 
 /**
@@ -62,7 +64,8 @@ import com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheck;
  * object and answers, with no database and no side effect, so the worker and the review panel's
  * every edit (ETP-6050) apply the very same rules.
  *
- * <p>It answers with codes only: {@code vendor}, {@code invoiceDate}, {@code amount}, {@code lines},
+ * <p>It answers with codes only: {@code vendor}, {@code invoiceDate}, {@code amount}, {@code discount}
+ * (a document-level discount outside 0-100, ETP-6361), {@code lines},
  * {@code line[i].tax}, {@code line[i].product}, {@code line[i].quantity}, {@code line[i].unitPrice}
  * (and {@code receiver} for a foreign receiver). {@code i}
  * is the line's stable {@code index} (ETP-6050: it survives deleting and adding lines), the position
@@ -180,6 +183,20 @@ public final class InvoiceInboxValidator {
     if (!(header.opt(K_TOTAL_AMOUNT) instanceof Number)) {
       missing.add("amount");
     }
+    if (!globalDiscountUsable(header)) {
+      missing.add("discount");
+    }
+  }
+
+  /**
+   * The document-level discount (ETP-6361): absent or null is none; otherwise it must be a number from
+   * 0 to 100 inclusive, the range of the total discount of the invoice and order windows. A value the
+   * OCR read outside it keeps the document in {@code ERROR} until a person corrects it.
+   */
+  private static boolean globalDiscountUsable(JSONObject header) {
+    Object raw = header.opt(K_DISCOUNT);
+    return raw == null || JSONObject.NULL.equals(raw)
+        || InvoiceInboxTotals.isValidGlobalDiscount(InvoiceInboxTotals.headerDiscount(header));
   }
 
   /** Linked, or new with a name and a tax id (what the vendor needs to be created). */

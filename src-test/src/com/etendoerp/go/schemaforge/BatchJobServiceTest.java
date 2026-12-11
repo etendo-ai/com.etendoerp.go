@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -35,12 +36,16 @@ import java.util.concurrent.TimeUnit;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.SessionHandler;
+import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.BatchJobService.JobException;
 import com.etendoerp.go.schemaforge.BatchJobService.Owner;
@@ -446,6 +451,84 @@ public class BatchJobServiceTest {
     assertFalse(status(ALICE, id).getJSONArray("rows").getJSONObject(0).getBoolean("safeToResend"));
   }
 
+  /** A runner that records the job state open on the worker thread while it runs a row. */
+  private static BatchJobService.RowRunner recordingCarry(List<NeoBatchScope.JobCarry> seen) {
+    return rowOps -> {
+      seen.add(NeoBatchScope.currentJob());
+      return committing(new ArrayList<>()).run(rowOps);
+    };
+  }
+
+  @Test
+  public void aJobOpensOneCarryAroundAllItsRowsAndRemovesItAtTheEnd() throws Exception {
+    List<NeoBatchScope.JobCarry> seen = new ArrayList<>();
+    submit(ALICE, rows(3), recordingCarry(seen));
+    executor.runAll();
+
+    assertEquals(3, seen.size());
+    assertNotNull(seen.get(0));
+    assertSame(seen.get(0), seen.get(1));
+    assertSame(seen.get(0), seen.get(2));
+    assertNull("nothing stays on the pooled thread", NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aJobWhoseRunnerThrowsStillRemovesItsCarry() throws Exception {
+    List<NeoBatchScope.JobCarry> seen = new ArrayList<>();
+    submit(ALICE, rows(2), rowOps -> {
+      seen.add(NeoBatchScope.currentJob());
+      throw new IllegalStateException("boom");
+    });
+    executor.runAll();
+
+    assertEquals(2, seen.size());
+    assertSame("a throwing row does not end the carry", seen.get(0), seen.get(1));
+    assertNull(NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aJobCancelledBetweenRowsRemovesItsCarry() throws Exception {
+    String[] holder = new String[1];
+    List<NeoBatchScope.JobCarry> seen = new ArrayList<>();
+    holder[0] = submit(ALICE, rows(3), rowOps -> {
+      seen.add(NeoBatchScope.currentJob());
+      service.cancel(ALICE, holder[0]);
+      return committing(new ArrayList<>()).run(rowOps);
+    });
+    executor.runAll();
+
+    assertEquals("CANCELLED", status(ALICE, holder[0]).getString("state"));
+    assertEquals(1, seen.size());
+    assertNull(NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aJobWhoseUnbindThrowsStillRemovesItsCarry() throws Exception {
+    binder.failUnbind = true;
+    submit(ALICE, rows(1), committing(new ArrayList<>()));
+    try {
+      executor.runAll();
+    } catch (IllegalStateException expected) {
+      // the executor surfaces the worker's escaped exception; the carry must be gone anyway
+    }
+    assertNull(NeoBatchScope.currentJob());
+  }
+
+  @Test
+  public void aFinishedJobNoLongerCountsAsActiveWhenItsStatusSaysDone() throws Exception {
+    fill(ALICE, BatchJobService.MAX_ACTIVE_PER_USER);
+    assertEquals(429, submitStatus(ALICE));
+    List<String> ids = new ArrayList<>(store.jobs.keySet());
+    executor.runAll();
+
+    for (String id : ids) {
+      assertTrue(status(ALICE, id).getBoolean("done"));
+    }
+    assertEquals("the same state field feeds both", 0,
+        store.countActiveForUser(ALICE.clientId(), ALICE.userId()));
+    assertEquals(-1, submitStatus(ALICE));
+  }
+
   @Test
   public void aFailedBindStillReleasesTheThread() throws Exception {
     binder.failBind = true;
@@ -483,7 +566,89 @@ public class BatchJobServiceTest {
     assertEquals("PARTIAL", job.getString("state"));
     assertTrue(job.getJSONArray("rows").getJSONObject(0).getJSONObject("error")
         .getString("message").contains("boom"));
-    assertTrue("the DAL session is discarded after the failed row", binder.rollbacks >= 1);
+    assertEquals("the failed row closes its session, the committed one may keep it",
+        List.of(false, true), binder.rowEnds);
+    assertEquals("the session is discarded once more when the job ends", 1, binder.rollbacks);
+  }
+
+  /** ETP-6540: only a committed row may hand its DAL session to the next row; a rejected one never. */
+  @Test
+  public void onlyACommittedRowMayKeepItsSessionForTheNextRow() throws Exception {
+    BatchJobService.RowRunner runner = rowOps -> {
+      String id = rowOps.getJSONObject(0).getString("id");
+      if ("p1".equals(id)) {
+        return rejected("bad");
+      }
+      if ("p2".equals(id)) {
+        throw new IllegalStateException("boom");
+      }
+      return committing(new ArrayList<>()).run(rowOps);
+    };
+    submit(ALICE, rows(4), runner);
+    executor.runAll();
+
+    assertEquals(List.of(true, false, false, true), binder.rowEnds);
+    assertEquals(1, binder.rollbacks);
+  }
+
+  /** ETP-6540: the real binder keeps a clean session open after a committed row, in a new transaction. */
+  @Test
+  public void realBinderKeepsACleanSessionAfterACommittedRow() {
+    BatchJobService.OBContextBinder real = new BatchJobService.OBContextBinder();
+    SessionHandler handler = Mockito.mock(SessionHandler.class);
+    Session session = Mockito.mock(Session.class);
+    Transaction afterCommit = Mockito.mock(Transaction.class);
+    Mockito.when(handler.getSession()).thenReturn(session);
+    Mockito.when(session.getTransaction()).thenReturn(afterCommit);
+    Mockito.when(afterCommit.isActive()).thenReturn(true);
+    OBDal dal = Mockito.mock(OBDal.class);
+    try (MockedStatic<SessionHandler> handlers = Mockito.mockStatic(SessionHandler.class);
+        MockedStatic<OBDal> dals = Mockito.mockStatic(OBDal.class)) {
+      handlers.when(SessionHandler::isSessionHandlerPresent).thenReturn(true);
+      handlers.when(SessionHandler::getInstance).thenReturn(handler);
+      dals.when(OBDal::getInstance).thenReturn(dal);
+
+      real.endRow(true);
+
+      Mockito.verify(afterCommit).rollback();
+      Mockito.verify(handler).beginNewTransaction();
+      Mockito.verify(dal, Mockito.never()).rollbackAndClose();
+
+      Mockito.when(handler.isSessionDirty()).thenReturn(true);
+      real.endRow(true);
+      Mockito.verify(dal, Mockito.times(1)).rollbackAndClose();
+
+      Mockito.when(handler.isSessionDirty()).thenReturn(false);
+      real.endRow(false);
+      Mockito.verify(dal, Mockito.times(2)).rollbackAndClose();
+      Mockito.verify(handler, Mockito.times(1)).beginNewTransaction();
+    }
+  }
+
+  /** ETP-6540: a kept session is still closed every ROWS_PER_SESSION committed rows. */
+  @Test
+  public void realBinderClosesTheSessionEveryHundredCommittedRows() {
+    BatchJobService.OBContextBinder real = new BatchJobService.OBContextBinder();
+    SessionHandler handler = Mockito.mock(SessionHandler.class);
+    Session session = Mockito.mock(Session.class);
+    Mockito.when(handler.getSession()).thenReturn(session);
+    Mockito.when(session.getTransaction()).thenReturn(Mockito.mock(Transaction.class));
+    OBDal dal = Mockito.mock(OBDal.class);
+    try (MockedStatic<SessionHandler> handlers = Mockito.mockStatic(SessionHandler.class);
+        MockedStatic<OBDal> dals = Mockito.mockStatic(OBDal.class)) {
+      handlers.when(SessionHandler::isSessionHandlerPresent).thenReturn(true);
+      handlers.when(SessionHandler::getInstance).thenReturn(handler);
+      dals.when(OBDal::getInstance).thenReturn(dal);
+
+      for (int i = 1; i < BatchJobService.OBContextBinder.ROWS_PER_SESSION; i++) {
+        real.endRow(true);
+      }
+      Mockito.verify(dal, Mockito.never()).rollbackAndClose();
+      real.endRow(true);
+      Mockito.verify(dal, Mockito.times(1)).rollbackAndClose();
+      real.endRow(true);
+      Mockito.verify(dal, Mockito.times(1)).rollbackAndClose();
+    }
   }
 
   @Test
@@ -988,7 +1153,9 @@ public class BatchJobServiceTest {
     int binds;
     int unbinds;
     int rollbacks;
+    final List<Boolean> rowEnds = new ArrayList<>();
     boolean failBind;
+    boolean failUnbind;
     Owner lastOwner;
 
     @Override
@@ -1006,8 +1173,16 @@ public class BatchJobServiceTest {
     }
 
     @Override
+    public void endRow(boolean committed) {
+      rowEnds.add(committed);
+    }
+
+    @Override
     public void unbind() {
       unbinds++;
+      if (failUnbind) {
+        throw new IllegalStateException("cannot unbind");
+      }
     }
   }
 

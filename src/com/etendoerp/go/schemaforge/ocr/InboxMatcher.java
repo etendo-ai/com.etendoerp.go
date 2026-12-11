@@ -30,6 +30,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_CURRENCY_UNAVAILA
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.CURRENCY_DEFAULT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.CURRENCY_PRINTED;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.N_CURRENCY_SYMBOL_AMBIGUOUS;
+import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DISCOUNT;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DOCUMENT_NO;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_DUPLICATE;
 import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_EXTRACTED;
@@ -83,6 +84,8 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
 public final class InboxMatcher {
 
   private static final int TWO_DECIMALS = 2;
+  /** Decimals of a discount percent (as a line's). */
+  private static final int DISCOUNT_SCALE = 4;
 
   private final OcrLookups lookups;
   private final String organizationId;
@@ -239,7 +242,8 @@ public final class InboxMatcher {
     if (currency.isPresent()) {
       header.put(K_CURRENCY_ID, currency.get().id());
     }
-    BigDecimal total = usePrinted ? printed : totalOfLines(lines, scale);
+    BigDecimal discount = globalDiscount(extraction, lines, scale);
+    BigDecimal total = usePrinted ? printed : totalOfLines(lines, scale, discount);
     BigDecimal storedTotal = total;
     if (total != null && !usePrinted) {
       storedTotal = total.setScale(scale, RoundingMode.HALF_UP);
@@ -252,10 +256,44 @@ public final class InboxMatcher {
         // rounding); only the computed one is rounded to the currency's scale.
         .put(K_TOTAL_AMOUNT, InboxLineMatcher.number(storedTotal))
         .put(K_TOTAL_SOURCE, usePrinted ? TOTAL_PRINTED : TOTAL_LINES);
+    if (discount != null) {
+      header.put(K_DISCOUNT, discount.doubleValue());
+    }
     if (!header.has(K_DUPLICATE)) {
       header.put(K_DUPLICATE, new JSONObject().put(K_STATE, D_NONE)
           .put(K_INVOICES, new JSONArray()));
     }
+  }
+
+  /**
+   * The document-level discount as the percent GO stores (ETP-6361), computed here and never by the
+   * model: the printed percent when the document printed one, else the printed amount converted
+   * ({@code amount / (net of the lines before this discount) x 100}, scale 4, HALF_UP). Zero or
+   * absent is no discount ({@code null}); an amount with no net to compare to is ignored. A value
+   * outside 0-100 (a percent above 100, a negative one, an amount over the net) is KEPT as read:
+   * the validator sends the document to {@code ERROR} so a person looks at it.
+   *
+   * @param extraction the sanitized extraction
+   * @param lines      the matched lines (their net, before the discount, is the base of an amount)
+   * @param scale      the decimals of the document currency
+   * @return the percent, {@code null} for none
+   */
+  private static BigDecimal globalDiscount(JSONObject extraction, JSONArray lines, int scale) {
+    BigDecimal percent = OcrJson.decimal(extraction, "global_discount_percent");
+    if (percent != null && percent.signum() != 0) {
+      return percent.setScale(DISCOUNT_SCALE, RoundingMode.HALF_UP);
+    }
+    BigDecimal amount = OcrJson.decimal(extraction, "global_discount_amount");
+    if (amount == null || amount.signum() == 0) {
+      return null;
+    }
+    InvoiceInboxTotals.Totals before = InvoiceInboxTotals.totals(lines, scale);
+    if (before == null || before.base().signum() == 0) {
+      return null;
+    }
+    BigDecimal derived = amount.multiply(BigDecimal.valueOf(100)).divide(before.base(),
+        DISCOUNT_SCALE, RoundingMode.HALF_UP);
+    return derived.signum() == 0 ? null : derived;
   }
 
   /**
@@ -293,10 +331,11 @@ public final class InboxMatcher {
 
   /**
    * The total of the lines with the rule of GO's own invoice line ({@link InvoiceInboxTotals}: the
-   * discount, the two roundings, tax per rate); {@code null} when no line carries quantity and price.
+   * discount, the two roundings, tax per rate, and the document's global discount); {@code null} when no
+   * line carries quantity and price.
    */
-  private static BigDecimal totalOfLines(JSONArray lines, int scale) {
-    InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(lines, scale);
+  private static BigDecimal totalOfLines(JSONArray lines, int scale, BigDecimal discount) {
+    InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(lines, scale, discount);
     return totals == null ? null : totals.total();
   }
 }

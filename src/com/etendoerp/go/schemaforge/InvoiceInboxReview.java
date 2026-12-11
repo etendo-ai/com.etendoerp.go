@@ -112,6 +112,7 @@ final class InvoiceInboxReview {
   /** The states a document can be edited in ({@code apply} and {@code mark-reviewed} judge it too). */
   private static final Set<String> EDITABLE = Set.of("PENDING_REVIEW", "ERROR", "READY");
   private static final String STATUS_PROCESSING = "PROCESSING";
+  private static final String STATUS_ERROR = "ERROR";
   private static final String TABLE = "ETGO_Incoming_Document";
   private static final String DEFAULT_MIME = "application/octet-stream";
   private static final String K_DETAILS = "details";
@@ -408,9 +409,26 @@ final class InvoiceInboxReview {
       document = skeleton();
     }
     InvoiceInboxPaymentTerms.refreshProposal(document, row);
+    refreshDuplicates(row, document);
     document.put(K_VALIDATION, InvoiceInboxLiveChecks.verdict(document, row).toJson());
     enrich(document, lookupsFor(row.getTargetType()));
     return document;
+  }
+
+  /**
+   * ETP-6361: the in-inbox duplicate warning is asked again at read time for a document that can still
+   * be edited (the others are history). Best effort: a failure keeps the stored warning.
+   */
+  private static void refreshDuplicates(IncomingDocument row, JSONObject document) {
+    if (!isEditable(row.getStatus(), row.getErrorCode())
+        && !STATUS_ERROR.equals(row.getStatus())) {
+      return;
+    }
+    try {
+      InvoiceInboxDuplicates.refreshForOpen(row, document);
+    } catch (JSONException | RuntimeException e) {
+      log.warn("Invoice inbox review: duplicate refresh failed: {}", e.getClass().getSimpleName());
+    }
   }
 
   private static JSONObject parse(String stored) {
