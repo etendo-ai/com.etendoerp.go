@@ -47,6 +47,10 @@ import com.etendoerp.go.session.GoSessionSecurity;
  * Uses Hibernate session's JDBC connection via {@code doReturningWork()} to query
  * the token table. This shares the same connection that DalRequestFilter established,
  * avoiding PooledConnection corruption from opening/close separate JDBC connections.
+ *
+ * <p>Error handling: only a failure of the token lookup is logged and answered as "token
+ * validation". Failures of the rest of the chain are handled in {@code continueChain}: a client
+ * abort is DEBUG, any other is logged as a downstream error.</p>
  */
 @WebFilter(urlPatterns = { "/sws/mcp", "/mcp" })
 public class OAuth2Filter implements Filter {
@@ -140,46 +144,106 @@ public class OAuth2Filter implements Filter {
 
     String tokenHash = OAuth2Utils.hashToken(bearerToken);
 
+    TokenInfo tokenInfo;
     try {
-      TokenInfo tokenInfo = lookupToken(tokenHash);
-
-      if (tokenInfo == null) {
-        // Not an OAuth2 token — pass through to servlet for JWT fallback
-        log.debug("Token not found in OAuth2 store, passing to servlet for JWT fallback");
-        chain.doFilter(request, response);
-        return;
-      }
-
-      if (tokenInfo.errorCode != null) {
-        sendError(httpReq, httpResp, HttpServletResponse.SC_UNAUTHORIZED,
-            "invalid_token", tokenInfo.errorDesc);
-        return;
-      }
-
-      if (tokenInfo.publicApiKey) {
-        // ETP-6057 — a public API key is for the public API only, where it is counted and limited.
-        // 403, not 401: the token is valid, it is just not one the MCP accepts.
-        sendError(httpReq, httpResp, HttpServletResponse.SC_FORBIDDEN,
-            "insufficient_scope", MSG_PUBLIC_KEY_NOT_FOR_MCP);
-        return;
-      }
-
-      httpReq.setAttribute(ATTR_USER_ID, tokenInfo.userId);
-      httpReq.setAttribute(ATTR_ROLE_ID, tokenInfo.roleId);
-      httpReq.setAttribute(ATTR_CLIENT_ID, tokenInfo.clientId);
-      httpReq.setAttribute(ATTR_ORG_ID, tokenInfo.orgId);
-      httpReq.setAttribute(ATTR_SCOPES, tokenInfo.scopes);
-
-      log.debug("OAuth2 token validated. userId={}, roleId={}, scopes={}",
-          tokenInfo.userId, tokenInfo.roleId, tokenInfo.scopes);
-
-      chain.doFilter(request, response);
-
+      tokenInfo = lookupToken(tokenHash);
     } catch (Exception e) {
       log.error("Error during OAuth2 token validation", e);
       sendError(httpReq, httpResp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
           "server_error", "Internal server error during token validation");
+      return;
     }
+
+    if (tokenInfo == null) {
+      // Not an OAuth2 token — pass through to servlet for JWT fallback
+      log.debug("Token not found in OAuth2 store, passing to servlet for JWT fallback");
+      continueChain(httpReq, httpResp, chain);
+      return;
+    }
+
+    if (tokenInfo.errorCode != null) {
+      sendError(httpReq, httpResp, HttpServletResponse.SC_UNAUTHORIZED,
+          "invalid_token", tokenInfo.errorDesc);
+      return;
+    }
+
+    if (tokenInfo.publicApiKey) {
+      // ETP-6057 — a public API key is for the public API only, where it is counted and limited.
+      // 403, not 401: the token is valid, it is just not one the MCP accepts.
+      sendError(httpReq, httpResp, HttpServletResponse.SC_FORBIDDEN,
+          "insufficient_scope", MSG_PUBLIC_KEY_NOT_FOR_MCP);
+      return;
+    }
+
+    httpReq.setAttribute(ATTR_USER_ID, tokenInfo.userId);
+    httpReq.setAttribute(ATTR_ROLE_ID, tokenInfo.roleId);
+    httpReq.setAttribute(ATTR_CLIENT_ID, tokenInfo.clientId);
+    httpReq.setAttribute(ATTR_ORG_ID, tokenInfo.orgId);
+    httpReq.setAttribute(ATTR_SCOPES, tokenInfo.scopes);
+
+    log.debug("OAuth2 token validated. userId={}, roleId={}, scopes={}",
+        tokenInfo.userId, tokenInfo.roleId, tokenInfo.scopes);
+
+    continueChain(httpReq, httpResp, chain);
+  }
+
+  /**
+   * Runs the rest of the chain (inner filters and {@code McpServlet}) after the token step.
+   * A failure here is not a token-validation failure, so it is neither logged nor answered as one:
+   * a client that disconnects is logged at DEBUG and gets nothing (it is gone); any other failure
+   * is logged at ERROR with the method and URI only (never headers, query string or token) and
+   * answers the same JSON 500 as before when the response is not yet committed.
+   */
+  private void continueChain(HttpServletRequest httpReq, HttpServletResponse httpResp,
+      FilterChain chain) throws IOException, ServletException {
+    try {
+      chain.doFilter(httpReq, httpResp);
+    } catch (Exception e) { // follow-up: Propagate downstream MCP failures so the DAL request rolls back
+      String method = httpReq.getMethod();
+      String uri = httpReq.getRequestURI();
+      if (isClientAbort(e)) {
+        log.debug("MCP client disconnected during {} {}: {}", method, uri, e.toString());
+        return;
+      }
+      log.error("Unhandled error in MCP request {} {} after OAuth2 authentication", method, uri, e);
+      if (!httpResp.isCommitted()) {
+        sendError(httpReq, httpResp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+            "server_error", "Internal server error during token validation");
+      }
+    }
+  }
+
+  /**
+   * Whether the throwable, or any cause of it, is Tomcat's {@code ClientAbortException}. Matched by
+   * simple class name because catalina is not on this module's classpath (core's
+   * {@code ReportingUtils} does the same). Follows {@link ServletException#getRootCause()} too.
+   */
+  static boolean isClientAbort(Throwable throwable) {
+    java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    java.util.ArrayDeque<Throwable> pending = new java.util.ArrayDeque<>();
+    if (throwable != null) {
+      pending.add(throwable);
+    }
+    while (!pending.isEmpty()) {
+      Throwable current = pending.poll();
+      if (!seen.add(current)) {
+        continue;
+      }
+      // NOSONAR java:S1872 - catalina is not on this module's classpath, so instanceof is impossible
+      if ("ClientAbortException".equals(current.getClass().getSimpleName())) { // NOSONAR java:S1872
+        return true;
+      }
+      if (current.getCause() != null) {
+        pending.add(current.getCause());
+      }
+      if (current instanceof ServletException) {
+        Throwable root = ((ServletException) current).getRootCause();
+        if (root != null) {
+          pending.add(root);
+        }
+      }
+    }
+    return false;
   }
 
   /**

@@ -7790,6 +7790,14 @@ this fix.
 > through `handleDefault`, so `NeoListAggregateQuery.of` is null there and its response carries no
 > `totals`. Nothing in an MCP response says so.
 
+> **MCP filter errors (ETP-6268).** `OAuth2Filter` logs and answers "Error during OAuth2 token
+> validation" (ERROR, `500 server_error`) only when its own token lookup fails. A failure of the
+> rest of the chain (inner filters, `McpServlet`) is no longer reported as an OAuth2 error: a client
+> that disconnects (Tomcat `ClientAbortException`, also as a wrapped cause) is logged at DEBUG and
+> nothing is written; any other failure is logged at ERROR as "Unhandled error in MCP request
+> <method> <uri> after OAuth2 authentication" (method and URI only, never headers, query or token)
+> and still answers the same JSON `500 server_error` when the response is not yet committed.
+
 > **Public API usage is counted on REST only (ETP-6057).** A request made with a public API key's
 > token is counted (`publicapi.request`, [`public-api-usage.md`](public-api-usage.md)) on
 > `/sws/neo/*`, the batch route included (one request per operation), because that is the public API
