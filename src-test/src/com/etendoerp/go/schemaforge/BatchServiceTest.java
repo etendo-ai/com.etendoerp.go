@@ -520,7 +520,6 @@ public class BatchServiceTest {
     }
   }
 
-
   // ---- slow-batch breakdown line --------------------------------------------------------------
 
   /** Runs {@code body} while collecting the WARN lines {@link BatchService} logs. */

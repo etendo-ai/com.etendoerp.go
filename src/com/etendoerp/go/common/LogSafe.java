@@ -30,7 +30,15 @@ public final class LogSafe {
   private LogSafe() {
   }
 
-  /** Whitelist {@code [A-Za-z0-9/_.:-]}, anything else becomes {@code ?}; cut at {@code max}; null-safe. */
+  /**
+   * Whitelist {@code [A-Za-z0-9/_.:-]}, anything else becomes {@code ?}; cut at {@code max}.
+   *
+   * @param value
+   *     the client-supplied text; {@code null} gives an empty string
+   * @param max
+   *     the longest result, in characters
+   * @return the cleaned, bounded text
+   */
   public static String sanitize(String value, int max) {
     if (value == null) {
       return "";
@@ -39,7 +47,15 @@ public final class LogSafe {
     return clean.length() <= max ? clean : clean.substring(0, max);
   }
 
-  /** Joins with {@code +}, showing at most {@code max} names and ending with {@code +...} if more. */
+  /**
+   * Joins with {@code +}, showing at most {@code max} names and ending with {@code +...} if more.
+   *
+   * @param names
+   *     the already cleaned names, in the order to show them
+   * @param max
+   *     how many names to show
+   * @return the joined text
+   */
   public static String joinBounded(Collection<String> names, int max) {
     StringBuilder out = new StringBuilder();
     int shown = 0;
