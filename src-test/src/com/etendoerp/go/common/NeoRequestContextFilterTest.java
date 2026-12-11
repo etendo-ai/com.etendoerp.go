@@ -19,7 +19,7 @@ package com.etendoerp.go.common;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -378,8 +379,9 @@ class NeoRequestContextFilterTest {
     when(request.getHeader("X-Request-Id")).thenReturn("req-12345678");
     assertEquals("req-12345678", NeoRequestContextFilter.requestId(request));
     when(request.getHeader("X-Request-Id")).thenReturn("bad id\r\n");
-    assertNotNull(NeoRequestContextFilter.requestId(request));
-    assertFalse(NeoRequestContextFilter.requestId(request).contains("bad"));
+    String generated = NeoRequestContextFilter.requestId(request);
+    assertNotEquals("bad id\r\n", generated);
+    assertEquals(generated, UUID.fromString(generated).toString());
 
     assertEquals(TRACE, NeoRequestContextFilter.frontendTraceId(TRACEPARENT));
     assertNull(NeoRequestContextFilter.frontendTraceId("00-xyz"));
