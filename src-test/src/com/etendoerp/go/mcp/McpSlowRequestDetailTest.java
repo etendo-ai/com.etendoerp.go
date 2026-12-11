@@ -108,12 +108,14 @@ public class McpSlowRequestDetailTest {
         .put(new JSONObject().put("tool", "etendo_create")
             .put("args", new JSONObject().put("spec", "$ref:s1.spec")))
         .put(new JSONObject().put("tool", "etendo_create")
-            .put("args", new JSONObject().put("spec", "business-partner")));
+            .put("args", new JSONObject().put("spec", "business-partner")))
+        .put(new JSONObject().put("tool", "etendo_create")
+            .put("args", new JSONObject().put("spec", " ")));
 
     String detail = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
         batchParams(new JSONObject().put("steps", steps)));
 
-    assertEquals("mcp method=tools/call tool=etendo_batch steps=3"
+    assertEquals("mcp method=tools/call tool=etendo_batch steps=4"
         + " specs=sales-order+business-partner", detail);
   }
 

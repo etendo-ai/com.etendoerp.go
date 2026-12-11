@@ -643,7 +643,7 @@ public class BatchServiceTest {
       stubWritableEntity(obDal, support, access, acct);
       answerCreated(support, new ArrayList<>());
       BatchService service = BatchService.forBatchOnly();
-      service.setSlowBatchThresholdMillis(0);
+      service.setSlowBatchThresholdMillis(-1);
 
       warnings = captureBatchWarnings(() -> failure[0] = service.executeBatch(productOps(2),
           op -> op.index() == 1

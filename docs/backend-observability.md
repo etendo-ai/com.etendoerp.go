@@ -225,7 +225,7 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch o
 
 - **Batch breakdown:** `BatchService.executeBatch` (MCP synchronous batch, REST `/sws/neo/batch` and each
   row of an async job) logs one `warn` when a call takes longer than 10 s, on success and on failure:
-  `[BATCH] slow batch: committed=<bool> <done> of <n> op(s) in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
+  `[BATCH] slow batch: committed=<bool> <reached> of <n> op(s) reached in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
   `preprocess` is the MCP body transforms (0 on REST), `write` the create/delete of each record,
   `commit` the commit plus the after-commit actions. It never names an operation id, a body or a
   record id. Correlate it with the slow-request line through the request's `rid` (an async job row runs

@@ -28,6 +28,7 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.common.LogSafe;
 import com.etendoerp.go.common.RequestTimingFilter;
 import com.etendoerp.go.schemaforge.BatchJobService;
 
@@ -98,46 +99,19 @@ final class McpSlowRequestDetail {
       StringBuilder summary = new StringBuilder();
       Set<String> specs = new LinkedHashSet<>();
       JSONArray steps = arguments.optJSONArray(McpBatchSteps.PARAM_STEPS);
+      JSONArray operations = arguments.optJSONArray("operations");
       if (steps != null) {
         summary.append(" steps=").append(steps.length());
-        // follow-up: Per-step timing for the etendo_batch steps form
-        for (int i = 0; i < steps.length(); i++) {
-          JSONObject step = steps.optJSONObject(i);
-          JSONObject args = step == null ? null : step.optJSONObject(McpRoutineSteps.STEP_ARGS);
-          Object spec = args == null ? null : args.opt(SPEC);
-          if (spec instanceof String && !((String) spec).startsWith("$")) {
-            specs.add(sanitize((String) spec));
-          }
-        }
-      } else {
-        JSONArray operations = arguments.optJSONArray("operations");
-        if (operations == null) {
-          return;
-        }
+        summarizeSteps(steps, specs);
+      } else if (operations != null) {
         summary.append(" ops=").append(operations.length()).append(" async=")
             .append(arguments.optBoolean(BatchJobService.PARAM_ASYNC, true));
-        for (int i = 0; i < operations.length(); i++) {
-          JSONObject op = operations.optJSONObject(i);
-          Object spec = op == null ? null : op.opt(SPEC);
-          if (spec instanceof String && StringUtils.isNotBlank((String) spec)) {
-            specs.add(sanitize((String) spec));
-          }
-        }
+        summarizeOperations(operations, specs);
+      } else {
+        return;
       }
       if (!specs.isEmpty()) {
-        summary.append(" specs=");
-        int shown = 0;
-        for (String spec : specs) {
-          if (shown == MAX_BATCH_SPECS) {
-            summary.append("+...");
-            break;
-          }
-          if (shown > 0) {
-            summary.append('+');
-          }
-          summary.append(spec);
-          shown++;
-        }
+        summary.append(" specs=").append(LogSafe.joinBounded(specs, MAX_BATCH_SPECS));
       }
       detail.append(summary);
     } catch (RuntimeException e) {
@@ -145,12 +119,32 @@ final class McpSlowRequestDetail {
     }
   }
 
+  /** Literal step specs only: a {@code $ref} is not known until the step runs. */
+  private static void summarizeSteps(JSONArray steps, Set<String> specs) {
+    // follow-up: Per-step timing for the etendo_batch steps form
+    for (int i = 0; i < steps.length(); i++) {
+      JSONObject step = steps.optJSONObject(i);
+      JSONObject args = step == null ? null : step.optJSONObject(McpRoutineSteps.STEP_ARGS);
+      addSpec(specs, args == null ? null : args.opt(SPEC), true);
+    }
+  }
+
+  private static void summarizeOperations(JSONArray operations, Set<String> specs) {
+    for (int i = 0; i < operations.length(); i++) {
+      JSONObject op = operations.optJSONObject(i);
+      addSpec(specs, op == null ? null : op.opt(SPEC), false);
+    }
+  }
+
+  private static void addSpec(Set<String> specs, Object spec, boolean skipReferences) {
+    if (spec instanceof String && StringUtils.isNotBlank((String) spec)
+        && !(skipReferences && ((String) spec).startsWith("$"))) {
+      specs.add(sanitize((String) spec));
+    }
+  }
+
   /** Whitelist {@code [A-Za-z0-9/_.:-]}, anything else becomes {@code ?}; bounded; null-safe. */
   static String sanitize(String value) {
-    if (value == null) {
-      return "";
-    }
-    String clean = value.replaceAll("[^A-Za-z0-9/_.:-]", "?");
-    return clean.length() <= MAX_VALUE ? clean : clean.substring(0, MAX_VALUE);
+    return LogSafe.sanitize(value, MAX_VALUE);
   }
 }
