@@ -82,6 +82,7 @@ import com.etendoerp.go.payment.TenantPlanService;
 import com.etendoerp.go.payment.invoicing.PaymentLedger;
 import com.etendoerp.go.payment.HostedCheckoutService;
 import com.etendoerp.go.accounts.AccessPasses;
+import com.etendoerp.go.accounts.InternalAccounts;
 import com.etendoerp.go.payment.CheckoutConfiguration;
 import com.etendoerp.go.payment.BillingEventStore;
 import com.etendoerp.go.payment.BillingOfferConfiguration;
@@ -474,6 +475,11 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
   private static final String FIELD_SECTOR_MISSING = "sectorMissing";
   /** ETP-6363 — the account's first qualification milestone, on {@code /me}. */
   static final String FIELD_FIRST_KEY_ACTION = "firstKeyAction";
+  /**
+   * Whether the account is the team's or a test account ({@link InternalAccounts}), so the browser
+   * marks its analytics as internal traffic. Only the answer leaves the server.
+   */
+  static final String FIELD_IS_INTERNAL = "isInternal";
   static final String FIELD_FIRST_KEY_ACTION_NAME = "action";
   static final String FIELD_FIRST_KEY_ACTION_AT = "at";
   /** ETP-6363 — the lead attribution a sign-up sends (HubSpot's visitor cookie and page). */
@@ -4140,6 +4146,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
       // ETP-6082: the onboarding asks the business sector only when the account has none yet.
       result.put(FIELD_SECTOR_MISSING, isSectorMissing(account));
       putFirstKeyAction(result, account.getId());
+      result.put(FIELD_IS_INTERNAL, InternalAccounts.isInternal(account.getEmail()));
 
       writeResponse(response, HttpServletResponse.SC_OK, result);
     } catch (RuntimeException e) {
@@ -8469,6 +8476,7 @@ public class EtendoGoJwtServlet extends EtendoGoCorsServlet {
     accountJson.put("name", account.getName());
     // ETP-6082: the onboarding asks the business sector only when the account has none yet.
     accountJson.put(FIELD_SECTOR_MISSING, isSectorMissing(account));
+    accountJson.put(FIELD_IS_INTERNAL, InternalAccounts.isInternal(account.getEmail()));
     return accountJson;
   }
 
