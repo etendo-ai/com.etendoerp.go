@@ -58,10 +58,11 @@ public class PaymentListSummaryTest {
         group("eur", "EUR", "wire", "RPVOID", "999.00", 9)), EUR, CONVERTER);
 
     JSONObject total = s.getJSONObject("total");
-    assertEquals(0, new BigDecimal("135.00").compareTo((BigDecimal) total.get("amount")));
+    assertEquals(0, new BigDecimal("125.00").compareTo((BigDecimal) total.get("amount")));
     assertTrue(total.getBoolean("approximate"));
-    assertEquals(6, total.getInt("count"));
-    assertEquals(4, s.getInt("draftCount"));
+    assertEquals(5, total.getInt("count"));
+    // RPAE (awaiting execution, ETP-6247) is not collected money: it is pending with the RPAP rows
+    assertEquals(5, s.getInt("draftCount"));
     assertEquals(10, s.getInt("rowCount"));
     assertFalse(s.getJSONObject("pending").getBoolean("approximate"));
     assertEquals("cash", s.getJSONArray("byMethod").getJSONObject(0).getString("id"));
@@ -88,8 +89,26 @@ public class PaymentListSummaryTest {
 
   @Test
   public void depositedStatusesMatchTheGridList() {
-    assertEquals(java.util.Set.of("RPR", "RPPC", "RDNC", "PPM", "PWNC", "RPAE"),
+    assertEquals(java.util.Set.of("RPR", "RPPC", "RDNC", "PPM", "PWNC"),
         PaymentListSummary.DEPOSITED_STATUSES);
+  }
+
+  @Test
+  public void awaitingExecutionIsPendingAndNeverCollected() throws Exception {
+    JSONObject s = PaymentListSummary.build(List.of(
+        group("eur", "EUR", "sepa", "RPAE", "40.00", 2),
+        group("eur", "EUR", "cash", "RPR", "10.00", 1)), EUR, CONVERTER);
+    // ETP-6247 (CP-54): a receipt registered with a remittance method sits in RPAE; it must not
+    // show as collected in any breakdown.
+    assertEquals(1, s.getJSONObject("total").getInt("count"));
+    assertEquals(0, new BigDecimal("10.00").compareTo(amt(s.getJSONObject("total"), "amount")));
+    assertEquals(2, s.getJSONObject("pending").getInt("count"));
+    assertEquals(0, new BigDecimal("40.00").compareTo(amt(s.getJSONObject("pending"), "amount")));
+    assertEquals(2, s.getInt("draftCount"));
+    assertEquals(1, s.getJSONArray("byMethod").length());
+    assertEquals("cash", s.getJSONArray("byMethod").getJSONObject(0).getString("id"));
+    assertEquals(0, new BigDecimal("10.00")
+        .compareTo(amt(s.getJSONArray("byCurrency").getJSONObject(0), "total")));
   }
 
   @Test
@@ -134,7 +153,7 @@ public class PaymentListSummaryTest {
     JSONObject s = PaymentListSummary.build(List.of(
         group("usd", "USD", "cash", "RPR", "900.00", 1),
         group("eur", "EUR", "cash", "RPR", "10.00", 2),
-        group("eur", "EUR", "wire", "RPAE", "5.00", 1),
+        group("eur", "EUR", "wire", "PPM", "5.00", 1),
         group("gbp", "GBP", "cash", "RPR", "20.00", 1)), EUR, CONVERTER);
     JSONArray rows = s.getJSONArray("byCurrency");
     assertEquals(3, rows.length());
