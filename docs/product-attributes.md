@@ -65,11 +65,11 @@ three places a record is processed, and names no entity:
 
 | Call site | Runs before | Windows it covers |
 |---|---|---|
-| `NeoProcessService.executeDbProcedure` | every DocAction-style procedure, on the DocAction value that will **actually** run (`DocActionResolution#docActionToRun`: the request's `docAction`, else the stored one, which is what the SPA's Confirm sends `fieldValues.documentAction` for) | the `DOCUMENT` windows completed by `C_Order_Post` / `M_InOut_Post`: sales-quotation, sales-order, return-from-customer, purchase-order, return-to-vendor, goods-shipment, return-material-receipt, goods-receipt, return-to-vendor-shipment |
-| `AbstractInvoiceHeaderHandler.completeInvoiceIfNeeded` | the invoice completion, which replaces `C_Invoice_Post` | sales-invoice, purchase-invoice |
+| `NeoProcessService.executeDbProcedure` | the DocAction procedure only — the request names a `docAction`, or the procedure is the one of the table's `DocAction` / `Processing` button column (any other procedure on a draft, e.g. `UpdateLines`, `Calculate_Freight`, `Generatetemplate`, is not checked although its stored DocAction is `CO`) — on the DocAction value that will **actually** run (`DocActionResolution#docActionToRun`: the request's `docAction`, else the stored one, which is what the SPA's Confirm sends `fieldValues.documentAction` for) | the `DOCUMENT` windows completed by `C_Order_Post` / `M_InOut_Post`: sales-quotation, sales-order, return-from-customer, purchase-order, return-to-vendor, goods-shipment, return-material-receipt, goods-receipt, return-to-vendor-shipment |
+| `AbstractInvoiceHeaderHandler.refuseIfRecordProcessGuarded` (sales and purchase invoice handlers, next to `InvoiceCompletionLineGuard`) | the invoice completion, which replaces `C_Invoice_Post`; checked before the pre-completion writes (total discount, rectification codes), which a pre-hook refusal would not roll back | sales-invoice, purchase-invoice |
 | `NeoButtonActionHelper.executeButtonActionCore` | every button process, classic or OBUIAPP | the `PROCESSED` windows, on the button their allowlist entry declares (`CustomFieldTargets#completionButton`): `Processing` for goods-movements, internal-consumption and physical-inventory, `EM_APRM_Process_Payment` (Process Payment) for payment-in and payment-out |
 
-The guard declines unless the flag is on, resolves the record's window structurally (the active mandatory
+The guard declines unless the flag is on (`NeoRecordProcessGuard#isActive`, read before the runner loads the record), resolves the record's window structurally (the active mandatory
 definitions on the tab's table, grouped by window; the record's membership by the window's header-tab where clause),
 answers only for `DOCUMENT` windows on DocAction `CO` and `PROCESSED` windows on their declared button, and only while
 the record is still editable by its lock rule (a void, a reactivation or a process of a closed record is never

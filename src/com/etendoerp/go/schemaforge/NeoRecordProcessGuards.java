@@ -18,7 +18,9 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -29,6 +31,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Column;
+import org.openbravo.model.ad.ui.Process;
 import org.openbravo.model.ad.ui.Tab;
 
 /**
@@ -37,8 +41,9 @@ import org.openbravo.model.ad.ui.Tab;
  * <p>Call sites, one per way a record is processed, so every channel (REST action, MCP {@code etendo_action}, each
  * document of {@code etendo_action_batch}) goes through one of them:</p>
  * <ul>
- *   <li>{@code NeoProcessService.executeDbProcedure}: every DocAction-style procedure, with the DocAction value that
- *       will actually run ({@link DocActionResolution#docActionToRun});</li>
+ *   <li>{@code NeoProcessService.executeDbProcedure}: every DocAction-style procedure (the request names a
+ *       docAction, or the procedure is the DocAction/Processing column's), with the DocAction value that will
+ *       actually run ({@link DocActionResolution#docActionToRun});</li>
  *   <li>{@code AbstractInvoiceHeaderHandler.completeInvoiceIfNeeded}: the invoice completion, which replaces the
  *       procedure;</li>
  *   <li>{@code NeoButtonActionHelper.executeButtonActionCore}: every button process, classic or OBUIAPP.</li>
@@ -51,32 +56,44 @@ public final class NeoRecordProcessGuards {
   private static final Logger log = LogManager.getLogger(NeoRecordProcessGuards.class);
   private static final String KEY_ERROR = "error";
   private static final String KEY_FIELD = "field";
+  /** Lower-cased database names of the button columns that run a record's DocAction-style procedure. */
+  private static final Set<String> DOC_ACTION_COLUMNS = Set.of("docaction", "processing");
 
   private NeoRecordProcessGuards() {
   }
 
   /**
-   * Before a DocAction-style procedure: resolves the value that will run, then asks every guard.
+   * Before a DB procedure ({@code NeoProcessService.executeDbProcedure}): asks every guard with the DocAction value
+   * that will run, but only when the procedure IS the record's DocAction one — the request names a {@code docAction},
+   * or {@code process} is the process of the {@code DocAction} / {@code Processing} button column of the tab's table.
+   * Any other procedure on a draft document (e.g. a lines update, a freight calculation) runs unchecked: its stored
+   * DocAction ({@code CO} on a draft) is not what it runs.
    *
    * @param tabId    the {@code inpTabId} of the process call, or {@code null}
    * @param recordId the record id
    * @param params   the process parameters
+   * @param process  the procedure about to run
    * @return the 422 refusal, or {@code null}; also {@code null} when the record has no DocAction
    */
-  static NeoResponse beforeDocAction(String tabId, String recordId, JSONObject params) {
+  static NeoResponse beforeDocAction(String tabId, String recordId, JSONObject params, Process process) {
     if (StringUtils.isBlank(tabId) || StringUtils.isBlank(recordId)) {
       return null;
     }
-    List<NeoRecordProcessGuard> guards = discover();
-    if (guards.isEmpty()) {
-      return null;
-    }
-    String docAction;
-    Tab tab;
     OBContext.setAdminMode(true);
     try {
-      docAction = DocActionResolution.docActionToRun(tabId, recordId, params);
-      tab = OBDal.getInstance().get(Tab.class, tabId);
+      Tab tab = OBDal.getInstance().get(Tab.class, tabId);
+      if (tab == null || (DocActionResolution.requestedDocAction(params) == null && !isDocActionProcess(tab, process))) {
+        return null;
+      }
+      List<NeoRecordProcessGuard> guards = active(discover());
+      if (guards.isEmpty()) {
+        return null;
+      }
+      String docAction = DocActionResolution.docActionToRun(tabId, recordId, params);
+      if (StringUtils.isBlank(docAction)) {
+        return null;
+      }
+      return first(guards, guard -> guard.beforeDocAction(tab, recordId, docAction));
     } catch (RuntimeException e) {
       // Not a DocAction record (or not one this call can read): there is no DocAction to guard.
       log.debug("No DocAction to guard for record {}: {}", recordId, e.getMessage());
@@ -84,10 +101,29 @@ public final class NeoRecordProcessGuards {
     } finally {
       OBContext.restorePreviousMode();
     }
-    if (tab == null || StringUtils.isBlank(docAction)) {
-      return null;
+  }
+
+  /**
+   * Whether {@code process} is the process of the tab table's {@code DocAction} or {@code Processing} button column:
+   * structure (the AD column binding), no entity named. Package-private seam for unit tests.
+   */
+  static boolean isDocActionProcess(Tab tab, Process process) {
+    if (process == null || tab.getTable() == null) {
+      return false;
     }
-    return first(guards, guard -> guard.beforeDocAction(tab, recordId, docAction));
+    for (Column column : tab.getTable().getADColumnList()) {
+      Process bound = column.getProcess();
+      if (bound != null && process.getId().equals(bound.getId())
+          && DOC_ACTION_COLUMNS.contains(StringUtils.lowerCase(column.getDBColumnName()))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The guards that can refuse anything right now ({@link NeoRecordProcessGuard#isActive}). */
+  static List<NeoRecordProcessGuard> active(List<NeoRecordProcessGuard> guards) {
+    return guards.stream().filter(NeoRecordProcessGuard::isActive).collect(Collectors.toList());
   }
 
   /**
@@ -102,7 +138,7 @@ public final class NeoRecordProcessGuards {
     if (tab == null || StringUtils.isBlank(recordId) || StringUtils.isBlank(docAction)) {
       return null;
     }
-    return first(discover(), guard -> guard.beforeDocAction(tab, recordId, docAction));
+    return first(active(discover()), guard -> guard.beforeDocAction(tab, recordId, docAction));
   }
 
   /**
@@ -117,7 +153,7 @@ public final class NeoRecordProcessGuards {
     if (tab == null || StringUtils.isBlank(recordId) || StringUtils.isBlank(buttonColumn)) {
       return null;
     }
-    return first(discover(), guard -> guard.beforeButton(tab, recordId, buttonColumn));
+    return first(active(discover()), guard -> guard.beforeButton(tab, recordId, buttonColumn));
   }
 
   /**

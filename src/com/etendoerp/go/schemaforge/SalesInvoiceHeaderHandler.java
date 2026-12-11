@@ -242,6 +242,10 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     if (unpricedLines != null) {
       return unpricedLines;
     }
+    NeoResponse guarded = refuseIfRecordProcessGuarded(context);
+    if (guarded != null) {
+      return guarded;
+    }
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
     AbstractOrderHeaderHandler.applyTotalDiscountBeforeComplete(context, totalDiscountService, true);

@@ -703,14 +703,24 @@ public abstract class AbstractInvoiceHeaderHandler {
     if (fiscalCodeBlock != null) {
       return fiscalCodeBlock;
     }
-    // ETP-6693: the generic record-process guards (custom fields: mandatory ones filled before completing). The
-    // completion replaces the DocAction procedure, so NeoProcessService's call site never sees it.
-    NeoResponse guarded = NeoRecordProcessGuards.beforeDocAction(processTab(context), context.getRecordId(),
-        DOC_ACTION_COMPLETE_GUARDED);
-    if (guarded != null) {
-      return guarded;
-    }
     return InvoiceCompletionService.completeInvoice(context.getRecordId(), context.getObContext());
+  }
+
+  /**
+   * ETP-6693: the generic record-process guards (custom fields: mandatory ones filled before completing) on an
+   * invoice completion request. The completion replaces the DocAction procedure, so NeoProcessService's call site
+   * never sees it. Call it next to {@code InvoiceCompletionLineGuard}, before the pre-completion writes (total
+   * discount, rectification codes): a pre-hook refusal does not roll them back.
+   *
+   * @param context the current NeoContext
+   * @return the 422 refusal, or {@code null} when this is not a completion or no guard refuses
+   */
+  protected static NeoResponse refuseIfRecordProcessGuarded(NeoContext context) {
+    if (!InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
+      return null;
+    }
+    return NeoRecordProcessGuards.beforeDocAction(processTab(context), context.getRecordId(),
+        DOC_ACTION_COMPLETE_GUARDED);
   }
 
   /** The tab the record is processed through: the entity's AD tab, else the request's. */

@@ -63,6 +63,11 @@ public class CustomFieldsCompletionGuard implements NeoRecordProcessGuard {
   private static final String NAME_SEPARATOR = ", ";
 
   @Override
+  public boolean isActive() {
+    return CustomFieldsFlag.isEnabled();
+  }
+
+  @Override
   public Refusal beforeDocAction(Tab tab, String recordId, String docAction) {
     if (!DOC_ACTION_COMPLETE.equals(docAction)) {
       return null;
@@ -93,7 +98,8 @@ public class CustomFieldsCompletionGuard implements NeoRecordProcessGuard {
     if (byWindow.isEmpty()) {
       return null;
     }
-    // A batch may have written values earlier in this transaction; the session flushes only on commit.
+    // A batch may have written values earlier in this transaction; the session flushes only on commit. A pending
+    // invalid write surfaces here as an exception, before the process runs, as it would at the procedure's flush.
     OBDal.getInstance().flush();
     for (Map.Entry<SFSpec, List<ETGOAttrDef>> window : byWindow.entrySet()) {
       SFSpec spec = window.getKey();

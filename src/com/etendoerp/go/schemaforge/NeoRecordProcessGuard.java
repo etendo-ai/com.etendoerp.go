@@ -43,6 +43,16 @@ public interface NeoRecordProcessGuard {
   }
 
   /**
+   * Whether the guard can refuse anything at all right now (e.g. its feature flag is on). Checked before the runner
+   * reads the record, so a guard that is off costs no query. Must be cheap.
+   *
+   * @return {@code false} to be skipped for this call
+   */
+  default boolean isActive() {
+    return true;
+  }
+
+  /**
    * Before a DocAction-style procedure runs on a record (or the invoice completion that replaces it).
    *
    * @param tab       the AD tab whose table holds the record
