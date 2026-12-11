@@ -52,6 +52,22 @@ class InvoiceInboxFailureDetailTest {
   }
 
   @Test
+  @DisplayName("a refusal with message keys stores them and they parse back; without keys the param is absent (ETP-6361)")
+  void refusalMessageKeysRoundTrip() {
+    InvoiceInboxFailureDetail.Detail keyed = InvoiceInboxFailureDetail.ofRefusal(
+        "The Period does not exist or it is not opened", List.of("PeriodNotAvailable"));
+    InvoiceInboxFailureDetail.Detail parsed = InvoiceInboxFailureDetail.parse(keyed.stored()).orElseThrow();
+
+    assertEquals("refused", parsed.code());
+    assertEquals(List.of("PeriodNotAvailable"), parsed.params().get("messageKeys"));
+    assertEquals("The Period does not exist or it is not opened", parsed.text());
+
+    InvoiceInboxFailureDetail.Detail plain = InvoiceInboxFailureDetail.ofRefusal("x", List.of());
+    assertFalse(plain.params().containsKey("messageKeys"));
+    assertFalse(InvoiceInboxFailureDetail.ofRefusal("x").params().containsKey("messageKeys"));
+  }
+
+  @Test
   @DisplayName("build and parse round trip keeps the code, the params and the English text")
   void roundTrip() {
     InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(
@@ -157,5 +173,18 @@ class InvoiceInboxFailureDetailTest {
     assertEquals("no_file", parsed.get().code());
     assertTrue(parsed.get().params().isEmpty());
     assertTrue(parsed.get().text().contains("no longer available"));
+  }
+
+  @Test
+  @DisplayName("payment_term_mismatch is an identifier whose English text comes from the message catalog")
+  void paymentTermMismatchHasItsEnglishDefault() {
+    InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(
+        InvoiceInboxFailureDetail.PAYMENT_TERM_MISMATCH);
+
+    assertEquals("The payment term does not generate the selected due date.", built.text());
+    assertEquals("payment_term_mismatch",
+        InvoiceInboxFailureDetail.parse(built.stored()).orElseThrow().code());
+    assertEquals("new payment term", InvoiceInboxFailureDetail.stepText(
+        java.util.Map.of("step", InvoiceInboxFailureDetail.STEP_PAYMENT_TERM)));
   }
 }

@@ -20,12 +20,14 @@ package com.etendoerp.go.schemaforge;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.advpaymentmngt.ProcessInvoiceUtil;
 import org.openbravo.base.exception.OBException;
@@ -208,9 +210,48 @@ final class InvoiceCompletionService {
     }
     String message = extractMessage(response);
     if (status == HttpServletResponse.SC_BAD_REQUEST) {
-      throw new OBException(message);
+      throw new CompletionRefusal(message, extractMessageKeys(response));
     }
     throw new IllegalStateException(message);
+  }
+
+  /**
+   * A business rejection of the completion: an {@link OBException} (so every existing caller keeps
+   * mapping it to a 400) that also carries the AD message keys the refusal named, e.g. {@code
+   * PeriodNotAvailable} for a document dated in a period that is not open. A caller that records the
+   * reason (the invoice inbox) stores the keys next to the translated text, so the client can
+   * translate by identity instead of by prose.
+   */
+  public static final class CompletionRefusal extends OBException {
+    private static final long serialVersionUID = 1L;
+    private final transient List<String> messageKeys;
+
+    CompletionRefusal(String message, List<String> messageKeys) {
+      super(message);
+      this.messageKeys = messageKeys;
+    }
+
+    /** The AD message keys of the refusal, in order; empty when it named none. */
+    public List<String> messageKeys() {
+      return messageKeys;
+    }
+  }
+
+  /**
+   * The AD message keys a completion response names: top level {@code messageKeys} (the shape of
+   * {@code NeoProcessService.translateClassicResult}) or the nested {@code error.messageKeys}.
+   */
+  private static List<String> extractMessageKeys(NeoResponse response) {
+    JSONObject body = response.getBody();
+    if (body == null) {
+      return List.of();
+    }
+    JSONArray keys = body.optJSONArray("messageKeys");
+    JSONObject error = body.optJSONObject("error");
+    if (keys == null && error != null) {
+      keys = error.optJSONArray("messageKeys");
+    }
+    return InvoiceInboxFailureDetail.messageKeysOf(keys);
   }
 
   /**

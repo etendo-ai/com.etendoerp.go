@@ -62,6 +62,7 @@ import org.openbravo.test.base.OBBaseTest;
  * paging consistency over the data the database holds instead.
  *
  * @covers com.etendoerp.go.schemaforge.SelectorQueryExecutor
+ * @covers com.etendoerp.go.schemaforge.SelectorValidationResolver
  */
 public class NeoSelectorServiceValuePagingIntegrationTest extends OBBaseTest {
 
@@ -74,6 +75,11 @@ public class NeoSelectorServiceValuePagingIntegrationTest extends OBBaseTest {
 
   /** C_Order.C_BPartner_ID: a rich selector over a table with a string name and a numeric credit limit. */
   private static final String ORDER_BPARTNER_COLUMN = "2762";
+
+  /** C_Order.M_PriceList_ID: validation rule "Price List isSOTrx" compares a Yes/No column with @isSOTrx@. */
+  private static final String ORDER_PRICELIST_COLUMN = "2204";
+  /** C_Invoice.M_PriceList_ID: the same rule. */
+  private static final String INVOICE_PRICELIST_COLUMN = "3789";
 
   private static final int SMALL_PAGE = 7;
 
@@ -268,5 +274,49 @@ public class NeoSelectorServiceValuePagingIntegrationTest extends OBBaseTest {
       ids.add(items.getJSONObject(i).getString("id"));
     }
     return ids;
+  }
+
+  /**
+   * The rule variable of a Yes/No comparison must reach Hibernate as a Boolean: bound as the String
+   * "Y" it made the selector answer 500 whenever it ran without a source entity, which is how
+   * /defaults and the MCP lookups call it.
+   */
+  private static Set<String> priceListIds(String columnId, String isSOTrx) throws Exception {
+    Column column = OBDal.getInstance().get(Column.class, columnId);
+    Assume.assumeNotNull(column);
+    java.util.Map<String, String> context = new HashMap<>();
+    context.put("isSOTrx", isSOTrx);
+    NeoResponse response = NeoSelectorService.querySelectorByColumn(column, column.getDBColumnName(),
+        null, 100, 0, context);
+    assertEquals(response.getBody().toString(), 200, response.getHttpStatus());
+    JSONArray items = response.getBody().getJSONArray("items");
+    Set<String> ids = new HashSet<>();
+    for (int i = 0; i < items.length(); i++) {
+      ids.add(items.getJSONObject(i).getString("id"));
+    }
+    return ids;
+  }
+
+  private static void assertOnlyPriceLists(Set<String> ids, boolean sales) {
+    assertFalse("the selector must offer at least one price list", ids.isEmpty());
+    for (String id : ids) {
+      org.openbravo.model.pricing.pricelist.PriceList priceList =
+          OBDal.getInstance().get(org.openbravo.model.pricing.pricelist.PriceList.class, id);
+      assertNotNull("price list " + id, priceList);
+      assertEquals("price list " + id + " must follow isSOTrx", sales, priceList.isSalesPriceList());
+    }
+  }
+
+  @Test
+  public void priceListSelectorWithoutSourceEntityOffersSalesListsForSalesTransactions()
+      throws Exception {
+    assertOnlyPriceLists(priceListIds(ORDER_PRICELIST_COLUMN, "Y"), true);
+    assertOnlyPriceLists(priceListIds(INVOICE_PRICELIST_COLUMN, "Y"), true);
+  }
+
+  @Test
+  public void priceListSelectorWithoutSourceEntityOffersPurchaseListsForPurchaseTransactions()
+      throws Exception {
+    assertOnlyPriceLists(priceListIds(ORDER_PRICELIST_COLUMN, "N"), false);
   }
 }

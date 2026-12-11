@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.structure.BaseOBObject;
 
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
@@ -116,6 +117,26 @@ public interface NeoHandler {
    */
   default List<String> readPredicates(NeoContext context) {
     return Collections.emptyList();
+  }
+
+  /**
+   * Takes over the ordering and paging of a REST list {@code GET} that core's query builder cannot
+   * express (ETP-5977 POC).
+   *
+   * <p>Core sorts only by an entity property or {@code fn(property)}; it cannot order by a value in a
+   * child table. A customization that supports such an ordering reads the page itself and returns the
+   * ids in order (with an exact total when the request asked for one); {@code NeoCrudHandler} then
+   * loads those rows through core, keeping the field filtering and identifiers of the normal list, and
+   * returns them in that order. The customization must apply the same tenant filters and
+   * {@link #readPredicates} as the default list, and must validate every request value it uses: it
+   * runs only for requests that name it (return {@code null} for any other).</p>
+   *
+   * @param context the list read context
+   * @return the page, or {@code null} to let the default list path run
+   * @throws IllegalArgumentException when a request value it owns is invalid (answered as HTTP 400)
+   */
+  default NeoListPage listPage(NeoContext context) {
+    return null;
   }
 
   /**
@@ -314,6 +335,28 @@ public interface NeoHandler {
    */
   default Set<String> protectedCreateCalloutFields(NeoContext context) {
     return Collections.emptySet();
+  }
+
+  /**
+   * Last word on the body of a REST or batch write, after the field filter, the callouts and the
+   * commercial amounts ({@code NeoCommercialLinePolicy.injectCommercialAmounts}) have run and right
+   * before it is saved (ETP-6481).
+   *
+   * <p><b>Why it exists.</b> The field filter drops on update every read-only field, and on create
+   * every field the spec does not include, so a value this customization's {@link #handle} derived
+   * for such a field never reaches the save. Here the customization can derive it again from the
+   * final body, which already went through the field filter and the server's derivations (on
+   * create the filter keeps the spec's read-only fields, so a value in it may be the caller's).
+   * The MCP write verbs do not filter the body this way and do not call it.
+   *
+   * <p>Called by {@code NeoCrudHandler} on the default create ({@code executePostCreate}, REST and
+   * {@code /batch}) and update ({@code executeUpdate}) steps. The keys are DAL property names. The
+   * default does nothing. Must never throw.
+   *
+   * @param context the write context
+   * @param body    the body about to be saved; mutated in place
+   */
+  default void completeFilteredWrite(NeoContext context, JSONObject body) {
   }
 
   /**

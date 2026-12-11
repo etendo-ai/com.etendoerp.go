@@ -71,7 +71,8 @@ final class InvoiceInboxConfirmVerify {
     int scale = invoice.getCurrency() != null && invoice.getCurrency().getStandardPrecision() != null
         ? invoice.getCurrency().getStandardPrecision().intValue()
         : InvoiceInboxTotals.AMOUNT_SCALE;
-    InvoiceInboxTotals.Totals model = InvoiceInboxTotals.totals(lines, scale);
+    InvoiceInboxTotals.Totals model = InvoiceInboxTotals.totals(lines, scale,
+        InvoiceInboxTotals.headerDiscount(header));
     if (model == null) {
       return;
     }

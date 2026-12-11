@@ -54,7 +54,7 @@ final class InboxVendorMatcher {
   static final int MIN_TAX_ID_LENGTH = 5;
   private static final int TAX_ID_LIMIT = 10;
   private static final int NAME_SEARCH_LIMIT = 100;
-  private static final int CANDIDATE_LIMIT = 10;
+  private static final int CANDIDATE_LIMIT = InboxDocument.VENDOR_CANDIDATE_LIMIT;
   private static final String BY_TAX_ID = "taxId";
   private static final String BY_NAME = "name";
   /** Candidate flag: the one the panel tags as the most probable (ETP-6051). */

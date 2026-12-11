@@ -69,6 +69,8 @@ import org.openbravo.model.financialmgmt.payment.FIN_BankStatement;
 import org.openbravo.model.financialmgmt.payment.FIN_BankStatementLine;
 import org.openbravo.model.financialmgmt.payment.FIN_FinaccTransaction;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
+import org.openbravo.model.financialmgmt.payment.FIN_PaymentMethod;
+import org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule;
 import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
 
 /**
@@ -96,6 +98,8 @@ import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
  * @covers com.etendoerp.go.schemaforge.ReconciliationHandlerSupport
  * @covers com.etendoerp.go.schemaforge.ReconciliationFlowSupport
  * @covers com.etendoerp.go.schemaforge.StatementLineFilter
+ * @covers com.etendoerp.go.schemaforge.ReconciliationPaymentService
+ * @covers com.etendoerp.go.schemaforge.NeoErrorClassifier
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -839,5 +843,56 @@ class ReconciliationRefusedWriteTest {
 
     assertEquals(200, response.getHttpStatus());
     assertFalse(dataOf(response).has(KEY_REMAINDER));
+  }
+
+  // ── ETP-6247 (CP-54): a remittance payment method is refused by "pay invoice" ──
+
+  /**
+   * "Pay invoice" in the reconciliation modal must not create a payment with a remittance method:
+   * it would never be settled. The refusal leaves {@code registerReconciliationPayment} as a
+   * {@link NeoRefusalException}, which every caller that only knows {@code OBException} answers as
+   * a 422 business rule carrying the message key (what {@link NeoErrorClassifier} reports).
+   */
+  private void assertRemittanceMethodRefused(boolean chosen) throws Exception {
+    FIN_PaymentMethod sepa = mock(FIN_PaymentMethod.class);
+    when(sepa.getId()).thenReturn("pm-sepa");
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of("pm-sepa"));
+    FIN_PaymentSchedule schedule = mock(FIN_PaymentSchedule.class);
+    when(schedule.getId()).thenReturn("sched-1");
+    try (MockedStatic<PaymentRegistrationService> payments =
+        Mockito.mockStatic(PaymentRegistrationService.class, Mockito.CALLS_REAL_METHODS)) {
+      payments.when(() -> PaymentRegistrationService.findPendingPSDs("sched-1"))
+          .thenReturn(List.of(mock(org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail.class)));
+      payments.when(() -> PaymentRegistrationService.isMethodAllowed(any(), any(), anyString()))
+          .thenReturn(true);
+      payments.when(() -> PaymentRegistrationService.resolvePaymentMethod(any(), any(),
+          anyBoolean())).thenReturn(sepa);
+
+      NeoRefusalException refusal = org.junit.jupiter.api.Assertions.assertThrows(
+          NeoRefusalException.class, () -> ReconciliationPaymentService
+              .registerReconciliationPayment(new ReconciliationPaymentService
+                  .ReconciliationPaymentRequest(mock(org.openbravo.model.common.invoice.Invoice.class),
+                      schedule, new BigDecimal(HUNDRED), new BigDecimal(HUNDRED), BigDecimal.ONE,
+                      new java.util.Date(), account, true, chosen ? sepa : null, false)));
+
+      assertEquals(422, refusal.getResponse().getHttpStatus());
+      assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+          refusal.getResponse().getBody().getJSONObject(KEY_ERROR).getJSONArray("messageKeys")
+              .getString(0));
+      NeoErrorClassifier.Classification classified = NeoErrorClassifier.classify(refusal, "POST");
+      assertEquals(422, classified.status());
+      assertEquals(List.of(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD),
+          classified.messageKeys());
+    }
+  }
+
+  @Test
+  void testPayInvoiceWithAChosenRemittanceMethodIsRefusedAs422() throws Exception {
+    assertRemittanceMethodRefused(true);
+  }
+
+  @Test
+  void testPayInvoiceWhoseOnlyAvailableMethodIsARemittanceOneIsRefusedAs422() throws Exception {
+    assertRemittanceMethodRefused(false);
   }
 }

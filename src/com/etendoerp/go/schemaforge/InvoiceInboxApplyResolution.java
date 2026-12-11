@@ -87,6 +87,13 @@ final class InvoiceInboxApplyResolution {
   private InvoiceInboxApplyResolution() {
   }
 
+  /**
+   * Marker of a vendor the person asked to create (op {@code newVendor} that changed something):
+   * a reprocess keeps it, whereas a {@code new} state only the matcher produced is the new reading's
+   * to decide (the vendor may exist in the catalog by then).
+   */
+  static final String USER_CREATED = "userCreated";
+
   private static JSONObject vendorOf(InvoiceInboxApply.Edit edit) {
     return edit.header().optJSONObject(K_VENDOR);
   }
@@ -111,6 +118,7 @@ final class InvoiceInboxApplyResolution {
         .put(K_NAME, found.get().name()).put(K_ADDRESS_STATE, address.state().name())
         .put(K_LOCATION_ID, present ? address.locationId() : JSONObject.NULL);
     vendor.remove("details");
+    vendor.remove(USER_CREATED);
     edit.vendorChanged = true;
     edit.changed(InvoiceInboxAdjustedPolicy.selection(false));
   }
@@ -143,7 +151,7 @@ final class InvoiceInboxApplyResolution {
     vendor.remove(K_MATCHED_BY);
     vendor.remove("details");
     vendor.put(K_STATE, S_NEW).put(K_EXTRACTED, merged).put(K_ADDRESS_STATE, A_UNKNOWN)
-        .put(K_LOCATION_ID, JSONObject.NULL);
+        .put(K_LOCATION_ID, JSONObject.NULL).put(USER_CREATED, true);
     if (vendor.optJSONArray(K_CANDIDATES) == null) {
       vendor.put(K_CANDIDATES, new JSONArray());
     }
@@ -252,7 +260,7 @@ final class InvoiceInboxApplyResolution {
     boolean choiceDiffers = storedValueChanged(base, draft, K_CATEGORY_ID)
         || storedValueChanged(base, draft, K_UOM_ID);
     line.put(K_PRODUCT, new JSONObject().put(K_STATE, S_NEW).put(K_ID, JSONObject.NULL)
-        .put(K_CANDIDATES, candidatesOf(product)).put(K_NEW, draft));
+        .put(K_CANDIDATES, candidatesOf(product)).put(K_NEW, draft).put(USER_CREATED, true));
     edit.changed(InvoiceInboxAdjustedPolicy.newProduct(true, wasLinked, !name.equals(currentName),
         choiceDiffers));
   }

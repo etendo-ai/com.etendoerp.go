@@ -6,7 +6,7 @@
 # Tests comunes a ventas y compras (src-test/cells/compartidos/ventas-compras.txt)
 @incluye ventas-compras
 
-# --- con mocks (59)
+# --- con mocks (69)
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerTest
@@ -29,7 +29,9 @@ com.etendoerp.go.schemaforge.InvoiceInboxDiscardTest
 com.etendoerp.go.schemaforge.InvoiceInboxEditGateTest
 com.etendoerp.go.schemaforge.InvoiceInboxFailureDetailTest
 com.etendoerp.go.schemaforge.InvoiceInboxFlagTest
+com.etendoerp.go.schemaforge.InvoiceInboxHeaderHandlerAfterHandleTest
 com.etendoerp.go.schemaforge.InvoiceInboxHeaderHandlerTest
+com.etendoerp.go.schemaforge.InvoiceInboxHeaderTermDefaultTest
 com.etendoerp.go.schemaforge.InvoiceInboxIntakeTest
 com.etendoerp.go.schemaforge.InvoiceInboxLinePricingTest
 com.etendoerp.go.schemaforge.InvoiceInboxLiveChecksTest
@@ -42,11 +44,20 @@ com.etendoerp.go.schemaforge.InvoiceInboxSummaryTest
 com.etendoerp.go.schemaforge.InvoiceInboxTelemetryTest
 com.etendoerp.go.schemaforge.InvoiceInboxUploadEndpointTest
 com.etendoerp.go.schemaforge.InvoiceInboxValidatorTest
+com.etendoerp.go.schemaforge.InvoiceInboxVendorStateTest
+com.etendoerp.go.schemaforge.InvoiceInboxVendorSearchTest
+com.etendoerp.go.schemaforge.InvoiceInboxCleanEntityTest
+com.etendoerp.go.schemaforge.InvoiceInboxDuplicatesRefreshTest
+com.etendoerp.go.schemaforge.InvoiceInboxListOrderTest
+com.etendoerp.go.schemaforge.InvoiceInboxReprocessMergeTest
+com.etendoerp.go.schemaforge.InvoiceInboxReprocessTest
+com.etendoerp.go.schemaforge.selector.policy.VendorSelectorDetailsPolicyTest
 com.etendoerp.go.schemaforge.NeoOcrConfigEndpointTest
 com.etendoerp.go.schemaforge.PaymentDetailsHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceHeaderHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandlerTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTest
+com.etendoerp.go.schemaforge.PurchaseInvoicePaymentTermSelectorTest
 com.etendoerp.go.schemaforge.PurchaseOrderHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentHeaderHandlerTest
 com.etendoerp.go.schemaforge.ReturnToVendorShipmentLineHandlerTest

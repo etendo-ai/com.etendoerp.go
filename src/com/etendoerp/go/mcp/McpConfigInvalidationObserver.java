@@ -129,5 +129,17 @@ public class McpConfigInvalidationObserver extends EntityPersistenceEventObserve
       return;
     }
     McpConfigCache.invalidateConfig((String) target.getId());
+    // ETP-4558: an entity's declared field constraints are cached as one entry per entity, built
+    // from its fields' rows — saving the entity or any of its fields drops it.
+    McpConfigCache.invalidateConfig(McpFieldValidationRules.cacheKey(entityIdOf(target)));
+  }
+
+  /** The SchemaForge entity a saved entity or field row belongs to; {@code null} otherwise. */
+  private static String entityIdOf(BaseOBObject target) {
+    if (target instanceof SFField) {
+      SFEntity entity = ((SFField) target).getETGOSFEntity();
+      return entity == null ? null : entity.getId();
+    }
+    return target instanceof SFEntity ? (String) target.getId() : null;
   }
 }

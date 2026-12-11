@@ -40,8 +40,15 @@ import org.openbravo.modulescript.ModuleScript;
  * ("Access as Support", "Close Support Session"), and seeds their es_ES labels and messages.
  * Grants and labels are INSERTs/UPDATEs, so they travel in the data delta as well.</p>
  *
- * <p>Other System roles (System Administrator) may still get the window through core's access
- * propagation; that is accepted. The processes require explicit access, granted here to the
+ * <p><b>"Support · Agent Conversations"</b> (unified Copilot + ValerIA monitoring, 11-26): the
+ * Copilot and ValerIA conversations of EVERY client, read-only. Only the support role may open it:
+ * this script grants it read-only to that role and, on every run, removes the window from any other
+ * role, System Administrator included (core's access propagation may add it back between runs, so
+ * the removal is repeated here). Its two views are "System only" data, so no client role can read
+ * them even with window access.</p>
+ *
+ * <p>Other System roles (System Administrator) may still get "Support · Companies" through core's
+ * access propagation; that is accepted. The processes require explicit access, granted here to the
  * support role only, so no other role can run them.</p>
  *
  * <p><b>es_ES labels.</b> The module's base language is en_US and it ships no translation module,
@@ -121,6 +128,12 @@ public class EnsureSupportAccessSeedScript extends ModuleScript {
   /** {@code OBUIAPP_Process_ID} of "Close Support Session". */
   static final String REVOKE_PROCESS_ID = "1081A92E729541DEBDB6BE46157A93CA";
   private static final String SUPPORT_WINDOW_ACCESS_ID = "3111177B7717427CAE3B09C3C6EB3987";
+  /** {@code AD_Window_ID} of "Support · Agent Conversations" (keep in sync with the sourcedata). */
+  static final String AGENT_CONVERSATIONS_WINDOW_ID = "937E5FE3506145ECBC2B64DF64CDD4F1";
+  private static final String AGENT_CONVERSATIONS_ACCESS_ID = "C6B1A0F2D3E44A5B8C9D0E1F2A3B4C5D";
+  private static final String AGENT_CONVERSATIONS_TAB_ID = "B4D2C79AA03E4786A964E3E88BEF5A16";
+  private static final String AGENT_MESSAGES_TAB_ID = "1D499C15041D4C95AAE99CCFCEEA03F9";
+  private static final String AGENT_CONVERSATIONS_MENU_ID = "B63F1E91FB2F4C10B000D2E3D63A5523";
   private static final String ISSUE_PROCESS_ACCESS_ID = "E3739808C04747F8BEAE0F4E1F71734D";
   private static final String REVOKE_PROCESS_ACCESS_ID = "81ED2D7D6DA846D3B1F2E2E114093DD7";
 
@@ -133,6 +146,24 @@ public class EnsureSupportAccessSeedScript extends ModuleScript {
       + "SELECT ?, w.ad_window_id, r.ad_role_id, ?, ?, 'Y', now(), ?, now(), ?, 'Y' "
       + "FROM ad_window w, ad_role r WHERE w.ad_window_id = ? AND r.ad_role_id = ? "
       + "ON CONFLICT DO NOTHING";
+
+  /** Read-only grant ({@code isreadwrite = 'N'}): the monitoring window never edits anything. */
+  private static final String INSERT_READ_ONLY_WINDOW_ACCESS_SQL = "INSERT INTO ad_window_access "
+      + "(ad_window_access_id, ad_window_id, ad_role_id, ad_client_id, ad_org_id, isactive, "
+      + "created, createdby, updated, updatedby, isreadwrite) "
+      + "SELECT ?, w.ad_window_id, r.ad_role_id, ?, ?, 'Y', now(), ?, now(), ?, 'N' "
+      + "FROM ad_window w, ad_role r WHERE w.ad_window_id = ? AND r.ad_role_id = ? "
+      + "AND NOT EXISTS (SELECT 1 FROM ad_window_access a "
+      + "WHERE a.ad_window_id = w.ad_window_id AND a.ad_role_id = r.ad_role_id) "
+      + "ON CONFLICT DO NOTHING";
+
+  /** Keeps the support role's grant read-only even if someone edited it. */
+  private static final String FORCE_READ_ONLY_SQL = "UPDATE ad_window_access SET isreadwrite = 'N' "
+      + "WHERE ad_window_id = ? AND ad_role_id = ? AND isreadwrite <> 'N'";
+
+  /** Every other role loses the monitoring window: it shows the conversations of all clients. */
+  private static final String REVOKE_OTHER_ROLES_SQL = "DELETE FROM ad_window_access "
+      + "WHERE ad_window_id = ? AND ad_role_id <> ?";
 
   private static final String INSERT_PROCESS_ACCESS_SQL = "INSERT INTO obuiapp_process_access "
       + "(obuiapp_process_access_id, obuiapp_process_id, ad_role_id, ad_client_id, ad_org_id, "
@@ -197,8 +228,33 @@ public class EnsureSupportAccessSeedScript extends ModuleScript {
   private static final String CLOSE_OR_WAIT_ES = "Cierra esa sesión de soporte o espera a que "
       + "termine.";
 
+  private static final String AGENT_CONVERSATIONS_ES = "Soporte · Conversaciones del agente";
+
   /** The es_ES labels and messages of the support window and processes. */
   static final Translation[] SPANISH_TEXTS = {
+      // "Support · Agent Conversations" (11-26)
+      new Translation(TrlTable.WINDOW, AGENT_CONVERSATIONS_WINDOW_ID, AGENT_CONVERSATIONS_ES),
+      new Translation(TrlTable.MENU, AGENT_CONVERSATIONS_MENU_ID, AGENT_CONVERSATIONS_ES),
+      new Translation(TrlTable.TAB, AGENT_CONVERSATIONS_TAB_ID, "Conversaciones"),
+      new Translation(TrlTable.TAB, AGENT_MESSAGES_TAB_ID, "Mensajes"),
+      new Translation(TrlTable.FIELD, "50E8CE2E3A4A459DAD410E2479E8A556", "Última actividad"),
+      new Translation(TrlTable.FIELD, "1E4F708640514CA4AB8ADDD017545797", "Empresa"),
+      new Translation(TrlTable.FIELD, "0148CB0DF403400CA10097CA2CA6B4A1", "Usuario"),
+      new Translation(TrlTable.FIELD, "BDC6FF5E1A9D43DBBE1FE005A77BBCDB", "Conversación"),
+      new Translation(TrlTable.FIELD, "7D42E949179F46A287022006DF574731", "Escalada a una persona"),
+      new Translation(TrlTable.FIELD, "03A67787714C44F4B83542275EAEBFE4", "Ticket EGS"),
+      new Translation(TrlTable.FIELD, "35F18D037F9949BB8BDD3A5CD5F8D449", "La lleva una persona"),
+      new Translation(TrlTable.FIELD, "98100CE8C0E04DF99B17B6E5D65FEAB4", "Valoración"),
+      new Translation(TrlTable.FIELD, "778813DC95FB49E39DB180A0AA03F25D",
+          "Comentario de la valoración"),
+      new Translation(TrlTable.FIELD, "009009EC4CA246C6B668E104DA940744", "Mensajes"),
+      new Translation(TrlTable.FIELD, "23EF1C4FBF9A48FBA553383C7B31C8F8", "Estado del caso"),
+      new Translation(TrlTable.FIELD, "F7931335D1B34005BDA16266D51759D4", "Origen"),
+      new Translation(TrlTable.FIELD, "7FD7888BEFA74C83BFEBA057515A4348", "Email del usuario"),
+      new Translation(TrlTable.FIELD, "03EC0DC7A4F64A8896A208AF058F7230", "Fecha"),
+      new Translation(TrlTable.FIELD, "FB0AAFA5C91D4204BDACE5EC95452D76", "Quién"),
+      new Translation(TrlTable.FIELD, "D4563E731D0D4EB298A492630A494E93", "Nombre"),
+      new Translation(TrlTable.FIELD, "06FDBDF2F4794CEFB01C31CA3AAF4BD1", "Mensaje"),
       new Translation(TrlTable.WINDOW, SUPPORT_WINDOW_ID, SUPPORT_COMPANIES_ES),
       new Translation(TrlTable.TAB, "D72AC83A291D4D2099B9B9AAC1041622", "Empresas"),
       new Translation(TrlTable.MENU, "BF8BAAA512404025AB903FEE18CF1C5D", SUPPORT_COMPANIES_ES),
@@ -304,6 +360,31 @@ public class EnsureSupportAccessSeedScript extends ModuleScript {
     }
     grantProcess(cp, ISSUE_PROCESS_ACCESS_ID, ISSUE_PROCESS_ID);
     grantProcess(cp, REVOKE_PROCESS_ACCESS_ID, REVOKE_PROCESS_ID);
+    restrictAgentConversationsToSupport(cp);
+  }
+
+  /** "Support · Agent Conversations": read-only for the support role, for nobody else. */
+  private void restrictAgentConversationsToSupport(ConnectionProvider cp) throws Exception {
+    try (PreparedStatement ps = cp.getPreparedStatement(INSERT_READ_ONLY_WINDOW_ACCESS_SQL)) {
+      ps.setString(1, AGENT_CONVERSATIONS_ACCESS_ID);
+      ps.setString(2, SYSTEM_CLIENT_ID);
+      ps.setString(3, STAR_ORG_ID);
+      ps.setString(4, SYSTEM_USER_ID);
+      ps.setString(5, SYSTEM_USER_ID);
+      ps.setString(6, AGENT_CONVERSATIONS_WINDOW_ID);
+      ps.setString(7, SUPPORT_ROLE_ID);
+      ps.executeUpdate();
+    }
+    try (PreparedStatement ps = cp.getPreparedStatement(FORCE_READ_ONLY_SQL)) {
+      ps.setString(1, AGENT_CONVERSATIONS_WINDOW_ID);
+      ps.setString(2, SUPPORT_ROLE_ID);
+      ps.executeUpdate();
+    }
+    try (PreparedStatement ps = cp.getPreparedStatement(REVOKE_OTHER_ROLES_SQL)) {
+      ps.setString(1, AGENT_CONVERSATIONS_WINDOW_ID);
+      ps.setString(2, SUPPORT_ROLE_ID);
+      ps.executeUpdate();
+    }
   }
 
   private void grantProcess(ConnectionProvider cp, String accessId, String processId)

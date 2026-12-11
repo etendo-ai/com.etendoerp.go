@@ -19,23 +19,31 @@ package com.etendoerp.go.support;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -653,6 +661,56 @@ class SupportIntegrationClientTest {
     }
 
     @Test
+    @DisplayName("sendToAdk answers null when /run times out, and the request carries the configured timeout")
+    void sendToAdkTimeoutAnswersNullWithTheConfiguredLimit() throws Exception {
+      when(client.send(any(HttpRequest.class), any())).thenThrow(new HttpTimeoutException("timed out"));
+
+      assertNull(SupportIntegrationClient.sendToAdk(client, ADK, "user1", "session1", "hello", null,
+          null));
+
+      assertEquals(Optional.of(Duration.ofSeconds(SupportIntegrationClient.ADK_RUN_TIMEOUT_SECONDS)),
+          sentRequest().timeout());
+    }
+
+    @Test
+    @DisplayName("sendToAdk recreates the session on a 404 and retries /run once")
+    void sendToAdkRetriesOnceAfterA404() throws Exception {
+      HttpResponse<String> notFound = mockResponse(404, "missing");
+      HttpResponse<String> ok = mockResponse(200, "[{\"content\":{\"role\":\"model\",\"parts\":"
+          + "[{\"text\":\"Hola\"}]}}]");
+      doReturn(notFound).doReturn(ok).when(client).send(any(HttpRequest.class), any());
+      AtomicInteger recreated = new AtomicInteger();
+
+      String reply = SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, ADK), "user1", "session1", "hello", null,
+          null, recreated::incrementAndGet);
+
+      assertEquals("Hola", reply);
+      assertEquals(1, recreated.get());
+      verify(client, times(2)).send(any(HttpRequest.class), any());
+    }
+
+    @SuppressWarnings("unchecked")
+    private HttpResponse<String> mockResponse(int status, String body) {
+      HttpResponse<String> response = mock(HttpResponse.class);
+      when(response.statusCode()).thenReturn(status);
+      when(response.body()).thenReturn(body);
+      return response;
+    }
+
+    @Test
+    @DisplayName("parseRunTimeoutSeconds accepts a positive number and falls back to 120 otherwise")
+    void parseRunTimeoutSecondsFallsBackTo120() {
+      assertEquals(30L, SupportIntegrationClient.parseRunTimeoutSeconds("30"));
+      assertEquals(45L, SupportIntegrationClient.parseRunTimeoutSeconds(" 45 "));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds("abc"));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds("0"));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds("-5"));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds(""));
+      assertEquals(120L, SupportIntegrationClient.parseRunTimeoutSeconds(null));
+    }
+
+    @Test
     @DisplayName("sendToAdk sends the attachments as parts after the text and the stateDelta as given; "
         + "an interrupted call answers null and keeps the thread's interrupt flag")
     void sendToAdkSendsAttachmentsAndStateDelta() throws Exception {
@@ -719,6 +777,56 @@ class SupportIntegrationClientTest {
   @DisplayName("Jira calls do not throw")
   class HttpBackedMethods {
 
+    @SuppressWarnings("unchecked")
+    private HttpResponse<String> response(int status, String body) {
+      HttpResponse<String> r = mock(HttpResponse.class);
+      when(r.statusCode()).thenReturn(status);
+      when(r.body()).thenReturn(body);
+      return r;
+    }
+
+    @Test
+    @DisplayName("sendToAdk: 404 then 200 recreates the session once and returns the reply")
+    void sendToAdkRecreatesSessionOn404() throws Exception {
+      String ok = "[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hola\"}]}}]";
+      AtomicInteger recreated = new AtomicInteger();
+      HttpClient client = mock(HttpClient.class);
+      doReturn(response(404, "Session not found"), response(200, ok))
+          .when(client).send(any(HttpRequest.class), any());
+      String reply = SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, "http://adk.test"), "u", "s", "hi", null,
+          null, recreated::incrementAndGet);
+      assertEquals(1, recreated.get());
+      assertNotNull(reply);
+      assertTrue(reply.contains("hola"));
+      verify(client, org.mockito.Mockito.times(2)).send(any(HttpRequest.class), any());
+    }
+
+    @Test
+    @DisplayName("sendToAdk: 500 does not recreate the session and returns null")
+    void sendToAdkNoRecreateOn500() throws Exception {
+      AtomicInteger recreated = new AtomicInteger();
+      HttpClient client = mock(HttpClient.class);
+      doReturn(response(500, "boom")).when(client).send(any(HttpRequest.class), any());
+      assertNull(SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, "http://adk.test"), "u", "s", "hi", null,
+          null, recreated::incrementAndGet));
+      assertEquals(0, recreated.get());
+    }
+
+    @Test
+    @DisplayName("sendToAdk: a second 404 after recreating gives up (retry only once) and returns null")
+    void sendToAdkRetriesOnlyOnce() throws Exception {
+      AtomicInteger recreated = new AtomicInteger();
+      HttpClient client = mock(HttpClient.class);
+      doReturn(response(404, "nf")).when(client).send(any(HttpRequest.class), any());
+      assertNull(SupportIntegrationClient.sendToAdk(
+          new SupportIntegrationClient.AdkEndpoint(client, "http://adk.test"), "u", "s", "hi", null,
+          null, recreated::incrementAndGet));
+      assertEquals(1, recreated.get());
+      verify(client, org.mockito.Mockito.times(2)).send(any(HttpRequest.class), any());
+    }
+
     @Test
     @DisplayName("postJiraComment is a no-op when jiraKey is null or empty")
     void postJiraCommentNoopOnMissingKey() {
@@ -768,5 +876,18 @@ class SupportIntegrationClientTest {
     void postJiraCsatLabelNoopWhenNoToken() {
       assertDoesNotThrow(() -> SupportIntegrationClient.postJiraCsatLabel("SUP-1", 5));
     }
+  }
+
+  @Test
+  @DisplayName("Epic ETP-3504 (11-26): ValerIA's per-account flags travel in the session state")
+  void sessionStateCarriesValeriaFlags() throws Exception {
+    JSONObject flags = new JSONObject().put("support-direct-escalation", true)
+        .put("support-ticket-on-escalation-only", false);
+    JSONObject state = SupportIntegrationClient.buildSessionState("es", "a@b.c", "C1", "production", flags);
+    assertEquals("es", state.getString("locale"));
+    assertEquals(true, state.getJSONObject("flags").getBoolean("support-direct-escalation"));
+    assertEquals(false, state.getJSONObject("flags").getBoolean("support-ticket-on-escalation-only"));
+    // No flags (or none evaluated) → no key: ValerIA reads that as "everything off".
+    assertEquals(false, SupportIntegrationClient.buildSessionState("es", null, null, null, null).has("flags"));
   }
 }

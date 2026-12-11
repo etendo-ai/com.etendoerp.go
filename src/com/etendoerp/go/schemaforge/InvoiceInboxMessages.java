@@ -22,12 +22,16 @@ import java.util.Map;
 import org.apache.commons.lang3.StringUtils;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
+
 /**
  * ETP-6047 — the texts the invoice inbox upload (and, ETP-6049, the discard action) answer with. Each one is an {@code AD_MESSAGE}
  * (key below) translated through {@link OBMessageUtils#messageBD(String)}, with the English text
  * of the AD row as the fallback so an answer is never a bare key when the row is not installed yet.
  * The ETP-6049 discard keys and the ETP-6050 review, apply and mark-reviewed keys have no AD row on purpose: they resolve to
  * the English default here and the SPA translates by {@code error.code}.
+ * The Spanish text of the keys listed in {@code messages/neo_hints_es.properties} (ETP-6360) wins over the
+ * {@code AD_MESSAGE} text when the request language is Spanish.
  * {@code @name@} placeholders are replaced from the given values.
  */
 final class InvoiceInboxMessages {
@@ -77,6 +81,16 @@ final class InvoiceInboxMessages {
   static final String CONFIRM_NO_CATEGORY = "ETGO_InvoiceInboxConfirmNoVendorCategory";
   static final String CONFIRM_COMPLETION_ERROR = "ETGO_InvoiceInboxConfirmCompletionError";
   static final String CONFIRM_SEARCH_KEY_EXISTS = "ETGO_InvoiceInboxConfirmSearchKeyExists";
+  static final String CONFIRM_PAYMENT_TERM_MISMATCH = "ETGO_InvoiceInboxConfirmPaymentTermMismatch";
+  static final String DUE_DATE_UNREACHABLE = "ETGO_InvoiceInboxDueDateUnreachable";
+  static final String PAYMENT_TERM_INSTALLMENTS = "ETGO_InvoiceInboxPaymentTermInstallments";
+  static final String PAYMENT_TERM_OUT_OF_ORG = "ETGO_InvoiceInboxPaymentTermOutOfOrg";
+  static final String PAYMENT_NOTE_MIXED = "ETGO_InvoiceInboxPaymentNoteMixed";
+  static final String PAYMENT_NOTE_EARLIEST = "ETGO_InvoiceInboxPaymentNoteEarliest";
+  static final String PAYMENT_NOTE_APPLIED = "ETGO_InvoiceInboxPaymentNoteApplied";
+  static final String INVALID_DISCOUNT = "ETGO_InvoiceInboxInvalidDiscount";
+  static final String REPROCESS_INVALID_REQUEST = "ETGO_InvoiceInboxReprocessInvalidRequest";
+  static final String REPROCESS_TOO_MANY = "ETGO_InvoiceInboxReprocessTooMany";
 
   private static final Map<String, String> DEFAULTS = Map.ofEntries(
       Map.entry(DISABLED, "The invoice inbox is not enabled for this user."),
@@ -145,7 +159,25 @@ final class InvoiceInboxMessages {
           + "contact categories and confirm again."),
       Map.entry(CONFIRM_COMPLETION_ERROR, "The invoice could not be completed because of a "
           + "technical error. Nothing was created; try again and, if it persists, contact support."),
-      Map.entry(CONFIRM_SEARCH_KEY_EXISTS, "the search key already exists"));
+      Map.entry(CONFIRM_SEARCH_KEY_EXISTS, "the search key already exists"),
+      Map.entry(CONFIRM_PAYMENT_TERM_MISMATCH,
+          "The payment term does not generate the selected due date."),
+      Map.entry(DUE_DATE_UNREACHABLE, "The vendor has fixed payment days, so the due date "
+          + "@requested@ cannot be reached: the invoice would fall due on @applied@."),
+      Map.entry(PAYMENT_TERM_INSTALLMENTS, "The payment term has installments, which the invoice "
+          + "inbox does not support: choose a payment term without installments."),
+      Map.entry(PAYMENT_TERM_OUT_OF_ORG, "The payment term @name@ with these days already exists in "
+          + "organization @org@, which this document cannot use. Ask for it to be made available to "
+          + "the document's organization, or choose another date."),
+      Map.entry(PAYMENT_NOTE_MIXED, "The document shows multiple due dates. The inbox supports one "
+          + "due date."),
+      Map.entry(PAYMENT_NOTE_EARLIEST, "Earliest due date: @date@."),
+      Map.entry(PAYMENT_NOTE_APPLIED, "Applied due date: @date@."),
+      Map.entry(INVALID_DISCOUNT, "The discount must be between 0 and 100 %."),
+      Map.entry(REPROCESS_INVALID_REQUEST, "The request must carry between 1 and @max@ document "
+          + "ids in the ids list."),
+      Map.entry(REPROCESS_TOO_MANY, "At most @max@ documents can be reprocessed at once; @count@ "
+          + "were sent. Nothing was reprocessed."));
 
   private InvoiceInboxMessages() {
   }
@@ -159,9 +191,11 @@ final class InvoiceInboxMessages {
    * @return the translated text with the placeholders replaced; never {@code null}
    */
   static String text(String key, String... params) {
-    String text = null;
+    String text = catalogText(key);
     try {
-      text = OBMessageUtils.messageBD(key);
+      if (text == null) {
+        text = OBMessageUtils.messageBD(key);
+      }
     } catch (RuntimeException e) {
       // no usable session or message cache: fall back to the English text
     }
@@ -172,6 +206,36 @@ final class InvoiceInboxMessages {
       text = StringUtils.replace(text, "@" + params[i] + "@", neutralize(params[i + 1]));
     }
     return text;
+  }
+
+  /**
+   * The text of {@code key} in the versioned {@code messages/neo_hints_<lang>.properties} catalog
+   * of the request language, or {@code null} when the catalog has none (always so for English,
+   * whose text is the {@code AD_MESSAGE} row). {@code com.etendoerp.go} is not a translation
+   * module, so its {@code AD_MESSAGE_TRL} rows are never exported: the Spanish text lives in the
+   * catalog (see {@link NeoMessageText}). The {@code @name@} placeholders are kept for
+   * {@link #text}; catalog entries therefore carry no single quote (MessageFormat).
+   */
+  private static String catalogText(String key) {
+    // A key with no catalog entry must not touch the request language at all (flag-off paths
+    // answer without a session), so the cheap language-free probe comes first.
+    if (!inCatalog(key)) {
+      return null;
+    }
+    try {
+      String language = NeoLanguage.requestCode();
+      if (language == null) {
+        language = NeoLanguage.currentCode();
+      }
+      return NeoHints.catalogText(key, language);
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  /** Whether any shipped catalog language ({@code es}; {@code en} has none) carries {@code key}. */
+  private static boolean inCatalog(String key) {
+    return NeoHints.catalogText(key, "es") != null || NeoHints.catalogText(key, "en") != null;
   }
 
   /**

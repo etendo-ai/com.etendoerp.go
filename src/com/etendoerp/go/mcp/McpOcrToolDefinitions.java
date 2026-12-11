@@ -84,7 +84,10 @@ final class McpOcrToolDefinitions {
   }
 
   /**
-   * The link request.
+   * The pre-ETP-6568 {@code etendo_request_document_extraction_upload} definition. No longer
+   * published ({@link McpUploadTools} offers this flow as {@code purpose:"invoice_extraction"}); it
+   * stays so the unknown-argument guard of the old name keeps judging calls against the schema the
+   * tool always had.
    *
    * @param offeredSpecs the specs to offer, already reduced by {@link #supportedSpecs}
    * @return the definition
@@ -110,8 +113,8 @@ final class McpOcrToolDefinitions {
     Map<String, Object> props = new LinkedHashMap<>();
     props.put(McpConstants.PARAM_SPEC, enumProp(McpConstants.LABEL_SPEC_NAME, offeredSpecs));
     props.put(McpOcrTools.PARAM_STAGED_DOCUMENT_ID, stringProp("The stagedDocumentId returned by "
-        + McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD + ", after the file was "
-        + "uploaded."));
+        + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'" + McpConstants.PURPOSE_INVOICE_EXTRACTION
+        + "'), after the file was uploaded."));
     props.put(McpOcrTools.PARAM_VENDOR_ID, stringProp("Optional. The vendor the USER chose or "
         + "created: the review is recomputed for it (address, duplicates, taxes) without reading "
         + "the document again."));

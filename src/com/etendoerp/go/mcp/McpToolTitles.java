@@ -108,6 +108,26 @@ final class McpToolTitles {
   }
 
   /**
+   * Catalog title of {@code catalogName} in the current user's language, for a definition that
+   * carries its title explicitly because it differs from the tool's own catalog entry (e.g.
+   * {@code etendo_batch} with its steps form). Total: a failed language lookup reads English.
+   *
+   * @param catalogName the catalog key without the {@code title.} prefix
+   * @return the title
+   */
+  static String forCurrentUser(String catalogName) {
+    String language = null;
+    try {
+      OBContext context = OBContext.getOBContext();
+      language = context != null && context.getLanguage() != null
+          ? context.getLanguage().getLanguage() : null;
+    } catch (RuntimeException e) {
+      log.debug("Could not read the user's language for the title of '{}'", catalogName, e);
+    }
+    return of(catalogName, language);
+  }
+
+  /**
    * Display title of a per-spec tool: the spec's AD_Process (else AD_Window) name in the current
    * user's language. Total by design: a title is cosmetic, so a lookup failure returns
    * {@code null} ({@link #resolve} then humanizes the tool name) instead of dropping the tool.
@@ -154,18 +174,17 @@ final class McpToolTitles {
   }
 
   /**
-   * {@link #windowNameForSpec(SFSpec)}, unless the customization of the spec's header entity
-   * names the window otherwise ({@link NeoHandler#windowDisplayName()}, ETP-6365) — then that name.
-   * Total by design.
+   * {@link #windowNameForSpec(SFSpec)}, unless the spec names its window otherwise
+   * ({@link #declaredWindowName}) — then that name. Total by design.
    *
    * @param spec   the spec
    * @param header the spec's header entity, or {@code null} to skip the customization
    * @return the window name, or {@code null}
    */
   static String windowNameForSpec(SFSpec spec, SFEntity header) {
-    String customized = customizedWindowName(header);
-    if (customized != null) {
-      return customized;
+    String declared = declaredWindowName(spec, header);
+    if (declared != null) {
+      return declared;
     }
     try {
       Window window = spec.getADWindow();
@@ -177,6 +196,29 @@ final class McpToolTitles {
           context != null ? context.getLanguage() : null);
     } catch (RuntimeException e) {
       log.debug("Could not resolve the AD window name for spec '{}'", spec.getName(), e);
+      return null;
+    }
+  }
+
+  /**
+   * The name the user knows a spec's window by when it is not the AD window name: the one the
+   * customization of the spec's header entity declares ({@link NeoHandler#windowDisplayName()},
+   * ETP-6365), else the one the spec's {@code window} section of {@code MCP_CONFIG} declares
+   * ({@link McpWindowSection#declaredName}, ETP-6609). Total by design.
+   *
+   * @param spec   the spec
+   * @param header the spec's header entity, or {@code null} to skip the customization
+   * @return the declared name, or {@code null} when neither declares one or the lookup fails
+   */
+  static String declaredWindowName(SFSpec spec, SFEntity header) {
+    String customized = customizedWindowName(header);
+    if (customized != null) {
+      return customized;
+    }
+    try {
+      return McpWindowSection.declaredName(spec);
+    } catch (RuntimeException e) {
+      log.debug("Could not resolve the declared window name for spec '{}'", spec.getName(), e);
       return null;
     }
   }

@@ -148,6 +148,12 @@ public final class InboxDocument {
   /** Notice code: the linked vendor has no address. */
   public static final String N_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
 
+  /**
+   * Most candidate vendors the matcher keeps for an {@code ambiguous} vendor. A stored count equal to it means
+   * "at least this many" (the list shows "10+ Coincidencias", ETP-6361).
+   */
+  public static final int VENDOR_CANDIDATE_LIMIT = 10;
+
   /** Matching state: matched with certainty to an existing record. */
   public static final String S_LINKED = "linked";
   /** Matching state: several or doubtful records, the user decides. */

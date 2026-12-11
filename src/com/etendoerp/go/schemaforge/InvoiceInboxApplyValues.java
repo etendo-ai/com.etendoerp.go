@@ -62,6 +62,44 @@ final class InvoiceInboxApplyValues {
         KEY_FIELD, field));
   }
 
+  /**
+   * The due date asked for cannot be reached: the vendor has fixed purchase payment days, so the
+   * native calculation falls on {@code applied} instead (ETP-6360). {@code field} is the due date,
+   * where the SPA shows the reason.
+   */
+  static InvoiceInboxApply.Refusal dueDateUnreachable(String requested, String applied) {
+    JSONObject details = InvoiceInboxEditGate.details(KEY_FIELD, "dueDate");
+    return new InvoiceInboxApply.Refusal(InvoiceInboxEditGate.refuse(422,
+        InvoiceInboxApply.CODE_DUE_DATE_UNREACHABLE, InvoiceInboxMessages.DUE_DATE_UNREACHABLE,
+        details, "requested", requested, "applied", applied));
+  }
+
+  /**
+   * A simple term of those days exists in the client, outside the organization tree of the document:
+   * it cannot be reused and a second one cannot be created (ETP-6360, decision D13). The details
+   * name the term and its organization.
+   */
+  static InvoiceInboxApply.Refusal paymentTermOutOfOrg(String field, String termName,
+      String orgName) {
+    JSONObject details = InvoiceInboxEditGate.details(KEY_FIELD, field);
+    try {
+      details.put("termName", termName).put("orgName", orgName);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not build the error details", e);
+    }
+    return new InvoiceInboxApply.Refusal(InvoiceInboxEditGate.refuse(422,
+        InvoiceInboxApply.CODE_PAYMENT_TERM_OUT_OF_ORG, InvoiceInboxMessages.PAYMENT_TERM_OUT_OF_ORG,
+        details, "name", termName, "org", orgName));
+  }
+
+  /** A payment term with installments was chosen: the inbox supports a single due date. */
+  static InvoiceInboxApply.Refusal paymentTermInstallments(String field) {
+    JSONObject details = InvoiceInboxEditGate.details(KEY_FIELD, field);
+    return new InvoiceInboxApply.Refusal(InvoiceInboxEditGate.refuse(422,
+        InvoiceInboxApply.CODE_PAYMENT_TERM_INSTALLMENTS,
+        InvoiceInboxMessages.PAYMENT_TERM_INSTALLMENTS, details));
+  }
+
   /** A text of the request, cleaned like an extracted one; {@code null} reads as empty. */
   static String cleanText(Object value, String field, Integer index) {
     if (JSONObject.NULL.equals(value)) {
@@ -119,11 +157,15 @@ final class InvoiceInboxApplyValues {
 
   /** {@code yyyy-MM-dd} in 1900-2100, or empty for {@code null}/blank (clears the date). */
   static String isoDate(Object value) {
+    return isoDate(value, K_INVOICE_DATE);
+  }
+
+  static String isoDate(Object value, String field) {
     if (JSONObject.NULL.equals(value)) {
       return "";
     }
     if (!(value instanceof String)) {
-      throw invalidValue(K_INVOICE_DATE, null);
+      throw invalidValue(field, null);
     }
     String date = ((String) value).trim();
     if (date.isEmpty()) {
@@ -131,14 +173,14 @@ final class InvoiceInboxApplyValues {
     }
     try {
       if (!ISO_DATE.matcher(date).matches()) {
-        throw invalidValue(K_INVOICE_DATE, null);
+        throw invalidValue(field, null);
       }
       int year = LocalDate.parse(date).getYear();
       if (year < MIN_YEAR || year > MAX_YEAR) {
-        throw invalidValue(K_INVOICE_DATE, null);
+        throw invalidValue(field, null);
       }
     } catch (DateTimeParseException e) {
-      throw invalidValue(K_INVOICE_DATE, null);
+      throw invalidValue(field, null);
     }
     return date;
   }

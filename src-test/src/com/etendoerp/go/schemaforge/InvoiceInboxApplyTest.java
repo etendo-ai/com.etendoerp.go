@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.notNull;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -36,11 +37,19 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
+import org.hibernate.jdbc.ReturningWork;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,6 +61,7 @@ import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
+import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
@@ -88,6 +98,8 @@ class InvoiceInboxApplyTest {
       + "id:'V1',name:'ACME',candidates:[{id:'V9',name:'Other'}],"
       + "extracted:{name:'ACME SL',taxId:'B1'},addressState:'PRESENT',locationId:'LOC1'},"
       + "documentNo:'FC-1',invoiceDate:'2026-11-02',totalAmount:169.4,totalSource:'lines',"
+      + "paymentTerms:{id:'PT1',name:'Net 1',days:1},proposedPaymentTerms:null,"
+      + "dueDate:'2026-11-03',"
       + "duplicate:{state:'none',invoices:[],inbox:[]},receiver:{check:'absent'}},"
       + "lines:[" + line(0, "Tornillo", 10, 10) + "," + line(1, "Arandela", 2, 20) + "],"
       + "notices:[]}";
@@ -106,6 +118,7 @@ class InvoiceInboxApplyTest {
   private MockedStatic<InvoiceInboxEditGate> gate;
   private MockedStatic<InvoiceInboxReview> review;
   private MockedStatic<InvoiceInboxDuplicates> duplicates;
+  private MockedStatic<InvoiceInboxHeaderTermDefault> headerDefault;
   private OBDal dal;
   private OcrLookups lookups;
   private IncomingDocument row;
@@ -118,6 +131,7 @@ class InvoiceInboxApplyTest {
   @BeforeEach
   void setUp() throws Exception {
     state = new RowState();
+    resetTermDatabase();
     state.currentData = DOC;
     inboxFound = new JSONArray();
     lookupsAvailable = true;
@@ -132,6 +146,7 @@ class InvoiceInboxApplyTest {
     context.when(OBContext::getOBContext).thenReturn(obContext);
     messages = mockStatic(OBMessageUtils.class);
     row = mockRow();
+    mockPaymentTerms(obContext);
     lookups = mockLookups();
     gate = mockStatic(InvoiceInboxEditGate.class, (Answer<Object>) inv -> {
       if (!"open".equals(inv.getMethod().getName())) {
@@ -155,16 +170,168 @@ class InvoiceInboxApplyTest {
     });
     duplicates = mockStatic(InvoiceInboxDuplicates.class);
     duplicates.when(() -> InvoiceInboxDuplicates.find(any(), any(), any())).thenAnswer(inv -> inboxFound);
+    headerDefault = mockStatic(InvoiceInboxHeaderTermDefault.class);
+    headerDefault.when(() -> InvoiceInboxHeaderTermDefault.termId(any()))
+        .thenAnswer(inv -> headerDefaultTermId);
   }
 
   @AfterEach
   void tearDown() {
+    headerDefault.close();
     duplicates.close();
     review.close();
     gate.close();
     messages.close();
     context.close();
     dalStatic.close();
+  }
+
+  private void mockPaymentTerms(OBContext obContext) throws Exception {
+    Client client = mock(Client.class);
+    Organization organization = mock(Organization.class);
+    User user = mock(User.class);
+    when(client.getId()).thenReturn("CLIENT-1");
+    when(organization.getId()).thenReturn(READABLE_ORG);
+    when(user.getId()).thenReturn("USER-1");
+    when(row.getClient()).thenReturn(client);
+    when(row.getOrganization()).thenReturn(organization);
+    when(obContext.getUser()).thenReturn(user);
+
+    Connection connection = mock(Connection.class);
+    Session session = mock(Session.class);
+    when(dal.getSession()).thenReturn(session);
+    when(session.doReturningWork(any())).thenAnswer(invocation -> {
+      ReturningWork<?> work = invocation.getArgument(0);
+      return work.execute(connection);
+    });
+    when(connection.prepareStatement(anyString()))
+        .thenAnswer(invocation -> statementFor(invocation.getArgument(0)));
+  }
+
+  /** A payment term of the mocked database, with the facts the inbox reads from it. */
+  private record TermRow(String id, String name, long days, boolean active, boolean installments,
+      boolean nextBusinessDay) {
+  }
+
+  private static final TermRow NET_1 = new TermRow("PT1", "Net 1", 1, true, false, false);
+
+  /** What the mocked payment-term queries answer; reset for every test. */
+  private final Map<String, TermRow> termsById = new HashMap<>();
+  private final Map<Long, TermRow> simpleTermsByDays = new HashMap<>();
+  private TermRow defaultTerm;
+  /** The id the purchase invoice header defaults give the payment term, null when they give none. */
+  private String headerDefaultTermId;
+  private String vendorTermId;
+  private boolean fixedPayDays;
+  /** The day of the month the supplier pays on (native overrides the term's days), or null. */
+  private Integer payDay;
+  /** A simple term of those days in an organization outside the document's tree: name, org name. */
+  private String[] termOutsideTheTree;
+
+  private void resetTermDatabase() {
+    termsById.clear();
+    simpleTermsByDays.clear();
+    defaultTerm = NET_1;
+    headerDefaultTermId = null;
+    vendorTermId = "PT1";
+    fixedPayDays = false;
+    payDay = null;
+    termOutsideTheTree = null;
+  }
+
+  /** The statement the payment-term helper prepares: what it answers depends on its SQL. */
+  private PreparedStatement statementFor(String sql) throws Exception {
+    PreparedStatement query = mock(PreparedStatement.class);
+    Map<Integer, Object> bound = new HashMap<>();
+    org.mockito.Mockito.doAnswer(binding -> bound.put(binding.getArgument(0), binding.getArgument(1)))
+        .when(query).setString(anyInt(), any());
+    org.mockito.Mockito.doAnswer(binding -> bound.put(binding.getArgument(0), binding.getArgument(1)))
+        .when(query).setDate(anyInt(), any(Date.class));
+    org.mockito.Mockito.doAnswer(binding -> bound.put(binding.getArgument(0), binding.getArgument(1)))
+        .when(query).setLong(anyInt(), org.mockito.ArgumentMatchers.anyLong());
+    when(query.executeQuery()).thenAnswer(i -> answer(sql, bound));
+    return query;
+  }
+
+  private ResultSet answer(String sql, Map<Integer, Object> bound) throws Exception {
+    ResultSet result = mock(ResultSet.class);
+    if (sql.contains("po_fixmonthday is not null")) {
+      when(result.next()).thenReturn(true);
+      when(result.getBoolean(1)).thenReturn(fixedPayDays);
+    } else if (sql.contains("join ad_org o")) {
+      when(result.next()).thenReturn(termOutsideTheTree != null);
+      if (termOutsideTheTree != null) {
+        when(result.getString(1)).thenReturn(termOutsideTheTree[0]);
+        when(result.getString(2)).thenReturn(termOutsideTheTree[1]);
+      }
+    } else if (sql.contains("po_paymentterm_id from c_bpartner")) {
+      when(result.next()).thenReturn(vendorTermId != null);
+      when(result.getString(1)).thenReturn(vendorTermId);
+    } else if (sql.contains("c_get_isoweek_day")) {
+      Date day = (Date) bound.get(1);
+      when(result.next()).thenReturn(true);
+      when(result.getBoolean(1)).thenReturn(day.toLocalDate().getDayOfWeek().getValue() >= 6);
+    } else if (sql.contains("cast(null as numeric)")) {
+      Date invoiceDate = (Date) bound.get(4);
+      when(result.next()).thenReturn(true);
+      when(result.getDate(1)).thenReturn(dueOf(invoiceDate, (Long) bound.get(2),
+          "Y".equals(bound.get(3))));
+    } else {
+      TermRow found = termRow(sql, bound);
+      when(result.next()).thenReturn(found != null);
+      if (found != null) {
+        Date invoiceDate = (Date) bound.get(2);
+        when(result.getString(1)).thenReturn(found.id());
+        when(result.getString(2)).thenReturn(found.name());
+        when(result.getLong(3)).thenReturn(found.days());
+        when(result.getDate(4)).thenReturn(dueOf(invoiceDate, found.days(),
+            found.nextBusinessDay()));
+        when(result.getBoolean(5)).thenReturn(found.active());
+        when(result.getBoolean(6)).thenReturn(found.installments());
+        when(result.getBoolean(7)).thenReturn(found.nextBusinessDay());
+      }
+    }
+    return result;
+  }
+
+  private TermRow termRow(String sql, Map<Integer, Object> bound) {
+    if (sql.contains("pt.netdays = ?")) {
+      return simpleTermsByDays.get(bound.get(5));
+    }
+    if (sql.contains("pt.isdefault = 'Y'")) {
+      return defaultTerm;
+    }
+    Object id = bound.get(5);
+    TermRow byId = termsById.get(id);
+    if (byId == null) {
+      byId = simpleTermsByDays.values().stream().filter(t -> t.id().equals(id)).findFirst()
+          .orElse(NET_1);
+    }
+    return byId;
+  }
+
+  /**
+   * The native due date: the days from the invoice date, moved to Monday when it is a weekend and,
+   * for a supplier with a pay day, to the first such day of the month on or after it.
+   */
+  private Date dueOf(Date invoiceDate, long days, boolean nextBusinessDay) {
+    if (invoiceDate == null) {
+      return null;
+    }
+    java.time.LocalDate due = invoiceDate.toLocalDate().plusDays(days);
+    while (nextBusinessDay && due.getDayOfWeek().getValue() > 5) {
+      due = due.plusDays(1);
+    }
+    while (payDay != null && due.getDayOfMonth() != payDay) {
+      due = due.plusDays(1);
+    }
+    return Date.valueOf(due);
+  }
+
+  /** The supplier pays only on this day of the month. */
+  private void supplierPaysOnDay(int day) {
+    fixedPayDays = true;
+    payDay = day;
   }
 
   private IncomingDocument mockRow() {
@@ -517,6 +684,78 @@ class InvoiceInboxApplyTest {
     assertTrue(state.adjusted);
   }
 
+  // ------------------------------------------------------------------ the global discount (ETP-6361)
+
+  @Test
+  void setHeaderStoresAGlobalDiscountAndMarksTheDocumentAdjusted() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertEquals(10.0, header().getDouble("discount"), 0.0);
+    assertTrue(state.adjusted);
+    assertWritten();
+  }
+
+  @Test
+  void theTotalFollowsTheGlobalDiscount() throws Exception {
+    // two lines: 10 x 10 and 2 x 20 = 140 net at 21 %; 10 % off: 126 + 26.46
+    apply("{op:'setHeader',discount:10}");
+
+    assertEquals(152.46, header().getDouble("totalAmount"), 0.0001);
+  }
+
+  @Test
+  void aZeroOrNullDiscountRemovesTheKey() throws Exception {
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:0}");
+    assertFalse(header().has("discount"));
+
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:null}");
+    assertFalse(header().has("discount"));
+  }
+
+  @Test
+  void theLimitsOfTheDiscountAreZeroAndOneHundredInclusive() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:100}"));
+    assertEquals(100.0, header().getDouble("discount"), 0.0);
+    assertSaved(apply("{op:'setHeader',discount:0.0001}"));
+  }
+
+  @Test
+  void aDiscountOutOfRangeOrNotANumberIsRefusedAndNothingIsWritten() throws Exception {
+    String before = commit();
+    for (String value : new String[] { "-1", "-0.0001", "100.0001", "150", "'ten'", "true" }) {
+      NeoResponse response = apply("{op:'setHeader',discount:" + value + "}");
+
+      assertRefusal(response, 422, "invalid_discount");
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("discount", error.getString("field"));
+      assertEquals(0, error.getInt("min"));
+      assertEquals(100, error.getInt("max"));
+    }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void anInvalidDiscountNextToAValidEditPersistsNeither() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',documentNo:'FC-9',discount:101}");
+
+    assertRefusal(response, 422, "invalid_discount");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void theSameDiscountAgainWritesNothingAndDoesNotMark() throws Exception {
+    use(doc()).getJSONObject("header").put("discount", 10);
+    String before = commit();
+
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertNothingWritten(before);
+  }
+
   @Test
   void anInvalidDateIsInvalidValue() throws Exception {
     String before = commit();
@@ -527,6 +766,17 @@ class InvoiceInboxApplyTest {
       assertEquals("invoiceDate",
           response.getBody().getJSONObject("error").getString("field"));
     }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aDueDateBeforeTheInvoiceDateRefusesTheEdit() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',dueDate:'2026-11-01'}");
+
+    assertRefusal(response, 422, "invalid_value");
+    assertEquals("dueDate", response.getBody().getJSONObject("error").getString("field"));
     assertNothingWritten(before);
   }
 
@@ -2860,5 +3110,985 @@ class InvoiceInboxApplyTest {
       assertRefusal(apply(operation), 400, "invalid_request");
     }
     assertNothingWritten(before);
+  }
+
+  // ------------------------------------------------------------------ payment terms (ETP-6360)
+
+  private static final String PRINTED_DUE = "2026-11-03";
+
+  private JSONObject headerOfDoc() throws Exception {
+    return use(doc()).getJSONObject("header");
+  }
+
+  private static TermRow term(String id, String name, long days, boolean active,
+      boolean installments, boolean nextBusinessDay) {
+    return new TermRow(id, name, days, active, installments, nextBusinessDay);
+  }
+
+  @Test
+  void aVendorChangeOnADocumentWithoutPrintedPaymentDataTakesTheNewVendorsTerm() throws Exception {
+    vendorTermId = "PT9";
+    termsById.put("PT9", term("PT9", "Net 9", 9, true, false, false));
+
+    apply("{op:'selectVendor',id:'V2'}");
+
+    assertEquals("PT9", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-11", header().getString("dueDate"));
+  }
+
+  @Test
+  void aVendorChangeOnADocumentWithPrintedPaymentDataKeepsTheTermAndTheDueDate() throws Exception {
+    headerOfDoc().put("printedDueDate", PRINTED_DUE);
+    vendorTermId = "PT9";
+    termsById.put("PT9", term("PT9", "Net 9", 9, true, false, false));
+
+    apply("{op:'selectVendor',id:'V2'}");
+
+    assertEquals("PT1", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals(PRINTED_DUE, header().getString("dueDate"));
+  }
+
+  @Test
+  void printedTermsOrAMixedScheduleAlsoCountAsPrintedPaymentData() throws Exception {
+    headerOfDoc().put("printedPaymentTerms", "30 días");
+    vendorTermId = "PT9";
+    termsById.put("PT9", term("PT9", "Net 9", 9, true, false, false));
+    apply("{op:'selectVendor',id:'V2'}");
+    assertEquals("PT1", header().getJSONObject("paymentTerms").getString("id"));
+
+    state = new RowState();
+    headerOfDoc().put("mixedPaymentSchedule", true);
+    apply("{op:'selectVendor',id:'V2'}");
+    assertEquals("PT1", header().getJSONObject("paymentTerms").getString("id"));
+  }
+
+  @Test
+  void aNewSupplierNeverGetsTheDefaultTermAndDoesNotMarkTheDocument() throws Exception {
+    useVendor("{state:'none',candidates:[],extracted:{name:'ACME SL',taxId:'B1'}}");
+
+    assertSaved(apply("{op:'newVendor'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertTrue(header().isNull("proposedPaymentTerms"));
+    assertTrue(header().isNull("dueDate"));
+    assertFalse(state.adjusted, "recalculating the payment fields is not a user edit");
+  }
+
+  @Test
+  void aVendorTermWithInstallmentsIsSkippedForTheDefaultAndTheHeaderSaysSo() throws Exception {
+    vendorTermId = "PT9";
+    termsById.put("PT9", term("PT9", "Split", 9, true, true, false));
+    defaultTerm = term("PT30", "30 Días", 30, true, false, true);
+
+    apply("{op:'selectVendor',id:'V2'}");
+
+    assertEquals("PT30", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("supplierTermInstallments", header().getString("paymentNotice"));
+
+    apply("{op:'setHeader',paymentTermId:'PT1'}");
+
+    assertTrue(header().isNull("paymentNotice"), "an explicit choice clears the notice");
+  }
+
+  @Test
+  void choosingATermWithInstallmentsIsRefused() throws Exception {
+    termsById.put("PTI", term("PTI", "Split", 9, true, true, false));
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',paymentTermId:'PTI'}");
+
+    assertRefusal(response, 422, "payment_term_installments");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void choosingAnInactiveTermIsAnInvalidValue() throws Exception {
+    termsById.put("PTX", term("PTX", "Old", 9, false, false, false));
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',paymentTermId:'PTX'}");
+
+    assertRefusal(response, 422, "invalid_value");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aDueDateReusesTheSimpleTermOfThoseDaysAndShowsTheNativeDate() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+
+    // 2026-11-02 + 5 is Saturday: the term moves it to Monday, as native does
+    apply("{op:'setHeader',dueDate:'2026-11-07'}");
+
+    assertEquals("PT5", header().getJSONObject("paymentTerms").getString("id"));
+    assertTrue(header().isNull("proposedPaymentTerms"));
+    assertEquals("2026-11-09", header().getString("dueDate"));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void aDueDateWithNoSimpleTermProposesOneWithTheRegularNamingAndTheNativeDate() throws Exception {
+    apply("{op:'setHeader',dueDate:'2026-11-07'}");
+
+    assertTrue(header().isNull("paymentTerms"));
+    JSONObject proposed = header().getJSONObject("proposedPaymentTerms");
+    assertEquals("5 Días", proposed.getString("name"));
+    assertEquals(5, proposed.getInt("days"));
+    assertFalse(proposed.has("reactivate"), "a term that does not exist is created (D24)");
+    assertFalse(header().toString().contains("calendar"), "no calendar-days duplicate terms");
+    assertEquals("2026-11-09", header().getString("dueDate"));
+  }
+
+  @Test
+  void anInactiveSimpleTermIsProposedSoItIsReactivatedNotDuplicated() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, false, false, true));
+
+    apply("{op:'setHeader',dueDate:'2026-11-07'}");
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertEquals("5 Días", header().getJSONObject("proposedPaymentTerms").getString("name"));
+    assertEquals("2026-11-09", header().getString("dueDate"));
+    assertTrue(header().getJSONObject("proposedPaymentTerms").getBoolean("reactivate"),
+        "an inactive term will be reactivated, not created (D24)");
+  }
+
+  @Test
+  void aSupplierWithFixedPayDaysRefusesADueDateTheTermCannotProduce() throws Exception {
+    fixedPayDays = true;
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',dueDate:'2026-11-07'}");
+
+    assertRefusal(response, 422, "due_date_unreachable");
+    assertEquals("dueDate", response.getBody().getJSONObject("error").getString("field"));
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aSupplierWithFixedPayDaysAcceptsADueDateTheTermDoesProduce() throws Exception {
+    fixedPayDays = true;
+
+    // 2026-11-02 + 7 is Monday: nothing moves it
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-09'}"));
+
+    assertEquals("2026-11-09", header().getString("dueDate"));
+  }
+
+  @Test
+  void aSupplierWithFixedPayDaysRefusesANewNumberOfDaysItCannotHonour() throws Exception {
+    fixedPayDays = true;
+    String before = commit();
+
+    // 2026-11-02 + 5 is Saturday, native moves it to Monday: not what "5 days" means here
+    assertRefusal(apply("{op:'setHeader',newPaymentTermDays:5}"), 422, "due_date_unreachable");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void onlyExplicitPaymentOperationsMarkTheDocumentAndNothingIsLogged() throws Exception {
+    headerOfDoc().put("originalPayment", op("{dueDate:'2026-11-03'}"));
+    use(pending).put("paymentHistory", new JSONArray().put(op("{legacy:true}")));
+
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-10'}"));
+
+    assertTrue(state.adjusted);
+    assertFalse(saved().has("paymentHistory"), "the legacy log is dropped");
+    assertEquals("2026-11-03", header().getJSONObject("originalPayment").getString("dueDate"));
+  }
+
+  @Test
+  void theOriginalProposalIsStoredOnceAndSurvivesTheEdits() throws Exception {
+    headerOfDoc().remove("paymentTerms");
+    pending.getJSONObject("header").remove("proposedPaymentTerms");
+    pending.getJSONObject("header").remove("dueDate");
+
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-10'}"));
+
+    JSONObject original = header().getJSONObject("originalPayment");
+    assertEquals("PT1", original.getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-03", original.getString("dueDate"));
+    assertEquals("2026-11-10", header().getString("dueDate"));
+  }
+
+  @Test
+  void theTermLookupsStayInsideTheClientAndTheOrganizationTree() throws Exception {
+    List<String> executed = new java.util.ArrayList<>();
+    List<Map<Integer, Object>> bindings = new java.util.ArrayList<>();
+    Session session = dal.getSession();
+    org.mockito.Mockito.doAnswer(inv -> {
+      ReturningWork<?> work = inv.getArgument(0);
+      return work.execute(recordingConnection(executed, bindings));
+    }).when(session).doReturningWork(any());
+
+    apply("{op:'setHeader',paymentTermId:'PT1'}");
+
+    int lookupCount = 0;
+    for (int i = 0; i < executed.size(); i++) {
+      if (executed.get(i).contains("from c_paymentterm pt")) {
+        lookupCount++;
+        assertTrue(executed.get(i).contains("pt.ad_client_id = ?"));
+        assertTrue(executed.get(i).contains("ad_isorgincluded(?, pt.ad_org_id, pt.ad_client_id) <> -1"));
+        assertEquals("CLIENT-1", bindings.get(i).get(3));
+        assertEquals(READABLE_ORG, bindings.get(i).get(4));
+      }
+    }
+    assertTrue(lookupCount > 0);
+  }
+
+  /** A connection whose statements are the mocked database's, recording their SQL and bindings. */
+  private Connection recordingConnection(List<String> executed, List<Map<Integer, Object>> bindings)
+      throws Exception {
+    Connection connection = mock(Connection.class);
+    when(connection.prepareStatement(anyString())).thenAnswer(inv -> {
+      String sql = inv.getArgument(0);
+      PreparedStatement query = mock(PreparedStatement.class);
+      Map<Integer, Object> bound = new HashMap<>();
+      org.mockito.Mockito.doAnswer(b -> bound.put(b.getArgument(0), b.getArgument(1)))
+          .when(query).setString(anyInt(), any());
+      org.mockito.Mockito.doAnswer(b -> bound.put(b.getArgument(0), b.getArgument(1)))
+          .when(query).setDate(anyInt(), any(Date.class));
+      when(query.executeQuery()).thenAnswer(i -> {
+        executed.add(sql);
+        bindings.add(bound);
+        return answer(sql, bound);
+      });
+      return query;
+    });
+    return connection;
+  }
+
+  /** A stored document whose payment fields were never initialized, over this extraction. */
+  private void initializeFrom(String extractedJson) throws Exception {
+    when(row.getExtractedData()).thenReturn(extractedJson);
+    JSONObject header = headerOfDoc();
+    header.remove("paymentTerms");
+    header.remove("proposedPaymentTerms");
+    header.remove("dueDate");
+  }
+
+  @Test
+  void aPrintedSaturdayDueDateReusesTheExistingTermAndShowsTheNativeMonday() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    initializeFrom("{payment_deadlines:[{date:'2026-11-07'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("2026-11-07", header().getString("printedDueDate"));
+    assertEquals("PT5", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-09", header().getString("dueDate"));
+  }
+
+  @Test
+  void aPrintedDueDateWithNoSimpleTermStartsAsAProposalOfTheDaysBetweenTheDates() throws Exception {
+    initializeFrom("{payment_deadlines:[{date:'2026-11-12'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertEquals(10, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("10 Días", header().getJSONObject("proposedPaymentTerms").getString("name"));
+    assertEquals("2026-11-12", header().getString("dueDate"));
+  }
+
+  @Test
+  void aNewSupplierWithoutPrintedPaymentDataStartsWithBothFieldsEmpty() throws Exception {
+    initializeFrom("{}");
+    use(pending).getJSONObject("header").put("vendor", op(
+        "{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1'}}"));
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertTrue(header().isNull("proposedPaymentTerms"));
+    assertTrue(header().isNull("dueDate"));
+  }
+
+  @Test
+  void aLinkedSupplierWithoutPrintedPaymentDataStartsWithItsOwnTerm() throws Exception {
+    vendorTermId = "PT9";
+    termsById.put("PT9", term("PT9", "Net 9", 9, true, false, false));
+    initializeFrom("{}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PT9", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-11", header().getString("dueDate"));
+  }
+
+  @Test
+  void anInvoiceDateChangeReResolvesAProposalAgainstTheInactiveTermsOwnNextBusinessDay()
+      throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, false, false, false));
+    JSONObject head = headerOfDoc();
+    head.put("paymentTerms", JSONObject.NULL).put("dueDate", "2026-11-07")
+        .put("proposedPaymentTerms", op("{name:'5 Días',days:5,scopeKey:'C:O'}"));
+
+    // 2026-11-09 + 5 is Saturday; the reactivated term keeps Saturday, it does not roll to Monday
+    assertSaved(apply("{op:'setHeader',invoiceDate:'2026-11-09'}"));
+
+    assertEquals("2026-11-14", header().getString("dueDate"));
+    assertEquals(5, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+  }
+
+  @Test
+  void anInvoiceDateChangeReResolvesAProposalToTheExistingActiveTerm() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    JSONObject head = headerOfDoc();
+    head.put("paymentTerms", JSONObject.NULL).put("dueDate", "2026-11-07")
+        .put("proposedPaymentTerms", op("{name:'5 Días',days:5,scopeKey:'C:O'}"));
+
+    assertSaved(apply("{op:'setHeader',invoiceDate:'2026-11-09'}"));
+
+    assertEquals("PT5", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-16", header().getString("dueDate"), "Saturday moves to Monday");
+  }
+
+  @Test
+  void aSimpleTermOfThoseDaysOutsideTheOrganizationTreeRefusesTheDueDateEdit() throws Exception {
+    termOutsideTheTree = new String[] { "5 Días", "Org B" };
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',dueDate:'2026-11-07'}");
+
+    assertRefusal(response, 422, "payment_term_out_of_org");
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("dueDate", error.getString("field"));
+    assertEquals("5 Días", error.getString("termName"));
+    assertEquals("Org B", error.getString("orgName"));
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void aSimpleTermOutsideTheOrganizationTreeAlsoRefusesANewNumberOfDays() throws Exception {
+    termOutsideTheTree = new String[] { "5 Días", "Org B" };
+    String before = commit();
+
+    assertRefusal(apply("{op:'setHeader',newPaymentTermDays:5}"), 422, "payment_term_out_of_org");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void anInTreeTermIsStillReusedWhenAnotherOneExistsOutsideTheTree() throws Exception {
+    termOutsideTheTree = new String[] { "5 Días", "Org B" };
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, false));
+
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-07'}"));
+
+    assertEquals("PT5", header().getJSONObject("paymentTerms").getString("id"));
+  }
+
+  @Test
+  void theOutOfTreeRefusalBelongsToEditsOnly() throws Exception {
+    termOutsideTheTree = new String[] { "10 Días", "Org B" };
+    initializeFrom("{payment_deadlines:[{date:'2026-11-12'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals(10, header().getJSONObject("proposedPaymentTerms").getInt("days"),
+        "initialization from the evidence is never refused");
+  }
+  // ---- D22: a printed due date the supplier's fixed pay days cannot produce
+
+  @Test
+  void aPrintedDueDateTheFixedPayDayCannotProduceGetsNoNewTermProposalAndTheSupplierChainApplies()
+      throws Exception {
+    // invoice 2026-11-02, printed 2026-11-20: an "18 days" term would give the 15th of December
+    supplierPaysOnDay(15);
+    initializeFrom("{payment_deadlines:[{date:'2026-11-20'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("proposedPaymentTerms"), "no new term for an unreachable date");
+    assertEquals("PT1", header().getJSONObject("paymentTerms").getString("id"),
+        "the supplier's own term");
+    assertEquals("2026-11-15", header().getString("dueDate"), "the native date for that term");
+    assertEquals("2026-11-20", header().getString("printedDueDate"));
+    assertTrue(header().getBoolean("printedDueUnreachable"));
+    assertFalse(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void aPrintedDueDateTheFixedPayDayDoesProduceKeepsItsProposalWithoutTheNotice() throws Exception {
+    supplierPaysOnDay(15);
+    // 2026-11-02 + 43 days is Tuesday 2026-12-15: the vendor's own pay day, so nothing moves it
+    initializeFrom("{payment_deadlines:[{date:'2026-12-15'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals(43, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("2026-12-15", header().getString("dueDate"));
+    assertFalse(header().getBoolean("printedDueUnreachable"));
+  }
+
+  @Test
+  void anUnreachablePrintedDateStillFallsBackToTheSupplierTermWhenAnExistingTermMatchesItsDays()
+      throws Exception {
+    supplierPaysOnDay(15);
+    simpleTermsByDays.put(18L, term("PT18", "18 Días", 18, true, false, false));
+    initializeFrom("{payment_deadlines:[{date:'2026-11-20'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PT1", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-15", header().getString("dueDate"));
+  }
+
+  @Test
+  void anUnreachablePrintedDateOfASupplierWithNoUsableTermLeavesTheFieldsEmptyWithoutTheNotice()
+      throws Exception {
+    supplierPaysOnDay(15);
+    vendorTermId = null;
+    defaultTerm = null;
+    initializeFrom("{payment_deadlines:[{date:'2026-11-20'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertTrue(header().isNull("proposedPaymentTerms"));
+    assertTrue(header().isNull("dueDate"));
+    assertFalse(header().getBoolean("printedDueUnreachable"), "there is no due date to explain");
+  }
+
+  @Test
+  void theUnreachableNoticeIsClearedByAnExplicitPaymentEdit() throws Exception {
+    supplierPaysOnDay(15);
+    initializeFrom("{payment_deadlines:[{date:'2026-11-20'}]}");
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+    assertTrue(header().getBoolean("printedDueUnreachable"));
+
+    assertSaved(apply("{op:'setHeader',paymentTermId:'PT1'}"));
+
+    assertFalse(header().getBoolean("printedDueUnreachable"));
+  }
+
+  // ---- D23: «al contado» is 0 days
+
+  @Test
+  void aCashPaymentPrintedAsZeroDaysResolvesToTheImmediateTermDueOnTheInvoiceDate()
+      throws Exception {
+    simpleTermsByDays.put(0L, term("PT0", "Inmediato", 0, true, false, false));
+    initializeFrom("{payment_terms_raw:'Pago al contado',"
+        + "payment_deadlines:[{source:'al contado',date:null,days:0}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PT0", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-02", header().getString("dueDate"));
+    assertEquals("Pago al contado", header().getString("printedPaymentTerms"));
+    assertFalse(header().getBoolean("mixedPaymentSchedule"), "one installment of zero days");
+  }
+
+  // -------------------------------------------- a stored proposal is read again (ETP-6360 F1)
+
+  private void storeProposalOf5Days() throws Exception {
+    JSONObject head = headerOfDoc();
+    head.put("paymentTerms", JSONObject.NULL).put("dueDate", "2026-11-07")
+        .put("proposedPaymentTerms", op("{name:'5 Días',days:5,scopeKey:'C:O'}"))
+        .put("originalPayment", op("{dueDate:'2026-11-07'}"));
+  }
+
+  @Test
+  void readingAStoredProposalSwitchesToTheTermAnotherConfirmationCreatedMeanwhile()
+      throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    storeProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    JSONObject head = pending.getJSONObject("header");
+    assertEquals("PT5", head.getJSONObject("paymentTerms").getString("id"));
+    assertEquals("5 Días", head.getJSONObject("paymentTerms").getString("name"));
+    assertTrue(head.isNull("proposedPaymentTerms"), "nothing is left to create");
+    assertEquals("2026-11-09", head.getString("dueDate"), "the native date of the real term");
+    assertEquals("2026-11-07", head.getJSONObject("originalPayment").getString("dueDate"),
+        "the AI proposal is history, not rewritten");
+    assertFalse(state.adjusted, "it is not a user edit");
+    verify(dal, never()).save(any());
+  }
+
+  @Test
+  void aProposalNobodyHasCreatedYetIsLeftAsItIs() throws Exception {
+    storeProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    JSONObject head = pending.getJSONObject("header");
+    assertTrue(head.isNull("paymentTerms"));
+    assertEquals(5, head.getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("2026-11-07", head.getString("dueDate"));
+  }
+
+  @Test
+  void aProposalThatOnlyAnInactiveTermMatchesStaysAProposalToReactivate() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, false, false, true));
+    storeProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    assertTrue(pending.getJSONObject("header").isNull("paymentTerms"));
+    assertEquals(5, pending.getJSONObject("header").getJSONObject("proposedPaymentTerms")
+        .getInt("days"));
+    assertTrue(pending.getJSONObject("header").getJSONObject("proposedPaymentTerms")
+        .getBoolean("reactivate"), "an older stored proposal is marked when it is read (D24)");
+    assertEquals("5 Días", pending.getJSONObject("header").getJSONObject("proposedPaymentTerms")
+        .getString("name"), "the notice names the term that will be reactivated");
+  }
+
+  @Test
+  void anEditStoresTheProposalAsItWasAndTheNextReadResolvesItAgain() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    storeProposalOf5Days();
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals(5, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("2026-11-07", header().getString("dueDate"));
+  }
+
+  @Test
+  void aProposalWhoseTermNowExistsOutsideTheOrganizationTreeIsDroppedWithTheEditsRefusal()
+      throws Exception {
+    termOutsideTheTree = new String[] { "5 Días", "Org B" };
+    storeProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    JSONObject head = pending.getJSONObject("header");
+    assertTrue(head.isNull("proposedPaymentTerms"), "the review stops saying it will be created");
+    assertTrue(head.isNull("paymentTerms"));
+    JSONObject error = head.getJSONObject("paymentError");
+    assertEquals("payment_term_out_of_org", error.getString("code"));
+    assertEquals("5 Días", error.getString("termName"));
+    assertEquals("Org B", error.getString("orgName"));
+    assertEquals("2026-11-07", head.getString("dueDate"));
+  }
+
+  @Test
+  void anInTreeTermWinsOverOneOutsideTheTreeWhenAProposalIsRead() throws Exception {
+    termOutsideTheTree = new String[] { "5 Días", "Org B" };
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    storeProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    JSONObject head = pending.getJSONObject("header");
+    assertEquals("PT5", head.getJSONObject("paymentTerms").getString("id"));
+    assertFalse(head.has("paymentError"));
+  }
+
+  @Test
+  void anOpenProposalWithNoTermAnywhereHasNoError() throws Exception {
+    storeProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    assertFalse(pending.getJSONObject("header").has("paymentError"));
+    assertEquals(5, pending.getJSONObject("header").getJSONObject("proposedPaymentTerms")
+        .getInt("days"));
+  }
+
+  // The proposal's stored date is the one of the term to be created (next business day on):
+  // 2026-11-02 + 5 is Saturday, so Monday. A term created by hand meanwhile without the setting
+  // shows Saturday on the review.
+  @Test
+  void confirmingAProposalAcceptsTheDateOfTheTermThatNowExistsLikeTheReviewShowsIt()
+      throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, false));
+    storeProposalOf5Days();
+    JSONObject head = pending.getJSONObject("header").put("dueDate", "2026-11-09");
+
+    InvoiceInboxPaymentTerms.resolveForConfirmation(head, row);
+
+    assertEquals("PT5", head.getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-07", head.getString("dueDate"));
+  }
+
+  @Test
+  void confirmingAProposalWithADateNeitherTheProposalNorTheTermProducesIsRefused()
+      throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, false));
+    storeProposalOf5Days();
+    JSONObject head = pending.getJSONObject("header").put("dueDate", "2026-11-10");
+
+    org.junit.jupiter.api.Assertions.assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> InvoiceInboxPaymentTerms.resolveForConfirmation(head, row));
+  }
+
+  @Test
+  void confirmingAStoredRealTermStillRefusesADateItNoLongerProduces() throws Exception {
+    JSONObject head = headerOfDoc().put("dueDate", "2026-11-04");
+
+    org.junit.jupiter.api.Assertions.assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> InvoiceInboxPaymentTerms.resolveForConfirmation(head, row));
+  }
+
+  @Test
+  void aConfirmedDocumentsProposalIsNeverRead() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    storeProposalOf5Days();
+    org.mockito.Mockito.when(row.getInvoice()).thenReturn(
+        mock(org.openbravo.model.common.invoice.Invoice.class));
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    assertTrue(pending.getJSONObject("header").isNull("paymentTerms"));
+  }
+
+  // ---------------------------- the term of a supplier without one (ETP-6360 F2)
+
+  private void aLinkedSupplierWithNoTermOfItsOwn(String headerDefaultId) throws Exception {
+    vendorTermId = null;
+    defaultTerm = null;
+    headerDefaultTermId = headerDefaultId;
+    initializeFrom("{}");
+  }
+
+  @Test
+  void aSupplierWithNoTermAndNoDefaultGetsTheTermThePurchaseInvoiceHeaderShows()
+      throws Exception {
+    aLinkedSupplierWithNoTermOfItsOwn("PTH");
+    termsById.put("PTH", term("PTH", "1 Día", 1, true, false, false));
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PTH", header().getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-03", header().getString("dueDate"));
+  }
+
+  @Test
+  void theClientsDefaultTermStillComesBeforeTheHeadersFirstOption() throws Exception {
+    aLinkedSupplierWithNoTermOfItsOwn("PTH");
+    termsById.put("PTH", term("PTH", "1 Día", 1, true, false, false));
+    defaultTerm = term("PT30", "30 Días", 30, true, false, false);
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PT30", header().getJSONObject("paymentTerms").getString("id"));
+  }
+
+  @Test
+  void theSuppliersOwnTermStillComesFirst() throws Exception {
+    aLinkedSupplierWithNoTermOfItsOwn("PTH");
+    vendorTermId = "PT9";
+    termsById.put("PT9", term("PT9", "Net 9", 9, true, false, false));
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals("PT9", header().getJSONObject("paymentTerms").getString("id"));
+  }
+
+  @Test
+  void aHeaderFirstOptionTheInboxCannotOfferLeavesTheFieldEmpty() throws Exception {
+    aLinkedSupplierWithNoTermOfItsOwn("PTI");
+    termsById.put("PTI", term("PTI", "Split", 9, true, true, false));
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"), "an installment term is not offered (D8)");
+    assertTrue(header().isNull("proposedPaymentTerms"));
+    assertTrue(header().isNull("dueDate"));
+  }
+
+  @Test
+  void anInactiveHeaderFirstOptionLeavesTheFieldEmpty() throws Exception {
+    aLinkedSupplierWithNoTermOfItsOwn("PTX");
+    termsById.put("PTX", term("PTX", "Old", 9, false, false, false));
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+  }
+
+  @Test
+  void aNewSupplierNeverGetsTheHeaderFirstOptionEither() throws Exception {
+    aLinkedSupplierWithNoTermOfItsOwn("PTH");
+    termsById.put("PTH", term("PTH", "1 Día", 1, true, false, false));
+    use(pending).getJSONObject("header").put("vendor", op(
+        "{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1'}}"));
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertTrue(header().isNull("dueDate"));
+  }
+
+  @Test
+  void aVendorChangeToASupplierWithNoTermAlsoFallsBackToTheHeaderFirstOption() throws Exception {
+    vendorTermId = null;
+    defaultTerm = null;
+    headerDefaultTermId = "PTH";
+    termsById.put("PTH", term("PTH", "1 Día", 1, true, false, false));
+
+    assertSaved(apply("{op:'selectVendor',id:'V2'}"));
+
+    assertEquals("PTH", header().getJSONObject("paymentTerms").getString("id"));
+  }
+
+  // ---------------------------- why the due date moved (ETP-6360 F3)
+
+  @Test
+  void aTypedWeekendDateIsRememberedAndTheShiftIsFlaggedAsTheCause() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+
+    // 2026-11-02 + 5 is Saturday: the term moves it to Monday
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-07'}"));
+
+    assertEquals("2026-11-07", header().getString("requestedDueDate"));
+    assertTrue(header().getBoolean("dueDateShifted"));
+    assertEquals("2026-11-09", header().getString("dueDate"));
+  }
+
+  @Test
+  void aTypedBusinessDayIsRememberedButNothingIsShifted() throws Exception {
+    simpleTermsByDays.put(7L, term("PT7", "7 Días", 7, true, false, true));
+
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-09'}"));
+
+    assertEquals("2026-11-09", header().getString("requestedDueDate"));
+    assertFalse(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void aTermWithoutNextBusinessDayDoesNotShiftAWeekendDate() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, false));
+
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-07'}"));
+
+    assertEquals("2026-11-07", header().getString("dueDate"));
+    assertFalse(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void aProposalOfANewTermFlagsTheShiftToo() throws Exception {
+    // no 5-day term yet: the one to create gets the default next business day setting
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-07'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertEquals("2026-11-07", header().getString("requestedDueDate"));
+    assertEquals(header().getString("dueDate").equals("2026-11-09"),
+        header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void pickingATermDirectlyClearsTheRequestedDateAndTheFlag() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    apply("{op:'setHeader',dueDate:'2026-11-07'}");
+    assertTrue(header().getBoolean("dueDateShifted"));
+
+    assertSaved(apply("{op:'setHeader',paymentTermId:'PT1'}"));
+
+    assertTrue(header().isNull("requestedDueDate"));
+    assertFalse(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void anInvoiceDateChangeClearsTheExplanation() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    apply("{op:'setHeader',dueDate:'2026-11-07'}");
+
+    assertSaved(apply("{op:'setHeader',invoiceDate:'2026-11-09'}"));
+
+    assertTrue(header().isNull("requestedDueDate"));
+    assertFalse(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void aPrintedWeekendDateOnANextBusinessDayTermFlagsTheShiftWithoutARequestedDate()
+      throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    initializeFrom("{payment_deadlines:[{date:'2026-11-07'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("requestedDueDate"), "nothing was typed");
+    assertEquals("2026-11-07", header().getString("printedDueDate"));
+    assertTrue(header().getBoolean("dueDateShifted"));
+    assertEquals("2026-11-09", header().getString("dueDate"));
+  }
+
+  @Test
+  void aPrintedDateThatDiffersForAnotherReasonIsNotFlagged() throws Exception {
+    // the printed date is a business day: the shown date is the same, nothing to explain
+    simpleTermsByDays.put(7L, term("PT7", "7 Días", 7, true, false, true));
+    initializeFrom("{payment_deadlines:[{date:'2026-11-09'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertFalse(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void typingTheDateTheFieldAlreadyShowsDropsTheStaleExplanationWithoutMarkingTheDocument()
+      throws Exception {
+    // both days resolve to the same term and the same native date: the payment state is equal
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    simpleTermsByDays.put(7L, term("PT5", "5 Días", 5, true, false, true));
+    apply("{op:'setHeader',dueDate:'2026-11-07'}");
+    assertTrue(header().getBoolean("dueDateShifted"));
+    state.adjusted = false;
+
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-09'}"));
+
+    assertEquals("2026-11-09", header().getString("requestedDueDate"));
+    assertFalse(header().getBoolean("dueDateShifted"));
+    assertFalse(state.adjusted, "an equivalent payment value is not an edit");
+  }
+
+  // ---------------------------- the edges of the days range (ETP-6360)
+
+  /** Moves the invoice date, then types a due date, in one request. */
+  private NeoResponse applyInvoiceDateThenDueDate(String invoiceDate, String dueDate)
+      throws Exception {
+    return apply("{op:'setHeader',invoiceDate:'" + invoiceDate + "'}",
+        "{op:'setHeader',dueDate:'" + dueDate + "'}");
+  }
+
+  @Test
+  void theZeroDayTermDoesNotMoveToTheNextBusinessDay() {
+    assertFalse(com.etendoerp.go.schemaforge.handlers.PaymentTermCreateDefaults
+        .defaultNextBusinessDay(0), "«Inmediato» is due the very day of the invoice");
+    assertTrue(com.etendoerp.go.schemaforge.handlers.PaymentTermCreateDefaults
+        .defaultNextBusinessDay(1));
+  }
+
+  @Test
+  void aDueDateEqualToTheInvoiceDateProposesTheImmediateTermDueThatSameDay() throws Exception {
+    assertSaved(apply("{op:'setHeader',dueDate:'2026-11-02'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    JSONObject proposed = header().getJSONObject("proposedPaymentTerms");
+    assertEquals("Inmediato", proposed.getString("name"));
+    assertEquals(0, proposed.getInt("days"));
+    assertEquals("2026-11-02", header().getString("dueDate"), "due on the invoice date");
+  }
+
+  @Test
+  void aZeroDayProposalKeepsAWeekendInvoiceDateBecauseItNeverShifts() throws Exception {
+    // 2026-11-07 is a Saturday: a next-business-day term would move the date to Monday
+    assertSaved(applyInvoiceDateThenDueDate("2026-11-07", "2026-11-07"));
+
+    assertEquals(0, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("2026-11-07", header().getString("dueDate"));
+    assertFalse(header().getBoolean("dueDateShifted"), "the 0-day term has no shift to explain");
+  }
+
+  @Test
+  void aOneDayProposalOnTheSameWeekendDoesShiftSoTheZeroDayFlagIsTheOnlyDifference()
+      throws Exception {
+    // Friday 2026-11-06 + 1 is Saturday: the proposed 1-day term has next business day on
+    assertSaved(applyInvoiceDateThenDueDate("2026-11-06", "2026-11-07"));
+
+    assertEquals(1, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("2026-11-09", header().getString("dueDate"));
+    assertTrue(header().getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void aNewNumberOfZeroDaysIsAValidImmediateTerm() throws Exception {
+    assertSaved(apply("{op:'setHeader',newPaymentTermDays:0}"));
+
+    assertEquals("Inmediato", header().getJSONObject("proposedPaymentTerms").getString("name"));
+    assertEquals("2026-11-02", header().getString("dueDate"));
+  }
+
+  @Test
+  void theLastValidDayCountIs365AndOneMoreIsAnInvalidValueAtEdit() throws Exception {
+    assertSaved(apply("{op:'setHeader',dueDate:'2027-11-02'}"));
+    assertEquals(365, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("365 Días", header().getJSONObject("proposedPaymentTerms").getString("name"));
+    String before = commit();
+
+    assertRefusal(apply("{op:'setHeader',dueDate:'2027-11-03'}"), 422, "invalid_value");
+    assertRefusal(apply("{op:'setHeader',newPaymentTermDays:366}"), 422, "invalid_value");
+    assertEquals(before, state.currentData, "a refused edit leaves the document as it was");
+  }
+
+  @Test
+  void aNewNumberOfExactly365DaysIsAccepted() throws Exception {
+    assertSaved(apply("{op:'setHeader',newPaymentTermDays:365}"));
+
+    assertEquals(365, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+  }
+
+  @Test
+  void aPrintedDueDate365DaysAwayStartsAsAProposal() throws Exception {
+    initializeFrom("{payment_deadlines:[{date:'2027-11-02'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertEquals(365, header().getJSONObject("proposedPaymentTerms").getInt("days"));
+    assertEquals("2027-11-02", header().getString("dueDate"));
+  }
+
+  @Test
+  void aPrintedDueDate366DaysAwayLeavesTheFieldEmptyAtInitialization() throws Exception {
+    initializeFrom("{payment_deadlines:[{date:'2027-11-03'}]}");
+
+    assertSaved(apply("{op:'setHeader',documentNo:'FC-2'}"));
+
+    assertTrue(header().isNull("paymentTerms"));
+    assertTrue(header().isNull("proposedPaymentTerms"));
+    assertTrue(header().isNull("dueDate"));
+    assertEquals("2027-11-03", header().getString("printedDueDate"), "the printed date is kept");
+  }
+
+  // ---------------------------- reading a proposal whose due date was already explained
+
+  private void storeShiftedProposalOf5Days() throws Exception {
+    storeProposalOf5Days();
+    pending.getJSONObject("header").put("dueDate", "2026-11-09")
+        .put("requestedDueDate", "2026-11-07").put("dueDateShifted", true);
+  }
+
+  @Test
+  void readingAProposalKeepsTheShiftExplanationWhenTheNewTermStillShiftsTheTypedDate()
+      throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    storeShiftedProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    JSONObject head = pending.getJSONObject("header");
+    assertEquals("PT5", head.getJSONObject("paymentTerms").getString("id"));
+    assertEquals("2026-11-09", head.getString("dueDate"));
+    assertTrue(head.getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void readingAProposalDropsTheShiftExplanationWhenTheNewTermNoLongerShiftsTheDate()
+      throws Exception {
+    // a term created by hand meanwhile without the next business day setting: Saturday stays
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, false));
+    storeShiftedProposalOf5Days();
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    JSONObject head = pending.getJSONObject("header");
+    assertEquals("2026-11-07", head.getString("dueDate"));
+    assertFalse(head.getBoolean("dueDateShifted"), "the date equals the typed one now");
+  }
+
+  @Test
+  void readingAProposalNeverStartsAnExplanationThatWasNotThere() throws Exception {
+    simpleTermsByDays.put(5L, term("PT5", "5 Días", 5, true, false, true));
+    storeShiftedProposalOf5Days();
+    pending.getJSONObject("header").put("dueDateShifted", false);
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    assertFalse(pending.getJSONObject("header").getBoolean("dueDateShifted"));
+  }
+
+  @Test
+  void readingAProposalWithDaysOutsideTheRangeLeavesItUntouched() throws Exception {
+    simpleTermsByDays.put(366L, term("PT366", "366 Días", 366, true, false, true));
+    JSONObject head = headerOfDoc();
+    head.put("paymentTerms", JSONObject.NULL).put("dueDate", "2027-11-03")
+        .put("proposedPaymentTerms", op("{name:'366 Días',days:366,scopeKey:'C:O'}"));
+
+    InvoiceInboxPaymentTerms.refreshProposal(pending, row);
+
+    assertTrue(pending.getJSONObject("header").isNull("paymentTerms"));
+    assertEquals(366, pending.getJSONObject("header").getJSONObject("proposedPaymentTerms")
+        .getInt("days"));
   }
 }
