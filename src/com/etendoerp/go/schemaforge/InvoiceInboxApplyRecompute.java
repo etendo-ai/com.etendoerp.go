@@ -216,7 +216,8 @@ final class InvoiceInboxApplyRecompute {
     if (TOTAL_PRINTED.equals(header.optString(K_TOTAL_SOURCE))) {
       return;
     }
-    InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(edit.lines(), scale);
+    InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(edit.lines(), scale,
+        InvoiceInboxTotals.headerDiscount(header));
     header.put(K_TOTAL_AMOUNT, totals == null ? 0 : totals.total().doubleValue());
   }
 

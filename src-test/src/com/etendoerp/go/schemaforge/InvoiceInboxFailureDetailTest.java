@@ -52,6 +52,22 @@ class InvoiceInboxFailureDetailTest {
   }
 
   @Test
+  @DisplayName("a refusal with message keys stores them and they parse back; without keys the param is absent (ETP-6361)")
+  void refusalMessageKeysRoundTrip() {
+    InvoiceInboxFailureDetail.Detail keyed = InvoiceInboxFailureDetail.ofRefusal(
+        "The Period does not exist or it is not opened", List.of("PeriodNotAvailable"));
+    InvoiceInboxFailureDetail.Detail parsed = InvoiceInboxFailureDetail.parse(keyed.stored()).orElseThrow();
+
+    assertEquals("refused", parsed.code());
+    assertEquals(List.of("PeriodNotAvailable"), parsed.params().get("messageKeys"));
+    assertEquals("The Period does not exist or it is not opened", parsed.text());
+
+    InvoiceInboxFailureDetail.Detail plain = InvoiceInboxFailureDetail.ofRefusal("x", List.of());
+    assertFalse(plain.params().containsKey("messageKeys"));
+    assertFalse(InvoiceInboxFailureDetail.ofRefusal("x").params().containsKey("messageKeys"));
+  }
+
+  @Test
   @DisplayName("build and parse round trip keeps the code, the params and the English text")
   void roundTrip() {
     InvoiceInboxFailureDetail.Detail built = InvoiceInboxFailureDetail.of(

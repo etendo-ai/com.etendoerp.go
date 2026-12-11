@@ -110,7 +110,7 @@ public final class InvoiceInboxSummary {
     int scale = currency == null || currency.getStandardPrecision() == null ? 2
         : currency.getStandardPrecision().intValue();
     InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(document.optJSONArray(K_LINES),
-        scale);
+        scale, InvoiceInboxTotals.headerDiscount(header));
     if (totals != null && totals.total() != null) {
       return totals.total().setScale(scale, RoundingMode.HALF_UP);
     }
@@ -141,7 +141,7 @@ public final class InvoiceInboxSummary {
     int scale = currency == null || currency.getStandardPrecision() == null ? 2
         : currency.getStandardPrecision().intValue();
     InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(document.optJSONArray(K_LINES),
-        scale);
+        scale, InvoiceInboxTotals.headerDiscount(header));
     BigDecimal lines = totals == null ? BigDecimal.ZERO.setScale(scale) : totals.total();
     BigDecimal printed = new BigDecimal(header.opt(K_TOTAL_AMOUNT).toString()).setScale(scale,
         RoundingMode.HALF_UP);

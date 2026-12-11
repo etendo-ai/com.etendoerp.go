@@ -648,6 +648,7 @@ com.etendoerp.go.signup.SignupApiServletTest
 com.etendoerp.go.signup.SignupRequestTest
 com.etendoerp.go.startup.BillingReconciliationScheduleStartupTest
 com.etendoerp.go.startup.CostingCadenceStartupTest
+com.etendoerp.go.startup.InvoiceInboxPurgeConfigStartupTest
 com.etendoerp.go.startup.InvoiceInboxSweeperStartupTest
 com.etendoerp.go.startup.NeoAccessStartupTest
 com.etendoerp.go.startup.StoredColumnQueueScheduleStartupTest

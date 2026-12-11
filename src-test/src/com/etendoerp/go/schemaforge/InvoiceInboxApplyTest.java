@@ -684,6 +684,78 @@ class InvoiceInboxApplyTest {
     assertTrue(state.adjusted);
   }
 
+  // ------------------------------------------------------------------ the global discount (ETP-6361)
+
+  @Test
+  void setHeaderStoresAGlobalDiscountAndMarksTheDocumentAdjusted() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertEquals(10.0, header().getDouble("discount"), 0.0);
+    assertTrue(state.adjusted);
+    assertWritten();
+  }
+
+  @Test
+  void theTotalFollowsTheGlobalDiscount() throws Exception {
+    // two lines: 10 x 10 and 2 x 20 = 140 net at 21 %; 10 % off: 126 + 26.46
+    apply("{op:'setHeader',discount:10}");
+
+    assertEquals(152.46, header().getDouble("totalAmount"), 0.0001);
+  }
+
+  @Test
+  void aZeroOrNullDiscountRemovesTheKey() throws Exception {
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:0}");
+    assertFalse(header().has("discount"));
+
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:null}");
+    assertFalse(header().has("discount"));
+  }
+
+  @Test
+  void theLimitsOfTheDiscountAreZeroAndOneHundredInclusive() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:100}"));
+    assertEquals(100.0, header().getDouble("discount"), 0.0);
+    assertSaved(apply("{op:'setHeader',discount:0.0001}"));
+  }
+
+  @Test
+  void aDiscountOutOfRangeOrNotANumberIsRefusedAndNothingIsWritten() throws Exception {
+    String before = commit();
+    for (String value : new String[] { "-1", "-0.0001", "100.0001", "150", "'ten'", "true" }) {
+      NeoResponse response = apply("{op:'setHeader',discount:" + value + "}");
+
+      assertRefusal(response, 422, "invalid_discount");
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("discount", error.getString("field"));
+      assertEquals(0, error.getInt("min"));
+      assertEquals(100, error.getInt("max"));
+    }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void anInvalidDiscountNextToAValidEditPersistsNeither() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',documentNo:'FC-9',discount:101}");
+
+    assertRefusal(response, 422, "invalid_discount");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void theSameDiscountAgainWritesNothingAndDoesNotMark() throws Exception {
+    use(doc()).getJSONObject("header").put("discount", 10);
+    String before = commit();
+
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertNothingWritten(before);
+  }
+
   @Test
   void anInvalidDateIsInvalidValue() throws Exception {
     String before = commit();

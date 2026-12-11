@@ -39,7 +39,8 @@ public final class NeoSelectorPolicy {
           new ProductCategorySystemFlagSelectorPolicy(), new SupportUserSelectorPolicy(),
           new PostingAccountCombinationSelectorPolicy()),
       List.of(new ProductPriceSelectorPolicy(), new InventoryProductSelectorPolicy(),
-          new InvoiceLineTaxSifSelectorPolicy(), new ProductSystemCategorySelectorPolicy()));
+          new InvoiceLineTaxSifSelectorPolicy(), new ProductSystemCategorySelectorPolicy(),
+          new VendorSelectorDetailsPolicy()));
 
 
   private static final List<SelectorSearchPolicy> SEARCH_POLICIES =

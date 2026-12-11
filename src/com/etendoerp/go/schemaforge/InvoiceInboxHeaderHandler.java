@@ -17,7 +17,10 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Map;
 import java.util.Set;
+
+import org.codehaus.jettison.json.JSONArray;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
 
@@ -73,6 +76,8 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
       return InvoiceInboxUploadEndpoint.featureDisabled();
     }
     if (context.getEndpointType() != NeoEndpointType.ACTION) {
+      // ETP-6361: the list search by linked vendor must not drop the documents without one.
+      InvoiceInboxVendorSearch.rewrite(context);
       return null;
     }
     return dispatchAction(context);
@@ -111,6 +116,47 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
     // A GET on an action means "list": there is nothing to list for discard.
     return post ? InvoiceInboxDiscard.discard(context.getRecordId())
         : NeoResponse.error(405, "The discard action only supports POST");
+  }
+
+  /**
+   * ETP-6361: the list order. {@code PROCESSING} rows first, the requested sort next with its
+   * empty values last in both directions, the newest first as tie-break ({@link InvoiceInboxListOrder}).
+   * Applies to the list the SPA shows, and runs with the flag already judged by {@link #handle}:
+   * the pre-phase refuses a request without the flag before the list is built. The filtered set keeps
+   * the readable client/organization restrictions of the default list.
+   */
+  @Override
+  public NeoOrderedPage orderedPage(NeoContext context, NeoListAggregateQuery filteredSet,
+      int startRow, int pageSize) {
+    Map<String, String> params = context.getQueryParams();
+    String sortBy = params == null ? null : params.get("_sortBy");
+    return new NeoOrderedPage(
+        filteredSet.orderedIds(InvoiceInboxListOrder.orderBy(sortBy), startRow, pageSize),
+        filteredSet.count());
+  }
+
+  /**
+   * ETP-6361: adds the vendor state to every record of the LIST (the Proveedor cell's second line), see
+   * {@link InvoiceInboxVendorState}. Only a CRUD list read: a single record, the actions and the other
+   * sub-endpoints (selectors, defaults, callouts...) are untouched.
+   */
+  @Override
+  public NeoResponse afterHandle(NeoContext context) {
+    if (context.getEndpointType() != NeoEndpointType.CRUD || context.getRecordId() != null) {
+      return null;
+    }
+    JSONArray rows = NeoHandlerUtils.extractGetDataArray(context);
+    if (rows == null) {
+      return null;
+    }
+    InvoiceInboxVendorState.enrich(rows);
+    return NeoResponse.ok(context.getPreviousResult().getBody());
+  }
+
+  /** {@inheritDoc} The keys {@link #afterHandle} adds to a list record (see {@link InvoiceInboxVendorState}). */
+  @Override
+  public Set<String> responseEnrichedFields() {
+    return InvoiceInboxVendorState.RESPONSE_KEYS;
   }
 
   @Override

@@ -584,4 +584,29 @@ class InvoiceInboxValidatorTest {
     assertEquals(InvoiceInboxValidator.FOREIGN_RECEIVER, result.getErrorCode());
     assertFalse(result.getMissing().contains("vendorAddress"));
   }
+
+  // ---------------------------------------------------------------- the global discount (ETP-6361)
+
+  @Test
+  @DisplayName("a global discount between 0 and 100 (both included), or none, keeps the document valid")
+  void aUsableGlobalDiscountIsValid() throws Exception {
+    for (Object discount : new Object[] { 0, 0.0001, 12.5, 100 }) {
+      JSONObject document = complete();
+      header(document).put("discount", discount);
+      assertTrue(validate(document).isValid(), "discount " + discount);
+    }
+    JSONObject withNull = complete();
+    header(withNull).put("discount", JSONObject.NULL);
+    assertTrue(validate(withNull).isValid(), "a null discount is no discount");
+  }
+
+  @Test
+  @DisplayName("a global discount out of range or not a number is reported missing as discount")
+  void anUnusableGlobalDiscountIsReported() throws Exception {
+    for (Object discount : new Object[] { -1, -0.0001, 100.0001, 150, "ten" }) {
+      JSONObject document = complete();
+      header(document).put("discount", discount);
+      assertMissing(document, "discount");
+    }
+  }
 }
