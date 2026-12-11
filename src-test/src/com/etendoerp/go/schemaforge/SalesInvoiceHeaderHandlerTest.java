@@ -96,6 +96,7 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.AbstractInvoiceHeaderHandler
  * @covers com.etendoerp.go.schemaforge.VerifactuInvTypeGuard
  */
 public class SalesInvoiceHeaderHandlerTest {
@@ -1245,6 +1246,59 @@ public class SalesInvoiceHeaderHandlerTest {
       assertEquals(422, result.getHttpStatus());
       Mockito.verify(totalDiscountService, Mockito.never()).recalculate(anyString(),
           anyBoolean());
+      Mockito.verify(processInvoiceUtil, Mockito.never()).process(any(), any(), any(), any(),
+          any(), any(), any());
+    }
+  }
+
+  /**
+   * ETP-6693: a record-process guard that refuses the completion (an empty mandatory custom field) answers
+   * its 422 before the total discount is recalculated and before the document action runs: a pre-hook refusal
+   * does not roll those writes back.
+   */
+  @Test
+  public void handle_completionRefusedByARecordProcessGuard_returnsBeforeTheDiscountAndTheProcess()
+      throws Exception {
+    JSONObject body = new JSONObject().put("documentAction", "CO");
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("PATCH")
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId("ar-inv-guarded")
+        .requestBody(body)
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+    TotalDiscountService totalDiscountService = mock(TotalDiscountService.class);
+    SalesInvoiceHeaderHandler handler = handlerWithTotalDiscountMock(totalDiscountService);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+         MockedStatic<NeoRecordProcessGuards> guards = Mockito.mockStatic(NeoRecordProcessGuards.class)) {
+      obContextMock.when(() -> OBContext.setAdminMode(anyBoolean())).thenAnswer(i -> null);
+      obContextMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false); // no unpriced line: only the guard can refuse
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+      guards.when(() -> NeoRecordProcessGuards.beforeDocAction(any(), eq("ar-inv-guarded"), eq("CO")))
+          .thenReturn(NeoResponse.error(422, "custom field is mandatory"));
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      guards.verify(() -> NeoRecordProcessGuards.beforeDocAction(any(), eq("ar-inv-guarded"), eq("CO")));
+      Mockito.verify(totalDiscountService, Mockito.never()).recalculate(anyString(), anyBoolean());
       Mockito.verify(processInvoiceUtil, Mockito.never()).process(any(), any(), any(), any(),
           any(), any(), any());
     }

@@ -67,6 +67,7 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  *
  * @covers com.etendoerp.go.attributes.AttributeValueEventHandler
  * @covers com.etendoerp.go.attributes.AttributeTenantWriteGuard
+ * @covers com.etendoerp.go.attributes.CustomFieldMandatory
  */
 public class AttributeValueEventHandlerTest {
 
@@ -92,7 +93,7 @@ public class AttributeValueEventHandlerTest {
   @Before
   public void wire() throws Exception {
     resetObservedEntities();
-    for (String name : new String[] { "attributeDefinition", "recordId", "client", "organization" }) {
+    for (String name : new String[] { "attributeDefinition", "recordId", "client", "organization", "active" }) {
       Property property = mock(Property.class);
       when(property.getName()).thenReturn(name);
       when(entity.getProperty(name)).thenReturn(property);
@@ -463,5 +464,127 @@ public class AttributeValueEventHandlerTest {
     resolver.verify(() -> AttributeTargetResolver.findTargetRecord(any(), any(), any(), any(), any()), never());
     OBException refused = assertThrows(OBException.class, () -> guard.onDelete(event));
     assertEquals("Record not found", refused.getMessage());
+  }
+
+  // --- mandatory fields (ETP-6693): a mandatory value cannot be deleted or deactivated -----------------
+
+  private void definitionIsMandatory(boolean mandatory) {
+    when(definition.isActive()).thenReturn(true);
+    when(definition.isMandatory()).thenReturn(mandatory);
+    when(definition.getName()).thenReturn("Color");
+  }
+
+  /** The value row goes from active to {@code activeAfter}, everything else unchanged. */
+  private EntityUpdateEvent updateSettingActive(boolean activeBefore, boolean activeAfter) {
+    EntityUpdateEvent event = passingUpdate();
+    Property active = entity.getProperty("active");
+    when(event.getPreviousState(active)).thenReturn(activeBefore);
+    current.put("active", activeAfter);
+    return event;
+  }
+
+  @Test
+  public void theActiveValueOfAMandatoryFieldCannotBeDeleted() {
+    updateOf(OWN_CLIENT, OWN_ORG);
+    EntityDeleteEvent event = deleteOf();
+    when(value.get("active")).thenReturn(true);
+    definitionIsMandatory(true);
+    recordIsEditable(true);
+
+    assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_MANDATORY);
+  }
+
+  @Test
+  public void anInactiveValueOrAValueOfAnOptionalFieldCanBeDeleted() {
+    updateOf(OWN_CLIENT, OWN_ORG);
+    EntityDeleteEvent event = deleteOf();
+    recordIsEditable(true);
+
+    definitionIsMandatory(true);
+    when(value.get("active")).thenReturn(false);
+    assertDoesNotThrow(() -> handler.onDelete(event));
+
+    definitionIsMandatory(false);
+    when(value.get("active")).thenReturn(true);
+    assertDoesNotThrow(() -> handler.onDelete(event));
+
+    definitionIsMandatory(true);
+    when(definition.isActive()).thenReturn(false); // an inactive definition is neither required nor protected
+    assertDoesNotThrow(() -> handler.onDelete(event));
+  }
+
+  /** Ownership and lock answer first: a closed record keeps its own refusal, an orphan or foreign row none. */
+  @Test
+  public void theMandatoryDeleteRefusalComesAfterTheLockAndOwnershipChecks() {
+    updateOf(OWN_CLIENT, OWN_ORG);
+    EntityDeleteEvent event = deleteOf();
+    when(value.get("active")).thenReturn(true);
+    definitionIsMandatory(true);
+
+    recordIsEditable(false);
+    assertRefusedWith(() -> handler.onDelete(event), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+
+    recordIsEditable(true);
+    resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), any(), anyString(), anyList(), any()))
+        .thenReturn(null); // an orphan: nothing is left without the value
+    assertDoesNotThrow(() -> handler.onDelete(event));
+  }
+
+  @Test
+  public void anotherTenantsMandatoryValueDeleteIsLeftToTheGuard() {
+    updateOf(OTHER_CLIENT, OTHER_ORG);
+    EntityDeleteEvent event = deleteOf();
+    when(value.get("active")).thenReturn(true);
+    definitionIsMandatory(true);
+    recordIsEditable(true);
+
+    assertDoesNotThrow(() -> handler.onDelete(event)); // a keyed refusal would confirm that the row exists
+  }
+
+  @Test
+  public void deactivatingTheValueOfAMandatoryFieldIsRefused() {
+    EntityUpdateEvent event = updateSettingActive(true, false);
+    definitionIsMandatory(true);
+    recordIsEditable(true);
+
+    assertRefusedWith(() -> handler.onUpdate(event), ConfigurableAttributeRules.MSG_MANDATORY);
+  }
+
+  @Test
+  public void deactivatingAValueOfAnOptionalFieldOrReactivatingOneIsAccepted() {
+    recordIsEditable(true);
+
+    EntityUpdateEvent optional = updateSettingActive(true, false);
+    definitionIsMandatory(false);
+    assertDoesNotThrow(() -> handler.onUpdate(optional));
+
+    EntityUpdateEvent reactivation = updateSettingActive(false, true);
+    definitionIsMandatory(true);
+    assertDoesNotThrow(() -> handler.onUpdate(reactivation));
+
+    EntityUpdateEvent stillActive = updateSettingActive(true, true);
+    assertDoesNotThrow(() -> handler.onUpdate(stillActive));
+  }
+
+  @Test
+  public void theMandatoryDeactivationRefusalComesAfterTheLockAndOwnershipChecks() {
+    definitionIsMandatory(true);
+    EntityUpdateEvent locked = updateSettingActive(true, false);
+    recordIsEditable(false);
+    assertRefusedWith(() -> handler.onUpdate(locked), ConfigurableAttributeRules.MSG_RECORD_NOT_EDITABLE);
+
+    recordIsEditable(true);
+    EntityUpdateEvent foreignOrg = updateOf(OWN_CLIENT, OTHER_ORG);
+    assertRefusedWith(() -> handler.onUpdate(foreignOrg), ConfigurableAttributeRules.MSG_ORG_NOT_READABLE);
+  }
+
+  @Test
+  public void anotherTenantsMandatoryValueDeactivationIsLeftToTheGuard() {
+    EntityUpdateEvent event = updateOf(OTHER_CLIENT, OTHER_ORG);
+    definitionIsMandatory(true);
+    when(event.getPreviousState(entity.getProperty("active"))).thenReturn(true);
+    current.put("active", false);
+
+    assertDoesNotThrow(() -> handler.onUpdate(event));
   }
 }

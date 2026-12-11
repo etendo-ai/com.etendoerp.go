@@ -25,12 +25,17 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Map;
 
 import org.hibernate.Session;
+import org.hibernate.engine.spi.EntityEntry;
+import org.hibernate.engine.spi.PersistenceContext;
+import org.hibernate.engine.spi.SessionImplementor;
+import org.hibernate.engine.spi.Status;
 import org.hibernate.query.Query;
 import org.junit.After;
 import org.junit.Before;
@@ -59,6 +64,7 @@ import com.etendoerp.go.schemaforge.data.ETGOAttrDefOption;
  * audited like every other one. Entity events are mocked.
  *
  * @covers com.etendoerp.go.attributes.AttributeOptionEventHandler
+ * @covers com.etendoerp.go.attributes.CustomFieldMandatory
  */
 public class AttributeOptionEventHandlerTest {
 
@@ -78,6 +84,7 @@ public class AttributeOptionEventHandlerTest {
   private MockedStatic<OBContext> contextStatic;
   private MockedStatic<NeoMessageText> messages;
   private Query<Long> usage;
+  private PersistenceContext persistence;
 
   @Before
   @SuppressWarnings("unchecked")
@@ -112,7 +119,9 @@ public class AttributeOptionEventHandlerTest {
     triggerHandler.when(TriggerHandler::getInstance).thenReturn(triggers);
 
     usage = mock(Query.class);
-    Session session = mock(Session.class);
+    Session session = mock(Session.class, withSettings().extraInterfaces(SessionImplementor.class));
+    persistence = mock(PersistenceContext.class);
+    when(((SessionImplementor) session).getPersistenceContext()).thenReturn(persistence);
     when(session.createQuery(anyString(), any(Class.class))).thenReturn(usage);
     OBDal dal = mock(OBDal.class);
     when(dal.getSession()).thenReturn(session);
@@ -260,5 +269,134 @@ public class AttributeOptionEventHandlerTest {
         assertEquals("Record not found", e.getMessage());
       }
     }
+  }
+
+  // --- mandatory list fields (ETP-6693): the last active option stays ---------------------------------
+
+  private void definitionIsMandatory(boolean mandatory) {
+    when(definition.isActive()).thenReturn(true);
+    when(definition.isMandatory()).thenReturn(mandatory);
+  }
+
+  /** The option's own key is used by no value; then {@code otherActiveOptions} others are active. */
+  private void otherActiveOptions(long otherActiveOptions) {
+    when(usage.uniqueResult()).thenReturn(0L, otherActiveOptions);
+  }
+
+  private EntityUpdateEvent deactivation() {
+    previous.put(ETGOAttrDefOption.PROPERTY_ACTIVE, true);
+    current.put(ETGOAttrDefOption.PROPERTY_ACTIVE, false);
+    return update();
+  }
+
+  private EntityDeleteEvent deletionOfAnActiveOption() {
+    EntityDeleteEvent event = mock(EntityDeleteEvent.class);
+    when(event.getTargetInstance()).thenReturn(option);
+    when(option.isActive()).thenReturn(true);
+    when(option.getId()).thenReturn("OPTION-A");
+    return event;
+  }
+
+  @Test
+  public void theLastActiveOptionOfAMandatoryListCannotBeDeactivated() {
+    definitionIsMandatory(true);
+    otherActiveOptions(0L);
+
+    assertRefused(ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION, () -> handler.onUpdate(deactivation()));
+  }
+
+  @Test
+  public void anOptionOfAMandatoryListCanBeDeactivatedWhileAnotherIsActive() {
+    definitionIsMandatory(true);
+    otherActiveOptions(1L);
+
+    handler.onUpdate(deactivation());
+  }
+
+  @Test
+  public void theLastActiveOptionOfAnOptionalOrInactiveListCanBeDeactivated() {
+    definitionIsMandatory(false);
+    otherActiveOptions(0L);
+    handler.onUpdate(deactivation());
+
+    definitionIsMandatory(true);
+    when(definition.isActive()).thenReturn(false); // an inactive mandatory field binds nothing
+    otherActiveOptions(0L);
+    handler.onUpdate(deactivation());
+  }
+
+  @Test
+  public void theOtherActiveOptionsAreCountedWithoutTheOneBeingDeactivated() {
+    definitionIsMandatory(true);
+    otherActiveOptions(1L);
+    EntityUpdateEvent event = deactivation();
+    when(option.getId()).thenReturn("OPTION-A");
+
+    handler.onUpdate(event);
+
+    org.mockito.Mockito.verify(usage).setParameter("excluded", "OPTION-A");
+  }
+
+  @Test
+  public void theLastActiveOptionOfAMandatoryListCannotBeDeleted() {
+    definitionIsMandatory(true);
+    otherActiveOptions(0L);
+    EntityDeleteEvent event = deletionOfAnActiveOption();
+
+    assertRefused(ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION, () -> handler.onDelete(event));
+  }
+
+  @Test
+  public void anActiveOptionOfAMandatoryListCanBeDeletedWhileAnotherIsActive() {
+    definitionIsMandatory(true);
+    otherActiveOptions(2L);
+
+    handler.onDelete(deletionOfAnActiveOption());
+  }
+
+  @Test
+  public void anInactiveOptionCanAlwaysBeDeleted() {
+    definitionIsMandatory(true);
+    otherActiveOptions(0L);
+    EntityDeleteEvent event = deletionOfAnActiveOption();
+    when(option.isActive()).thenReturn(false);
+
+    handler.onDelete(event);
+  }
+
+  /** Deleting the definition removes its options with it (cascade): its last option goes too. */
+  @Test
+  public void theLastOptionGoesWhenItsDefinitionIsBeingDeleted() {
+    definitionIsMandatory(true);
+    otherActiveOptions(0L);
+    EntityEntry entry = mock(EntityEntry.class);
+    when(entry.getStatus()).thenReturn(Status.DELETED);
+    when(persistence.getEntry(definition)).thenReturn(entry);
+
+    handler.onDelete(deletionOfAnActiveOption());
+  }
+
+  @Test
+  public void anOptionInUseKeepsItsInUseRefusalBeforeTheMandatoryListRule() {
+    definitionIsMandatory(true);
+    usedBy(1L);
+
+    assertRefused(ConfigurableAttributeRules.MSG_OPTION_IN_USE, () -> handler.onUpdate(deactivation()));
+    assertRefused(ConfigurableAttributeRules.MSG_OPTION_IN_USE, () -> handler.onDelete(deletionOfAnActiveOption()));
+  }
+
+  @Test
+  public void anotherTenantsLastOptionIsLeftToTheGuard() {
+    Client other = mock(Client.class);
+    when(other.getId()).thenReturn("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    when(option.getClient()).thenReturn(other);
+    when(definition.getClient()).thenReturn(other);
+    definitionIsMandatory(true);
+    otherActiveOptions(0L);
+    EntityUpdateEvent update = deactivation();
+    EntityDeleteEvent delete = deletionOfAnActiveOption();
+
+    handler.onUpdate(update);
+    handler.onDelete(delete);
   }
 }
