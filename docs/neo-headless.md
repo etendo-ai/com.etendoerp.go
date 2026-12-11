@@ -2851,7 +2851,25 @@ still guards agreement is each repo's own cases, the DB-backed engine-vs-model i
 one minimal unit per distinct tax). Cases carry optional `scale` per case and `tax.docTaxAmount`
 per line, and `docTaxAmount` on the expected tax rows of a line-based tax.
 
-**Product matching in the inbox (ETP-6051).** `InboxLineMatcher.product` links a line's product when `OcrProductMatch` is certain (one same-name candidate, or the single top similarity at 90 % or more): `matchedBy` is `exact` or `similarity`. When the search cannot settle it (several same-name candidates, a tie, or a top below 90 %) the first candidate with an id is linked anyway with `matchedBy: "suggested"` and the whole candidate list is kept, so the line is complete and the review shows it collapsed with a "Chosen by OCR" tag and that candidate's similarity. The `ambiguous` product state is no longer emitted by the inbox matcher (the MCP review, `OcrLineReview`, keeps its own `suggested` decision and is unchanged); a stored document may still carry it and is handled as before. `selectProduct` on that line follows the usual rule: another candidate replaces it (`matchedBy: manual`, marks the document adjusted), the same one is a no-op and keeps `suggested`.
+**Product matching in the inbox.** Entities without OCR memory keep the ETP-6051 catalog
+policy. A single same-name or highest similarity match is linked, and a doubtful candidate is
+linked as `matchedBy: "suggested"` with alternatives retained for review.
+
+**Optional OCR product memory (ETP-6364).** The line entity may reference a writable internal
+text column through `ETGO_SF_ENTITY.OCR_MEMORY_COLUMN_ID`. The configuration comes from
+`entities.lines.ocrMemory.sourceTextColumn` on the purchase invoice spec. When confirming, the
+inbox uses the reviewed OCR line's stable extraction index to find the original text. Manual lines
+and rows with no original text are ignored. The text is saved onto the actual invoice line within
+the confirmation transaction before completion. The text is absent from generic API payloads and
+form fields. The visible description remains the one reviewed by the user.
+
+The inbox first looks for that text in active lines of completed or closed purchase invoices for
+the linked supplier in the current client and readable organizations. The same text resolves
+automatically with `matchedBy: "history"` when it identifies one active product. Conflicting history
+allows the catalog policy to resolve a confident match, and otherwise the reviewer must choose.
+The opt-in catalog policy uses exact/normalized matches, whole-string similarity or a unique safe
+typo match. A partial name or an unresolved candidate appears as `ambiguous`. Standalone purchase
+invoice OCR keeps its existing catalog policy.
 
 **`ADJUSTED`** is sticky (only ever set) and decided in ONE place, `InvoiceInboxAdjustedPolicy`. An
 operation marks when it changes what is stored (compared at the stored scale, `10` equals `10.0000`,
