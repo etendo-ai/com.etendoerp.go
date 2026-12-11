@@ -4183,7 +4183,16 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     `ReconciliationWriteoffSupport`) still read the outstanding.
   - **Payment Reactivate / Eliminar** (`ReactivatePaymentHandler`) refuse a `REM_SENT` payment with
     `422 ETGO_PaymentInRemittance`: the remittance owns it until it is collected, reactivated or
-    returned.
+    returned. **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658), with
+    the same 422, message key and body (`remittanceId`, `remittanceDocumentNo`), any payment a
+    remittance line references: by `FIN_Payment_ID` (a payment a remittance created, once it is no
+    longer `REM_SENT`: collected, returned) or through one of its schedule details
+    (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a draft remittance that selected an
+    installment before a manual payment took it). Removing deletes those details, which
+    `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger `REM_FIN_PMT_ISINREMITTANCE_TRG`
+    forbid; both used to surface as the generic `500 Payment removal failed` with raw SQL, after the
+    payment had been reactivated. The check runs first, before any reactivation or delete, so the
+    refusal changes nothing. Reactivar does not delete details and keeps the `REM_SENT` check only.
   - **Payment Eliminar on a payment-out paid by bank transfer** (`ReactivatePaymentHandler.handleRemove`):
     a Compras payment keeps its `PSD2_PIS_PAYMENT` attempts, which reference the payment through the
     `psd2_pis_payment_fin_payment` foreign key (no cascade). Deleting the payment with one attached

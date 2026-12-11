@@ -58,14 +58,14 @@ import org.openbravo.model.pricing.pricelist.PriceList;
  *
  * <p>Every id below belongs to the F&B sample data shipped with the core.
  */
-final class RemittanceSampleDataFixtures {
+public final class RemittanceSampleDataFixtures {
 
   /** F&B International Group. */
   static final String CLIENT_ID = "23C59575B9CF467C9620760EB255B389";
   /** «F&B International Group Admin». */
   static final String ADMIN_ROLE_ID = "42D0EEB1C66F497A90DD526DC597E6F0";
   /** «F&B España, S.A», the legal entity that owns the EUR bank account. */
-  static final String SPAIN_ORG_ID = "B843C30461EA4501935CB1D125C9C25A";
+  public static final String SPAIN_ORG_ID = "B843C30461EA4501935CB1D125C9C25A";
   /** «Cuenta de Banco»: the EUR bank account of F&B España, S.A. */
   static final String EUR_BANK_ACCOUNT_ID = "DEDDE613C5314ACD8DCC60C474D1A107";
 
@@ -88,7 +88,7 @@ final class RemittanceSampleDataFixtures {
   /** A net amount whose 21 % VAT gives a gross of exactly {@link #SALES_DUE_AMOUNT}. */
   private static final BigDecimal SALES_NET_AMOUNT = new BigDecimal("33.81");
   /** The amount of every sales due {@link #openSalesDue} creates. */
-  static final BigDecimal SALES_DUE_AMOUNT = new BigDecimal("40.91");
+  public static final BigDecimal SALES_DUE_AMOUNT = new BigDecimal("40.91");
 
   private static int invoiceSequence;
 
@@ -96,20 +96,20 @@ final class RemittanceSampleDataFixtures {
   }
 
   /** The F&B sample client. */
-  static Client client() {
+  public static Client client() {
     Client client = OBDal.getInstance().get(Client.class, CLIENT_ID);
     assertNotNull("the F&B sample client", client);
     return client;
   }
 
   /** Runs as the F&B admin role on {@code orgId}, in administrator mode. */
-  static void asSampleAdmin(String orgId) {
+  public static void asSampleAdmin(String orgId) {
     OBContext.setOBContext("100", ADMIN_ROLE_ID, CLIENT_ID, orgId);
     OBContext.setAdminMode(true);
   }
 
   /** The EUR bank account of F&B España, S.A, given {@code iban} (Spain) in this transaction. */
-  static FIN_FinancialAccount eurBankAccount(String iban) {
+  public static FIN_FinancialAccount eurBankAccount(String iban) {
     FIN_FinancialAccount account = OBDal.getInstance().get(FIN_FinancialAccount.class,
         EUR_BANK_ACCOUNT_ID);
     assertNotNull("the F&B EUR bank account", account);
@@ -139,7 +139,7 @@ final class RemittanceSampleDataFixtures {
    * session's own connection: nothing is committed. Two invoices of the same {@code invoiceDate}
    * share partner and due date, so a GGPD grouping merges their dues.
    */
-  static FIN_PaymentScheduleDetail openSalesDue(FIN_FinancialAccount account,
+  public static FIN_PaymentScheduleDetail openSalesDue(FIN_FinancialAccount account,
       LocalDate invoiceDate) {
     Client client = account.getClient();
     Date date = day(invoiceDate);
@@ -212,7 +212,7 @@ final class RemittanceSampleDataFixtures {
     return due;
   }
 
-  static Date day(LocalDate date) {
+  public static Date day(LocalDate date) {
     return Date.from(date.atStartOfDay(ZoneId.systemDefault()).toInstant());
   }
 }
