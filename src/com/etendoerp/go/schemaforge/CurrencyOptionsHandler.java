@@ -85,6 +85,7 @@ public class CurrencyOptionsHandler implements NeoHandler {
   private static final String ACTION_NAME = "currencyOptions";
   private static final String PARAM_DATE = "date";
   private static final String PARAM_ORGANIZATION = "organization";
+  private static final String PARAM_CLIENT = "client";
   private static final String KEY_RATE = "rate";
   /** The header property {@code currencyOptions} lists the values of (ETP-6365). */
   static final String FIELD_CURRENCY = "currency";
@@ -239,7 +240,7 @@ public class CurrencyOptionsHandler implements NeoHandler {
       date = new DocumentCurrencyRate(type).dateOf(doc);
     }
     String orgId = ((BaseOBObject) doc.get(PARAM_ORGANIZATION)).getId().toString();
-    String clientId = ((BaseOBObject) doc.get("client")).getId().toString();
+    String clientId = ((BaseOBObject) doc.get(PARAM_CLIENT)).getId().toString();
     return new RequestContext(orgId, clientId, date != null ? date : LocalDate.now());
   }
 
@@ -327,8 +328,7 @@ public class CurrencyOptionsHandler implements NeoHandler {
     String orgId = scopeOf(mergedRecord, PARAM_ORGANIZATION,
         obCtx != null && obCtx.getCurrentOrganization() != null
             ? obCtx.getCurrentOrganization().getId() : null);
-    String clientId = scopeOf(mergedRecord, "client",
-        obCtx != null && obCtx.getCurrentClient() != null ? obCtx.getCurrentClient().getId() : null);
+    String clientId = recordClient(mergedRecord, obCtx);
     String orgCurrencyId = orgId == null ? null : OBCurrencyUtils.getOrgCurrency(orgId);
     if (orgCurrencyId == null) {
       return Optional.empty();
@@ -369,8 +369,7 @@ public class CurrencyOptionsHandler implements NeoHandler {
       return header;
     }
     OBContext obCtx = OBContext.getOBContext();
-    String clientId = scopeOf(mergedRecord, "client",
-        obCtx != null && obCtx.getCurrentClient() != null ? obCtx.getCurrentClient().getId() : null);
+    String clientId = recordClient(mergedRecord, obCtx);
     try {
       return Optional.of(HeaderCurrencySelector
           .idsByIso(OBDal.getInstance().getConnection(), alwaysOfferedIso, clientId)
@@ -378,6 +377,12 @@ public class CurrencyOptionsHandler implements NeoHandler {
     } catch (java.sql.SQLException e) {
       throw new IllegalStateException("Could not read the always-offered currencies", e);
     }
+  }
+
+  /** The record's client (stored or sent), else the session's. */
+  private static String recordClient(Map<String, String> mergedRecord, OBContext obCtx) {
+    return scopeOf(mergedRecord, PARAM_CLIENT,
+        obCtx != null && obCtx.getCurrentClient() != null ? obCtx.getCurrentClient().getId() : null);
   }
 
   /** The record's value for {@code property}, else {@code fallback}. */

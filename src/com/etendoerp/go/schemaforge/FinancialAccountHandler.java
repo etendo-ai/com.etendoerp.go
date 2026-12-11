@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -297,7 +298,7 @@ public class FinancialAccountHandler implements NeoHandler {
    * {@code Currency} selector and its EUR/USD/GBP allowlist.
    */
   @Override
-  public java.util.Optional<Boolean> offersReference(String propertyName, String candidateId,
+  public Optional<Boolean> offersReference(String propertyName, String candidateId,
       Map<String, String> mergedRecord) {
     return CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(propertyName, candidateId,
         mergedRecord, ALWAYS_OFFERED_CURRENCY_ISO);

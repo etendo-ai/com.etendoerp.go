@@ -27,6 +27,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -680,8 +682,13 @@ public class CurrencyOptionsHandlerTest {
       currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn(orgCurrency);
       Optional<Boolean> answer = CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(property,
           candidate, record, Set.of("EUR", "USD", "GBP"));
-      // The ISO query is scoped to the record's client, else the session's (or System).
-      verify(isoPs, atMostOnce()).setString(2, record.getOrDefault("client", SESSION_CLIENT));
+      // When the ISO query ran, it was scoped to the record's client, else the session's.
+      if (Mockito.mockingDetails(isoPs).getInvocations().stream()
+          .anyMatch(call -> "executeQuery".equals(call.getMethod().getName()))) {
+        verify(isoPs, times(1)).setString(2, record.getOrDefault("client", SESSION_CLIENT));
+      } else {
+        verify(isoPs, never()).setString(anyInt(), anyString());
+      }
       return answer;
     }
   }
