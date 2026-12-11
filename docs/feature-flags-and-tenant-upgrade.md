@@ -2028,8 +2028,11 @@ redirected to another account or another environment.
 >   `CREATING → CREATED → PAID → PROVISIONING → PROVISIONED`. `isPaidFor` reads it.
 > - **`ETGO_BILLING_EVENT`** (`BillingEventStore`) — one row per provider event id. The unique
 >   constraint `ETGO_BILLEVT_EVENT_UQ` on `EVENT_ID` *is* the idempotency gate: the first delivery
->   inserts the row, every later delivery hits the constraint and only increments
->   `DUPLICATE_COUNT` / `LAST_DUPLICATE_AT`. `EVENT_RESULT` moves `RECEIVED → APPLIED | IGNORED |
+>   inserts the row, every later delivery only increments `DUPLICATE_COUNT` /
+>   `LAST_DUPLICATE_AT`. An id that is already recorded is found by a read before any INSERT, so
+>   a redelivery sends no failing statement and Hibernate logs no duplicate-key ERROR (ETP-6310);
+>   the constraint stays the arbiter for two concurrent first deliveries, which still have exactly
+>   one winner (that race can log the rejection once). `EVENT_RESULT` moves `RECEIVED → APPLIED | IGNORED |
 >   FAILED`, and the three end states are deliberately not equally locked:
 >   - **`APPLIED` is terminal and enforced as such.** Every write of another result carries an
 >     `eventResult <> 'APPLIED'` guard, so a late failure on a redelivery cannot reopen an event

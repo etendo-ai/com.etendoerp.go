@@ -27,10 +27,13 @@ import com.etendoerp.go.schemaforge.data.CheckoutRequest;
  * Durable idempotency gate for provider webhook events, backed by {@code ETGO_BILLING_EVENT}.
  *
  * <p>The claim is the table's unique constraint on {@code EVENT_ID} ({@code ETGO_BILLEVT_EVENT_UQ})
- * and nothing else: the first delivery inserts the row, every later delivery of the same id hits
- * the constraint. That is what makes a Stripe retry after a Tomcat restart, or on a second node,
- * arrive as a duplicate instead of being applied again — the state lives in the database, never
- * in the process.
+ * and nothing else: the first delivery inserts the row, and the constraint is the arbiter of every
+ * later one. An id that is already recorded is detected by a read first, so an ordinary redelivery
+ * sends no failing INSERT and Hibernate logs no duplicate-key ERROR (ETP-6310); only two
+ * concurrent <em>first</em> deliveries still reach the constraint, which keeps exactly one winner.
+ * That is what makes a Stripe retry after a Tomcat restart, or on a second node, arrive as a
+ * duplicate instead of being applied again — the state lives in the database, never in the
+ * process.
  *
  * <p>One row per event id. Redeliveries do not add rows; they bump {@code DUPLICATE_COUNT} and
  * {@code LAST_DUPLICATE_AT} on the row that won the claim, so the audit trail stays one line per
@@ -133,9 +136,14 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
    * Claims an event id, or records that it arrived again.
    *
    * <ol>
-   *   <li>Insert a {@code RECEIVED} row. Success means this delivery won the claim: {@code true}.
-   *   <li>A unique violation on {@code EVENT_ID} means a row already exists. The insert is rolled
-   *       back and one conditional bulk update flips the row from {@code FAILED} back to
+   *   <li>When no row with this id exists, insert a {@code RECEIVED} row. Success means this
+   *       delivery won the claim: {@code true}. An id that is already recorded is found by a read
+   *       first and no INSERT is sent, so the database never rejects it and nothing is logged as
+   *       an error.
+   *   <li>A row that already exists — found by that read, or by a unique violation on
+   *       {@code EVENT_ID} when a concurrent first delivery won the insert in between — means a row
+   *       exists. A rejected insert is rolled back, and one conditional bulk update flips the row
+   *       from {@code FAILED} back to
    *       {@code RECEIVED} (clearing {@code PROCESSED_AT} and {@code FAILURE_REASON}). One affected
    *       row means a previous delivery failed and this one re-claims it: {@code true}.
    *   <li>Otherwise the row is {@code RECEIVED}, {@code APPLIED} or {@code IGNORED} — a genuine
@@ -144,6 +152,10 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
    *       failed on something other than the event-id unique constraint — and the original failure
    *       is rethrown rather than reported as a duplicate.
    * </ol>
+   *
+   * <p>follow-up: Silence the duplicate-key log of concurrent first deliveries of a billing event
+   * — two first deliveries that both see no row still send the INSERT, and the loser's rejection is
+   * logged once by Hibernate; the outcome is correct.
    *
    * <p>Every step commits on its own, and step 2 is atomic without a row lock because the
    * affected-row count of a conditional update is the answer: two concurrent deliveries of a
@@ -171,9 +183,12 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
     }
     Date now = new Date();
     return runAsSystem(() -> {
-      RuntimeException insertFailure = insertReceived(id, eventType, requestId, summary, now);
-      if (insertFailure == null) {
-        return true;
+      RuntimeException insertFailure = null;
+      if (!rowExists(id)) {
+        insertFailure = insertReceived(id, eventType, requestId, summary, now);
+        if (insertFailure == null) {
+          return true;
+        }
       }
       if (reclaimFailed(id, now)) {
         log.info("Billing event '{}' re-claimed after a failed delivery", id);
@@ -344,14 +359,22 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
     if (id == null) {
       return false;
     }
-    return runAsSystem(() -> !OBDal.getInstance().createQuery(BillingEvent.class,
-            "as be where be.event = :eventId")
-        .setNamedParameter(PARAM_EVENT_ID, id)
+    return runAsSystem(() -> rowExists(id));
+  }
+
+  /**
+   * Whether a row with this event id exists. Runs inside the caller's system context, without
+   * opening another one. The HQL query auto-flushes the session first, so a caller's pending
+   * changes are flushed before the check.
+   */
+  private boolean rowExists(String eventId) {
+    return !OBDal.getInstance().createQuery(BillingEvent.class, "as be where be.event = :eventId")
+        .setNamedParameter(PARAM_EVENT_ID, eventId)
         .setFilterOnReadableClients(false)
         .setFilterOnReadableOrganization(false)
         .setMaxResult(1)
         .list()
-        .isEmpty());
+        .isEmpty();
   }
 
   /**
@@ -531,7 +554,9 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
    * <p><b>Commits the caller's pending changes with it.</b> A repair and its audit row are one
    * transaction: the repair is never committed without the row that explains it, and a failed
    * insert rolls both back. A row that already exists (the ids are deterministic) answers
-   * {@code false} after rolling back.
+   * {@code false} after rolling back. That existing id is found by a read first, so it sends no
+   * failing INSERT and logs no duplicate-key ERROR (ETP-6310); the read may flush the caller's
+   * pending changes, which the rollback then discards, as it does when the insert is rejected.
    *
    * @param eventId deterministic id, e.g. {@code reconcile:checkout-expired:<requestId>}
    * @param eventType e.g. {@code reconciliation.checkout-expired}
@@ -549,6 +574,10 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
     }
     Date now = new Date();
     return runAsSystem(() -> {
+      if (rowExists(id)) {
+        OBDal.getInstance().rollbackAndClose();
+        return false;
+      }
       String correlation = StringUtils.abbreviate(StringUtils.trimToNull(requestId),
           REQUEST_ID_WIDTH);
       try {
@@ -668,7 +697,13 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
    * provider would never retry it. So the original failure is rethrown: the request fails, the
    * provider retries, and the event survives.
    *
-   * @param insertFailure the failure that was read as a duplicate, rethrown when no row matches
+   * <p>{@code insertFailure} is null when {@link #claim} skipped the insert because the row
+   * existed. If the row has vanished since (nothing deletes a Stripe row, so this is not expected),
+   * an {@link IllegalStateException} naming the event id is thrown instead: the request fails, the
+   * provider retries, and the event is not reported as a duplicate without a row behind it.
+   *
+   * @param insertFailure the failure that was read as a duplicate, rethrown when no row matches;
+   *     null when the insert was skipped
    */
   private void recordDuplicate(String eventId, Date now, RuntimeException insertFailure) {
     int counted = OBDal.getInstance()
@@ -685,6 +720,10 @@ public class BillingEventStore implements CheckoutWebhookProcessor.EventStore {
     if (counted == 0) {
       log.error("Billing event '{}' looked like a duplicate but no row exists — the insert failed "
           + "on something other than the event-id unique constraint", eventId, insertFailure);
+      if (insertFailure == null) {
+        throw new IllegalStateException("Billing event '" + eventId
+            + "' was recorded when checked but no row exists any more");
+      }
       throw insertFailure;
     }
   }
