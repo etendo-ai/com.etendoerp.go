@@ -12844,6 +12844,20 @@ own button-derived desired set — the end state is correct, it just isn't a str
 set and `reconcileStandaloneClassicProcessAccess` no longer exists, so a re-run is a strict no-op
 (see §8d.1).
 
+**Tax report error answers (ETP-6659).** `POST /sws/neo/tax-report` (and MCP `generate_tax_report`)
+validates the dates with `AbstractSqlReportHandler.validateDateRange`, after the `orgId` check and
+before anything is resolved or queried: 400 `dates_required` / `date_from_invalid` /
+`date_to_invalid` / `date_range_invalid` (strict `yyyy-MM-dd`). A query failure goes through
+`NeoErrorResponses.fromException`: a missing exchange rate (`@NoConversionRate@` raised by
+`C_CURRENCY_RATE`, SQLState `P0001`) is a 422 `business_rule` with the translated message, a class-22
+database error a 422 `invalid_value`, anything else a 500 `server_error` logged at ERROR with its
+stack. Declared behaviour changes: `dateFrom` after `dateTo` was an empty 200 and is now 400; the
+missing-dates answer is the actionable envelope instead of the plain message; a remaining 500 carries
+the sanitized exception text instead of `"Internal Server Error"`. SQL, currency conversion and the
+dynamic view are unchanged.
+follow-up: Decide the tax report behaviour when an exchange rate is missing.
+follow-up: Index multi-line Java stack traces of etendo-core in Datadog.
+
 **Tax Report dynamic view (ETP-6618, flag `dynamic-tax-report`).** `TaxReportHandler`
 (`@NeoExtension(spec = "tax-report", entity = "tax-report")` since ETP-6618; the row's
 `JAVA_QUALIFIER` `taxReportHandler` was cleared) asks `TaxReportFlag` once per request. **Off**, the

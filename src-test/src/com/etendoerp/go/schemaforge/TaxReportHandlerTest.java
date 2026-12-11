@@ -947,6 +947,7 @@ class TaxReportHandlerTest {
     NeoResponse response = handler.handle(buildPostContext(body));
 
     assertEquals(500, response.getHttpStatus());
+    assertEquals("server_error", response.getBody().getJSONObject("error").getString("code"));
   }
 
   /**
@@ -959,6 +960,56 @@ class TaxReportHandlerTest {
     NeoResponse response = handler.handle(buildPostContext(body));
 
     assertEquals(500, response.getHttpStatus());
+  }
+
+  /** ETP-6659: a missing exchange rate (P0001 from C_CURRENCY_RATE) is a 422 the caller can fix. */
+  @Test
+  void testPostWithMissingExchangeRateAnswers422BusinessRule() throws Exception {
+    PreparedStatement failing = mock(PreparedStatement.class);
+    when(connection.prepareStatement(anyString())).thenReturn(failing);
+    when(failing.executeQuery())
+        .thenThrow(new SQLException("ERROR: @NoConversionRate@ EUR USD 2025-06-30", "P0001"));
+
+    NeoResponse response = handler.handle(buildPostContext(buildValidBody("P", false, false)));
+
+    assertEquals(422, response.getHttpStatus());
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("business_rule", error.getString("code"));
+    assertFalse(error.getString("message").isEmpty());
+    verify(obDal).rollbackAndClose();
+  }
+
+  /** ETP-6659: a class-22 database error is an invalid value, not a 500. */
+  @Test
+  void testPostWithInvalidDatabaseValueAnswers422InvalidValue() throws Exception {
+    when(connection.prepareStatement(anyString()))
+        .thenThrow(new SQLException("invalid input", "22008"));
+
+    NeoResponse response = handler.handle(buildPostContext(buildValidBody("P", false, false)));
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals("invalid_value", response.getBody().getJSONObject("error").getString("code"));
+  }
+
+  /** ETP-6659: bad or inverted dates are refused with a 400 before any query is prepared. */
+  @Test
+  void testPostWithInvalidDatesAnswers400BeforeAnyQuery() throws Exception {
+    String[][] cases = {
+        {"2026-13-01", "2026-12-31", "date_from_invalid"},
+        {"01/12/2026", "2026-12-31", "date_from_invalid"},
+        {"2025-01-01", "31/12/2025", "date_to_invalid"},
+        {"2025-12-31", "2025-01-01", "date_range_invalid"}};
+    for (String[] c : cases) {
+      JSONObject body = buildValidBody("P", false, false);
+      body.put("dateFrom", c[0]);
+      body.put("dateTo", c[1]);
+
+      NeoResponse response = handler.handle(buildPostContext(body));
+
+      assertEquals(400, response.getHttpStatus(), c[2]);
+      assertEquals(c[2], response.getBody().getString("error"), c[2]);
+    }
+    verify(connection, never()).prepareStatement(anyString());
   }
 
   // ---- resolveOrgId with explicit orgId -------------------------------------
