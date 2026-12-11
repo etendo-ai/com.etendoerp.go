@@ -365,7 +365,7 @@ public class CurrencyOptionsHandler implements NeoHandler {
     if (!FIELD_CURRENCY.equals(propertyName) || StringUtils.isBlank(candidateId)) {
       return header;
     }
-    if (header.isPresent() && header.get()) {
+    if (Boolean.TRUE.equals(header.orElse(null))) {
       return header;
     }
     OBContext obCtx = OBContext.getOBContext();

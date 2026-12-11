@@ -656,7 +656,7 @@ public class CurrencyOptionsHandlerTest {
    */
   private static Optional<Boolean> offersAlwaysOffered(String orgCurrency,
       String property, String candidate, String ranged, String ofAlwaysOffered,
-      Map<String, String> record) throws Exception {
+      Map<String, String> mergedRecord) throws Exception {
     HandleRun run = new HandleRun();
     Connection conn = mock(Connection.class);
     PreparedStatement rangePs = mock(PreparedStatement.class);
@@ -681,11 +681,11 @@ public class CurrencyOptionsHandlerTest {
       obDal.when(OBDal::getInstance).thenReturn(run.dal);
       currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn(orgCurrency);
       Optional<Boolean> answer = CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(property,
-          candidate, record, Set.of("EUR", "USD", "GBP"));
+          candidate, mergedRecord, Set.of("EUR", "USD", "GBP"));
       // When the ISO query ran, it was scoped to the record's client, else the session's.
       if (Mockito.mockingDetails(isoPs).getInvocations().stream()
           .anyMatch(call -> "executeQuery".equals(call.getMethod().getName()))) {
-        verify(isoPs, times(1)).setString(2, record.getOrDefault("client", SESSION_CLIENT));
+        verify(isoPs, times(1)).setString(2, mergedRecord.getOrDefault("client", SESSION_CLIENT));
       } else {
         verify(isoPs, never()).setString(anyInt(), anyString());
       }
