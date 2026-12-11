@@ -67,6 +67,11 @@ sourceSets {
 ext.ddJavaAgentVersion = '1.66.0'
 
 dependencies {
+    // Align with the existing Etendo S3 integration module.
+    implementation platform('software.amazon.awssdk:bom:2.31.78')
+    implementation 'software.amazon.awssdk:s3'
+    implementation 'software.amazon.awssdk:sqs'
+    implementation 'software.amazon.awssdk:apache-client'
     implementation('com.etendoerp:openapi:3.2.0')
     implementation('com.etendoerp:webhookevents:3.1.0')
     implementation('com.etendoerp:copilot.extensions:4.4.0')
