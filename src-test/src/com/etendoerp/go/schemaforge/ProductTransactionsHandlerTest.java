@@ -1106,16 +1106,68 @@ class ProductTransactionsHandlerTest {
     }
   }
 
-  /** The wall clock is exposed as is, zero padded, fractions dropped, with no time-zone shift. */
+  /**
+   * The process time is an instant carrying the SERVER zone's real offset (ETP-6620), second precision,
+   * zero padded. It must not be forced to UTC: the same wall clock goes out with a different offset under
+   * a different server zone, and a DST zone changes its offset across the year.
+   */
   @Test
-  void afterHandle_processTime_isTheWallClockAsIsoLocalDateTime() throws Exception {
+  void afterHandle_processTime_isAnInstantWithTheServerOffset() throws Exception {
+    java.util.TimeZone original = java.util.TimeZone.getDefault();
+    try {
+      // Timestamp.valueOf reads the literal in the default zone, so it is built INSIDE each zone: the
+      // same stored wall clock, as the driver would hand it back.
+      assertProcessTimes("UTC", "2026-11-03T16:21:43+00:00", "2026-01-02T09:05:07+00:00");
+      assertProcessTimes("America/Argentina/Cordoba", "2026-11-03T16:21:43-03:00", "2026-01-02T09:05:07-03:00");
+      assertProcessTimes("Asia/Kolkata", "2026-11-03T16:21:43+05:30", "2026-01-02T09:05:07+05:30");
+      // DST server zone: summer and winter offsets differ, each taken for its own instant.
+      assertProcessTimes("Europe/Madrid", "2026-11-03T16:21:43+01:00", "2026-01-02T09:05:07+01:00");
+      assertProcessTimes("America/New_York", "2026-11-03T16:21:43-05:00", "2026-01-02T09:05:07-05:00");
+    } finally {
+      java.util.TimeZone.setDefault(original);
+    }
+  }
+
+  /** The offset follows DST: a summer row in a DST server zone is +02:00, not the winter +01:00. */
+  @Test
+  void afterHandle_processTime_usesTheOffsetInForceAtThatInstant() throws Exception {
+    java.util.TimeZone original = java.util.TimeZone.getDefault();
+    try {
+      java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Europe/Madrid"));
+      JSONArray rows = productRowsFor(null, Collections.singletonList(
+          new Object[]{ "TX-001", new BigDecimal("5"), new BigDecimal("5"), Timestamp.valueOf("2026-07-15 23:30:00") }),
+          new JSONArray().put(txRow("TX-001")), true);
+      assertEquals("2026-07-15T23:30:00+02:00", rows.getJSONObject(0).getString("etgoProcessTime"));
+    } finally {
+      java.util.TimeZone.setDefault(original);
+    }
+  }
+
+  /** A LocalDateTime from the driver is read as the server wall clock, like a Timestamp. */
+  @Test
+  void afterHandle_processTime_acceptsALocalDateTimeAsTheServerWallClock() throws Exception {
+    java.util.TimeZone original = java.util.TimeZone.getDefault();
+    try {
+      java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Argentina/Cordoba"));
+      JSONArray rows = productRowsFor(null, Collections.singletonList(
+          new Object[]{ "TX-001", new BigDecimal("5"), new BigDecimal("5"),
+              java.time.LocalDateTime.of(2026, 12, 4, 22, 30, 0) }),
+          new JSONArray().put(txRow("TX-001")), true);
+      assertEquals("2026-12-04T22:30:00-03:00", rows.getJSONObject(0).getString("etgoProcessTime"));
+    } finally {
+      java.util.TimeZone.setDefault(original);
+    }
+  }
+
+  private void assertProcessTimes(String zone, String expectedFirst, String expectedSecond) throws Exception {
+    java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(zone));
     JSONArray rows = productRowsFor(null, Arrays.asList(
         new Object[]{ "TX-001", new BigDecimal("5"), new BigDecimal("5"), Timestamp.valueOf("2026-11-03 16:21:43.372") },
         new Object[]{ "TX-002", new BigDecimal("6"), new BigDecimal("6"), Timestamp.valueOf("2026-01-02 09:05:07") }),
         new JSONArray().put(txRow("TX-001")).put(txRow("TX-002")), true);
 
-    assertEquals("2026-11-03T16:21:43", rows.getJSONObject(0).getString("etgoProcessTime"));
-    assertEquals("2026-01-02T09:05:07", rows.getJSONObject(1).getString("etgoProcessTime"));
+    assertEquals(expectedFirst, rows.getJSONObject(0).getString("etgoProcessTime"), zone);
+    assertEquals(expectedSecond, rows.getJSONObject(1).getString("etgoProcessTime"), zone);
   }
 
   /** No process date: the field is omitted (never an empty string); the stock stays. */
@@ -1155,17 +1207,23 @@ class ProductTransactionsHandlerTest {
   /** The warehouse filter only picks the stock column: the time is the same either way. */
   @Test
   void afterHandle_processTime_isUnaffectedByTheWarehouseFilter() throws Exception {
-    List<Object[]> stockRows = Collections.singletonList(
-        new Object[]{ "TX-001", PRODUCT_STOCK, WAREHOUSE_STOCK, Timestamp.valueOf("2026-11-03 09:05:07") });
-    JSONArray plain = productRowsFor(java.util.Map.of("parentId", "P1", "_endRow", "49"), stockRows,
-        new JSONArray().put(txRow("TX-001")), true);
-    JSONArray filtered = productRowsFor(criteria("[" + WAREHOUSE_CRITERION + "]"), stockRows,
-        new JSONArray().put(txRow("TX-001")), true);
+    java.util.TimeZone original = java.util.TimeZone.getDefault();
+    java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"));
+    try {
+      List<Object[]> stockRows = Collections.singletonList(
+          new Object[]{ "TX-001", PRODUCT_STOCK, WAREHOUSE_STOCK, Timestamp.valueOf("2026-11-03 09:05:07") });
+      JSONArray plain = productRowsFor(java.util.Map.of("parentId", "P1", "_endRow", "49"), stockRows,
+          new JSONArray().put(txRow("TX-001")), true);
+      JSONArray filtered = productRowsFor(criteria("[" + WAREHOUSE_CRITERION + "]"), stockRows,
+          new JSONArray().put(txRow("TX-001")), true);
 
-    assertEquals("2026-11-03T09:05:07", plain.getJSONObject(0).getString("etgoProcessTime"));
-    assertEquals("2026-11-03T09:05:07", filtered.getJSONObject(0).getString("etgoProcessTime"));
-    assertEquals(100.0, plain.getJSONObject(0).getDouble("etgoStockAfter"), 0.0001);
-    assertEquals(40.0, filtered.getJSONObject(0).getDouble("etgoStockAfter"), 0.0001);
+      assertEquals("2026-11-03T09:05:07+00:00", plain.getJSONObject(0).getString("etgoProcessTime"));
+      assertEquals("2026-11-03T09:05:07+00:00", filtered.getJSONObject(0).getString("etgoProcessTime"));
+      assertEquals(100.0, plain.getJSONObject(0).getDouble("etgoStockAfter"), 0.0001);
+      assertEquals(40.0, filtered.getJSONObject(0).getDouble("etgoStockAfter"), 0.0001);
+    } finally {
+      java.util.TimeZone.setDefault(original);
+    }
   }
 
   /** The SQL returns the process time from the same statement and the order key is untouched. */

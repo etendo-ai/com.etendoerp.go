@@ -41,9 +41,11 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Transaction;
 import org.openbravo.base.exception.OBException;
 import org.openbravo.client.kernel.RequestContext;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry;
@@ -73,6 +75,13 @@ import com.etendoerp.go.usageevents.UsageEventTypes;
  * heartbeat every {@value #HEARTBEAT_INTERVAL_SECONDS} s; a QUEUED/RUNNING job whose heartbeat is
  * older than {@value #STALE_SECONDS} s belongs to a dead node and is reported {@code INTERRUPTED}.
  * Which node answers a poll is irrelevant, so a load balancer cannot flip a live job.</p>
+ *
+ * <p><b>Shared batch state (ETP-6540).</b> The rows of one job run on one worker thread, so
+ * {@link #execute} opens a {@link NeoBatchScope.JobCarry} around them: what the committed rows
+ * learned (callout-discard decisions, lookup answers) seeds the next row, and a committed row's DAL
+ * session stays open for the next one ({@link OBContextBinder#endRow}), as one session serves all
+ * the rows of a synchronous batch. A row that fails or rolls back hands nothing on and its session
+ * is closed, so rows stay independent for correctness.</p>
  */
 public final class BatchJobService {
 
@@ -176,8 +185,17 @@ public final class BatchJobService {
      */
     void bind(Owner owner);
 
-    /** Discards whatever DAL transaction the thread still holds. Must never throw. */
+    /** Discards whatever DAL transaction and session the thread still holds. Must never throw. */
     void rollback();
+
+    /**
+     * Ends one row (ETP-6540). After a row that committed, the DAL session may stay open for the
+     * job's next row, with nothing uncommitted left in it; after any other row the session is
+     * rolled back and closed, so the next row starts clean. Must never throw.
+     *
+     * @param committed whether the row's batch committed
+     */
+    void endRow(boolean committed);
 
     /** Removes the owner's identity from the current thread. Must never throw. */
     void unbind();
@@ -527,7 +545,10 @@ public final class BatchJobService {
       RowRunner runner) {
     String jobId = job.id;
     boolean bound = false;
+    NeoBatchScope.JobCarry carry = null;
     JSONArray results = new JSONArray();
+    long runNanos = 0;
+    long storeNanos = 0;
     try {
       if (!store.claim(jobId)) {
         return;
@@ -536,9 +557,13 @@ public final class BatchJobService {
       // idempotent, so the cleanup must run either way.
       bound = true;
       binder.bind(owner);
+      // ETP-6540: the committed rows of this job share the batch state a synchronous batch shares.
+      carry = NeoBatchScope.openJob();
       BatchJobState outcome = null;
       for (int r = 0; r < rows.size(); r++) {
+        long t0 = System.nanoTime();
         BatchJobStore.Control control = store.readControl(jobId);
+        storeNanos += System.nanoTime() - t0;
         if (control == null || control.state != BatchJobState.RUNNING) {
           return; // swept or cancelled underneath us: whoever changed it owns the record now
         }
@@ -546,15 +571,22 @@ public final class BatchJobService {
           outcome = BatchJobState.CANCELLED;
           break;
         }
+        t0 = System.nanoTime();
         JSONObject row = runRow(r, ops, rows.get(r), runner);
+        runNanos += System.nanoTime() - t0;
         // ETP-6230: a period refusal of an async row never reaches the REST/MCP observers.
         AccountingKpiTelemetry.observeBatchRow(row, owner.clientId());
         results.put(row);
-        if (!store.flush(jobId, results.length(), results.toString())) {
+        t0 = System.nanoTime();
+        boolean flushed = store.flush(jobId, results.length(), results.toString());
+        storeNanos += System.nanoTime() - t0;
+        if (!flushed) {
           return;
         }
       }
       finish(job, outcome != null ? outcome : verdict(results, rows.size()), results);
+      log.info("[NEO-PERF] batch job id={} rows={} ops={} run={}ms store={}ms", jobId, results.length(),
+          job.totalOps, runNanos / 1_000_000L, storeNanos / 1_000_000L);
     } catch (RuntimeException | JSONException e) {
       log.error("[BATCH-JOB] job {} failed", jobId, e);
       if (store.transition(jobId, BatchJobState.FAILED, List.of(BatchJobState.RUNNING), null)) {
@@ -562,8 +594,20 @@ public final class BatchJobService {
       }
     } finally {
       held.remove(jobId);
+      releaseWorker(carry, bound);
+    }
+  }
+
+  /**
+   * Per-job cleanup of the pooled worker thread: the job's shared batch state goes first, then the
+   * session is rolled back and the user unbound. Each step must run even when the one before it
+   * throws, because the thread is reused for another user's job next.
+   */
+  private void releaseWorker(NeoBatchScope.JobCarry carry, boolean bound) {
+    try {
+      NeoBatchScope.closeJob(carry);
+    } finally {
       if (bound) {
-        // Per job, not only per row: the pool thread is reused for another user's job next.
         binder.rollback();
         binder.unbind();
       }
@@ -650,9 +694,11 @@ public final class BatchJobService {
     row.put("index", rowIndex);
     row.put("ids", ids);
     JSONObject envelope;
+    boolean committed = false;
     try {
       // ETP-5819: the worker thread does not inherit the request's guard.
       envelope = NeoTenantWriteGuard.call(() -> runner.run(rowOps));
+      committed = envelope != null && envelope.optBoolean(KEY_COMMITTED, false);
     } catch (Exception e) { // NOSONAR — a row's failure is its result, never the job's death
       log.error("[BATCH-JOB] row {} threw", rowIndex, e);
       row.put(KEY_COMMITTED, false);
@@ -663,9 +709,8 @@ public final class BatchJobService {
           .put(KEY_MESSAGE, "Batch row failed: " + e.getMessage()));
       return row;
     } finally {
-      binder.rollback();
+      binder.endRow(committed);
     }
-    boolean committed = envelope != null && envelope.optBoolean(KEY_COMMITTED, false);
     row.put(KEY_COMMITTED, committed);
     if (envelope == null) {
       row.put(KEY_SAFE_TO_RESEND, false);
@@ -776,10 +821,20 @@ public final class BatchJobService {
    * The worker runs in admin mode exactly like {@code NeoServlet.service} does for a synchronous
    * batch: the NEO services read the {@code ETGO_SF_*} configuration entities, which the caller's
    * role may not read. Without it every row of an async job is rejected.
+   *
+   * <p>ETP-6540: a committed row leaves its DAL session open for the next row of the job (see
+   * {@link #endRow}), so the configuration and master data it loaded are not read again, as in a
+   * synchronous batch. The session is closed after a row that did not commit, every
+   * {@value #ROWS_PER_SESSION} committed rows (to bound its first-level cache) and at the end of
+   * the job.</p>
    */
   static final class OBContextBinder implements ContextBinder {
+    /** Committed rows one DAL session serves before it is closed and a fresh one is opened. */
+    static final int ROWS_PER_SESSION = 100;
     /** Whether this thread pushed an admin mode that {@link #unbind} still has to pop. */
     private final ThreadLocal<Boolean> adminModeSet = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    /** Committed rows served by the session the thread holds now. */
+    private final ThreadLocal<int[]> rowsInSession = ThreadLocal.withInitial(() -> new int[1]);
 
     @Override
     public void bind(Owner owner) {
@@ -791,10 +846,47 @@ public final class BatchJobService {
 
     @Override
     public void rollback() {
+      rowsInSession.remove();
       try {
         OBDal.getInstance().rollbackAndClose();
       } catch (RuntimeException e) {
         log.debug("[BATCH-JOB] nothing to roll back: {}", e.getMessage());
+      }
+    }
+
+    @Override
+    public void endRow(boolean committed) {
+      if (committed && ++rowsInSession.get()[0] < ROWS_PER_SESSION && discardUncommittedWork()) {
+        return;
+      }
+      rollback();
+    }
+
+    /**
+     * Rolls back what ran on the session after the row's commit (the after-commit actions) and
+     * starts a new transaction on the same session, exactly what closing it achieved before, minus
+     * the reload. A session with pending changes is not reused: the caller closes it.
+     *
+     * @return whether the session stays open for the next row
+     */
+    private static boolean discardUncommittedWork() {
+      try {
+        if (!SessionHandler.isSessionHandlerPresent()) {
+          return false;
+        }
+        SessionHandler handler = SessionHandler.getInstance();
+        if (handler.isSessionDirty()) {
+          return false;
+        }
+        Transaction transaction = handler.getSession().getTransaction();
+        if (transaction.isActive()) {
+          transaction.rollback();
+        }
+        handler.beginNewTransaction();
+        return true;
+      } catch (RuntimeException e) {
+        log.debug("[BATCH-JOB] session not kept for the next row: {}", e.getMessage());
+        return false;
       }
     }
 

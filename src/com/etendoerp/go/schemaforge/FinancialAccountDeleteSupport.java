@@ -20,6 +20,9 @@ package com.etendoerp.go.schemaforge;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.service.OBCriteria;
@@ -34,6 +37,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_Payment;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentProposal;
 import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
 import org.openbravo.model.financialmgmt.payment.FinAccPaymentMethod;
+import org.openbravo.module.remittance.Remittance;
 
 import com.etendoerp.go.schemaforge.data.MatchRule;
 import com.etendoerp.psd2.bank.integration.data.FinaccConnection;
@@ -70,6 +74,14 @@ final class FinancialAccountDeleteSupport {
       "This account is set as a business partner's default financial account.";
   static final String REASON_BANK_CONNECTION =
       "This account is connected to a bank — disconnect the bank first.";
+
+  /** List-view wording for the remittance blocker; the DELETE 409 uses {@link #remittanceReason}
+   *  instead, which adds the count and document numbers. */
+  static final String REASON_REMITTANCES = "This account has remittances recorded.";
+
+  private static final Logger log = LogManager.getLogger(FinancialAccountDeleteSupport.class);
+  /** How many remittance document numbers the 409 message names before saying "and N more". */
+  static final int REMITTANCE_DOCS_SHOWN = 5;
 
   private FinancialAccountDeleteSupport() {
   }
@@ -125,6 +137,10 @@ final class FinancialAccountDeleteSupport {
     }
     if (hasBankConnection(account)) {
       reasons.add(REASON_BANK_CONNECTION);
+    }
+    String remittances = remittanceReason(account);
+    if (remittances != null) {
+      reasons.add(remittances);
     }
     return reasons;
   }
@@ -182,6 +198,44 @@ final class FinancialAccountDeleteSupport {
 
   static boolean hasBankConnection(FIN_FinancialAccount account) {
     return hasAnyRow(FinaccConnection.class, FinaccConnection.PROPERTY_FINANCIALACCOUNT, account);
+  }
+
+  /**
+   * Remittances (REM_Remittance, FK {@code rem_remittance_account}) of any status and active flag:
+   * a voided or inactive one still holds the FK. Returns the 409 wording naming how many and which
+   * document numbers, or {@code null} when there are none. Fails open: if the remittance entity is
+   * not available the check is skipped (and logged) rather than breaking the delete.
+   */
+  static String remittanceReason(FIN_FinancialAccount account) {
+    try {
+      List<String> docs = remittanceDocumentNos(account);
+      if (docs.isEmpty()) {
+        return null;
+      }
+      int shown = Math.min(docs.size(), REMITTANCE_DOCS_SHOWN);
+      String list = String.join(", ", docs.subList(0, shown));
+      if (docs.size() > shown) {
+        list += " and " + (docs.size() - shown) + " more";
+      }
+      return "This account has " + docs.size() + " related remittance" + (docs.size() == 1 ? "" : "s")
+          + " (" + list + ").";
+    } catch (RuntimeException e) {
+      log.warn("Remittance delete-blocker check skipped for account {}: {}", account.getId(), e.toString());
+      return null;
+    }
+  }
+
+  /** Document numbers of every remittance of the account, ordered, regardless of status/active. */
+  static List<String> remittanceDocumentNos(FIN_FinancialAccount account) {
+    OBCriteria<Remittance> criteria = OBDal.getInstance().createCriteria(Remittance.class);
+    criteria.setFilterOnActive(false);
+    criteria.add(Restrictions.eq(Remittance.PROPERTY_FINANCIALACCOUNT, account));
+    criteria.addOrderBy(Remittance.PROPERTY_DOCUMENTNO, true);
+    List<String> docs = new ArrayList<>();
+    for (Remittance r : criteria.list()) {
+      docs.add(r.getDocumentNo());
+    }
+    return docs;
   }
 
   /** Shared {@code OBCriteria} probe reused by every blocker check above: does at least one row

@@ -100,6 +100,20 @@
             ],
             "description": "Grand total of the invoice including taxes, as printed (the amount due). Null if no total is printed."
           },
+          "global_discount_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Discount percentage applied to the WHOLE document (for example 5 for 'Dto. 5 %' or 'Descuento pronto pago 2 %' printed in the totals block), as a positive number. NOT a per-line discount (those go in line_items.discount_percent). Null if the document prints no document-level discount, or prints it only as an amount."
+          },
+          "global_discount_amount": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Discount amount applied to the WHOLE document, in the document currency, as a positive number, when the document-level discount is printed as an amount and not as a percentage. NOT a per-line discount. Null otherwise."
+          },
           "currency": {
             "type": [
               "string",
@@ -343,6 +357,8 @@
           "payment_deadlines",
           "mixed_payment_schedule",
           "total_amount",
+          "global_discount_percent",
+          "global_discount_amount",
           "currency",
           "currency_raw",
           "issuer",

@@ -45,17 +45,29 @@ class McpToolAnnotationsTest {
       "etendo_list_attachments", "etendo_delete_attachment", "etendo_get_document_pdf",
       "etendo_send_document_email", "etendo_request_document_extraction_upload",
       "etendo_extract_invoice_document", "etendo_generate_amortization_plan", "etendo_feedback", "docs",
-      "etendo_job_status", "etendo_job_cancel", "etendo_whoami", "etendo_how_to", "etendo_routine");
+      "etendo_job_status", "etendo_job_cancel", "etendo_whoami", "etendo_how_to", "etendo_routine",
+      // ETP-6568: the consolidated report and upload tools.
+      "etendo_report", "etendo_request_upload", "etendo_get_upload");
 
   @Test
   void readOnlySetIsPinned() {
     assertEquals(Set.of("etendo_list", "etendo_get", "etendo_schema", "etendo_discover", "etendo_selectors",
         "etendo_defaults", "docs", "etendo_widget", "etendo_vector_search", "etendo_get_image_upload",
-        "etendo_list_attachments", "etendo_get_document_pdf", "etendo_extract_invoice_document", "etendo_job_status",
-        "etendo_whoami", "etendo_how_to"),
+        "etendo_list_attachments", "etendo_job_status", "etendo_whoami", "etendo_how_to",
+        "etendo_report", "etendo_get_upload"),
         McpToolAnnotations.READ_ONLY);
     assertEquals(Set.of("etendo_send_document_email", "etendo_extract_invoice_document"),
         McpToolAnnotations.OPEN_WORLD);
+  }
+
+  @Test
+  void batchIsOpenWorldOnlyWithItsStepsFlag() throws Exception {
+    // ETP-6567: a step of the 'steps' form may send an email; without the flag the tool only creates.
+    assertFalse(McpToolAnnotations.of("etendo_batch", false).getBoolean("openWorldHint"));
+    JSONObject on = McpToolAnnotations.of("etendo_batch", true);
+    assertTrue(on.getBoolean("openWorldHint"));
+    assertTrue(on.getBoolean("destructiveHint"));
+    assertFalse(McpToolAnnotations.of("etendo_create", true).getBoolean("openWorldHint"));
   }
 
   @Test
@@ -95,17 +107,25 @@ class McpToolAnnotationsTest {
     // ETP-5715: listing reads; the upload link is NOT additive because main:true replaces the
     // previous main file; deleting an attachment is the removal class.
     assertHints("etendo_list_attachments", true, false, true);
-    // ETP-5715: the PDF of a document is a read of the stored file, never a render.
-    assertHints("etendo_get_document_pdf", true, false, true);
+    // ETP-6583: renders and stores the PDF when it is missing or stale (ETP-6013) — a persisted
+    // artifact, so not read-only; it removes nothing.
+    assertHints("etendo_get_document_pdf", false, false, false);
     // ETP-5715: sending an email is neither read-only nor idempotent: a second call is a second
     // email (or a DUPLICATE refusal), and what was delivered cannot be taken back.
     assertHints("etendo_send_document_email", false, true, false);
     assertHints("etendo_request_attachment_upload", false, true, false);
+    // ETP-6568: one report tool, read-only like every generate_* it replaced; the ticket lookup
+    // reads. etendo_request_upload is NOT additive: purpose:"attachment", main:true replaces the
+    // previous main file, the same reason etendo_request_attachment_upload is not.
+    assertHints("etendo_report", true, false, true);
+    assertHints("etendo_get_upload", true, false, true);
+    assertHints("etendo_request_upload", false, true, false);
     // ETP-5715: staging a PDF adds a temporary file and a link and replaces nothing.
     assertHints("etendo_request_document_extraction_upload", false, false, false);
-    // ETP-5715: the extraction changes nothing in the ERP and gives the same review for the same
-    // document, but it sends the PDF to an external paid model: read-only AND open-world.
-    assertHints("etendo_extract_invoice_document", true, false, true);
+    // ETP-6583: caches its reading on a staged file (not read-only) and sends the PDF to an
+    // external paid model (open-world); it changes nothing in the ERP.
+    assertHints("etendo_extract_invoice_document", false, false, false);
+    assertTrue(McpToolAnnotations.of("etendo_extract_invoice_document").getBoolean("openWorldHint"));
     assertHints("etendo_delete_attachment", false, true, true);
     assertHints("complete_order", false, true, false);
   }
@@ -135,7 +155,7 @@ class McpToolAnnotationsTest {
 
   private static void assertHints(String tool, boolean readOnly, boolean destructive,
       boolean idempotent) throws Exception {
-    JSONObject hints = McpToolAnnotations.of(tool);
+    JSONObject hints = McpToolAnnotations.of(tool, false);
     assertEquals(readOnly, hints.getBoolean("readOnlyHint"), tool);
     assertEquals(destructive, hints.getBoolean("destructiveHint"), tool);
     assertEquals(idempotent, hints.getBoolean("idempotentHint"), tool);
@@ -143,6 +163,7 @@ class McpToolAnnotationsTest {
     // parties) and the document extraction (an external AI model); the attachment tools hand links
     // to the user and reach nobody else.
     assertEquals("etendo_send_document_email".equals(tool)
-        || "etendo_extract_invoice_document".equals(tool), hints.getBoolean("openWorldHint"), tool);
+        || "etendo_extract_invoice_document".equals(tool),
+        hints.getBoolean("openWorldHint"), tool);
   }
 }

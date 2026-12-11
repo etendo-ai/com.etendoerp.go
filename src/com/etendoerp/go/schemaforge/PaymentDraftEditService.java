@@ -64,6 +64,12 @@ final class PaymentDraftEditService {
     if (payment == null) {
       return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND, MSG_PAYMENT_NOT_FOUND);
     }
+    // ETP-6247 (CP-54): a draft that already carries a remittance method (saved before the guard
+    // existed) cannot be confirmed by hand either.
+    NeoResponse remittanceMethodError = RemittanceMethodPaymentGuard.check(payment);
+    if (remittanceMethodError != null) {
+      return remittanceMethodError;
+    }
     PaymentRegistrationService.processOrThrow(payment);
     return PaymentRegistrationService.builtPaymentResponse(payment);
   }

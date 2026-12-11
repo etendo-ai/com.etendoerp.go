@@ -163,7 +163,7 @@ public class NeoSelectorService {
       return querySelectorByColumn(entity, column, columnName, search, limit, offset, contextParams);
 
     } catch (Exception e) {
-      log.error("Error querying selector {}/{}", entityName, columnName, e);
+      log.error("Error querying selector {}/{}: {}", entityName, columnName, e.toString(), e);
       return NeoResponse.error(500, e.getMessage());
     }
   }
@@ -285,7 +285,7 @@ public class NeoSelectorService {
       return enrichProductSelectorIfNeeded(selectorResult, meta, selectorContextParams);
 
     } catch (Exception e) {
-      log.error("Error querying selector by column {}", columnName, e);
+      log.error("Error querying selector by column {}: {}", columnName, e.toString(), e);
       return NeoResponse.error(500, e.getMessage());
     }
   }

@@ -28,6 +28,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
 
@@ -48,6 +49,15 @@ final class InboxFakeLookups implements OcrLookups {
   Duplicates duplicates = new Duplicates(true, List.of());
   /** One list of candidates per line description, in line order. */
   List<List<Candidate>> products = new ArrayList<>();
+  Optional<List<List<HistoryProduct>>> history = Optional.empty();
+  String historyVendor;
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    historyVendor = vendorId;
+    return history;
+  }
   /** The tax answer for each requested rate (key: plain string of the rate, "" for no rate). */
   final Map<String, TaxAnswer> taxByRate = new HashMap<>();
   TaxAnswer defaultTaxAnswer = new TaxAnswer(true, null, List.of());

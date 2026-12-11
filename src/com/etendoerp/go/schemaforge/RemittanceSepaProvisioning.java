@@ -535,6 +535,16 @@ public final class RemittanceSepaProvisioning {
   }
 
   /**
+   * Whether {@code method} is the remittance return method ({@code EM_Etar_IsReturn}).
+   *
+   * @param method the payment method, may be {@code null}
+   * @return {@code true} for a method flagged as the return method
+   */
+  public static boolean isReturnMethod(FIN_PaymentMethod method) {
+    return method != null && Boolean.TRUE.equals(method.isEtarIsreturn());
+  }
+
+  /**
    * The creditor business code (positions 4-6 of the SEPA creditor identifier) the client's SEPA
    * files carry: the {@value #PARAM_CREDITOR_BUSINESS_CODE} parameter of the client's provisioned
    * collection type ({@value #SCHEME_CORE}, found by the {@value #PARAM_SCHEME} marker) — the

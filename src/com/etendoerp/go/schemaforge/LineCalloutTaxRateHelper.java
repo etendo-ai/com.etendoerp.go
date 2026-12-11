@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 import org.apache.commons.lang3.StringUtils;
@@ -165,15 +166,16 @@ final class LineCalloutTaxRateHelper {
     if (!triggerIsTaxColumn(context.getAdTab(), fieldName)) {
       return null;
     }
-    TaxRate taxEntity = loadTaxRate(String.valueOf(triggerValue));
-    if (taxEntity == null || taxEntity.getRate() == null) {
-      return null;
-    }
     try {
+      // ETP-6323: the line rate — a summary (withholding) tax's children, never its own c_tax.rate.
+      BigDecimal rate = TaxAmountCalculator.lineRate(loadTaxRate(String.valueOf(triggerValue)));
+      if (rate == null) {
+        return null;
+      }
       JSONObject responseBody = new JSONObject();
       JSONObject updates = new JSONObject();
       JSONObject rateEntry = new JSONObject();
-      rateEntry.put(VALUE_KEY, taxEntity.getRate().doubleValue());
+      rateEntry.put(VALUE_KEY, rate.doubleValue());
       updates.put(TAX_RATE_KEY, rateEntry);
       responseBody.put("updates", updates);
       responseBody.put("combos", new JSONObject());

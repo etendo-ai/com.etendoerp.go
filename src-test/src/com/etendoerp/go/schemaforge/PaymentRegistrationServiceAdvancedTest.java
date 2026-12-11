@@ -124,6 +124,7 @@ import com.etendoerp.psd2.bank.integration.utils.PISPaymentDao;
  *
  * @covers com.etendoerp.go.schemaforge.PaymentRegistrationService
  * @covers com.etendoerp.go.schemaforge.InvoiceRemittance
+ * @covers com.etendoerp.go.schemaforge.PaymentDraftEditService
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -277,6 +278,9 @@ class PaymentRegistrationServiceAdvancedTest {
           .thenReturn(mock(FIN_PaymentDetail.class));
     });
     connConstruction = mockConstruction(DalConnectionProvider.class);
+
+    // ETP-6247 (CP-54): no payment method belongs to a remittance unless a test says so.
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of());
 
     // ETP-6247: invoicePayments names the remittance a payment came from, read from the
     // remittance line table. By default no payment belongs to a remittance unless a test says so.
@@ -865,6 +869,90 @@ class PaymentRegistrationServiceAdvancedTest {
     assertEquals(201, response.getHttpStatus());
     finAddPaymentMock.verify(() -> FIN_AddPayment.updatePaymentDetail(
         eq(psd), eq(newPayment), eq(new BigDecimal("100.00")), eq(true)));
+  }
+
+  // ════════════════════════════════════════════════════════════════════════
+  // doRegisterPaymentAdvanced / confirmDraftPayment - remittance methods (ETP-6247, CP-54)
+  // ════════════════════════════════════════════════════════════════════════
+
+  /**
+   * CP-54 repro: a receipt registered by hand with a remittance method stayed "awaiting execution"
+   * for ever, left its invoice unpaid and out of "Add invoices". Now refused with the receipt key
+   * before the draft, the credit or a PIS transfer exists.
+   */
+  @Test
+  @DisplayName("CP-54: a receipt with a remittance method is refused (422) and nothing is written")
+  void testAdvancedRemittanceMethodReceiptIsRefused() throws Exception {
+    stubAdvancedBasics();
+    stubPendingPSDs(new BigDecimal("100.00"));
+    when(method.getId()).thenReturn("pm-sepa");
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of("pm-sepa"));
+
+    NeoResponse response = PaymentRegistrationService.doRegisterPaymentAdvanced(
+        INVOICE_ID, advancedBody("100.00", CONFIRM), true);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    assertTrue(daoConstruction.constructed().isEmpty(), "no draft payment may be created");
+    finAddPaymentMock.verify(
+        () -> FIN_AddPayment.updatePaymentDetail(any(), any(), any(), anyBoolean()), never());
+    finAddPaymentMock.verify(
+        () -> FIN_AddPayment.processPayment(any(), any(), anyString(), any(), anyString()),
+        never());
+  }
+
+  @Test
+  @DisplayName("CP-54: a payment with a remittance method is refused with the payment key, "
+      + "even when saved as a draft")
+  void testAdvancedRemittanceMethodPaymentDraftIsRefused() throws Exception {
+    stubAdvancedBasics();
+    stubPendingPSDs(new BigDecimal("100.00"));
+    when(method.getId()).thenReturn("pm-sepa");
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of("pm-sepa"));
+
+    NeoResponse response = PaymentRegistrationService.doRegisterPaymentAdvanced(
+        INVOICE_ID, advancedBody("100.00", DRAFT), false);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_PAYMENT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    assertTrue(daoConstruction.constructed().isEmpty(), "no draft payment may be created");
+  }
+
+  @Test
+  @DisplayName("CP-54: the remittance return method is refused too")
+  void testAdvancedRemittanceReturnMethodIsRefused() throws Exception {
+    stubAdvancedBasics();
+    stubPendingPSDs(new BigDecimal("100.00"));
+    when(method.isEtarIsreturn()).thenReturn(true);
+
+    NeoResponse response = PaymentRegistrationService.doRegisterPaymentAdvanced(
+        INVOICE_ID, advancedBody("100.00", CONFIRM), true);
+
+    assertEquals(422, response.getHttpStatus());
+    assertTrue(daoConstruction.constructed().isEmpty(), "no draft payment may be created");
+  }
+
+  /** A saved draft that already carries a remittance method cannot be confirmed by hand either. */
+  @Test
+  @DisplayName("CP-54: confirming a draft with a remittance method is refused and not processed")
+  void testConfirmDraftWithRemittanceMethodIsRefused() throws Exception {
+    when(dal.get(FIN_Payment.class, NEW_PAY_ID)).thenReturn(newPayment);
+    linkToInvoice(newPayment);
+    when(method.getId()).thenReturn("pm-sepa");
+    when(newPayment.getPaymentMethod()).thenReturn(method);
+    when(newPayment.isReceipt()).thenReturn(true);
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of("pm-sepa"));
+
+    NeoResponse response = PaymentDraftEditService.confirmDraftPayment(NEW_PAY_ID, INVOICE_ID);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    finAddPaymentMock.verify(
+        () -> FIN_AddPayment.processPayment(any(), any(), anyString(), any(), anyString()),
+        never());
   }
 
   // ════════════════════════════════════════════════════════════════════════

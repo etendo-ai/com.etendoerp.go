@@ -4,7 +4,22 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (682)
+# --- con mocks (706)
+com.etendoerp.go.mcp.McpBatchStepsTest
+com.etendoerp.go.mcp.McpStepConditionsTest
+com.etendoerp.go.attributes.AttributeDefinitionEventHandlerTest
+com.etendoerp.go.attributes.AttributeGridPayloadTest
+com.etendoerp.go.attributes.AttributeListRequestTest
+com.etendoerp.go.attributes.AttributeOptionEventHandlerTest
+com.etendoerp.go.attributes.ConfigurableAttributeRulesTest
+com.etendoerp.go.attributes.CustomFieldTargetsTest
+com.etendoerp.go.attributes.CustomFieldsFlagTest
+com.etendoerp.go.attributes.AttributeValueEventHandlerTest
+com.etendoerp.go.attributes.AttributeValueInputTest
+com.etendoerp.go.attributes.AttributeTargetResolverTest
+com.etendoerp.go.attributes.AttributeDefinitionValueCountTest
+com.etendoerp.go.attributes.AttributeRecordValuesTest
+com.etendoerp.go.attributes.CustomFieldRecordCleanupTest
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest
@@ -15,6 +30,7 @@ com.etendoerp.go.accounts.AccessGrantServiceTest
 com.etendoerp.go.accounts.AccountDemoExpiryHandlerTest
 com.etendoerp.go.accounts.AccountGroupKeyHandlerTest
 com.etendoerp.go.accounts.AccessPassesTest
+com.etendoerp.go.accounts.InternalAccountsTest
 com.etendoerp.go.agentchat.AgentChatConversationsServletTest
 com.etendoerp.go.apps.AppsServletTest
 com.etendoerp.go.apps.JwtIssuerServiceTest
@@ -46,6 +62,7 @@ com.etendoerp.go.hubspot.HubSpotEventSenderTest
 com.etendoerp.go.hubspot.HubSpotOutboxTest
 com.etendoerp.go.hubspot.HubSpotSyncProcessTest
 com.etendoerp.go.hubspot.HubSpotSyncServiceTest
+com.etendoerp.go.hubspot.HubSpotValuesTest
 com.etendoerp.go.hubspot.StripeSubscriptionEventsTest
 com.etendoerp.go.llm.LlmDeciderTest
 com.etendoerp.go.mcp.Context7DocsClientTest
@@ -73,6 +90,7 @@ com.etendoerp.go.mcp.McpEntityNamesPrimaryTest
 com.etendoerp.go.mcp.McpEntityNamesTest
 com.etendoerp.go.mcp.McpFeedbackToolTest
 com.etendoerp.go.mcp.McpFieldProjectionTest
+com.etendoerp.go.mcp.McpFieldValidationRulesTest
 com.etendoerp.go.mcp.McpFieldValuesActionTest
 com.etendoerp.go.mcp.McpFieldViewSingleResolverCallSiteTest
 com.etendoerp.go.mcp.McpFieldViewTest
@@ -117,6 +135,7 @@ com.etendoerp.go.mcp.McpSelectorUnknownColumnTest
 com.etendoerp.go.mcp.McpServletMetadataTest
 com.etendoerp.go.mcp.McpServletTest
 com.etendoerp.go.mcp.McpSessionManagerTest
+com.etendoerp.go.mcp.McpSlowRequestDetailTest
 com.etendoerp.go.mcp.McpSupersededDefaultsReportTest
 com.etendoerp.go.mcp.McpToolAnnotationsTest
 com.etendoerp.go.mcp.McpToolDefinitionTest
@@ -133,6 +152,7 @@ com.etendoerp.go.mcp.McpVerbsSectionTest
 com.etendoerp.go.mcp.McpWhoamiToolTest
 com.etendoerp.go.mcp.McpWriteUsageTest
 com.etendoerp.go.mcp.McpWindowDeclaredActionsTest
+com.etendoerp.go.mcp.McpWindowSectionTest
 com.etendoerp.go.mcp.McpWriteGateTest
 com.etendoerp.go.mcp.McpWriteRequestSupportClearedMandatoryTest
 com.etendoerp.go.mcp.McpWriteRequestSupportFkSentinelTest
@@ -145,6 +165,8 @@ com.etendoerp.go.mcp.ToolRegistryGenerateToolsTest
 com.etendoerp.go.mcp.ToolRegistryTest
 com.etendoerp.go.modulescript.EnsureLegacyPlanScriptTest
 com.etendoerp.go.modulescript.SeedAllowedPlanChangesScriptTest
+com.etendoerp.go.modulescript.EnsureWindowNameTranslationsScriptTest
+com.etendoerp.go.oauth2.DcrClientJanitorTest
 com.etendoerp.go.oauth2.ApiScopesTest
 com.etendoerp.go.oauth2.OAuth2AuthorizationCodeSupportTest
 com.etendoerp.go.oauth2.OAuth2AuthorizeSupportTest
@@ -392,6 +414,7 @@ com.etendoerp.go.schemaforge.NeoCsvExportServiceTest
 com.etendoerp.go.schemaforge.NeoCurrencyPrecisionTest
 com.etendoerp.go.schemaforge.NeoCurrencyTotalsTest
 com.etendoerp.go.schemaforge.NeoCustomizedSelectorCheckTest
+com.etendoerp.go.schemaforge.NeoDeclarativeValidationTest
 com.etendoerp.go.schemaforge.NeoDefaultTenantGuardTest
 com.etendoerp.go.schemaforge.NeoDefaultsCascadeHelperTest
 com.etendoerp.go.schemaforge.NeoDefaultsEndpointTest
@@ -418,6 +441,7 @@ com.etendoerp.go.schemaforge.NeoHeaderActionRouterTest
 com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
+com.etendoerp.go.schemaforge.NeoListContributorsTest
 com.etendoerp.go.schemaforge.NeoOpenAPIEndpointTest
 com.etendoerp.go.schemaforge.NeoParentTabFilterResolverTest
 com.etendoerp.go.schemaforge.NeoPdfSourceConfigTest
@@ -537,6 +561,9 @@ com.etendoerp.go.schemaforge.email.render.EmailLayoutTest
 com.etendoerp.go.schemaforge.email.render.EmailMessagesTest
 com.etendoerp.go.schemaforge.email.render.ValidityWindowTest
 com.etendoerp.go.schemaforge.email.spi.GoProviderEmailSenderTest
+com.etendoerp.go.schemaforge.handlers.AttributeDefinitionReadHandlerTest
+com.etendoerp.go.schemaforge.handlers.AttributeEnumOptionHandlerTest
+com.etendoerp.go.schemaforge.handlers.AttributeValueHandlerTest
 com.etendoerp.go.schemaforge.handlers.DocumentDisabledReasonTest
 com.etendoerp.go.schemaforge.handlers.DocumentSequenceHandlerTest
 com.etendoerp.go.schemaforge.handlers.OrganizationCertificateActionTest
@@ -623,6 +650,7 @@ com.etendoerp.go.signup.SignupApiServletTest
 com.etendoerp.go.signup.SignupRequestTest
 com.etendoerp.go.startup.BillingReconciliationScheduleStartupTest
 com.etendoerp.go.startup.CostingCadenceStartupTest
+com.etendoerp.go.startup.InvoiceInboxPurgeConfigStartupTest
 com.etendoerp.go.startup.InvoiceInboxSweeperStartupTest
 com.etendoerp.go.startup.NeoAccessStartupTest
 com.etendoerp.go.startup.StoredColumnQueueScheduleStartupTest
@@ -692,10 +720,14 @@ com.etendoerp.go.usageevents.UsageEventTypesTest
 com.etendoerp.go.usageevents.UsageEventWriterJdbcTest
 com.etendoerp.go.usageevents.UsageEventWriterTest
 
-# --- integración (BD) (55)
+# --- integración (BD) (60)
 com.etendoerp.go.accounts.AccessGrantIntegrationTest
 com.etendoerp.go.accounts.AccountGroupServiceIntegrationTest
 com.etendoerp.go.accounts.DemoExpiryIntegrationTest
+com.etendoerp.go.attributes.AttributeTenantWriteGuardIntegrationTest
+com.etendoerp.go.attributes.ProductAttributeQueryIntegrationTest
+com.etendoerp.go.attributes.ProductAttributeValueRulesIntegrationTest
+com.etendoerp.go.attributes.AttributeRecordValuesIntegrationTest
 com.etendoerp.go.hubspot.DalHubSpotOutboxStoreIntegrationTest
 com.etendoerp.go.mcp.McpPropertyPathFilterIntegrationTest
 com.etendoerp.go.mcp.NeoWidgetMcpIntegrationTest
@@ -731,6 +763,7 @@ com.etendoerp.go.schemaforge.DocActionIdempotencyIntegrationTest
 com.etendoerp.go.schemaforge.DocTemplateConfigStoreIntegrationTest
 com.etendoerp.go.schemaforge.NativeWriteIsolationIntegrationTest
 com.etendoerp.go.schemaforge.NeoAttachmentAuthorizationIntegrationTest
+com.etendoerp.go.schemaforge.NeoDeclarativeValidationIntegrationTest
 com.etendoerp.go.schemaforge.NeoPropertyPathsQueryIntegrationTest
 com.etendoerp.go.schemaforge.NeoQuotaWriteGateIntegrationTest
 com.etendoerp.go.schemaforge.NeoReferenceOwnershipIntegrationTest
@@ -741,6 +774,7 @@ com.etendoerp.go.schemaforge.SelectorSearchIntegrationTest
 com.etendoerp.go.schemaforge.TenantReadIsolationIntegrationTest
 com.etendoerp.go.schemaforge.email.DocShareLinkServiceIntegrationTest
 com.etendoerp.go.schemaforge.handlers.NeoListAggregateQueryIntegrationTest
+com.etendoerp.go.schemaforge.util.NeoAccessHelperReportOrgIntegrationTest
 com.etendoerp.go.schemaforge.webhooks.McpFeedbackTriageWebhooksIntegrationTest
 com.etendoerp.go.session.JdbcGoSessionStoreIntegrationTest
 com.etendoerp.go.startup.TemplateRoleSyncStoreIntegrationTest

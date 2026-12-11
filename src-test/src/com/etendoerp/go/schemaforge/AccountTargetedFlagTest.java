@@ -63,8 +63,9 @@ import dev.openfeature.sdk.Value;
 
 /**
  * The per-account flag readers {@link BankBounceSuggestionsFlag} ({@code bank-bounce-suggestions}),
- * {@link Psd2ImportSettingsFlag} ({@code psd2-statement-import-settings}) and
- * {@link CurrencyConversionV2Flag} ({@code currency-conversion-v2}): the
+ * {@link Psd2ImportSettingsFlag} ({@code psd2-statement-import-settings}),
+ * {@link CurrencyConversionV2Flag} ({@code currency-conversion-v2}) and
+ * {@link Psd2SyncRefreshFlag} ({@code psd2-sync-refresh}): the
  * {@code ETGO_ACCOUNT} email of the request user reaches the provider as targeting key and as both
  * email attributes, a targeted account reads on and any other account off, and every way of not
  * knowing the account — no {@link OBContext}, no account behind the user, an account without email,
@@ -80,6 +81,7 @@ import dev.openfeature.sdk.Value;
  * @covers com.etendoerp.go.schemaforge.BankBounceSuggestionsFlag
  * @covers com.etendoerp.go.schemaforge.Psd2ImportSettingsFlag
  * @covers com.etendoerp.go.schemaforge.CurrencyConversionV2Flag
+ * @covers com.etendoerp.go.schemaforge.Psd2SyncRefreshFlag
  */
 class AccountTargetedFlagTest {
 
@@ -113,7 +115,9 @@ class AccountTargetedFlagTest {
         new Flag("psd2-statement-import-settings",
             GoFeatureFlags.FLAG_PSD2_STATEMENT_IMPORT_SETTINGS, Psd2ImportSettingsFlag::isEnabled),
         new Flag("currency-conversion-v2", GoFeatureFlags.FLAG_CURRENCY_CONVERSION_V2,
-            CurrencyConversionV2Flag::isEnabled));
+            CurrencyConversionV2Flag::isEnabled),
+        new Flag("psd2-sync-refresh", GoFeatureFlags.FLAG_PSD2_SYNC_REFRESH,
+            Psd2SyncRefreshFlag::isEnabled));
   }
 
   static Stream<Arguments> flagsAndNonBooleanValues() {
@@ -348,10 +352,10 @@ class AccountTargetedFlagTest {
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
       obContext.when(OBContext::getOBContext).thenReturn(context);
-      OBDal dal = mock(OBDal.class);
-      obDal.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      OBDal requestDal = mock(OBDal.class);
+      obDal.when(OBDal::getInstance).thenReturn(requestDal);
       OBQuery<Account> query = mock(OBQuery.class);
-      when(dal.createQuery(eq(Account.class), anyString())).thenReturn(query);
+      when(requestDal.createQuery(eq(Account.class), anyString())).thenReturn(query);
       when(query.uniqueResult()).thenAnswer(invocation -> account.get());
       return withProvider(flag, provider, flag.reader());
     }

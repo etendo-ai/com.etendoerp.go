@@ -87,7 +87,9 @@ class InvoiceInboxTotalsTest {
             name + " net " + i);
       }
 
-      InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(input, scale);
+      BigDecimal globalDiscount = current.has("globalDiscount")
+          ? d(current.getString("globalDiscount")) : null;
+      InvoiceInboxTotals.Totals totals = InvoiceInboxTotals.totals(input, scale, globalDiscount);
       if (input.length() == 0) {
         assertNull(totals, name);
         // Java has no totals for no lines (the document total is then 0)
@@ -110,6 +112,12 @@ class InvoiceInboxTotalsTest {
             name + " row amount " + t);
       }
       assertEquals(expected.getString("base"), totals.base().toPlainString(), name + " base");
+      if (expected.has("discount")) {
+        assertEquals(expected.getString("discount"), totals.discount().toPlainString(),
+            name + " discount");
+        assertEquals(expected.getString("linesBase"), totals.linesBase().toPlainString(),
+            name + " linesBase");
+      }
       assertEquals(tax.setScale(scale).toPlainString(), totals.tax().toPlainString(),
           name + " tax");
       assertEquals(expected.getString("linesTotal"), totals.total().toPlainString(),
@@ -389,5 +397,37 @@ class InvoiceInboxTotalsTest {
     assertNull(InvoiceInboxTotals.effectiveRate(new JSONObject()));
     assertEquals("5.21", InvoiceInboxTotals.effectiveRate(new JSONObject("{taxRate:5.2051}"))
         .toPlainString());
+  }
+
+  // ------------------------------------------------------------------ the global discount (ETP-6361)
+
+  @Test
+  void noGlobalDiscountAndAZeroOneGiveTheSameTotalsAsTheTwoArgumentForm() throws Exception {
+    JSONArray input = lines("[{quantity:2,unitPrice:50,taxRate:21}]");
+
+    assertEquals("121.00", InvoiceInboxTotals.totals(input, 2, null).total().toPlainString());
+    assertEquals("121.00", InvoiceInboxTotals.totals(input, 2, BigDecimal.ZERO).total()
+        .toPlainString());
+    assertEquals("121.00", InvoiceInboxTotals.totals(input).total().toPlainString());
+    assertEquals(0, InvoiceInboxTotals.totals(input, 2, null).discount().signum());
+  }
+
+  @Test
+  void theGlobalDiscountIsReadFromTheHeaderAndAnAbsentOrNullOneIsNull() throws Exception {
+    assertEquals(0, d("12.5").compareTo(InvoiceInboxTotals.headerDiscount(
+        new JSONObject("{discount:12.5}"))));
+    assertNull(InvoiceInboxTotals.headerDiscount(new JSONObject("{}")));
+    assertNull(InvoiceInboxTotals.headerDiscount(new JSONObject("{discount:null}")));
+    assertNull(InvoiceInboxTotals.headerDiscount(null));
+  }
+
+  @Test
+  void theGlobalDiscountLimitsAreZeroToHundredInclusive() {
+    assertTrue(InvoiceInboxTotals.isValidGlobalDiscount(d("0")));
+    assertTrue(InvoiceInboxTotals.isValidGlobalDiscount(d("100")));
+    assertTrue(InvoiceInboxTotals.isValidGlobalDiscount(d("33.3333")));
+    assertFalse(InvoiceInboxTotals.isValidGlobalDiscount(d("-0.0001")));
+    assertFalse(InvoiceInboxTotals.isValidGlobalDiscount(d("100.0001")));
+    assertFalse(InvoiceInboxTotals.isValidGlobalDiscount(null));
   }
 }

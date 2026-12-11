@@ -31,6 +31,7 @@ import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -270,6 +271,42 @@ class AddPaymentServiceTest {
   }
 
   @Test
+  @DisplayName("CP-54: a receipt with a remittance method is refused (422) before any payment is built")
+  void testRemittanceMethodReceiptIsRefused() throws Exception {
+    when(method.getId()).thenReturn(METHOD_ID);
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of(METHOD_ID));
+    JSONObject body = baseBody("18.03").put("selectedInvoices", new JSONObject().put(PSD_ID, 18.03));
+
+    NeoResponse response = AddPaymentService.doAddPayment(body);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    finAddPaymentMock.verify(
+        () -> FIN_AddPayment.updatePaymentDetail(any(), any(), any(), anyBoolean()), never());
+    finAddPaymentMock.verify(
+        () -> FIN_AddPayment.processPayment(any(), any(), anyString(), any(), anyString()),
+        never());
+  }
+
+  @Test
+  @DisplayName("CP-54: a payment with the remittance return method is refused with the payment key")
+  void testReturnMethodPaymentIsRefused() throws Exception {
+    when(method.isEtarIsreturn()).thenReturn(true);
+    JSONObject body = baseBody("18.03").put("isReceipt", false)
+        .put("selectedInvoices", new JSONObject().put(PSD_ID, 18.03));
+
+    NeoResponse response = AddPaymentService.doAddPayment(body);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_PAYMENT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
+    finAddPaymentMock.verify(
+        () -> FIN_AddPayment.processPayment(any(), any(), anyString(), any(), anyString()),
+        never());
+  }
+
+  @Test
   @DisplayName("Write-off flag is forwarded to updatePaymentDetail")
   void testWriteoffForwarded() throws Exception {
     JSONObject body = baseBody("18.03")
@@ -399,6 +436,59 @@ class AddPaymentServiceTest {
     NeoResponse response = AddPaymentService.doAddPayment(body);
 
     assertEquals(201, response.getHttpStatus());
+  }
+
+  /**
+   * (a) No method named: the fallback is an implicit choice, so it passes over the remittance
+   * method the account lists first and uses the next allowed one — no 422.
+   */
+  @Test
+  @DisplayName("CP-54: the implicit method fallback skips remittance and return methods")
+  void testPaymentMethodFallbackSkipsRemittanceMethods() throws Exception {
+    FIN_PaymentMethod sepa = mock(FIN_PaymentMethod.class);
+    when(sepa.getId()).thenReturn("pm-sepa");
+    FIN_PaymentMethod returned = mock(FIN_PaymentMethod.class);
+    when(returned.isEtarIsreturn()).thenReturn(true);
+    FIN_PaymentMethod cash = mock(FIN_PaymentMethod.class);
+    when(cash.getId()).thenReturn("pm-cash");
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of("pm-sepa"));
+    FinAccPaymentMethod sepaLink = mock(FinAccPaymentMethod.class);
+    when(sepaLink.getPaymentMethod()).thenReturn(sepa);
+    FinAccPaymentMethod returnLink = mock(FinAccPaymentMethod.class);
+    when(returnLink.getPaymentMethod()).thenReturn(returned);
+    FinAccPaymentMethod cashLink = mock(FinAccPaymentMethod.class);
+    when(cashLink.getPaymentMethod()).thenReturn(cash);
+    OBCriteria<FinAccPaymentMethod> crit =
+        criteriaReturning(java.util.Arrays.asList(sepaLink, returnLink, cashLink));
+    when(dal.createCriteria(eq(FinAccPaymentMethod.class))).thenReturn(crit);
+    JSONObject body = baseBody("18.03").put("paymentMethodId", "")
+        .put("selectedInvoices", new JSONObject().put(PSD_ID, 18.03));
+
+    NeoResponse response = AddPaymentService.doAddPayment(body);
+
+    assertEquals(201, response.getHttpStatus());
+    verify(daoConstruction.constructed().get(0)).getNewPayment(anyBoolean(), any(), any(), any(),
+        any(), eq(cash), any(), any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  @DisplayName("CP-54: when the account offers only a remittance method the implicit pick is refused (422)")
+  void testPaymentMethodFallbackWithOnlyARemittanceMethodIsRefused() throws Exception {
+    FIN_PaymentMethod sepa = mock(FIN_PaymentMethod.class);
+    when(sepa.getId()).thenReturn("pm-sepa");
+    RemittanceMethodTestSupport.stub(dal, java.util.Set.of("pm-sepa"));
+    FinAccPaymentMethod sepaLink = mock(FinAccPaymentMethod.class);
+    when(sepaLink.getPaymentMethod()).thenReturn(sepa);
+    OBCriteria<FinAccPaymentMethod> crit = criteriaReturning(Collections.singletonList(sepaLink));
+    when(dal.createCriteria(eq(FinAccPaymentMethod.class))).thenReturn(crit);
+    JSONObject body = baseBody("18.03").put("paymentMethodId", "")
+        .put("selectedInvoices", new JSONObject().put(PSD_ID, 18.03));
+
+    NeoResponse response = AddPaymentService.doAddPayment(body);
+
+    assertEquals(422, response.getHttpStatus());
+    assertEquals(RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD,
+        response.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
   }
 
   // ── Validation / error paths ──────────────────────────────────────────────

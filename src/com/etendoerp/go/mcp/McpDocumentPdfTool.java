@@ -215,7 +215,7 @@ final class McpDocumentPdfTool {
       log.error("etendo_get_document_pdf failed for one document: {}", e.getClass().getName());
       return error(McpConstants.STATUS_SERVER_ERROR, McpConstants.ERROR_SERVER,
           "The PDF of this document could not be looked up.",
-          "Retry; if it persists, report it with etendo_feedback.");
+          "Retry; if it persists, the lookup is failing on the server.");
     }
   }
 
@@ -249,11 +249,12 @@ final class McpDocumentPdfTool {
             "This document has no supplier document attached.",
             "This document type has no printable: its PDF is the supplier's own document (their "
                 + "invoice or delivery note), attached as the main attachment. Attach it with "
-                + McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD + " (main:true) and ask again.");
+                + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'" + McpConstants.PURPOSE_ATTACHMENT
+                + "', main:true) and ask again.");
       default:
         return error(McpConstants.STATUS_SERVER_ERROR, McpConstants.ERROR_SERVER,
             StringUtils.defaultIfBlank(result.getMessage(), "The stored PDF could not be looked up."),
-            "Retry; if it persists, report it with etendo_feedback.");
+            "Retry; if it persists, the lookup is failing on the server.");
     }
   }
 
@@ -264,11 +265,11 @@ final class McpDocumentPdfTool {
   /**
    * The last resort of the PDF tool's hints (ETP-6013): what the server could not render (no
    * printable declared, a read-only role, a person's own main file, no jsreport, a failed render).
-   * Asking again or completing the document again does not fix it, so the agent reports it.
+   * Asking again or completing the document again does not fix it, so the agent tells the user.
    */
   static final String SERVER_FALLBACK = "the server could not generate it: asking again or "
       + "completing the document again will not produce it. Tell the user the PDF could not be "
-      + "generated and report it with etendo_feedback.";
+      + "generated.";
 
   /**
    * The stale advice (ETP-6013): a reactivated document is a draft again and gets no PDF until it
