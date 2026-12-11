@@ -26,15 +26,18 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -178,6 +181,100 @@ public class HeaderCurrencySelectorTest {
   @Test
   public void answersNullWithoutAnOrganizationCurrency() throws Exception {
     assertNull(serve(selector("currency", null), null));
+  }
+
+  /**
+   * ETP-6665: serves the selector with always-offered ISO codes. Organization {@code ars}
+   * (currency of {@code org-1}); the ranged currencies are {@code usd} and {@code chf}; the active
+   * ids of the codes {@code idsOfIso} are returned by the ISO query; names cover every id.
+   */
+  private static NeoResponse serveWithAlwaysOffered(NeoContext context,
+      Set<String> iso, List<String> idsOfIso) throws Exception {
+    OBContext obCtx = mock(OBContext.class);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("client-1");
+    when(obCtx.getCurrentClient()).thenReturn(client);
+    Connection conn = mock(Connection.class);
+    PreparedStatement isoPs = mock(PreparedStatement.class);
+    ResultSet isoRs = mock(ResultSet.class);
+    when(isoPs.executeQuery()).thenReturn(isoRs);
+    Boolean[] more = new Boolean[idsOfIso.size() + 1];
+    Arrays.fill(more, Boolean.TRUE);
+    more[idsOfIso.size()] = Boolean.FALSE;
+    when(isoRs.next()).thenReturn(more[0], Arrays.copyOfRange(more, 1, more.length));
+    if (!idsOfIso.isEmpty()) {
+      when(isoRs.getString(1)).thenReturn(idsOfIso.get(0),
+          idsOfIso.subList(1, idsOfIso.size()).toArray(new String[0]));
+    }
+    PreparedStatement namesPs = mock(PreparedStatement.class);
+    ResultSet namesRs = mock(ResultSet.class);
+    when(namesPs.executeQuery()).thenReturn(namesRs);
+    when(namesRs.next()).thenReturn(true, true, true, true, true, false);
+    when(namesRs.getString(1)).thenReturn("ars", "usd", "chf", "eur", "gbp");
+    when(namesRs.getString(2)).thenReturn("ARS", "USD", "CHF", "EUR", "GBP");
+    when(namesRs.getString(3)).thenReturn("Peso", "US Dollar", "Swiss Franc", "Euro", "Pound");
+    when(conn.prepareStatement(anyString())).thenAnswer(
+        invocation -> ((String) invocation.getArgument(0)).contains("iso_code = ANY") ? isoPs
+            : namesPs);
+    OBDal dal = mock(OBDal.class);
+    when(dal.getConnection()).thenReturn(conn);
+    Map<String, String> selectable = new LinkedHashMap<>();
+    selectable.put("chf", "CHF");
+    selectable.put("usd", "USD");
+
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+        MockedStatic<OBCurrencyUtils> currencies = mockStatic(OBCurrencyUtils.class);
+        MockedStatic<CurrencyOptionsHandler> options = mockStatic(CurrencyOptionsHandler.class);
+        MockedStatic<RequestContext> request = mockStatic(RequestContext.class);
+        MockedStatic<NeoLanguage> language = mockStatic(NeoLanguage.class)) {
+      obContext.when(OBContext::getOBContext).thenReturn(obCtx);
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+      currencies.when(() -> OBCurrencyUtils.getOrgCurrency("org-1")).thenReturn("ars");
+      options.when(() -> CurrencyOptionsHandler.readableOrganization(any(), any()))
+          .thenReturn("org-1");
+      options.when(() -> CurrencyOptionsHandler.selectableCurrencies(eq(conn), eq("ars"),
+          eq("client-1"), eq("org-1"))).thenReturn(selectable);
+      language.when(NeoLanguage::requestCode).thenReturn("en_US");
+      NeoResponse response = HeaderCurrencySelector.handleIfCurrencySelector(context, iso);
+      if (!iso.isEmpty()) {
+        // The ISO query is scoped to the session client (or System), like the other queries.
+        verify(isoPs).setString(2, "client-1");
+      }
+      return response;
+    }
+  }
+
+  /** The always-offered codes join the list without duplicates; the organization currency stays first. */
+  @Test
+  public void alwaysOfferedCurrenciesJoinTheListWithoutDuplicates() throws Exception {
+    // usd is both ranged and always offered: listed once. eur and gbp are added; ISO order after ARS.
+    NeoResponse response = serveWithAlwaysOffered(selector("currency", null),
+        Set.of("EUR", "USD", "GBP"), List.of("eur", "usd", "gbp"));
+    assertEquals(List.of("ARS", "CHF", "EUR", "GBP", "USD"), isoCodes(response));
+  }
+
+  /** The search matches an always-offered currency by ISO code and by name. */
+  @Test
+  public void searchFindsAnAlwaysOfferedCurrency() throws Exception {
+    assertEquals(List.of("GBP"), isoCodes(serveWithAlwaysOffered(
+        selector("currency", Map.of("q", "gbp")), Set.of("GBP"), List.of("gbp"))));
+    assertEquals(List.of("GBP"), isoCodes(serveWithAlwaysOffered(
+        selector("currency", Map.of("q", "pound")), Set.of("GBP"), List.of("gbp"))));
+  }
+
+  /** An always-offered code already in the ranged list is not listed twice; order unchanged. */
+  @Test
+  public void anAlreadyRangedAlwaysOfferedCodeIsListedOnce() throws Exception {
+    assertEquals(List.of("ARS", "CHF", "USD"), isoCodes(serveWithAlwaysOffered(
+        selector("currency", null), Set.of("USD"), List.of("usd"))));
+  }
+
+  /** An always-offered code that is not an active currency adds nothing: ranged list unchanged. */
+  @Test
+  public void anInactiveAlwaysOfferedCodeAddsNothing() throws Exception {
+    assertEquals(List.of("ARS", "CHF", "USD"), isoCodes(serveWithAlwaysOffered(
+        selector("currency", null), Set.of("EUR"), List.of())));
   }
 
   /** The five header customizations that route currencyOptions serve this selector. */

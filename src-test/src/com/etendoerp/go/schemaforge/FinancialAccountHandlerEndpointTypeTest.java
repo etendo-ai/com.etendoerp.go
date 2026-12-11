@@ -25,9 +25,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+
+import java.util.Optional;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
@@ -36,6 +40,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 /**
@@ -180,5 +186,52 @@ class FinancialAccountHandlerEndpointTypeTest {
     assertNull(handler.afterHandle(ctx("PUT", NeoEndpointType.ACTION)));
     assertFalse(Mockito.mockingDetails(handler).getInvocations().stream()
         .anyMatch(inv -> "extractCreatedId".equals(inv.getMethod().getName())));
+  }
+
+  // ── ETP-6665: the account serves its own currency selector ─────────────
+
+  private static NeoContext currencySelector(String entity, String field) {
+    return NeoContext.builder().specName(SPEC).entityName(entity).httpMethod("GET")
+        .endpointType(NeoEndpointType.SELECTOR).fieldName(field).build();
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(strings = { "currency", "C_Currency_ID" })
+  @DisplayName("handle: the account currency SELECTOR is served with EUR/USD/GBP always offered")
+  void handleServesTheAccountCurrencySelector(String field) {
+    NeoContext context = currencySelector("account", field);
+    NeoResponse served = NeoResponse.ok(new JSONObject());
+    try (MockedStatic<HeaderCurrencySelector> selector = mockStatic(HeaderCurrencySelector.class)) {
+      selector.when(() -> HeaderCurrencySelector.handleIfCurrencySelector(context,
+          Set.of("EUR", "USD", "GBP"))).thenReturn(served);
+      assertSame(served, handler.handle(context));
+    }
+  }
+
+  @Test
+  @DisplayName("handle: the currency SELECTOR of another entity of the spec is left to the generic one")
+  void handleLeavesOtherEntitiesCurrencySelector() {
+    NeoContext context = currencySelector("clearedItems", "currency");
+    try (MockedStatic<HeaderCurrencySelector> selector = mockStatic(HeaderCurrencySelector.class)) {
+      assertNull(handler.handle(context));
+      selector.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  @DisplayName("handle: another SELECTOR field of the account is left to the generic one")
+  void handleLeavesOtherAccountSelectors() {
+    assertNull(handler.handle(currencySelector("account", "C_Country_ID")));
+  }
+
+  @Test
+  @DisplayName("offersReference: the account currency is judged by its own list, other fields are not")
+  void offersReferenceDelegatesTheCurrency() {
+    try (MockedStatic<CurrencyOptionsHandler> options = mockStatic(CurrencyOptionsHandler.class)) {
+      options.when(() -> CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered("currency", "ARS",
+          null, Set.of("EUR", "USD", "GBP"))).thenReturn(Optional.of(Boolean.TRUE));
+      assertEquals(Optional.of(Boolean.TRUE), handler.offersReference("currency", "ARS", null));
+    }
+    assertEquals(Optional.empty(), handler.offersReference("country", "ES", null));
   }
 }

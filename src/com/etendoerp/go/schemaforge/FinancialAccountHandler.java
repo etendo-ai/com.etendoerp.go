@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -98,6 +99,12 @@ public class FinancialAccountHandler implements NeoHandler {
   private static final Logger log = LogManager.getLogger(FinancialAccountHandler.class);
 
   static final String SPEC = "financial-account";
+
+  /**
+   * ETP-6665: ISO codes the account currency always offers, on top of the organization currency and
+   * the currencies with a conversion range against it (what a document header offers).
+   */
+  static final Set<String> ALWAYS_OFFERED_CURRENCY_ISO = Set.of("EUR", "USD", "GBP");
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
   private static final String METHOD_PUT = "PUT";
@@ -285,6 +292,18 @@ public class FinancialAccountHandler implements NeoHandler {
     return Set.of(FIELD_COUNTRY);
   }
 
+  /**
+   * {@inheritDoc} ETP-6665: the account currency is accepted when its selector lists it
+   * ({@link CurrencyOptionsHandler#offersCurrencyOrAlwaysOffered}) rather than through the generic
+   * {@code Currency} selector and its EUR/USD/GBP allowlist.
+   */
+  @Override
+  public Optional<Boolean> offersReference(String propertyName, String candidateId,
+      Map<String, String> mergedRecord) {
+    return CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(propertyName, candidateId,
+        mergedRecord, ALWAYS_OFFERED_CURRENCY_ISO);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     if (!SPEC.equals(context.getSpecName())) {
@@ -293,6 +312,15 @@ public class FinancialAccountHandler implements NeoHandler {
     NeoResponse accountAction = accountAction(context);
     if (accountAction != null) {
       return accountAction;
+    }
+    if (ENTITY_ACCOUNT.equals(context.getEntityName())) {
+      // ETP-6665: the account serves its own currency selector (organization currency, ranged
+      // currencies and EUR/USD/GBP) instead of the generic EUR/USD/GBP-only one.
+      NeoResponse currency = HeaderCurrencySelector.handleIfCurrencySelector(context,
+          ALWAYS_OFFERED_CURRENCY_ISO);
+      if (currency != null) {
+        return currency;
+      }
     }
     if (!NeoEndpointTypes.isCrud(context)) {
       // Button actions, callouts, display logic and selectors are not account writes: let the

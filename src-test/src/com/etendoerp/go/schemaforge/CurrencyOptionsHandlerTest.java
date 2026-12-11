@@ -27,6 +27,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -38,6 +40,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -490,7 +494,7 @@ public class CurrencyOptionsHandlerTest {
       }
     }
 
-    java.util.Optional<Boolean> offersHeaderCurrency(String property, String candidate,
+    Optional<Boolean> offersHeaderCurrency(String property, String candidate,
         Map<String, String> mergedRecord) {
       try (MockedStatic<OBContext> obCtx = Mockito.mockStatic(OBContext.class);
            MockedStatic<OBDal> obDal = Mockito.mockStatic(OBDal.class);
@@ -498,7 +502,7 @@ public class CurrencyOptionsHandlerTest {
         obCtx.when(OBContext::getOBContext).thenReturn(obContext);
         obDal.when(OBDal::getInstance).thenReturn(dal);
         currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn("EUR-ID");
-        java.util.Optional<Boolean> answer =
+        Optional<Boolean> answer =
             CurrencyOptionsHandler.offersHeaderCurrency(property, candidate, mergedRecord);
         ArgumentCaptor<String> org = ArgumentCaptor.forClass(String.class);
         currencies.verify(() -> OBCurrencyUtils.getOrgCurrency(org.capture()), atMostOnce());
@@ -617,13 +621,13 @@ public class CurrencyOptionsHandlerTest {
     Object[][] cases = {
         // name, property, candidate, ranged currency the query lists (or null), expected
         { "ranged non-allowlisted currency is offered", "currency", "CHF-ID", "CHF-ID",
-            java.util.Optional.of(Boolean.TRUE) },
+            Optional.of(Boolean.TRUE) },
         { "currency with no range is refused", "currency", "GBP-ID", null,
-            java.util.Optional.of(Boolean.FALSE) },
+            Optional.of(Boolean.FALSE) },
         { "organization currency is offered", "currency", "EUR-ID", null,
-            java.util.Optional.of(Boolean.TRUE) },
+            Optional.of(Boolean.TRUE) },
         { "other property defers to the generic selector", "priceList", "PL-1", null,
-            java.util.Optional.empty() },
+            Optional.empty() },
     };
     for (Object[] c : cases) {
       String name = (String) c[0];
@@ -643,6 +647,78 @@ public class CurrencyOptionsHandlerTest {
     assertEquals("doc-org", scoped.resolvedOrg);
     verify(scoped.ps, atLeastOnce()).setString(anyInt(), eq("doc-client"));
     verify(scoped.ps, atLeastOnce()).setString(anyInt(), eq("doc-org"));
+  }
+
+  /**
+   * Runs {@code offersCurrencyOrAlwaysOffered} for organization currency {@code orgCurrency}
+   * (null: cannot be resolved), with {@code ranged} the currency ids the range query lists and
+   * {@code ofAlwaysOffered} the ids the ISO-code query answers.
+   */
+  private static Optional<Boolean> offersAlwaysOffered(String orgCurrency,
+      String property, String candidate, String ranged, String ofAlwaysOffered,
+      Map<String, String> mergedRecord) throws Exception {
+    HandleRun run = new HandleRun();
+    Connection conn = mock(Connection.class);
+    PreparedStatement rangePs = mock(PreparedStatement.class);
+    ResultSet rangeRs = mock(ResultSet.class);
+    when(rangePs.executeQuery()).thenReturn(rangeRs);
+    when(rangeRs.next()).thenReturn(ranged != null, false);
+    when(rangeRs.getString(1)).thenReturn(ranged);
+    when(rangeRs.getString(2)).thenReturn("ISO");
+    PreparedStatement isoPs = mock(PreparedStatement.class);
+    ResultSet isoRs = mock(ResultSet.class);
+    when(isoPs.executeQuery()).thenReturn(isoRs);
+    when(isoRs.next()).thenReturn(ofAlwaysOffered != null, false);
+    when(isoRs.getString(1)).thenReturn(ofAlwaysOffered);
+    when(conn.prepareStatement(anyString())).thenAnswer(
+        invocation -> ((String) invocation.getArgument(0)).contains("iso_code = ANY") ? isoPs
+            : rangePs);
+    when(run.dal.getConnection()).thenReturn(conn);
+    try (MockedStatic<OBContext> obCtx = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDal = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBCurrencyUtils> currencies = Mockito.mockStatic(OBCurrencyUtils.class)) {
+      obCtx.when(OBContext::getOBContext).thenReturn(run.obContext);
+      obDal.when(OBDal::getInstance).thenReturn(run.dal);
+      currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn(orgCurrency);
+      Optional<Boolean> answer = CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(property,
+          candidate, mergedRecord, Set.of("EUR", "USD", "GBP"));
+      // When the ISO query ran, it was scoped to the record's client, else the session's.
+      if (Mockito.mockingDetails(isoPs).getInvocations().stream()
+          .anyMatch(call -> "executeQuery".equals(call.getMethod().getName()))) {
+        verify(isoPs, times(1)).setString(2, mergedRecord.getOrDefault("client", SESSION_CLIENT));
+      } else {
+        verify(isoPs, never()).setString(anyInt(), anyString());
+      }
+      return answer;
+    }
+  }
+
+  /**
+   * ETP-6665: the account currency is accepted when {@code offersHeaderCurrency} accepts it or its
+   * ISO code is always offered; anything else is refused, so the write check is never wider than
+   * the selector. When the organization currency cannot be resolved only the ISO codes decide.
+   */
+  @Test
+  public void testOffersCurrencyOrAlwaysOffered() throws Exception {
+    assertEquals("organization currency", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "ARS-ID", null, null, Map.of()));
+    assertEquals("ranged currency", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "CHF-ID", "CHF-ID", null, Map.of()));
+    assertEquals("always offered, no range", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "GBP-ID", null, "GBP-ID", Map.of()));
+    assertEquals("active, no range, not always offered", Optional.of(Boolean.FALSE),
+        offersAlwaysOffered("ARS-ID", "currency", "JPY-ID", null, "GBP-ID", Map.of()));
+    assertEquals("other property", Optional.empty(),
+        offersAlwaysOffered("ARS-ID", "priceList", "PL-1", null, "GBP-ID", Map.of()));
+    assertEquals("no organization currency: ISO codes decide (offered)",
+        Optional.of(Boolean.TRUE),
+        offersAlwaysOffered(null, "currency", "GBP-ID", null, "GBP-ID", Map.of()));
+    assertEquals("no organization currency: ISO codes decide (refused)",
+        Optional.of(Boolean.FALSE),
+        offersAlwaysOffered(null, "currency", "JPY-ID", null, "GBP-ID", Map.of()));
+    assertEquals("the record's client scopes the ISO query", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "GBP-ID", null, "GBP-ID",
+            Map.of("client", "doc-client")));
   }
 
   // ---------------------------------------------------------------
