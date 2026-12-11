@@ -344,6 +344,35 @@ public class McpToolRouterTest {
   }
 
   /**
+   * ETP-6583: the converter's serialisation timestamp and the id echo of the computed-columns
+   * proxy never reach the agent, at any depth; real computed values (an object) and the
+   * concurrency token {@code updated} stay.
+   */
+  @Test
+  public void testRenderDropsInternalConverterArtefacts() throws Exception {
+    JSONObject nested = new JSONObject().put("id", "L1").put("recordTime", 1796834689419L)
+        .put("_computedColumns", "L1");
+    JSONObject row = new JSONObject().put("id", "R1").put("updated", "2026-12-08T22:00:12+00:00")
+        .put("recordTime", 1796834689419L).put("_computedColumns", "R1")
+        .put("lines", new JSONArray().put(nested));
+    JSONObject withValues = new JSONObject().put("_computedColumns",
+        new JSONObject().put("deliveryStatus", 100));
+    JSONObject body = new JSONObject().put("data", row).put("other", withValues);
+
+    JSONObject parsed = new JSONObject(McpResponseSanitizer.render(body));
+
+    JSONObject cleaned = parsed.getJSONObject("data");
+    assertFalse(cleaned.has("recordTime"));
+    assertFalse(cleaned.has("_computedColumns"));
+    assertEquals("2026-12-08T22:00:12+00:00", cleaned.getString("updated"));
+    JSONObject line = cleaned.getJSONArray("lines").getJSONObject(0);
+    assertFalse(line.has("recordTime"));
+    assertFalse(line.has("_computedColumns"));
+    assertEquals(100, parsed.getJSONObject("other").getJSONObject("_computedColumns")
+        .getInt("deliveryStatus"));
+  }
+
+  /**
    * Direct coverage of {@link McpResponseSanitizer#sanitizeDashJoinedIdentifier} for a
    * separator-run sitting at the very START of the string (leading blank segment(s)) — reviewed
    * by hand during ETP-5806 CP-8b follow-up but never pinned as a test until now.

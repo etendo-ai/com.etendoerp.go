@@ -22,6 +22,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -68,6 +69,30 @@ final class SupportIntegrationClient {
   private static final String ADK_BASE_URL = ConfigPropertyReader.readConfigValue(
       "support.adk.url", "ETGO_SUPPORT_ADK_URL", "");
   private static final String ADK_APP_NAME = "agent";
+
+  private static final long DEFAULT_ADK_RUN_TIMEOUT_SECONDS = 120L;
+  /** Timeout of the ADK {@code /run} call, read once at class load (changing it needs a restart). */
+  static final long ADK_RUN_TIMEOUT_SECONDS = parseRunTimeoutSeconds(ConfigPropertyReader.readConfigValue(
+      "support.adk.runTimeoutSeconds", "ETGO_SUPPORT_ADK_RUN_TIMEOUT_SECONDS",
+      String.valueOf(DEFAULT_ADK_RUN_TIMEOUT_SECONDS)));
+
+  /** A number of seconds greater than zero, else {@value #DEFAULT_ADK_RUN_TIMEOUT_SECONDS} with a warning. */
+  static long parseRunTimeoutSeconds(String raw) {
+    if (raw == null || raw.trim().isEmpty()) {
+      return DEFAULT_ADK_RUN_TIMEOUT_SECONDS;
+    }
+    try {
+      long seconds = Long.parseLong(raw.trim());
+      if (seconds > 0) {
+        return seconds;
+      }
+    } catch (NumberFormatException e) {
+      // falls through to the warning below
+    }
+    log.warn("Invalid support.adk.runTimeoutSeconds '{}': using {} s", raw,
+        DEFAULT_ADK_RUN_TIMEOUT_SECONDS);
+    return DEFAULT_ADK_RUN_TIMEOUT_SECONDS;
+  }
 
   private static final String DEFAULT_ENVIRONMENT_NAME = "development";
 
@@ -270,13 +295,13 @@ final class SupportIntegrationClient {
           .uri(URI.create(adkBaseUrl + "/run"))
           .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
           .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
-          .timeout(Duration.ofSeconds(120))
+          .timeout(Duration.ofSeconds(ADK_RUN_TIMEOUT_SECONDS))
           .build();
-      HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+      HttpResponse<String> resp = timedRun(client, req, sessionId);
       if (resp.statusCode() == 404 && recreateSession != null) {
         log.info("ADK session {} not found (404); recreating it and retrying /run once", sessionId);
         recreateSession.run();
-        resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+        resp = timedRun(client, req, sessionId);
       }
       if (resp.statusCode() != 200) {
         log.warn("ADK /run returned {}: {}", resp.statusCode(), resp.body());
@@ -291,9 +316,27 @@ final class SupportIntegrationClient {
       Thread.currentThread().interrupt();
       log.warn("ADK /run failed: {}", e.getMessage());
       return null;
+    } catch (HttpTimeoutException e) {
+      return null; // already logged, with its duration, by timedRun
     } catch (Exception e) {
       log.warn("ADK /run failed: {}", e.getMessage());
       return null;
+    }
+  }
+
+  /** Sends {@code /run} and logs how long the ADK took (duration and session id only, no payload). */
+  private static HttpResponse<String> timedRun(HttpClient client, HttpRequest req, String sessionId)
+      throws IOException, InterruptedException {
+    long startNanos = System.nanoTime();
+    try {
+      HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+      log.info("ADK /run for session {} took {} ms (status {})", sessionId,
+          (System.nanoTime() - startNanos) / 1_000_000L, resp.statusCode());
+      return resp;
+    } catch (HttpTimeoutException e) {
+      log.warn("ADK /run timed out after {} ms for session {}",
+          (System.nanoTime() - startNanos) / 1_000_000L, sessionId);
+      throw e;
     }
   }
 

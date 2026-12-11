@@ -350,6 +350,21 @@ class NeoTelemetryServiceTest {
   }
 
   @Test
+  void theRemittanceSchemeKeepsOnlyCoreB2bOrSct() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    for (Object scheme : new Object[] { "CORE", "B2B", "SCT" }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertEquals(scheme, sink.last().getProperties().get("scheme"));
+    }
+    for (Object scheme : new Object[] { "core", "ES12 3456", "x", 1 }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertFalse(sink.last().getProperties().containsKey("scheme"), "must drop " + scheme);
+    }
+  }
+
+  @Test
   void theRemittanceDirectionCountAndRegenerationFlagRejectAnythingElse() {
     RecordingSink sink = new RecordingSink();
     NeoTelemetryService service = service(sink, 0L);

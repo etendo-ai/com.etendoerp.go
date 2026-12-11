@@ -35,7 +35,6 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
-import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -93,11 +92,7 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   private static final String COLUMN_VENDOR = "C_BPartner_ID";
   private static final String COLUMN_ADDRESS = "C_BPartner_Location_ID";
   private static final int DUPLICATE_LIMIT = 10;
-  private static final int PRODUCT_CANDIDATES = 3;
-  private static final String PRODUCT_MIN_SIMILARITY = "50";
   private static final String KEY_ID = "id";
-  private static final String KEY_NAME = "name";
-  private static final String KEY_DATA = "data";
   private static final String VOIDED = "VO";
   /** The translation entity of a tax: {@code C_Tax_Trl}, not the {@code <Base>Trl} convention. */
   private static final String TAX_TRL = "FinancialMgmtTaxTrl";
@@ -492,9 +487,14 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
 
   /**
    * The city of each partner's first (oldest) active address, one query for all of them. A failure
-   * only costs the cities: the caller keeps name and tax id.
+   * only costs the cities: the caller keeps name and tax id. Also used by the vendor selector's
+   * tax id and city (ETP-6361, {@code VendorSelectorDetailsPolicy}).
+   *
+   * @param partners the business partners whose city is wanted
+   * @return the city by partner id; a partner with no active address maps to nothing, and the map is
+   *         empty when there are no partners or the lookup failed
    */
-  private static Map<String, String> firstCities(List<BusinessPartner> partners) {
+  public static Map<String, String> firstCities(List<BusinessPartner> partners) {
     Map<String, String> cities = new HashMap<>();
     if (partners.isEmpty()) {
       return cities;
@@ -611,31 +611,15 @@ public final class PurchaseInvoiceOcrLookups extends PurchaseInvoicePricingLooku
   public List<List<Candidate>> productCandidates(List<String> descriptions) {
     List<List<Candidate>> out = new ArrayList<>();
     for (String description : descriptions) {
-      out.add(similarProducts(description));
+      out.add(PurchaseInvoiceOcrProductSearch.search(description));
     }
     return out;
   }
 
-  private static List<Candidate> similarProducts(String description) {
-    List<Candidate> candidates = new ArrayList<>();
-    try {
-      JSONObject found = NeoSimSearchEndpoint.searchTerm("Product", description,
-          PRODUCT_CANDIDATES, PRODUCT_MIN_SIMILARITY);
-      JSONArray rows = OcrLookupRows.rowsOf(found);
-      for (int i = 0; rows != null && i < rows.length(); i++) {
-        JSONObject row = rows.getJSONObject(i);
-        if (StringUtils.isBlank(row.optString(KEY_ID, ""))) {
-          continue;
-        }
-        candidates.add(new Candidate(row.optString(KEY_ID), row.optString(KEY_NAME,
-            row.optString("_identifier", row.optString(KEY_ID))),
-            row.has("similarity_percent") ? row.optString("similarity_percent").replaceAll("%\\s*$",
-                "") : null));
-      }
-    } catch (JSONException | ClassNotFoundException | RuntimeException e) {
-      log.warn("OCR product similarity search failed: {}", e.getClass().getSimpleName());
-    }
-    return candidates;
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    return PurchaseInvoiceProductHistory.find(vendorId, descriptions);
   }
 
   @Override

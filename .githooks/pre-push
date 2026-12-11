@@ -381,7 +381,7 @@ esac
 
 RUN_TEST_RULES=1
 if [ -n "${CHANGED_FILES:-}" ] && ! printf '%s\n' "$CHANGED_FILES" \
-    | grep -qE '^src-test/.*\.java$|^build\.gradle$|^scripts/check-(test-hygiene\.py|unit-test-classification\.sh)$'; then
+    | grep -qE '^src-test/.*\.java$|^src-test/cells/|^build\.gradle$|^scripts/check-(test-hygiene\.py|unit-test-classification\.sh|test-cells\.py)$'; then
   RUN_TEST_RULES=0
 fi
 # $1 label, $2 command: output indented on the console (warnings included), one summary row.
@@ -403,9 +403,13 @@ if [ "$RUN_TEST_RULES" = "1" ]; then
   if [ -n "$BASE_REF" ]; then
     run_convention_check "Test hygiene (@covers, naming)" "python3 scripts/check-test-hygiene.py --base \"$BASE_REF\" --head HEAD"
   fi
+  # CI's "Every test class has a cell" (pr-guards.yml, test-cells): a new test class missing from
+  # src-test/cells/*.txt otherwise fails ~15 minutes after the push, in GitHub. Under 2 s, no Etendo.
+  run_convention_check "Test cells (src-test/cells)" "python3 scripts/check-test-cells.py"
 else
   skip_step "0" "Unit/integration test split"
   skip_step "0" "Test hygiene (@covers, naming)"
+  skip_step "0" "Test cells (src-test/cells)"
 fi
 # The scripts' and hook libraries' own unit tests, the ones CI's unit-test-classification.yml runs:
 # seconds, so a change to scripts/ or .github/ runs them instead of goTestUnit and Sonar.

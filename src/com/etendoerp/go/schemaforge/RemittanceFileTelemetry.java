@@ -30,6 +30,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.openbravo.module.remittance.Remittance;
 
+import com.etendoerp.go.schemaforge.telemetry.NeoInternalTenant;
 import com.etendoerp.go.schemaforge.telemetry.NeoRoleGroups;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryEvents;
 import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryIdentity;
@@ -43,9 +44,14 @@ import com.etendoerp.go.schemaforge.telemetry.NeoTelemetryService;
  * <p><b>Properties.</b> {@code account_id} (the tenant, {@code AD_Client_ID}), {@code direction}
  * ({@code AR} collection, {@code AP} payment), {@code invoice_count} (distinct invoices of the
  * remittance), {@code channel} ({@code ui} or {@code mcp}),
- * {@code flag_enabled} (always {@code true}: only reached with {@code sepa-remittances} on) and
- * {@code role_groups} (the SPA's role segmentation, {@link NeoRoleGroups}). No record id, amount or
- * name ever leaves this class; {@link NeoTelemetryService} drops any key it does not allow.
+ * {@code flag_enabled} (always {@code true}: only reached with {@code sepa-remittances} on),
+ * {@code scheme} (the SEPA scheme of the file: {@code CORE} or {@code B2B} for a collection, from
+ * {@code REM_REMITTANCE.DD_SCHEME} via {@link RemittanceSepaOptions#scheme}; {@code SCT} for a
+ * payment; omitted when it cannot be read), {@code role_groups} (the SPA's role segmentation,
+ * {@link NeoRoleGroups}) and {@code internal} ({@link NeoInternalTenant}: the tenant owner is on an
+ * internal e-mail domain; read on the sender thread, which opens its own pool connection, cached
+ * per tenant, {@code false} when it cannot be read — as the other KPI events). No record id, amount
+ * or name ever leaves this class; {@link NeoTelemetryService} drops any key it does not allow.
  *
  * <p><b>Identity.</b> The sender thread has no session, so the user, client and account the
  * event belongs to ({@code ad_user_id}, {@code ad_client_id}, {@code etgo_account_id},
@@ -73,6 +79,9 @@ final class RemittanceFileTelemetry {
   static final String PROP_CHANNEL = "channel";
   static final String PROP_FLAG_ENABLED = "flag_enabled";
   static final String PROP_ROLE_GROUPS = "role_groups";
+  static final String PROP_SCHEME = "scheme";
+  static final String PROP_INTERNAL = "internal";
+  static final String SCHEME_SCT = "SCT";
   static final String DIRECTION_AR = "AR";
   static final String DIRECTION_AP = "AP";
 
@@ -95,7 +104,8 @@ final class RemittanceFileTelemetry {
     try {
       Map<String, Object> properties = properties(
           remittance.getClient() != null ? remittance.getClient().getId() : null, collection,
-          invoiceCount, BankBounceKpiTelemetry.channel(), NeoRoleGroups.current());
+          invoiceCount, BankBounceKpiTelemetry.channel(), NeoRoleGroups.current(),
+          schemeOf(remittance, collection));
       String clientId = (String) properties.get(PROP_ACCOUNT_ID);
       NeoTelemetryService service = telemetry();
       // ETP-6228: the sender thread has no session, so the identity is captured here, on the
@@ -115,10 +125,11 @@ final class RemittanceFileTelemetry {
    * @param invoiceCount distinct invoices
    * @param channel      {@code ui} or {@code mcp}
    * @param roleGroups   the role groups; omitted when empty
+   * @param scheme       {@code CORE}, {@code B2B} or {@code SCT}; omitted when {@code null}
    * @return the properties, in a stable order
    */
   static Map<String, Object> properties(String accountId, boolean collection, int invoiceCount,
-      String channel, List<String> roleGroups) {
+      String channel, List<String> roleGroups, String scheme) {
     Map<String, Object> properties = new LinkedHashMap<>();
     properties.put(PROP_ACCOUNT_ID, accountId);
     properties.put(PROP_DIRECTION, collection ? DIRECTION_AR : DIRECTION_AP);
@@ -128,15 +139,37 @@ final class RemittanceFileTelemetry {
     if (roleGroups != null && !roleGroups.isEmpty()) {
       properties.put(PROP_ROLE_GROUPS, roleGroups);
     }
+    if (scheme != null) {
+      properties.put(PROP_SCHEME, scheme);
+    }
     return properties;
+  }
+
+  /** {@code SCT} for a payment, the remittance's CORE/B2B scheme for a collection, else null. */
+  private static String schemeOf(Remittance remittance, boolean collection) {
+    if (!collection) {
+      return SCHEME_SCT;
+    }
+    try {
+      return RemittanceSepaOptions.scheme(remittance);
+    } catch (RuntimeException e) {
+      return null;
+    }
   }
 
   private static void send(NeoTelemetryService service, NeoTelemetryIdentity identity,
       Map<String, Object> properties, String clientId) {
     try {
-      SENDER.execute(() -> NeoTelemetryIdentity.runWith(identity,
-          () -> service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, properties,
-              clientId)));
+      SENDER.execute(() -> {
+        try {
+          properties.put(PROP_INTERNAL, NeoInternalTenant.isInternal(clientId));
+          NeoTelemetryIdentity.runWith(identity,
+              () -> service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, properties,
+                  clientId));
+        } catch (RuntimeException e) {
+          log.debug("Remittance file telemetry: emit failed: {}", e.getMessage());
+        }
+      });
     } catch (RejectedExecutionException e) {
       log.debug("Remittance file telemetry queue full; dropping the event");
     }

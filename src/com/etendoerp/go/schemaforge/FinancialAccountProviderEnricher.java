@@ -63,6 +63,8 @@ final class FinancialAccountProviderEnricher {
    *  every stored {@code PSD2_PROVIDER.LOGO_URL} ({@code /logos/providers/<cc>/<code>.svg}). A
    *  logo on any other host is dropped — {@code PSD2_PROVIDER} is shared across tenants, so an
    *  arbitrary host would let one tenant plant an image (or tracking pixel) for everyone. */
+  // Keep in sync with CspPolicy.SALT_EDGE_LOGO_ORIGIN: the SPA only renders a logo that the
+  // CSP img-src allows.
   private static final Set<String> TRUSTED_PROVIDER_LOGO_HOSTS =
       Set.of("d1uuj3mi6rzwpm.cloudfront.net");
 

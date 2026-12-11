@@ -40,11 +40,22 @@ final class BankSyncResultStore {
     private final String status;
     private final String message;
     private final Instant at;
+    private final String code;
 
     Result(String status, String message, Instant at) {
+      this(status, message, at, null);
+    }
+
+    Result(String status, String message, Instant at, String code) {
       this.status = status;
       this.message = message;
       this.at = at;
+      this.code = code;
+    }
+
+    /** The stable code of the sync answer (ETP-6500), or {@code null} when it had none. */
+    String getCode() {
+      return code;
     }
 
     String getStatus() {
@@ -74,10 +85,23 @@ final class BankSyncResultStore {
    * @param message   the message the sync answered, possibly {@code null}
    */
   static void saveResult(String accountId, String status, String message) {
+    saveResult(accountId, status, message, null);
+  }
+
+  /**
+   * Records the outcome of a sync that ran to its end, with the stable code its answer carried
+   * (ETP-6500), so {@code syncStatus} after a reload shows the same message and code.
+   *
+   * @param accountId the financial account id; ignored when blank
+   * @param status    the wire status ({@code OK}, {@code WARNING}, {@code ERROR})
+   * @param message   the message the sync answered, possibly {@code null}
+   * @param code      the code the sync answered, or {@code null} when it had none
+   */
+  static void saveResult(String accountId, String status, String message, String code) {
     if (StringUtils.isBlank(accountId) || StringUtils.isBlank(status)) {
       return;
     }
-    LAST_BY_ACCOUNT.put(accountId, new Result(status, message, Instant.now()));
+    LAST_BY_ACCOUNT.put(accountId, new Result(status, message, Instant.now(), code));
   }
 
   /**

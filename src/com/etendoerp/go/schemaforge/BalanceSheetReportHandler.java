@@ -55,8 +55,9 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
  * <p><b>Org-filter semantics — an ORG TREE, unlike {@link TrialBalanceReportHandler}/{@link
  * JournalEntriesReportHandler}.</b> Those two siblings filter organization with plain equality
  * ({@code fa.ad_org_id = '__ORGID__'}). This report's own SQL is different: {@code
- * ad_isorgincluded(fa.ad_org_id, '__ORGID__', fa.ad_client_id) <> -1}, Etendo's own org-tree
- * membership function — so an explicit {@code orgId} includes that organization AND every
+ * fa.ad_org_id IN (SELECT o.ad_org_id FROM ad_org o WHERE ... ad_isorgincluded(o.ad_org_id,
+ * '__ORGID__', '__CLIENT_ID__') <> -1)}, Etendo's own org-tree membership function evaluated once
+ * per org (ETP-6147) — so an explicit {@code orgId} includes that organization AND every
  * descendant in its org tree, not just the one row. A blank {@code orgId} applies no organization
  * filter at all (every org of the client), and an OMITTED {@code orgId} defaults to the session's
  * current organization — same "default to the session's organization" convention the two siblings
@@ -226,7 +227,9 @@ public class BalanceSheetReportHandler extends AbstractAccountTreeReportHandler 
         + orgFilter
         + "    AND fa.c_acctschema_id = :acctSchemaId "
         + "), "
-        + "facts AS ( "
+        // MATERIALIZED: with the org IN-list, an inlined facts is re-aggregated once per tree node
+        // (ETP-6147: 34 ms -> 316-514 ms on a 1.8k-account chart). Never drop it.
+        + "facts AS MATERIALIZED ( "
         + "  SELECT account_id, dr_minus_cr, dr_minus_cr_ref FROM posted "
         + "  UNION ALL "
         + "  SELECT (SELECT node_id FROM income_summary), (SELECT dr_minus_cr FROM net_income), "

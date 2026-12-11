@@ -21,6 +21,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -44,6 +45,7 @@ import org.openbravo.model.ad.ui.Tab;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoExtensionDispatcher;
+import com.etendoerp.go.schemaforge.NeoExtensionResult;
 import com.etendoerp.go.schemaforge.NeoExtensionRequest;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
@@ -736,6 +738,61 @@ public class McpHookExecutorTest {
 
       assertNull(outcome.mcpError());
       assertEquals(originalBody, outcome.body());
+    }
+  }
+
+  // ── runReadProvider: filters on a list a customization serves (ETP-6248) ──
+
+  /**
+   * Runs {@code runReadProvider} as {@code etendo_list} does, over a customization that reads
+   * {@code businessPartnerId} from its query params — through the context, as a real one does —
+   * and answers two rows.
+   */
+  private static JSONObject listServedByACustomization(JSONObject args) throws Exception {
+    SFEntity sfEntity = mock(SFEntity.class);
+    when(sfEntity.getName()).thenReturn("bp-stats");
+    JSONObject rows = new JSONObject().put("response", new JSONObject().put("data",
+        new JSONArray().put(new JSONObject().put(FIELD_ID, "k1").put("kind", "revenue"))
+            .put(new JSONObject().put(FIELD_ID, "k2").put("kind", "expenses"))));
+    try (MockedStatic<OBContext> obContextMock = mockStatic(OBContext.class);
+        MockedStatic<NeoExtensionDispatcher> dispatcher =
+            mockStatic(NeoExtensionDispatcher.class)) {
+      obContextMock.when(OBContext::getOBContext).thenReturn(null);
+      dispatcher.when(() -> NeoExtensionDispatcher.dispatch(any(NeoExtensionRequest.class)))
+          .thenAnswer(inv -> {
+            NeoExtensionRequest request = inv.getArgument(0);
+            assertEquals("bp1", request.context().getQueryParams().get("businessPartnerId"));
+            return new NeoExtensionResult(null, NeoResponse.ok(rows), null);
+          });
+      return McpHookExecutor.runReadProvider("contacts", "bp-stats", null, sfEntity,
+          McpHookExecutor.buildReadProviderParams(args.optJSONObject("filters"), null, 0, 10,
+              null),
+          args, 0, 10);
+    }
+  }
+
+  @Test
+  public void testRunReadProviderLeavesTheCustomizationInputAndFiltersItsRows()
+      throws Exception {
+    JSONObject result = listServedByACustomization(new JSONObject(
+        "{\"filters\":{\"businessPartnerId\":\"bp1\",\"kind\":\"expenses\"}}"));
+
+    JSONObject list = new JSONObject(result.getJSONArray(FIELD_CONTENT).getJSONObject(0)
+        .getString(FIELD_TEXT));
+    assertEquals(1, list.getInt("totalRows"));
+    assertEquals("k2", list.getJSONArray("data").getJSONObject(0).getString(FIELD_ID));
+  }
+
+  @Test
+  public void testRunReadProviderRefusesAFilterNeitherTheCustomizationNorItsRowsKnow()
+      throws Exception {
+    JSONObject args = new JSONObject("{\"filters\":{\"businessPartnerId\":\"bp1\",\"nope\":1}}");
+    try {
+      listServedByACustomization(args);
+      fail("a filter nothing knows must be refused, not dropped");
+    } catch (McpRoutingException e) {
+      assertEquals(McpConstants.ERROR_UNKNOWN_FILTER_FIELD, e.getErrorCode());
+      assertEquals("nope", e.getField());
     }
   }
 

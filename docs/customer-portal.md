@@ -154,6 +154,12 @@ use a token-free URL built by `PortalLogoReference`:
   `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'`: a stored SVG
   or anything else answers 404, so the URL never serves active content. Every failure (forged or
   malformed reference, no logo, other type) is the same `404 {"error":"Not found"}`.
+- **Second consumer (ETP-6610):** `GET /sws/go/environments` reports each environment's `logoUrl`,
+  the **relative** path `/sws/portal/public-logo/{reference}` built by
+  `PortalLogoReference.findPath` (no app base URL needed, same-origin as the SPA so the app CSP
+  `img-src 'self'` allows it). It is JSON `null` when there is no servable PNG/JPEG logo or no
+  signing secret, and a failed lookup also yields `null`: a logo never fails the list. The SPA
+  company switcher shows it and falls back to the Etendo icon.
 - **Cacheable:** `Cache-Control: public, max-age=86400` (a logo change shows within a day). Not
   rate limited: a signature check plus one logo read, and image proxies cache it.
 

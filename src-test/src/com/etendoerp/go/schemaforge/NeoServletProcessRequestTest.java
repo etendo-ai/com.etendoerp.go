@@ -104,7 +104,7 @@ class NeoServletProcessRequestTest {
   void tearDown() {
     ClassicMessageRemap.setTextsForTest(null);
     NeoLanguage.restoreRequestCode(null);
-    pseudoSpecs.close();
+    pseudoSpecs.closeOnDemand();
     builtIns.close();
     routers.close();
     authenticators.close();
@@ -293,6 +293,34 @@ class NeoServletProcessRequestTest {
     verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     assertTrue(body.toString().contains("Invalid JSON body"), body.toString());
     assertFalse(body.toString().contains(SECRET), body.toString());
+  }
+
+  /**
+   * ETP-4558, at the servlet boundary: an oversized {@code POST /sws/neo/batch} goes through the real
+   * servlet, the real pseudo-spec dispatch, {@link BatchService} and the capped body reader — only
+   * authentication and path parsing are stubbed — and is answered with a structured 400 that names
+   * the limit, echoes nothing and names no class. No operation runs, so nothing is persisted.
+   */
+  @Test
+  void anOversizedPostIsAStructured400ThatLeaksNothing() throws Exception {
+    pseudoSpecs.close();
+    NeoServlet realDispatch = new NeoServlet();
+    when(routers.constructed().get(1).parseRequestPath(any(), any()))
+        .thenReturn(new NeoServlet.NeoPathInfo("batch", null, null));
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getContentLengthLong())
+        .thenReturn(NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L);
+
+    realDispatch.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    verify(request, never()).getInputStream();
+    JSONObject error = new JSONObject(body.toString()).getJSONObject("error");
+    assertEquals(NeoRequestBodyParser.CODE_REQUEST_TOO_LARGE, error.getString("code"));
+    assertEquals("Request body too large (limit 16 MB)", error.getString("message"));
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, error.getInt("status"));
+    assertFalse(body.toString().contains("Exception"), body.toString());
+    assertFalse(body.toString().contains("com.etendoerp"), body.toString());
   }
 
   @Test

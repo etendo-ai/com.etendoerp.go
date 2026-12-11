@@ -87,13 +87,15 @@ The values the user types (compensations, territory percentages, monthly results
 [87–91], `COMMON_TERRITORY_COMPENSATION` [93], `INGRESAR_01..12`, `DEVOLVER_01..12`,
 `TOTAL_LASTPERIOD` [97], `TOTAL_LASTPERIOD_DEVOLVER` [98], `LIQANUAL_ENDCOMPENSATION` [662],
 `390REAGYP` [101], `390USED_GOODS` [227], `390TRAVEL_AGENCY` [228],
-`390OPSUJETASCONOSS` [127], `390OPSINTRAGRUPO` [128], `OPER_MONTHLYRETURN` [111].
+`390OPSUJETASCONOSS` [127], `390OPSINTRAGRUPO` [128], `OPER_MONTHLYRETURN` [111],
+`390FUEL_ADVANCE_PAYMENT` [112] (2026 layout and later only, see below).
 
 `390OTHER_UEMENBER` (old box [112], *Entregas de bienes objeto de instalación o montaje en otros
 Estados miembros*) is NOT read: box [112] is not part of the 2025 model (AEAT record design
 DR390e2025), and classic only prints it from the obsolete 2015/2018 page-6 writers that
-`AEAT390Report2021.generateTXTPage6` replaced. A stored value is ignored. (The 2026 model
-reintroduces a box [112] with a different meaning — not covered here.)
+`AEAT390Report2021.generateTXTPage6` replaced. A stored value is ignored. The 2026 model
+reintroduces a box [112] with a different meaning, read from the new key
+`390FUEL_ADVANCE_PAYMENT` (see *Computed boxes*).
 
 They are read from the latest declaration's `manualData.aeatInputs` (object key → string value,
 decimal comma accepted) and, for `boxes`/`generate`, overridden by query parameters of the same
@@ -168,11 +170,11 @@ Classic computes these on the bean or while writing TXT page 6
 liquidation mode (no territory percentage):
   [84] = [65] + [658]
   [85] = LIQANUAL_COMPENSATION (only when ≥ 0.01)
-  [86] = [84] + [659] − LIQANUAL_COMPENSATION
+  [86] = [84] + [659] − LIQANUAL_COMPENSATION − [112]
 territory mode (any of [87]–[91] > 0):
   [84] = [65] + [661] + [658]    (classic does not take [661] off this slot)
   [92] = round2([84] × [87] / 100), HALF_UP
-  [94] = [92] + [659] − [93]
+  [94] = [92] + [659] − [93] − [112]
 [95] = Σ INGRESAR_01..12      [96] = Σ DEVOLVER_01..12 (only with ISMONTHLYRETURN = 'Y';
                                 otherwise ignored, also by the block-9 rules — classic
                                 AEAT390_MonthlyReturn_Check)
@@ -196,6 +198,17 @@ and the territory [84] with no quirk. The TXT prints it on page 4 (`AEAT390Repor
 .generateTXTPage4`, [63]; position 625 of the 2025/2026 design). This key has no
 `TaxReportParameter` in the classic reference data: the classic launcher never sends it and
 classic keeps printing 0 there; GO sends it from `manualData.aeatInputs`.
+
+[112] (*pago a cuenta atribuible a la Administración del Estado deducido en el ejercicio por
+entregas de gasolinas, gasóleos y biocarburantes*, `390FUEL_ADVANCE_PAYMENT`) is a manual input of
+the 2026 design (DR390e2026): it comes from modelo 319, which Etendo does not keep. It cannot be
+negative (`boxes`/`generate` answer 400; classic `AEAT390Utility.getFuelAdvancePayment` throws).
+`AEAT390Report2026.generateTXTPage6` prints it only in the active block — page 6 position 81 in
+liquidation mode, 225 in territory mode, the other one 0 — and takes it off that block's result
+([86] at 98, [94] at 242); page 1 position 133 is `1` when it is greater than zero, `2`
+otherwise. Earlier report classes never read the key, so the preview drops it when the resolved
+tax report's `layoutYear` is before 2026 (`Fiscal390DerivedBoxes.dropInputsNotInExercise`). Like
+[63], it has no `TaxReportParameter` in the classic reference data.
 
 Classic quirks with [661] in territory mode:
 - the territory [84] (and so [92]/[94]) is printed from `Administraciones.SumResultados`, which
@@ -304,34 +317,45 @@ the one `submit` uses in test mode; no certificate) and returned **whatever the 
 | `connection_failure` | an `IOException` reaching the validator (timeout, refused, unknown host) | untouched |
 | `not_validated` | any other failure (e.g. an answer that is not the validator's JSON, or one that is neither accepted nor carries an error) | untouched |
 
-**"Model not available" is not a rejection (ETP-5716).** While the AEAT has not loaded an exercise
-into ServValiDos, the validator answers every file of that model/year with
+**A validator service failure is not a rejection (ETP-5716).** The validator (ServValiDos) answers
+`EV0` when it cannot build an answer on its side, e.g. while the AEAT has not loaded an exercise:
 `EV0 - Error al obtener la respuesta de la impresión OSGI... Error al cargar el modelo: No existe
-información del modelo: 390, 2026...` — a statement about the service, not about the file (the same
-file is accepted by the AEAT web form of that exercise). `FiscalAeatValidationOutcome.isModelNotAvailable`
-matches it by code AND text: every error must be code `EV0` (any case) with the text "No existe
-información del modelo" (case-insensitive; accent plain, missing or mis-decoded). Such an answer is
+información del modelo: 390, 2026...`, or when one of its own resources is down (seen live on
+prewww2): `EV0 - Error al obtener la respuesta de la impresión OSGI... Conexión a
+jdbc/Conexion_Oracle no disponible... Error al generar el PDF`. Both are statements about the AEAT
+service, not about the file. `FiscalAeatValidationOutcome.isAeatServiceFailure` matches them by
+code AND text: every error must be code `EV0` (any case) AND carry at least one AEAT-side failure
+marker — "No existe información del modelo", "impresión OSGI", "jdbc/", "no disponible" (e.g.
+"Conexión … no disponible", "servicio no disponible"), "Error al generar el PDF" or "error
+interno" (case-insensitive; accent plain, missing or mis-decoded). Such an answer is
 `not_validated`: the file is downloaded with the "could not be validated" notice, no AEAT incident
 is stored (the previous ones are kept) and the attempt row records outcome `not_validated` with
-error code `EV0`. Any other error — another `EV0` text, or a real error next to it — keeps the answer
+error code `EV0`. An `EV0` that names none of those causes, a marker under any other code (a
+field/format error such as `PAR016`), or a real error next to a service failure keeps the answer
 `rejected`. The same rule applies to the 303 and 390 submit paths: a **test-mode** submit
 ("Validar sin presentar") with that answer returns 200 `{ status: "ERROR", testMode: true,
 errorCode: "NOT_VALIDATED", errors: [<the AEAT text>] }` and stores no incident; the validation that
 precedes a **real** presentation treats it as "no answer", so the presentation follows
-`PRESENT_WHEN_VALIDATOR_UNANSWERED` (goes ahead). An `EV0` returned by the filing service itself
-(PresBasicaDos) is not matched: it stays an error. The presentation that goes ahead without a verdict —
-"model not available" or no answer at all — answers with `"preValidation": "NOT_VALIDATED"`, on
-success and on failure alike (`200 SUCCESS` / `200 ERROR` / `502 SUBMISSION_FAILED`); an accepted
+`PRESENT_WHEN_VALIDATOR_UNANSWERED` (goes ahead). The same rule applied to the answer of the real
+filing service itself (PresBasicaDos) is `AEAT_UNAVAILABLE`, see "Filing service unavailable" below. The presentation that goes ahead without a verdict —
+a validator service failure or no answer at all — answers with `"preValidation": "NOT_VALIDATED"`, on
+success and on failure alike (`200 SUCCESS` / `200 ERROR` / `502 SUBMISSION_FAILED` /
+`AEAT_UNAVAILABLE` / `AEAT_UNCONFIRMED`); an accepted
 validation, and test mode, leave the field out (`FiscalAeatSubmissionSupport.withPreValidation`,
 shared with `/fiscal303/submit`).
 
 **Validation PDF.** An `accepted` answer carries the validator's draft PDF. It is attached to
 the declaration as `VALIDACION-390-<year>-0A.pdf`, as proof that the file was validated — it is not a filing
-receipt. Each accepted validation replaces the previous `VALIDACION-` attachment (the new one
-is stored first; a failed upload leaves the previous one)
-(`FiscalAeatSubmissionSupport.replaceAttachedPdf`, exact name match — plus the earlier name
-`VALIDACION-justificante-390-<year>-0A.pdf`, so both never coexist; the `TEST-` attachment and
-the real justificante are never touched). Any other outcome, or an accepted answer without PDF,
+receipt. Each accepted validation replaces the previous `VALIDACION-` attachment: exactly one
+remains, with the newest content (`FiscalAeatSubmissionSupport.replaceAttachedPdf`, exact name
+match — plus the earlier name `VALIDACION-justificante-390-<year>-0A.pdf`, so both never coexist;
+the `TEST-` attachment and the real justificante are never touched). The classic
+`AttachImplementationManager.upload` overwrites IN PLACE a row of the record with the same file
+name, so that row is kept and receives the new content (deleting it after the upload is what
+used to leave the declaration with no PDF); extra rows of the same name are removed before the
+upload, rows of the earlier name only after it is stored. A failed upload leaves the previous
+PDF of the earlier name; the in-place overwrite of a same-name row is the classic manager's own
+write, not wrapped in a transaction of this module. Any other outcome, or an accepted answer without PDF,
 attaches nothing and leaves the existing one. Best-effort: a failure is logged and changes
 neither the outcome nor the download.
 
@@ -347,7 +371,8 @@ leaves a row in the append-only attempt log (`ETGO_Fiscal_AEAT_Attempt`, path `d
 
 ## `POST /fiscal390/submit` — AEAT telematic filing
 
-Every call that reaches the AEAT — an answer or a connection failure (`502 SUBMISSION_FAILED`) —
+Every call that reaches the AEAT — an answer or a connection failure (`502 AEAT_UNAVAILABLE` /
+`AEAT_UNCONFIRMED` / `SUBMISSION_FAILED`) —
 leaves a row in the append-only attempt log (`ETGO_Fiscal_AEAT_Attempt`): path
 `direct_submission`, or `manual_validation` in test mode. The guards below write none. See
 `aeat-attempt-log.md`.
@@ -362,12 +387,12 @@ service's default timeouts are restored for the presentation):
 | no errors (warnings allowed) | the presentation goes ahead, as before |
 | errors (at least one) | **not presented**: `200` with the usual result shape, `status: "ERROR"`, `testMode: false`, `stage: "validation"`, the AEAT `errors`; they replace the declaration's AEAT incidents; nothing else changes (draft) |
 | no answer, or an answer with neither a PDF nor an error | `FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED` (`true`): present anyway. When `false`: `502`, `errorCode: "VALIDATION_UNAVAILABLE"`, `stage: "validation"` |
-| "model not available": only `EV0` errors with the text "No existe información del modelo" | treated as **no answer** (row above), not as a rejection; any other error next to it keeps it a rejection — see "Model not available" is not a rejection |
+| a validator service failure: only `EV0` errors carrying an AEAT-side failure marker ("No existe información del modelo", "jdbc/… no disponible", "Error al generar el PDF"…) | treated as **no answer** (row above), not as a rejection; any other error next to it keeps it a rejection — see "A validator service failure is not a rejection" |
 
 It writes its own attempt row (path `pre_submission_validation`); the presentation that follows
 writes its `direct_submission` row. No PDF is attached for this validation. A presentation that went
 ahead without a verdict answers with `"preValidation": "NOT_VALIDATED"`. `testMode = true` is
-unchanged, except for the "model not available" answer (`200`, `errorCode: "NOT_VALIDATED"`, no
+unchanged, except for a validator service failure (`200`, `errorCode: "NOT_VALIDATED"`, no
 incident stored). Same rules as `/fiscal303/submit` (`aeat-303-submit-endpoint.md`).
 
 Request body (JSON): `{ testMode, idi, presenterNif, presenterName }` — the same shape as
@@ -392,12 +417,36 @@ Flow of a production filing:
    |---|---|---|
    | `409` | `ALREADY_SUBMITTED` | status is in the submitted family — correct it with a substitute |
    | `409` | `BLOCKING_INCIDENTS` | a blocking RULE holds for the STORED inputs — evaluated fresh, never from the stored rows (see "Incidents"); the answer carries `incidents` |
-   | `400` | `MISSING_PRESENTER` | `presenterNif` / `presenterName` blank |
+   | `400` | `MISSING_PRESENTER` | `presenterNif` / `presenterName` blank — the only one of these guards that also applies to `testMode = true` (DIR-04, ETP-5716) |
    | `409` | `NO_CERTIFICATE` | the organization has no stored certificate (text: `ETGO_FiscalSubmitNoCertificate` in the request language, ETP-6158) |
    | `422` | `INCOMPLETE_FISCAL_YEAR` | the file could not be generated because the calendar lacks periods; also `year`, `missingPeriods` |
    | `500` | `SUBMISSION_FAILED` | the file could not be generated |
    | `500` | `SNAPSHOT_FAILED` | the figures could not be frozen — nothing was sent to the AEAT |
-   | `502` | `SUBMISSION_FAILED` | transport / non-JSON answer from the AEAT |
+   | `502` | `SUBMISSION_FAILED` | non-JSON answer, or any other failure of the AEAT call that is not a connection one |
+   | `502` | `AEAT_UNAVAILABLE` | real filing (`testMode = false`) that failed in the connect phase — refused, unknown host, no route, TLS handshake, "Connect timed out": it never reached the AEAT — see "Filing service unavailable" |
+   | `502` | `AEAT_UNCONFIRMED` | real filing sent but unanswered — read timeout, reset after sending, or any transport failure that cannot be placed in the connect phase: the AEAT may have it — see "Filing service unavailable" |
+   | `200` | `AEAT_UNAVAILABLE` | real filing answered only with the filing service's own outage (`EV0` + a service-failure marker); `errors` carries the AEAT text |
+
+   **Filing service unavailable (ETP-5716).** A real presentation that reached an AEAT filing
+   service failing on its side — no answer, or only `EV0` errors with a service-failure marker
+   (`FiscalAeatValidationOutcome.isAeatServiceFailure`, the validator's rule;
+   `FiscalAeatSubmissionSupport.isFilingServiceFailure`), or a connect-phase failure
+   (`classifyFilingNoAnswer` → `NOT_SENT`) — is no verdict about the declaration: `errorCode: AEAT_UNAVAILABLE` (`status: ERROR`, `testMode:
+   false`), the declaration stays a draft, **no AEAT incident is written** (the previous ones are
+   kept: nothing new was judged) and the attempt row is `not_validated` (code `EV0`) or
+   `connection_failure`. `preValidation` still applies. The front end shows it amber ("the AEAT
+   service is not available, try again later"), never as AEAT errors. A genuine rejection (any
+   real error code, or a service failure next to one) keeps today's behaviour: `200 ERROR`, red,
+   incidents stored, draft. Shared with `/fiscal303/submit`.
+
+   **Sent but unanswered (review W1).** A transport failure AFTER the request may have left —
+   read timeout, reset/EOF after sending, or any `IOException` that is not a connect-phase one
+   (`classifyFilingNoAnswer` → `UNCONFIRMED`; the outermost `IOException` of the cause chain
+   decides, full rule in `aeat-303-submit-endpoint.md`) — answers `502 AEAT_UNCONFIRMED`: the
+   AEAT may have registered it, so the user is never told to simply retry. Draft, no incident,
+   attempt row `connection_failure` (the closest existing outcome). The front end shows an amber
+   "Presentación sin confirmar" banner: check the AEAT Sede; if it appears as filed, register it
+   through "Registrar presentación", otherwise send it again.
 
 2. The file is generated server-side from the declaration's **stored** `manualData.aeatInputs`
    (never from the request): the frontend saves pending changes before opening the flow, so the
@@ -480,19 +529,41 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
   are stored under, `declarationOrgId`) and year. Per period the latest **submitted** one wins
   (highest `DECL_SEQ`); a period with none submitted uses its latest draft. `superseded` counts the
   other declarations of the period.
+- **A submitted 303 wins over an overlapping draft of the other periodicity (ETP-5716):** a
+  period winner that is a draft and covers any month a submitted winner covers (a monthly draft
+  `01` under a submitted `T1`, a draft `T1` over a submitted `01`) is ignored entirely
+  (`Fiscal390PreloadAggregator.draftsCoveredBySubmitted`): it adds no figure, no [78], no [112],
+  does not appear in `declarations`, is not computed live, and is reported once as
+  `DRAFT_303_IGNORED` (`periods` = the ignored drafts) instead of `DRAFT_303`. Before this, a
+  quarterly year with T1–T4 submitted plus a monthly draft `01` counted January twice
+  (`INGRESAR_01` on top of T1's `INGRESAR_03`) and turned the year `monthly`. A draft of months
+  no submitted 303 covers still counts, with `DRAFT_303`. The rule lives in `aggregate`, so the
+  preload, the server-side preload of `generate` / `submit` and the incidents (all through
+  `aggregateYear`) apply it alike. Left as they are, by user decision: a submitted `T1` together
+  with a submitted `01` (both count), and a draft `T1` together with a draft `01` with nothing
+  submitted (both count) — the rule only settles submitted against draft.
 - **Boxes of a period:** submitted with a submission snapshot → the frozen `boxes`
   (`source: snapshot`); draft, or a legacy submitted one without snapshot → computed live like
   `GET /fiscal303/boxes` (`source: live`, one classic compute per period). Either way the
   declaration's `manualData.manualOverrides` go on top and the 303 derivation runs
   (`Fiscal390PreloadAggregator.effectiveBoxes`, the Java port of the frontend
   `applyOverrides` + `recomputeDerivedBoxes`: 45, 46, 64, 66 = 64 × 65 %, 69 = 66 + 77 − 78 + 68 +
-  108, 71 = 69 − 70 + 109 − 112; boxes 70/77/78/109/110/111 floored at 0). A live compute that fails
+  108, 71 = 69 − 70 + 109 − 112; boxes 70/77/78/109/110/111/112 floored at 0). A live compute that fails
   (e.g. no 303 tax report) leaves that period out with `source: error` and `COMPUTE_FAILED`.
-- **Figure of a period = [69]**, not [71]: a rectificativa subtracts in [70] what the replaced
-  declaration declared, so [69] is the period's full result after its compensation [78]. For an
-  ordinary 303, [70] = [109] = [112] = 0 and [69] = [71]. `tipo_declaracion`
-  (`manualData.identification`) tells a credit to compensate from a refund.
-- **Periodicity / missing periods:** monthly when the year has any monthly 303, else quarterly. A
+- **Figure of a period = [69] − [112]**, not [71]: a rectificativa subtracts in [70] what the
+  replaced declaration declared, so [69] is the period's full result after its compensation [78];
+  [112] (*pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes*, sum of box 36 of the
+  modelos 319, 2026 design on, `303FUEL_ADVANCE_PAYMENT` in `manualOverrides[112]`) is what the
+  303 deducted from it on top. For an ordinary 303, [70] = [109] = 0 and [69] − [112] = [71]; a 303
+  without [112] (every one before 2026) counts 0. [112] exists only for a MONTHLY 303 of periods
+  02–12 (DR303e26v101 page 3 [112] Nota 2): `effectiveBoxes` drops a [112] stored on a quarter, on
+  `01` (saved before the rule) or on a 303 of an exercise before 2026, so it is taken off neither [71] nor the figure and does not
+  enter Σ[112] — the 303 screen and its file drop it the same way. `tipo_declaracion` (`manualData.identification`)
+  tells a credit to compensate from a refund. In the mapping below, "[69]" is this figure.
+- **Periodicity / missing periods:** monthly when the year has any counted monthly 303, else
+  quarterly. A draft overlapping a submitted 303 is already left out, so it cannot flip the year;
+  a monthly draft of months no submitted 303 covers does make it monthly, so a mid-year switch
+  still reports the month nobody declared (submitted T1, T2 + drafts 07, 09–12 → `08`). A
   quarter covers its three months, so a year that switched to monthly is not short. The periods
   not covered are `missingPeriods` (+ `MISSING_303`).
 
@@ -509,6 +580,7 @@ values to `manualData.aeatInputs` (only to the inputs the user did not change) a
 | `COMMON_TERRITORY` [87] | last 303 [65] (= [107], ETP-5391), default 100 | only when Σ last 303 [89]–[92] > 0; otherwise no territory key is sent |
 | `ALAVA` [88] / `GUIPUZCOA` [89] / `VIZCAYA` [90] / `NAVARRA` [91] | last 303 [89] / [90] / [91] / [92] | ETP-5391 last-period territorial boxes, same order |
 | `390INVESTMENT_REGULARIZATION` [63] | Σ [43] of the periods | AEAT [63]: the annual regularization of investment goods, which the 303s already declared in [43] (part of their [45]); preloading it keeps the 390 result equal to theirs |
+| `390FUEL_ADVANCE_PAYMENT` [112] (exercise 2026 on, `Fiscal390PreloadAggregator.addFuelAdvancePayment`) | Σ [112] of the periods (a 303 without it counts 0) | AEAT [112] of the 390: the fuel advance payments "deducido en el ejercicio", i.e. those the 303s took off their [71]. Block 9 carries each period after its [112], and the 390 takes [112] off [86] / [94], so both sides of PAR016 drop by the same amount. Editable and restorable like every preloaded input; a value the user typed before any preload wins |
 
 [85]/[662] come from one walk in period order: each [78] consumes the prior-year carry first —
 the first 303's [110] ("cuotas pendientes de compensación de periodos anteriores") — then the
@@ -557,19 +629,23 @@ preloaded (stored empty) or was left out of date is rejected, so that case is th
     "id": "…", "period": "T1", "month": "03", "status": "submitted", "submitted": true,
     "source": "snapshot | live | error", "superseded": 0, "tipo": "I",
     "result": "120.00", "periodResult": "120.00", "kind": "pay | compensate | refund | zero",
-    "compensationApplied": "0.00", "error": "<only with source=error>"
+    "compensationApplied": "0.00", "fuelAdvancePayment": "0.00",
+    "error": "<only with source=error>"
   } ],
   "missingPeriods": [ "T4" ], "lastPeriod": "T4 | null",
   "inputs": { "INGRESAR_01": "0.00", "…": "…", "INGRESAR_12": "0.00", "LIQANUAL_COMPENSATION": "0.00",
-              "LIQANUAL_ENDCOMPENSATION": "0.00", "TOTAL_LASTPERIOD": "0.00", "TOTAL_LASTPERIOD_DEVOLVER": "0.00" },
+              "LIQANUAL_ENDCOMPENSATION": "0.00", "TOTAL_LASTPERIOD": "0.00", "TOTAL_LASTPERIOD_DEVOLVER": "0.00",
+              "390FUEL_ADVANCE_PAYMENT": "0.00" },
   "totals": { "85": "0.00", "95": "…", "96": "…", "97": "…", "98": "…", "662": "…" },
   "territory": false, "carryOverKnown": true,
   "expectedResult": "…",
-  "warnings": [ { "code": "MISSING_303 | LAST_PERIOD_MISSING | DRAFT_303 | PRIOR_CARRY_UNKNOWN | REFUND_WITHOUT_MONTHLY_REGISTER | COMPUTE_FAILED", "periods": "T4" } ]
+  "warnings": [ { "code": "MISSING_303 | LAST_PERIOD_MISSING | DRAFT_303 | DRAFT_303_IGNORED | PRIOR_CARRY_UNKNOWN | REFUND_WITHOUT_MONTHLY_REGISTER | COMPUTE_FAILED", "periods": "T4" } ]
 }
 ```
 
-`result` is the 303's own [71] (what its screen shows); `periodResult` is [69], the figure used.
+`result` is the 303's own [71] (what its screen shows); `periodResult` is [69] − [112], the figure
+used; `fuelAdvancePayment` is the 303's [112]. `390FUEL_ADVANCE_PAYMENT` is present only for an
+exercise of 2026 on with at least one usable 303.
 `DEVOLVER_xx` keys are present only with `monthlyReturn`. `expectedResult` is `null` when no 303
 of the year could be used. Tests: `Fiscal390PreloadAggregatorTest`.
 
@@ -610,7 +686,7 @@ file, or the AEAT rejects it; otherwise it is a **warning**.
 | `UNPOSTED_INVOICES` `{count, sales, purchase, documents}` | warn | issued invoices (`CO`/`CL`/`VO`, processed) of the exercise with `posted <> 'Y'`: classic and the boxes only read posted ones. `documents` = the first 5 numbers | invoices `{sales, purchase}` |
 | `MISSING_303` `{periods}` | warn | preload `missingPeriods` | box [95] |
 | `BLOCK9_NOT_PRELOADED` `{result, box}` | block | AEAT `PAR016`: block 9 of the STORED inputs is empty while the exercise has 303s (their `expectedResult` is known) and [86]/[94] is not zero — the preload was never saved (e.g. the draft was saved before the 303s existed). Calcular preloads and saves them | `settlements` (the year's 303s) |
-| `BLOCK9_MISMATCH` `{difference, block9, result, box}` | block | AEAT `PAR016` ("Los resultados de las autoliquidaciones periódicas (Apartado 9 de la declaración) no coinciden con los resultados de la declaración anual (Casillas 86 ó 94)"): block 9 of the STORED inputs, `[95] − [96] − [97] − [98] − [662]`, differs from [86] (territory mode [94]) at cent precision. Classic generates the file anyway; the AEAT rejects it. No tolerance: the AEAT publishes none for PAR016. Evaluated by the guards too (they need no 303s) | `settlements` |
+| `BLOCK9_MISMATCH` `{difference, block9, result, box, fuelAdvancePayment?, fuel303?}` | block | AEAT `PAR016` ("Los resultados de las autoliquidaciones periódicas (Apartado 9 de la declaración) no coinciden con los resultados de la declaración anual (Casillas 86 ó 94)"): block 9 of the STORED inputs, `[95] − [96] − [97] − [98] − [662]`, differs from [86] (territory mode [94]) at cent precision. Classic generates the file anyway; the AEAT rejects it. No tolerance: the AEAT publishes none for PAR016. Evaluated by the guards too (they need no 303s). When the 390 [112] (boxes payload, 2026 design on) or the 303s' Σ[112] (the preload's `fuelAdvancePayment`) is not zero, `fuelAdvancePayment` (the 390's) and `fuel303` (the 303s') carry both and the text adds a hint: check that [112] matches the sum of the 303s' [112] (block 9 carries each 303 after its own [112], so a [112] left out of the 390 breaks PAR016) | `settlements` |
 | `DIFF_303` `{difference, expected, result, box}` | warn | `Fiscal390PreloadAggregator.reconcile` of the stored-inputs result ([86], or [94]) with `expectedResult`, any difference at cent precision (no tolerance). Not raised while a block-9 incident holds (same difference, already blocking) | box [86] / [94] |
 | `INACTIVE_TAX_WITH_OPERATIONS` `{tax, invoices}` | warn | an inactive `C_Tax` linked to this report by `OBTL_Tax_Parameter` with posted invoices in the exercise: classic `get390TaxesOrderByRate` reads active taxes only, so they are silently left out | — |
 | `NAME_TRUNCATED` `{field, limit, label?}` | warn | `AEAT390String` cuts: razón social 37, first name / each surname 15, natural-person representative 37 (only with a NIF), legal representative 36 (first 3 by line, `label` = NIF). Measured on what the file keeps (upper case, accents folded, `[^A-Z0-9. ]` dropped) | organization `identity` / `modelo390` |
@@ -706,8 +782,9 @@ real. Use a client without the SIF fiscal setup, or keep the presentation steps 
    never two); warnings → amber result step, warning rows in Incidencias; rejected → red result
    step, `AEAT-PAR016` and the uncoded error as blocking rows, Incidencias banner red with
    "Revísalas antes de presentar la declaración.", Generar/Presentar still enabled; not validated
-   / connection failure → amber "No se ha podido validar…", incidents unchanged; connection
-   failure by timeout returns in about 30 s.
+   / connection failure / AEAT validator outage (`EV0 … no disponible`) → amber "No se ha podido
+   validar…", incidents unchanged, attempt row `not_validated` (`connection_failure` for the
+   connection failure); a connection failure by timeout returns in about 30 s.
 4. **Attempt log.** After each run:
    `SELECT outcome, environment, aeat_host, error_codes, warning_codes FROM etgo_fiscal_aeat_attempt ORDER BY created DESC LIMIT 1;`
    — path `download`, environment `override` (host `localhost`), rejected codes `PAR016,UNCODED`.

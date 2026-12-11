@@ -2276,7 +2276,30 @@ public class OAuth2ServletTest {
     servlet.doPost(req, resp.response);
 
     JSONObject body = new JSONObject(resp.body());
-    assertEquals("invalid_request", body.getString("error"));
+    assertEquals("invalid_redirect_uri", body.getString("error"));
+  }
+
+  /** A self-declared name longer than the limit is refused before anything is stored. */
+  @Test
+  public void registerOverlongClientNameIsInvalidClientMetadata() throws Exception {
+    ResponseCapture resp = mockResponse();
+    HttpServletRequest req = mockRequest("POST", "/register");
+    when(req.getContentType()).thenReturn("application/json");
+
+    JSONObject requestBody = new JSONObject();
+    requestBody.put("client_name", "x".repeat(OAuth2ClientPolicy.MAX_CLIENT_NAME_LENGTH + 1));
+    requestBody.put("redirect_uris", new JSONArray().put("https://example.com/callback"));
+    when(req.getReader()).thenReturn(new BufferedReader(new StringReader(requestBody.toString())));
+
+    OBDal obDal = mock(OBDal.class);
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      servlet.doPost(req, resp.response);
+      verify(obDal, never()).getConnection();
+    }
+
+    assertEquals(400, resp.status);
+    assertEquals("invalid_client_metadata", new JSONObject(resp.body()).getString("error"));
   }
 
   @Test

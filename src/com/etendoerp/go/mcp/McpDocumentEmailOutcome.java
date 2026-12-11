@@ -141,7 +141,7 @@ final class McpDocumentEmailOutcome {
       case TransactionalEmailService.STATUS_PROVIDER_FAILED:
         return failed(HTTP_BAD_GATEWAY, CODE_PROVIDER, status,
             NOT_SENT + StringUtils.defaultIfBlank(message, "the email provider failed."),
-            "Nothing was delivered. Retry later; if it persists, report it with etendo_feedback.");
+            "Nothing was delivered. Retry later; if it persists, the email provider is failing.");
       default:
         return failed(McpConstants.STATUS_SERVER_ERROR, McpConstants.ERROR_SERVER, status,
             NOT_SENT + "the email service answered " + status + ".",

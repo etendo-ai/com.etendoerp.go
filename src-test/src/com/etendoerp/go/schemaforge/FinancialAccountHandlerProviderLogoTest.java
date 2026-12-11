@@ -17,9 +17,16 @@
 
 package com.etendoerp.go.schemaforge;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+
+import java.util.Arrays;
+import java.util.List;
+
+import com.etendoerp.go.security.CspPolicy;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -37,6 +44,9 @@ import org.mockito.junit.MockitoJUnitRunner;
  *
  * <p>Split from {@link FinancialAccountHandlerProviderTest} to keep both under the Sonar
  * 35-method-per-class limit; fixtures in {@link FinancialAccountProviderTestSupport}.
+ *
+ * @covers com.etendoerp.go.schemaforge.FinancialAccountHandler
+ * @covers com.etendoerp.go.security.CspPolicy
  */
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class FinancialAccountHandlerProviderLogoTest extends FinancialAccountProviderTestSupport {
@@ -184,5 +194,19 @@ public class FinancialAccountHandlerProviderLogoTest extends FinancialAccountPro
       assertUpsertedWithLogo(body, null);
     }
     verify(enricher, never()).findExistingProvider(anyString());
+  }
+
+  /**
+   * The CSP {@code img-src} allows the logo host this class uses to prove the enricher accepts a
+   * provider logo. Indirect guard: the enricher's own host set is private, so a change there
+   * breaks the acceptance tests above, and the fixture host (and this test) must follow.
+   */
+  @Test
+  public void cspImgSrcAllowsTheLogoHostTheEnricherAccepts() {
+    assertEquals("https://" + TRUSTED_LOGO_HOST, CspPolicy.SALT_EDGE_LOGO_ORIGIN);
+    String csp = CspPolicy.reportOnlyValue(CspPolicy.REPORT_PATH, List.of());
+    String imgSrc = Arrays.stream(csp.split("; ")).filter(d -> d.startsWith("img-src "))
+        .findFirst().orElse("");
+    assertTrue(imgSrc, imgSrc.contains(CspPolicy.SALT_EDGE_LOGO_ORIGIN));
   }
 }

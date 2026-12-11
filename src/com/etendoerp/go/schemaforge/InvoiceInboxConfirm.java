@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -121,11 +122,11 @@ final class InvoiceInboxConfirm {
       return stop.refusal() != null ? stop.refusal() : failed(rowId, stop.detail());
     } catch (InvoiceSifPreset.Refused e) {
       OBDal.getInstance().rollbackAndClose();
-      return failed(rowId, InvoiceInboxFailureDetail.ofRefusal(messageOf(e.toResponse())));
+      return failed(rowId, refusalOf(e.toResponse()));
     } catch (Exception e) {
       // Classified and sanitized as any NEO failure: no SQL, paths or stack frames reach the row.
-      return failed(rowId, InvoiceInboxFailureDetail.ofRefusal(messageOf(
-          NeoErrorResponses.fromException(e, "POST", "Inbox confirm " + rowId, null))));
+      return failed(rowId, refusalOf(
+          NeoErrorResponses.fromException(e, "POST", "Inbox confirm " + rowId, null)));
     }
     // The invoice is completed and committed: from here nothing may answer a failure.
     InvoiceInboxTelemetry.documentConfirmed(done.adjusted, clientId);
@@ -145,6 +146,18 @@ final class InvoiceInboxConfirm {
           "createdVendor", done.createdVendor, "createdProducts", done.createdProducts,
           "alreadyConfirmed", true, "totalMismatch", done.totalMismatch)));
     }
+  }
+
+  /** The reason to record for an error response: its message and the AD message keys it named. */
+  private static InvoiceInboxFailureDetail.Detail refusalOf(NeoResponse response) {
+    return InvoiceInboxFailureDetail.ofRefusal(messageOf(response), messageKeysOf(response));
+  }
+
+  /** The AD message keys of an error response ({@code error.messageKeys}); empty when none. */
+  private static List<String> messageKeysOf(NeoResponse response) {
+    JSONObject error = response.getBody() == null ? null : response.getBody().optJSONObject("error");
+    return InvoiceInboxFailureDetail.messageKeysOf(
+        error == null ? null : error.optJSONArray("messageKeys"));
   }
 
   /** The English message of an error response, empty when it has none. */

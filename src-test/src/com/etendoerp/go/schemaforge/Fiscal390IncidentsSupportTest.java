@@ -276,6 +276,42 @@ public class Fiscal390IncidentsSupportTest {
     assertEquals(null, f.missing303Periods);
   }
 
+  /** Box [112] of the boxes payload reaches the facts (the PAR016 hint); absent stays null. */
+  @Test
+  public void testLoadFactsReadsTheFuelAdvancePaymentBox() throws Exception {
+    doReturn(new JSONObject("{\"mode\":\"liquidation\",\"boxes\":{\"112\":\"123.45\"},"
+        + "\"summary\":{\"annualResult\":\"876.55\"}}"))
+        .when(handler).computePayload(eq("org1"), eq(2026), anyMap());
+    when(obDal.get(Organization.class, "org1")).thenReturn(null);
+
+    Fiscal390IncidentRules.Facts f = support.loadFacts("org1", 2026, null, Map.of(), false);
+
+    assertEquals("123.45", f.fuelAdvancePayment.toPlainString());
+
+    doReturn(new JSONObject("{\"mode\":\"liquidation\",\"boxes\":{\"86\":\"1\"},"
+        + "\"summary\":{\"annualResult\":\"1\"}}"))
+        .when(handler).computePayload(eq("org1"), eq(2026), anyMap());
+    assertEquals(null, support.loadFacts("org1", 2026, null, Map.of(), false).fuelAdvancePayment);
+  }
+
+  /**
+   * An unparseable [112] in the payload only skips the hint: it must not turn the payload into a
+   * compute error, which would hide PAR016 and every other incident.
+   */
+  @Test
+  public void testLoadFactsSkipsAnUnparseableFuelAdvancePayment() throws Exception {
+    doReturn(new JSONObject("{\"mode\":\"liquidation\",\"boxes\":{\"112\":\"abc\"},"
+        + "\"summary\":{\"annualResult\":\"876.55\"}}"))
+        .when(handler).computePayload(eq("org1"), eq(2026), anyMap());
+    when(obDal.get(Organization.class, "org1")).thenReturn(null);
+
+    Fiscal390IncidentRules.Facts f = support.loadFacts("org1", 2026, null, Map.of(), false);
+
+    assertEquals(null, f.computeError);
+    assertEquals(null, f.fuelAdvancePayment);
+    assertEquals("876.55", f.annualResult.toPlainString());
+  }
+
   @Test
   public void testLoadFactsKeepsTheComputeFailure() throws Exception {
     doThrow(new IllegalArgumentException("Invalid numeric value for INGRESAR_01"))

@@ -85,14 +85,40 @@ public final class PortalLogoReference {
     if (StringUtils.isBlank(baseUrl) || !reference.isPresent()) {
       return Optional.empty();
     }
-    Image logo = CompanyLogoResolver.resolve(clientId, StringUtils.trimToNull(orgId));
-    byte[] bytes = logo == null ? null : logo.getBindaryData();
-    if (servableMimeType(bytes) == null) {
+    Image logo = servableLogo(clientId, orgId);
+    if (logo == null) {
       return Optional.empty();
     }
-    int[] size = naturalSize(logo, bytes);
+    int[] size = naturalSize(logo, logo.getBindaryData());
     return Optional.of(new PublicLogo(
         PublicUrlResolver.appendPath(baseUrl, ROUTE + reference.get()), size[0], size[1]));
+  }
+
+  /**
+   * The same-origin path of the tenant's public logo ({@code /sws/portal/public-logo/<ref>}), for
+   * the SPA company switcher (ETP-6610). Unlike {@link #find} it is relative and needs no app base
+   * URL: the app CSP only allows images from its own origin.
+   *
+   * @param clientId the tenant
+   * @param orgId the organization whose logo to show, or {@code null}
+   * @return the path, or empty when there is no servable logo or no signing secret
+   */
+  public static Optional<String> findPath(String clientId, String orgId) {
+    if (StringUtils.isBlank(clientId)) {
+      return Optional.empty();
+    }
+    Optional<String> reference = reference(clientId, orgId);
+    if (!reference.isPresent() || servableLogo(clientId, orgId) == null) {
+      return Optional.empty();
+    }
+    return Optional.of(ROUTE + reference.get());
+  }
+
+  /** The tenant's logo when its bytes are a servable type, else {@code null}. */
+  private static Image servableLogo(String clientId, String orgId) {
+    Image logo = CompanyLogoResolver.resolve(clientId, StringUtils.trimToNull(orgId));
+    byte[] bytes = logo == null ? null : logo.getBindaryData();
+    return servableMimeType(bytes) == null ? null : logo;
   }
 
   /**

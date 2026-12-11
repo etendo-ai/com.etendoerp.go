@@ -167,6 +167,8 @@ public class NeoTelemetryService {
   private static final String PROP_DIRECTION = "direction";
   private static final String PROP_INVOICE_COUNT = "invoice_count";
   private static final String PROP_IS_REGENERATION = "is_regeneration";
+  /** ETP-6247 — SEPA scheme of the downloaded file: CORE or B2B (collection), SCT (payment). */
+  private static final String PROP_SCHEME = "scheme";
   /**
    * ETP-6365 — the Currency Conversion KPI events ({@code CurrencyConversionKpiTelemetry}).
    * {@code currency} is an ISO code (three upper-case letters or digits, {@link #CURRENCY_PATTERN});
@@ -251,6 +253,7 @@ public class NeoTelemetryService {
       PROP_DIRECTION,
       PROP_INVOICE_COUNT,
       PROP_IS_REGENERATION,
+      PROP_SCHEME,
       PROP_ROLE_GROUPS,
       PROP_CURRENCY,
       PROP_INVOICE_TYPE,
@@ -532,6 +535,7 @@ public class NeoTelemetryService {
     vocabularies.put(PROP_PURPOSE, new HashSet<>(Arrays.asList("preview", "download")));
     vocabularies.put(PROP_REFERENCE, new HashSet<>(Arrays.asList("learnMore", "startFree")));
     vocabularies.put(PROP_LOCATION, new HashSet<>(Arrays.asList("header", "mobile", "rail")));
+    vocabularies.put(PROP_SCHEME, new HashSet<>(Arrays.asList("CORE", "B2B", "SCT")));
     vocabularies.put(PROP_INVOICE_TYPE, new HashSet<>(Arrays.asList("sales", "purchase")));
     vocabularies.put(PROP_CURRENCY_ORIGIN, new HashSet<>(Arrays.asList("manual", "auto")));
     // doc_type and origin predate these and other events may use them: left as plain strings.

@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -60,12 +61,16 @@ import org.openbravo.model.ad.ui.Window;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 import com.etendoerp.go.schemaforge.NeoActionSurface;
+import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.NeoQuotaWriteGate;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoSelectorService;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoReportCallability;
+import com.etendoerp.go.schemaforge.util.NeoReportContract;
+import com.etendoerp.go.schemaforge.util.NeoReportParam;
 import com.etendoerp.go.usage.quota.QuotaDefinition;
 import com.etendoerp.go.usage.quota.QuotaEvaluation;
 import com.etendoerp.go.usage.quota.QuotaVerdict;
@@ -1174,25 +1179,59 @@ class McpToolRouterSupportTest {
     }
 
     /**
-     * ETP-4257: discover output for a CALLABLE report spec advertises the concrete report
-     * tool ({@code reportTool = generate_<snake>}) so the agent calls it directly instead of
-     * guessing an entity for etendo_list.
+     * ETP-4257 / ETP-6568: discover output for a CALLABLE report spec advertises the report tool
+     * ({@code reportTool = etendo_report}, {@code reportArguments = {spec}}) so the agent calls it
+     * directly instead of guessing an entity for etendo_list, and it carries the report's full
+     * input schema and formats, which no longer travel in {@code tools/list}. The schema is the
+     * very one {@link McpReportTool#parametersSchema} builds for the 422 of a bad call.
      */
     @Test
     void callableReportSpecEmitsReportTool() throws Exception {
       SFSpec spec = mock(SFSpec.class);
       when(spec.getName()).thenReturn("financial-accounts-page");
       when(spec.getDescription()).thenReturn(null);
+      NeoReportContract contract = contractOf(List.of(
+          NeoReportParam.required("dateFrom", NeoReportParam.TYPE_DATE, "Start date."),
+          NeoReportParam.options("recOrPay", "Which side.", List.of("RECEIVABLES", "PAYABLES"))));
 
       try (MockedStatic<NeoReportCallability> callabilityMock =
           mockStatic(NeoReportCallability.class)) {
         callabilityMock.when(() -> NeoReportCallability.isReportCallable(spec)).thenReturn(true);
+        callabilityMock.when(() -> NeoReportCallability.resolveReportContract(spec))
+            .thenReturn(Optional.of(contract));
 
         JSONObject result = McpToolRouterSupport.buildDiscoverSpec(spec, "R", null, null, null);
 
         assertTrue(result.getBoolean("callable"));
-        assertEquals("generate_financial_accounts_page", result.getString("reportTool"));
+        assertEquals("etendo_report", result.getString("reportTool"));
+        assertEquals("financial-accounts-page",
+            result.getJSONObject("reportArguments").getString("spec"));
+        assertEquals("json", result.getJSONArray("formats").getString(0));
+        // The same builder as the 422 body and the catalog: compare the serialised schemas.
+        assertEquals(McpReportTool.toJson(McpReportTool.parametersSchema(contract)).toString(),
+            result.getJSONObject("reportParameters").toString());
+        JSONObject properties = result.getJSONObject("reportParameters").getJSONObject("properties");
+        assertEquals("date", properties.getJSONObject("dateFrom").getString("format"));
+        assertEquals("PAYABLES",
+            properties.getJSONObject("recOrPay").getJSONArray("enum").getString(1));
+        assertEquals("dateFrom",
+            result.getJSONObject("reportParameters").getJSONArray("required").getString(0));
       }
+    }
+
+    private NeoReportContract contractOf(List<NeoReportParam> params) {
+      NeoHandler handler = new NeoHandler() {
+        @Override
+        public NeoResponse handle(NeoContext context) {
+          return null;
+        }
+
+        @Override
+        public Optional<List<NeoReportParam>> reportParameters() {
+          return Optional.of(params);
+        }
+      };
+      return NeoReportCallability.contractOf(handler, "testReportHandler").orElseThrow();
     }
 
     /**
@@ -1919,7 +1958,7 @@ class McpToolRouterSupportTest {
 
     /**
      * etendo_list on a CALLABLE report spec: the error names the report type and points the
-     * agent at the concrete {@code etendo_generate_<snake>} tool instead of an entity.
+     * agent at {@code etendo_report} with that spec instead of an entity (ETP-6568).
      */
     @Test
     void callableReportSpecExplainsGenerateTool() throws Exception {
@@ -1936,8 +1975,8 @@ class McpToolRouterSupportTest {
 
         assertTrue(ex.getMessage().contains("report type (R)"),
             "message must state the spec is a report type: " + ex.getMessage());
-        assertTrue(ex.getMessage().contains("etendo_generate_financial_accounts_page"),
-            "message must name the concrete report tool: " + ex.getMessage());
+        assertTrue(ex.getMessage().contains("etendo_report with spec 'financial-accounts-page'"),
+            "message must name the report tool and the spec: " + ex.getMessage());
         // ETP-4793 / IMP-17: carried as a 422, so an agent knows a corrected retry is worth making.
         JSONObject envelope = ex.toEnvelope();
         assertEquals(422, envelope.getInt("status"));

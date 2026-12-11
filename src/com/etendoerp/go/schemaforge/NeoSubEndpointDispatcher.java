@@ -24,6 +24,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.NeoServlet.NeoPathInfo;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -181,6 +182,10 @@ class NeoSubEndpointDispatcher {
       String bodyStr = NeoRequestBodyParser.readRequestBody(request);
       request.setAttribute(NeoServlet.ACTION_REQUEST_BODY_ATTR, bodyStr);
       return new ActionDispatchParams(pathInfo.recordId, NeoRequestBodyParser.parseOptionalJsonObject(bodyStr));
+    } catch (MalformedJsonException e) {
+      // ETP-4558: an oversized body (e.g. a bank statement above the cap) answers REQUEST_TOO_LARGE.
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
+      return null;
     } catch (Exception e) {
       servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
           "Invalid JSON body: " + e.getMessage());

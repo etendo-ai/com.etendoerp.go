@@ -312,6 +312,19 @@ public final class RoleAccessMatrix {
     return filtered;
   }
 
+  /**
+   * Whether {@code window} is one Etendo GO shows in its UI: active and not one of the
+   * {@link #UI_EXCLUDED_WINDOW_IDS}. The per-window form of {@link #withoutUiExcluded(Map)}, for a
+   * caller holding a single window (ETP-6421: the MCP links only windows the user can open).
+   *
+   * @param window the window, may be {@code null}
+   * @return {@code true} when the window is active and shown in the Etendo GO UI
+   */
+  public static boolean isShownInUi(Window window) {
+    return window != null && window.getId() != null && Boolean.TRUE.equals(window.isActive())
+        && !UI_EXCLUDED_WINDOW_IDS.contains(window.getId());
+  }
+
   // ── tiers ───────────────────────────────────────────────────────────────
 
   /**

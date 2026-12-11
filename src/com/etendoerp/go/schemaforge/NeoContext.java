@@ -20,6 +20,7 @@ package com.etendoerp.go.schemaforge;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -111,6 +112,15 @@ public class NeoContext {
    * the pre-hook runs first and the body IS what the caller sent.
    */
   public static final String ATTR_CLIENT_SENT_VALUES = "neo.clientSentValues";
+
+  /**
+   * The fields an UPDATE pre-hook wrote into the body although the caller did not send them, as a
+   * {@code Map<String, Object>} of field to the value the record held before (ETP-6284). Set by
+   * the customization that made the write ({@link #markServerWritten}); read by MCP
+   * {@code etendo_update} to report the write as {@code adjustedFields}, since a field the caller
+   * did not send is otherwise never compared. Generic: it names no entity or field.
+   */
+  public static final String ATTR_SERVER_WRITTEN_FIELDS = "neo.serverWrittenFields";
 
   private NeoContext(Builder builder) {
     this.specName = builder.specName;
@@ -278,6 +288,22 @@ public class NeoContext {
     } else {
       attributes.put(key, value);
     }
+  }
+
+  /**
+   * Records that a pre-hook wrote {@code field} into the body on the caller's behalf (see
+   * {@link #ATTR_SERVER_WRITTEN_FIELDS}).
+   *
+   * @param field the field written
+   * @param previous the value the record held before the write, or {@code null}
+   */
+  @SuppressWarnings("unchecked")
+  public void markServerWritten(String field, Object previous) {
+    Object current = attributes.get(ATTR_SERVER_WRITTEN_FIELDS);
+    Map<String, Object> written = current instanceof Map
+        ? (Map<String, Object>) current : new LinkedHashMap<>();
+    written.put(field, previous);
+    attributes.put(ATTR_SERVER_WRITTEN_FIELDS, written);
   }
 
   public NeoEndpointType getEndpointType() {

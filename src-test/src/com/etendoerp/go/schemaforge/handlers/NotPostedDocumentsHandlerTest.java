@@ -132,6 +132,14 @@ public class NotPostedDocumentsHandlerTest {
         new NotPostedDocumentsHandler().servesActions());
   }
 
+  /** QA CP-12 (ETP-6421): the page has no AD window, so the MCP takes its name from here. */
+  @Test
+  public void namesItsWindowForTheMcp() {
+    String name = new NotPostedDocumentsHandler().windowDisplayName().orElse(null);
+    assertTrue(name, "Not Posted Documents".equals(name)
+        || "Documentos no contabilizados".equals(name));
+  }
+
   @Test
   public void carriesNotPostedDocumentsNamedQualifier() {
     Named named = NotPostedDocumentsHandler.class.getAnnotation(Named.class);
