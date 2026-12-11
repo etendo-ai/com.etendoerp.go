@@ -480,8 +480,13 @@ public class SiiSendHandlerTest {
       "Error en el bloque de la Contraparte. El NIF no esta identificado.";
 
   private NeoResponse sendWithRows(String invoiceId, SIIRecordStatus.Row... rows) throws Exception {
+    return sendWithRows(invoiceId, Boolean.FALSE, rows);
+  }
+
+  private NeoResponse sendWithRows(String invoiceId, Boolean registral, SIIRecordStatus.Row... rows)
+      throws Exception {
     Invoice invoice = mock(Invoice.class);
-    when(invoice.isAeatsiiErrorRegistral()).thenReturn(Boolean.FALSE);
+    when(invoice.isAeatsiiErrorRegistral()).thenReturn(registral);
     Organization org = mock(Organization.class);
     when(org.getId()).thenReturn("org-1");
     when(invoice.getOrganization()).thenReturn(org);
@@ -528,6 +533,18 @@ public class SiiSendHandlerTest {
   }
 
   @Test
+  public void aPartlyRejectedRegistralResendIsAlsoAWarning() throws Exception {
+    // The registral route (MultiInvoiceSIIModification) is wrapped by the same outcome reader.
+    NeoResponse result = sendWithRows("inv-registral-partial", Boolean.TRUE,
+        new SIIRecordStatus.Row("F1", "3242342342", "IN", F1_ERROR, "A1", afterTheSend()));
+
+    assertEquals("warning", result.getBody().getString("status"));
+    assertEquals("IN", result.getBody().getJSONArray(SiiSendOutcome.FIELD_ISSUES)
+        .getJSONObject(0).getString("estado"));
+    assertTrue(result.getBody().getString("message").contains("F1: " + F1_ERROR));
+  }
+
+  @Test
   public void aRecordAcceptedWithErrorsIsAWarning() throws Exception {
     NeoResponse result = sendWithRows("inv-ae",
         new SIIRecordStatus.Row("F1", "A-1", "AE", "Aviso de la AEAT", "A0", afterTheSend()));
@@ -567,7 +584,7 @@ public class SiiSendHandlerTest {
 
     assertEquals("F1", issues.getJSONObject(0).getString("type"));
     String es = SiiSendOutcome.describe(issues, "es_ES");
-    assertTrue(es, es.startsWith("Enviada al SII, pero la AEAT rechazó"));
+    assertTrue(es, es.startsWith("Enviado al SII, pero la AEAT rechazó"));
     assertTrue(es, es.contains("F1: Rechazo") && es.contains("F5: Aviso"));
     String en = SiiSendOutcome.describe(issues, "en_US");
     assertTrue(en, en.startsWith("Sent to SII, but the AEAT rejected"));
