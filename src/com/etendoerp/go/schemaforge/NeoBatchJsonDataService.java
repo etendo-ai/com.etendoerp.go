@@ -80,6 +80,10 @@ import org.openbravo.service.json.JsonUtils;
  * follows the module's existing convention for "deliberately leaves the commit to the caller" — see
  * {@code FiscalDeclCrudHandler#replaceIncidentsNoCommit} (ETP-4456).</p>
  *
+ * <p><b>Deviation from core (ETP-6278).</b> Core's "Infinite loop in flushing" message appends the
+ * whole request content; here it does not. That message is logged by {@link NeoErrorResponses}
+ * with the throwable, and a request body must not reach the logs.</p>
+ *
  * <h2>Single writes too, and why (ETP-5782)</h2>
  * <p>Every NEO write goes through this class ({@link BatchService#currentJsonService()}), not only
  * a batch's. Outside a batch {@link #update(Map, String)} commits (and, on a conversion error,
@@ -208,7 +212,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       Throwable localThrowable = DbUtility.getUnderlyingSQLException(t);
       // ETP-5782: core's body, plus the classification of the throwable it is about to lose.
       return NeoErrorResponses.writeFailure(t, localThrowable,
-          parameters.containsKey(ADD_FLAG) ? "POST" : "PUT");
+          parameters.containsKey(ADD_FLAG) ? "POST" : "PUT", parameters);
     } finally {
       OBContext.restorePreviousCrossOrgReferenceMode();
     }
@@ -325,7 +329,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       return result;
     } catch (Throwable t) { // NOSONAR — core catches Throwable here and the shape must match
       // Core passes the original throwable to convertExceptionToJson here, not the unwrapped one.
-      return NeoErrorResponses.writeFailure(t, t, "DELETE");
+      return NeoErrorResponses.writeFailure(t, t, "DELETE", parameters);
     }
   }
 
@@ -370,7 +374,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
     }
     OBDal.getInstance().flush();
 
-    flushSessionUntilClean(content);
+    flushSessionUntilClean();
 
     // Objects might have been modified in DB through triggers, let's force them to be fetched from
     // DB again, to do so session is cleared (any possible modification is already persisted by the
@@ -410,11 +414,10 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
 
   /**
    * Core's dirty-session flush loop, verbatim. Extracted from {@link #persistWithoutCommitting}
-   * purely to reduce its cognitive complexity (Sonar).
-   *
-   * @param content the original request content, used only for the giving-up error message
+   * purely to reduce its cognitive complexity (Sonar). The request content is no longer part of
+   * the giving-up message (ETP-6278, see the class Javadoc).
    */
-  private void flushSessionUntilClean(String content) {
+  private void flushSessionUntilClean() {
     // business event handlers can change the data
     // flush again before refreshing, refreshing can
     // potentially remove any in-memory changes
@@ -424,7 +427,7 @@ public class NeoBatchJsonDataService extends DefaultJsonDataService {
       countFlushes++;
       // arbitrary point to give up...
       if (countFlushes > 100) {
-        throw new OBException("Infinite loop in flushing when persisting json: " + content);
+        throw new OBException("Infinite loop in flushing when persisting json");
       }
     }
   }
