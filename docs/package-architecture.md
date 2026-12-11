@@ -73,7 +73,7 @@ The current execution classes remain in `com.etendoerp.go.schemaforge` to avoid 
 | `OAuth2ClientPolicy` | Client policy validation that does not require servlet state, including redirect URI safety/registration and scope validation. |
 | `OAuth2Utils` | Token, secret, and hashing helpers. |
 | `PublicApiKeyStore` | Persistence and role checks of the self-service API key lifecycle: the key through DAL, its tokens through SQL. |
-| `OAuth2Filter` | Servlet filter integration for OAuth2-protected requests. |
+| `OAuth2Filter` | Servlet filter integration for OAuth2-protected requests. Logs/answers as token validation only its own token-lookup failures; a downstream client abort is DEBUG, other downstream failures are logged as such. |
 
 New OAuth2 validation rules should prefer `OAuth2ClientPolicy` when they are pure policy decisions. Endpoint parsing/rendering should prefer a support class instead of increasing `OAuth2Servlet` method count or cognitive complexity.
 
