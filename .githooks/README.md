@@ -22,7 +22,7 @@ git config --get core.hooksPath     # debe imprimir: .githooks
 | Hook | Cuándo | Qué hace |
 |------|--------|----------|
 | `pre-commit` | antes de crear el commit | Chequeos rápidos (marcadores de conflicto) y **registra la prueba** de que los hooks corrieron |
-| `commit-msg` | con el mensaje ya final | Valida el formato del mensaje que exige Git Police (`Feature ETP-1234: …`, `Issue #42: …` con el ticket en el cuerpo, primera línea de hasta 80 caracteres) y agrega el trailer `Hooks-Verified` |
+| `commit-msg` | con el mensaje ya final | Valida el formato del mensaje que exige el check Git conventions del PR (`Feature ETP-1234: …`, `Issue #42: …` con el ticket en el cuerpo, primera línea de hasta 80 caracteres) y agrega el trailer `Hooks-Verified` |
 | `post-rewrite` | después de un `--amend` o un `rebase` | Revisa los commits reescritos y **avisa** si alguno quedó con el trailer `Hooks-Verified` vencido, con el comando para volver a sellarlo. No bloquea |
 | `pre-push` | antes del push | Corre XML check + Sonar (issues, modo branch) + JUnit sin base + Sonar (gate, modo PR) + cobertura de las líneas cambiadas y **verifica el trailer** de cada commit que se sube |
 
@@ -30,7 +30,7 @@ git config --get core.hooksPath     # debe imprimir: .githooks
 
 | # | Paso | Script | Por qué |
 |---|------|--------|---------|
-| 0 | Convenciones: nombre de la rama contra su destino, división unit/integración, Test Hygiene y células de test | `lib/git-conventions.sh`, `scripts/check-unit-test-classification.sh`, `scripts/check-test-hygiene.py`, `scripts/check-test-cells.py` | Adelanta lo que rechazarían Git Police, Unit Test Classification, Test Hygiene y "Every test class has a cell" en el PR. Una rama que `main` no acepta bloquea; un nombre fuera de convención solo avisa. Los chequeos de tests corren si el push toca tests, `src-test/cells/`, `build.gradle` o los scripts. CI los mantiene: los hooks se pueden saltear |
+| 0 | Convenciones: nombre de la rama contra su destino, división unit/integración, Test Hygiene y células de test | `lib/git-conventions.sh`, `scripts/check-unit-test-classification.sh`, `scripts/check-test-hygiene.py`, `scripts/check-test-cells.py` | Adelanta lo que rechazarían Git conventions, Unit Test Classification, Test Hygiene y "Every test class has a cell" en el PR. Bloquea una rama que `main` no acepta y un nombre fuera de convención; el título del PR solo lo ve CI. Los chequeos de tests corren si el push toca tests, `src-test/cells/`, `build.gradle` o los scripts. CI los mantiene: los hooks se pueden saltear |
 | 0 | Tests de los scripts | `python3 -m unittest discover -s scripts` | Los mismos que corre `unit-test-classification.yml`, en segundos. Corren si el push toca `scripts/` o `.github/`, y ese cambio ya no dispara `goTestUnit` ni Sonar |
 | 1 | Validar orden/constraints de los XML de `sourcedata` | `check-etgo-xml.sh` | Espeja el check de CI `xml-order-check.yml`; barato y falla rápido |
 | 1b | Sonar — issues, **modo branch** | `check-sonar-issues.sh` | El paso 3 analiza en modo PR, y ahí `sonar.java.binaries=.` apunta a un directorio sin `.class`, así que ECJ no resuelve tipos y el JavaSensor reporta 0 issues **siempre**. El modo branch (`-Dsonar.branch.name=...`) hace un parseo completo y encuentra issues reales. Bloquea solo si el issue cae en una línea que este push agregó o modificó |
