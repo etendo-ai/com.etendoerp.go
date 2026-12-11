@@ -213,7 +213,7 @@ public final class NeoErrorResponses {
         c = fromUnderlying;
       }
     }
-    logClassified(c, t, "Write", writeContext(httpMethod, parameters));
+    logClassified(c, t, "Write", writeContext(httpMethod, parameters, t));
     try {
       JSONObject json = new JSONObject(coreBody);
       JSONObject response = json.optJSONObject(JsonConstants.RESPONSE_RESPONSE);
@@ -388,11 +388,17 @@ public final class NeoErrorResponses {
 
   /**
    * ETP-6278 — the context appended to a write-failure log line: operation, entity, tab, window,
-   * record and whether the write ran inside a caller-owned (batch) transaction. Built from
-   * internal identifiers only: a value that is present but not a plain opaque id is logged as
-   * {@code [invalid]}, an absent one is left out (a POST usually has no record).
+   * record, whether the write ran inside a caller-owned (batch) transaction, and the class of the
+   * root cause. Built from internal identifiers only: a value that is present but not a plain
+   * opaque id is logged as {@code [invalid]}, an absent one is left out (a POST usually has no
+   * record).
+   *
+   * <p>{@code cause} is the simple class name of the deepest throwable in the chain, never its
+   * message (which can carry data values). The stack trace reaches Datadog as separate, partial
+   * events, so without it the line says where a write failed but not why.
    */
-  private static String writeContext(String httpMethod, Map<String, String> parameters) {
+  private static String writeContext(String httpMethod, Map<String, String> parameters,
+      Throwable t) {
     StringBuilder sb = new StringBuilder(" [");
     appendContext(sb, "operation", httpMethod);
     if (parameters != null) {
@@ -404,7 +410,17 @@ public final class NeoErrorResponses {
     if (BatchService.callerOwnsTransaction()) {
       appendContext(sb, "batch", "true");
     }
+    appendContext(sb, "cause", rootCauseName(t));
     return sb.length() == 2 ? "" : sb.append(']').toString();
+  }
+
+  /** The simple class name of the deepest throwable in the chain of {@code t}, or null. */
+  private static String rootCauseName(Throwable t) {
+    if (t == null) {
+      return null;
+    }
+    List<Throwable> chain = NeoErrorClassifier.chainOf(t);
+    return chain.get(chain.size() - 1).getClass().getSimpleName();
   }
 
   private static void appendContext(StringBuilder sb, String key, String value) {

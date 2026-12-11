@@ -1163,6 +1163,7 @@ rethrew (`WHEN OTHERS … RAISE EXCEPTION '%', SQLERRM` loses the original `40P0
 | FK violation (`23503`) on a `DELETE` | `409` | `record_in_use` | translated constraint or `ForeignKeyViolation` AD message, generic if unavailable |
 | FK violation on any other verb, Hibernate `TransientObjectException`, an unknown id in the body (core's import-set error keyed `id`, recognised by its fixed `New object … refered to but not present in the import set` template — core's body has no category, and `id` alone also carries invalid property paths) | `400` | `unknown_reference` | generic, **byte-identical for a missing and a foreign id** |
 | check violation (`23514`), data exception (class `22`) | `422` | `invalid_value` | translated constraint or AD message, generic if unavailable |
+| a `java.text.ParseException` anywhere in the chain — a value the caller sent could not be parsed, e.g. an `updated` token core cannot read (core wraps it in a plain `OBException("Exception when updating …")`; ETP-6278, it was a `500`) | `422` | `invalid_value` | generic |
 | `OBSecurityException` / `SecurityException` | `403` | `forbidden` | generic |
 | deadlock (`40P01`), serialization failure (`40001`), or a `P0001` whose primary line is PostgreSQL's deadlock / serialization text (a PL/pgSQL function rethrew it) | `409` | `retryable_conflict` | generic — retry. follow-up: Investigate the C_OrderLine insert deadlock on concurrent sales order line creation |
 | statement timeout (`57014`), connection (class `08`), resources (class `53`), shutdown (`57P0x`) | `503` | `service_unavailable` | generic — retry later |
@@ -1196,8 +1197,10 @@ Rules every funnel follows:
   logs `ERROR` with the stack trace. A write-failure line (`Write failed: <status> <code>` /
   `Write refused: <status> <code>`) carries, appended after that prefix, the context of the write
   (ETP-6278): ` [operation=PUT entity=Order tab=<AD_Tab_ID> window=<AD_Window_ID> record=<id>
-  batch=true]`. `operation` is `POST`/`PUT`/`DELETE`; `batch=true` appears only inside a caller-owned
-  (batch) transaction; a key with no value (a POST has no `record`) is left out; a value that is not
+  batch=true cause=NullPointerException]`. `operation` is `POST`/`PUT`/`DELETE`; `batch=true` appears
+  only inside a caller-owned (batch) transaction; `cause` is the simple class name of the deepest
+  throwable in the chain, never its message — the stack trace reaches Datadog as separate, partial
+  `line_kind:stacktrace` events, so this is what says *why* on the line itself; a key with no value (a POST has no `record`) is left out; a value that is not
   a plain opaque id (`[A-Za-z0-9_-]{1,64}`) is logged as `[invalid]`. The request route comes from the
   `neo_spec` / `neo_entity` MDC keys (`NeoRequestLogContext.route`, opened by `NeoServlet` and
   `McpToolRouter`; `/sws/neo/batch` has `neo_spec=batch` and no `neo_entity`). The throwable passed to

@@ -109,6 +109,17 @@ class NeoErrorClassifierTest {
   }
 
   @Test
+  @DisplayName("an unparseable value wrapped by core (OBException over ParseException) is 422")
+  void unparseableValueWrappedByCoreIsInvalidValue() {
+    Classification c = NeoErrorClassifier.classify(
+        new OBException("Exception when updating Order(1)",
+            new java.text.ParseException("Unparseable date: \"x\"", 0)), "PUT");
+    assertEquals(422, c.status());
+    assertEquals("invalid_value", c.code());
+    assertFalse(c.isServerSide());
+  }
+
+  @Test
   void invalidPropertyPathIsNotAnUnknownReference() throws Exception {
     JSONObject errors = new JSONObject().put("id", "Property not found invalid error when parsing path");
     assertFalse(com.etendoerp.go.schemaforge.util.NeoValidationErrorResponseBuilder
@@ -657,7 +668,25 @@ class NeoErrorClassifierTest {
         assertTrue(message.contains("window=143"), message);
         assertTrue(message.contains("record=ABC123"), message);
         assertFalse(message.contains("batch="), message);
+        assertTrue(message.contains("cause=NullPointerException"), message);
         assertSame(boom, event.getThrown(), "the logged error type and stack head stay the same");
+      }
+    }
+
+    @Test
+    @DisplayName("cause names the class of the root of the chain, never its message")
+    void writeFailureNamesTheRootCauseClassOnly() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        IllegalStateException root = new IllegalStateException("taxID=B12345678");
+        OBException wrapped = new OBException("wrapper", root);
+
+        NeoErrorResponses.writeFailure(wrapped, wrapped, "PUT", writeParams("Order", "ABC123"));
+
+        String message = onlyEvent(capture).getMessage().getFormattedMessage();
+        assertTrue(message.contains("cause=IllegalStateException]"), message);
+        assertFalse(message.contains("B12345678"), message);
       }
     }
 

@@ -1306,6 +1306,9 @@ public class McpToolRouter {
 
     // Wrap for DefaultJsonDataService with record ID
     String wrappedBody = McpToolRouterSupport.wrapForSmartclient(filteredBody, dalEntityName, recordId, log);
+    // ETP-6278: the record id in the DAL parameters too, as the REST update and the MCP delete
+    // already pass it, so a failed write's log line names the record.
+    params.put(JsonConstants.ID, recordId);
     String result = jsonService.update(params, wrappedBody);
     JSONObject responseJson = new JSONObject(result);
 
