@@ -46,6 +46,7 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  * {@code #shipmentScopedPending_*}) and the annotation in {@code OrderPendingDocsAnnotationTest}.</p>
  *
  * @covers com.etendoerp.go.schemaforge.OrderInvoicePendingAmount
+ * @covers com.etendoerp.go.schemaforge.TaxAmountCalculator
  */
 public class OrderInvoicePendingAmountTest {
 
@@ -54,7 +55,7 @@ public class OrderInvoicePendingAmountTest {
   }
 
   /** A tax on the line net ({@code BaseAmount} LNA, the column's default — never null in the DB). */
-  private static TaxRate simpleTax(String id, String rate) {
+  static TaxRate simpleTax(String id, String rate) {
     TaxRate tax = mock(TaxRate.class);
     when(tax.getId()).thenReturn(id);
     when(tax.getRate()).thenReturn(new BigDecimal(rate));
@@ -62,7 +63,7 @@ public class OrderInvoicePendingAmountTest {
     return tax;
   }
 
-  private static TaxRate childTax(String id, String rate, long lineNo, boolean cascade) {
+  static TaxRate childTax(String id, String rate, long lineNo, boolean cascade) {
     TaxRate tax = simpleTax(id, rate);
     when(tax.getLineNo()).thenReturn(lineNo);
     when(tax.isCascade()).thenReturn(cascade);
@@ -70,7 +71,7 @@ public class OrderInvoicePendingAmountTest {
   }
 
   /** A summary tax whose own rate is deliberately wrong: it must never be applied. */
-  private static TaxRate summaryTax(String id, List<TaxRate> children) {
+  static TaxRate summaryTax(String id, List<TaxRate> children) {
     TaxRate tax = simpleTax(id, "21");
     when(tax.isSummaryLevel()).thenReturn(true);
     when(tax.getFinancialMgmtTaxRateParentTaxRateList()).thenReturn(children);
@@ -113,14 +114,14 @@ public class OrderInvoicePendingAmountTest {
     };
     for (Object[] c : cases) {
       assertEquals((String) c[0], new BigDecimal((String) c[3]),
-          OrderInvoicePendingAmount.taxAmount((TaxRate) c[1], new BigDecimal((String) c[2]), 2));
+          TaxAmountCalculator.taxAmount((TaxRate) c[1], new BigDecimal((String) c[2]), 2));
     }
 
     TaxRate cycleA = taxOnTax("cycleA", "TAX", null);
     TaxRate cycleB = taxOnTax("cycleB", "TAX", cycleA);
     when(cycleA.getTaxBase()).thenReturn(cycleB);
     try {
-      OrderInvoicePendingAmount.taxAmount(cycleA, new BigDecimal("100.00"), 2);
+      TaxAmountCalculator.taxAmount(cycleA, new BigDecimal("100.00"), 2);
       fail("a nesting cycle gives no figure");
     } catch (IllegalStateException expected) {
       assertTrue(expected.getMessage(), expected.getMessage().startsWith("Tax nesting too deep"));
