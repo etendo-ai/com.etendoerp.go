@@ -21,12 +21,14 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import javax.servlet.http.HttpServletResponse;
@@ -168,8 +170,60 @@ public final class AttributeRecordValues {
         return refusal;
       }
     }
+    NeoResponse incomplete = refusalIfMandatoryLeftEmpty(target, definitions, parsed);
+    if (incomplete != null) {
+      return incomplete;
+    }
     NeoResponse refused = apply(target, parsed);
     return refused != null ? refused : NeoResponse.ok(body(target));
+  }
+
+  /**
+   * ETP-6693: a record write must leave every active mandatory field of the window with a value: sent in this write,
+   * or already stored. A field made mandatory after the record got its values counts too; the record's creation
+   * is not gated, only a write of its custom fields.
+   *
+   * @return 422 {@code business_rule} ({@value ConfigurableAttributeRules#MSG_MANDATORY}) naming the first field left
+   *     empty, in display order, in {@code error.field}; or {@code null}
+   */
+  private static NeoResponse refusalIfMandatoryLeftEmpty(AttributeRecordTarget target,
+      Map<String, ETGOAttrDef> definitions, Map<ETGOAttrDef, Object> parsed) {
+    Set<String> filled = parsed.entrySet().stream()
+        .filter(entry -> entry.getValue() != null)
+        .map(entry -> entry.getKey().getId())
+        .collect(Collectors.toSet());
+    List<ETGOAttrDef> ordered = definitions.values().stream()
+        .filter(CustomFieldMandatory::binds)
+        .sorted(Comparator.comparing((ETGOAttrDef d) -> d.getSequenceNumber() == null ? Long.MAX_VALUE
+            : d.getSequenceNumber().longValue())
+            .thenComparing(d -> StringUtils.defaultString(d.getName()))
+            .thenComparing(ETGOAttrDef::getId))
+        .collect(Collectors.toList());
+    if (ordered.isEmpty()) {
+      return null;
+    }
+    List<ETGOAttrDef> missing = CustomFieldMandatory.missing(ordered, target.targetRecord().getId().toString(),
+        OBContext.getOBContext().getCurrentClient().getId(), filled);
+    if (missing.isEmpty()) {
+      return null;
+    }
+    return mandatoryRefusal(missing.get(0));
+  }
+
+  /**
+   * 422 {@code business_rule} ({@value ConfigurableAttributeRules#MSG_MANDATORY}) for a mandatory field left empty,
+   * naming it in {@code error.field}.
+   *
+   * @param definition the mandatory definition
+   * @return the refusal
+   */
+  static NeoResponse mandatoryRefusal(ETGOAttrDef definition) {
+    NeoResponse response = NeoErrorResponses.toResponse(CustomFieldTargets.HTTP_UNPROCESSABLE,
+        NeoErrorClassifier.CODE_BUSINESS_RULE,
+        NeoMessageText.text(ConfigurableAttributeRules.MSG_MANDATORY, definition.getName()),
+        List.of(ConfigurableAttributeRules.MSG_MANDATORY));
+    withField(response, definition.getId());
+    return response;
   }
 
   /**
@@ -198,6 +252,10 @@ public final class AttributeRecordValues {
           key);
     }
     if (raw == null || JSONObject.NULL.equals(raw)) {
+      if (CustomFieldMandatory.binds(definition)) {
+        // ETP-6693: a mandatory value cannot be cleared; the target's ownership and lock were checked first.
+        return mandatoryRefusal(definition);
+      }
       parsed.put(definition, null);
       return null;
     }

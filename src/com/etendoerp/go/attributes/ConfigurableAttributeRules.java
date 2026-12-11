@@ -78,6 +78,12 @@ public final class ConfigurableAttributeRules {
   public static final String MSG_UNKNOWN_FIELD = "ETGO_CustomFieldUnknown";
   /** Renaming, deactivating or deleting an option key that values use. */
   public static final String MSG_OPTION_IN_USE = "ETGO_CustomFieldOptionInUse";
+  /** ETP-6693: clearing (deleting or deactivating) the value of an active mandatory field; {0} the field name. */
+  public static final String MSG_MANDATORY = "ETGO_CustomFieldMandatory";
+  /** ETP-6693: completing a record whose active mandatory fields lack a value; {0} the missing field names. */
+  public static final String MSG_MANDATORY_MISSING = "ETGO_CustomFieldMandatoryMissing";
+  /** ETP-6693: a mandatory list field left without any active option. */
+  public static final String MSG_MANDATORY_LIST_NEEDS_OPTION = "ETGO_CustomFieldMandatoryListNeedsOption";
 
   private ConfigurableAttributeRules() {
   }

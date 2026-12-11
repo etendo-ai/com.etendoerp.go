@@ -330,8 +330,8 @@
             "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java"
           },
           {
-            "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletCoverageTest.java",
-            "note": "Shared spec; covers validateStructuredAddressBlock/Length gating. Not EtendoGoJwtServletTest.java -- that file is unrelated to this flag."
+            "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletOnboardingPreflightTest.java",
+            "note": "Shared spec; covers validateStructuredAddressBlock/Length gating. Split out of EtendoGoJwtServletCoverageTest (ETP-6383); not EtendoGoJwtServletTest.java -- that file is unrelated to this flag."
           },
           {
             "path": "src-test/src/com/etendoerp/go/mcp/McpSchemaFieldBuilderTest.java"
@@ -545,7 +545,7 @@
             "note": "Shared spec: flag-off and Warehouse-never-consults-flag cases."
           },
           {
-            "path": "src-test/src/com/etendoerp/go/schemaforge/SFWindowAccessMapTest.java",
+            "path": "src-test/src/com/etendoerp/go/schemaforge/webhooks/SFWindowAccessMapTest.java",
             "note": "Shared spec: productMovements capability cases."
           }
         ],
@@ -581,9 +581,8 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/schemaforge/BankBounceSuggestionsFlagTest.java",
-            "expected": true,
-            "note": "Covered (ETP-5581 part 1): the ETGO_ACCOUNT email reaches the provider context through the real GoFeatureFlags into a capturing provider, as targeting key and as Email/email attributes, with the account resolved for real by GoAccountResolver over mocked OBContext/OBDal; a targeted account reads true and a non-targeted one false; no OBContext, no user, no account, a null email, a failed account query or a failure reading the user read false and hand the provider no identity; unset, non-boolean and failing provider read false; the key is bank-bounce-suggestions."
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "Merged into AccountTargetedFlagTest (ETP-6383), which runs the same cases on every account-targeted flag reader. Covered (ETP-5581 part 1): the ETGO_ACCOUNT email reaches the provider context through the real GoFeatureFlags into a capturing provider, as targeting key and as Email/email attributes, with the account resolved for real by GoAccountResolver over mocked OBContext/OBDal; a targeted account reads true and a non-targeted one false; no OBContext, no user, no account, a null email, a failed account query or a failure reading the user read false and hand the provider no identity; unset, non-boolean and failing provider read false; the key is bank-bounce-suggestions."
           },
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/BankBounceDetectorTest.java",
@@ -652,9 +651,8 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/schemaforge/Psd2ImportSettingsFlagTest.java",
-            "expected": true,
-            "note": "Covered (New, copied from the bank-bounce-suggestions gate test): the ETGO_ACCOUNT email reaches the provider context as targeting key and Email/email attributes; a targeted account reads on, another reads off; no OBContext, no user, no account, a null email or a failed lookup read off and hand the provider no identity; unset, non-boolean and failing provider read off."
+            "path": "src-test/src/com/etendoerp/go/schemaforge/AccountTargetedFlagTest.java",
+            "note": "Merged into AccountTargetedFlagTest (ETP-6383), which runs the same cases on every account-targeted flag reader. Covered (New, copied from the bank-bounce-suggestions gate test): the ETGO_ACCOUNT email reaches the provider context as targeting key and Email/email attributes; a targeted account reads on, another reads off; no OBContext, no user, no account, a null email or a failed lookup read off and hand the provider no identity; unset, non-boolean and failing provider read off."
           },
           {
             "path": "src-test/src/com/etendoerp/go/schemaforge/FinancialAccountBankConnectionHandlerLinkTest.java",
@@ -1236,7 +1234,12 @@
         "ETGO_CustomFieldsInvalidRecordRequest",
         "ETGO_CustomFieldDefinitionInUse",
         "valueCount",
-        "CustomFieldLock"
+        "CustomFieldLock",
+        "ETGO_CustomFieldMandatory",
+        "ETGO_CustomFieldMandatoryMissing",
+        "ETGO_CustomFieldMandatoryListNeedsOption",
+        "CustomFieldsCompletionGuard",
+        "completionButton"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1254,13 +1257,16 @@
         "src/com/etendoerp/go/attributes/AttributeValueInput.java",
         "src/com/etendoerp/go/attributes/ConfigurableAttributeRules.java",
         "src/com/etendoerp/go/attributes/CustomFieldLock.java",
+        "src/com/etendoerp/go/attributes/CustomFieldMandatory.java",
         "src/com/etendoerp/go/attributes/CustomFieldRecordCleanup.java",
         "src/com/etendoerp/go/attributes/CustomFieldTargets.java",
+        "src/com/etendoerp/go/attributes/CustomFieldValueClearing.java",
+        "src/com/etendoerp/go/attributes/CustomFieldsCompletionGuard.java",
         "src/com/etendoerp/go/attributes/CustomFieldsFlag.java",
         "src/com/etendoerp/go/attributes/CustomFieldsListContributor.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
-        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",
-        "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java"
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java",
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java"
       ],
       "testSpecs": {
         "unit": [
@@ -1278,7 +1284,7 @@
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/AttributeRecordValuesTest.java",
-            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; editable decided by the lock rule of the record's window: a document out of draft 422 ETGO_CustomFieldRecordNotEditable, a processed record of a window without draft 422 ETGO_CustomFieldRecordProcessed; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed."
+            "note": "ETP-6588, tester-go: per-record read and write (AttributeRecordValues, AttributeRecordTarget, AttributeValueInput). Missing parameters answer 400; a window outside the allowlist 400 (read) / 422 (write); no window access 403; a missing, other-tenant or unreadable record the same 404; a record of the table outside the window 422; editable decided by the lock rule of the record's window: a document out of draft 422 ETGO_CustomFieldRecordNotEditable, a processed record of a window without draft 422 ETGO_CustomFieldRecordProcessed; an unknown or other-tenant key 422 custom_field_unknown with error.field; an inactive definition 422; null deletes, omitted keys are untouched; the per-type conversion of T/N/D/L; an event-handler refusal names its key and rolls back. Without it a regression in the contract ETP-6584 freezes goes unnoticed. ETP-6693 (developer, red-green): null on an active mandatory field 422 ETGO_CustomFieldMandatory naming it; a write leaving one without a value refused naming the first; satisfied by a stored active value or by the write; an inactive value does not count, an inactive mandatory definition is not required."
           },
           {
             "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldRecordCleanupTest.java",
@@ -1315,18 +1321,34 @@
           {
             "path": "src-test/src/com/etendoerp/go/attributes/ProductAttributeValueRulesIntegrationTest.java",
             "note": "PoC (ETP-5977), integration: value persistence rules."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldsCompletionGuardTest.java",
+            "expected": true,
+            "note": "ETP-6693, tester-go: declines with the flag off, on a docAction other than CO, on a button other than the window's declared completion button, on a NONE window, on a record outside the window's header-tab clause and on a record its lock rule already closed; refuses DOCUMENT CO and the PROCESSED completion button when an active mandatory field has no active value, listing every missing name and the first id in error.field; a window whose clause has @tokens@ is skipped. Without it a regression lets an incomplete document be completed, or blocks a void/reactivation."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/CustomFieldValueClearingTest.java",
+            "expected": true,
+            "note": "ETP-6693, tester-go: DELETE and active=false (false, \"false\", \"N\") of an active value of an active mandatory field answer 422 ETGO_CustomFieldMandatory with the definition id in error.field; another client's or unreadable-org value, an orphan, a value of a locked record, an inactive value or a non-mandatory/inactive definition answer null so the default handling keeps its own answer."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/attributes/AttributeOptionEventHandlerTest.java",
+            "expected": true,
+            "note": "ETP-6693, tester-go (extend the existing class; AttributeDefinitionEventHandlerTest and AttributeValueEventHandlerTest likewise): the last active option of an active mandatory list cannot be deactivated or deleted (ETGO_CustomFieldMandatoryListNeedsOption) unless its definition is being deleted (cascade); a list cannot become mandatory without an active option (create, false->true, reactivation, type change to L); a value of an active mandatory field cannot be deleted or deactivated (ETGO_CustomFieldMandatory) after the tenant and lock checks, an orphan or inactive value can."
           }
         ]
       },
       "deferredItems": [
         {
-          "id": "mandatory-not-enforced",
-          "kind": "precondition",
-          "note": "A definition can be marked mandatory, but nothing enforces it: no write path (record save, record completion, the per-record write of ETP-6588, the single-value endpoint, batch) checks it, so a field shown as required can be left empty. Therefore the setting misleads the admins who configure it, and the feature cannot be shown publicly: this blocks the alpha rollout (ETP-6592). Needs validation on record save and on document completion, decided per window structure, not per entity.",
+          "id": "mandatory-not-enforced-system-generated",
+          "kind": "open",
+          "note": "ETP-6693 enforces mandatory custom fields on value writes and on completion through the three record-process call sites (NeoProcessService DocAction procedures, the invoice completion, button processes). Documents generated and completed by other documents (CreateDraftInvoiceHandler, CreatePurchaseInvoiceHandler, ReturnInvoiceSupport, InvoiceInboxConfirmWork) and payments registered or confirmed from an invoice (PaymentRegistrationService, PaymentDraftEditService#confirmDraftPayment) call none of them, on purpose for the generated ones. Therefore those records can reach a completed state with a mandatory custom field empty, and once completed their fields lock (DOCUMENT/PROCESSED), so the gap cannot be fixed afterwards from the app. Decide per path whether it stays exempt or gets the guard.",
           "refs": [
-            "docs/product-attributes.md — 'One record's custom fields (ETP-6588)'",
-            "ETGOAttrDef mandatory (ETGO_ATTR_DEF.ISMANDATORY)",
-            "ETP-6592"
+            "docs/product-attributes.md — 'Completion guard'",
+            "CustomFieldsCompletionGuard",
+            "NeoRecordProcessGuards",
+            "ETP-6693"
           ]
         },
         {

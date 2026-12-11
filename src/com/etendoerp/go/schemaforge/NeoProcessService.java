@@ -874,6 +874,15 @@ public class NeoProcessService {
         if (alreadyApplied != null) {
           return alreadyApplied;
         }
+      }
+      // ETP-6693 — the generic record-process guards (custom fields: mandatory ones filled before completing),
+      // on the DocAction value that will run. Also when the request names none: the SPA's Confirm sends
+      // fieldValues.documentAction and the procedure runs the stored value. Before anything is written.
+      NeoResponse guarded = NeoRecordProcessGuards.beforeDocAction(tabId, recordId, params);
+      if (guarded != null) {
+        return guarded;
+      }
+      if (docActionOnRecord) {
         setDocAction(tabId, recordId, docAction);
       }
 

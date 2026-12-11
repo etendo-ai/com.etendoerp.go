@@ -98,9 +98,17 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(def.getTable(),
         (String) value.get(ETGOAttrRecordValue.PROPERTY_RECORDID), def.getClient().getId(),
         AttributeTargetResolver.readableOrganizations(), null);
+    if (targetRecord == null) {
+      return; // an orphan: no record is left without the value
+    }
     CustomFieldLock lock = lockOf(def);
-    if (targetRecord != null && !AttributeTargetResolver.isEditable(targetRecord, lock)) {
+    if (!AttributeTargetResolver.isEditable(targetRecord, lock)) {
       throw MessageKeyedException.withArgs(lock.messageKey());
+    }
+    // ETP-6693: after ownership and lock. Deleting a record removes its values with a bulk HQL delete, which
+    // fires no event, so this never blocks the record's own delete.
+    if (CustomFieldMandatory.binds(def) && Boolean.TRUE.equals(value.get(ETGOAttrRecordValue.PROPERTY_ACTIVE))) {
+      throw CustomFieldMandatory.clearingRefused(def);
     }
   }
 
@@ -134,6 +142,7 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
       rejectIfChanged((EntityUpdateEvent) event, entity.getProperty(ETGOAttrRecordValue.PROPERTY_RECORDID));
       rejectIfChanged((EntityUpdateEvent) event,
           entity.getProperty(ETGOAttrRecordValue.PROPERTY_ATTRIBUTEDEFINITION));
+      rejectMandatoryDeactivation((EntityUpdateEvent) event, entity, def);
     }
     if (!def.isActive()) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_DEFINITION_INACTIVE);
@@ -183,6 +192,15 @@ public class AttributeValueEventHandler extends EntityPersistenceEventObserver {
     String nowId = idOf(now);
     if (beforeId != null && !beforeId.equals(nowId)) {
       throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_VALUE_IDENTITY_LOCKED);
+    }
+  }
+
+  /** ETP-6693: deactivating the value of an active mandatory field clears it, as deleting it would. */
+  private static void rejectMandatoryDeactivation(EntityUpdateEvent event, Entity entity, ETGOAttrDef def) {
+    Property active = entity.getProperty(ETGOAttrRecordValue.PROPERTY_ACTIVE);
+    if (CustomFieldMandatory.binds(def) && Boolean.TRUE.equals(event.getPreviousState(active))
+        && !Boolean.TRUE.equals(event.getCurrentState(active))) {
+      throw CustomFieldMandatory.clearingRefused(def);
     }
   }
 

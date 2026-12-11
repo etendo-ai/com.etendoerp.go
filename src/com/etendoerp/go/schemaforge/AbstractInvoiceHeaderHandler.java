@@ -38,6 +38,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.common.businesspartner.Location;
 import org.openbravo.model.common.enterprise.DocumentType;
@@ -702,7 +703,20 @@ public abstract class AbstractInvoiceHeaderHandler {
     if (fiscalCodeBlock != null) {
       return fiscalCodeBlock;
     }
+    // ETP-6693: the generic record-process guards (custom fields: mandatory ones filled before completing). The
+    // completion replaces the DocAction procedure, so NeoProcessService's call site never sees it.
+    NeoResponse guarded = NeoRecordProcessGuards.beforeDocAction(processTab(context), context.getRecordId(),
+        DOC_ACTION_COMPLETE_GUARDED);
+    if (guarded != null) {
+      return guarded;
+    }
     return InvoiceCompletionService.completeInvoice(context.getRecordId(), context.getObContext());
+  }
+
+  /** The tab the record is processed through: the entity's AD tab, else the request's. */
+  private static Tab processTab(NeoContext context) {
+    Tab tab = context.getSfEntity() != null ? context.getSfEntity().getADTab() : null;
+    return tab != null ? tab : context.getAdTab();
   }
 
   // ---------------------------------------------------------------------------
@@ -742,6 +756,9 @@ public abstract class AbstractInvoiceHeaderHandler {
 
   // Package-private: also used by InvoiceCalloutHelper (S1448 extraction)
   static final String FIELD_DOCUMENT_ACTION_INV = "documentAction";
+
+  /** The DocAction value of an invoice completion, as the record-process guards are told it (ETP-6693). */
+  private static final String DOC_ACTION_COMPLETE_GUARDED = "CO";
 
   // ---------------------------------------------------------------------------
   // Currency / exchange-rate hooks (ETP-4029)

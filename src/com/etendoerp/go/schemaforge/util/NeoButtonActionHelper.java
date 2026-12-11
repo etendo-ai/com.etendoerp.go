@@ -38,6 +38,7 @@ import org.openbravo.model.ad.ui.Process;
 
 import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.schemaforge.NeoProcessService;
+import com.etendoerp.go.schemaforge.NeoRecordProcessGuards;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoServlet;
 import com.etendoerp.go.schemaforge.NeoServlet.NeoPathInfo;
@@ -181,6 +182,13 @@ public final class NeoButtonActionHelper {
     NeoResponse denied = processAccessRefusal(adProcess, obuiappProcess);
     if (denied != null) {
       return denied;
+    }
+    // ETP-6693 — the generic record-process guards (custom fields: mandatory ones filled before a window without
+    // DocAction processes the record), before the process of either kind runs.
+    NeoResponse guarded = NeoRecordProcessGuards.beforeButton(entity.getADTab(), recordId,
+        targetColumn.getDBColumnName());
+    if (guarded != null) {
+      return guarded;
     }
     return obuiappProcess != null
         ? NeoProcessService.executeObuiappProcess(obuiappProcess, effectiveParams)
