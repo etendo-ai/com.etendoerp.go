@@ -40,6 +40,8 @@ import java.util.stream.Collectors;
 import javax.persistence.PersistenceException;
 
 import org.codehaus.jettison.json.JSONObject;
+import org.apache.logging.log4j.Level;
+import org.hibernate.engine.jdbc.spi.SqlExceptionHelper;
 import org.hibernate.exception.ConstraintViolationException;
 import org.hibernate.query.NativeQuery;
 import org.junit.After;
@@ -53,6 +55,7 @@ import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.test.base.OBBaseTest;
 
 import com.etendoerp.go.schemaforge.data.Account;
+import com.etendoerp.go.schemaforge.data.BillingEvent;
 
 /**
  * ETP-5045 — real-database specs for {@link BillingEventStore}, the durable webhook idempotency
@@ -118,6 +121,8 @@ public class BillingEventStoreIntegrationTest extends OBBaseTest {
   private static final String TRIGGER_FUNCTION = "etp5045_fake_violation";
 
   private static final String ZERO = "0";
+  /** Lower-case name of the constraint, as the driver reports it in the logged message. */
+  private static final String UNIQUE_CONSTRAINT_LOG = "etgo_billevt_event_uq";
 
   private static final String RECEIVED = "RECEIVED";
   private static final String APPLIED = "APPLIED";
@@ -338,6 +343,173 @@ public class BillingEventStoreIntegrationTest extends OBBaseTest {
         store.claim(eventId, COMPLETED, requestId, null));
     assertEquals("Every redelivery counts", 2L, rawDuplicateCount(eventId));
     assertEquals(1L, rawCount(eventId));
+  }
+
+  /**
+   * A redelivery of a recorded event is detected by a read before any INSERT, so the database
+   * never rejects a statement and Hibernate's {@code SqlExceptionHelper} logs no duplicate-key
+   * ERROR. The control spec below proves the capture would have seen one.
+   */
+  @Test
+  public void testARedeliveryLogsNoDuplicateKeyError() {
+    String eventId = newEventId();
+    assertTrue(store.claim(eventId, COMPLETED, null, null));
+
+    TestLogCapture capture = attachSqlErrorCapture();
+    try {
+      assertFalse("The second delivery must be dismissed",
+          store.claim(eventId, COMPLETED, null, null));
+    } finally {
+      capture.detach();
+    }
+
+    assertNoSqlError(capture);
+    assertEquals(1L, rawCount(eventId));
+    assertEquals(1L, rawDuplicateCount(eventId));
+  }
+
+  /**
+   * Control for the specs that assert the absence of a log line: a duplicate saved straight
+   * through the DAL does reach the database and is logged at ERROR, so the capture works in this
+   * JVM and an empty capture elsewhere is not vacuous.
+   */
+  @Test
+  public void testADuplicateInsertSentToTheDatabaseIsLoggedAtError() {
+    String eventId = newEventId();
+    assertTrue(store.claim(eventId, COMPLETED, null, null));
+
+    TestLogCapture capture = attachSqlErrorCapture();
+    RuntimeException rejection = null;
+    try {
+      OBContext.setAdminMode(false);
+      try {
+        BillingEvent duplicate = OBProvider.getInstance().get(BillingEvent.class);
+        duplicate.setClient(OBDal.getInstance().get(Client.class, ZERO));
+        duplicate.setOrganization(OBDal.getInstance().get(Organization.class, ZERO));
+        duplicate.setEvent(eventId);
+        duplicate.setEventType(COMPLETED);
+        duplicate.setProvider("stripe");
+        duplicate.setEventResult(RECEIVED);
+        duplicate.setReceivedAt(new Date());
+        duplicate.setDuplicateCount(0L);
+        OBDal.getInstance().save(duplicate);
+        OBDal.getInstance().flush();
+        fail("The unique constraint must reject the second row");
+      } catch (RuntimeException expected) {
+        rejection = expected;
+      } finally {
+        OBDal.getInstance().rollbackAndClose();
+        OBContext.restorePreviousMode();
+      }
+    } finally {
+      capture.detach();
+    }
+
+    assertNotNull("The constraint must reject the second row", rejection);
+    assertTrue("The rejected insert must be logged by Hibernate at ERROR, rejection was "
+        + rejection + ", logged " + capture.messagesAt(Level.ERROR),
+        capture.messagesAt(Level.ERROR).stream()
+            .anyMatch(m -> m.toLowerCase().contains(UNIQUE_CONSTRAINT_LOG)));
+    assertEquals(1L, rawCount(eventId));
+  }
+
+  /** A paid event stays paid on redelivery, and the redelivery is silent. */
+  @Test
+  public void testARedeliveryOfAnAppliedEventLogsNothingAndStaysApplied() {
+    String eventId = newEventId();
+    assertTrue(store.claim(eventId, COMPLETED, null, null));
+    store.markApplied(eventId);
+    Timestamp processedAt = rawTimestamp(eventId, "PROCESSED_AT");
+
+    TestLogCapture capture = attachSqlErrorCapture();
+    try {
+      assertFalse("An APPLIED event must not be processed again",
+          store.claim(eventId, COMPLETED, null, null));
+    } finally {
+      capture.detach();
+    }
+
+    assertNoSqlError(capture);
+    assertEquals(APPLIED, rawResult(eventId));
+    assertEquals("PROCESSED_AT is untouched", processedAt, rawTimestamp(eventId, "PROCESSED_AT"));
+    assertEquals(1L, rawDuplicateCount(eventId));
+    assertEquals(1L, rawCount(eventId));
+  }
+
+  /** A FAILED event is re-claimed once, silently; the next delivery is a duplicate again. */
+  @Test
+  public void testAFailedEventIsReclaimedOnceWithoutADuplicateKeyError() {
+    String eventId = newEventId();
+    assertTrue(store.claim(eventId, COMPLETED, null, null));
+    store.markFailed(eventId, "provisioning timed out");
+
+    TestLogCapture capture = attachSqlErrorCapture();
+    try {
+      assertTrue("A FAILED event is re-claimed", store.claim(eventId, COMPLETED, null, null));
+      assertFalse("The re-claim has one winner", store.claim(eventId, COMPLETED, null, null));
+    } finally {
+      capture.detach();
+    }
+
+    assertNoSqlError(capture);
+    assertEquals(RECEIVED, rawResult(eventId));
+    assertEquals(1L, rawDuplicateCount(eventId));
+    assertEquals(1L, rawCount(eventId));
+  }
+
+  /**
+   * The read-first check is advisory: two first deliveries that both see no row still go through
+   * the unique constraint, so exactly one of them wins. No log assertion — the loser may
+   * legitimately log once.
+   */
+  @Test
+  public void testTwoConcurrentFirstDeliveriesStillHaveOneWinner() throws Exception {
+    String eventId = newEventId();
+    CountDownLatch go = new CountDownLatch(1);
+    ExecutorService callers = Executors.newFixedThreadPool(2);
+    int winners = 0;
+    try {
+      List<Future<Boolean>> claims = List.of(
+          callers.submit(() -> claimWhenReleased(go, eventId)),
+          callers.submit(() -> claimWhenReleased(go, eventId)));
+      go.countDown();
+      for (Future<Boolean> claim : claims) {
+        if (claim.get(60, TimeUnit.SECONDS)) {
+          winners++;
+        }
+      }
+    } finally {
+      go.countDown();
+      callers.shutdownNow();
+      callers.awaitTermination(60, TimeUnit.SECONDS);
+    }
+
+    assertEquals("Exactly one delivery wins the claim", 1, winners);
+    assertEquals("One row per event", 1L, rawCount(eventId));
+    assertEquals("The loser is counted as a duplicate", 1L, rawDuplicateCount(eventId));
+  }
+
+  private boolean claimWhenReleased(CountDownLatch go, String eventId)
+      throws InterruptedException {
+    try {
+      assertTrue(go.await(60, TimeUnit.SECONDS));
+      return store.claim(eventId, COMPLETED, null, null);
+    } finally {
+      try {
+        OBDal.getInstance().rollbackAndClose();
+      } finally {
+        OBContext.setOBContext((OBContext) null);
+      }
+    }
+  }
+
+  private static TestLogCapture attachSqlErrorCapture() {
+    return TestLogCapture.attachTo(SqlExceptionHelper.class, Level.ERROR);
+  }
+
+  private static void assertNoSqlError(TestLogCapture capture) {
+    assertTrue("Hibernate must log no SQL error for a recorded event, but logged "
+        + capture.messagesAt(Level.ERROR), capture.messagesAt(Level.ERROR).isEmpty());
   }
 
   /**
@@ -975,9 +1147,15 @@ public class BillingEventStoreIntegrationTest extends OBBaseTest {
     assertTrue(store.recordReconciliation(eventId, "reconciliation.needs-review", null,
         BillingEventStore.RESULT_FAILED, "first", null));
 
-    assertFalse(store.recordReconciliation(eventId, "reconciliation.needs-review", null,
-        BillingEventStore.RESULT_FAILED, "second", null));
+    TestLogCapture capture = attachSqlErrorCapture();
+    try {
+      assertFalse(store.recordReconciliation(eventId, "reconciliation.needs-review", null,
+          BillingEventStore.RESULT_FAILED, "second", null));
+    } finally {
+      capture.detach();
+    }
 
+    assertNoSqlError(capture);
     assertEquals(1L, rawCount(eventId));
     assertEquals("The first row is kept", "first", rawColumn(eventId, "FAILURE_REASON"));
     assertNull("No request named, no FK", rawColumn(eventId, "ETGO_CHECKOUT_REQUEST_ID"));
