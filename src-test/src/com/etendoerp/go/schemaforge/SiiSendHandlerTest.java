@@ -27,6 +27,10 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
+import java.util.Date;
+
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
@@ -35,6 +39,7 @@ import org.mockito.Mockito;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
+import org.openbravo.module.sii.utils.SIIRecordStatus;
 
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
 
@@ -463,5 +468,115 @@ public class SiiSendHandlerTest {
 
       assertEquals(expected, result);
     }
+  }
+
+  // ── ETP-6284: a send the AEAT only partly accepted is a warning, not a success ─────────────
+  //
+  // MultiEnvioFactura counts successes per AEAT response line: an import invoice sent as F1 + F5
+  // whose F1 was rejected answers severity "success". The handler reads the records this send
+  // wrote and turns the answer into a warning naming each rejected record and its AEAT error.
+
+  private static final String F1_ERROR =
+      "Error en el bloque de la Contraparte. El NIF no esta identificado.";
+
+  private NeoResponse sendWithRows(String invoiceId, SIIRecordStatus.Row... rows) throws Exception {
+    Invoice invoice = mock(Invoice.class);
+    when(invoice.isAeatsiiErrorRegistral()).thenReturn(Boolean.FALSE);
+    Organization org = mock(Organization.class);
+    when(org.getId()).thenReturn("org-1");
+    when(invoice.getOrganization()).thenReturn(org);
+
+    try (MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<NeoProcessService> processMock = Mockito.mockStatic(NeoProcessService.class);
+         MockedStatic<NeoLanguage> langMock = Mockito.mockStatic(NeoLanguage.class);
+         MockedStatic<SIIRecordStatus> recordsMock =
+             Mockito.mockStatic(SIIRecordStatus.class, Mockito.CALLS_REAL_METHODS)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Invoice.class, invoiceId)).thenReturn(invoice);
+      langMock.when(NeoLanguage::currentCode).thenReturn("es_ES");
+      recordsMock.when(() -> SIIRecordStatus.loadRows(invoice)).thenReturn(Arrays.asList(rows));
+      processMock.when(() -> NeoProcessService.executeObuiappClass(anyString(), anyString(),
+              any(JSONObject.class)))
+          .thenReturn(NeoResponse.ok(new JSONObject().put("status", "success")
+              .put("message", F1_ERROR)));
+      return handler.executeAction(invoiceId);
+    }
+  }
+
+  private static Date afterTheSend() {
+    return new Date(System.currentTimeMillis() + 60_000L);
+  }
+
+  @Test
+  public void aPartlyRejectedSendIsAWarningListingTheRejectedRecord() throws Exception {
+    NeoResponse result = sendWithRows("inv-partial",
+        new SIIRecordStatus.Row("F1", "3242342342", "IN", F1_ERROR, "A0", afterTheSend()),
+        new SIIRecordStatus.Row("F5", "26ES453", "CO", "", "A0", afterTheSend()));
+
+    assertEquals(200, result.getHttpStatus());
+    JSONObject body = result.getBody();
+    assertEquals("warning", body.getString("status"));
+    assertTrue(body.getString("message").contains("F1: " + F1_ERROR));
+    assertFalse(body.getString("message").contains("F5"));
+    JSONArray issues = body.getJSONArray(SiiSendOutcome.FIELD_ISSUES);
+    assertEquals(1, issues.length());
+    assertEquals("F1", issues.getJSONObject(0).getString("type"));
+    assertEquals("IN", issues.getJSONObject(0).getString("estado"));
+    assertEquals(F1_ERROR, issues.getJSONObject(0).getString("motivo"));
+    assertEquals("warning", body.getJSONArray("messages").getJSONObject(0).getString("type"));
+  }
+
+  @Test
+  public void aRecordAcceptedWithErrorsIsAWarning() throws Exception {
+    NeoResponse result = sendWithRows("inv-ae",
+        new SIIRecordStatus.Row("F1", "A-1", "AE", "Aviso de la AEAT", "A0", afterTheSend()));
+
+    assertEquals("warning", result.getBody().getString("status"));
+    assertEquals("AE", result.getBody().getJSONArray(SiiSendOutcome.FIELD_ISSUES)
+        .getJSONObject(0).getString("estado"));
+    assertTrue(result.getBody().getString("message").contains("F1: Aviso de la AEAT"));
+  }
+
+  @Test
+  public void anAllAcceptedSendStaysASuccess() throws Exception {
+    NeoResponse result = sendWithRows("inv-ok",
+        new SIIRecordStatus.Row("F1", "A-1", "CO", "", "A0", afterTheSend()),
+        new SIIRecordStatus.Row("F5", "26ES", "CO", "", "A0", afterTheSend()));
+
+    assertEquals("success", result.getBody().getString("status"));
+    assertFalse(result.getBody().has(SiiSendOutcome.FIELD_ISSUES));
+  }
+
+  @Test
+  public void aRecordThisSendDidNotWriteIsNotReported() throws Exception {
+    // An F1 accepted with errors long ago is never resent; resending the pending F5 must not
+    // report it again.
+    NeoResponse result = sendWithRows("inv-old-ae",
+        new SIIRecordStatus.Row("F1", "A-1", "AE", "Old warning", "A0", new Date(0L)),
+        new SIIRecordStatus.Row("F5", "26ES", "CO", "", "A0", afterTheSend()));
+
+    assertEquals("success", result.getBody().getString("status"));
+  }
+
+  @Test
+  public void describeWordsBothKindsInTheRequestLanguage() throws Exception {
+    JSONArray issues = SiiSendOutcome.issuesOf(Arrays.asList(
+        new SIIRecordStatus.Row("F5", "B", "AE", "Aviso", "A0", new Date()),
+        new SIIRecordStatus.Row("F1", "A", "IN", "Rechazo", "A0", new Date())), null);
+
+    assertEquals("F1", issues.getJSONObject(0).getString("type"));
+    String es = SiiSendOutcome.describe(issues, "es_ES");
+    assertTrue(es, es.startsWith("Enviada al SII, pero la AEAT rechazó"));
+    assertTrue(es, es.contains("F1: Rechazo") && es.contains("F5: Aviso"));
+    String en = SiiSendOutcome.describe(issues, "en_US");
+    assertTrue(en, en.startsWith("Sent to SII, but the AEAT rejected"));
+  }
+
+  @Test
+  public void aRefusedSendIsLeftUntouched() throws Exception {
+    NeoResponse refused = NeoResponse.error(400, "Factura duplicada");
+    assertEquals(refused, SiiSendOutcome.apply(refused, "inv", new Date(), "es_ES"));
+    assertFalse(refused.getBody().has(SiiSendOutcome.FIELD_ISSUES));
   }
 }

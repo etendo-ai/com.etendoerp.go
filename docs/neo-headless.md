@@ -8267,6 +8267,17 @@ The SII module (`org.openbravo.module.sii`) now writes on every `aeatsii_factura
 
 `accepted` = latest state CO/AE; `pending` = the record never reached the AEAT, so "Enviar a SII" sends it again as A0. The key is **absent** when the invoice has no identified record; the SPA then uses the header status as before. Fail-safe like the other keys (including a runtime whose SII module predates `SIIRecordStatus`: the `LinkageError` is caught). `aeatsiiRecords` is detail-only (one DAL read per invoice). List rows carry instead the stored computed column `C_Invoice.EM_ETGO_Sii_Pending_Records` (`eTGOSiiPendingRecords` on the `sales-invoice` / `purchase-invoice` headers, read-only): function `ETGO_SII_PENDING_RECORDS(c_invoice_id)` applies the same `pending` rule in SQL ('Y' / 'N', total, `EXCEPTION WHEN OTHERS` → 'N'), `Computation_Mode = 'S'`, `Refresh_Mode = 'S'`, one dependency on `AEATSII_FACTURAS` (insert / delete, update watching `Estado`, `Record_Type`, `Record_Number`, `Isactive`; resolver `SELECT COALESCE(NEW.c_invoice_id, OLD.c_invoice_id) FROM dual`). It lives in this module, not in the SII module, because the Classic SII module also runs on cores without the EPL-1807 engine; this module therefore declares an `AD_MODULE_DEPENDENCY` on Spain SII. The SPA row kebab uses it to offer "Enviar a SII" without a per-row request. No GO handler changed for the send itself: `SiiSendHandler` still routes to `MultiEnvioFactura` (flag off) or `MultiInvoiceSIIModification` (flag on), and the per-record selection happens inside them, identically on REST, batch and MCP.
 
+**Partly accepted send is a warning (ETP-6284).** `MultiEnvioFactura` counts successes per AEAT response line, not per invoice, so an import invoice sent as F1 + F5 whose F1 the AEAT rejected (live repro FC1000110: F1 rejected with 1117, F5 accepted, header `IN`) answered `severity: success` and the SPA said "Enviado al SII correctamente". `SiiSendHandler` now passes every send answer (both routes) through `SiiSendOutcome.apply`: on a 2xx answer it reads the `aeatsii_facturas` rows this send wrote (created at or after the moment the send started, via `SIIRecordStatus`; an invoice with no identified record falls back to its header `aeatsiiEstado`), and when the newest state of any of them is `IN` (rejected) or `AE` (accepted with errors) the body becomes:
+
+```json
+{ "status": "warning",
+  "message": "Enviada al SII, pero la AEAT rechazó algunos registros: F1: Error en el bloque de la Contraparte…",
+  "messages": [{ "type": "warning", "text": "<same text>" }],
+  "siiRecordIssues": [{ "type": "F1", "number": "3242342342", "estado": "IN", "motivo": "Error en el bloque…" }] }
+```
+
+The HTTP status stays 200 (the invoice was sent). `message` is worded in the request language captured before the Classic call (catalog-only keys `ETGO_SiiSendRecordsRejected` / `ETGO_SiiSendRecordsAcceptedWithErrors`, `IN` records first). Records this send did not write (an accepted record that is never resent) are not reported, so an old `AE` does not reappear when a pending record is resent. All accepted → the answer is untouched. A send the process refuses (every record rejected, a validation error) is already a 4xx and is untouched too. Same on REST and MCP: both reach the action through the invoice header customization.
+
 ##### Document exchange rate (ETP-5840)
 
 Five headers — `sales-quotation`, `sales-order`, `purchase-order`, `sales-invoice`,
