@@ -137,6 +137,10 @@
         <default><![CDATA[N]]></default>
         <onCreateDefault/>
       </column>
+      <column name="EMAIL_DELIVERY_KEY" primaryKey="false" required="false" type="VARCHAR" size="64" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="C_BPARTNER" name="ETGO_INCDOC_BPARTNER_FK">
         <reference local="C_BPARTNER_ID" foreign="C_BPARTNER_ID"/>
       </foreign-key>
@@ -165,6 +169,9 @@
         <index-column name="AD_CLIENT_ID"/>
         <index-column name="C_BPARTNER_ID"/>
         <index-column name="POREFERENCE"/>
+      </index>
+      <index name="ETGO_INCDOC_EMAIL_KEY_UQ" unique="true">
+        <index-column name="EMAIL_DELIVERY_KEY"/>
       </index>
       <index name="ETGO_INCDOC_STATUS_IX" unique="false">
         <index-column name="AD_CLIENT_ID"/>

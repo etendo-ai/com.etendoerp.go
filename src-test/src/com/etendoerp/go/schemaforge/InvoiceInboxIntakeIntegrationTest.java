@@ -27,19 +27,33 @@ import static org.mockito.Mockito.when;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import javax.servlet.http.Part;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.query.NativeQuery;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.access.Role;
+import org.openbravo.model.ad.access.User;
+import org.openbravo.model.ad.access.UserRoles;
+import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.utility.Attachment;
+import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.test.base.TestConstants;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
@@ -66,6 +80,7 @@ import com.etendoerp.go.schemaforge.data.IncomingDocument;
  * their bytes, through the core's attachment manager) and then the rows.
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxIntake
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxProcessor
  */
 public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
 
@@ -74,6 +89,9 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
 
   /** Prefix of every fixture file name, unique per run, so cleanup is exact. */
   private final String marker = "etgo-inbox-it-" + UUID.randomUUID().toString().substring(0, 8) + "-";
+
+  private String technicalUserId;
+  private String technicalAssignmentId;
 
   @Before
   public void prepareContext() {
@@ -85,6 +103,7 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
   public void cleanUp() {
     try {
       deleteCommittedFixtures();
+      deleteTechnicalUser();
     } finally {
       OBDal.getInstance().rollbackAndClose();
       OBContext.setOBContext((OBContext) null);
@@ -153,6 +172,170 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
         "SELECT count(*) FROM etgo_incoming_document WHERE file_name LIKE :p", "p", marker + "%"));
     assertRowIsProcessing(before.getIncomingDocumentId(), before.getFileName());
     assertRowIsProcessing(after.getIncomingDocumentId(), after.getFileName());
+  }
+
+  @Test
+  public void retryOfAcceptedEmailReturnsCommittedDocumentWithoutOpeningAttachment() {
+    Part file = pdf("email.pdf");
+    InvoiceInboxIntake.EmailDelivery delivery = new InvoiceInboxIntake.EmailDelivery(
+        "integration-test", marker, "1.2", "supplier@example.org");
+
+    OBContext.setAdminMode(false);
+    InvoiceInboxIntake.Result first;
+    try {
+      first = InvoiceInboxIntake.ingestEmail(file::getInputStream, file.getSize(),
+          file.getSubmittedFileName(), CLIENT_ID, ORG_ID, delivery);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+    assertTrue(String.valueOf(first.getCode()), first.isAccepted());
+
+    login();
+    InvoiceInboxIntake.Result retry = InvoiceInboxIntake.ingestEmail(() -> {
+      throw new AssertionError("An accepted delivery must not open the attachment again");
+    }, file.getSize(), file.getSubmittedFileName(), CLIENT_ID, ORG_ID, delivery);
+
+    assertEquals(first.getIncomingDocumentId(), retry.getIncomingDocumentId());
+    assertEquals(1L, count("SELECT count(*) FROM etgo_incoming_document"
+        + " WHERE etgo_incoming_document_id = :id AND source = 'EMAIL' AND sender = :sender",
+        "id", first.getIncomingDocumentId(), "sender", delivery.sender()));
+    assertEquals(1L, count("SELECT count(*) FROM c_file WHERE ad_table_id = :t AND ad_record_id = :r",
+        "t", tableId(), "r", first.getIncomingDocumentId()));
+  }
+
+  @Test
+  public void concurrentEmailDeliveriesCommitOneDocumentAndAttachment() throws Exception {
+    Part file = pdf("concurrent.pdf");
+    InvoiceInboxIntake.EmailDelivery delivery = new InvoiceInboxIntake.EmailDelivery(
+        "integration-test", marker, "1", "supplier@example.org");
+    CyclicBarrier start = new CyclicBarrier(2);
+    Callable<InvoiceInboxIntake.Result> ingest = () -> {
+      login();
+      OBContext.setAdminMode(false);
+      try {
+        start.await(10, TimeUnit.SECONDS);
+        return InvoiceInboxIntake.ingestEmail(file::getInputStream, file.getSize(),
+            file.getSubmittedFileName(), CLIENT_ID, ORG_ID, delivery);
+      } finally {
+        OBContext.restorePreviousMode();
+        OBDal.getInstance().rollbackAndClose();
+        OBContext.setOBContext((OBContext) null);
+      }
+    };
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<InvoiceInboxIntake.Result> first = executor.submit(ingest);
+      Future<InvoiceInboxIntake.Result> second = executor.submit(ingest);
+      InvoiceInboxIntake.Result accepted = first.get(30, TimeUnit.SECONDS);
+      InvoiceInboxIntake.Result deduplicated = second.get(30, TimeUnit.SECONDS);
+      assertTrue(String.valueOf(accepted.getCode()), accepted.isAccepted());
+      assertEquals(accepted.getIncomingDocumentId(), deduplicated.getIncomingDocumentId());
+      assertEquals(1L, count("SELECT count(*) FROM etgo_incoming_document WHERE file_name = :n",
+          "n", file.getSubmittedFileName()));
+      assertEquals(1L, count("SELECT count(*) FROM c_file WHERE ad_table_id = :t AND ad_record_id = :r",
+          "t", tableId(), "r", accepted.getIncomingDocumentId()));
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void emailIntakeRequiresTheResolvedOrganizationContext() {
+    InvoiceInboxIntake.EmailDelivery delivery = new InvoiceInboxIntake.EmailDelivery(
+        "integration-test", marker, "1", "supplier@example.org");
+    InvoiceInboxIntake.ingestEmail(() -> {
+      throw new AssertionError("A mismatched context must not open the attachment");
+    }, 1L, marker + "wrong-org.pdf", CLIENT_ID, TestConstants.Orgs.US, delivery);
+  }
+
+  @Test
+  public void emailAttachmentRunsThroughTheWorkerWithItsOrganizationRole() throws Exception {
+    createTechnicalUser();
+    OBContext.setOBContext(technicalUserId, TestConstants.Roles.ESP_ADMIN, CLIENT_ID, ORG_ID);
+    Part file = pdf("worker.pdf");
+    InvoiceInboxIntake.EmailDelivery delivery = new InvoiceInboxIntake.EmailDelivery(
+        "integration-test", marker, "1", "supplier@example.org");
+
+    OBContext.setAdminMode(true);
+    InvoiceInboxIntake.Result result;
+    try {
+      result = InvoiceInboxIntake.ingestEmail(file::getInputStream, file.getSize(),
+          file.getSubmittedFileName(), CLIENT_ID, ORG_ID, delivery);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+    assertTrue(String.valueOf(result.getCode()), result.isAccepted());
+
+    JSONObject answer = new JSONObject().put("answer", new JSONObject()
+        .put("vendor_name", "ETP-6522 fixture supplier").put("document_no", marker)
+        .put("invoice_date", "2026-12-10").put("total_amount", 121));
+    InvoiceInboxProcessor processor = new InvoiceInboxProcessor(new InvoiceInboxWorkStore(),
+        (attachment, type) -> {
+          OBContext context = OBContext.getOBContext();
+          assertEquals(technicalUserId, context.getUser().getId());
+          assertEquals(TestConstants.Roles.ESP_ADMIN, context.getRole().getId());
+          assertEquals(CLIENT_ID, context.getCurrentClient().getId());
+          assertEquals(ORG_ID, context.getCurrentOrganization().getId());
+          assertFalse(Arrays.asList(context.getReadableOrganizations()).contains(TestConstants.Orgs.US));
+          assertTrue(attachment.isFile());
+          return answer;
+        }, seconds -> { });
+    processor.runOne(result.getIncomingDocumentId());
+
+    login();
+    assertEquals(1L, count("SELECT count(*) FROM etgo_incoming_document"
+        + " WHERE etgo_incoming_document_id = :id AND createdby = :uid AND source = 'EMAIL'"
+        + " AND extracted_data IS NOT NULL AND current_data IS NOT NULL AND processed_at IS NOT NULL",
+        "id", result.getIncomingDocumentId(), "uid", technicalUserId));
+  }
+
+  private void createTechnicalUser() {
+    OBContext.setAdminMode(false);
+    try {
+      OBDal dal = OBDal.getInstance();
+      Role role = dal.get(Role.class, TestConstants.Roles.ESP_ADMIN);
+      Client client = dal.get(Client.class, CLIENT_ID);
+      Organization org = dal.get(Organization.class, ORG_ID);
+      User user = OBProvider.getInstance().get(User.class);
+      user.setClient(client);
+      user.setOrganization(dal.get(Organization.class, TestConstants.Orgs.MAIN));
+      user.setName(marker + "technical");
+      user.setDefaultRole(role);
+      user.setDefaultOrganization(org);
+      dal.save(user);
+
+      UserRoles assignment = OBProvider.getInstance().get(UserRoles.class);
+      assignment.setClient(client);
+      assignment.setOrganization(user.getOrganization());
+      assignment.setRole(role);
+      assignment.setUserContact(user);
+      dal.save(assignment);
+      dal.commitAndClose();
+      technicalUserId = user.getId();
+      technicalAssignmentId = assignment.getId();
+    } catch (RuntimeException e) {
+      OBDal.getInstance().rollbackAndClose();
+      throw e;
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  private void deleteTechnicalUser() {
+    if (technicalUserId == null) {
+      return;
+    }
+    login();
+    OBContext.setAdminMode(false);
+    try {
+      OBDal dal = OBDal.getInstance();
+      dal.remove(dal.get(UserRoles.class, technicalAssignmentId));
+      dal.remove(dal.get(User.class, technicalUserId));
+      dal.commitAndClose();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
   }
 
   // ---------------------------------------------------------------- helpers
