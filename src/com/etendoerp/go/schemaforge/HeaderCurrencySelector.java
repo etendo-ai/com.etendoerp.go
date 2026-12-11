@@ -92,9 +92,12 @@ final class HeaderCurrencySelector {
           + " FROM c_currency c LEFT JOIN c_currency_trl t ON t.c_currency_id = c.c_currency_id"
           + " AND t.ad_language = ? WHERE c.isactive = 'Y' AND c.c_currency_id = ANY(?)";
 
-  /** Ids of the active currencies whose ISO code is among the codes (array param). */
-  private static final String IDS_BY_ISO_SQL =
-      "SELECT c_currency_id FROM c_currency WHERE isactive = 'Y' AND iso_code = ANY(?)";
+  /**
+   * Ids of the active currencies whose ISO code is among the codes (array param), of the client or
+   * System only, like every other currency query on this path.
+   */
+  private static final String IDS_BY_ISO_SQL = "SELECT c_currency_id FROM c_currency"
+      + " WHERE isactive = 'Y' AND iso_code = ANY(?) AND ad_client_id IN ('0', ?)";
 
   private HeaderCurrencySelector() {
   }
@@ -174,7 +177,7 @@ final class HeaderCurrencySelector {
     ids.add(orgCurrencyId);
     ids.addAll(CurrencyOptionsHandler.selectableCurrencies(conn, orgCurrencyId, clientId, orgId)
         .keySet());
-    boolean extended = ids.addAll(idsByIso(conn, alwaysOfferedIso));
+    boolean extended = ids.addAll(idsByIso(conn, alwaysOfferedIso, clientId));
     Map<String, String[]> named = isoAndNames(conn, new ArrayList<>(ids));
     List<JSONObject> items = new ArrayList<>();
     for (String id : ids) {
@@ -184,21 +187,28 @@ final class HeaderCurrencySelector {
             .put(KEY_ISO, isoAndName[0]).put(KEY_NAME, isoAndName[1]));
       }
     }
-    if (extended && items.size() > 1 && orgCurrencyId.equals(items.get(0).optString(KEY_ID))) {
-      items.subList(1, items.size())
-          .sort(Comparator.comparing(item -> item.optString(KEY_ISO)));
+    if (extended) {
+      // The organization currency first (when listed), the rest by ISO code.
+      items.sort(Comparator
+          .comparing((JSONObject item) -> !orgCurrencyId.equals(item.optString(KEY_ID)))
+          .thenComparing(item -> item.optString(KEY_ISO)));
     }
     return items;
   }
 
-  /** The ids of the active currencies with one of these ISO codes; none for an empty set. */
-  static Set<String> idsByIso(Connection conn, Set<String> isoCodes) throws SQLException {
+  /**
+   * The ids of the active currencies of the client or System with one of these ISO codes; none for
+   * an empty set.
+   */
+  static Set<String> idsByIso(Connection conn, Set<String> isoCodes, String clientId)
+      throws SQLException {
     Set<String> ids = new LinkedHashSet<>();
     if (isoCodes == null || isoCodes.isEmpty()) {
       return ids;
     }
     try (PreparedStatement ps = conn.prepareStatement(IDS_BY_ISO_SQL)) {
       ps.setArray(1, conn.createArrayOf("varchar", isoCodes.toArray(new String[0])));
+      ps.setString(2, clientId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           ids.add(rs.getString(1));

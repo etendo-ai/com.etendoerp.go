@@ -40,6 +40,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -195,7 +196,7 @@ class FinancialAccountHandlerEndpointTypeTest {
   }
 
   @ParameterizedTest(name = "{0}")
-  @org.junit.jupiter.params.provider.ValueSource(strings = { "currency", "C_Currency_ID" })
+  @ValueSource(strings = { "currency", "C_Currency_ID" })
   @DisplayName("handle: the account currency SELECTOR is served with EUR/USD/GBP always offered")
   void handleServesTheAccountCurrencySelector(String field) {
     NeoContext context = currencySelector("account", field);

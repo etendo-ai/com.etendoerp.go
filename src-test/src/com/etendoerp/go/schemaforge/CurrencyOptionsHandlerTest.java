@@ -38,6 +38,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -490,7 +492,7 @@ public class CurrencyOptionsHandlerTest {
       }
     }
 
-    java.util.Optional<Boolean> offersHeaderCurrency(String property, String candidate,
+    Optional<Boolean> offersHeaderCurrency(String property, String candidate,
         Map<String, String> mergedRecord) {
       try (MockedStatic<OBContext> obCtx = Mockito.mockStatic(OBContext.class);
            MockedStatic<OBDal> obDal = Mockito.mockStatic(OBDal.class);
@@ -498,7 +500,7 @@ public class CurrencyOptionsHandlerTest {
         obCtx.when(OBContext::getOBContext).thenReturn(obContext);
         obDal.when(OBDal::getInstance).thenReturn(dal);
         currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn("EUR-ID");
-        java.util.Optional<Boolean> answer =
+        Optional<Boolean> answer =
             CurrencyOptionsHandler.offersHeaderCurrency(property, candidate, mergedRecord);
         ArgumentCaptor<String> org = ArgumentCaptor.forClass(String.class);
         currencies.verify(() -> OBCurrencyUtils.getOrgCurrency(org.capture()), atMostOnce());
@@ -617,13 +619,13 @@ public class CurrencyOptionsHandlerTest {
     Object[][] cases = {
         // name, property, candidate, ranged currency the query lists (or null), expected
         { "ranged non-allowlisted currency is offered", "currency", "CHF-ID", "CHF-ID",
-            java.util.Optional.of(Boolean.TRUE) },
+            Optional.of(Boolean.TRUE) },
         { "currency with no range is refused", "currency", "GBP-ID", null,
-            java.util.Optional.of(Boolean.FALSE) },
+            Optional.of(Boolean.FALSE) },
         { "organization currency is offered", "currency", "EUR-ID", null,
-            java.util.Optional.of(Boolean.TRUE) },
+            Optional.of(Boolean.TRUE) },
         { "other property defers to the generic selector", "priceList", "PL-1", null,
-            java.util.Optional.empty() },
+            Optional.empty() },
     };
     for (Object[] c : cases) {
       String name = (String) c[0];
@@ -650,8 +652,9 @@ public class CurrencyOptionsHandlerTest {
    * (null: cannot be resolved), with {@code ranged} the currency ids the range query lists and
    * {@code ofAlwaysOffered} the ids the ISO-code query answers.
    */
-  private static java.util.Optional<Boolean> offersAlwaysOffered(String orgCurrency,
-      String property, String candidate, String ranged, String ofAlwaysOffered) throws Exception {
+  private static Optional<Boolean> offersAlwaysOffered(String orgCurrency,
+      String property, String candidate, String ranged, String ofAlwaysOffered,
+      Map<String, String> record) throws Exception {
     HandleRun run = new HandleRun();
     Connection conn = mock(Connection.class);
     PreparedStatement rangePs = mock(PreparedStatement.class);
@@ -675,8 +678,11 @@ public class CurrencyOptionsHandlerTest {
       obCtx.when(OBContext::getOBContext).thenReturn(run.obContext);
       obDal.when(OBDal::getInstance).thenReturn(run.dal);
       currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn(orgCurrency);
-      return CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(property, candidate, Map.of(),
-          java.util.Set.of("EUR", "USD", "GBP"));
+      Optional<Boolean> answer = CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(property,
+          candidate, record, Set.of("EUR", "USD", "GBP"));
+      // The ISO query is scoped to the record's client, else the session's (or System).
+      verify(isoPs, atMostOnce()).setString(2, record.getOrDefault("client", SESSION_CLIENT));
+      return answer;
     }
   }
 
@@ -687,22 +693,25 @@ public class CurrencyOptionsHandlerTest {
    */
   @Test
   public void testOffersCurrencyOrAlwaysOffered() throws Exception {
-    assertEquals("organization currency", java.util.Optional.of(Boolean.TRUE),
-        offersAlwaysOffered("ARS-ID", "currency", "ARS-ID", null, null));
-    assertEquals("ranged currency", java.util.Optional.of(Boolean.TRUE),
-        offersAlwaysOffered("ARS-ID", "currency", "CHF-ID", "CHF-ID", null));
-    assertEquals("always offered, no range", java.util.Optional.of(Boolean.TRUE),
-        offersAlwaysOffered("ARS-ID", "currency", "GBP-ID", null, "GBP-ID"));
-    assertEquals("active, no range, not always offered", java.util.Optional.of(Boolean.FALSE),
-        offersAlwaysOffered("ARS-ID", "currency", "JPY-ID", null, "GBP-ID"));
-    assertEquals("other property", java.util.Optional.empty(),
-        offersAlwaysOffered("ARS-ID", "priceList", "PL-1", null, "GBP-ID"));
+    assertEquals("organization currency", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "ARS-ID", null, null, Map.of()));
+    assertEquals("ranged currency", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "CHF-ID", "CHF-ID", null, Map.of()));
+    assertEquals("always offered, no range", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "GBP-ID", null, "GBP-ID", Map.of()));
+    assertEquals("active, no range, not always offered", Optional.of(Boolean.FALSE),
+        offersAlwaysOffered("ARS-ID", "currency", "JPY-ID", null, "GBP-ID", Map.of()));
+    assertEquals("other property", Optional.empty(),
+        offersAlwaysOffered("ARS-ID", "priceList", "PL-1", null, "GBP-ID", Map.of()));
     assertEquals("no organization currency: ISO codes decide (offered)",
-        java.util.Optional.of(Boolean.TRUE),
-        offersAlwaysOffered(null, "currency", "GBP-ID", null, "GBP-ID"));
+        Optional.of(Boolean.TRUE),
+        offersAlwaysOffered(null, "currency", "GBP-ID", null, "GBP-ID", Map.of()));
     assertEquals("no organization currency: ISO codes decide (refused)",
-        java.util.Optional.of(Boolean.FALSE),
-        offersAlwaysOffered(null, "currency", "JPY-ID", null, "GBP-ID"));
+        Optional.of(Boolean.FALSE),
+        offersAlwaysOffered(null, "currency", "JPY-ID", null, "GBP-ID", Map.of()));
+    assertEquals("the record's client scopes the ISO query", Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "GBP-ID", null, "GBP-ID",
+            Map.of("client", "doc-client")));
   }
 
   // ---------------------------------------------------------------

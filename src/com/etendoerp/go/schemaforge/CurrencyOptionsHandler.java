@@ -368,9 +368,13 @@ public class CurrencyOptionsHandler implements NeoHandler {
     if (header.isPresent() && header.get()) {
       return header;
     }
+    OBContext obCtx = OBContext.getOBContext();
+    String clientId = scopeOf(mergedRecord, "client",
+        obCtx != null && obCtx.getCurrentClient() != null ? obCtx.getCurrentClient().getId() : null);
     try {
       return Optional.of(HeaderCurrencySelector
-          .idsByIso(OBDal.getInstance().getConnection(), alwaysOfferedIso).contains(candidateId));
+          .idsByIso(OBDal.getInstance().getConnection(), alwaysOfferedIso, clientId)
+          .contains(candidateId));
     } catch (java.sql.SQLException e) {
       throw new IllegalStateException("Could not read the always-offered currencies", e);
     }
