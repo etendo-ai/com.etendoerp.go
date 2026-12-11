@@ -28,6 +28,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -43,7 +45,11 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.test.base.OBBaseTest;
 import org.openbravo.test.base.TestConstants;
 
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.http.AbortableInputStream;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -60,6 +66,8 @@ import com.etendoerp.go.inboundmail.InboundMailStore.State;
 /**
  * @covers com.etendoerp.go.inboundmail.InboundMailStore
  * @covers com.etendoerp.go.inboundmail.InboundMailWorker
+ * @covers com.etendoerp.go.inboundmail.InvoiceMailDeliveryStore
+ * @covers com.etendoerp.go.inboundmail.InvoiceMailConsumer
  */
 public class InboundMailStoreIntegrationTest extends OBBaseTest {
   private static final Organization SPAIN =
@@ -188,10 +196,83 @@ public class InboundMailStoreIntegrationTest extends OBBaseTest {
     }
   }
 
+  @Test
+  public void invoiceConsumerRecordsSenderAndFileRejectionsInOrganizationHistory()
+      throws SQLException {
+    String alias = store.enableAlias(connection, SPAIN, "inbound.example.org");
+    setTestInvoiceIdentity("[\"approved@example.org\"]");
+    store.register(connection, environment, notification("blocked-sender", List.of(alias)));
+
+    S3Client originals = mock(S3Client.class);
+    String original = """
+        From: Other <other@example.org>
+        Content-Type: text/plain
+        Content-Disposition: attachment; filename=readme.txt
+
+        No invoice.
+        """;
+    when(originals.getObject(any(GetObjectRequest.class))).thenAnswer(call -> original(original));
+    var consumer = new InvoiceMailConsumer(config(), originals, write -> write.run(connection));
+    consumer.tick();
+    assertInvoiceRejection("blocked-sender", "sender_not_allowed", "other@example.org");
+
+    setTestInvoiceIdentity("[]");
+    store.register(connection, environment, notification("unsupported-file", List.of(alias)));
+    consumer.tick();
+    String report = assertInvoiceRejection("unsupported-file", "no_valid_attachments",
+        "other@example.org");
+    assertTrue(report.contains("unsupported_type"));
+    assertTrue(report.contains("readme.txt"));
+  }
+
+  private void setTestInvoiceIdentity(String allowlist) throws SQLException {
+    // These rejection cases must end before the intake tries to use the identity.
+    try (var statement = connection.prepareStatement("""
+        UPDATE etgo_mail_alias SET invoice_senders = ?, invoice_user_id = (
+          SELECT ad_user_id FROM ad_user WHERE ad_client_id = ? AND isactive = 'Y'
+          ORDER BY ad_user_id LIMIT 1)
+         WHERE ad_org_id = ?
+        """)) {
+      statement.setString(1, allowlist);
+      statement.setString(2, SPAIN.clientId());
+      statement.setString(3, SPAIN.orgId());
+      assertEquals(1, statement.executeUpdate());
+    }
+  }
+
+  private String assertInvoiceRejection(String messageId, String reason, String sender)
+      throws SQLException {
+    try (var statement = connection.prepareStatement("""
+        SELECT receipt_state, invoice_reason, invoice_sender, invoice_results, ad_org_id
+          FROM etgo_mail_receipt WHERE environment_key = ? AND ses_message_id = ?
+        """)) {
+      statement.setString(1, environment);
+      statement.setString(2, messageId);
+      try (var rows = statement.executeQuery()) {
+        assertTrue(rows.next());
+        assertEquals("REJECTED_INVOICE", rows.getString(1));
+        assertEquals(reason, rows.getString(2));
+        assertEquals(sender, rows.getString(3));
+        assertEquals(SPAIN.orgId(), rows.getString(5));
+        return rows.getString(4);
+      }
+    }
+  }
+
+  private static ResponseInputStream<GetObjectResponse> original(String mail) {
+    byte[] bytes = mail.replace("\n", "\r\n").getBytes(StandardCharsets.US_ASCII);
+    return new ResponseInputStream<>(GetObjectResponse.builder().build(),
+        AbortableInputStream.create(new ByteArrayInputStream(bytes)));
+  }
+
+  private InboundMailWorker.Config config() {
+    return new InboundMailWorker.Config(environment, "queue", "bucket", "mail/", "us-east-1");
+  }
+
   private InboundMailWorker worker(SqsClient queue, S3Client originals,
       InboundMailWorker.Database database) {
     return new InboundMailWorker(
-        new InboundMailWorker.Config(environment, "queue", "bucket", "mail/", "us-east-1"),
+        config(),
         queue, originals, Clock.fixed(Instant.parse("2026-12-10T12:00:00Z"), ZoneOffset.UTC),
         database);
   }

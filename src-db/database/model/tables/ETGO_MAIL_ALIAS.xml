@@ -37,11 +37,22 @@
         <default/>
         <onCreateDefault/>
       </column>
+      <column name="INVOICE_USER_ID" primaryKey="false" required="false" type="VARCHAR" size="32" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
+      <column name="INVOICE_SENDERS" primaryKey="false" required="false" type="CLOB" size="4000" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <foreign-key foreignTable="AD_CLIENT" name="ETGO_MAIL_ALIAS_CLIENT_FK">
         <reference local="AD_CLIENT_ID" foreign="AD_CLIENT_ID"/>
       </foreign-key>
       <foreign-key foreignTable="AD_ORG" name="ETGO_MAIL_ALIAS_ORG_FK">
         <reference local="AD_ORG_ID" foreign="AD_ORG_ID"/>
+      </foreign-key>
+      <foreign-key name="ETGO_MAIL_ALIAS_INV_USER_FK" foreignTable="AD_USER">
+        <reference local="INVOICE_USER_ID" foreign="AD_USER_ID"/>
       </foreign-key>
       <index name="ETGO_MAIL_ALIAS_ADDRESS_UQ" unique="true">
         <index-column name="ADDRESS"/>
