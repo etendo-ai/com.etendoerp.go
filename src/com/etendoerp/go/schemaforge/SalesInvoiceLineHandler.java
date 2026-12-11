@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.util.Map;
+import java.util.Set;
 
 import org.codehaus.jettison.json.JSONObject;
 
@@ -68,6 +69,13 @@ public class SalesInvoiceLineHandler extends InvoiceLineHandler {
    */
   @Override
   public NeoResponse handle(NeoContext context) {
+    // ETP-6413: no value for a dimension the accounting schema has deactivated. Before the parent's
+    // pre-hook, which strips and acts on the body.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES, "invoice");
+    if (dimensionInactive != null) {
+      return dimensionInactive;
+    }
     String sourceInvoiceLineId = SalesRectificativeLineLinkSupport.peekSourceInvoiceLineId(context);
     NeoResponse response = super.handle(context);
     if (response != null) {
@@ -84,6 +92,17 @@ public class SalesInvoiceLineHandler extends InvoiceLineHandler {
     }
     SalesInvoiceShipmentLineResolver.bindPendingShipmentLineOnCreate(context, sourceInvoiceLineId);
     return SalesRectificativeLineLinkSupport.linkOnCreate(context, sourceInvoiceLineId);
+  }
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6413), as the window hides them.
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(
+        org.openbravo.model.common.invoice.InvoiceLine.ENTITY_NAME,
+        InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES);
   }
 
   /** Keeps the tax base equal to the final net on REST and batch writes (ETP-6481). */

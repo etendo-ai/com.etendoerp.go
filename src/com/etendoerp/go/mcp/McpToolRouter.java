@@ -1687,6 +1687,11 @@ public class McpToolRouter {
     // After both appendVirtualFields calls, so the wrapper path and the direct table walk are
     // covered by the one overlay. No-op for every entity without these columns.
     McpSchemaResponseHints.applyComposerOwnedVisibility(fieldsArray);
+    // ETP-6413: what the entity's customization withholds for this caller (an accounting dimension
+    // deactivated in the accounting schema, which the UI hides). Absent, like a spec-excluded field,
+    // in every view; the same customization refuses a value for it on write.
+    fieldsArray = McpServerResolvedFields.withholdFields(fieldsArray,
+        McpServerResolvedFields.schemaWithheld(sfEntity));
     McpSchemaFieldBuilder.applyPreconditionRequirements(fieldsArray, requiredWhenByField);
     // ETP-5473: what the entity's customization refuses a create without, although AD and
     // etendo_defaults do not say so. Flagged on the full array so every view agrees.

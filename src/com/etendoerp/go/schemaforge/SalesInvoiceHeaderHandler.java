@@ -193,6 +193,17 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6413), as the window hides them.
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(Invoice.ENTITY_NAME,
+        InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     // ETP-6365: the header's own selectors — payment method, and the currency currencyOptions lists
@@ -205,6 +216,12 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
         InvoicePostingGate.checkHeaderRequest(context, completedEditableHeaderFields());
     if (invoiceGuard != null) {
       return invoiceGuard;
+    }
+    // ETP-6413: no value for a dimension the accounting schema has deactivated, as the UI hides it.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES, null);
+    if (dimensionInactive != null) {
+      return dimensionInactive;
     }
     NeoHandlerUtils.mirrorAccountingDateOnCreate(context, "invoiceDate", "accountingDate");
     // ETP-5840 (QA CP-12b): an update that changes the invoice date copies it into the accounting
