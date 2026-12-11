@@ -70,7 +70,8 @@ import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
  * field is picked in the app through the customization's own list, not through the selector. A
  * document header's currency is the case — chosen from its {@code currencyOptions} action (every
  * currency with a conversion range against the organization currency), while the generic
- * {@code Currency} selector keeps its EUR/USD/GBP allowlist for every other picker.
+ * {@code Currency} selector keeps its EUR/USD/GBP allowlist for every other picker. A financial
+ * account's currency is another (ETP-6665): its customization also offers EUR/USD/GBP.
  *
  * <p><b>Context.</b> The UI resolves a selector against the whole form. Here the form is the
  * <i>merged record</i>: the parent record (child tabs; found through {@code parentId} or the

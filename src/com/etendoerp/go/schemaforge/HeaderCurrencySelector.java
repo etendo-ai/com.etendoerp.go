@@ -22,10 +22,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
 
@@ -62,6 +66,10 @@ import com.etendoerp.go.schemaforge.util.NeoLanguage;
  * so a selector call needs no reference date. Scope: the {@code organization} the request carries
  * when the role can read it, else the session organization; the session client and System.
  * Search ({@code q}) matches the ISO code or the name (request language), case-insensitive.
+ *
+ * <p>An entity that offers the same list plus some ISO codes of its own passes them to
+ * {@link #handleIfCurrencySelector(NeoContext, Set)} (ETP-6665); the generic selector is not
+ * involved.
  */
 final class HeaderCurrencySelector {
 
@@ -84,6 +92,10 @@ final class HeaderCurrencySelector {
           + " FROM c_currency c LEFT JOIN c_currency_trl t ON t.c_currency_id = c.c_currency_id"
           + " AND t.ad_language = ? WHERE c.isactive = 'Y' AND c.c_currency_id = ANY(?)";
 
+  /** Ids of the active currencies whose ISO code is among the codes (array param). */
+  private static final String IDS_BY_ISO_SQL =
+      "SELECT c_currency_id FROM c_currency WHERE isactive = 'Y' AND iso_code = ANY(?)";
+
   private HeaderCurrencySelector() {
   }
 
@@ -96,6 +108,20 @@ final class HeaderCurrencySelector {
    * @return the selector response, or {@code null}
    */
   static NeoResponse handleIfCurrencySelector(NeoContext context) {
+    return handleIfCurrencySelector(context, Collections.emptySet());
+  }
+
+  /**
+   * Same as {@link #handleIfCurrencySelector(NeoContext)}, and the list also offers the active
+   * currencies whose ISO code is in {@code alwaysOfferedIso}, whether or not they have a
+   * conversion range. The organization currency stays first; when codes are added, the currencies
+   * after it are ordered by ISO code, without duplicates. An empty set gives the plain list.
+   *
+   * @param context          the request context
+   * @param alwaysOfferedIso ISO codes offered in addition to the {@code currencyOptions} list
+   * @return the selector response, or {@code null}
+   */
+  static NeoResponse handleIfCurrencySelector(NeoContext context, Set<String> alwaysOfferedIso) {
     if (context == null || context.getEndpointType() != NeoEndpointType.SELECTOR
         || !isCurrencyField(context.getFieldName())) {
       return null;
@@ -109,7 +135,7 @@ final class HeaderCurrencySelector {
       return null;
     }
     try {
-      List<JSONObject> matching = filter(options(orgCurrencyId, clientId, orgId),
+      List<JSONObject> matching = filter(options(orgCurrencyId, clientId, orgId, alwaysOfferedIso),
           param(context, PARAM_SEARCH));
       int limit = intParam(context, PARAM_LIMIT, DEFAULT_LIMIT, 1, MAX_LIMIT);
       int offset = intParam(context, PARAM_OFFSET, 0, 0, Integer.MAX_VALUE);
@@ -141,18 +167,15 @@ final class HeaderCurrencySelector {
   }
 
   /** The {@code currencyOptions} currencies, organization currency first, with their names. */
-  private static List<JSONObject> options(String orgCurrencyId, String clientId, String orgId)
-      throws SQLException, JSONException {
+  private static List<JSONObject> options(String orgCurrencyId, String clientId, String orgId,
+      Set<String> alwaysOfferedIso) throws SQLException, JSONException {
     Connection conn = OBDal.getInstance().getConnection();
-    List<String> ids = new ArrayList<>();
+    Set<String> ids = new LinkedHashSet<>();
     ids.add(orgCurrencyId);
-    for (String id : CurrencyOptionsHandler.selectableCurrencies(conn, orgCurrencyId, clientId,
-        orgId).keySet()) {
-      if (!id.equals(orgCurrencyId)) {
-        ids.add(id);
-      }
-    }
-    Map<String, String[]> named = isoAndNames(conn, ids);
+    ids.addAll(CurrencyOptionsHandler.selectableCurrencies(conn, orgCurrencyId, clientId, orgId)
+        .keySet());
+    boolean extended = ids.addAll(idsByIso(conn, alwaysOfferedIso));
+    Map<String, String[]> named = isoAndNames(conn, new ArrayList<>(ids));
     List<JSONObject> items = new ArrayList<>();
     for (String id : ids) {
       String[] isoAndName = named.get(id);
@@ -161,7 +184,28 @@ final class HeaderCurrencySelector {
             .put(KEY_ISO, isoAndName[0]).put(KEY_NAME, isoAndName[1]));
       }
     }
+    if (extended && items.size() > 1 && orgCurrencyId.equals(items.get(0).optString(KEY_ID))) {
+      items.subList(1, items.size())
+          .sort(Comparator.comparing(item -> item.optString(KEY_ISO)));
+    }
     return items;
+  }
+
+  /** The ids of the active currencies with one of these ISO codes; none for an empty set. */
+  static Set<String> idsByIso(Connection conn, Set<String> isoCodes) throws SQLException {
+    Set<String> ids = new LinkedHashSet<>();
+    if (isoCodes == null || isoCodes.isEmpty()) {
+      return ids;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(IDS_BY_ISO_SQL)) {
+      ps.setArray(1, conn.createArrayOf("varchar", isoCodes.toArray(new String[0])));
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getString(1));
+        }
+      }
+    }
+    return ids;
   }
 
   /** ISO code and name (request language) of the active currencies among {@code ids}. */

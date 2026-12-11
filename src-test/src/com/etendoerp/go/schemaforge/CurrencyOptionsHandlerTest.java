@@ -645,6 +645,66 @@ public class CurrencyOptionsHandlerTest {
     verify(scoped.ps, atLeastOnce()).setString(anyInt(), eq("doc-org"));
   }
 
+  /**
+   * Runs {@code offersCurrencyOrAlwaysOffered} for organization currency {@code orgCurrency}
+   * (null: cannot be resolved), with {@code ranged} the currency ids the range query lists and
+   * {@code ofAlwaysOffered} the ids the ISO-code query answers.
+   */
+  private static java.util.Optional<Boolean> offersAlwaysOffered(String orgCurrency,
+      String property, String candidate, String ranged, String ofAlwaysOffered) throws Exception {
+    HandleRun run = new HandleRun();
+    Connection conn = mock(Connection.class);
+    PreparedStatement rangePs = mock(PreparedStatement.class);
+    ResultSet rangeRs = mock(ResultSet.class);
+    when(rangePs.executeQuery()).thenReturn(rangeRs);
+    when(rangeRs.next()).thenReturn(ranged != null, false);
+    when(rangeRs.getString(1)).thenReturn(ranged);
+    when(rangeRs.getString(2)).thenReturn("ISO");
+    PreparedStatement isoPs = mock(PreparedStatement.class);
+    ResultSet isoRs = mock(ResultSet.class);
+    when(isoPs.executeQuery()).thenReturn(isoRs);
+    when(isoRs.next()).thenReturn(ofAlwaysOffered != null, false);
+    when(isoRs.getString(1)).thenReturn(ofAlwaysOffered);
+    when(conn.prepareStatement(anyString())).thenAnswer(
+        invocation -> ((String) invocation.getArgument(0)).contains("iso_code = ANY") ? isoPs
+            : rangePs);
+    when(run.dal.getConnection()).thenReturn(conn);
+    try (MockedStatic<OBContext> obCtx = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDal = Mockito.mockStatic(OBDal.class);
+        MockedStatic<OBCurrencyUtils> currencies = Mockito.mockStatic(OBCurrencyUtils.class)) {
+      obCtx.when(OBContext::getOBContext).thenReturn(run.obContext);
+      obDal.when(OBDal::getInstance).thenReturn(run.dal);
+      currencies.when(() -> OBCurrencyUtils.getOrgCurrency(anyString())).thenReturn(orgCurrency);
+      return CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(property, candidate, Map.of(),
+          java.util.Set.of("EUR", "USD", "GBP"));
+    }
+  }
+
+  /**
+   * ETP-6665: the account currency is accepted when {@code offersHeaderCurrency} accepts it or its
+   * ISO code is always offered; anything else is refused, so the write check is never wider than
+   * the selector. When the organization currency cannot be resolved only the ISO codes decide.
+   */
+  @Test
+  public void testOffersCurrencyOrAlwaysOffered() throws Exception {
+    assertEquals("organization currency", java.util.Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "ARS-ID", null, null));
+    assertEquals("ranged currency", java.util.Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "CHF-ID", "CHF-ID", null));
+    assertEquals("always offered, no range", java.util.Optional.of(Boolean.TRUE),
+        offersAlwaysOffered("ARS-ID", "currency", "GBP-ID", null, "GBP-ID"));
+    assertEquals("active, no range, not always offered", java.util.Optional.of(Boolean.FALSE),
+        offersAlwaysOffered("ARS-ID", "currency", "JPY-ID", null, "GBP-ID"));
+    assertEquals("other property", java.util.Optional.empty(),
+        offersAlwaysOffered("ARS-ID", "priceList", "PL-1", null, "GBP-ID"));
+    assertEquals("no organization currency: ISO codes decide (offered)",
+        java.util.Optional.of(Boolean.TRUE),
+        offersAlwaysOffered(null, "currency", "GBP-ID", null, "GBP-ID"));
+    assertEquals("no organization currency: ISO codes decide (refused)",
+        java.util.Optional.of(Boolean.FALSE),
+        offersAlwaysOffered(null, "currency", "JPY-ID", null, "GBP-ID"));
+  }
+
   // ---------------------------------------------------------------
   // afterHandle
   // ---------------------------------------------------------------

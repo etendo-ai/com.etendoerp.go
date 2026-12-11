@@ -24,6 +24,7 @@ import java.time.LocalDate;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import javax.inject.Named;
 import javax.servlet.http.HttpServletResponse;
@@ -305,6 +306,7 @@ public class CurrencyOptionsHandler implements NeoHandler {
    * {@link NeoHandler#offersReference} through this method, so the write validation of the header
    * currency accepts exactly what the app's currency picker lists, on every channel, while the
    * generic {@code Currency} selector keeps its EUR/USD/GBP allowlist for every other picker.
+   * An entity that also always offers some ISO codes uses {@link #offersCurrencyOrAlwaysOffered}.
    *
    * <p>Scope: {@code organization} / {@code client} of the record (stored or sent), else the
    * session's — the same fallback the action uses for a new record. Empty when the organization or
@@ -339,6 +341,38 @@ public class CurrencyOptionsHandler implements NeoHandler {
           clientId, orgId).containsKey(candidateId));
     } catch (java.sql.SQLException e) {
       throw new IllegalStateException("Could not list the selectable currencies", e);
+    }
+  }
+
+  /**
+   * {@link #offersHeaderCurrency} widened with a set of ISO codes the caller always offers: the
+   * {@code currency} is accepted when that method accepts it, or when it is an active currency
+   * whose ISO code is in {@code alwaysOfferedIso}. Anything else is refused ({@code false}); the
+   * write check is never wider than the selector that serves the same list
+   * ({@code HeaderCurrencySelector#handleIfCurrencySelector(NeoContext, Set)}). When the
+   * organization currency cannot be resolved only the ISO codes decide. Empty for any other
+   * property or a blank id.
+   *
+   * @param propertyName     the DAL property validated
+   * @param candidateId      the currency id the write sets
+   * @param mergedRecord     the merged record, keyed by DAL property name and by column name
+   * @param alwaysOfferedIso ISO codes accepted in addition to the {@code currencyOptions} list
+   * @return {@code true}/{@code false} for the currency, empty for any other property
+   */
+  static Optional<Boolean> offersCurrencyOrAlwaysOffered(String propertyName, String candidateId,
+      Map<String, String> mergedRecord, Set<String> alwaysOfferedIso) {
+    Optional<Boolean> header = offersHeaderCurrency(propertyName, candidateId, mergedRecord);
+    if (!FIELD_CURRENCY.equals(propertyName) || StringUtils.isBlank(candidateId)) {
+      return header;
+    }
+    if (header.isPresent() && header.get()) {
+      return header;
+    }
+    try {
+      return Optional.of(HeaderCurrencySelector
+          .idsByIso(OBDal.getInstance().getConnection(), alwaysOfferedIso).contains(candidateId));
+    } catch (java.sql.SQLException e) {
+      throw new IllegalStateException("Could not read the always-offered currencies", e);
     }
   }
 
