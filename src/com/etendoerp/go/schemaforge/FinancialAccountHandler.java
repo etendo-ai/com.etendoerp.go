@@ -103,6 +103,8 @@ public class FinancialAccountHandler implements NeoHandler {
   private static final String METHOD_PUT = "PUT";
   private static final String METHOD_PATCH = "PATCH";
   private static final String METHOD_DELETE = "DELETE";
+  private static final String MSG_DELETE_STILL_REFERENCED =
+      "Cannot delete this account. Other records still reference it.";
 
   private static final String FIELD_NAME = "name";
   static final String FIELD_CURRENCY = "currency";
@@ -990,6 +992,9 @@ public class FinancialAccountHandler implements NeoHandler {
    * <p>The blocker checks and the config sweep live in {@link FinancialAccountDeleteSupport}
    * (extracted purely to keep this class under the Sonar method-count threshold, java:S1448) —
    * this method is the only remaining caller in this class.
+   *
+   * <p>Safety net (ETP-6660): a FK violation the checks missed is answered 409
+   * {@code record_in_use}, never 500 — see {@link #refusalForReferencedAccount}.
    */
   NeoResponse deleteAccount(String id) {
     if (StringUtils.isBlank(id)) {
@@ -1004,10 +1009,33 @@ public class FinancialAccountHandler implements NeoHandler {
       return NeoResponse.error(HttpServletResponse.SC_CONFLICT,
           "Cannot delete this account. " + String.join(" ", blockers));
     }
-    FinancialAccountDeleteSupport.sweepOwnConfig(account);
-    OBDal.getInstance().remove(account);
-    OBDal.getInstance().flush();
+    try {
+      FinancialAccountDeleteSupport.sweepOwnConfig(account);
+      OBDal.getInstance().remove(account);
+      OBDal.getInstance().flush();
+    } catch (RuntimeException e) {
+      return refusalForReferencedAccount(id, e);
+    }
     return NeoResponse.noContent();
+  }
+
+  /**
+   * Safety net of {@link #deleteAccount} (ETP-6660): a FK violation raised by the sweep, the remove
+   * or the flush means something still references the account that no blocker check names, so it
+   * answers 409 instead of a 500. Any other failure is rethrown unchanged. The session is rolled
+   * back before anything else touches the DAL, and the log line uses only the exception and the id.
+   */
+  private NeoResponse refusalForReferencedAccount(String id, RuntimeException e) {
+    NeoErrorClassifier.Classification classification =
+        NeoErrorClassifier.classify(e, METHOD_DELETE);
+    if (!NeoErrorClassifier.CODE_RECORD_IN_USE.equals(classification.code())) {
+      throw e;
+    }
+    doRollbackAndClose();
+    log.warn("Delete of financial account {} refused: a foreign key still references it ({})", id,
+        e.getClass().getSimpleName());
+    return NeoErrorResponses.toResponse(HttpServletResponse.SC_CONFLICT,
+        NeoErrorClassifier.CODE_RECORD_IN_USE, MSG_DELETE_STILL_REFERENCED, null);
   }
 
   // ---------------------------------------------------------------------------
