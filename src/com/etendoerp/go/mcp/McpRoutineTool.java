@@ -62,6 +62,9 @@ final class McpRoutineTool {
   static final String PARAM_VERSION = "version";
   static final String PARAM_EXECUTION_ID = "executionId";
   static final String PARAM_FROM_EXECUTION = "fromExecution";
+  static final String PARAM_RETURN = "return";
+  static final String PARAM_CONFIRM = McpStepsPlan.KEY_CONFIRM;
+  static final String PARAM_PLAN = "plan";
 
   static final String MODE_EXEC = "exec";
   static final String MODE_RUN = "run";
@@ -88,17 +91,21 @@ final class McpRoutineTool {
   private final McpRoutineStore store;
   private final Supplier<Owner> owner;
   private final McpRoutineSteps.StepRunner runner;
+  private final McpStepsPlan.StepChecker checker;
 
   /**
-   * @param store  where routines and executions live
-   * @param owner  who the call runs as; read once, when first needed
-   * @param runner the router, one tool call per step
+   * @param store   where routines and executions live
+   * @param owner   who the call runs as; read once, when first needed
+   * @param runner  the router, one tool call per step
+   * @param checker the static check of a step (scope, spec access) before anything runs, or
+   *                {@code null} for none
    */
   McpRoutineTool(McpRoutineStore store, Supplier<Owner> owner,
-      McpRoutineSteps.StepRunner runner) {
+      McpRoutineSteps.StepRunner runner, McpStepsPlan.StepChecker checker) {
     this.store = store;
     this.owner = owner;
     this.runner = runner;
+    this.checker = checker;
   }
 
   // ── Definition ──────────────────────────────────────────────────────────
@@ -127,6 +134,18 @@ final class McpRoutineTool {
     stepProps.put(McpRoutineSteps.STEP_RETURN_RESULT, McpJsonSchema.booleanProp("Optional. true "
         + "returns this step's full result in the answer. When no step sets it, only the last "
         + "step's result is returned."));
+    Map<String, Object> forEach = new LinkedHashMap<>();
+    forEach.put(McpConstants.KEY_DESCRIPTION, "Optional. Run the step once per item: a literal "
+        + "array, or a string reference to one (e.g. '$ref:products.data' or '$param.ids'). "
+        + "Inside 'args' and 'when', '$item' is the item and '$item.<path>' a value of it. The "
+        + "step's result is {data:[each result], count}. At most "
+        + McpRoutineSteps.MAX_FOR_EACH_ITEMS + " items.");
+    // an array or a string reference to one, so no 'type' is declared
+    stepProps.put(McpRoutineSteps.STEP_FOR_EACH, forEach);
+    stepProps.put(McpRoutineSteps.STEP_WHEN, McpJsonSchema.objectProp("Optional. {<reference>: "
+        + "<condition>}, all must hold or the step is skipped. A condition is an exact value or "
+        + "{gt|gte|lt|lte: v}, {between:[a,b]}, {contains:'text'}, {in:[...]}, like an "
+        + "etendo_list filter. A path a result does not have reads as null."));
     Map<String, Object> steps = McpJsonSchema.objectArrayProp("exec, save, update: the steps, run "
         + "in this order, at most " + McpRoutineSteps.MAX_STEPS + ".", stepProps,
         List.of(McpRoutineSteps.STEP_ID, McpRoutineSteps.STEP_TOOL, McpRoutineSteps.STEP_ARGS));
@@ -146,6 +165,14 @@ final class McpRoutineTool {
     props.put(PARAM_FROM_EXECUTION, McpJsonSchema.stringProp("save: the executionId of a "
         + "successful exec whose steps become the routine, instead of sending 'steps'."));
     props.put(PARAM_EXECUTION_ID, McpJsonSchema.stringProp("execution: the executionId to read."));
+    props.put(PARAM_RETURN, McpJsonSchema.objectProp("exec, run: the answer's 'result', "
+        + "{<name>: <reference>} (e.g. {orderId:'$ref:so', lineIds:'$ref:lines.data[*].id'}), "
+        + "instead of 'results'."));
+    props.put(PARAM_CONFIRM, McpJsonSchema.stringProp("exec, run: the 'confirm' value of the "
+        + "plan answer for exactly this call (same steps or routine version, params and return). "
+        + "Needed every time the steps include etendo_action."));
+    props.put(PARAM_PLAN, McpJsonSchema.booleanProp("exec, run: true only returns the plan "
+        + "(steps, writes, tool calls, irreversible steps); nothing runs."));
 
     return new McpToolDefinition(McpConstants.TOOL_NEO_ROUTINE, description(),
         buildObjectSchema(props, List.of(PARAM_MODE)));
@@ -157,37 +184,43 @@ final class McpRoutineTool {
         + "an earlier step returned; and save such a flow as a routine of yours to run it again "
         + "with new values. Use it for a flow whose steps you already know — e.g. create a "
         + "customer, its address and an invoice for it, then complete the invoice — instead of "
-        + "one call per step. Each step is {id, tool, args}: 'tool' is one of "
+        + "one call per step. Each step is {id, tool, args, forEach?, when?}: 'tool' is one of "
         + McpRoutineSteps.STEP_TOOLS + " and 'args' are that tool's own arguments; every step "
         + "runs exactly as that tool would run alone, with the same permissions, checks and "
         + "errors. A string value '$ref:<id>' anywhere in 'args' is replaced with the record id "
         + "an earlier step created or read (its data.id); '$ref:<id>.<path>' with any value of "
-        + "that step's result, e.g. '$ref:agua.data[0].id' for the first row of an etendo_list; "
-        + "'$param.<name>' with a parameter of a saved routine. The whole string must be the "
-        + "reference. NOT atomic: each step commits when it succeeds; the first failing step is "
-        + "rolled back and stops the routine. exec and run return {ok:true, executionId, "
-        + "steps:[{id, tool, ok:true, recordId}], results:{<id>: <that step's result>}} — "
-        + "results carries the steps marked returnResult:true, or only the last one — or, on "
-        + "failure, an error whose failedAt names the step, stepError is that step's own error, "
-        + "completed lists the steps that are done and stay done (with their recordId) and "
-        + "pending the ones that did not run; mode execution with the executionId returns every "
-        + "step's full result later. Routines are yours only: list shows them (call it at the "
-        + "start of a task: a routine may already do it), describe shows one with its steps, "
+        + "that step's result, e.g. '$ref:agua.data[0].id' for the first row of an etendo_list "
+        + "or '$ref:lines.data[*].id' for every element; '$param.<name>' with a parameter of a "
+        + "saved routine. The whole string must be the reference. 'forEach' runs the step once "
+        + "per item of a list ('$item' is the current item) and 'when' skips the step unless its "
+        + "condition holds. NOT atomic: each step commits when it succeeds; the first failing "
+        + "step is rolled back and stops the routine. When a step is etendo_action (it may "
+        + "complete, post or void a document and cannot be undone), exec and run first answer "
+        + "with a plan and a 'confirm' value and run nothing; send the SAME call again with that "
+        + "confirm to run it — every time. plan:true returns the plan of any flow. exec and run "
+        + "return {ok:true, executionId, steps:[{id, tool, ok:true, recordId}], results:{<id>: "
+        + "<that step's result>}} — results carries the steps marked returnResult:true, or only "
+        + "the last one; with 'return' the answer carries 'result', your projection, instead — "
+        + "or, on failure, an error whose failedAt names the step, stepError is that step's own "
+        + "error, completed lists the steps that are done and stay done (with their recordId) "
+        + "and pending the ones that did not run; mode execution with the executionId returns "
+        + "every step's full result later. Routines are yours only: list shows them (call it at "
+        + "the start of a task: a routine may already do it), describe shows one with its steps, "
         + "save stores one (or, with fromExecution, the steps of a successful exec, turning the "
         + "values named in each parameter's 'from' into parameters), update stores a new version "
-        + "and delete removes it. At most " + McpRoutineSteps.MAX_STEPS + " steps; for many "
-        + "records of one kind use etendo_batch. Before writing your first routine call "
-        + "{mode:'help'}: the full format, how to turn a finished exec into a routine, and four "
-        + "complete examples. Example — save a routine that creates a customer with its address, "
-        + "then run it: {mode:'save', name:'customer-with-address', description:'Creates a "
-        + "customer with its address', params:{name:{type:'string', required:true, "
-        + "description:'Customer name'}, city:{type:'string', required:true, "
-        + "description:'City'}}, steps:[{id:'bp', tool:'etendo_create', args:{spec:'contacts', "
-        + "entity:'businessPartner', fields:{name:'$param.name'}}}, {id:'address', "
-        + "tool:'etendo_create', args:{spec:'contacts', entity:'locationAddress', "
-        + "parentId:'$ref:bp', fields:{country:'106', addressLine1:'Calle Mayor 1', "
-        + "cityName:'$param.city'}}}]} then {mode:'run', name:'customer-with-address', "
-        + "params:{name:'Acme', city:'Madrid'}}.";
+        + "and delete removes it. At most " + McpRoutineSteps.MAX_STEPS + " steps and "
+        + McpRoutineSteps.MAX_CALLS + " tool calls per call; for many records of one kind use "
+        + "etendo_batch. Before writing your first routine call {mode:'help'}: the full format, "
+        + "how to turn a finished exec into a routine, and complete examples. Example — save a "
+        + "routine that creates a customer with its address, then run it: {mode:'save', "
+        + "name:'customer-with-address', description:'Creates a customer with its address', "
+        + "params:{name:{type:'string', required:true, description:'Customer name'}, "
+        + "city:{type:'string', required:true, description:'City'}}, steps:[{id:'bp', "
+        + "tool:'etendo_create', args:{spec:'contacts', entity:'businessPartner', "
+        + "fields:{name:'$param.name'}}}, {id:'address', tool:'etendo_create', "
+        + "args:{spec:'contacts', entity:'locationAddress', parentId:'$ref:bp', "
+        + "fields:{country:'106', addressLine1:'Calle Mayor 1', cityName:'$param.city'}}}]} then "
+        + "{mode:'run', name:'customer-with-address', params:{name:'Acme', city:'Madrid'}}.";
   }
 
   // ── Dispatch ────────────────────────────────────────────────────────────
@@ -198,17 +231,19 @@ final class McpRoutineTool {
    * so an agent that learned the name elsewhere gets a stable answer instead of a silent success
    * on a path the flag withholds.
    *
-   * @param args   the tool arguments
-   * @param runner the router, one tool call per step
+   * @param args    the tool arguments
+   * @param runner  the router, one tool call per step
+   * @param checker the static check of a step (scope, spec access) before anything runs
    * @return the MCP content of the mode's answer, or its refusal
    * @throws JSONException if the refusal body cannot be built
    */
-  static JSONObject route(JSONObject args, McpRoutineSteps.StepRunner runner)
-      throws JSONException {
+  static JSONObject route(JSONObject args, McpRoutineSteps.StepRunner runner,
+      McpStepsPlan.StepChecker checker) throws JSONException {
     if (!McpRoutinesFlag.isEnabled()) {
       return McpToolRouter.wrapAsErrorContent(McpRouterErrorBodies.routinesDisabled());
     }
-    return new McpRoutineTool(new McpRoutineJdbcStore(), Owner::current, runner).handle(args);
+    return new McpRoutineTool(new McpRoutineJdbcStore(), Owner::current, runner, checker)
+        .handle(args);
   }
 
   /**
@@ -270,30 +305,130 @@ final class McpRoutineTool {
   // ── exec / run ──────────────────────────────────────────────────────────
 
   private JSONObject exec(JSONObject args) throws Refusal, StepsFailed {
-    onlyArguments(args, PARAM_STEPS);
+    onlyArguments(args, PARAM_STEPS, PARAM_RETURN, PARAM_CONFIRM, PARAM_PLAN);
     Object rawSteps = args.opt(PARAM_STEPS);
-    List<Step> steps = nothingRun(() -> McpRoutineSteps.parse(rawSteps, Set.of(),
-        new HashSet<>()));
-    return execute(steps, Map.of(), MODE_EXEC, null, null, rawSteps);
+    Set<String> used = new HashSet<>();
+    List<Step> steps = nothingRun(() -> McpRoutineSteps.parse(rawSteps, Set.of(), used));
+    JSONObject returnSpec = nothingRun(() -> returnSpec(args, steps, Set.of(), used));
+    JSONObject plan = planOrConfirm(args, steps, Map.of(), rawSteps, null, null);
+    if (plan != null) {
+      return plan;
+    }
+    return execute(steps, Map.of(), MODE_EXEC, null, null, rawSteps, returnSpec);
   }
 
   private JSONObject run(JSONObject args) throws Refusal, StepsFailed {
-    onlyArguments(args, PARAM_NAME, PARAM_PARAMS, PARAM_VERSION);
+    onlyArguments(args, PARAM_NAME, PARAM_PARAMS, PARAM_VERSION, PARAM_RETURN, PARAM_CONFIRM,
+        PARAM_PLAN);
     Routine routine = existing(args);
     Version version = version(routine, args);
     JSONObject declarations = parse(version.params);
     JSONArray storedSteps = parseArray(version.steps);
     Map<String, Object> values = nothingRun(() -> McpRoutineParams.values(declarations,
         args.opt(PARAM_PARAMS)));
-    List<Step> steps = nothingRun(() -> McpRoutineSteps.parse(storedSteps,
-        McpRoutineParams.names(declarations), new HashSet<>()));
-    return execute(steps, values, MODE_RUN, routine.name, version.number, storedSteps);
+    Set<String> declared = McpRoutineParams.names(declarations);
+    Set<String> used = new HashSet<>();
+    List<Step> steps = nothingRun(() -> McpRoutineSteps.parse(storedSteps, declared, used));
+    JSONObject returnSpec = nothingRun(() -> returnSpec(args, steps, declared, used));
+    JSONObject plan = planOrConfirm(args, steps, values, storedSteps, args.opt(PARAM_PARAMS),
+        version);
+    if (plan != null) {
+      return plan;
+    }
+    return execute(steps, values, MODE_RUN, routine.name, version.number, storedSteps,
+        returnSpec);
+  }
+
+  /** The {@code return} projection of the call, checked against the steps; {@code null} without one. */
+  private static JSONObject returnSpec(JSONObject args, List<Step> steps, Set<String> declared,
+      Set<String> used) throws Refusal {
+    if (!args.has(PARAM_RETURN)) {
+      return null;
+    }
+    McpRoutineSteps.checkReturn(args.opt(PARAM_RETURN), steps, declared, used,
+        McpRoutineSteps.ROUTINE);
+    return args.optJSONObject(PARAM_RETURN);
+  }
+
+  /**
+   * The checks before anything runs, and the plan: refuses a step the caller may not run or a
+   * flow the caps would stop half way; answers the plan when {@code plan:true} is sent or when a
+   * step cannot be undone and no matching {@code confirm} is. Every exec and every run of such
+   * steps is confirmed: a saved routine is not confirmed once and for all.
+   *
+   * @param hashSteps  the steps the confirm token covers (as sent, or as stored for the version)
+   * @param hashParams the parameter values the token covers, as sent
+   * @param version    the routine version for a run, {@code null} for an exec
+   * @return the plan to answer, or {@code null} to run the steps
+   */
+  private JSONObject planOrConfirm(JSONObject args, List<Step> steps, Map<String, Object> values,
+      Object hashSteps, Object hashParams, Version version) throws Refusal {
+    boolean planOnly = planFlag(args);
+    boolean confirmSent = args.has(PARAM_CONFIRM);
+    if (planOnly && confirmSent) {
+      throw McpRoutineSteps.refusal(PARAM_CONFIRM, "plan:true only shows the plan and 'confirm' "
+          + "runs it: send one of them." + NOTHING_RUN);
+    }
+    McpStepsPlan.checkSteps(steps, checker, McpRoutineSteps.ROUTINE);
+    McpStepsPlan.checkBudget(steps, values, McpRoutineSteps.ROUTINE);
+    List<String> irreversible = McpStepsPlan.irreversibleSteps(steps);
+    if (confirmSent && irreversible.isEmpty()) {
+      throw McpRoutineSteps.refusal(PARAM_CONFIRM, "None of these steps needs a confirmation: "
+          + "send the call without 'confirm'." + NOTHING_RUN);
+    }
+    String hash = McpStepsPlan.planHash(hashSteps, hashParams, args.opt(PARAM_RETURN));
+    if (planOnly || (!irreversible.isEmpty() && !confirmSent)) {
+      return plan(args, steps, irreversible, values, hash, version);
+    }
+    if (!irreversible.isEmpty() && !hash.equals(args.optString(PARAM_CONFIRM, null))) {
+      throw McpRoutineSteps.refusal(PARAM_CONFIRM, "'confirm' does not match this call: it "
+          + "covers exactly the steps" + (version == null ? "" : " of the routine version")
+          + ", params and return of the plan that returned it, and any change needs a new plan. "
+          + "Send the call without 'confirm' to get it." + NOTHING_RUN);
+    }
+    return null;
+  }
+
+  private static boolean planFlag(JSONObject args) throws Refusal {
+    Object raw = args.opt(PARAM_PLAN);
+    if (raw != null && !(raw instanceof Boolean)) {
+      throw McpRoutineSteps.refusal(PARAM_PLAN, "'plan' must be true or false." + NOTHING_RUN);
+    }
+    return Boolean.TRUE.equals(raw);
+  }
+
+  private static JSONObject plan(JSONObject args, List<Step> steps, List<String> irreversible,
+      Map<String, Object> values, String hash, Version version) {
+    JSONObject body = McpStepsPlan.plan(steps, irreversible, values);
+    try {
+      body.put(PARAM_MODE, args.optString(PARAM_MODE));
+      if (version != null) {
+        body.put(PARAM_NAME, args.optString(PARAM_NAME));
+        body.put(PARAM_VERSION, version.number);
+      }
+      if (irreversible.isEmpty()) {
+        body.put(McpConstants.KEY_HINT, "Nothing was run. Send the same call without 'plan' to "
+            + "run it.");
+      } else {
+        body.put(PARAM_CONFIRM, hash);
+        body.put(McpConstants.KEY_HINT, "Nothing was run: the steps " + irreversible + " cannot "
+            + "be undone (an action may complete, post or void a document). Review the plan, "
+            + "then send the SAME call with confirm:'" + hash + "' to run it. Every exec and "
+            + "run of steps like these is confirmed this way; any change to the steps, params or "
+            + "return needs a new plan.");
+      }
+      return body;
+    } catch (JSONException e) {
+      throw new McpToolException(ERROR_BUILDING_ANSWER, e);
+    }
   }
 
   /** Runs the steps, records the execution and answers with its id. */
   private JSONObject execute(List<Step> steps, Map<String, Object> values, String mode,
-      String routineName, Integer versionNo, Object sentSteps) throws StepsFailed {
-    McpRoutineSteps.Outcome outcome = McpRoutineSteps.run(steps, values, runner);
+      String routineName, Integer versionNo, Object sentSteps, JSONObject returnSpec)
+      throws StepsFailed {
+    McpRoutineSteps.Outcome outcome = McpRoutineSteps.run(steps, values, runner,
+        McpRoutineSteps.ROUTINE, null, returnSpec);
     String status = outcome.ok ? STATUS_OK : STATUS_FAILED;
     String executionId = recordExecution(Execution.toRecord(mode, status, routineName, versionNo,
         String.valueOf(sentSteps), outcome.stepRecords.toString()));

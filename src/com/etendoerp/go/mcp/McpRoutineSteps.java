@@ -45,10 +45,11 @@ import org.codehaus.jettison.json.JSONObject;
  * routine cannot be promised. Each step commits when it succeeds; the first failure rolls back only
  * that step and stops the routine, and the answer lists what was done and what was not.</p>
  *
- * <p>ETP-6567: the same engine runs the {@code steps} form of {@code etendo_batch}, selected by a
- * {@link Profile}. {@link #ROUTINE} is exactly the ETP-6236 behaviour; {@link #BATCH} adds every
- * verb as a step, {@code forEach} with {@code $item}, {@code when}, {@code [*]} in paths, a call
- * cap and the {@code return} projection.</p>
+ * <p>The same engine runs {@code etendo_routine} and the {@code steps} form of
+ * {@code etendo_batch}, selected by a {@link Profile}. Both have {@code forEach} with
+ * {@code $item}, {@code when}, {@code [*]} in paths, the call cap and the {@code return}
+ * projection (ETP-6567 for the batch, ETP-6621 for routines); they differ only in the tools a step
+ * may call and in who owns the refusals.</p>
  */
 final class McpRoutineSteps {
 
@@ -64,8 +65,6 @@ final class McpRoutineSteps {
   static final String STEP_FOR_EACH = "forEach";
   static final String STEP_WHEN = "when";
   private static final Set<String> STEP_KEYS = Set.of(STEP_ID, STEP_TOOL, STEP_ARGS,
-      STEP_RETURN_RESULT);
-  private static final Set<String> BATCH_STEP_KEYS = Set.of(STEP_ID, STEP_TOOL, STEP_ARGS,
       STEP_RETURN_RESULT, STEP_FOR_EACH, STEP_WHEN);
 
   /** A string value of this form is replaced with something an earlier step returned. */
@@ -79,13 +78,14 @@ final class McpRoutineSteps {
 
   /** Items a single {@code forEach} may iterate. */
   static final int MAX_FOR_EACH_ITEMS = 100;
-  /** Tool calls one {@code etendo_batch} steps call may make in total, counting each iteration. */
+  /** Tool calls one call may make in total, counting each iteration of a {@code forEach}. */
   static final int MAX_CALLS = 100;
 
   /**
-   * The tools a step may call. Reads, plus the writes that add, change or complete a record.
-   * Deleting, emailing and anything that reaches outside the ERP stay separate calls the agent
-   * decides on one by one; a routine is also not a step of another routine.
+   * The tools a step of a routine may call: reads, the writes that add, change or complete a
+   * record, a document's PDF and a report. Deleting and emailing stay separate calls the agent
+   * decides on one by one; a routine is also not a step of another routine. A report is
+   * {@code etendo_report} or a legacy {@code generate_<spec>} name, still accepted.
    */
   static final List<String> STEP_TOOLS = List.of(
       McpConstants.TOOL_NEO_LIST,
@@ -94,7 +94,9 @@ final class McpRoutineSteps {
       McpConstants.TOOL_NEO_DEFAULTS,
       McpConstants.TOOL_NEO_CREATE,
       McpConstants.TOOL_NEO_UPDATE,
-      McpConstants.TOOL_NEO_ACTION);
+      McpConstants.TOOL_NEO_ACTION,
+      McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
+      McpConstants.TOOL_NEO_REPORT);
 
   /**
    * The tools a step of {@code etendo_batch} may call: every verb (ETP-6567). A report is
@@ -115,36 +117,24 @@ final class McpRoutineSteps {
       McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
       McpConstants.TOOL_NEO_REPORT);
 
-  /**
-   * What a use of the engine allows: which tools and keys a step may have, who owns the refusals,
-   * and whether the ETP-6567 features are on. Everything not listed here is the same for both.
-   */
+  /** What a use of the engine allows: which tools a step may call and who owns the refusals. */
   static final class Profile {
     final String owner;
     final Predicate<String> tools;
-    final Set<String> keys;
-    final boolean advanced;
-    final int maxCalls;
 
-    Profile(String owner, Predicate<String> tools, Set<String> keys, boolean advanced,
-        int maxCalls) {
+    Profile(String owner, Predicate<String> tools) {
       this.owner = owner;
       this.tools = tools;
-      this.keys = keys;
-      this.advanced = advanced;
-      this.maxCalls = maxCalls;
     }
   }
 
-  /** {@code etendo_routine}: unchanged since ETP-6236 (no forEach, when, delete or email). */
-  // follow-up: forEach, when, return and dry-run in saved routines
+  /** {@code etendo_routine}: every key of a step, no delete and no email (ETP-6621). */
   static final Profile ROUTINE = new Profile(McpConstants.TOOL_NEO_ROUTINE,
-      STEP_TOOLS::contains, STEP_KEYS, false, 0);
+      tool -> STEP_TOOLS.contains(tool) || tool.startsWith(McpConstants.GENERATE_PREFIX));
 
   /** The {@code steps} form of {@code etendo_batch} (ETP-6567). */
   static final Profile BATCH = new Profile(McpConstants.TOOL_NEO_BATCH,
-      tool -> BATCH_STEP_TOOLS.contains(tool) || tool.startsWith(McpConstants.GENERATE_PREFIX),
-      BATCH_STEP_KEYS, true, MAX_CALLS);
+      tool -> BATCH_STEP_TOOLS.contains(tool) || tool.startsWith(McpConstants.GENERATE_PREFIX));
 
   static final String PIPELINE_ID = "pipelineId";
   static final String KEY_OK = "ok";
@@ -344,9 +334,9 @@ final class McpRoutineSteps {
     Iterator<?> keys = json.keys();
     while (keys.hasNext()) {
       String key = String.valueOf(keys.next());
-      if (!profile.keys.contains(key)) {
+      if (!STEP_KEYS.contains(key)) {
         throw refusal(profile, FIELD_STEPS, where + " has an unknown key '" + key + "'. A step "
-            + "takes only " + profile.keys + "; the tool's arguments go inside 'args'.");
+            + "takes only " + STEP_KEYS + "; the tool's arguments go inside 'args'.");
       }
     }
     String id = json.optString(STEP_ID, null);
@@ -379,12 +369,13 @@ final class McpRoutineSteps {
   /** The refusal text of a step whose tool the profile cannot run. */
   private static String toolRefusal(Profile profile, String id, String tool) {
     String who = "etendo_batch";
-    String allowed = BATCH_STEP_TOOLS + " or a legacy report tool ("
-        + McpConstants.GENERATE_PREFIX + "<spec>)";
+    List<String> tools = BATCH_STEP_TOOLS;
     if (profile == ROUTINE) {
       who = "a routine";
-      allowed = STEP_TOOLS.toString();
+      tools = STEP_TOOLS;
     }
+    String allowed = tools + " or a legacy report tool (" + McpConstants.GENERATE_PREFIX
+        + "<spec>)";
     return STEP + id + "' calls '" + tool + "', which " + who + " cannot run. A step may call "
         + allowed + ".";
   }
@@ -502,7 +493,7 @@ final class McpRoutineSteps {
       throw refusal(profile, FIELD_STEPS, STEP + step.id + "' refers to '" + targetOf(text)
           + "' in '" + text + "', which is not an earlier step. A reference can only use a step "
           + "that runs before it" + (earlier.isEmpty() ? "" : ": " + earlier) + ".");
-    } else if (profile.advanced && isItemRef(text) && step.forEach == null) {
+    } else if (isItemRef(text) && step.forEach == null) {
       throw refusal(profile, FIELD_STEPS, STEP + step.id + USES + text + "', but the step has no "
           + "'forEach': '$item' only exists inside one.");
     }
@@ -633,10 +624,10 @@ final class McpRoutineSteps {
           + items.length() + " items and the maximum is " + MAX_FOR_EACH_ITEMS + ". Nothing of "
           + "this step ran; use etendo_batch 'operations' for volumes.");
     }
-    if (state.profile.maxCalls > 0 && state.calls + items.length() > state.profile.maxCalls) {
+    if (state.calls + items.length() > MAX_CALLS) {
       throw refusal(state.profile, FIELD_STEPS, STEP + step.id + "': 'forEach' has "
           + items.length() + " items, which would make " + (state.calls + items.length())
-          + " tool calls in total and the maximum is " + state.profile.maxCalls + ". Nothing of "
+          + " tool calls in total and the maximum is " + MAX_CALLS + ". Nothing of "
           + "this step ran.");
     }
     JSONArray results = new JSONArray();
@@ -700,9 +691,9 @@ final class McpRoutineSteps {
    */
   private static Done call(Step step, Ctx ctx) throws Refusal {
     Run state = ctx.run;
-    if (state.profile.maxCalls > 0 && state.calls >= state.profile.maxCalls) {
+    if (state.calls >= MAX_CALLS) {
       throw refusal(state.profile, FIELD_STEPS, STEP + step.id + "' would make tool call "
-          + (state.calls + 1) + " and the maximum is " + state.profile.maxCalls + " per call. "
+          + (state.calls + 1) + " and the maximum is " + MAX_CALLS + " per call. "
           + "Steps before it are done.");
     }
     JSONObject resolved;
