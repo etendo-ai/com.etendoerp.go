@@ -38,7 +38,6 @@ import org.hibernate.Session;
 import org.hibernate.criterion.MatchMode;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.dal.core.OBContext;
-import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
@@ -237,6 +236,16 @@ public class BatchService {
   static final String OPERATION_PREFIX = "Operation '";
   /** Ends the generic message of a refused operation; InvoiceInboxConfirmWork matches on it. */
   static final String REJECTED_SUFFIX = "' rejected by server";
+
+  /** A batch slower than this logs one timing breakdown (ETP-6698); same as the request filter. */
+  static final long SLOW_BATCH_THRESHOLD_MILLIS = 10_000L;
+
+  private long slowBatchThresholdMillis = SLOW_BATCH_THRESHOLD_MILLIS;
+
+  /** Test hook: the duration above which a batch logs its timing breakdown. */
+  void setSlowBatchThresholdMillis(long millis) {
+    this.slowBatchThresholdMillis = millis;
+  }
 
   private final NeoServlet servlet;
   private final NeoCrudHandler crudHandler;
@@ -479,6 +488,8 @@ public class BatchService {
     }
     log.info("[BATCH] received {} operation(s)", operations.length());
 
+    long startNanos = System.nanoTime();
+    boolean committed = false;
     Map<String, String> resolvedIds = new HashMap<>();
     JSONArray opResults = new JSONArray();
     boolean commitAttempted = false;
@@ -512,18 +523,15 @@ public class BatchService {
       // its rows. On failure that session is still open, so it is rolled back below.
       boolean keepSession = NeoBatchScope.inJob();
       commitAttempted = !keepSession;
-      if (keepSession) {
-        SessionHandler.getInstance().commitAndStart();
-      } else {
-        OBDal.getInstance().commitAndClose();
-      }
+      tracker.timing.commit(keepSession);
+      committed = true;
       // ETP-6540: durable; inside an async job this row may now hand what it learned to the next ones.
       NeoBatchScope.markCommitted();
       log.info("[BATCH] committed {} operation(s)", opResults.length());
       // ETP-5791: side effects deferred until the batch is durable (see
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope
       // closed in the finally drops whatever was queued.
-      NeoBatchScope.runAfterCommitActions();
+      tracker.timing.runAfterCommitActions();
       // ETP-6557: one business write event per operation, now that they are durable.
       BatchWriteUsage.recordBatchWrites(operations, opResults, null);
       JSONObject ok = new JSONObject();
@@ -547,6 +555,9 @@ public class BatchService {
       BatchWriteUsage.recordBatchWrites(operations, opResults, failed);
       return failed;
     } finally {
+      // Observability only and never throws; runs before the scope closes, once per call.
+      tracker.timing.logIfSlow(operations.length(), committed, startNanos,
+          slowBatchThresholdMillis);
       // Nested so the transaction claim is released whatever closing the scope does: a claim left
       // on the pooled thread would stop the next, unrelated request from ever committing.
       try {
@@ -569,6 +580,9 @@ public class BatchService {
    * with half a unit. The claim of the transaction is always released, whatever happens: the
    * request thread is pooled. The batch scope (memo, after-commit actions) belongs to the caller,
    * who opens it before and closes it after the commit.</p>
+   *
+   * <p>No slow-batch timing line is logged here: the commit belongs to the caller.
+   * follow-up: Slow-batch timing for caller-owned transaction units</p>
    *
    * @param operations the ordered list of operation objects (must be non-null)
    * @return the success or failure envelope
@@ -657,13 +671,18 @@ public class BatchService {
     // See executeBatch(JSONArray, OperationPreprocessor).
     OperationContext opContext = new OperationContext(i, opId, specName, entityName, opBody,
         parentId);
+    long preStart = System.nanoTime();
     JSONObject preprocessFailure = runPreprocessor(preprocessor, opContext, tracker);
+    long preNanos = System.nanoTime() - preStart;
     if (preprocessFailure != null) {
+      tracker.timing.noteOp(i, specName, entityName, preNanos, 0);
       return preprocessFailure;
     }
 
+    long writeStart = System.nanoTime();
     NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId,
         opContext.hookAttributes());
+    tracker.timing.noteOp(i, specName, entityName, preNanos, System.nanoTime() - writeStart);
     String recordId = isSuccess(rowResp) ? extractRecordId(rowResp.getBody()) : null;
     if (StringUtils.isNotBlank(recordId)) {
       resolvedIds.put(opId, recordId);
@@ -806,6 +825,9 @@ public class BatchService {
   private static final class TransactionTracker {
     private Session session = OBDal.getInstance().getSession();
     private JSONArray durable = new JSONArray();
+
+    // ETP-6698: timing of the batch; counters and cleaned names only.
+    private final BatchTiming timing = new BatchTiming();
 
     /**
      * Compares the current session against the last one seen and, if it changed, promotes every
@@ -994,7 +1016,10 @@ public class BatchService {
           OPS_PREFIX + i + "] DELETE takes no 'body' or 'parentRef'", null, tracker.durable());
     }
 
+    long writeStart = System.nanoTime();
     NeoResponse rowResp = deleteRecord(spec, entityName, recordId);
+    tracker.timing.noteOp(i, op.optString(FIELD_SPEC, null), entityName, 0,
+        System.nanoTime() - writeStart);
     tracker.noteOpFinished(opResults);
     if (!isSuccess(rowResp)) {
       log.warn("[BATCH] delete op '{}' (index {}) failed with status {}", opId, i,

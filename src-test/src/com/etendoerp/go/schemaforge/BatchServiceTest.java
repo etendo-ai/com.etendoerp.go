@@ -45,6 +45,12 @@ import java.util.List;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -512,6 +518,142 @@ public class BatchServiceTest {
       support.verify(() -> NeoServletSupport.findSpec(SCOPE_SPEC), times(2));
       verify(criteria, times(2)).list();
     }
+  }
+
+  // ---- slow-batch breakdown line --------------------------------------------------------------
+
+  /** Runs {@code body} while collecting the WARN lines {@link BatchService} logs. */
+  private static List<String> captureBatchWarnings(ThrowingRunnable body) throws Exception {
+    List<String> warnings = new ArrayList<>();
+    Logger batchLogger = (Logger) LogManager.getLogger(BatchService.class);
+    AbstractAppender capture = new AbstractAppender("capture-batch-slow", null, null, true,
+        Property.EMPTY_ARRAY) {
+      @Override
+      public void append(LogEvent event) {
+        if (event.getLevel() == Level.WARN) {
+          warnings.add(event.getMessage().getFormattedMessage());
+        }
+      }
+    };
+    capture.start();
+    batchLogger.addAppender(capture);
+    try {
+      body.run();
+    } finally {
+      batchLogger.removeAppender(capture);
+      capture.stop();
+    }
+    return warnings;
+  }
+
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static List<String> slowBatchLines(List<String> warnings) {
+    List<String> slow = new ArrayList<>();
+    for (String line : warnings) {
+      if (line.startsWith("[BATCH] slow batch")) {
+        slow.add(line);
+      }
+    }
+    return slow;
+  }
+
+  @Test
+  public void executeBatchLogsOneSlowBatchBreakdownAboveTheThreshold() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<NeoContext> seen = new ArrayList<>();
+    List<String> warnings;
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      answerCreated(support, seen);
+      BatchService service = BatchService.forBatchOnly();
+      service.setSlowBatchThresholdMillis(0);
+
+      warnings = captureBatchWarnings(() -> {
+        JSONObject result = service.executeBatch(productOps(2), op -> {
+          if (op.index() == 1) {
+            try {
+              Thread.sleep(15);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          return null;
+        });
+        assertTrue(result.getBoolean("committed"));
+      });
+    }
+
+    List<String> slow = slowBatchLines(warnings);
+    assertEquals(1, slow.size());
+    String line = slow.get(0);
+    assertTrue(line, line.contains("committed=true"));
+    assertTrue(line, line.contains("2 of 2 op(s)"));
+    assertTrue(line, line.contains("preprocess"));
+    assertTrue(line, line.contains("write"));
+    assertTrue(line, line.contains("commit"));
+    assertTrue(line, line.contains("slowest op index 1 spec=" + SCOPE_SPEC + " entity=product"));
+    assertFalse(line, line.contains("op0"));
+    assertFalse(line, line.contains("op1"));
+    assertFalse(line, line.contains("rec-"));
+    assertFalse(line, line.contains("P0"));
+  }
+
+  @Test
+  public void executeBatchLogsNoSlowBatchLineUnderTheThreshold() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<String> warnings;
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      answerCreated(support, new ArrayList<>());
+      BatchService service = BatchService.forBatchOnly();
+      service.setSlowBatchThresholdMillis(60_000L);
+
+      warnings = captureBatchWarnings(
+          () -> assertTrue(service.executeBatch(productOps(2), null).getBoolean("committed")));
+    }
+
+    assertEquals(0, slowBatchLines(warnings).size());
+  }
+
+  @Test
+  public void executeBatchLogsTheSlowBatchLineWhenAnOperationFails() throws Exception {
+    OBDal obDal = mock(OBDal.class);
+    List<String> warnings;
+    JSONObject[] failure = new JSONObject[1];
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+         MockedStatic<NeoServletSupport> support = mockStatic(NeoServletSupport.class);
+         MockedStatic<NeoAccessHelper> access = mockStatic(NeoAccessHelper.class);
+         MockedStatic<NeoAccountingAccessPolicy> acct =
+             mockStatic(NeoAccountingAccessPolicy.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubWritableEntity(obDal, support, access, acct);
+      answerCreated(support, new ArrayList<>());
+      BatchService service = BatchService.forBatchOnly();
+      service.setSlowBatchThresholdMillis(-1);
+
+      warnings = captureBatchWarnings(() -> failure[0] = service.executeBatch(productOps(2),
+          op -> op.index() == 1
+              ? new JSONObject().put("committed", false).put("failedAt", 1) : null));
+    }
+
+    assertFalse(failure[0].getBoolean("committed"));
+    List<String> slow = slowBatchLines(warnings);
+    assertEquals(1, slow.size());
+    assertTrue(slow.get(0), slow.get(0).contains("committed=false"));
+    assertFalse(slow.get(0), slow.get(0).contains("op1"));
   }
 
   /** A failure inside the loop still closes the scope: the next request starts clean. */
