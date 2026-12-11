@@ -76,7 +76,7 @@ public class CustomFieldsCompletionGuardTest {
   private final CustomFieldsCompletionGuard guard = new CustomFieldsCompletionGuard();
   private final Tab tab = mock(Tab.class);
   private final SFSpec spec = mock(SFSpec.class);
-  private final BaseOBObject record = mock(BaseOBObject.class);
+  private final BaseOBObject targetRecord = mock(BaseOBObject.class);
   private final OBDal dal = mock(OBDal.class);
   private Query<ETGOAttrDef> definitionsQuery;
   private Query<ETGOAttrRecordValue> valuesQuery;
@@ -108,7 +108,7 @@ public class CustomFieldsCompletionGuardTest {
     resolver = mockStatic(AttributeTargetResolver.class);
     resolver.when(AttributeTargetResolver::readableOrganizations).thenReturn(ORGS);
     resolver.when(() -> AttributeTargetResolver.findTargetRecord(any(), eq(RECORD_ID), anyString(), anyList(), any()))
-        .thenReturn(record);
+        .thenReturn(targetRecord);
     resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(true);
 
     Client client = mock(Client.class);
@@ -260,7 +260,7 @@ public class CustomFieldsCompletionGuardTest {
     resolver.when(() -> AttributeTargetResolver.isEditable(any(), any())).thenReturn(false);
 
     assertNull(completing());
-    resolver.verify(() -> AttributeTargetResolver.isEditable(record, CustomFieldLock.DOCUMENT));
+    resolver.verify(() -> AttributeTargetResolver.isEditable(targetRecord, CustomFieldLock.DOCUMENT));
   }
 
   @Test

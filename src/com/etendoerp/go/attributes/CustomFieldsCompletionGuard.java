@@ -127,8 +127,9 @@ public class CustomFieldsCompletionGuard implements NeoRecordProcessGuard {
       log.warn("Mandatory custom fields not checked on window {}: {}", spec.getName(), e.getMessage());
       return List.of();
     }
-    BaseOBObject record = AttributeTargetResolver.findTargetRecord(table, recordId, clientId, orgs, windowFilter);
-    if (record == null || !AttributeTargetResolver.isEditable(record, CustomFieldTargets.lock(spec.getName()))) {
+    BaseOBObject targetRecord = AttributeTargetResolver.findTargetRecord(table, recordId, clientId, orgs, windowFilter);
+    if (targetRecord == null
+        || !AttributeTargetResolver.isEditable(targetRecord, CustomFieldTargets.lock(spec.getName()))) {
       return List.of();
     }
     return CustomFieldMandatory.missing(definitions, recordId, clientId, Set.of());
