@@ -476,6 +476,16 @@ test-account mark exists.
 Implemented once in `NeoInternalTenant` (telemetry package) since ETP-6365, which the Currency
 Conversion KPIs share; the behaviour of these events is unchanged.
 
+**Internal accounts for marketing's analytics (ETP-6648).** `InternalAccounts.isInternal(email)`
+(accounts package) answers whether an account is the team's or a test account, so the SPA marks its
+Google Analytics traffic as internal (`traffic_type: 'internal'`, see schema_forge
+`docs/ops/app-shell-observability.md`). Internal when the address is on a domain of the list above
+(`NeoInternalTenant.isInternalDomain`), has a `+qa…`/`+test…` alias, is on `mailinator.com`, or is in
+the comma-separated list `etendo.go.internal.test.accounts` / env `ETGO_INTERNAL_TEST_ACCOUNTS`
+(default empty; kept in the server's configuration so the browser never sees it). Only the boolean
+leaves the server: `isInternal` in `GET /sws/go/me` and in the `account` of the register, login and
+SSO responses.
+
 **Refusal detection.** REST: `NeoServlet.writeResponse`, status >= 400, `messageKeys` flat, under
 `error`, or under `error.detail.error` (batch envelope). MCP: the tool answer's JSON text (or, on a
 prose error, `recognizeMessageKeys`), one event per failed item for `etendo_action_batch`;
