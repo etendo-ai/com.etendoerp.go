@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 
@@ -70,5 +71,80 @@ public class McpSlowRequestDetailTest {
     assertTrue(longDetail.contains(" tool=" + longName.substring(0, 64) + " spec="));
     assertFalse(longDetail.contains(longName.substring(0, 65)));
     assertEquals("", McpSlowRequestDetail.sanitize(null));
+  }
+
+  private static JSONObject batchParams(JSONObject arguments) throws Exception {
+    return new JSONObject().put("arguments", arguments);
+  }
+
+  private static JSONObject operation(String id, String spec) throws Exception {
+    return new JSONObject().put("id", id).put("spec", spec).put("entity", "x")
+        .put("body", new JSONObject().put("name", "secret-value"));
+  }
+
+  @Test
+  public void slowRequestDetailOfEtendoBatchNamesOperationCountAsyncAndSpecs() throws Exception {
+    JSONArray operations = new JSONArray().put(operation("op-1", "sales-order"))
+        .put(operation("op-2", "business-partner")).put(operation("op-3", "business-partner"));
+
+    String detail = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("operations", operations).put("async", false)));
+    assertEquals("mcp method=tools/call tool=etendo_batch ops=3 async=false"
+        + " specs=sales-order+business-partner", detail);
+    assertFalse(detail.contains("secret-value"));
+    assertFalse(detail.contains("op-1"));
+
+    String defaulted = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("operations", operations)));
+    assertTrue(defaulted, defaulted.contains(" ops=3 async=true "));
+  }
+
+  @Test
+  public void slowRequestDetailOfEtendoBatchStepsCountsStepsAndSkipsReferenceSpecs()
+      throws Exception {
+    JSONArray steps = new JSONArray()
+        .put(new JSONObject().put("tool", "etendo_create")
+            .put("args", new JSONObject().put("spec", "sales-order")))
+        .put(new JSONObject().put("tool", "etendo_create")
+            .put("args", new JSONObject().put("spec", "$ref:s1.spec")))
+        .put(new JSONObject().put("tool", "etendo_create")
+            .put("args", new JSONObject().put("spec", "business-partner")));
+
+    String detail = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("steps", steps)));
+
+    assertEquals("mcp method=tools/call tool=etendo_batch steps=3"
+        + " specs=sales-order+business-partner", detail);
+  }
+
+  @Test
+  public void slowRequestDetailOfEtendoBatchBoundsAndSanitizesSpecs() throws Exception {
+    JSONArray operations = new JSONArray();
+    for (int i = 1; i <= 7; i++) {
+      operations.put(operation("o" + i, "spec" + i));
+    }
+    String detail = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("operations", operations)));
+    assertTrue(detail, detail.endsWith("specs=spec1+spec2+spec3+spec4+spec5+..."));
+
+    String hostile = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject()
+            .put("operations", new JSONArray().put(operation("o1", "bad spec]\nx")))));
+    assertTrue(hostile, hostile.endsWith("specs=bad?spec??x"));
+  }
+
+  @Test
+  public void slowRequestDetailOfMalformedEtendoBatchFallsBackToTool() throws Exception {
+    String base = "mcp method=tools/call tool=etendo_batch";
+    assertEquals(base, McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("operations", "not-an-array"))));
+    assertEquals(base, McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("operations", new JSONObject().put("a", 1)))));
+    assertEquals(base, McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        new JSONObject()));
+    String withNulls = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
+        batchParams(new JSONObject().put("operations",
+            new JSONArray().put(JSONObject.NULL).put("text").put(operation("o", "sales-order")))));
+    assertEquals(base + " ops=3 async=true specs=sales-order", withNulls);
   }
 }

@@ -213,6 +213,26 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
   `[A-Za-z0-9/_.:-]` and 64 characters. `resources/read` URIs are not included. A request that fails before
   the message is parsed (authentication, access check, malformed JSON) carries no detail and logs the plain line.
   MCP requests keep the general threshold.
+- `etendo_batch` (ETP-6698) carries its specs per operation or step, so its detail adds
+  `ops=<n> async=<true|false> specs=<a+b>` for the `operations` form (`async` defaults to `true`) or
+  `steps=<n> specs=<a+b>` for the `steps` form (specs starting with `$` are skipped). Specs are
+  distinct, in first-appearance order, sanitized like the other values and cut after 5 with `+...`.
+  Never a body, an operation id or a record id. Malformed arguments leave the detail at `tool=etendo_batch`.
+
+```
+Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch ops=3 async=false specs=sales-order+business-partner] took 14210 ms (threshold 10000 ms)
+```
+
+- **Batch breakdown:** `BatchService.executeBatch` (MCP synchronous batch, REST `/sws/neo/batch` and each
+  row of an async job) logs one `warn` when a call takes longer than 10 s, on success and on failure:
+  `[BATCH] slow batch: committed=<bool> <done> of <n> op(s) in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
+  `preprocess` is the MCP body transforms (0 on REST), `write` the create/delete of each record,
+  `commit` the commit plus the after-commit actions. It never names an operation id, a body or a
+  record id. Correlate it with the slow-request line through the request's `rid` (an async job row runs
+  on a worker thread and has no `rid`). `log.debug` adds one line per operation. The invoice-inbox unit
+  (`executeInCallerTransaction`) is not covered: the caller owns its commit.
+- **Datadog fingerprint change:** `etendo_batch` slow lines also change (`tool=etendo_batch ops=...`);
+  monitors on `tool=etendo_batch] took` must be adjusted.
 - **Datadog fingerprint change:** MCP slow lines no longer match `Slow Etendo GO request: POST /sws/mcp took`;
   monitors and saved searches on that text must be adjusted, and Error Tracking may group them per tool/spec.
   Correlate a slow line with the call's other log lines through the request's `rid`.

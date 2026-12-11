@@ -22,8 +22,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -238,6 +240,14 @@ public class BatchService {
   /** Ends the generic message of a refused operation; InvoiceInboxConfirmWork matches on it. */
   static final String REJECTED_SUFFIX = "' rejected by server";
 
+  /** A batch slower than this logs one timing breakdown (ETP-6698); same as the request filter. */
+  static final long SLOW_BATCH_THRESHOLD_MILLIS = 10_000L;
+  private static final long NANOS_PER_MILLI = 1_000_000L;
+  private static final int MAX_LOGGED_NAME = 64;
+  private static final int MAX_LOGGED_SPECS = 5;
+
+  private long slowBatchThresholdMillis = SLOW_BATCH_THRESHOLD_MILLIS;
+
   private final NeoServlet servlet;
   private final NeoCrudHandler crudHandler;
 
@@ -246,6 +256,11 @@ public class BatchService {
    * only by the HTTP wrapper {@link #handle(HttpServletRequest, HttpServletResponse)}
    * and is never touched by {@link #executeBatch(JSONArray)}.
    */
+  /** Test hook: the duration above which a batch logs its timing breakdown. */
+  void setSlowBatchThresholdMillis(long millis) {
+    this.slowBatchThresholdMillis = millis;
+  }
+
   BatchService(NeoServlet servlet) {
     this.servlet = servlet;
     this.crudHandler = servlet != null ? servlet.crudHandler : new NeoCrudHandler(null);
@@ -479,6 +494,9 @@ public class BatchService {
     }
     log.info("[BATCH] received {} operation(s)", operations.length());
 
+    long startNanos = System.nanoTime();
+    long commitNanos = 0;
+    boolean committed = false;
     Map<String, String> resolvedIds = new HashMap<>();
     JSONArray opResults = new JSONArray();
     boolean commitAttempted = false;
@@ -512,18 +530,29 @@ public class BatchService {
       // its rows. On failure that session is still open, so it is rolled back below.
       boolean keepSession = NeoBatchScope.inJob();
       commitAttempted = !keepSession;
-      if (keepSession) {
-        SessionHandler.getInstance().commitAndStart();
-      } else {
-        OBDal.getInstance().commitAndClose();
+      long commitStart = System.nanoTime();
+      try {
+        if (keepSession) {
+          SessionHandler.getInstance().commitAndStart();
+        } else {
+          OBDal.getInstance().commitAndClose();
+        }
+      } finally {
+        commitNanos = System.nanoTime() - commitStart;
       }
+      committed = true;
       // ETP-6540: durable; inside an async job this row may now hand what it learned to the next ones.
       NeoBatchScope.markCommitted();
       log.info("[BATCH] committed {} operation(s)", opResults.length());
       // ETP-5791: side effects deferred until the batch is durable (see
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope
       // closed in the finally drops whatever was queued.
-      NeoBatchScope.runAfterCommitActions();
+      long afterCommitStart = System.nanoTime();
+      try {
+        NeoBatchScope.runAfterCommitActions();
+      } finally {
+        commitNanos += System.nanoTime() - afterCommitStart;
+      }
       // ETP-6557: one business write event per operation, now that they are durable.
       BatchWriteUsage.recordBatchWrites(operations, opResults, null);
       JSONObject ok = new JSONObject();
@@ -547,6 +576,8 @@ public class BatchService {
       BatchWriteUsage.recordBatchWrites(operations, opResults, failed);
       return failed;
     } finally {
+      // Observability only and never throws; runs before the scope closes, once per call.
+      logIfSlow(operations.length(), committed, startNanos, commitNanos, tracker);
       // Nested so the transaction claim is released whatever closing the scope does: a claim left
       // on the pooled thread would stop the next, unrelated request from ever committing.
       try {
@@ -569,6 +600,9 @@ public class BatchService {
    * with half a unit. The claim of the transaction is always released, whatever happens: the
    * request thread is pooled. The batch scope (memo, after-commit actions) belongs to the caller,
    * who opens it before and closes it after the commit.</p>
+   *
+   * <p>No slow-batch timing line is logged here: the commit belongs to the caller.
+   * follow-up: Slow-batch timing for caller-owned transaction units</p>
    *
    * @param operations the ordered list of operation objects (must be non-null)
    * @return the success or failure envelope
@@ -657,13 +691,18 @@ public class BatchService {
     // See executeBatch(JSONArray, OperationPreprocessor).
     OperationContext opContext = new OperationContext(i, opId, specName, entityName, opBody,
         parentId);
+    long preStart = System.nanoTime();
     JSONObject preprocessFailure = runPreprocessor(preprocessor, opContext, tracker);
+    long preNanos = System.nanoTime() - preStart;
     if (preprocessFailure != null) {
+      tracker.noteOpTiming(i, specName, entityName, preNanos, 0);
       return preprocessFailure;
     }
 
+    long writeStart = System.nanoTime();
     NeoResponse rowResp = createRecord(spec, entityName, opBody, parentId,
         opContext.hookAttributes());
+    tracker.noteOpTiming(i, specName, entityName, preNanos, System.nanoTime() - writeStart);
     String recordId = isSuccess(rowResp) ? extractRecordId(rowResp.getBody()) : null;
     if (StringUtils.isNotBlank(recordId)) {
       resolvedIds.put(opId, recordId);
@@ -807,6 +846,45 @@ public class BatchService {
     private Session session = OBDal.getInstance().getSession();
     private JSONArray durable = new JSONArray();
 
+    // Timing of the batch (ETP-6698): only counters, index, spec and entity names; never an opId,
+    // a body or a record id.
+    private long preprocessNanos;
+    private long writeNanos;
+    private int opsTimed;
+    private int slowestIndex = -1;
+    private String slowestSpec;
+    private String slowestEntity;
+    private long slowestNanos = -1;
+    private final Set<String> specs = new LinkedHashSet<>();
+
+    /**
+     * Records how long one operation spent preprocessing and writing.
+     *
+     * @param index        position of the operation in the batch
+     * @param spec         the spec the operation targets (already resolved)
+     * @param entity       the entity within that spec
+     * @param preNanos     time spent in the caller's preprocessor (0 when there is none)
+     * @param writeNanos   time spent writing (or deleting) the record
+     */
+    void noteOpTiming(int index, String spec, String entity, long preNanos, long writeNanos) {
+      this.preprocessNanos += preNanos;
+      this.writeNanos += writeNanos;
+      this.opsTimed++;
+      specs.add(sanitizeForLog(spec));
+      long total = preNanos + writeNanos;
+      if (total > slowestNanos) {
+        slowestNanos = total;
+        slowestIndex = index;
+        slowestSpec = sanitizeForLog(spec);
+        slowestEntity = sanitizeForLog(entity);
+      }
+      if (log.isDebugEnabled()) {
+        log.debug("[BATCH] op index {} spec={} entity={} preprocess {} ms write {} ms", index,
+            sanitizeForLog(spec), sanitizeForLog(entity), preNanos / NANOS_PER_MILLI,
+            writeNanos / NANOS_PER_MILLI);
+      }
+    }
+
     /**
      * Compares the current session against the last one seen and, if it changed, promotes every
      * op recorded so far to durable.
@@ -832,6 +910,50 @@ public class BatchService {
     /** @return the ops known to have outlived a rollback; empty when the batch is still atomic. */
     JSONArray durable() {
       return durable;
+    }
+  }
+
+  /** Keeps a client-supplied name safe and short for a log line: {@code [A-Za-z0-9/_.:-]}, 64 chars. */
+  private static String sanitizeForLog(String value) {
+    if (value == null) {
+      return "";
+    }
+    String clean = value.replaceAll("[^A-Za-z0-9/_.:-]", "?");
+    return clean.length() <= MAX_LOGGED_NAME ? clean : clean.substring(0, MAX_LOGGED_NAME);
+  }
+
+  /**
+   * Emits the one slow-batch line when the whole call exceeded the threshold. Pure observability:
+   * it must never change the outcome of the batch.
+   */
+  private void logIfSlow(int opCount, boolean committed, long startNanos, long commitNanos,
+      TransactionTracker tracker) {
+    try {
+      long totalMs = (System.nanoTime() - startNanos) / NANOS_PER_MILLI;
+      if (totalMs <= slowBatchThresholdMillis) {
+        return;
+      }
+      StringBuilder specList = new StringBuilder();
+      int shown = 0;
+      for (String name : tracker.specs) {
+        if (shown == MAX_LOGGED_SPECS) {
+          specList.append("+...");
+          break;
+        }
+        if (shown > 0) {
+          specList.append('+');
+        }
+        specList.append(name);
+        shown++;
+      }
+      log.warn("[BATCH] slow batch: committed={} {} of {} op(s) in {} ms (preprocess {} ms, "
+          + "write {} ms, commit {} ms); slowest op index {} spec={} entity={} took {} ms; "
+          + "specs={}", committed, tracker.opsTimed, opCount, totalMs,
+          tracker.preprocessNanos / NANOS_PER_MILLI, tracker.writeNanos / NANOS_PER_MILLI,
+          commitNanos / NANOS_PER_MILLI, tracker.slowestIndex, tracker.slowestSpec,
+          tracker.slowestEntity, Math.max(tracker.slowestNanos, 0) / NANOS_PER_MILLI, specList);
+    } catch (RuntimeException e) {
+      log.debug("[BATCH] could not log the slow-batch breakdown", e);
     }
   }
 
@@ -994,7 +1116,10 @@ public class BatchService {
           OPS_PREFIX + i + "] DELETE takes no 'body' or 'parentRef'", null, tracker.durable());
     }
 
+    long writeStart = System.nanoTime();
     NeoResponse rowResp = deleteRecord(spec, entityName, recordId);
+    tracker.noteOpTiming(i, op.optString(FIELD_SPEC, null), entityName, 0,
+        System.nanoTime() - writeStart);
     tracker.noteOpFinished(opResults);
     if (!isSuccess(rowResp)) {
       log.warn("[BATCH] delete op '{}' (index {}) failed with status {}", opId, i,
