@@ -125,15 +125,15 @@ class InactiveDimensionFenceTest {
 
   /** A stored record whose project is {@code PRJ-1} and cost center {@code CC-1}. */
   private BaseOBObject stored() {
-    BaseOBObject record = mock(BaseOBObject.class);
+    BaseOBObject storedRecord = mock(BaseOBObject.class);
     Entity entity = mock(Entity.class);
-    when(record.getEntity()).thenReturn(entity);
+    when(storedRecord.getEntity()).thenReturn(entity);
     BaseOBObject project = ref("PRJ-1");
     BaseOBObject costcenter = ref("CC-1");
-    when(record.get("project")).thenReturn(project);
-    when(record.get("costcenter")).thenReturn(costcenter);
-    when(dal.get(ENTITY, RECORD_ID)).thenReturn(record);
-    return record;
+    when(storedRecord.get("project")).thenReturn(project);
+    when(storedRecord.get("costcenter")).thenReturn(costcenter);
+    when(dal.get(ENTITY, RECORD_ID)).thenReturn(storedRecord);
+    return storedRecord;
   }
 
   private static NeoContext context(String method, String recordId, JSONObject body) {
@@ -330,14 +330,14 @@ class InactiveDimensionFenceTest {
   @Test
   @DisplayName("fieldsSetToAValue lists the dimensions that would store a new value, in display order")
   void fieldsSetToAValueListsTheChangingDimensions() throws Exception {
-    BaseOBObject record = stored();
+    BaseOBObject storedRecord = stored();
     JSONObject values = new JSONObject().put("costcenter", "CC-2").put("project", "PRJ-2");
 
     assertEquals(List.of("project", "costcenter"),
-        InactiveDimensionFence.fieldsSetToAValue(record, values));
+        InactiveDimensionFence.fieldsSetToAValue(storedRecord, values));
     assertEquals(List.of("project"), InactiveDimensionFence.fieldsSetToAValue(null,
         new JSONObject().put("project", "PRJ-2").put("costcenter", "")));
-    assertTrue(InactiveDimensionFence.fieldsSetToAValue(record,
+    assertTrue(InactiveDimensionFence.fieldsSetToAValue(storedRecord,
         new JSONObject().put("project", "PRJ-1").put("costcenter", "CC-1")).isEmpty());
   }
 
