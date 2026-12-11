@@ -846,33 +846,6 @@ public class NeoProcessService {
    * (e.g., "CO" for Complete, "RE" for Reactivate). This method sets the
    * DocumentAction field on the record before calling the procedure.
    */
-  /**
-   * The refusals of a DB procedure call, answered before anything is written on the record. {@code null} lets the
-   * procedure run.
-   *
-   * @param docAction the requested DocAction ({@link DocActionResolution#requestedDocAction}), or {@code null}
-   */
-  private static NeoResponse refuseDbProcedureBeforeWrites(Process process, JSONObject params, String tabId,
-      String recordId, String docAction) {
-    if (docAction != null && tabId != null) {
-      // ETP-6013 — Reactivate on a draft is refused with an explanation, not the procedure's
-      // ActionNotSupported. Before anything is written on the record.
-      NeoResponse notReactivatable = DocActionReactivationRule.refusal(tabId, recordId, docAction);
-      if (notReactivatable != null) {
-        return notReactivatable;
-      }
-      // ETP-5783 — a document already in the status this action leads to has nothing to run.
-      NeoResponse alreadyApplied = DocActionIdempotency.alreadyApplied(tabId, recordId, docAction);
-      if (alreadyApplied != null) {
-        return alreadyApplied;
-      }
-    }
-    // ETP-6693 — the generic record-process guards (custom fields: mandatory ones filled before completing),
-    // on the DocAction value that will run, only for the DocAction procedure itself. Also when the request names
-    // no docAction: the SPA's Confirm sends fieldValues.documentAction and the procedure runs the stored value.
-    return NeoRecordProcessGuards.beforeDocAction(tabId, recordId, params, process);
-  }
-
   private static NeoResponse executeDbProcedure(Process process,
       JSONObject params) throws Exception {
 
@@ -889,7 +862,7 @@ public class NeoProcessService {
       String docAction = DocActionResolution.requestedDocAction(params);
       String tabId = params.optString(INP_TAB_ID, null);
       boolean docActionOnRecord = docAction != null && tabId != null;
-      NeoResponse refused = refuseDbProcedureBeforeWrites(process, params, tabId, recordId, docAction);
+      NeoResponse refused = DbProcedurePreChecks.refusal(process, params, tabId, recordId, docAction);
       if (refused != null) {
         return refused;
       }

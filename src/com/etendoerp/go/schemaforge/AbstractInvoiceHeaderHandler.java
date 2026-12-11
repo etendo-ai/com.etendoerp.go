@@ -707,26 +707,26 @@ public abstract class AbstractInvoiceHeaderHandler {
   }
 
   /**
-   * ETP-6693: the generic record-process guards (custom fields: mandatory ones filled before completing) on an
-   * invoice completion request. The completion replaces the DocAction procedure, so NeoProcessService's call site
-   * never sees it. Call it next to {@code InvoiceCompletionLineGuard}, before the pre-completion writes (total
-   * discount, rectification codes): a pre-hook refusal does not roll them back.
+   * The completion refusals that must answer before any pre-completion write (total discount, rectification codes),
+   * which a pre-hook refusal would not roll back: a line without an amount (ETP-5710), then, on a completion request,
+   * the generic record-process guards (ETP-6693, custom fields: mandatory ones filled before completing). The
+   * completion replaces the DocAction procedure, so NeoProcessService's call site never sees it.
    *
    * @param context the current NeoContext
-   * @return the 422 refusal, or {@code null} when this is not a completion or no guard refuses
+   * @return the 422 refusal, or {@code null} to let the request go on
    */
-  protected static NeoResponse refuseIfRecordProcessGuarded(NeoContext context) {
+  protected static NeoResponse refuseCompletionBeforeWrites(NeoContext context) {
+    NeoResponse unpricedLines = InvoiceCompletionLineGuard.refuseIfLinesHaveNoAmount(context);
+    if (unpricedLines != null) {
+      return unpricedLines;
+    }
     if (!InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
       return null;
     }
-    return NeoRecordProcessGuards.beforeDocAction(processTab(context), context.getRecordId(),
-        DOC_ACTION_COMPLETE_GUARDED);
-  }
-
-  /** The tab the record is processed through: the entity's AD tab, else the request's. */
-  private static Tab processTab(NeoContext context) {
-    Tab tab = context.getSfEntity() != null ? context.getSfEntity().getADTab() : null;
-    return tab != null ? tab : context.getAdTab();
+    // The tab the record is processed through: the entity's AD tab, else the request's.
+    Tab entityTab = context.getSfEntity() != null ? context.getSfEntity().getADTab() : null;
+    return NeoRecordProcessGuards.beforeDocAction(entityTab != null ? entityTab : context.getAdTab(),
+        context.getRecordId(), DOC_ACTION_COMPLETE_GUARDED);
   }
 
   // ---------------------------------------------------------------------------

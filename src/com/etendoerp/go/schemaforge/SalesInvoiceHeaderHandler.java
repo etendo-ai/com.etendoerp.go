@@ -193,18 +193,6 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
-  /**
-   * The completion refusals that must answer before any pre-completion write: a line without an amount (ETP-5710),
-   * then the record-process guards (ETP-6693, mandatory custom fields). {@code null} lets the request go on.
-   */
-  private static NeoResponse refuseCompletionBeforeWrites(NeoContext context) {
-    NeoResponse unpricedLines = InvoiceCompletionLineGuard.refuseIfLinesHaveNoAmount(context);
-    if (unpricedLines != null) {
-      return unpricedLines;
-    }
-    return refuseIfRecordProcessGuarded(context);
-  }
-
   /** The document-type lock, checked on a CRUD write only; {@code null} lets the request go on. */
   private NeoResponse validateDocTypeLockOnCrud(NeoContext context) {
     if (!NeoEndpointType.CRUD.equals(context.getEndpointType())) {
