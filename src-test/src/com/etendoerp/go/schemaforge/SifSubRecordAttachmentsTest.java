@@ -29,6 +29,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Date;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -38,6 +40,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.module.sii.utils.SIIRecordStatus;
 
 /**
  * Unit tests for {@link SifSubRecordAttachments}.
@@ -50,7 +53,10 @@ import org.openbravo.dal.service.OBDal;
  *   <li>a query that finds no row for a table simply omits that table's key</li>
  *   <li>one table's query failing (module not installed) does not prevent the other
  *       two from being injected</li>
- *   <li>SII also gets every {@code aeatsii_facturas} id, oldest first (ETP-6284)</li>
+ *   <li>SII also gets every {@code aeatsii_facturas} id, oldest first, and the record each row
+ *       belongs to ({@code aeatsiiFacturaRecords}) (ETP-6284)</li>
+ *   <li>the per-record SII state ({@code aeatsiiRecords}): latest state per record, accepted
+ *       and pending flags; absent when the invoice has no identified record (ETP-6284)</li>
  *   <li>when {@code OBDal} is entirely unavailable (bare unit-test context, no live
  *       database), the exception is swallowed and no key is added</li>
  * </ul>
@@ -146,12 +152,13 @@ public class SifSubRecordAttachmentsTest {
       JSONObject rec = new JSONObject().put("id", "inv-004");
       SifSubRecordAttachments.enrich(rec, "inv-004");
 
-      // 3 latest-row lookups + the SII all-rows lookup (ETP-6284), checked separately below.
+      // 3 latest-row lookups + the SII all-ids and per-row-record lookups (ETP-6284), checked
+      // separately below.
       java.util.List<String> queries = sqlCaptor.getAllValues().stream()
           .filter(sql -> !sql.contains("ORDER BY created ASC"))
           .collect(java.util.stream.Collectors.toList());
       assertEquals(3, queries.size());
-      assertEquals(4, sqlCaptor.getAllValues().size());
+      assertEquals(5, sqlCaptor.getAllValues().size());
       for (String sql : queries) {
         assertTrue("Query must order by created DESC to pick the most recent retry: " + sql,
             sql.contains("ORDER BY created DESC"));
@@ -178,7 +185,8 @@ public class SifSubRecordAttachmentsTest {
       when(allRs.getString(1)).thenReturn("sii-f1", "sii-f5-a", "sii-f5-b");
       when(allPs.executeQuery()).thenReturn(allRs);
       when(conn.prepareStatement(
-          Mockito.argThat(sql -> sql.contains("aeatsii_facturas") && sql.contains("ORDER BY created ASC"))))
+          Mockito.argThat(sql -> sql.contains("aeatsii_facturas") && sql.contains("ORDER BY created ASC")
+              && !sql.contains("record_type"))))
           .thenReturn(allPs);
 
       JSONObject rec = new JSONObject().put("id", "inv-005");
@@ -191,6 +199,113 @@ public class SifSubRecordAttachmentsTest {
       assertEquals("sii-f5-b", ids.getString(2));
       assertFalse("TBAI has no list key", rec.has("tbaiSyncInvoiceIds"));
       assertFalse("Verifactu has no list key", rec.has("invoiceVerifactuIds"));
+    }
+  }
+
+  // ── the record each SII row (and so each attachment) belongs to — ETP-6284 ──
+
+  @Test
+  public void testEnrichInjectsTheRecordOfEveryAeatsiiFacturaRowOldestFirst() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenAnswer(inv -> emptyStatement());
+
+      PreparedStatement rowsPs = mock(PreparedStatement.class);
+      ResultSet rowsRs = mock(ResultSet.class);
+      when(rowsRs.next()).thenReturn(true, true, false);
+      when(rowsRs.getString(1)).thenReturn("sii-f1", "sii-f5");
+      when(rowsRs.getString(2)).thenReturn("F1", "F5");
+      when(rowsRs.getString(3)).thenReturn("FWD-77", "26ES0001");
+      when(rowsRs.getString(4)).thenReturn("CO", "IN");
+      when(rowsRs.getString(5)).thenReturn(null, "1117 NIF no identificado");
+      when(rowsPs.executeQuery()).thenReturn(rowsRs);
+      when(conn.prepareStatement(Mockito.argThat(sql -> sql.contains("record_type")
+          && sql.contains("aeatsii_facturas") && sql.contains("isactive = 'Y'")
+          && sql.contains("ORDER BY created ASC")))).thenReturn(rowsPs);
+
+      JSONObject rec = new JSONObject().put("id", "inv-007");
+      SifSubRecordAttachments.enrich(rec, "inv-007");
+
+      JSONArray rows = rec.getJSONArray("aeatsiiFacturaRecords");
+      assertEquals(2, rows.length());
+      JSONObject f1 = rows.getJSONObject(0);
+      assertEquals("sii-f1", f1.getString("id"));
+      assertEquals("F1", f1.getString("recordType"));
+      assertEquals("FWD-77", f1.getString("recordNumber"));
+      assertEquals("CO", f1.getString("status"));
+      assertEquals("", f1.getString("errorMessage"));
+      JSONObject f5 = rows.getJSONObject(1);
+      assertEquals("sii-f5", f5.getString("id"));
+      assertEquals("F5", f5.getString("recordType"));
+      assertEquals("IN", f5.getString("status"));
+      assertEquals("1117 NIF no identificado", f5.getString("errorMessage"));
+    }
+  }
+
+  @Test
+  public void testEnrichKeepsAeatsiiFacturaIdsWhenTheRecordColumnsAreMissing() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      when(dal.getConnection()).thenReturn(conn);
+      stubTableQuery(conn, "aeatsii_facturas", "sii-row-001");
+      // An SII module that predates record identification has no record_type column.
+      when(conn.prepareStatement(contains("record_type")))
+          .thenThrow(new SQLException("column \"record_type\" does not exist"));
+
+      JSONObject rec = new JSONObject().put("id", "inv-008");
+      SifSubRecordAttachments.enrich(rec, "inv-008");
+
+      assertEquals("sii-row-001", rec.getJSONArray("aeatsiiFacturaIds").getString(0));
+      assertFalse(rec.has("aeatsiiFacturaRecords"));
+    }
+  }
+
+  // ── per-record SII state (F1 + F5) — ETP-6284 ────────────────────────────
+
+  @Test
+  public void testToJsonListsTheLatestStateOfEachRecordWithItsFlags() throws Exception {
+    SIIRecordStatus.History history = SIIRecordStatus.of(Arrays.asList(
+        new SIIRecordStatus.Row("F5", "26ES0001", "CO", "", "A0", new Date(1000L)),
+        new SIIRecordStatus.Row("F1", "FWD-77", "IN", "1117 NIF", "A0", new Date(2000L))));
+
+    JSONArray records = SifSubRecordAttachments.toJson(history);
+
+    assertEquals(2, records.length());
+    JSONObject f5 = records.getJSONObject(0);
+    assertEquals("F5", f5.getString("type"));
+    assertEquals("26ES0001", f5.getString("number"));
+    assertEquals("CO", f5.getString("estado"));
+    assertTrue(f5.getBoolean("accepted"));
+    assertFalse(f5.getBoolean("pending"));
+    assertEquals("1970-01-01T00:00:01Z", f5.getString("created"));
+    JSONObject f1 = records.getJSONObject(1);
+    assertEquals("F1", f1.getString("type"));
+    assertEquals("1117 NIF", f1.getString("motivo"));
+    assertFalse(f1.getBoolean("accepted"));
+    assertTrue(f1.getBoolean("pending"));
+  }
+
+  @Test
+  public void testToJsonOfAnInvoiceWithoutIdentifiedRecordsIsEmpty() throws Exception {
+    assertEquals(0, SifSubRecordAttachments.toJson(null).length());
+  }
+
+  @Test
+  public void testEnrichWithoutDalLeavesRecordsOut() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      when(dal.getConnection()).thenReturn(mock(Connection.class));
+
+      JSONObject rec = new JSONObject().put("id", "inv-006");
+      SifSubRecordAttachments.enrich(rec, "inv-006");
+
+      assertFalse(rec.has("aeatsiiRecords"));
     }
   }
 
@@ -215,6 +330,7 @@ public class SifSubRecordAttachmentsTest {
 
       assertFalse(rec.has("aeatsiiFacturaId"));
       assertFalse(rec.has("aeatsiiFacturaIds"));
+      assertFalse(rec.has("aeatsiiFacturaRecords"));
       assertFalse(rec.has("tbaiSyncInvoiceId"));
       assertFalse(rec.has("invoiceVerifactuId"));
     }

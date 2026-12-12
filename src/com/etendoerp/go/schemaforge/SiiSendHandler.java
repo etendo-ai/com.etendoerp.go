@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Date;
+
 import javax.inject.Named;
 
 import org.codehaus.jettison.json.JSONArray;
@@ -45,6 +47,10 @@ import com.etendoerp.go.schemaforge.util.NeoLanguage;
  * invoice's AEAT error code. Like {@code MultiEnvioFactura}, it extends
  * {@code BaseActionHandler}, so it is invoked through the same
  * {@link NeoProcessService#executeObuiappClass} bridge.
+ *
+ * <p>ETP-6284: a send the process reports as a success while the AEAT rejected some of the
+ * invoice's records (an import F1 + F5 with the F1 rejected), or accepted some with errors, is
+ * answered as a warning naming each such record and its AEAT error; see {@link SiiSendOutcome}.
  */
 @Named("sii-send")
 public class SiiSendHandler extends AbstractLegacyInvoiceActionHandler {
@@ -64,14 +70,17 @@ public class SiiSendHandler extends AbstractLegacyInvoiceActionHandler {
     // ETP-5745 bilingual follow-up: captured BEFORE the classic bridge call, not after — see
     // remapDriftedFieldLabels's javadoc for why.
     String requestLanguage = NeoLanguage.currentCode();
+    // ETP-6284: the rows written from here on are the ones this send produced (SiiSendOutcome).
+    Date sendStart = new Date();
 
+    NeoResponse response;
     if (invoice != null && Boolean.TRUE.equals(invoice.isAeatsiiErrorRegistral())) {
-      return executeRegistralModification(recordId, invoice, requestLanguage);
+      response = executeRegistralModification(recordId, invoice, requestLanguage);
+    } else {
+      response = remapDriftedFieldLabels(normalizeErrorShape(NeoProcessService.executeObuiappClass(
+          PROCESS_CLASS, PROCESS_ID, buildInvoiceSendParams(recordId, invoice))), requestLanguage);
     }
-
-    NeoResponse response = NeoProcessService.executeObuiappClass(PROCESS_CLASS, PROCESS_ID,
-        buildInvoiceSendParams(recordId, invoice));
-    return remapDriftedFieldLabels(normalizeErrorShape(response), requestLanguage);
+    return SiiSendOutcome.apply(response, recordId, sendStart, requestLanguage);
   }
 
   /**
