@@ -108,7 +108,7 @@ final class InboxProductRanking {
         all.add(new Ranked(candidate, similarity));
       }
     }
-    all.sort(Comparator.comparing((Ranked r) -> r.similarity()).reversed()
+    all.sort(Comparator.comparing(Ranked::similarity).reversed()
         .thenComparing(r -> String.valueOf(r.candidate().name()), String.CASE_INSENSITIVE_ORDER)
         .thenComparing(r -> r.candidate().id()));
     return all.subList(0, Math.min(all.size(), KEPT));

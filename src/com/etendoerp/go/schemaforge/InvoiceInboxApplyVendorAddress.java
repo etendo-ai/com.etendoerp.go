@@ -90,30 +90,30 @@ final class InvoiceInboxApplyVendorAddress {
   static boolean mergeFields(JSONObject fields, JSONObject extracted, JSONObject merged)
       throws JSONException {
     boolean differs = false;
-    boolean structuredKnown = false;
-    boolean structured = false;
+    Boolean structured = null;
     Iterator<?> keys = fields == null ? new JSONObject().keys() : fields.keys();
     while (keys.hasNext()) {
       String key = (String) keys.next();
-      if (InvoiceInboxConfirmSeeds.K_REGION.equals(key)) {
-        continue;
-      }
-      boolean isStructured = isStructuredKey(key);
-      if (isStructured && !structuredKnown) {
+      if (isStructuredKey(key) && structured == null) {
         structured = structuredEnabled();
-        structuredKnown = true;
       }
-      if (isStructured && !structured) {
-        continue;
-      }
-      String cleaned = isStructured ? cleanedStructured(fields.get(key), key)
-          : cleanText(fields.get(key), key, null);
-      if (!cleaned.equals(text(extracted, key))) {
-        merged.put(key, cleaned);
-        differs = true;
-      }
+      boolean honored = !InvoiceInboxConfirmSeeds.K_REGION.equals(key)
+          && (!isStructuredKey(key) || Boolean.TRUE.equals(structured));
+      differs |= honored && mergeField(fields, extracted, merged, key);
     }
     return differs;
+  }
+
+  /** Merges one honored text key; whether it differs from the stored value. */
+  private static boolean mergeField(JSONObject fields, JSONObject extracted, JSONObject merged,
+      String key) throws JSONException {
+    String cleaned = isStructuredKey(key) ? cleanedStructured(fields.get(key), key)
+        : cleanText(fields.get(key), key, null);
+    if (cleaned.equals(text(extracted, key))) {
+      return false;
+    }
+    merged.put(key, cleaned);
+    return true;
   }
 
   /**

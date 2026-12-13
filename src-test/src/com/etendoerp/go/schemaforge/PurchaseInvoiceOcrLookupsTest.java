@@ -92,6 +92,9 @@ import com.etendoerp.go.schemaforge.util.NeoTrl;
  * "unknown" — never throw — when that code fails. The server edges are mocked.
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookups
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceOcrVendorSimilarity
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceOcrSelectors
+ * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceOcrHelpers
  * @covers com.etendoerp.go.schemaforge.OcrLookupsRegistry
  * @covers com.etendoerp.go.schemaforge.ocr.OcrProductMatch
  */
@@ -350,7 +353,7 @@ class PurchaseInvoiceOcrLookupsTest {
     @SuppressWarnings({ "unchecked", "rawtypes" })
     @BeforeEach
     void arrange() {
-      PurchaseInvoiceOcrLookups.resetTrigramCache();
+      PurchaseInvoiceOcrVendorSimilarity.resetTrigramCache();
       session = mock(org.hibernate.Session.class);
       probe = mock(org.hibernate.query.NativeQuery.class);
       similarity = mock(org.hibernate.query.NativeQuery.class);
@@ -370,7 +373,7 @@ class PurchaseInvoiceOcrLookupsTest {
 
     @AfterEach
     void forget() {
-      PurchaseInvoiceOcrLookups.resetTrigramCache();
+      PurchaseInvoiceOcrVendorSimilarity.resetTrigramCache();
     }
 
     @Test

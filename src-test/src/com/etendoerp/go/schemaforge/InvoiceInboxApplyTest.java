@@ -2066,7 +2066,6 @@ class InvoiceInboxApplyTest {
   @Test
   void theStructuredKeysAreIgnoredSilentlyWhenTheFlagIsOff() throws Exception {
     useVendor(SPAIN_VENDOR);
-    String before = commit();
     try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
         mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
         MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(false, accounts)) {
