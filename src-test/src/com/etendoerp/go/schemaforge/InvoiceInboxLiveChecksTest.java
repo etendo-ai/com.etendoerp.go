@@ -159,6 +159,15 @@ class InvoiceInboxLiveChecksTest {
   }
 
   @Test
+  @DisplayName("ETP-6361: the typed countryName (what the SPA patches) is the one checked, not the read country")
+  void aNewVendorsTypedCountryName() throws Exception {
+    assertTrue(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',country:'Norway',countryName:'France'}}")));
+    assertFalse(InvoiceInboxLiveChecks.vendorAddressUsable(new JSONObject(
+        "{state:'new',extracted:{city:'Paris',country:'France',countryName:'Norway'}}")));
+  }
+
+  @Test
   @DisplayName("the countries are read with their id, ISO code and name")
   void theCountries() {
     List<InvoiceInboxConfirmSeeds.CountryRow> rows = InvoiceInboxLiveChecks.countries();

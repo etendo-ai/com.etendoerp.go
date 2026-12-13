@@ -398,6 +398,36 @@ class InvoiceInboxConfirmWorkTest {
 
   // ------------------------------------------------------------------ master data
 
+  private static final String VENDOR_WITH_REGION = "{state:'new',extracted:{name:'Acme',taxId:'B1',"
+      + "address:'Calle 1',city:'Madrid',countryName:'Spain',region:'R_MD',regionName:'Madrid'}}";
+
+  @Test
+  @DisplayName("ETP-6361: the typed countryName and a region of that country are seeded on the address")
+  void theCheckedRegionIsSeeded() throws Exception {
+    when(lookups.regionById("R_MD")).thenReturn(
+        Optional.of(new OcrLookups.RegionRef("R_MD", "Madrid", "C_ES")));
+
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+
+    JSONObject body = opAt(0, 1).getJSONObject("body");
+    assertEquals("C_ES", body.getString("country"));
+    assertEquals("R_MD", body.getString("region"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a stale region (gone, or of another country) is left out so the confirm cannot fail on it")
+  void aStaleRegionIsLeftOut() throws Exception {
+    when(lookups.regionById("R_MD")).thenReturn(
+        Optional.of(new OcrLookups.RegionRef("R_MD", "Madrid", "C_FR")));
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+    assertFalse(opAt(0, 1).getJSONObject("body").has("region"), "another country");
+
+    batches.clear();
+    when(lookups.regionById("R_MD")).thenReturn(Optional.empty());
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+    assertFalse(opAt(0, 1).getJSONObject("body").has("region"), "gone");
+  }
+
   @Test
   @DisplayName("a new vendor and a new product: the vendor and its address, then the product, in one batch; the invoice uses the created ids")
   void newMasterData() throws Exception {

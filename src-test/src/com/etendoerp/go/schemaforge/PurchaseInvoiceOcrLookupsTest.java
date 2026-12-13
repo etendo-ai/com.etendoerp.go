@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
@@ -339,8 +340,121 @@ class PurchaseInvoiceOcrLookupsTest {
   // ── products ───────────────────────────────────────────────────────────────
 
   @Nested
+  @DisplayName("vendor similarity (ETP-6361)")
+  class VendorSimilarity {
+
+    private org.hibernate.Session session;
+    private org.hibernate.query.NativeQuery<Object[]> probe;
+    private org.hibernate.query.NativeQuery<Object[]> similarity;
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    @BeforeEach
+    void arrange() {
+      PurchaseInvoiceOcrLookups.resetTrigramCache();
+      session = mock(org.hibernate.Session.class);
+      probe = mock(org.hibernate.query.NativeQuery.class);
+      similarity = mock(org.hibernate.query.NativeQuery.class);
+      when(dal.getSession()).thenReturn(session);
+      when(session.createNativeQuery(contains("pg_extension"))).thenReturn((org.hibernate.query.NativeQuery) probe);
+      when(session.createNativeQuery(contains("similarity("))).thenReturn((org.hibernate.query.NativeQuery) similarity);
+      when(similarity.setParameter(anyString(), any())).thenReturn(similarity);
+      when(similarity.setParameterList(anyString(), any(java.util.Collection.class))).thenReturn(similarity);
+      when(similarity.list()).thenReturn(List.of());
+      org.openbravo.model.ad.system.Client client = mock(org.openbravo.model.ad.system.Client.class);
+      when(client.getId()).thenReturn("CLIENT1");
+      OBContext context = mock(OBContext.class);
+      when(context.getCurrentClient()).thenReturn(client);
+      when(context.getReadableOrganizations()).thenReturn(new String[] { "ORG1" });
+      contextMock.when(OBContext::getOBContext).thenReturn(context);
+    }
+
+    @AfterEach
+    void forget() {
+      PurchaseInvoiceOcrLookups.resetTrigramCache();
+    }
+
+    @Test
+    @DisplayName("without pg_trgm nothing is asked of similarity(): an empty answer, so the transaction is never aborted")
+    void withoutTheExtensionNothingIsSearched() {
+      when(probe.list()).thenReturn(List.of());
+
+      assertTrue(lookups.similarVendors("Acme Logistica", 50, 10).isEmpty());
+
+      verify(session, never()).createNativeQuery(contains("similarity("));
+    }
+
+    @Test
+    @DisplayName("the extension is probed once and the answer is cached, positive or negative")
+    void theProbeIsCached() {
+      when(probe.list()).thenReturn(List.<Object[]>of(new Object[] { 1 }));
+
+      lookups.similarVendors("Acme Logistica", 50, 10);
+      lookups.similarVendors("Acme Logistica", 50, 10);
+
+      verify(session, times(1)).createNativeQuery(contains("pg_extension"));
+      verify(session, times(2)).createNativeQuery(contains("similarity("));
+    }
+
+    @Test
+    @DisplayName("a failed probe answers empty and is retried next time, not cached")
+    void aFailedProbeIsNotCached() {
+      when(probe.list()).thenThrow(new IllegalStateException("db down")).thenReturn(List.<Object[]>of(new Object[] { 1 }));
+
+      assertTrue(lookups.similarVendors("Acme Logistica", 50, 10).isEmpty());
+      verify(session, never()).createNativeQuery(contains("similarity("));
+
+      lookups.similarVendors("Acme Logistica", 50, 10);
+      verify(session, times(1)).createNativeQuery(contains("similarity("));
+    }
+
+    @Test
+    @DisplayName("with the extension, the rows become scored vendors (two decimals, capped at 100), tenant-visible only")
+    void rowsBecomeScoredVendors() {
+      when(probe.list()).thenReturn(List.<Object[]>of(new Object[] { 1 }));
+      BusinessPartner visible = mock(BusinessPartner.class);
+      BusinessPartner foreign = mock(BusinessPartner.class);
+      when(dal.get(BusinessPartner.class, "V1")).thenReturn(visible);
+      when(dal.get(BusinessPartner.class, "V2")).thenReturn(foreign);
+      tenantMock.when(() -> TenantOwnership.isVisibleToCurrentTenant(visible)).thenReturn(true);
+      tenantMock.when(() -> TenantOwnership.isVisibleToCurrentTenant(foreign)).thenReturn(false);
+      when(similarity.list()).thenReturn(List.of(new Object[] { "V1", "Acme", "85.7142857" },
+          new Object[] { "V2", "Other", "99" }));
+
+      List<OcrLookups.ScoredParty> found = lookups.similarVendors("Acme Logistica S.L.", 50, 10);
+
+      assertEquals(1, found.size());
+      assertEquals("V1", found.get(0).party().id());
+      assertEquals(new java.math.BigDecimal("85.71"), found.get(0).similarity());
+      verify(similarity).setParameter("term", "acme logistica");
+    }
+
+    @Test
+    @DisplayName("a blank name is not searched, and the extension is not even probed")
+    void aBlankNameIsNotSearched() {
+      assertTrue(lookups.similarVendors("  ", 50, 10).isEmpty());
+      assertTrue(lookups.similarVendors("", 50, 10).isEmpty());
+      verify(session, never()).createNativeQuery(contains("pg_extension"));
+    }
+  }
+
+  @Nested
   @DisplayName("products")
   class Products {
+
+    @Test
+    @DisplayName("ETP-6361: the limit of the two-argument form is the limit of the search; the one-argument form keeps 3")
+    void theLimitIsPassedThrough() throws Exception {
+      simMock.when(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(), anyInt(),
+          anyString())).thenReturn(new JSONObject().put("data", new JSONArray()));
+
+      lookups.productCandidates(List.of("Tornillo"), 10);
+      lookups.productCandidates(List.of("Tornillo"));
+
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(),
+          org.mockito.ArgumentMatchers.eq(10), anyString()));
+      simMock.verify(() -> NeoSimSearchEndpoint.searchTerm(anyString(), anyString(),
+          org.mockito.ArgumentMatchers.eq(3), anyString()));
+    }
 
     @Test
     @DisplayName("each description is one similarity search: Product, 3 candidates, from 50 %")

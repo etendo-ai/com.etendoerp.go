@@ -232,7 +232,7 @@ class InvoiceInboxConfirmSeedsTest {
       assertFalse(full.has("buildingNumber"), "the flag is off: no structured fields are sent");
       assertEquals(2, onlyCity.length());
       assertFalse(onlyCity.has("addressLine1"));
-      assertFalse(full.has("region"), "the region is never seeded");
+      assertFalse(full.has("region"), "no region is seeded unless the caller passes a checked one");
     }
   }
 
@@ -304,6 +304,101 @@ class InvoiceInboxConfirmSeedsTest {
       assertFalse(body.has("streetName"));
       assertFalse(body.has("buildingNumber"));
     }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON and an explicit buildingNumber: the address line is the street as it is "
+      + "(no split) and the number and the building name are used directly")
+  void explicitBuildingFieldsReplaceTheSplitWhenStructuredAddressIsEnabled() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 45").put("buildingNumber", "7B")
+          .put("buildingName", "Torre Norte").put("city", "Madrid"), "C_ES");
+
+      assertEquals("Calle Mayor 45", body.getString("streetName"));
+      assertEquals("7B", body.getString("buildingNumber"));
+      assertEquals("Torre Norte", body.getString("buildingName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON and only a buildingName: the street line is still split, the name is sent as typed")
+  void aBuildingNameAloneKeepsTheSplit() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 45").put("buildingName", "Torre Norte"), "C_ES");
+
+      assertEquals("Calle Mayor", body.getString("streetName"));
+      assertEquals("45", body.getString("buildingNumber"));
+      assertEquals("Torre Norte", body.getString("buildingName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON and no explicit building fields: the legacy split is the fallback")
+  void withoutExplicitBuildingFieldsTheSplitStillApplies() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 45").put("buildingNumber", " ").put("buildingName", ""), "C_ES");
+
+      assertEquals("Calle Mayor", body.getString("streetName"));
+      assertEquals("45", body.getString("buildingNumber"));
+      assertFalse(body.has("buildingName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag OFF: explicit building fields are never sent")
+  void explicitBuildingFieldsAreNotSentWhenTheFlagIsOff() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 45").put("buildingNumber", "7B")
+          .put("buildingName", "Torre Norte"), "C_ES", null);
+
+      assertEquals("Calle Mayor 45", body.getString("addressLine1"));
+      assertFalse(body.has("streetName"));
+      assertFalse(body.has("buildingNumber"));
+      assertFalse(body.has("buildingName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the checked region is seeded with and without the flag; none, no key")
+  void theCheckedRegionIsSeededWithAndWithoutTheFlag() throws Exception {
+    for (boolean enabled : new boolean[] { false, true }) {
+      try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+          MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(enabled)) {
+        accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+        JSONObject extracted = new JSONObject().put("address", "Calle 1").put("city", "Madrid");
+
+        assertEquals("R_MD", InvoiceInboxConfirmSeeds.addressBody(extracted, "C_ES", "R_MD")
+            .getString("region"), "flag " + enabled);
+        assertFalse(InvoiceInboxConfirmSeeds.addressBody(extracted, "C_ES", null).has("region"));
+        assertFalse(InvoiceInboxConfirmSeeds.addressBody(extracted, "C_ES", " ").has("region"));
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the printed country is the typed countryName, else the read country")
+  void thePrintedCountryPrefersTheTypedName() throws Exception {
+    assertEquals("France", InvoiceInboxConfirmSeeds.printedCountry(
+        new JSONObject().put("country", "ES").put("countryName", " France ")));
+    assertEquals("ES", InvoiceInboxConfirmSeeds.printedCountry(new JSONObject().put("country", "ES")));
+    assertEquals("", InvoiceInboxConfirmSeeds.printedCountry(null));
+    assertTrue(InvoiceInboxConfirmSeeds.hasUsableAddress(new JSONObject().put("countryName", "Norway")));
   }
 
   @Test

@@ -6,7 +6,7 @@
 # Tests comunes a ventas y compras (src-test/cells/compartidos/ventas-compras.txt)
 @incluye ventas-compras
 
-# --- con mocks (69)
+# --- con mocks (70)
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerTest
@@ -76,6 +76,7 @@ com.etendoerp.go.schemaforge.ocr.OcrSanitizerTest
 com.etendoerp.go.schemaforge.ocr.OcrUnitMatcherTest
 com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheckTest
 com.etendoerp.go.schemaforge.ocr.TaxIdNormalizerTest
+com.etendoerp.go.schemaforge.ocr.VendorNameNormalizerTest
 
 # --- integración (BD) (16)
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerNegativeQuantityIntegrationTest

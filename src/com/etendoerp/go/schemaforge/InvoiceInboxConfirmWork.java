@@ -259,8 +259,7 @@ final class InvoiceInboxConfirmWork {
     }
     JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
     String countryId = InvoiceInboxConfirmSeeds.countryId(
-        extracted == null ? "" : extracted.optString(InvoiceInboxConfirmSeeds.K_COUNTRY, ""),
-        InvoiceInboxLiveChecks.countries());
+        InvoiceInboxConfirmSeeds.printedCountry(extracted), InvoiceInboxLiveChecks.countries());
     if (!S_NEW.equals(vendor.optString(K_STATE, ""))
         || !InvoiceInboxConfirmSeeds.hasUsableAddress(extracted) || countryId == null) {
       throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
@@ -275,9 +274,25 @@ final class InvoiceInboxConfirmWork {
     ops.put(op(OP_VENDOR, SPEC_CONTACTS, K_BUSINESS_PARTNER, null, withOrganization(
         InvoiceInboxConfirmSeeds.vendorBody(extracted, categoryType, category))));
     ops.put(op(OP_ADDRESS, SPEC_CONTACTS, "locationAddress", OP_VENDOR,
-        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId)
+        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId,
+            checkedRegion(extracted, countryId))
             .put(K_BUSINESS_PARTNER, BatchService.REF_PREFIX + OP_VENDOR)));
     createdVendor = true;
+  }
+
+  /**
+   * The region of the address to create (ETP-6361): the stored one only while it still exists, is
+   * usable and belongs to the address' country; a stale or foreign one is left out rather than
+   * failing the confirm or storing an inconsistent address.
+   */
+  private String checkedRegion(JSONObject extracted, String countryId) {
+    String regionId = extracted == null ? "" : extracted.optString(InvoiceInboxConfirmSeeds.K_REGION,
+        "");
+    if (StringUtils.isBlank(regionId)) {
+      return null;
+    }
+    return lookups.regionById(regionId).filter(region -> countryId.equals(region.countryId()))
+        .map(OcrLookups.RegionRef::id).orElse(null);
   }
 
   private void planProducts(JSONArray ops) throws JSONException {

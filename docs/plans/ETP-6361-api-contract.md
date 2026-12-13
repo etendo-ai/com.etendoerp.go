@@ -144,3 +144,68 @@ Java and SPA keep independent copies of the totals cases (SPA: `tools/app-shell/
 Java: `src-test/resources/com/etendoerp/go/schemaforge/ocr/invoice-inbox-totals-cases.json`). The new cases carry
 `"globalDiscount": "<percent>"` at case level and, in `expected`, `discount` (total discount amount), `base`
 (AFTER the discount), `linesBase` (before it), `taxes[]` (bases after the discount) and `linesTotal`.
+
+## 7. Matching bands and new-vendor address (follow-up)
+
+Contract of the document (`CURRENT_DATA`) after the matching follow-up. Full rules: `neo-headless.md`
+(*Matching*, `newVendor`).
+
+### 7.1 Vendor
+
+Tax id and unique exact name keep linking as before (`matchedBy` `taxId` / `name`). Otherwise the best
+whole-name similarity `s` (0-100) decides, over active vendors of the tenant, never over a partner whose
+tax id contradicts the printed one:
+
+| `s` | Result |
+|-----|--------|
+| `< 70` | `new` (name printed) or `none`; no candidates |
+| `>= 70` | `linked`, `matchedBy: similarity`, `similarity: s`, up to 3 `candidates` with numeric `similarity`, `candidates[0].probable = true` |
+
+The backend never encodes a collapse: the SPA shows the list EXPANDED for `70 <= s <= 80` (80 included) and COLLAPSED above 80. `vendor.similarity` is dropped when
+the user picks a vendor (`selectVendor`) or creates one (`newVendor`).
+
+```json
+{ "state": "linked", "matchedBy": "similarity", "id": "V1", "name": "Acme Logistica", "similarity": 85.71,
+  "candidates": [{ "id": "V1", "name": "Acme Logistica", "taxId": "A28000727", "similarity": 85.71, "probable": true },
+                 { "id": "V2", "name": "Acme Logistics", "taxId": "", "similarity": 70, "probable": false }] }
+```
+
+### 7.2 Product (per line)
+
+Whole-string similarity `t` of the best candidate (10 requested, re-ranked, 3 kept, under 50 dropped):
+
+| Result | Shape |
+|--------|-------|
+| unique exact name | `linked`, `matchedBy: exact` |
+| `t >= 70` | `linked`, `matchedBy: suggested`, `similarity: t`, candidates with numeric `similarity` |
+| `50 <= t < 70` | `ambiguous`, `id: null`, `similarity: t`, candidates listed, nothing preselected |
+| none `>= 50` | `new` |
+
+An `ambiguous` product keeps the document in `ERROR` / `MISSING_FIELDS` (`line[i].product`), so confirm is
+refused until the reviewer decides.
+
+```json
+{ "state": "ambiguous", "id": null, "similarity": 63,
+  "candidates": [{ "id": "P1", "name": "Servicios web", "similarity": 63 },
+                 { "id": "P2", "name": "Servicio webs pro", "similarity": 55 }] }
+```
+
+### 7.3 `newVendor` address keys
+
+`fields.buildingNumber` (max 16) and `fields.buildingName` (max 35) only with `structured-address-for-sepa`
+ON (OFF: ignored, not stored). `fields.region` is a `c_region` id (`""` / `null` clears), valid with or
+without the flag. Errors: 422 `invalid_value` (too long), 422 `unknown_region`, 422
+`region_country_mismatch` (`error.field = region`). They are stored in `vendor.extracted` together with
+`regionName` and echoed in the document read. On confirm, with the flag ON and an explicit `buildingNumber`,
+the contact address uses it instead of splitting the address line (a `buildingName` alone still splits the
+line into street and number and is sent as typed); `region` is always seeded when it is
+still valid for the country (a stale one is left out). The country is the typed `countryName` (else the
+read `country`); `validation.missing` keeps `vendorAddress` unchanged.
+
+### 7.4 Known limitations (follow-up)
+
+- The vendor similarity query scans every active vendor of the tenant and normalizes each name on the fly (no functional `pg_trgm` index): fine for thousands of vendors, to be revisited for very large catalogs (W7).
+- Without the `pg_trgm` extension the similarity search is skipped (empty answer) and vendors fall to `new` / `none`.
+- (S2) The Java and SQL normalizers can diverge on databases with C/POSIX collation for non-ASCII letters outside the fold map (e.g. `ł`, `ø`, `ß`), lowering the score; a DB test comparing `VendorNameNormalizer.sqlExpression` with `normalize()` would pin the pair.
+- (S5) When two vendors normalize to the same name (e.g. "ACME SA" vs "ACME SL" after suffix stripping) the tie-break pre-selects one at 100 % and the SPA shows it collapsed; consider expanding the list when the top two similarities are equal.
+- (S6) The SPA's `extractedCountry` uses `countryName ?? country` while the backend skips a blank `countryName`; they diverge only if `countryName` is stored as `""` (the picker never sends that today).

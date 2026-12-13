@@ -70,6 +70,25 @@ public interface OcrLookups {
     }
   }
 
+  /**
+   * A partner with its whole-name similarity to a printed name (ETP-6361).
+   *
+   * @param party      the partner
+   * @param similarity the whole-name similarity, 0 to 100 (scale 2)
+   */
+  record ScoredParty(Party party, BigDecimal similarity) {
+  }
+
+  /**
+   * A region of a country (ETP-6361), to validate the region of a vendor to create.
+   *
+   * @param id        the region id
+   * @param name      the region name
+   * @param countryId the id of the country it belongs to
+   */
+  record RegionRef(String id, String name, String countryId) {
+  }
+
   /** What the review panel shows of a vendor next to its name (ETP-6050). */
   final class VendorDetails {
     private final String name;
@@ -593,6 +612,23 @@ public interface OcrLookups {
   }
 
   /**
+   * Vendors whose whole name is similar to the printed one (ETP-6361): both names normalized (lower
+   * case, no accents, no punctuation, no legal suffix such as SL or SA) and compared as a whole, so
+   * a short text inside a longer name never scores near 100. Only the session's readable active
+   * vendors, from the similarity floor of {@code minPercent}, best first, ties by name.
+   *
+   * <p>Default: no similarity search, so an implementation that does not support it never matches.</p>
+   *
+   * @param name       the vendor name as read
+   * @param minPercent the lowest similarity worth returning, 0 to 100
+   * @param limit      the most rows to return
+   * @return the vendors with their similarity, empty when none or the search failed
+   */
+  default List<ScoredParty> similarVendors(String name, int minPercent, int limit) {
+    return List.of();
+  }
+
+  /**
    * The tax id stored for a vendor (ETP-6048), to tell two vendors of the same name apart.
    *
    * <p>Default: unknown, which reads as "no tax id on file".</p>
@@ -888,6 +924,31 @@ public interface OcrLookups {
   }
 
   /**
+   * A region the session can use, by id (ETP-6361).
+   *
+   * <p>Default: nothing is found, so an implementation that does not support it never resolves.</p>
+   *
+   * @param id the region id
+   * @return the region, empty when it does not exist, is inactive or is not readable
+   */
+  default Optional<RegionRef> regionById(String id) {
+    return Optional.empty();
+  }
+
+  /**
+   * The country a printed country name stands for (ETP-6361), as a new vendor's address is created
+   * with: a blank name is the default country (Spain), a printed one is matched by ISO code or name.
+   *
+   * <p>Default: unknown.</p>
+   *
+   * @param printed the country as printed or typed, may be blank
+   * @return the country id, empty when nothing matches (never a guess)
+   */
+  default Optional<String> countryIdByPrinted(String printed) {
+    return Optional.empty();
+  }
+
+  /**
    * A vendor the session can use, by id.
    *
    * @param id the partner id
@@ -919,6 +980,21 @@ public interface OcrLookups {
    * @return one list per description (empty when nothing is similar), same order
    */
   List<List<Candidate>> productCandidates(List<String> descriptions);
+
+  /**
+   * As {@link #productCandidates(List)}, asking the search for up to {@code limit} candidates per
+   * description instead of its usual three (ETP-6361): the invoice inbox re-ranks them by
+   * whole-string similarity, which the search itself does not order by.
+   *
+   * <p>Default: the usual answer, whatever the limit.</p>
+   *
+   * @param descriptions one per line, blank allowed
+   * @param limit        the most candidates per description
+   * @return one list per description, same order
+   */
+  default List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
+    return productCandidates(descriptions);
+  }
 
   /**
    * Reads the product memory for OCR lines when their entity opts in.

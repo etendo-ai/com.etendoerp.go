@@ -66,6 +66,8 @@ final class InvoiceInboxMessages {
   static final String UNKNOWN_CATEGORY = "ETGO_InvoiceInboxUnknownCategory";
   static final String UNKNOWN_UOM = "ETGO_InvoiceInboxUnknownUom";
   static final String UNKNOWN_TAX = "ETGO_InvoiceInboxUnknownTax";
+  static final String UNKNOWN_REGION = "ETGO_InvoiceInboxUnknownRegion";
+  static final String REGION_COUNTRY_MISMATCH = "ETGO_InvoiceInboxRegionCountryMismatch";
   static final String INVALID_CURRENCY = "ETGO_InvoiceInboxInvalidCurrency";
   static final String NOT_VALID = "ETGO_InvoiceInboxNotValid";
   static final String NOT_CONFIRMABLE = "ETGO_InvoiceInboxNotConfirmable";
@@ -132,6 +134,8 @@ final class InvoiceInboxMessages {
       Map.entry(UNKNOWN_CATEGORY, "The product category does not exist or cannot be used."),
       Map.entry(UNKNOWN_UOM, "The unit of measure does not exist or cannot be used."),
       Map.entry(UNKNOWN_TAX, "The tax does not exist or cannot be used on this document."),
+      Map.entry(UNKNOWN_REGION, "The region does not exist or cannot be used."),
+      Map.entry(REGION_COUNTRY_MISMATCH, "The region does not belong to the country of the vendor."),
       Map.entry(INVALID_CURRENCY, "The currency does not exist or cannot be used on this "
           + "document: choose one of the currencies registered for the organization."),
       Map.entry(NOT_VALID, "The document is not complete: @missing@."),

@@ -2552,21 +2552,37 @@ is a warning, not an error.
 
 **Matching** (`InboxMatcher`, in `ocr/`, names no document type; the type's lookups are
 `PurchaseInvoiceOcrLookups`):
-- Vendor: by tax id first (`vendorsByTaxId`, with or without VAT prefix; one hit `linked`, several
-  `ambiguous`), then by name: `linked` only for a unique exact normalized name with no conflicting
-  tax id; a contains hit stays `ambiguous`; nothing is `new` (name read) or `none`. A name search (exact or
-  partial) classifies each candidate in three tiers (ETP-6051). **Certain**: the unique exact name, or the
-  tax id match, with no tax id conflict: `linked`. **Probable**: partial or repeated name matches where no tax
-  id conflicts (one side may lack it): `ambiguous`, ordered best first (exact name, then closest name length).
-  **Weak**: both tax ids present and different: listed after the others and never probable. Every candidate
-  carries an explicit boolean `probable` (`header.vendor.candidates[i].probable`): `true` only on the first one
-  and only when the best non-conflicting candidate is strictly better than the next (a tie leaves all of them
-  `false`); an `ambiguous` result from a tax id search, or from an exact name that contradicts the stored tax
-  id, has every candidate `false`. When every name hit is weak the result is `new` with no candidates. The key
-  is absent only on documents stored before it existed. The name search reads up to 100 rows and keeps 10
-  candidates.
-- Products per line: `OcrProductMatch.classify` as is (`AUTO_MATCHED` -> `linked`, `SUGGESTED` ->
-  `ambiguous`, `NONE` -> `new`).
+- Vendor (ETP-6361): by tax id first (`vendorsByTaxId`, with or without VAT prefix; one hit `linked` /
+  `matchedBy: taxId`, several `ambiguous` with every candidate `probable: false`), then by name. A unique
+  exact normalized name with no conflicting tax id is `linked` / `matchedBy: name`; a unique exact name whose
+  tax id is present on both sides and different stays `ambiguous` with that ONE candidate (nothing
+  preselected, confirm blocked until the reviewer chooses or creates the vendor). Everything else is
+  scored by WHOLE-NAME similarity (0-100, two decimals; contained text is never 100) between the printed
+  name and each active vendor of the tenant, both in the same normal form (`VendorNameNormalizer`, Java
+  and SQL twin: lower case, no accents, no punctuation, legal suffixes `SL SLU SA SAU LDA LTD INC GMBH SRL
+  SPA BV LLC` removed as whole words, never the first word). The score is the database's pg_trgm
+  `similarity()` (`OcrLookups.similarVendors`: floor 50, best first, ties by name then id, up to 3 kept). Without the
+  `pg_trgm` extension (checked once and cached) the search answers empty and `similarity()` is never issued,
+  so the processor's transaction is not aborted: the vendor then falls to `new` / `none`.
+  A partner whose tax id is present on both sides and different is excluded (a conflict never links). With
+  the best similarity `s`: `s < 70` keeps the existing flow (`new` when the document names the vendor,
+  else `none`; no candidates); `s >= 70` is `linked` / `matchedBy: similarity`, `id` the best, `similarity`
+  = `s` (number), `candidates` (up to 3) each with a numeric `similarity` and `probable: true` only on the
+  first. The backend does not encode any collapse: the SPA decides how to show the band (the candidate list
+  is shown EXPANDED for `70 <= similarity <= 80`, 80 included, and COLLAPSED above 80). A manual choice (`selectVendor` / `newVendor`) drops `similarity`; a reprocess re-matches
+  every vendor the matcher chose (also by similarity) and keeps the user's.
+- Products per line (ETP-6361, inbox only; the OCR review / MCP flows keep `OcrProductMatch`): the search
+  is asked for 10 candidates per line and re-ranked here by `text_similarity_percent` (the whole string,
+  not `similarity_percent`, which scores a contained text as 100): similarity descending, then name, then
+  id; below 50 dropped; 3 kept. A unique exact normalized name is `linked` / `matchedBy: exact`. The best
+  `>= 70` is `linked` / `matchedBy: suggested` (best preselected, `similarity` on the line and on every
+  candidate, numeric). The best in `[50, 70)` is `ambiguous` (candidates listed, `id` null, nothing
+  preselected, the line `similarity` is the best). No candidate `>= 50` is `new`. There is no link by
+  similarity alone any more (`matchedBy: similarity` is never produced for a product). With supplier
+  memory: a single history product is still `linked` / `matchedBy: history`, conflicting history with no
+  catalog candidate stays `ambiguous` with the history alternatives. An `ambiguous` product is
+  `line[i].product` in `validation.missing`, so the document is `ERROR` / `MISSING_FIELDS` and confirm is
+  refused until the reviewer chooses one (`selectProduct`) or declares it new.
 - Tax per line: `resolved` (vendor with address), `pending_vendor` (new vendor or no address; valid
   only when the line prints a rate), `no_tax_at_rate`, `unknown`.
 - Duplicate: linked vendor + document number against non-voided purchase invoices
@@ -2598,10 +2614,12 @@ document is untrusted data):
 ```json
 { "version": 1,
   "header": {
-    "vendor": { "state": "linked|ambiguous|new|none", "matchedBy": "taxId|name", "id": null,
-      "name": "...", "candidates": [{ "id": "", "name": "", "taxId": "", "probable": false }],
+    "vendor": { "state": "linked|ambiguous|new|none", "matchedBy": "taxId|name|similarity|manual", "id": null,
+      "name": "...", "similarity": 78.5,
+      "candidates": [{ "id": "", "name": "", "taxId": "", "similarity": 78.5, "probable": false }],
       "extracted": { "name": "", "taxId": "", "address": "", "postalCode": "", "city": "",
-        "country": "", "email": "", "phone": "" },
+        "country": "", "email": "", "phone": "", "countryName": "", "buildingNumber": "",
+        "buildingName": "", "region": "c_region id", "regionName": "" },
       "addressState": "PRESENT|MISSING|UNKNOWN", "locationId": null },
     "documentNo": "", "invoiceDate": "yyyy-MM-dd|null", "invoiceDateRaw": "",
     "totalAmount": 0.0, "totalSource": "printed|lines",
@@ -2613,8 +2631,9 @@ document is untrusted data):
       "taxId": "", "orgTaxId": "" } },
   "lines": [{ "index": 0, "description": "", "quantity": 1, "unitPrice": 10.0, "taxRate": 21,
     "taxLabel": "",
-    "product": { "state": "linked|ambiguous|new", "id": null, "matchedBy": "exact|similarity|suggested|manual",
-      "candidates": [{ "id": "", "name": "", "similarity": "92" }] },
+    "product": { "state": "linked|ambiguous|new", "id": null, "matchedBy": "exact|suggested|history|manual",
+      "similarity": 78.5,
+      "candidates": [{ "id": "", "name": "", "similarity": 78.5 }] },
     "tax": { "state": "resolved|pending_vendor|no_tax_at_rate|unknown", "id": null, "name": "",
       "rate": 21, "candidates": [] } }],
   "validation": { "valid": false, "missing": ["vendor", "invoiceDate", "amount", "lines",
@@ -2759,7 +2778,7 @@ key, non-object, missing `index`/`id`: 400 `invalid_request`; no `updated`: 400 
 | `addLine` | none | `{index: max+1, manual: true, description:"", quantity:1, unitPrice:0, product:none}` (`manual` = ETP-6051 marker of a line the user added: written only here, never accepted from a request, absent on OCR and legacy lines); `taxRate` = the previous (last) line's, else the vendor address' default tax and its rate; `pending_vendor` without address; over 100 lines: 422 `too_many_lines` |
 | `removeLine` | `index` | 422 `line_not_found` when absent |
 | `selectVendor` | `id` | must resolve through `OcrLookups.vendorById` (else 422 `unknown_vendor`); `vendor = linked, matchedBy manual`, address state/location read again, taxes rebuilt |
-| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`) | patch of `vendor.extracted`; `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
+| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `buildingNumber`, `buildingName`, `region`) | patch of `vendor.extracted`. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to, in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
 | `selectProduct` | `index`, `id` | `OcrLookups.productById` (else 422 `unknown_product`); `product = linked, matchedBy manual`. **ETP-6051, manual lines only** (`line.manual === true`, see *Manual line pricing*): it ALWAYS takes the price list price, overwriting the current `unitPrice` (typed, or the previous product's), as the purchase-invoice window does; with no usable list price the current `unitPrice` is left as is. An OCR/legacy line is never touched |
 | `newProduct` | `index`, `name?`, `categoryId?`, `uomId?` | `product = new` with `new = {name, categoryId, uomId, categorySource, uomSource}`: ONLY ids (and their sources) are stored, validated by `OcrLookups.productCategoryById` / `uomById` (422 `unknown_category` / `unknown_uom`); `null` clears (and drops the source). A field the operation does not mention keeps its stored value and source; naming the id already stored keeps its source (`ocr`/`default`) and changes nothing; naming another id stores it with `categorySource`/`uomSource = manual`. From a line that was not `new` (ambiguous, none, linked) the base is what the worker would have pre-filled for it (printed unit, defaults: see *New product pre-fill*), so an unmodified "create" takes that data. `review` and `apply` answers add `new.category` and `new.uom` (names) at read time from those ids, in the request language (`NeoTrl`, active and tenant-visible rows; no name when the id no longer resolves); the sources travel as stored. A name stored by an earlier version is ignored and replaced |
 | `setCurrency` | `currencyId` | the user picks the document currency (ETP-6051). The id must be an active currency of the system or of the row's tenant, else 422 `invalid_currency`; a DIFFERENT id must also be the organization currency or one the invoice's own selector offers (`CurrencyOptionsHandler.selectableCurrencies`: a conversion range to or from the organization currency), else the same 422. The id already stored skips that check (it may be a vendor default with no conversion; the live verdict decides whether `exchangeRate` stays a blocker). Stores `header.currencyId` and `currencySource = manual` (so a later vendor change keeps it), drops `currencyUnavailable` and the `currency_symbol_ambiguous` notice. A different id marks `ADJUSTED` (`InvoiceInboxAdjustedPolicy.currencyChanged`); the same id as stored changes nothing and does not mark, but still persists when it was not yet the user's choice (source not `manual`, or `currencyUnavailable` set), which clears the blocker without an adjustment. No custom rate is accepted and line prices are never re-priced |
@@ -2866,8 +2885,9 @@ one minimal unit per distinct tax). Cases carry optional `scale` per case and `t
 per line, and `docTaxAmount` on the expected tax rows of a line-based tax.
 
 **Product matching in the inbox.** Entities without OCR memory keep the ETP-6051 catalog
-policy. A single same-name or highest similarity match is linked, and a doubtful candidate is
-linked as `matchedBy: "suggested"` with alternatives retained for review.
+policy through `OcrProductMatch` (OCR review, MCP). The invoice inbox no longer uses it (ETP-6361):
+see *Matching* above (exact name, `suggested` from 70 %, `ambiguous` from 50 % to under 70 %, `new`
+below).
 
 **Optional OCR product memory (ETP-6364).** The line entity may reference a writable internal
 text column through `ETGO_SF_ENTITY.OCR_MEMORY_COLUMN_ID`. The configuration comes from
@@ -2881,9 +2901,9 @@ The inbox first looks for that text in active lines of completed or closed purch
 the linked supplier in the current client and readable organizations. The same text resolves
 automatically with `matchedBy: "history"` when it identifies one active product. Conflicting history
 allows the catalog policy to resolve a confident match, and otherwise the reviewer must choose.
-The opt-in catalog policy uses exact/normalized matches, whole-string similarity or a unique safe
-typo match. A partial name or an unresolved candidate appears as `ambiguous`. Standalone purchase
-invoice OCR keeps its existing catalog policy.
+When the history does not resolve a line, the inbox ranks the catalog by whole-string similarity as
+described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). Standalone
+purchase invoice OCR keeps its existing catalog policy.
 
 **`ADJUSTED`** is sticky (only ever set) and decided in ONE place, `InvoiceInboxAdjustedPolicy`. An
 operation marks when it changes what is stored (compared at the stored scale, `10` equals `10.0000`,

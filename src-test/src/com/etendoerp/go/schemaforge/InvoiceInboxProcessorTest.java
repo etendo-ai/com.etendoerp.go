@@ -239,8 +239,8 @@ class InvoiceInboxProcessorTest {
     });
     when(fake.vendorAddress("V1")).thenReturn(new Address(AddressState.PRESENT, "LOC1"));
     when(fake.duplicates(anyString(), anyString())).thenReturn(new Duplicates(true, List.of()));
-    when(fake.productCandidates(any())).thenReturn(List.of(List.of(
-        new Candidate("P1", "Widget", "99"))));
+    when(fake.productCandidates(any(), anyInt())).thenReturn(List.of(List.of(
+        new Candidate("P1", "Widget", "99", "99", "fuzzy"))));
     when(fake.defaultTax(anyString(), any(), any())).thenReturn(new TaxAnswer(true,
         new Tax("T21", "IVA 21%", new BigDecimal("21")), List.of()));
     return fake;
@@ -748,7 +748,7 @@ class InvoiceInboxProcessorTest {
     verify(row, org.mockito.Mockito.atLeastOnce()).setErrorCode(code.capture());
     assertEquals("FOREIGN_RECEIVER", code.getValue());
     verify(lookups, never()).vendorsByTaxId(anyString(), anyInt());
-    verify(lookups, never()).productCandidates(any());
+    verify(lookups, never()).productCandidates(any(), anyInt());
     verify(store, never()).fail(anyString(), anyString());
     verify(row).setProcessingLease(null);
   }
@@ -975,7 +975,7 @@ class InvoiceInboxProcessorTest {
     answer.getJSONArray("line_items").getJSONObject(0).put("unit", "kg");
     when(client.extract(any(File.class), any(OcrDocType.class)))
         .thenReturn(new JSONObject().put("answer", answer));
-    when(lookups.productCandidates(any())).thenReturn(List.of(List.of()));
+    when(lookups.productCandidates(any(), anyInt())).thenReturn(List.of(List.of()));
     when(lookups.uomByPrintedUnit("kg")).thenReturn(Optional.of(new Party("U-KG", "Kilogramo")));
     when(lookups.defaultProductCategory(ORG)).thenReturn(Optional.of(new Party("C-DEF", "General")));
 
@@ -1011,7 +1011,7 @@ class InvoiceInboxProcessorTest {
   @Test
   @DisplayName("the summary columns the confirm needs are written with the document: new products and the total warning")
   void theSummaryColumnsAreSyncedWithTheDocument() throws Exception {
-    when(lookups.productCandidates(any())).thenReturn(List.of(List.of()));
+    when(lookups.productCandidates(any(), anyInt())).thenReturn(List.of(List.of()));
     JSONObject answer = answerWith(ORG_TAX_ID).put("total_amount", 500.0);
     when(client.extract(any(File.class), any(OcrDocType.class)))
         .thenReturn(new JSONObject().put("answer", answer));

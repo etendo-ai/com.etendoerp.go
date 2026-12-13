@@ -139,7 +139,7 @@ final class InvoiceInboxLiveChecks {
     if (!InvoiceInboxConfirmSeeds.hasUsableAddress(extracted)) {
       return false;
     }
-    String printed = extracted.optString(InvoiceInboxConfirmSeeds.K_COUNTRY, "");
+    String printed = InvoiceInboxConfirmSeeds.printedCountry(extracted);
     return StringUtils.isBlank(printed)
         || InvoiceInboxConfirmSeeds.countryId(printed, countries()) != null;
   }
