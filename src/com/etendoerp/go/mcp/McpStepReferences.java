@@ -105,7 +105,7 @@ final class McpStepReferences {
       String name = text.substring(McpRoutineSteps.PARAM_PREFIX.length());
       return ctx.run.params.containsKey(name) ? ctx.run.params.get(name) : McpRoutineSteps.ABSENT;
     }
-    if (ctx.run.profile.advanced && ctx.hasItem && McpRoutineSteps.isItemRef(text)) {
+    if (ctx.hasItem && McpRoutineSteps.isItemRef(text)) {
       return itemValue(text, ctx, missingIsAbsent);
     }
     return text;
@@ -118,7 +118,7 @@ final class McpStepReferences {
     if (path.isEmpty()) {
       return ctx.item == null ? JSONObject.NULL : ctx.item;
     }
-    Object found = walk(ctx.item, McpRoutineSteps.segments(path), 0, true);
+    Object found = walk(ctx.item, McpRoutineSteps.segments(path), 0);
     if (found instanceof Missing && missingIsAbsent) {
       return McpRoutineSteps.ABSENT;
     }
@@ -156,7 +156,7 @@ final class McpStepReferences {
       }
       return source.recordId;
     }
-    Object found = walk(source.body, McpRoutineSteps.segments(path), 0, profile.advanced);
+    Object found = walk(source.body, McpRoutineSteps.segments(path), 0);
     if (found instanceof Missing && missingIsAbsent) {
       return McpRoutineSteps.ABSENT;
     }
@@ -178,21 +178,21 @@ final class McpStepReferences {
   }
 
   /**
-   * Follows {@code segs} from {@code from}. With {@code star}, a {@code *} over an array maps the
-   * rest of the path over its elements and collects the values found (elements that lack it are
-   * left out, so a skipped iteration does not break the path).
+   * Follows {@code segs} from {@code from}. A {@code *} over an array maps the rest of the path
+   * over its elements and collects the values found (elements that lack it are left out, so a
+   * skipped iteration does not break the path).
    *
    * @return the value, or a {@link Missing} naming the segment that was not there
    */
-  private static Object walk(Object start, List<String> segs, int from, boolean star) {
+  private static Object walk(Object start, List<String> segs, int from) {
     Object current = start;
     for (int i = from; i < segs.size(); i++) {
       String seg = segs.get(i);
-      if (star && McpRoutineSteps.STAR.equals(seg) && current instanceof JSONArray) {
+      if (McpRoutineSteps.STAR.equals(seg) && current instanceof JSONArray) {
         JSONArray in = (JSONArray) current;
         JSONArray out = new JSONArray();
         for (int k = 0; k < in.length(); k++) {
-          Object value = walk(in.opt(k), segs, i + 1, true);
+          Object value = walk(in.opt(k), segs, i + 1);
           if (!(value instanceof Missing) && value != null && value != JSONObject.NULL) {
             out.put(value);
           }

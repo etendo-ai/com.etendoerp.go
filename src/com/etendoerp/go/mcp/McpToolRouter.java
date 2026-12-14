@@ -339,7 +339,7 @@ public class McpToolRouter {
       // ETP-6236: every step is a call of this same router, under the same role and scopes.
       case McpConstants.TOOL_NEO_ROUTINE:
         return McpRoutineTool.route(arguments,
-            (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes));
+            (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes), stepChecker(scopes));
       // ETP-6568: the consolidated report and upload tools. `purpose` picks the upload handler.
       case McpConstants.TOOL_NEO_REPORT:
         return handleReport(specName, arguments, true);
@@ -1930,26 +1930,31 @@ public class McpToolRouter {
     boolean stepsFlag = McpBatchStepsFlag.isEnabled();
     if (stepsFlag && arguments != null && arguments.has(McpBatchSteps.PARAM_STEPS)) {
       return McpBatchSteps.route(arguments,
-          (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes),
-          (stepTool, stepArgs) -> {
-            // The static check of a step, before anything runs: the scope of its tool and, when
-            // it names its spec literally, the role's access to it. Each step is checked again,
-            // for real, when it is routed.
-            McpAuthorizationService.authorizeToolCall(stepTool, scopes);
-            Object spec = stepArgs == null ? null : stepArgs.opt("spec");
-            if (spec instanceof String && !((String) spec).startsWith("$")) {
-              OBContext.setAdminMode();
-              try {
-                authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
-              } finally {
-                OBContext.restorePreviousMode();
-              }
-            }
-          });
+          (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes), stepChecker(scopes));
     }
     JSONObject stepsOnlyKey = stepsFlag && arguments != null
         ? McpBatchSteps.rejectStepsOnlyKeys(arguments) : null;
     return stepsOnlyKey != null ? stepsOnlyKey : handleBatch(arguments);
+  }
+
+  /**
+   * The static check of a step of {@code etendo_routine} or {@code etendo_batch} steps, before
+   * anything runs: the scope of its tool and, when it names its spec literally, the role's access
+   * to it. Each step is checked again, for real, when it is routed.
+   */
+  private McpStepsPlan.StepChecker stepChecker(Set<String> scopes) {
+    return (stepTool, stepArgs) -> {
+      McpAuthorizationService.authorizeToolCall(stepTool, scopes);
+      Object spec = stepArgs == null ? null : stepArgs.opt("spec");
+      if (spec instanceof String && !((String) spec).startsWith("$")) {
+        OBContext.setAdminMode();
+        try {
+          authorizeSpecAccess((String) spec, resolveAccessMethod(stepTool));
+        } finally {
+          OBContext.restorePreviousMode();
+        }
+      }
+    };
   }
 
   /**

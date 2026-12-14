@@ -587,9 +587,9 @@ class McpBatchStepsTest {
     JSONObject a = new JSONObject("{\"b\":1,\"a\":2}");
     JSONObject b = new JSONObject("{\"a\":2,\"b\":1}");
 
-    assertEquals(McpBatchSteps.planHash(a, null, null), McpBatchSteps.planHash(b, null, null));
-    assertNotEquals(McpBatchSteps.planHash(a, null, null),
-        McpBatchSteps.planHash(a, obj().put("x", 1), null));
+    assertEquals(McpStepsPlan.planHash(a, null, null), McpStepsPlan.planHash(b, null, null));
+    assertNotEquals(McpStepsPlan.planHash(a, null, null),
+        McpStepsPlan.planHash(a, obj().put("x", 1), null));
   }
 
   @Test
