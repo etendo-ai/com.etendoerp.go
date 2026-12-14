@@ -2535,6 +2535,23 @@ Multi-node safe: the claim is
 WHERE status = 'PROCESSING' AND (processing_lease IS NULL OR processing_lease < now())
 AND processing_attempts < 3` (database clock; 1 row updated = this node owns the pass).
 
+**The extraction clock (ETP-6615).** The row measures how long it was in `PROCESSING`, with the
+database clock (wall time: it includes queue time and worker or OCR outages, and a row whose values
+exceed 0-86400 s keeps them but its confirmed event is sent without the three properties, see
+`docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current pass, `NULL` outside `PROCESSING`) and
+`EXTRACTION_SECONDS` (sum of all passes, reprocesses included). `InvoiceInboxIntake.ingest` starts it
+(`extraction_started = now()` just before the commit; the new row also gets `extraction_seconds = 0`,
+`review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it, keeping the sum. It stops, in the
+very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at every exit of
+`PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease` (the release branch is NOT an
+exit: the row stays `PROCESSING`), `failExhausted`, and the final writes `persist` /
+`persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the commit). A
+row created before the columns keeps `NULL` for ever ("not measured", see Confirm). All four columns
+are written with native SQL that never sets `UPDATED`, so none of it can make the open panel's token
+stale; consequently **any DAL writer of an inbox row must take `FOR UPDATE` BEFORE loading it**
+(Apply, MarkReviewed, ConfirmWork, the Processor already do), or its flush would overwrite seconds a
+concurrent time write just added.
+
 **One document, one isolated unit.** Context: the row's user, client and organization with the
 user's default role (else any active role of the user in the client), admin mode; access is not
 re-validated on resume. The OCR runs outside any transaction; the extraction is stored write-once
@@ -3125,7 +3142,8 @@ dropped on the next write.
   still translates the refusals by `error.code` / failure code.
 
 **Confirm (ETP-6051): `confirm`.** `POST /sws/neo/invoice-inbox/header/{id}/action/confirm`, optional body
-`{"updated": "<token>"}` (no other key), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
+`{"updated": "<token>", "timing": {"shareMs": n}}` (no other key; `timing` is ETP-6615, see the KPI
+bullet), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
 split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`, `...Attachment`,
 `...Failure`). ONE document per request: a batch is the SPA sending one request per document, so a
 failure never touches its neighbours. Hidden from MCP like the other actions of the inbox (§4.12.9).
@@ -3252,9 +3270,45 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   never compared**: a document whose printed total differs from its lines is created with the lines' total,
   like any purchase invoice (product decision 4: the mismatch warns and does not block).
 - **KPI.** The confirm NEVER writes `ADJUSTED`. After the commit, only on the first transition, it emits
-  `backend_invoice_inbox_document_confirmed` {`adjusted`, `account_id`} (`InvoiceInboxTelemetry`, same bounded
+  `backend_invoice_inbox_document_confirmed` {`adjusted`, `account_id`, and (ETP-6615) `extraction_seconds`,
+  `review_seconds`, `processing_seconds`} (`InvoiceInboxTelemetry`, same bounded
   background sender as the other backend KPIs; `adjusted` added to the telemetry allow-list). The row is the
   source of truth (`status = CONFIRMED`, `adjusted`); the event can be re-derived.
+- **Processing time (ETP-6615).** Four nullable columns of `ETGO_INCOMING_DOCUMENT` (AD columns, no `AD_FIELD`):
+  `EXTRACTION_SECONDS`, `REVIEW_SECONDS`, `PROCESSING_SECONDS` (`DECIMAL(14,3)`, DAL `extractionSeconds` /
+  `reviewSeconds` / `processingSeconds`) and `EXTRACTION_STARTED` (`TIMESTAMP`, internal clock, `NULL` outside
+  `PROCESSING`). `processing_seconds = extraction_seconds + review_seconds`, written ONCE, right
+  after the confirm unit commits, by `InvoiceInboxTiming.freezeAtConfirm` (own short transaction, native
+  `UPDATE ... WHERE status = 'CONFIRMED' AND processing_seconds IS NULL RETURNING ...`; it never throws: a failure
+  is logged and the document stays confirmed without times). Before the sum, `review_seconds` receives the
+  confirm's share: `timing.shareMs` of the body (the SPA's batch dialog time divided by the number of documents,
+  clamped to 600000 ms; a malformed `timing` is IGNORED, never refused) plus the server's own duration of this
+  confirm (entry of `InvoiceInboxConfirm.confirm` to after the commit, capped at 600 s). The network round trip of
+  the confirm request is not counted (accepted, documented debt). An `alreadyConfirmed` answer and a failed
+  confirm never reach the freeze, so a retry freezes once and emits once. **Deploy order:** an older backend
+  answers 400 to a body carrying `timing`, so this backend must be live before the SPA that sends it. The event
+  carries the three times only when all three are known and each is within 0-86400 s (Doubles rounded to one
+  decimal); otherwise none. `NULL` means "not measured": a document created before the columns existed has
+  `NULL`s for ever (SQL `NULL` arithmetic) and its event has no times; nothing defaults to 0. They are
+  allow-listed and bounded 0-86400 in `NeoTelemetryService` (see `docs/backend-observability.md`); `durationMs`
+  is a different property (milliseconds) and is not reused.
+- **Review time (ETP-6615): `POST /sws/neo/invoice-inbox/review-time`** (`InvoiceInboxReviewTime`, built-in endpoint
+  routed by one delegating branch in `NeoBuiltInEndpointHandler`, like the upload and the reprocess; flag first
+  `403 feature_disabled`, then window access `403 access_denied`). Body `{"entries":[{"id":"<32hex>","ms":41230,
+  "source":"panel"|"upload"}]}`: 1 to 50 entries, body at most 16 KB, `ms` a finite whole number at least 0
+  (`400 invalid_request` otherwise, nothing applied). `200 {applied, ignored, results:[{id, outcome:
+  applied|ignored, reason}]}`, one result per distinct id in request order; `reason` is `not_found` (also another
+  client's id), `org_not_allowed`, `confirmed`, `discarded` or `not_measured` (a row created before the columns).
+  The seconds are added to `REVIEW_SECONDS` by one native statement per document (`InvoiceInboxTiming.addReview`):
+  `SET review_seconds = LEAST(review_seconds + :s, 14400) WHERE status IN ('PROCESSING','PENDING_REVIEW','READY',
+  'ERROR') AND review_seconds IS NOT NULL AND ad_client_id IN (readable clients)`. `PROCESSING` is accepted on
+  purpose (the upload share arrives while the documents are still being read); `IS NOT NULL` is mandatory because
+  Postgres `LEAST`/`GREATEST` ignore `NULL`. Caps clamp, never reject: a `panel` report adds at most 300000 ms, the
+  `upload` share of a document at most 600000 ms (ids repeated in the body are summed per source BEFORE the cap),
+  and the lifetime `review_seconds` is capped at 14400 s (4 h). One transaction per request. A built-in endpoint
+  and not an action of the spec because it carries many documents per call and an action run emits
+  `neo.write.completed`: a ping every 30 seconds would pollute the usage telemetry. REST only (not an MCP tool).
+  The write never sets `UPDATED`, so a ping never makes the panel's token stale (no `409 stale_document`).
 - **New summary columns** of `ETGO_INCOMING_DOCUMENT`, synced by `InvoiceInboxSummary` on every save and
   exposed as read-only fields of the `invoice-inbox` spec: `ERROR_DETAIL` (`errorDetail`, varchar 2000),
   `C_CURRENCY_ID` (`currency`, the document currency), `NEW_PRODUCTS` (`newProducts`, lines whose product
@@ -3334,7 +3388,9 @@ implements is `docs/plans/ETP-6361-api-contract.md`; the behaviour, in short:
   `200 {queued, skipped, results:[{id, outcome: queued|skipped, status, reason}]}` in request order; `reason` is
   `processing`, `confirmed`, `discarded`, `not_found` (also another client's id) or `org_not_allowed`.
   `PENDING_REVIEW`, `READY` and `ERROR` rows are requeued in ONE conditional statement (`PROCESSING`, lease and
-  attempts cleared, `error_code` cleared, `reviewed` cleared) and committed before the worker is told. The
+  attempts cleared, `error_code` cleared, `reviewed` cleared, and (ETP-6615) the extraction clock restarted with
+  `extraction_started = now()`, the accumulated `extraction_seconds` and `review_seconds` untouched) and committed
+  before the worker is told. The
   `ERROR_DETAIL` of the requeued row holds the marker `{"v":1,"code":"reprocess",...}` (no schema change): that is
   what makes the claimed pass a reprocess. The worker (`InvoiceInboxProcessor.reprocess`) makes ONE new OCR call,
   builds the new document, and lays the user's edits over it (`InvoiceInboxReprocessMerge`): an edit is whatever the

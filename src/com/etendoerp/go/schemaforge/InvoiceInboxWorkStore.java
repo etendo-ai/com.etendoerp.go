@@ -202,7 +202,7 @@ class InvoiceInboxWorkStore {
   void fail(String id, String errorCode) {
     OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document SET status ="
         + " 'ERROR', error_code = :code, error_detail = NULL, processing_lease = NULL,"
-        + " processed_at = now()"
+        + " processed_at = now(), " + InvoiceInboxTiming.STOP_EXTRACTION
         + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'")
         .setParameter("code", errorCode).setParameter(P_ID, id).executeUpdate();
     OBDal.getInstance().commitAndClose();
@@ -216,7 +216,7 @@ class InvoiceInboxWorkStore {
     Session session = OBDal.getInstance().getSession();
     int failed = session.createNativeQuery("UPDATE etgo_incoming_document SET status = 'ERROR',"
         + " error_code = 'SERVICE_FAILURE', error_detail = NULL, processing_lease = NULL,"
-        + " processed_at = now()"
+        + " processed_at = now(), " + InvoiceInboxTiming.STOP_EXTRACTION
         + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'"
         + " AND processing_attempts >= :max").setParameter(P_ID, id)
         .setParameter(P_MAX, maxAttempts).executeUpdate();
@@ -226,6 +226,20 @@ class InvoiceInboxWorkStore {
           .setParameter(P_ID, id).executeUpdate();
     }
     OBDal.getInstance().commitAndClose();
+  }
+
+  /**
+   * Stops the extraction clock of a row that has just left {@code PROCESSING} through the DAL write
+   * of the worker ({@code persist}, {@code persistReprocessed}): adds the pass to
+   * {@code EXTRACTION_SECONDS} and clears the start. Native, no commit: the caller commits right
+   * after, in the same transaction, once the DAL write is flushed (the statement conditions on the
+   * status that write set). A row still {@code PROCESSING}, or already stopped, is not touched.
+   */
+  void closeExtraction(String id) {
+    OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document SET "
+        + InvoiceInboxTiming.STOP_EXTRACTION + " WHERE etgo_incoming_document_id = :id"
+        + " AND status <> 'PROCESSING' AND extraction_started IS NOT NULL")
+        .setParameter(P_ID, id).executeUpdate();
   }
 
   /**
@@ -243,8 +257,9 @@ class InvoiceInboxWorkStore {
   int failExhausted(int maxAttempts) {
     int count = OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document"
         + " SET status = 'ERROR', error_code = 'SERVICE_FAILURE', error_detail = NULL,"
-        + " processing_lease = NULL, processed_at = now() WHERE status = 'PROCESSING' AND processing_attempts >= :max AND "
-        + UNLEASED).setParameter(P_MAX, maxAttempts).executeUpdate();
+        + " processing_lease = NULL, processed_at = now(), " + InvoiceInboxTiming.STOP_EXTRACTION
+        + " WHERE status = 'PROCESSING' AND processing_attempts >= :max AND " + UNLEASED)
+        .setParameter(P_MAX, maxAttempts).executeUpdate();
     OBDal.getInstance().commitAndClose();
     return count;
   }

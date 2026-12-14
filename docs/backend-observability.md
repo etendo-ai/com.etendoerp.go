@@ -53,6 +53,7 @@ Current constants:
 - `backend_portal_session_engaged` (ETP-6209 KPIs)
 - `backend_portal_pdf_downloaded` (ETP-6209 KPIs)
 - `backend_portal_etendo_click` (ETP-6209 KPIs)
+- `backend_invoice_inbox_document_confirmed` (ETP-6051; processing times ETP-6615)
 
 ### When the backend emits to Mixpanel (ETP-5466)
 
@@ -271,6 +272,7 @@ Allowed low-cardinality keys:
 Allowed boolean keys (a non-boolean value is dropped):
 
 - `adjacent` (ETP-5581)
+- `adjusted` (ETP-6051)
 - `ambiguous` (ETP-5581)
 - `chosen_among_alternatives` (ETP-5581)
 - `critical`
@@ -293,6 +295,7 @@ Allowed numeric keys:
 - `days_since_created` (0–36500)
 - `days_since_decided` (0–36500, ETP-5581)
 - `durationMs`
+- `extraction_seconds`, `processing_seconds`, `review_seconds` (0–86400, Doubles of one decimal, ETP-6615)
 - `httpStatus`
 - `invoice_count` (0–1000000, ETP-6247)
 - `pairs_shown`, `pairs_discarded`, `pairs_unchecked`, `pairs_sent_to_panel` (0–1000000, ETP-5581)
@@ -870,6 +873,40 @@ counted.
 | `ad_user_id`, `ad_client_id`, `etgo_account_id`, `tenant_type` | the common identity, captured on the request thread |
 
 Use `internal = false` to leave internal tenants out of the KPI.
+
+## Invoice Inbox KPI (ETP-6051, processing time ETP-6615)
+
+`InvoiceInboxTelemetry` (`schemaforge`) emits ONE event, `backend_invoice_inbox_document_confirmed`, from
+`InvoiceInboxConfirm` after the confirmation committed, only on the document's first transition to
+`CONFIRMED` (an `alreadyConfirmed` answer and a failed confirm send nothing). It is sent on one bounded
+background thread (queue 1000, dropped when full), once, with no retry, and never throws into the request. The
+`ETGO_INCOMING_DOCUMENT` row is the source of truth; the event is a projection.
+
+| Property | Value |
+|---|---|
+| `adjusted` | boolean, the `ADJUSTED` flag the document carried (the confirm never writes it) |
+| `account_id` | the tenant (`AD_Client_ID`) |
+| `extraction_seconds` | Double (one decimal, 0-86400): sum of the document's `PROCESSING` passes, reprocesses included |
+| `review_seconds` | Double (one decimal, 0-86400): the person's active time (review panel, share of the upload, share of the confirmation) |
+| `processing_seconds` | Double (one decimal, 0-86400): `extraction_seconds + review_seconds` |
+| `ad_client_id`, `account_id` | the tenant; `account_id` is the transition alias of `ad_client_id`, same value (it is also set by `InvoiceInboxTelemetry`) |
+| `ad_user_id`, `etgo_account_id`, `tenant_type` | the common identity (ETP-6228), captured on the request thread (`NeoTelemetryService.captureIdentity(clientId, null)`, handed to the sender thread). Each part is present **only when it resolves**: `ad_user_id` when the session user is not the system user; `etgo_account_id` when the client's owner account is found; `tenant_type` (`demo` / `productive`) when the isolated lookup of the client's environment answers within its timeout (otherwise the event goes without it, so a few events lack it) |
+
+**`internal` is NOT sent by this event.** `InvoiceInboxTelemetry` does not set it and the common identity does
+not include it (the `internal` flag is set only by the emitters that call `NeoInternalTenant`, such as
+`AccountingKpiTelemetry`). A Mixpanel filter `internal != true` on this event therefore matches every event
+(null-safe) and does not exclude internal tenants; staff and demo tenants are counted.
+
+The three `*_seconds` travel **all or none**: only when every one is known and within 0-86400 (the
+allow-list and the numeric bounds of `NeoTelemetryService` drop an out-of-range value silently, so
+`InvoiceInboxTelemetry` omits the three instead of sending a partial set). A document created before the
+columns existed was never measured (`NULL`) and its event carries no times. They are not `durationMs`
+(milliseconds, other semantics). The extraction time is wall time in `PROCESSING`, so it includes queue
+time and worker or OCR outages: a row whose values exceed the 0-86400 s bound (for example a document
+that waited more than 24 h in `PROCESSING` over a weekend outage) keeps them in the row, but its
+confirmed event is sent WITHOUT the three properties (all-or-none), so the KPI leaves out exactly the
+slowest cases (a debug log line records it). No record id, file name or amount. The times are frozen once by
+`InvoiceInboxTiming.freezeAtConfirm`; see `docs/neo-headless.md` (Invoice inbox, Processing time).
 
 ## Adding Authoritative Backend KPIs
 
