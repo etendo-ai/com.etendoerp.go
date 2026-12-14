@@ -4379,6 +4379,29 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
 
 Flag, debt and retirement: `docs/feature-flags-and-tenant-upgrade.md` → `sepa-remittances`.
 
+### 4.6d Fiscal year status from its periods: `C_Year.EM_Etgo_Period_Status` (ETP-5592)
+
+The Calendar list (spec `fiscal-calendar`, entity `year`) shows and filters each year by the status
+of its periods. Stored computed column (`Computation_Mode = S`, `Refresh_Mode = S`, see
+`STORED-COMPUTED-COLUMNS.md`) `C_Year.EM_Etgo_Period_Status`, DAL/NEO property `etgoPeriodStatus`,
+function `ETGO_YEAR_PERIOD_STATUS`: the core `C_Period.Status` logic widened from one period to
+the year — the status shared by every `C_PeriodControl` row of the year's periods, `M` (Mixed)
+when they differ, `NULL` without periods. Reference: core list `F6A9745024274BD48686CAC8A063AA3E`
+(N/O/C/P/M, the same as `C_Period.Status`). Two dependencies: `C_PeriodControl` (resolver through
+`C_Period`, watched `PeriodStatus` and `C_Period_ID`) and `C_Period` (`NEW/OLD.c_year_id`, watched
+`C_Year_ID`, covers creating and deleting periods). Closing a period updates up to one row per
+document type, but the engine recomputes the year once per transaction. `M` only appears on
+tenants from before the current onboarding, which opens or leaves unopened whole years.
+
+**Year closed: `C_Year.EM_Etgo_Is_Closed` (ETP-5592).** Whether Close Year ran for the year, `Y`/`N`
+(YesNo), DAL/NEO property `etgoIsClosed`, function `ETGO_YEAR_IS_CLOSED`, also stored `S`/`S`. The
+source is `AD_Org_Closing`: core Close Year (`CreateRegFactAcct`) inserts one row per organization
+closed and Undo Close Year (`DropRegFactAcct`) deletes it. One dependency on that table
+(`NEW/OLD.c_year_id`, watched `C_Year_ID` and `IsActive`). The Calendar shows the "Año cerrado" tag
+and picks the kebab action (Cerrar Año / Deshacer Cierre de Año) from it. It replaced "the year has
+closing entries in `Fact_Acct`", which was wrong both ways: a closed year with nothing to regularize
+has none (16 such years on production, 2026-12-14), and the opening entries land in the next year.
+
 ### 4.7 Preview File Endpoint — retired for preview panels, pending removal (ETP-4315 Phase 9)
 
 **As of 2026-08-18, no window's preview panel uses this endpoint anymore** — every one of them was
@@ -12694,7 +12717,7 @@ are deliberately kept so administrators can still reach the window in Etendo cla
 deliberately NOT applied in `SFListMenu`, whose tree must keep reporting the native AD menu as-is for
 its other consumers (`useRoleMenu`'s allowed-id filter, the Explorer's spec picker).
 
-Current contents (10 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
+Current contents (11 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
 of truth; keep this table in sync when the set changes):
 
 | Window id | Window | Why it is excluded |
@@ -12705,6 +12728,7 @@ of truth; keep this table in sync when the set changes):
 | `C327DE215AC945F69363905840118177` | Configuración TBAI | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `27A453FA86974745977672F1A8DCCEFF` | Configuración Verifactu | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `B5673F73F613496C8BEA22FB55E4E1E4` | End Year Close | ETP-5116 — an action inside Fiscal Calendar (window `117`), not its own page |
+| `E66E701CCBA14B8BA480CBDE37C50D7A` | Open/Close Period Control | ETP-5592 — the Calendar's Períodos tab; granted with the Calendar (representative: Fiscal Calendar `117`) |
 | `121` | Location | ETP-5116 — classic embedded address reference window |
 | `82922976BB524D1BAA3CF8462B9219FE` | Transaction Type | ETP-5116 — classic embedded reference window |
 | `C50A8AEE6F044825B5EF54FAAE76826F` | Return to Vendor | ETP-5116 — dead window, replaced by Return to Vendor Shipment (`273673D2ED914C399A6C51DB758BE0F9`) |
@@ -13796,6 +13820,17 @@ also derives its button process ("Corregir Factura") for Finance through `reconc
 installed (SII and Verifactu are not dependencies of this module) instead of failing the
 `AD_Window` foreign key; the grant lands on the first `update.database` after the module is
 installed.
+
+**The Calendar is gated by three windows (ETP-5592):** same shape as Monitor fiscal. The Calendar
+page (Fiscal Calendar, `117`) reads the `open-close-period-control` spec (Open/Close Period Control,
+`E66E701CCBA14B8BA480CBDE37C50D7A`) for its Períodos tab and the `end-year-close` spec (End Year
+Close, `B5673F73F613496C8BEA22FB55E4E1E4`) for its Contabilidad tab, so a role holding only the
+Calendar got 403 on both tabs (27 active roles in 16 prod clients, 2026-12-14). Both windows are now
+granted FULL to Financiero with `117` (Finance 39 grants, 79 in total, 47 distinct windows). Both
+stay out of the Roles overview (`UI_EXCLUDED_WINDOW_IDS`): the Calendar row stands for the three.
+Personal roles that inherit the Finance template get the grants from `TemplateRoleAccessStartup`'s
+sweep (template fingerprint change), with no data-fix; a role granted the Calendar by hand outside
+the templates still needs the two grants by hand.
 
 **Still open (ETP-4877, unchanged by ETP-4878):** the ~21 existing tenants still holding
 per-client duplicated role copies are untouched by this mechanism (a migration, not a runtime
