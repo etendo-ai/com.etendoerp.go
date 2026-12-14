@@ -54,7 +54,18 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * dies on the {@code rem_remline_finpayschdet} foreign key, or Classic answers "invoice has related
  * payments"). Refusing it up front, before anything is touched, is the same PM rule as ETP-5745:
  * "if it can't reactivate, it must not do anything". The condition is a data fact, so it applies
- * with or without the {@code sepa-remittances} flag, and to sales and purchase invoices alike.</p>
+ * with or without the {@code sepa-remittances} flag, and to sales and purchase invoices alike. A
+ * remittance line whose payment was voided (a return, {@code RPVOID}) holds nothing, so a returned
+ * line does not count here; lines with no payment yet (a draft remittance) still do.</p>
+ *
+ * <p><b>Third reason, "voidedPayments" (ETP-6247 CP-61).</b> Evaluated last: the invoice's
+ * payment-schedule details link to receipts/payments that were voided or returned
+ * ({@code RPVOID}, prepayments aside). Classic refuses the reactivation of any invoice linked to a
+ * payment ("The invoice has related payments"); a return voids the receipt but keeps the canceled
+ * detail linked, so the invoice looks pending again yet cannot be reactivated. Refusing up front,
+ * with the payments named, replaces a misleading "collected in the remittance" and keeps the SPA
+ * from un-posting first. Only voided payments are covered: an invoice with a live payment and no
+ * remittance still reaches Classic as before.</p>
  *
  * <p><b>Fails OPEN on a read error</b> (mirrors {@link InvoicePostingGate#checkUnpost}): this
  * guard's own failure to read the invoice or its rectificativas must never block a legitimate
@@ -92,12 +103,19 @@ public final class InvoiceReactivationGuard {
   /** Same convention, for the "invoice is in a remittance" refusal (ETP-6247 CP-43). */
   static final String MSG_REACTIVATE_IN_REMITTANCE = "ETGO_InvoiceReactivateInRemittance";
 
+  /** Same convention, for the "invoice has voided/returned payments" refusal (ETP-6247 CP-61). */
+  static final String MSG_REACTIVATE_VOIDED_PAYMENTS = "ETGO_InvoiceReactivateVoidedPayments";
+
   /** {@link Block#reason} / GET {@code reactivationBlockedReason} values. */
   static final String REASON_FISCAL = "fiscal";
   static final String REASON_REMITTANCE = "remittance";
+  static final String REASON_VOIDED_PAYMENTS = "voidedPayments";
 
   /** A remittance in this status has been annulled: its lines hold nothing. */
   private static final String REMITTANCE_STATUS_ANNULLED = "AN";
+
+  /** A voided payment, e.g. a receipt a remittance return undid. */
+  private static final String PAYMENT_STATUS_VOID = "RPVOID";
 
   private static final String Q_INVOICE = "invoice";
   private static final String Q_CLIENT = "client";
@@ -113,18 +131,35 @@ public final class InvoiceReactivationGuard {
    * details / payments of the invoice and only then matches lines on them, so
    * {@code rem_remitline_payment} can be used instead of scanning every line; the tenant
    * restriction {@code rl.client.id = :client} keeps the scan off other tenants' lines.</p>
+   *
+   * <p>A line whose payment is voided ({@value #PAYMENT_STATUS_VOID}: a return undid it) holds
+   * nothing and is ignored; the invoice is then refused through {@link #REASON_VOIDED_PAYMENTS}
+   * instead. A line with no payment (a draft remittance) stays in, hence the {@code left join}.</p>
    */
   private static final String REMITTANCES_HOLDING_INVOICE_HQL = "select distinct r.id,"
       + " r.documentNo, r.remittanceStatus from " + RemittanceLine.ENTITY_NAME + " as rl"
-      + " join rl.remittance as r"
+      + " join rl.remittance as r left join rl.payment as lp"
       + " where rl.client.id = :" + Q_CLIENT
       + " and rl.active = true and r.remittanceStatus <> '" + REMITTANCE_STATUS_ANNULLED + "'"
+      + " and (lp is null or lp.status <> '" + PAYMENT_STATUS_VOID + "')"
       + " and (rl.paymentScheduleDetail.id in (select psd.id from FIN_Payment_ScheduleDetail as psd"
       + "   join psd.invoicePaymentSchedule as ips where ips.invoice.id = :" + Q_INVOICE + ")"
       + " or rl.payment.id in (select pd.finPayment.id from FIN_Payment_Detail as pd"
       + "   join pd.fINPaymentScheduleDetailList as psd2"
       + "   join psd2.invoicePaymentSchedule as ips2 where ips2.invoice.id = :" + Q_INVOICE + "))"
       + " order by r.documentNo";
+
+  /**
+   * The document numbers of the voided payments ({@value #PAYMENT_STATUS_VOID}) the invoice's
+   * payment-schedule details link to through their payment details, prepayments excluded (the
+   * Classic condition of {@code APRM_GEN_PAYMENTSCHEDULE_INV}, limited to voided payments).
+   * Scoped by the invoice id alone: the action and GET paths already check the invoice's ownership.
+   */
+  private static final String VOIDED_PAYMENTS_OF_INVOICE_HQL = "select distinct p.documentNo"
+      + " from FIN_Payment_Detail as pd join pd.finPayment as p"
+      + " join pd.fINPaymentScheduleDetailList as psd join psd.invoicePaymentSchedule as ips"
+      + " where ips.invoice.id = :" + Q_INVOICE + " and p.status = '" + PAYMENT_STATUS_VOID + "'"
+      + " and pd.isprepayment = false order by p.documentNo";
 
   private InvoiceReactivationGuard() {
   }
@@ -151,13 +186,23 @@ public final class InvoiceReactivationGuard {
       if (block == null) {
         return null;
       }
-      return REASON_REMITTANCE.equals(block.reason)
-          ? rejectInRemittance(block.remittances)
-          : reject(block.fiscalSystems, block.rectificativaDocNos);
+      return rejection(block);
     } catch (JSONException e) {
       log.warn("Could not evaluate the reactivation guard for invoice {}: {}", invoiceId,
           e.getMessage());
       return null;
+    }
+  }
+
+  /** The 422 of the block's reason. */
+  private static NeoResponse rejection(Block block) throws JSONException {
+    switch (block.reason) {
+      case REASON_REMITTANCE:
+        return rejectInRemittance(block.remittances);
+      case REASON_VOIDED_PAYMENTS:
+        return rejectVoidedPayments(block.voidedPayments);
+      default:
+        return reject(block.fiscalSystems, block.rectificativaDocNos);
     }
   }
 
@@ -183,7 +228,11 @@ public final class InvoiceReactivationGuard {
         return null;
       }
       Block fiscal = fiscalBlock(invoice, invoiceId);
-      return fiscal != null ? fiscal : remittanceBlock(invoice, invoiceId);
+      if (fiscal != null) {
+        return fiscal;
+      }
+      Block remittance = remittanceBlock(invoice, invoiceId);
+      return remittance != null ? remittance : voidedPaymentsBlock(invoiceId);
     } catch (RuntimeException e) {
       log.warn("Could not evaluate the reactivation guard for invoice {}: {}", invoiceId,
           e.getMessage());
@@ -208,6 +257,39 @@ public final class InvoiceReactivationGuard {
   private static Block remittanceBlock(Invoice invoice, String invoiceId) {
     List<RemittanceRef> remittances = remittancesHolding(invoiceId, invoice.getClient().getId());
     return remittances.isEmpty() ? null : Block.inRemittances(remittances);
+  }
+
+  /**
+   * The ETP-6247 CP-61 reason: the invoice links to voided or returned payments. Fails OPEN on its
+   * own, so a read error here never blocks a legitimate reactivation.
+   */
+  private static Block voidedPaymentsBlock(String invoiceId) {
+    List<String> docNos = voidedPaymentDocNos(invoiceId);
+    return docNos.isEmpty() ? null : Block.withVoidedPayments(docNos);
+  }
+
+  /**
+   * The document numbers of the voided payments the invoice's schedule details link to, distinct
+   * and ordered; empty when none or when the read fails (fail open).
+   *
+   * @param invoiceId the invoice
+   */
+  static List<String> voidedPaymentDocNos(String invoiceId) {
+    List<String> docNos = new ArrayList<>();
+    OBContext.setAdminMode(true);
+    try {
+      docNos.addAll(OBDal.getInstance().getSession()
+          .createQuery(VOIDED_PAYMENTS_OF_INVOICE_HQL, String.class)
+          .setParameter(Q_INVOICE, invoiceId)
+          .list());
+    } catch (RuntimeException e) {
+      log.warn("Could not resolve the voided payments of invoice {}: {}", invoiceId,
+          e.getMessage());
+      docNos.clear();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+    return docNos;
   }
 
   /**
@@ -256,26 +338,30 @@ public final class InvoiceReactivationGuard {
     final List<String> fiscalSystems;
     final List<String> rectificativaDocNos;
     final List<RemittanceRef> remittances;
+    final List<String> voidedPayments;
 
     Block(List<String> fiscalSystems, List<String> rectificativaDocNos) {
-      this.reason = REASON_FISCAL;
+      this(REASON_FISCAL, fiscalSystems, rectificativaDocNos, List.of(), List.of());
+    }
+
+    private Block(String reason, List<String> fiscalSystems, List<String> rectificativaDocNos,
+        List<RemittanceRef> remittances, List<String> voidedPayments) {
+      this.reason = reason;
       this.fiscalSystems = fiscalSystems;
       this.fiscalSystem = String.join(", ", fiscalSystems);
       this.rectificativaDocNos = rectificativaDocNos;
-      this.remittances = List.of();
-    }
-
-    private Block(List<RemittanceRef> remittances) {
-      this.reason = REASON_REMITTANCE;
-      this.fiscalSystems = List.of();
-      this.fiscalSystem = "";
-      this.rectificativaDocNos = List.of();
       this.remittances = remittances;
+      this.voidedPayments = voidedPayments;
     }
 
     /** A block because a live remittance holds the invoice; {@code remittances} not empty. */
     static Block inRemittances(List<RemittanceRef> remittances) {
-      return new Block(remittances);
+      return new Block(REASON_REMITTANCE, List.of(), List.of(), remittances, List.of());
+    }
+
+    /** A block because the invoice links to voided payments; {@code docNos} not empty. */
+    static Block withVoidedPayments(List<String> docNos) {
+      return new Block(REASON_VOIDED_PAYMENTS, List.of(), List.of(), List.of(), docNos);
     }
 
     /** "remittance 1000028 (PE)" / "remittances A (CP), B (PE)": each with its own status. */
@@ -358,9 +444,13 @@ public final class InvoiceReactivationGuard {
    * consistent with it — a backend-side comma join can't know the SPA's active locale.
    *
    * <p>ETP-6247 CP-43: also {@code reactivationBlockedReason} ({@value #REASON_FISCAL} |
-   * {@value #REASON_REMITTANCE}) when blocked; for {@value #REASON_REMITTANCE} the fiscal fields
-   * are absent and {@code reactivationBlockedRemittances} is {@code [{id, documentNo, status}]}.
-   * {@code reactivationBlocked} stays {@code true} for either reason.</p>
+   * {@value #REASON_REMITTANCE} | {@value #REASON_VOIDED_PAYMENTS}) when blocked; for
+   * {@value #REASON_REMITTANCE} the fiscal fields are absent and {@code reactivationBlockedRemittances} is {@code [{id, documentNo, status}]}.
+   * {@code reactivationBlocked} stays {@code true} for any reason.</p>
+   *
+   * <p>ETP-6247 CP-61: for {@value #REASON_VOIDED_PAYMENTS} the fiscal fields are absent too and
+   * {@code reactivationBlockedPayments} is the document numbers of the voided or returned payments,
+   * a {@code JSONArray} of strings, ordered.</p>
    *
    * @param rec the invoice record JSON object; modified in-place
    * @param invoiceId the primary key of the invoice being enriched
@@ -378,6 +468,8 @@ public final class InvoiceReactivationGuard {
         remittances.put(ref.toJson());
       }
       rec.put("reactivationBlockedRemittances", remittances);
+    } else if (REASON_VOIDED_PAYMENTS.equals(block.reason)) {
+      rec.put("reactivationBlockedPayments", new JSONArray(block.voidedPayments));
     } else {
       rec.put("reactivationBlockedFiscalSystem", new JSONArray(block.fiscalSystems));
       rec.put("reactivationBlockedRectificativas", new JSONArray(block.rectificativaDocNos));
@@ -536,6 +628,22 @@ public final class InvoiceReactivationGuard {
     messageParams.put("remittanceStatuses", new JSONArray(statuses));
     messageParams.put("remittanceStatus", first.status);
     messageParams.put("remittanceId", first.id);
+    body.put("messageParams", messageParams);
+    return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
+  }
+
+  /**
+   * The 422 for an invoice linked to voided or returned payments (ETP-6247 CP-61), same flat shape
+   * as {@link #reject}. {@code messageParams.payments}: the document numbers, ordered.
+   */
+  private static NeoResponse rejectVoidedPayments(List<String> docNos) throws JSONException {
+    JSONObject body = new JSONObject();
+    body.put("success", false);
+    body.put("message", "The invoice has voided or returned payments (" + String.join(", ", docNos)
+        + ") and cannot be reactivated.");
+    body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_VOIDED_PAYMENTS)));
+    JSONObject messageParams = new JSONObject();
+    messageParams.put("payments", new JSONArray(docNos));
     body.put("messageParams", messageParams);
     return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
   }

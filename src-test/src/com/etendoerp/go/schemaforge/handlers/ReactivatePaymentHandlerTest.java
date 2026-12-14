@@ -77,6 +77,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 import org.openbravo.model.financialmgmt.payment.FIN_Reconciliation;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceLine;
+import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
 
 import com.etendoerp.go.schemaforge.InvoiceRemittance;
 import com.etendoerp.go.schemaforge.NeoContext;
@@ -129,6 +130,19 @@ public class ReactivatePaymentHandlerTest {
     when(dal.createCriteria(PisPayment.class)).thenReturn(none);
     when(none.add(any(Criterion.class))).thenReturn(none);
     when(none.list()).thenReturn(new ArrayList<>());
+    stubNoRemittanceLine(dal);
+  }
+
+  /**
+   * No remittance line references any payment (ETP-6247 CP-61: {@code paymentRefusal} now looks the
+   * line up for every payment, whatever its status), so the action proceeds as for a manual one.
+   */
+  @SuppressWarnings("unchecked")
+  private static void stubNoRemittanceLine(OBDal dal) {
+    OBCriteria<RemittanceLine> noLine = mock(OBCriteria.class);
+    when(dal.createCriteria(RemittanceLine.class)).thenReturn(noLine);
+    when(noLine.add(any(Criterion.class))).thenReturn(noLine);
+    when(noLine.uniqueResult()).thenReturn(null);
   }
 
   private static NeoContext getCtx(String recordId, String method) {
@@ -406,6 +420,7 @@ public class ReactivatePaymentHandlerTest {
     when(payment.getFINPaymentDetailList()).thenReturn(new ArrayList<>(List.of(detail)));
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
@@ -661,6 +676,7 @@ public class ReactivatePaymentHandlerTest {
         .thenReturn(new ArrayList<>(List.of(detail1, detail2)));
 
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class);
          MockedStatic<PaymentRemovalUtil> removalUtilMock =
              Mockito.mockStatic(PaymentRemovalUtil.class)) {
 
@@ -1925,6 +1941,7 @@ public class ReactivatePaymentHandlerTest {
       when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
       when(attempts.add(any(Criterion.class))).thenReturn(attempts);
       when(attempts.list()).thenReturn(new ArrayList<>(List.of(rejected, retried)));
+      stubNoRemittanceLine(dal);
       removalUtilMock.when(() -> PaymentRemovalUtil.collectAffectedInvoiceIds(payment))
           .thenReturn(Collections.emptySet());
 
@@ -1969,6 +1986,7 @@ public class ReactivatePaymentHandlerTest {
         when(dal.createCriteria(PisPayment.class)).thenReturn(attempts);
         when(attempts.add(any(Criterion.class))).thenReturn(attempts);
         when(attempts.list()).thenReturn(new ArrayList<>(List.of(live)));
+        stubNoRemittanceLine(dal);
 
         NeoResponse result = new ReactivatePaymentHandler()
             .handle(actionCtx("eTPRRemovePayment", "pay-pis"));
@@ -2084,6 +2102,7 @@ public class ReactivatePaymentHandlerTest {
     when(sc.dal.getConnection()).thenReturn(sc.conn);
     when(sc.dal.getSession()).thenReturn(sc.session);
     when(sc.conn.setSavepoint()).thenReturn(sc.savepoint);
+    stubNoRemittanceLine(sc.dal);
 
     when(sc.payment.getId()).thenReturn(ETP5547_PAYMENT);
     // ETP-5558: the handler re-checks the payment is the tenant's before reactivating it.
@@ -2304,18 +2323,30 @@ public class ReactivatePaymentHandlerTest {
    * Runs {@code ctx} on an own payment in {@code status}; a remittance line points at it. The
    * caller keeps the button-action and removal mocks open, so it can verify nothing was delegated.
    */
-  @SuppressWarnings("unchecked")
   private static NeoResponse runOnPaymentInStatus(NeoContext ctx, String status,
       OBDal[] dalOut) {
+    return runOnPayment(ctx, status, "CP", true, dalOut);
+  }
+
+  /**
+   * {@link #runOnPaymentInStatus} generalized: the remittance line points at the payment only when
+   * {@code inRemittance} (a payment registered by hand has none), and the remittance is in
+   * {@code remittanceStatus}.
+   */
+  @SuppressWarnings("unchecked")
+  private static NeoResponse runOnPayment(NeoContext ctx, String status, String remittanceStatus,
+      boolean inRemittance, OBDal[] dalOut) {
     FIN_Payment payment = processedPayment(REMITTED_PAYMENT, status);
     Remittance remittance = mock(Remittance.class);
     when(remittance.getId()).thenReturn("rem-1");
     when(remittance.getDocumentNo()).thenReturn("REM-0042");
+    when(remittance.get(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS))
+        .thenReturn(remittanceStatus);
     RemittanceLine line = mock(RemittanceLine.class);
     when(line.getRemittance()).thenReturn(remittance);
     OBCriteria<RemittanceLine> lineCrit = mock(OBCriteria.class);
     when(lineCrit.add(any(Criterion.class))).thenReturn(lineCrit);
-    when(lineCrit.uniqueResult()).thenReturn(line);
+    when(lineCrit.uniqueResult()).thenReturn(inRemittance ? line : null);
     try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
         MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
       OBDal dal = mock(OBDal.class);
@@ -2337,6 +2368,11 @@ public class ReactivatePaymentHandlerTest {
     assertEquals("rem-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
     assertEquals("REM-0042", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
     assertTrue(error.getString("message").contains("REM-0042"));
+    // The status travels as a code and as its name, the second argument of the text.
+    assertEquals("CP", error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+    String label = InvoiceRemittance.remittanceStatusLabel("CP");
+    assertEquals(label, error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS_LABEL));
+    assertTrue(error.getString("message").contains(label));
   }
 
   @Test
@@ -2418,8 +2454,9 @@ public class ReactivatePaymentHandlerTest {
     }
   }
 
+  /** A payment registered by hand has no remittance line: Reactivate still delegates to Core. */
   @Test
-  public void reactivateOfANonRemittedPaymentStillDelegates() throws Exception {
+  public void reactivateOfAManualPaymentStillDelegates() throws Exception {
     OBDal[] dal = new OBDal[1];
     try (MockedStatic<NeoButtonActionHelper> buttons =
              Mockito.mockStatic(NeoButtonActionHelper.class);
@@ -2427,13 +2464,58 @@ public class ReactivatePaymentHandlerTest {
       buttons.when(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
           anyString(), any())).thenReturn(NeoResponse.ok(new JSONObject()));
 
-      NeoResponse result = runOnPaymentInStatus(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT),
-          "RPR", dal);
+      NeoResponse result = runOnPayment(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT), "RPR",
+          "CP", false, dal);
 
       assertEquals(200, result.getHttpStatus());
       buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(),
           Mockito.eq(REMITTED_PAYMENT), Mockito.eq(REACTIVATE_ACTION), any()));
-      // The remittance is only looked up for a REM_SENT payment.
+      verify(dal[0]).createCriteria(RemittanceLine.class);
+    }
+  }
+
+  /**
+   * ETP-6247 CP-61 / etendo-ai#335: a collected or paid payment of a remittance is refused at any
+   * status, as Classic's {@code REM_PaymentInRemittance} does; nothing is delegated or written.
+   */
+  @Test
+  public void reactivateRefusesACollectedPaymentOfARemittance() throws Exception {
+    for (String[] c : new String[][] { { "RDNC", "CP" }, { "RPR", "CT" }, { "PWNC", "PP" },
+        { "PPM", "PT" } }) {
+      OBDal[] dal = new OBDal[1];
+      try (MockedStatic<NeoButtonActionHelper> buttons =
+               Mockito.mockStatic(NeoButtonActionHelper.class);
+          MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+        NeoResponse result = runOnPayment(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT), c[0],
+            c[1], true, dal);
+
+        assertNotNull(c[0], result);
+        assertEquals(422, result.getHttpStatus());
+        JSONObject error = result.getBody().getJSONObject("error");
+        assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+            error.getJSONArray("messageKeys").getString(0));
+        assertEquals("rem-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+        assertEquals(c[1], error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+        buttons.verify(() -> NeoButtonActionHelper.executeButtonActionCore(any(), anyString(),
+            anyString(), any()), never());
+        verify(dal[0], never()).save(any());
+      }
+    }
+  }
+
+  /** A voided payment that also has a line keeps the voided refusal: it goes first. */
+  @Test
+  public void aVoidedPaymentOfARemittanceKeepsTheVoidedRefusal() throws Exception {
+    OBDal[] dal = new OBDal[1];
+    try (MockedStatic<NeoButtonActionHelper> buttons =
+             Mockito.mockStatic(NeoButtonActionHelper.class);
+        MockedStatic<FIN_Utility> util = Mockito.mockStatic(FIN_Utility.class)) {
+      NeoResponse result = runOnPayment(actionCtx(REACTIVATE_ACTION, REMITTED_PAYMENT), "RPVOID",
+          "CP", true, dal);
+
+      assertEquals(422, result.getHttpStatus());
+      assertEquals(ReactivatePaymentHandler.MSG_PAYMENT_VOID_NOT_REACTIVABLE,
+          result.getBody().getJSONObject("error").getJSONArray("messageKeys").getString(0));
       verify(dal[0], never()).createCriteria(RemittanceLine.class);
     }
   }

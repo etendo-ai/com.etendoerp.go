@@ -68,8 +68,9 @@ import com.etendoerp.go.common.NeoCurrencyFormatConfig;
  *   <li>{@link #installmentRefusal} refuses a registration that would exceed the payable amount of
  *       a partly or fully remitted installment ({@value #MSG_INVOICE_IN_REMITTANCE}), instead of
  *       turning the excess into credit;</li>
- *   <li>{@link #paymentRefusal} refuses to reactivate or remove a {@value #STATUS_REMITTED}
- *       payment ({@value #MSG_PAYMENT_IN_REMITTANCE}): the remittance owns its lifecycle.</li>
+ *   <li>{@link #paymentRefusal} refuses to reactivate or remove any payment a remittance line
+ *       references, at any status ({@value #MSG_PAYMENT_IN_REMITTANCE}): the remittance owns its
+ *       lifecycle.</li>
  * </ul>
  * The invoice-level total is also stored on {@code C_Invoice.EM_ETGO_Remitted_Amt} (stored computed
  * column, function {@code ETGO_GET_REMITTED_AMT}).
@@ -110,6 +111,9 @@ public final class InvoiceRemittance {
   /** Extra keys of the refusal body, so a client can act without parsing the prose. */
   public static final String KEY_REMITTANCE_ID = "remittanceId";
   public static final String KEY_REMITTANCE_DOCUMENT_NO = "remittanceDocumentNo";
+  /** Status code and name of the remittance, on the {@link #paymentRefusal} body. */
+  public static final String KEY_REMITTANCE_STATUS = "remittanceStatus";
+  public static final String KEY_REMITTANCE_STATUS_LABEL = "remittanceStatusLabel";
   public static final String KEY_PAYABLE_AMOUNT = "payableAmount";
   public static final String KEY_REMITTED_AMOUNT = "remittedAmount";
   /** ISO code of the invoice currency, so a client formats the two amounts itself. */
@@ -289,8 +293,8 @@ public final class InvoiceRemittance {
       item.put(KEY_REMITTANCE_ID, remittance.getId());
       item.put(KEY_REMITTANCE_DOCUMENT_NO, remittance.getDocumentNo());
       String status = remittanceStatus(remittance);
-      item.put("remittanceStatus", status == null ? JSONObject.NULL : status);
-      item.put("remittanceStatusLabel", status == null ? JSONObject.NULL
+      item.put(KEY_REMITTANCE_STATUS, status == null ? JSONObject.NULL : status);
+      item.put(KEY_REMITTANCE_STATUS_LABEL, status == null ? JSONObject.NULL
           : remittanceStatusLabel(status));
     }
   }
@@ -352,23 +356,46 @@ public final class InvoiceRemittance {
   }
 
   /**
-   * Refuses to reactivate or remove a {@value #STATUS_REMITTED} payment: Classic REM owns it until
-   * the remittance is collected, reactivated or returned, and touching it from the payment would
-   * leave the remittance pointing at a payment that no longer matches it.
+   * Refuses to reactivate or remove a payment that a remittance line references, whatever the
+   * payment's status ({@value #STATUS_REMITTED}, collected, returned...): Classic REM owns it
+   * ({@code REM_PaymentInRemittance} refuses the same set) and touching it from the payment would
+   * leave the remittance pointing at a payment that no longer matches it. A payment registered by
+   * hand has no remittance line and is never refused here. A {@value #STATUS_REMITTED} payment with
+   * no line (inconsistent data) is still refused, as before.
+   *
+   * <p>The body carries {@value #KEY_REMITTANCE_ID} and {@value #KEY_REMITTANCE_DOCUMENT_NO} (so
+   * the SPA can still offer «Ver remesa») plus {@value #KEY_REMITTANCE_STATUS} (the code) and
+   * {@value #KEY_REMITTANCE_STATUS_LABEL} (its name in the request language), which is also the
+   * second text argument. Both are absent when the payment has no remittance status (a
+   * {@value #STATUS_REMITTED} payment with no line); the text then shows the payment's status.
    *
    * @param payment the payment the action is posted to, may be {@code null}
    * @return a 422 {@value #MSG_PAYMENT_IN_REMITTANCE} refusal, or {@code null} to proceed
    */
   public static NeoResponse paymentRefusal(FIN_Payment payment) {
-    if (!isRemitted(payment)) {
-      return null;
+    // Admin mode for the whole body: the caller may be a role with only derived read access on
+    // REM_Remittance, and an OBSecurityException here would turn the 422 into a 500.
+    OBContext.setAdminMode(true);
+    try {
+      Remittance remittance = remittanceOf(payment);
+      if (remittance == null && !isRemitted(payment)) {
+        return null;
+      }
+      String documentNo = remittanceDocumentNo(remittance, payment);
+      String status = remittanceStatus(remittance);
+      String statusLabel = StringUtils.defaultString(remittanceStatusLabel(status));
+      // Never empty brackets in the text: a REM_SENT payment with no line has no remittance status,
+      // so the text shows the payment's own status instead (the body keeps no label then).
+      String shown = StringUtils.defaultIfBlank(statusLabel,
+          StringUtils.defaultString(payment.getStatus()));
+      NeoResponse response = NeoMessageText.error(SC_UNPROCESSABLE, MSG_PAYMENT_IN_REMITTANCE,
+          documentNo, shown);
+      putDetails(response, remittance, documentNo, null, null);
+      putStatus(response, status, statusLabel);
+      return response;
+    } finally {
+      OBContext.restorePreviousMode();
     }
-    Remittance remittance = remittanceOf(payment);
-    String documentNo = remittanceDocumentNo(remittance, payment);
-    NeoResponse response = NeoMessageText.error(SC_UNPROCESSABLE, MSG_PAYMENT_IN_REMITTANCE,
-        documentNo);
-    putDetails(response, remittance, documentNo, null, null);
-    return response;
   }
 
   /**
@@ -510,6 +537,20 @@ public final class InvoiceRemittance {
       }
     } catch (Exception e) {
       log.debug("Could not mark the refusal as fully remitted: {}", e.getMessage());
+    }
+  }
+
+  /** Adds the remittance status code and name; nothing when the payment has no remittance status. */
+  private static void putStatus(NeoResponse response, String status, String statusLabel) {
+    if (StringUtils.isBlank(status)) {
+      return;
+    }
+    try {
+      JSONObject error = response.getBody().getJSONObject(NeoProcessService.ERROR);
+      error.put(KEY_REMITTANCE_STATUS, status);
+      error.put(KEY_REMITTANCE_STATUS_LABEL, statusLabel);
+    } catch (Exception e) {
+      log.debug("Could not attach the remittance status to the refusal: {}", e.getMessage());
     }
   }
 
