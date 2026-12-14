@@ -328,6 +328,26 @@ strict order:
 3. **Run the callout cascade** (`NeoDefaultsCascadeHelper.executeCalloutCascadeForCreate`),
    passing the *step-1 snapshot* as `protectedFields` — never a snapshot taken after step 2.
 
+**A child tab's cascade needs its parent record (ETP-6277).** The defaults cascade and the
+create cascade (and the trigger-field re-fire used by the MCP write path) are skipped when the tab
+is a child tab (`tabLevel > 0`) and the form state names no parent record — neither the parent key
+(`parentId`, or the parent property in the create body) nor the record's own `id`
+(`CalloutRequestBuilder.lacksParentRecord`, structural: tab level, parent tab, parent key
+column; it resolves the key with the same steps as the callout request, so the two cannot
+disagree). Classic never fires a line callout without its header, and core callouts such as
+`SL_Order_Amt` read the header unguarded: with an empty `inpcOrderId` they threw
+`Index 0 out of bounds for length 0`, five times per `GET .../lines/defaults` without `parentId`.
+The skipped callouts produced nothing in the response anyway (the cascade swallows their error),
+so the response does not change; the skip is logged at DEBUG only (an agent may call a parentless
+`/defaults` often). The interactive `POST .../callout` endpoint is not guarded: a direct call is an
+explicit request for that callout and still answers `500 Callout execution failed: <message>`.
+Every callout failure is logged as `Error executing callout: <message> (callout=<class>
+field=<field> spec=<spec> entity=<entity> tab=<AD_Tab id>)` — the message prefix is the Datadog
+fingerprint and must stay first; unresolved parts print `?`. The production log forwarder indexes
+only the first line of an event, so the stack trace is not searchable in Datadog (follow-up:
+Forward multi-line Java stack traces to Datadog). The callout that threw is still core's:
+follow-up: Guard SL_Order_Amt against an order that is not found.
+
 Only fields present in the step-1 snapshot are protected from callout overwrite; a field the
 backend itself filled in during step 2 with a generic, context-agnostic default is **not**
 protected and can be corrected by a callout that resolves a more specific value from a field the
