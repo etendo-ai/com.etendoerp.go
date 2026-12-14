@@ -4328,6 +4328,15 @@ when they differ, `NULL` without periods. Reference: core list `F6A9745024274BD4
 document type, but the engine recomputes the year once per transaction. `M` only appears on
 tenants from before the current onboarding, which opens or leaves unopened whole years.
 
+**Year closed: `C_Year.EM_Etgo_Is_Closed` (ETP-5592).** Whether Close Year ran for the year, `Y`/`N`
+(YesNo), DAL/NEO property `etgoIsClosed`, function `ETGO_YEAR_IS_CLOSED`, also stored `S`/`S`. The
+source is `AD_Org_Closing`: core Close Year (`CreateRegFactAcct`) inserts one row per organization
+closed and Undo Close Year (`DropRegFactAcct`) deletes it. One dependency on that table
+(`NEW/OLD.c_year_id`, watched `C_Year_ID` and `IsActive`). The Calendar shows the "Año cerrado" tag
+and picks the kebab action (Cerrar Año / Deshacer Cierre de Año) from it. It replaced "the year has
+closing entries in `Fact_Acct`", which was wrong both ways: a closed year with nothing to regularize
+has none (16 such years on production, 2026-12-14), and the opening entries land in the next year.
+
 ### 4.7 Preview File Endpoint — retired for preview panels, pending removal (ETP-4315 Phase 9)
 
 **As of 2026-08-18, no window's preview panel uses this endpoint anymore** — every one of them was
