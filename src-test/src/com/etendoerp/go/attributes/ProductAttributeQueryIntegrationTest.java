@@ -56,6 +56,7 @@ import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoReadPredicates;
@@ -254,12 +255,18 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         + "\",\"prefix\":\"" + marker + "_\"}]", "attrSortDef", definitionId);
     AttributeListRequest request = AttributeListRequest.parse(params,
         id -> new AttributeListRequest.Definition(id, false, false, false));
-    AttributeListHql hql = AttributeListHql.build(request, "BusinessPartner", null,
-        List.of(CLIENT_A), Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    AttributeListHql hql = AttributeListHql.build(request,
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
     Query<String> page = OBDal.getInstance().getSession()
-        .createQuery(hql.getIdsHql(), String.class);
+        .createQuery("select e.id from BusinessPartner e " + hql.getJoin() + " where e.client.id = :client and ("
+            + hql.getPredicate() + ") order by " + hql.getLeadingOrder() + ", e.id", String.class);
+    page.setParameter("client", CLIENT_A);
     for (Map.Entry<String, Object> bind : hql.getIdsBinds().entrySet()) {
-      page.setParameter(bind.getKey(), bind.getValue());
+      if (bind.getValue() instanceof Collection) {
+        page.setParameterList(bind.getKey(), (Collection<?>) bind.getValue());
+      } else {
+        page.setParameter(bind.getKey(), bind.getValue());
+      }
     }
     assertEquals(List.of(second, first), page.list());
 
@@ -309,12 +316,12 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         .queryParams(params)
         .build();
 
-    NeoListPage page = new CustomFieldsListContributor().listPage(context,
-        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+    NeoListPage page = listPage(context);
 
+    // Ties follow the list's own order: without _sortBy core orders by id, descending (its single-column rule).
     List<String> expectedIds = nativeIds("select v.record_id from etgo_attr_record_value v"
         + " where v.etgo_attr_def_id = '" + defNumber + "' and v.value_number between 100 and 110"
-        + " order by v.value_number desc, v.record_id asc limit 10");
+        + " order by v.value_number desc, v.record_id desc limit 10");
     assertEquals(expectedIds, page.getIds());
     assertEquals(MATCHING_PRODUCTS, page.getTotalRows());
   }
@@ -348,8 +355,25 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
     NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
         .adTab(header.getADTab()).queryParams(params).build();
-    return new CustomFieldsListContributor().listPage(context,
-        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+    return listPage(context);
+  }
+
+  /**
+   * The attribute page starts from core's query for the DAL params the default list path remembered
+   * (ETP-6591): the product list's own params, its header-tab filter and read predicate included.
+   */
+  private static NeoListPage listPage(NeoContext context) {
+    String readPredicate = NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE);
+    Map<String, String> dalParams = new HashMap<>(context.getQueryParams());
+    dalParams.put("_entityName", context.getAdTab().getTable().getName());
+    dalParams.put("_noActiveFilter", "true");
+    dalParams.put("_use_alias", "true");
+    String where = NeoReadPredicates.and(CustomFieldTargets.windowFilter(context.getAdTab()), readPredicate);
+    if (where != null && !where.isBlank()) {
+      dalParams.put("whereAndFilterClause", where);
+    }
+    NeoListAggregateQuery.remember(context, dalParams);
+    return new CustomFieldsListContributor().listPage(context, readPredicate);
   }
 
   private void newDateValue(String productId, String definitionId, LocalDateTime at) {

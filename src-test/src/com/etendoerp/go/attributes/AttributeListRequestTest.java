@@ -101,9 +101,8 @@ public class AttributeListRequestTest {
     assertEquals(1, r.getFilters().size());
     AttributeListRequest.Filter filter = r.getFilters().get(0);
     assertEquals(NUM, filter.getDefinition().getId());
-    assertEquals(new BigDecimal("100"), filter.getMinNumber());
-    assertEquals(new BigDecimal("110.5"), filter.getMaxNumber());
-    assertNull(filter.getPrefix());
+    assertEquals("between", filter.getOperator());
+    assertEquals(List.of(new BigDecimal("100"), new BigDecimal("110.5")), filter.getValues());
   }
 
   @Test
@@ -141,33 +140,22 @@ public class AttributeListRequestTest {
   public void everyRequestValueIsABindParameterNotHql() {
     AttributeListRequest r = parse("attrFilterDef", TXT, "attrFilterPrefix", "x' or '1'='1", "attrSortDef", NUM,
         "attrSortDir", "desc");
-    AttributeListHql hql = AttributeListHql.build(r, "Product", "e.x = 1", List.of("C"), List.of("O"));
-    assertFalse(hql.getIdsHql(), hql.getIdsHql().contains("x' or"));
-    assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("f0.textValue like :fprefix0 escape '!'"));
-    assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("v.attributeDefinition.id = :sortDef"));
-    assertTrue(hql.getIdsHql(), hql.getIdsHql().endsWith("order by v.numberValue desc nulls last, e.id"));
-    assertEquals("x' or '1'='1%", hql.getIdsBinds().get("fprefix0"));
-    assertEquals(NUM, hql.getIdsBinds().get("sortDef"));
+    AttributeListHql hql = AttributeListHql.build(r, List.of("O"));
+    assertFalse(hql.getPredicate(), hql.getPredicate().contains("x' or"));
+    assertTrue(hql.getPredicate(), hql.getPredicate().contains("attrf0.textValue like :attrV0 escape '!'"));
+    assertTrue(hql.getJoin(), hql.getJoin().contains("attrv.attributeDefinition.id = :attrSortDef"));
+    assertEquals("attrv.numberValue desc nulls last", hql.getLeadingOrder());
+    assertEquals("x' or '1'='1%", hql.getIdsBinds().get("attrV0"));
+    assertEquals(NUM, hql.getIdsBinds().get("attrSortDef"));
   }
 
   @Test
-  public void theCountQueryHasTheFilterButNeitherJoinNorOrder() {
+  public void theCountBindsCarryTheFilterButNotTheSort() {
     AttributeListRequest r = parse("attrFilterDef", NUM, "attrFilterMin", "1", "attrSortDef", NUM);
-    AttributeListHql hql = AttributeListHql.build(r, "BusinessPartner", null, List.of("C"), List.of("O"));
-    assertTrue(hql.getCountHql(), hql.getCountHql().startsWith("select count(e.id) from BusinessPartner e where "));
-    assertTrue(hql.getCountHql(), hql.getCountHql().contains("f0.numberValue >= :fmin0"));
-    assertFalse(hql.getCountHql(), hql.getCountHql().contains("left join"));
-    assertFalse(hql.getCountHql(), hql.getCountHql().contains("order by"));
-    assertFalse(hql.getCountBinds().containsKey("sortDef"));
-    assertTrue(hql.getCountHql(), hql.getCountHql().contains("from BusinessPartner e"));
-  }
-
-  @Test
-  public void sessionTenantFiltersAndTheReadPredicateAreAlwaysApplied() {
-    AttributeListHql hql = AttributeListHql.build(parse("attrSortDef", NUM), "BusinessPartner", "e.y = 2", List.of("C"),
-        List.of("O"));
-    assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("e.client.id in (:clients) and e.organization.id in (:orgs)"));
-    assertTrue(hql.getIdsHql(), hql.getIdsHql().contains("(e.y = 2)"));
+    AttributeListHql hql = AttributeListHql.build(r, List.of("O"));
+    assertTrue(hql.getPredicate(), hql.getPredicate().contains("attrf0.numberValue >= :attrV0"));
+    assertFalse(hql.getCountBinds().containsKey("attrSortDef"));
+    assertTrue(hql.getCountBinds().containsKey("attrV0"));
   }
 
   /**
@@ -177,17 +165,16 @@ public class AttributeListRequestTest {
   @Test
   public void dateFiltersBindLocalMidnightsAndCoverTheWholeDay() {
     AttributeListHql eq = AttributeListHql.build(parse("attrFilterDef", DAT, "attrFilterEq", "2026-03-01"),
-        "Order", null, List.of("C"), List.of("O"));
-    assertTrue(eq.getIdsHql(), eq.getIdsHql().contains("f0.dateValue >= :fdateFrom0")
-        && eq.getIdsHql().contains("f0.dateValue < :fdateTo0"));
-    assertEquals(midnight("2026-03-01"), eq.getIdsBinds().get("fdateFrom0"));
-    assertEquals(midnight("2026-03-02"), eq.getIdsBinds().get("fdateTo0"));
+        List.of("O"));
+    assertTrue(eq.getPredicate(), eq.getPredicate().contains("attrf0.dateValue >= :attrV0From")
+        && eq.getPredicate().contains("attrf0.dateValue < :attrV0To"));
+    assertEquals(midnight("2026-03-01"), eq.getIdsBinds().get("attrV0From"));
+    assertEquals(midnight("2026-03-02"), eq.getIdsBinds().get("attrV0To"));
 
     AttributeListHql range = AttributeListHql.build(
-        parse("attrFilterDef", DAT, "attrFilterMin", "2026-01-01", "attrFilterMax", "2026-01-31"),
-        "Order", null, List.of("C"), List.of("O"));
-    assertEquals(midnight("2026-01-01"), range.getIdsBinds().get("fdateFrom0"));
-    assertEquals(midnight("2026-02-01"), range.getIdsBinds().get("fdateTo0"));
+        parse("attrFilterDef", DAT, "attrFilterMin", "2026-01-01", "attrFilterMax", "2026-01-31"), List.of("O"));
+    assertEquals(midnight("2026-01-01"), range.getIdsBinds().get("attrV0From"));
+    assertEquals(midnight("2026-02-01"), range.getIdsBinds().get("attrV0To"));
     for (Object bind : range.getCountBinds().values()) {
       assertFalse(String.valueOf(bind), bind instanceof Temporal);
     }
@@ -236,7 +223,7 @@ public class AttributeListRequestTest {
   }
 
   @Test
-  public void listCriteriaCombinedWithAnAttributeFilterOrSortIsRefused() throws Exception {
+  public void listCriteriaCombinedWithAnAttributeFilterOrSortIsNotRefused() throws Exception {
     try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
       messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
       for (String list : new String[] { "criteria", "_sortBy" }) {
@@ -246,7 +233,7 @@ public class AttributeListRequestTest {
           System.arraycopy(attr, 0, kv, 0, attr.length);
           kv[attr.length] = list;
           kv[attr.length + 1] = "x";
-          assertEquals(list + " + " + attr[0], "custom_fields_with_list_criteria", refusalCode(kv));
+          assertNull(list + " + " + attr[0], refusalCode(kv));
         }
       }
     }

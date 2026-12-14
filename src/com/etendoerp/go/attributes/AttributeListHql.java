@@ -17,7 +17,6 @@
 
 package com.etendoerp.go.attributes;
 
-import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -27,123 +26,211 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import org.apache.commons.lang3.StringUtils;
-
 /**
- * Builds the HQL of an attribute-aware NEO entity list (ETP-5977, H9) from a parsed
- * {@link AttributeListRequest}. Pure: no session, no request. Every request value is a bind parameter; the only
- * text spliced into the HQL is the server-built read predicate passed in by the caller.
+ * Builds the attribute part of an attribute-aware NEO entity list (ETP-5977, H9; ETP-6591) from a parsed
+ * {@link AttributeListRequest}: HQL fragments over alias {@code e} that {@link AttributeListQuery} lays on top of
+ * core's own query for the same list parameters, so the list's criteria, sort, tab where clause, read predicate
+ * and readable client/organization filters stay core's. Pure: no session, no request. Every request value is a
+ * bind parameter; bind names start with {@code attr} and aliases with {@code attr}, so they never collide with
+ * core's {@code alias_N} / {@code join_N}.
+ *
+ * <p>Each filter is an {@code exists} over an active value row of its definition ({@code isNull}: a
+ * {@code not exists}). A negation ({@code iNotContains}, {@code iNotEqual}, {@code notEqual}) is applied inside
+ * the {@code exists}, so a record with no value is dropped, as core drops a row whose AD column is null for the
+ * same operator ({@code col != x} and {@code not(col like x)} are never true on a null).
  */
 public final class AttributeListHql {
 
   private static final String AND = " and ";
+  private static final String ORGS = "attrOrgs";
+  private static final String SORT_ALIAS = "attrv";
 
-  private final String idsHql;
-  private final String countHql;
+  private final String join;
+  private final String predicate;
+  private final String leadingOrder;
   private final Map<String, Object> idsBinds;
   private final Map<String, Object> countBinds;
 
-  private AttributeListHql(String idsHql, String countHql, Map<String, Object> idsBinds,
+  private AttributeListHql(String join, String predicate, String leadingOrder, Map<String, Object> idsBinds,
       Map<String, Object> countBinds) {
-    this.idsHql = idsHql;
-    this.countHql = countHql;
+    this.join = join;
+    this.predicate = predicate;
+    this.leadingOrder = leadingOrder;
     this.idsBinds = idsBinds;
     this.countBinds = countBinds;
   }
 
   /**
-   * Builds the page query (ids, attribute-sorted when the request names a sort definition, then by id) and the
-   * count query of the same filtered list, restricted to the session's readable clients and organizations.
+   * Builds the attribute filter predicate (AND of every filter) and, when the request names a sort definition,
+   * the left join on its value row and the leading order expression.
    *
-   * @param request          the parsed request
-   * @param targetEntityName the DAL entity name of the listed table, queried under alias {@code e}
-   * @param readPredicate    the entity's own read predicate over alias {@code e} (server built), or blank
-   * @param clients          the readable client ids of the session
-   * @param orgs             the readable organization ids of the session
-   * @return the two HQL statements with their bind parameters
+   * @param request the parsed request
+   * @param orgs    the readable organization ids of the session; a value row is read only from them
+   * @return the fragments with their bind parameters
    */
-  public static AttributeListHql build(AttributeListRequest request, String targetEntityName,
-      String readPredicate, Collection<String> clients, Collection<String> orgs) {
+  public static AttributeListHql build(AttributeListRequest request, Collection<String> orgs) {
     Map<String, Object> binds = new HashMap<>();
     List<String> where = new ArrayList<>();
-    where.add("e.client.id in (:clients)");
-    binds.put("clients", clients);
-    where.add("e.organization.id in (:orgs)");
-    binds.put("orgs", orgs);
-    if (StringUtils.isNotBlank(readPredicate)) {
-      where.add("(" + readPredicate + ")");
-    }
     int filterIndex = 0;
     for (AttributeListRequest.Filter filter : request.getFilters()) {
       where.add(filter(filter, filterIndex++, binds));
     }
-    String whereClause = String.join(AND, where);
+    if (!where.isEmpty()) {
+      binds.put(ORGS, orgs);
+    }
+    String predicate = where.isEmpty() ? null : String.join(AND, where);
     Map<String, Object> countBinds = new HashMap<>(binds);
 
-    String join = "";
-    String order = " order by e.id";
+    String join = null;
+    String order = null;
     if (request.getSortDefinition() != null) {
-      join = " left join ETGO_Attr_Record_Value v with v.recordId = e.id and v.attributeDefinition.id = :sortDef"
-          + " and v.client.id = e.client.id and v.organization.id in (:orgs)";
-      binds.put("sortDef", request.getSortDefinition().getId());
-      String column = sortColumn(request.getSortDefinition());
-      order = " order by " + column + (request.isDescending() ? " desc" : " asc") + " nulls last, e.id";
+      join = "left join ETGO_Attr_Record_Value " + SORT_ALIAS + " with " + SORT_ALIAS + ".recordId = e.id and "
+          + SORT_ALIAS + ".attributeDefinition.id = :attrSortDef and " + SORT_ALIAS + ".client.id = e.client.id and "
+          + SORT_ALIAS + ".organization.id in (:" + ORGS + ") and " + SORT_ALIAS + ".active = true";
+      binds.put("attrSortDef", request.getSortDefinition().getId());
+      binds.put(ORGS, orgs);
+      order = valueColumn(SORT_ALIAS, request.getSortDefinition()) + (request.isDescending() ? " desc" : " asc")
+          + " nulls last";
     }
-    return new AttributeListHql("select e.id from " + targetEntityName + " e" + join + " where " + whereClause + order,
-        "select count(e.id) from " + targetEntityName + " e where " + whereClause, binds, countBinds);
+    return new AttributeListHql(join, predicate, order, binds, countBinds);
   }
 
-  /** The value column of alias {@code v} that holds the sort definition's values. */
-  private static String sortColumn(AttributeListRequest.Definition sortDefinition) {
-    if (sortDefinition.isNumber()) {
-      return "v.numberValue";
+  /** The value column of {@code alias} that holds the definition's values. */
+  private static String valueColumn(String alias, AttributeListRequest.Definition definition) {
+    if (definition.isNumber()) {
+      return alias + ".numberValue";
     }
-    return sortDefinition.isDate() ? "v.dateValue" : "v.textValue";
+    return alias + (definition.isDate() ? ".dateValue" : ".textValue");
   }
 
   private static String filter(AttributeListRequest.Filter filter, int index, Map<String, Object> binds) {
+    String alias = "attrf" + index;
+    String definitionBind = "attrDef" + index;
+    binds.put(definitionBind, filter.getDefinition().getId());
+    String row = "select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
+        + AND + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:" + ORGS + ") and "
+        + alias + ".active = true and " + alias + ".attributeDefinition.id = :" + definitionBind;
+    String operator = filter.getOperator();
+    if (AttributeListRequest.OP_IS_NULL.equals(operator)) {
+      return "not exists (" + row + ")";
+    }
+    if (AttributeListRequest.OP_IS_NOT_NULL.equals(operator)) {
+      return "exists (" + row + ")";
+    }
+    return "exists (" + row + AND + condition(filter, alias, "attrV" + index, binds) + ")";
+  }
+
+  /** The value condition of one filter over the value row {@code alias}. */
+  private static String condition(AttributeListRequest.Filter filter, String alias, String bind,
+      Map<String, Object> binds) {
     AttributeListRequest.Definition definition = filter.getDefinition();
-    String suffix = String.valueOf(index);
-    String definitionBind = "filterDef" + suffix;
-    binds.put(definitionBind, definition.getId());
+    String column = valueColumn(alias, definition);
+    if (definition.isDate()) {
+      return dateCondition(filter, column, bind, binds);
+    }
+    if (definition.isNumber()) {
+      return numberCondition(filter, column, bind, binds);
+    }
+    return textCondition(filter, column, bind, binds);
+  }
+
+  private static String numberCondition(AttributeListRequest.Filter filter, String column, String bind,
+      Map<String, Object> binds) {
+    List<Object> values = filter.getValues();
+    binds.put(bind, values.get(0));
+    switch (filter.getOperator()) {
+      case AttributeListRequest.OP_BETWEEN:
+        binds.put(bind + "End", values.get(1));
+        return column + " >= :" + bind + AND + column + " <= :" + bind + "End";
+      case AttributeListRequest.OP_NOT_EQUAL:
+        return column + " <> :" + bind;
+      case AttributeListRequest.OP_GREATER_THAN:
+        return column + " > :" + bind;
+      case AttributeListRequest.OP_GREATER_OR_EQUAL:
+        return column + " >= :" + bind;
+      case AttributeListRequest.OP_LESS_THAN:
+        return column + " < :" + bind;
+      case AttributeListRequest.OP_LESS_OR_EQUAL:
+        return column + " <= :" + bind;
+      default:
+        return column + " = :" + bind;
+    }
+  }
+
+  /**
+   * A calendar-day condition, half-open on the next day: a stored value that carries a time still belongs to its
+   * day. {@code lessThan} is strictly before the day, {@code greaterThan} strictly after it.
+   */
+  private static String dateCondition(AttributeListRequest.Filter filter, String column, String bind,
+      Map<String, Object> binds) {
+    LocalDate day = (LocalDate) filter.getValues().get(0);
+    LocalDate from = null;
+    LocalDate toExclusive = null;
+    switch (filter.getOperator()) {
+      case AttributeListRequest.OP_LESS_THAN:
+        toExclusive = day;
+        break;
+      case AttributeListRequest.OP_LESS_OR_EQUAL:
+        toExclusive = day.plusDays(1);
+        break;
+      case AttributeListRequest.OP_GREATER_THAN:
+        from = day.plusDays(1);
+        break;
+      case AttributeListRequest.OP_GREATER_OR_EQUAL:
+        from = day;
+        break;
+      case AttributeListRequest.OP_BETWEEN:
+        from = day;
+        toExclusive = ((LocalDate) filter.getValues().get(1)).plusDays(1);
+        break;
+      default:
+        from = day;
+        toExclusive = day.plusDays(1);
+    }
     List<String> cond = new ArrayList<>();
-    if (filter.getMinNumber() != null) {
-      cond.add("f" + suffix + ".numberValue >= :fmin" + suffix);
-      binds.put("fmin" + suffix, filter.getMinNumber());
+    if (from != null) {
+      cond.add(column + " >= :" + bind + "From");
+      binds.put(bind + "From", startOfDay(from));
     }
-    if (filter.getMaxNumber() != null) {
-      cond.add("f" + suffix + ".numberValue <= :fmax" + suffix);
-      binds.put("fmax" + suffix, filter.getMaxNumber());
+    if (toExclusive != null) {
+      cond.add(column + " < :" + bind + "To");
+      binds.put(bind + "To", startOfDay(toExclusive));
     }
-    LocalDate fromDay = filter.getMinDate();
-    LocalDate toDay = filter.getMaxDate();
-    if (definition.isDate() && filter.getEquals() != null) {
-      fromDay = LocalDate.parse(filter.getEquals().trim());
-      toDay = fromDay;
+    return String.join(AND, cond);
+  }
+
+  /** Text (case-insensitive public operators, case-sensitive legacy ones) and list (option keys) conditions. */
+  private static String textCondition(AttributeListRequest.Filter filter, String column, String bind,
+      Map<String, Object> binds) {
+    Object value = filter.getValues().get(0);
+    String upper = "upper(" + column + ")";
+    String upperBind = "upper(:" + bind + ")";
+    switch (filter.getOperator()) {
+      case AttributeListRequest.OP_I_CONTAINS:
+        binds.put(bind, "%" + escapeLike((String) value) + "%");
+        return upper + " like " + upperBind + " escape '!'";
+      case AttributeListRequest.OP_I_NOT_CONTAINS:
+        binds.put(bind, "%" + escapeLike((String) value) + "%");
+        return "not (" + upper + " like " + upperBind + " escape '!')";
+      case AttributeListRequest.OP_I_STARTS_WITH:
+        binds.put(bind, escapeLike((String) value) + "%");
+        return upper + " like " + upperBind + " escape '!'";
+      case AttributeListRequest.OP_I_EQUALS:
+        binds.put(bind, value);
+        return upper + " = " + upperBind;
+      case AttributeListRequest.OP_I_NOT_EQUAL:
+        binds.put(bind, value);
+        return upper + " <> " + upperBind;
+      case AttributeListRequest.OP_STARTS_WITH:
+        binds.put(bind, escapeLike((String) value) + "%");
+        return column + " like :" + bind + " escape '!'";
+      case AttributeListRequest.OP_NOT_EQUAL:
+        binds.put(bind, value);
+        return column + (value instanceof Collection ? " not in (:" + bind + ")" : " <> :" + bind);
+      default:
+        binds.put(bind, value);
+        return column + (value instanceof Collection ? " in (:" + bind + ")" : " = :" + bind);
     }
-    if (fromDay != null) {
-      cond.add("f" + suffix + ".dateValue >= :fdateFrom" + suffix);
-      binds.put("fdateFrom" + suffix, startOfDay(fromDay));
-    }
-    if (toDay != null) {
-      // Half-open on the next day: a stored value that carries a time still belongs to its day.
-      cond.add("f" + suffix + ".dateValue < :fdateTo" + suffix);
-      binds.put("fdateTo" + suffix, startOfDay(toDay.plusDays(1)));
-    }
-    if (filter.getPrefix() != null) {
-      cond.add("f" + suffix + ".textValue like :fprefix" + suffix + " escape '!'");
-      binds.put("fprefix" + suffix, escapeLike(filter.getPrefix()) + "%");
-    }
-    if (filter.getEquals() != null && !definition.isDate()) {
-      String valueProperty = definition.isNumber() ? "numberValue" : "textValue";
-      cond.add("f" + suffix + "." + valueProperty + " = :feq" + suffix);
-      Object value = definition.isNumber() ? new BigDecimal(filter.getEquals().trim()) : filter.getEquals();
-      binds.put("feq" + suffix, value);
-    }
-    String alias = "f" + suffix;
-    return "exists (select 1 from ETGO_Attr_Record_Value " + alias + " where " + alias + ".recordId = e.id"
-        + AND + alias + ".client.id = e.client.id and " + alias + ".organization.id in (:orgs) and "
-        + alias + ".attributeDefinition.id = :" + definitionBind + AND + String.join(AND, cond) + ")";
   }
 
   /** The value column is a {@code java.util.Date}; the writer stores a calendar date as its local midnight. */
@@ -155,18 +242,27 @@ public final class AttributeListHql {
     return value.replace("!", "!!").replace("%", "!%").replace("_", "!_");
   }
 
-  public String getIdsHql() {
-    return idsHql;
+  /** The left join on the sort definition's value row, or {@code null} without an attribute sort. */
+  public String getJoin() {
+    return join;
   }
 
-  public String getCountHql() {
-    return countHql;
+  /** The AND of every attribute filter, or {@code null} without one. */
+  public String getPredicate() {
+    return predicate;
   }
 
+  /** The attribute sort expression ({@code nulls last}), or {@code null} without an attribute sort. */
+  public String getLeadingOrder() {
+    return leadingOrder;
+  }
+
+  /** The binds of the join, the predicate and the order. */
   public Map<String, Object> getIdsBinds() {
     return idsBinds;
   }
 
+  /** The binds of the predicate alone, for the count. */
   public Map<String, Object> getCountBinds() {
     return countBinds;
   }

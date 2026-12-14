@@ -198,18 +198,50 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   value row always holds exactly one typed value.
 - Read a generic entity grid with one paginated `GET` to that entity's metadata-provided URL plus `attrGrid=true`.
   Each row gets `_attributes[definitionId]`; the response includes `attributeGrid` definitions (with enum options).
-- Filter with an `attrFilters` JSON array and sort with `attrSortDef`/`attrSortDir`. A date filter compares calendar
-  days in the server's time zone: `equals` matches the whole day, `min`/`max` are inclusive days. Definitions resolve by the spec
-  of the request: a definition of another window is rejected (400). The list query adds the window's header-tab where
-  clause, so the page and its count hold only that window's rows.
+- Filter with an `attrFilters` JSON array and sort with `attrSortDef`/`attrSortDir`. Definitions resolve by the spec
+  of the request: a definition of another window is rejected (400).
+- **The list's own `criteria` and `_sortBy` combine with them (ETP-6591).** The attribute page starts from core's own
+  query for the same DAL params the normal list uses (`NeoListAggregateQuery.sortedOf`): `criteria`, `_sortBy`, the
+  header-tab where clause and read predicate (`whereAndFilterClause`), the readable client/organization filters and
+  the active filter are all core's. On top of it the attribute part adds only the attribute `exists` clauses (AND)
+  and, with `attrSortDef`, a left join on the sort definition's value row. The page therefore holds exactly the rows
+  a normal list with the same parameters returns, filtered further by the attributes. With an attribute sort the
+  order is `attribute value [asc|desc] nulls last`, then the list's own `_sortBy` order, then the id; the count uses
+  the same where (without the sort join, which never changes the number of rows: one value per record and
+  definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N`).
+- Each `attrFilters` entry has one of two forms, never both (mixing them answers 400):
+  - **Operator form** (the one the SPA uses): `{"definitionId":"<id>","operator":"<op>","value":<v>}`;
+    `between` sends `"start"` and `"end"` (inclusive) instead of `value`; `isNull` / `isNotNull` send no value.
+
+    | Type | Operators |
+    |---|---|
+    | Text (`T`) | `iContains`, `iNotContains`, `iStartsWith`, `iEquals`, `iNotEqual`, `isNull`, `isNotNull` — case-insensitive |
+    | Number (`N`) | `equals`, `notEqual`, `greaterThan`, `greaterOrEqual`, `lessThan`, `lessOrEqual`, `between`, `isNull`, `isNotNull` |
+    | Date (`D`, `yyyy-MM-dd`) | `equals`, `lessThan`, `greaterThan`, `between`, `isNull`, `isNotNull` |
+    | List (`L`) | `equals`, `notEqual`, `isNull`, `isNotNull`; `value` is one option key or an array of 1-100 keys (any of / none of) |
+
+  - **Legacy form**: `min`, `max` (number or date, inclusive), `prefix` (text, case-sensitive) and `equals` (exact).
+- Semantics shared by both forms:
+  - Only an **active** value row counts. `isNull` = the record has no active value row for the definition
+    (`not exists`); `isNotNull` = it has one.
+  - The negations `iNotContains`, `iNotEqual` and `notEqual` (one key or a list) **drop a record that has no value**,
+    as core drops a row whose AD column is null for the same operator (`col != x` / `not(col like x)` is never true
+    on a null). Combine with `isNull` in another request to see the empty ones.
+  - A list value is the option key the value row stores (`ETGO_Attr_Record_Value.textValue`), the `value` of each
+    entry of `attributeGrid[].options` — not the option row id. The match is exact.
+  - A date compares calendar days in the server's time zone, half-open on the next day, so a stored time still
+    belongs to its day: `equals` = the whole day, `lessThan` = strictly before the day, `greaterThan` = strictly after
+    it, `between` and legacy `min`/`max` are inclusive days.
+  - An operator that does not fit the definition's type, a value that does not parse, `start` after `end`, a value
+    sent with `isNull`, or a list of values on a non-list definition answers 400.
 - `attrGrid` and the filter/sort parameters are accepted only on the header list of an allowed window; anywhere else
   (another spec, a child tab) the request answers 400 `custom_fields_window_not_allowed`.
-- The list's own criteria do not combine with the custom-field filter/sort yet: `attrFilters`, `attrFilterDef` or
-  `attrSortDef` together with the list's `criteria` or `_sortBy` answer 400
-  `custom_fields_with_list_criteria` (`messageKeys: [ETGO_CustomFieldsWithListCriteria]`) instead of silently dropping
-  one side. `_summary` with any custom-field parameter is refused the same way. ETP-6591 makes them combine.
+- `_summary` with any custom-field parameter answers 400 `custom_fields_with_list_criteria`
+  (`messageKeys: [ETGO_CustomFieldsWithListCriteria]`): the summary never reads them, so its totals would ignore the
+  filter (accepted debt of the flag, `attr-filters-not-in-aggregates`).
 - `?_distinct=<field>` (the filter dropdown values) is served before the custom-field parameters are read, so it
-  ignores them: its values are never narrowed by a custom-field filter.
+  ignores them: its values are never narrowed by a custom-field filter (accepted debt,
+  `attr-filters-not-in-distinct`).
 - A dependent parameter sent without the one it qualifies is an orphan and answers 400
   `custom_fields_orphan_parameter` (`messageKeys: [ETGO_CustomFieldsOrphanParameter]`): `attrSortDir` without
   `attrSortDef`, `attrFilterMin/Max/Prefix/Eq` without `attrFilterDef`, or `attrFilters` mixed with the single-filter
@@ -340,7 +372,8 @@ diverge. The completion check reaches shared code the same way, through the CDI-
 (`CustomFieldsCompletionGuard`, see "Completion guard").
 
 Product remains the original regression fixture. The integration suite also exercises a `BusinessPartner` definition,
-generic value create/read/update/delete, and the same attribute filter/sort HQL against the `BusinessPartner` DAL entity.
+generic value create/read/update/delete, and the same attribute filter/sort HQL fragments against the `BusinessPartner`
+DAL entity.
 This is code-level integration evidence; authenticated browser/API verification of the second target remains pending.
 
 ## Schema regeneration and migration impact

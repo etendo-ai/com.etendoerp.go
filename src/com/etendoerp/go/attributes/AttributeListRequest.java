@@ -49,18 +49,48 @@ public final class AttributeListRequest {
   private static final String OPERAND_MAX = "max";
   private static final String OPERAND_PREFIX = "prefix";
   private static final String OPERAND_EQUALS = "equals";
+  private static final String KEY_OPERATOR = "operator";
+  private static final String KEY_VALUE = "value";
+  private static final String KEY_START = "start";
+  private static final String KEY_END = "end";
+  private static final int MAX_LIST_VALUES = 100;
+
+  static final String OP_EQUALS = "equals";
+  static final String OP_NOT_EQUAL = "notEqual";
+  static final String OP_GREATER_THAN = "greaterThan";
+  static final String OP_GREATER_OR_EQUAL = "greaterOrEqual";
+  static final String OP_LESS_THAN = "lessThan";
+  static final String OP_LESS_OR_EQUAL = "lessOrEqual";
+  static final String OP_BETWEEN = "between";
+  static final String OP_IS_NULL = "isNull";
+  static final String OP_IS_NOT_NULL = "isNotNull";
+  static final String OP_I_CONTAINS = "iContains";
+  static final String OP_I_NOT_CONTAINS = "iNotContains";
+  static final String OP_I_STARTS_WITH = "iStartsWith";
+  static final String OP_I_EQUALS = "iEquals";
+  static final String OP_I_NOT_EQUAL = "iNotEqual";
+  /** Internal: the legacy case-sensitive {@code prefix} of a text attribute. */
+  static final String OP_STARTS_WITH = "startsWith";
+
+  private static final List<String> TEXT_OPERATORS = List.of(OP_I_CONTAINS, OP_I_NOT_CONTAINS, OP_I_STARTS_WITH,
+      OP_I_EQUALS, OP_I_NOT_EQUAL, OP_IS_NULL, OP_IS_NOT_NULL);
+  private static final List<String> NUMBER_OPERATORS = List.of(OP_EQUALS, OP_NOT_EQUAL, OP_GREATER_THAN,
+      OP_GREATER_OR_EQUAL, OP_LESS_THAN, OP_LESS_OR_EQUAL, OP_BETWEEN, OP_IS_NULL, OP_IS_NOT_NULL);
+  private static final List<String> DATE_OPERATORS = List.of(OP_EQUALS, OP_LESS_THAN, OP_GREATER_THAN, OP_BETWEEN,
+      OP_IS_NULL, OP_IS_NOT_NULL);
+  private static final List<String> LIST_OPERATORS = List.of(OP_EQUALS, OP_NOT_EQUAL, OP_IS_NULL, OP_IS_NOT_NULL);
 
   /** {@code error.code} of an attribute list parameter sent without the one it depends on. */
   public static final String CODE_ORPHAN_PARAMETER = "custom_fields_orphan_parameter";
   /** Message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_ORPHAN_PARAMETER = "ETGO_CustomFieldsOrphanParameter";
-  /** {@code error.code} of an attribute filter/sort combined with the list's own criteria, sort or value fetch. */
+  /** {@code error.code} of an attribute parameter on a {@code _distinct} / {@code _summary} value fetch. */
   public static final String CODE_WITH_LIST_CRITERIA = "custom_fields_with_list_criteria";
   /** Message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_WITH_LIST_CRITERIA = "ETGO_CustomFieldsWithListCriteria";
 
-  /** The list's own filter/sort/value-fetch parameters an attribute filter or sort cannot be combined with yet. */
-  static final List<String> LIST_CRITERIA_PARAMETERS = List.of("criteria", "_sortBy", "_distinct", "_summary");
+  /** The value-fetch parameters that never read the attribute parameters (accepted debt of the flag). */
+  static final List<String> VALUE_FETCH_PARAMETERS = List.of("_distinct", "_summary");
   private static final List<String> FILTER_SATELLITES = List.of(FILTER_MIN, FILTER_MAX, FILTER_PREFIX, FILTER_EQ);
 
   /** A definition the caller has already checked (exists, active, targets the current table, readable client). */
@@ -101,34 +131,26 @@ public final class AttributeListRequest {
     public boolean isEnumeration() { return enumeration; }
   }
 
-  /** A single AND-ed filter condition. */
+  /**
+   * A single AND-ed filter condition: an operator over the definition's value and its typed operands
+   * ({@code String}, {@code BigDecimal}, {@code LocalDate}, or a {@code List<String>} of option keys).
+   * Besides the public operators, the legacy operands map to two internal ones on text: {@code startsWith}
+   * (case-sensitive prefix) and {@code equals} (case-sensitive exact value).
+   */
   public static final class Filter {
     private final Definition definition;
-    private final BigDecimal minNumber;
-    private final BigDecimal maxNumber;
-    private final LocalDate minDate;
-    private final LocalDate maxDate;
-    private final String prefix;
-    private final String equals;
+    private final String operator;
+    private final List<Object> values;
 
-    private Filter(Definition definition, BigDecimal minNumber, BigDecimal maxNumber, LocalDate minDate,
-        LocalDate maxDate, String prefix, String equals) {
+    private Filter(Definition definition, String operator, List<Object> values) {
       this.definition = definition;
-      this.minNumber = minNumber;
-      this.maxNumber = maxNumber;
-      this.minDate = minDate;
-      this.maxDate = maxDate;
-      this.prefix = prefix;
-      this.equals = equals;
+      this.operator = operator;
+      this.values = values;
     }
 
     public Definition getDefinition() { return definition; }
-    public BigDecimal getMinNumber() { return minNumber; }
-    public BigDecimal getMaxNumber() { return maxNumber; }
-    public LocalDate getMinDate() { return minDate; }
-    public LocalDate getMaxDate() { return maxDate; }
-    public String getPrefix() { return prefix; }
-    public String getEquals() { return equals; }
+    public String getOperator() { return operator; }
+    public List<Object> getValues() { return values; }
   }
 
   private final List<Filter> parsedFilters = new ArrayList<>();
@@ -154,11 +176,12 @@ public final class AttributeListRequest {
    *   <li>400 {@code custom_fields_orphan_parameter}: {@code attrSortDir} without {@code attrSortDef}; an
    *       {@code attrFilterMin/Max/Prefix/Eq} without {@code attrFilterDef}; the single-filter parameters together
    *       with {@code attrFilters} (only one form is read).</li>
-   *   <li>400 {@code custom_fields_with_list_criteria}: an attribute filter or sort together with the list's own
-   *       {@code criteria} or {@code _sortBy} (the attribute page does not apply them yet, ETP-6591), or any
-   *       attribute parameter on a {@code _distinct} / {@code _summary} fetch, which never reads them. The REST
-   *       {@code _distinct} fetch is answered before this check runs, so there it only guards other callers.</li>
+   *   <li>400 {@code custom_fields_with_list_criteria}: a {@code _distinct} / {@code _summary} fetch, which never
+   *       reads the attribute parameters (the values and totals would ignore them). The REST {@code _distinct}
+   *       fetch is answered before this check runs, so there it only guards other callers.</li>
    * </ul>
+   * The list's own {@code criteria} and {@code _sortBy} combine with the attribute filter and sort (ETP-6591): the
+   * attribute page starts from core's query for the same parameters ({@link AttributeListQuery}).
    *
    * @param params the request query parameters; may be {@code null}
    * @return the 400 response, or {@code null} when the parameters are consistent
@@ -174,9 +197,7 @@ public final class AttributeListRequest {
     if (orphan) {
       return error(CODE_ORPHAN_PARAMETER, MSG_ORPHAN_PARAMETER);
     }
-    boolean valueFetch = params.containsKey("_distinct") || params.containsKey("_summary");
-    boolean listCriteria = params.containsKey("criteria") || params.containsKey("_sortBy");
-    if (valueFetch || (applies(params) && listCriteria)) {
+    if (VALUE_FETCH_PARAMETERS.stream().anyMatch(params::containsKey)) {
       return error(CODE_WITH_LIST_CRITERIA, MSG_WITH_LIST_CRITERIA);
     }
     return null;
@@ -234,8 +255,16 @@ public final class AttributeListRequest {
       JSONObject json = (JSONObject) item;
       String id = checkedId(json.optString("definitionId", null), FILTERS + "[" + index + "].definitionId");
       Definition definition = definitions.apply(id);
-      parsedFilters.add(parseFilter(definition, FilterOperands.read(json::has, key -> optional(json, key),
-          OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS)));
+      FilterOperands legacy = FilterOperands.read(json::has, key -> optional(json, key),
+          OPERAND_MIN, OPERAND_MAX, OPERAND_PREFIX, OPERAND_EQUALS);
+      if (!json.has(KEY_OPERATOR)) {
+        parsedFilters.add(parseFilter(definition, legacy));
+      } else if (legacy.hasMin || legacy.hasMax || legacy.hasPrefix || legacy.hasEquals) {
+        throw new IllegalArgumentException(FILTERS + "[" + index + "] uses operator together with min, max, prefix"
+            + " or equals; send one form only");
+      } else {
+        parsedFilters.add(parseOperatorFilter(definition, json));
+      }
     }
   }
 
@@ -281,24 +310,141 @@ public final class AttributeListRequest {
     }
   }
 
+  /** A filter in the legacy min/max/prefix/equals form, as the operator it means. */
   private static Filter parseFilter(Definition definition, FilterOperands operands) {
     checkOperandsFitType(definition, operands);
-    BigDecimal minNumber = null;
-    BigDecimal maxNumber = null;
-    LocalDate minDate = null;
-    LocalDate maxDate = null;
+    Object min = null;
+    Object max = null;
     if (definition.isNumber()) {
-      minNumber = operands.hasMin ? decimal(operands.minValue, OPERAND_MIN) : null;
-      maxNumber = operands.hasMax ? decimal(operands.maxValue, OPERAND_MAX) : null;
+      BigDecimal minNumber = operands.hasMin ? decimal(operands.minValue, OPERAND_MIN) : null;
+      BigDecimal maxNumber = operands.hasMax ? decimal(operands.maxValue, OPERAND_MAX) : null;
       checkNumberEqualsAndRange(operands, minNumber, maxNumber);
+      min = minNumber;
+      max = maxNumber;
     } else if (definition.isDate()) {
-      minDate = operands.hasMin ? date(operands.minValue, OPERAND_MIN) : null;
-      maxDate = operands.hasMax ? date(operands.maxValue, OPERAND_MAX) : null;
+      LocalDate minDate = operands.hasMin ? date(operands.minValue, OPERAND_MIN) : null;
+      LocalDate maxDate = operands.hasMax ? date(operands.maxValue, OPERAND_MAX) : null;
       checkDateEqualsAndRange(operands, minDate, maxDate);
+      min = minDate;
+      max = maxDate;
     }
     checkOperandsNotEmpty(operands);
-    return new Filter(definition, minNumber, maxNumber, minDate, maxDate,
-        operands.hasPrefix ? operands.prefixValue : null, operands.hasEquals ? operands.equalsValue : null);
+    if (operands.hasEquals) {
+      return new Filter(definition, OP_EQUALS, List.of(typedScalar(definition, operands.equalsValue, OPERAND_EQUALS)));
+    }
+    if (operands.hasPrefix) {
+      return new Filter(definition, OP_STARTS_WITH, List.of(operands.prefixValue));
+    }
+    if (min != null && max != null) {
+      return new Filter(definition, OP_BETWEEN, List.of(min, max));
+    }
+    return min != null ? new Filter(definition, OP_GREATER_OR_EQUAL, List.of(min))
+        : new Filter(definition, OP_LESS_OR_EQUAL, List.of(max));
+  }
+
+  /**
+   * A filter in the operator form: {@code operator} plus {@code value}, or {@code start} and {@code end} for
+   * {@code between}, or nothing for {@code isNull} / {@code isNotNull}.
+   */
+  private static Filter parseOperatorFilter(Definition definition, JSONObject json) {
+    String operator = optional(json, KEY_OPERATOR);
+    if (operator == null || !operatorsOf(definition).contains(operator)) {
+      throw new IllegalArgumentException("operator " + operator + " does not apply to " + typeName(definition)
+          + " attributes");
+    }
+    boolean nullCheck = OP_IS_NULL.equals(operator) || OP_IS_NOT_NULL.equals(operator);
+    boolean between = OP_BETWEEN.equals(operator);
+    boolean hasValue = json.has(KEY_VALUE);
+    boolean hasRange = json.has(KEY_START) || json.has(KEY_END);
+    if (nullCheck) {
+      if (hasValue || hasRange) {
+        throw new IllegalArgumentException(operator + " takes no value");
+      }
+      return new Filter(definition, operator, List.of());
+    }
+    if (between) {
+      if (hasValue || !json.has(KEY_START) || !json.has(KEY_END)) {
+        throw new IllegalArgumentException("between needs start and end, and no value");
+      }
+      return new Filter(definition, operator, betweenValues(definition, optional(json, KEY_START),
+          optional(json, KEY_END)));
+    }
+    if (hasRange || !hasValue) {
+      throw new IllegalArgumentException(operator + " needs a value, and no start or end");
+    }
+    Object raw = json.opt(KEY_VALUE);
+    if (raw instanceof JSONArray) {
+      if (!definition.isEnumeration()) {
+        throw new IllegalArgumentException("a list of values applies to list attributes only");
+      }
+      return new Filter(definition, operator, List.of(optionKeys((JSONArray) raw)));
+    }
+    String value = optional(json, KEY_VALUE);
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException("value must not be empty");
+    }
+    return new Filter(definition, operator, List.of(typedScalar(definition, value, KEY_VALUE)));
+  }
+
+  private static List<Object> betweenValues(Definition definition, String start, String end) {
+    if (definition.isNumber()) {
+      BigDecimal from = decimal(start, KEY_START);
+      BigDecimal to = decimal(end, KEY_END);
+      if (from.compareTo(to) > 0) {
+        throw new IllegalArgumentException("start must not be greater than end");
+      }
+      return List.of(from, to);
+    }
+    LocalDate from = date(start, KEY_START);
+    LocalDate to = date(end, KEY_END);
+    if (from.isAfter(to)) {
+      throw new IllegalArgumentException("start date must not be after end date");
+    }
+    return List.of(from, to);
+  }
+
+  /** The option keys of a list filter: 1 to {@value #MAX_LIST_VALUES} non-blank strings. */
+  private static List<String> optionKeys(JSONArray array) {
+    if (array.length() == 0 || array.length() > MAX_LIST_VALUES) {
+      throw new IllegalArgumentException("a list of values needs 1 to " + MAX_LIST_VALUES + " entries");
+    }
+    List<String> keys = new ArrayList<>();
+    for (int i = 0; i < array.length(); i++) {
+      Object item = array.opt(i);
+      if (!(item instanceof String) || ((String) item).isBlank()) {
+        throw new IllegalArgumentException("a list of values holds non-empty strings only");
+      }
+      keys.add((String) item);
+    }
+    return keys;
+  }
+
+  /** A single operand typed for the definition: a number, a calendar day or the text itself. */
+  private static Object typedScalar(Definition definition, String value, String parameter) {
+    if (definition.isNumber()) {
+      return decimal(value, parameter);
+    }
+    return definition.isDate() ? date(value, parameter) : value;
+  }
+
+  private static List<String> operatorsOf(Definition definition) {
+    if (definition.isNumber()) {
+      return NUMBER_OPERATORS;
+    }
+    if (definition.isDate()) {
+      return DATE_OPERATORS;
+    }
+    return definition.isEnumeration() ? LIST_OPERATORS : TEXT_OPERATORS;
+  }
+
+  private static String typeName(Definition definition) {
+    if (definition.isNumber()) {
+      return "numeric";
+    }
+    if (definition.isDate()) {
+      return "date";
+    }
+    return definition.isEnumeration() ? "list" : "text";
   }
 
   /** Refuses an operand the definition's type does not support, and {@code equals} combined with another one. */

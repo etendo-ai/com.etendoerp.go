@@ -18,27 +18,27 @@
 package com.etendoerp.go.attributes;
 
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
-import org.hibernate.FlushMode;
-import org.hibernate.query.Query;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
-import org.openbravo.base.model.Entity;
-import org.openbravo.model.ad.datamodel.Table;
 
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
-import com.etendoerp.go.schemaforge.NeoReadPredicates;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
- * Filter and sort a NEO entity list by an attribute value (ETP-5977, H9): the DAL side. Parsing is
- * {@link AttributeListRequest}, the HQL is {@link AttributeListHql}; this class resolves the definitions
- * the request names, runs the two queries and returns the page. A request with no attribute parameter is not touched.
+ * Filter and sort a NEO entity list by an attribute value (ETP-5977, H9; ETP-6591): the DAL side. Parsing is
+ * {@link AttributeListRequest}, the HQL fragments are {@link AttributeListHql}; this class resolves the
+ * definitions the request names and runs the page and count on top of core's own query for the same list
+ * parameters ({@link NeoListAggregateQuery#sortedOf}): the list's {@code criteria}, {@code _sortBy}, tab where
+ * clause, read predicate, readable client/organization and active filters are all core's, so the page holds
+ * exactly the rows a normal list with the same parameters returns, filtered further by the attributes. With an
+ * attribute sort the order is {@code attribute value [asc|desc] nulls last}, then the list's own order (which
+ * always ends in the id). A request with no attribute parameter is not touched.
  */
 public final class AttributeListQuery {
 
@@ -51,12 +51,12 @@ public final class AttributeListQuery {
    * Reads one page of the window's header list filtered and/or sorted by attribute values: the ids of the page
    * and the total (exact when {@code _noCount=false}, otherwise inferred from the page).
    *
-   * @param context       the REST list read context; its AD tab identifies the target table
-   * @param readPredicate the entity's own read predicate over alias {@code e} (HQL, server built), or blank
+   * @param context the REST list read context; its AD tab identifies the target table, and its default list path
+   *                remembered the DAL params the list is fetched with
    * @return the page, or {@code null} when the request names no attribute filter or sort
-   * @throws IllegalArgumentException when an attribute parameter is invalid
+   * @throws IllegalArgumentException when an attribute parameter is invalid, or the request is not a list read
    */
-  public static NeoListPage page(NeoContext context, String readPredicate) {
+  public static NeoListPage page(NeoContext context) {
     Map<String, String> q = context.getQueryParams();
     if (!AttributeListRequest.applies(q)) {
       return null;
@@ -64,32 +64,25 @@ public final class AttributeListQuery {
     if (!CustomFieldTargets.isHeaderRequest(context)) {
       throw new IllegalArgumentException("Custom fields are not available for this window");
     }
-    Table targetTable = context.getAdTab() == null ? null : context.getAdTab().getTable();
-    Entity targetEntity = AttributeTargetResolver.entity(targetTable);
+    NeoListAggregateQuery list = NeoListAggregateQuery.sortedOf(context);
+    if (list == null) {
+      throw new IllegalArgumentException("Custom-field filters and sorting apply to a list read only");
+    }
+    // The fragments read e.client and e.organization: the listed table must carry them.
+    AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
     SFSpec targetSpec = context.getSfEntity().getETGOSFSpec();
     AttributeListRequest request = AttributeListRequest.parse(q, id -> definition(id, targetSpec));
-    OBContext obContext = OBContext.getOBContext();
-    // The page must hold only this window's rows: its header-tab filter joins the entity's own predicate.
-    String windowPredicate = NeoReadPredicates.and(CustomFieldTargets.windowFilter(context.getAdTab()), readPredicate);
-    AttributeListHql hql = AttributeListHql.build(request, targetEntity.getName(), windowPredicate,
-        Arrays.asList(obContext.getReadableClients()), Arrays.asList(obContext.getReadableOrganizations()));
+    AttributeListHql hql = AttributeListHql.build(request,
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
 
     int start = parseInt(q.get("_startRow"), 0);
     int size = Math.min(Math.max(parseInt(q.get("_endRow"), 99) - start + 1, 1), MAX_PAGE);
-
-    Query<String> ids = OBDal.getInstance().getSession().createQuery(hql.getIdsHql(), String.class);
-    bind(ids, hql.getIdsBinds());
-    ids.setFirstResult(start);
-    ids.setMaxResults(size);
-    ids.setHibernateFlushMode(FlushMode.MANUAL);
-    List<String> page = ids.list();
+    List<String> page = list.idsPage(hql.getJoin(), hql.getPredicate(), hql.getIdsBinds(), hql.getLeadingOrder(),
+        start, size);
 
     long total;
     if ("false".equalsIgnoreCase(q.get("_noCount"))) {
-      Query<Long> count = OBDal.getInstance().getSession().createQuery(hql.getCountHql(), Long.class);
-      bind(count, hql.getCountBinds());
-      count.setHibernateFlushMode(FlushMode.MANUAL);
-      total = count.uniqueResult();
+      total = list.count(hql.getPredicate(), hql.getCountBinds());
     } else {
       // Same inference core makes without an exact count: what was read, plus one when the page is full.
       total = (long) start + page.size() + (page.size() >= size ? 1 : 0);
@@ -117,16 +110,6 @@ public final class AttributeListQuery {
       return value == null ? fallback : Integer.parseInt(value.trim());
     } catch (NumberFormatException e) {
       return fallback;
-    }
-  }
-
-  private static void bind(Query<?> query, Map<String, Object> binds) {
-    for (Map.Entry<String, Object> e : binds.entrySet()) {
-      if (e.getValue() instanceof Collection) {
-        query.setParameterList(e.getKey(), (Collection<?>) e.getValue());
-      } else {
-        query.setParameter(e.getKey(), e.getValue());
-      }
     }
   }
 }
