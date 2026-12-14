@@ -17,6 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Set;
+
 /**
  * Customization of sales-order/lines (ETP-5528): the behaviour lives in
  * {@link OrderLineCustomization}; this class only binds it to the entity.
@@ -44,6 +46,24 @@ public class SalesOrderLineHandler extends OrderLineCustomization {
   @Override
   public NeoResponse handle(NeoContext context) {
     NeoResponse dimensionsLocked = ProcessedOrderDimensionFence.checkLine(context);
-    return dimensionsLocked != null ? dimensionsLocked : super.handle(context);
+    if (dimensionsLocked != null) {
+      return dimensionsLocked;
+    }
+    // ETP-6413: no value for a dimension the accounting schema has deactivated.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, "salesOrder");
+    return dimensionInactive != null ? dimensionInactive : super.handle(context);
   }
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6413), as the window hides them.
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(
+        org.openbravo.model.common.order.OrderLine.ENTITY_NAME,
+        InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES);
+  }
+
 }

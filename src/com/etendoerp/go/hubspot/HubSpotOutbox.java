@@ -203,21 +203,22 @@ public final class HubSpotOutbox {
   }
 
   /**
-   * ETP-6363 — the sign-up form also carries the promotional-mail checkbox, sent to HubSpot with
-   * the label the visitor saw. Only when that label came with the sign-up: without it HubSpot would
-   * have no proof of what was accepted, so nothing is claimed.
+   * ETP-6363 — the sign-up form also carries the promotional-mail checkbox: its state always goes
+   * as the {@code etendo_consentimiento_marketing} field (marketing's request, Dec 2026), and, when
+   * the label the visitor saw came with the sign-up, as the subscription HubSpot keeps with that
+   * label as its proof. An account with no recorded state counts as not consenting: nothing is
+   * claimed that the visitor did not tick.
    */
   static String withMarketingConsent(String signupContext, Account account) {
-    if (signupContext == null) {
-      return null;
+    Boolean recorded = account.isMarketingConsent();
+    if (recorded == null) {
+      log.info("Account {} has no recorded marketing consent; HubSpot gets 'no'",
+          account.getId());
     }
     try {
-      JSONObject context = new JSONObject(signupContext);
-      if (!context.has(FIELD_COMMUNICATIONS_TEXT)) {
-        return signupContext;
-      }
-      return context.put(FIELD_MARKETING_CONSENT,
-          Boolean.TRUE.equals(account.isMarketingConsent())).toString();
+      JSONObject context = signupContext == null ? new JSONObject()
+          : new JSONObject(signupContext);
+      return context.put(FIELD_MARKETING_CONSENT, Boolean.TRUE.equals(recorded)).toString();
     } catch (JSONException e) {
       return signupContext;
     }

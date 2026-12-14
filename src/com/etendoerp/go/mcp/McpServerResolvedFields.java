@@ -161,6 +161,43 @@ final class McpServerResolvedFields {
   }
 
   /**
+   * The fields the entity's customization withholds from {@code etendo_schema} for the caller
+   * ({@link NeoHandler#schemaWithheldFields()}, ETP-6413). Evaluated per request.
+   *
+   * @param sfEntity the Schema Forge entity; {@code null} answers an empty set
+   * @return the names, never {@code null}
+   */
+  static Set<String> schemaWithheld(SFEntity sfEntity) {
+    if (sfEntity == null) {
+      return Collections.emptySet();
+    }
+    return declaredByCustomization(sfEntity, NeoExtensionSurface.CREATE,
+        NeoHandler::schemaWithheldFields, "schema-withheld");
+  }
+
+  /**
+   * The schema field array without the fields named in {@code withheld}.
+   *
+   * @param fieldsArray the schema field array; may be {@code null}
+   * @param withheld    the names from {@link #schemaWithheld}
+   * @return a new array without them; {@code fieldsArray} itself when there is nothing to remove
+   */
+  static JSONArray withholdFields(JSONArray fieldsArray, Set<String> withheld) {
+    if (fieldsArray == null || withheld == null || withheld.isEmpty()) {
+      return fieldsArray;
+    }
+    JSONArray kept = new JSONArray();
+    for (int i = 0; i < fieldsArray.length(); i++) {
+      JSONObject field = fieldsArray.optJSONObject(i);
+      String name = field != null ? field.optString("name", null) : null;
+      if (name == null || !withheld.contains(name)) {
+        kept.put(fieldsArray.opt(i));
+      }
+    }
+    return kept;
+  }
+
+  /**
    * The create-body directives the entity's customization declares
    * ({@link NeoHandler#createDirectives()}, ETP-5676): request options its pre-hook reads and
    * strips, so the write verbs must not report them unknown and {@code etendo_schema} publishes them.

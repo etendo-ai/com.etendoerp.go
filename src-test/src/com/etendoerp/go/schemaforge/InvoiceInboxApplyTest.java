@@ -70,6 +70,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
@@ -83,6 +84,40 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxApply
  */
 class InvoiceInboxApplyTest {
+
+  @Test
+  void changingKnownSupplierReevaluatesItsHistoryAndKeepsManualChoices() throws Exception {
+    OcrLookups products = mock(OcrLookups.class);
+    List<String> descriptions = List.of("Original supplier text");
+    when(products.productHistory("V2", descriptions))
+        .thenReturn(Optional.of(List.of(List.of(new HistoryProduct("P2", "Second vendor", 1)))));
+    when(products.productCandidates(descriptions)).thenReturn(List.of(List.of()));
+    JSONArray lines = new JSONArray("[{index:0,description:'Edited',product:{state:'linked',"
+        + "id:'P1',matchedBy:'history'}},{index:1,product:{state:'linked',id:'MANUAL',"
+        + "matchedBy:'manual'}}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(products, "V2", lines,
+        "{line_items:[{description:'Original supplier text'}]}");
+
+    assertEquals("P2", lines.getJSONObject(0).getJSONObject("product").getString("id"));
+    assertEquals("MANUAL", lines.getJSONObject(1).getJSONObject("product").getString("id"));
+  }
+
+  @Test
+  void choosingAnUnlinkedSupplierClearsAStaleHistoryLinkWithoutOtherEvidence() throws Exception {
+    OcrLookups products = mock(OcrLookups.class);
+    List<String> descriptions = List.of("Original supplier text");
+    when(products.productHistory(null, descriptions)).thenReturn(Optional.of(List.of(List.of())));
+    when(products.productCandidates(descriptions)).thenReturn(List.of(List.of()));
+    JSONArray lines = new JSONArray("[{index:0,product:{state:'linked',id:'P1',matchedBy:'history'}}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(products, null, lines,
+        "{line_items:[{description:'Original supplier text'}]}");
+
+    JSONObject product = lines.getJSONObject(0).getJSONObject("product");
+    assertEquals("ambiguous", product.getString("state"));
+    assertTrue(product.isNull("id"));
+  }
 
   /** What the row of the mocked inbox document holds, readable after the action ran. */
   private static final class RowState {

@@ -19,9 +19,11 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.math.BigDecimal;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -32,6 +34,7 @@ import org.junit.jupiter.api.Test;
  * (name, category, unit, search key, tax category).
  *
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxConfirmLines
+ * @covers com.etendoerp.go.schemaforge.InvoiceInboxSourceText
  */
 class InvoiceInboxConfirmLinesTest {
 
@@ -57,6 +60,19 @@ class InvoiceInboxConfirmLinesTest {
     assertDecimal("2.5", body.get("unitPrice"));
     assertEquals("T21", body.getString("tax"));
     assertFalse(body.has("etgoDiscount"));
+  }
+
+  @Test
+  void originalTextFollowsTheOcrIndexAfterAnEditOrRemoval() throws Exception {
+    JSONArray extraction = InvoiceInboxSourceText.originalLines("{line_items:[{description:'Removed'},{description:'Original'}]}");
+    JSONObject reviewed = line("{index:1,description:'Edited'}");
+    JSONObject manuallyAdded = line("{index:0,manual:true,description:'New'}");
+
+    assertEquals("Original", InvoiceInboxSourceText.forLine(extraction, reviewed, 4000));
+    assertNull(InvoiceInboxSourceText.forLine(extraction, manuallyAdded, 4000));
+    assertNull(InvoiceInboxSourceText.forLine(extraction, line("{description:'Legacy'}"), 4000));
+    assertNull(InvoiceInboxSourceText.forLine(extraction, reviewed, 4));
+    assertNull(InvoiceInboxSourceText.originalLines(null));
   }
 
   @Test

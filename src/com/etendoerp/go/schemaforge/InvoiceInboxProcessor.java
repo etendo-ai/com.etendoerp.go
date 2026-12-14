@@ -414,6 +414,8 @@ public final class InvoiceInboxProcessor {
     row.setProcessingLease(null);
     row.setProcessedAt(new Date());
     OBDal.getInstance().save(row);
+    OBDal.getInstance().flush();
+    store.closeExtraction(id);
     OBDal.getInstance().commitAndClose();
   }
 
@@ -435,6 +437,8 @@ public final class InvoiceInboxProcessor {
     row.setProcessingLease(null);
     row.setProcessedAt(new Date());
     OBDal.getInstance().save(row);
+    OBDal.getInstance().flush();
+    store.closeExtraction(id);
     OBDal.getInstance().commitAndClose();
   }
 

@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -31,6 +32,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.service.json.JsonConstants;
 import org.openbravo.service.json.JsonUtils;
 
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.NeoErrorClassifier.Classification;
 import com.etendoerp.go.schemaforge.util.NeoErrorSanitizer;
 import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
@@ -95,7 +97,7 @@ public final class NeoErrorResponses {
   public static NeoResponse fromException(Throwable t, String httpMethod, String where,
       String serverPrefix) {
     Classification c = NeoErrorClassifier.classify(t, httpMethod);
-    logClassified(c, t, where);
+    logClassified(c, t, where, "");
     rollbackUnlessBatchOwned();
     String message = NeoErrorClassifier.displayMessage(c);
     if (c.isServerSide() && serverPrefix != null) {
@@ -197,9 +199,12 @@ public final class NeoErrorResponses {
    * @param t          the throwable as caught
    * @param underlying the throwable core reports ({@code DbUtility.getUnderlyingSQLException(t)})
    * @param httpMethod the verb of the write
+   * @param parameters the DAL parameters of the write, read only to name the entity, tab, window
+   *                   and record in the log line (ETP-6278); may be null
    * @return core's failure body, with {@code response.error.}{@value #CLASSIFICATION_KEY}
    */
-  static String writeFailure(Throwable t, Throwable underlying, String httpMethod) {
+  static String writeFailure(Throwable t, Throwable underlying, String httpMethod,
+      Map<String, String> parameters) {
     String coreBody = JsonUtils.convertExceptionToJson(underlying);
     Classification c = NeoErrorClassifier.classify(t, httpMethod);
     if (c.isServerSide() && underlying != null && underlying != t) {
@@ -208,7 +213,7 @@ public final class NeoErrorResponses {
         c = fromUnderlying;
       }
     }
-    logClassified(c, t, "Write");
+    logClassified(c, t, "Write", writeContext(httpMethod, parameters, t));
     try {
       JSONObject json = new JSONObject(coreBody);
       JSONObject response = json.optJSONObject(JsonConstants.RESPONSE_RESPONSE);
@@ -368,14 +373,65 @@ public final class NeoErrorResponses {
         || NeoErrorClassifier.MSG_STALE_RECORD.equals(message);
   }
 
-  private static void logClassified(Classification c, Throwable t, String where) {
+  private static void logClassified(Classification c, Throwable t, String where,
+      String context) {
     if (c.isServerSide()) {
-      log.error("{} failed: {} {}", where, c.status(), c.code(), t);
+      // The throwable stays the last argument and is passed untouched: the logged error type and
+      // stack head (Datadog grouping) do not depend on the context suffix.
+      log.error("{} failed: {} {}{}", where, c.status(), c.code(), context, t);
     } else {
-      log.warn("{} refused: {} {} ({}){}", where, c.status(), c.code(),
+      log.warn("{} refused: {} {} ({}){}{}", where, c.status(), c.code(),
           t != null ? t.getClass().getSimpleName() : "null",
-          c.messageKeys().isEmpty() ? "" : " " + c.messageKeys());
+          c.messageKeys().isEmpty() ? "" : " " + c.messageKeys(), context);
     }
+  }
+
+  /**
+   * ETP-6278 — the context appended to a write-failure log line: operation, entity, tab, window,
+   * record, whether the write ran inside a caller-owned (batch) transaction, and the class of the
+   * root cause. Built from internal identifiers only: a value that is present but not a plain
+   * opaque id is logged as {@code [invalid]}, an absent one is left out (a POST usually has no
+   * record).
+   *
+   * <p>{@code cause} is the simple class name of the deepest throwable in the chain, never its
+   * message (which can carry data values). The stack trace reaches Datadog as separate, partial
+   * events, so without it the line says where a write failed but not why.
+   */
+  private static String writeContext(String httpMethod, Map<String, String> parameters,
+      Throwable t) {
+    StringBuilder sb = new StringBuilder(" [");
+    appendContext(sb, "operation", httpMethod);
+    if (parameters != null) {
+      appendContext(sb, "entity", parameters.get(JsonConstants.ENTITYNAME));
+      appendContext(sb, "tab", parameters.get(JsonConstants.TAB_PARAMETER));
+      appendContext(sb, "window", parameters.get(JsonConstants.WINDOW_ID));
+      appendContext(sb, "record", parameters.get(JsonConstants.ID));
+    }
+    if (BatchService.callerOwnsTransaction()) {
+      appendContext(sb, "batch", "true");
+    }
+    appendContext(sb, "cause", rootCauseName(t));
+    return sb.length() == 2 ? "" : sb.append(']').toString();
+  }
+
+  /** The simple class name of the deepest throwable in the chain of {@code t}, or null. */
+  private static String rootCauseName(Throwable t) {
+    if (t == null) {
+      return null;
+    }
+    List<Throwable> chain = NeoErrorClassifier.chainOf(t);
+    return chain.get(chain.size() - 1).getClass().getSimpleName();
+  }
+
+  private static void appendContext(StringBuilder sb, String key, String value) {
+    if (value == null || value.isEmpty()) {
+      return;
+    }
+    if (sb.length() > 2) {
+      sb.append(' ');
+    }
+    sb.append(key).append('=')
+        .append(NeoRequestLogContext.isOpaque(value) ? value : "[invalid]");
   }
 
   /**
