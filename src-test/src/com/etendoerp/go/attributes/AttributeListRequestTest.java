@@ -41,7 +41,8 @@ import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
- * Parsing and shape checks of the attribute part of a Product list request, and the HQL built from it (ETP-5977, H9).
+ * Parsing and shape checks of the attribute part of a Product list request, and the HQL built from it (ETP-5977, H9;
+ * the operator form of ETP-6591).
  * Pure: definitions come from a stub, nothing touches the database or the session.
  *
  * @covers com.etendoerp.go.attributes.AttributeListRequest
@@ -52,6 +53,7 @@ public class AttributeListRequestTest {
   private static final String NUM = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
   private static final String TXT = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
   private static final String DAT = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+  private static final String LST = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
 
   private static AttributeListRequest.Definition stub(String id) {
     if (NUM.equals(id)) {
@@ -62,6 +64,9 @@ public class AttributeListRequestTest {
     }
     if (DAT.equals(id)) {
       return new AttributeListRequest.Definition(DAT, false, true, false);
+    }
+    if (LST.equals(id)) {
+      return new AttributeListRequest.Definition(LST, false, false, true);
     }
     throw new IllegalArgumentException("unknown definition");
   }
@@ -256,5 +261,259 @@ public class AttributeListRequestTest {
 
       assertNull(refusalCode("attrGrid", "true", "criteria", "x", "_sortBy", "name"));
     }
+  }
+
+  // ---- operator form (ETP-6591): HQL and binds per operator ----
+
+  private static AttributeListRequest filters(String json) {
+    return parse("attrFilters", json);
+  }
+
+  private static String op(String definition, String operator, String operands) {
+    return "{\"definitionId\":\"" + definition + "\",\"operator\":\"" + operator + "\"" + operands + "}";
+  }
+
+  private static AttributeListHql hqlOf(String... filterObjects) {
+    return AttributeListHql.build(filters("[" + String.join(",", filterObjects) + "]"), List.of("O"));
+  }
+
+  private static void assertInvalidFilters(String expected, String json) {
+    assertInvalid(expected, "attrFilters", json);
+  }
+
+  @Test
+  public void iContainsAndIStartsWithEscapeLikeWildcardsAndCompareUpperCased() {
+    AttributeListHql contains = hqlOf(op(TXT, "iContains", ",\"value\":\"a%b_c!\""));
+    assertTrue(contains.getPredicate(),
+        contains.getPredicate().contains("upper(attrf0.textValue) like upper(:attrV0) escape '!'"));
+    assertEquals("%a!%b!_c!!%", contains.getIdsBinds().get("attrV0"));
+
+    AttributeListHql startsWith = hqlOf(op(TXT, "iStartsWith", ",\"value\":\"a_\""));
+    assertTrue(startsWith.getPredicate(),
+        startsWith.getPredicate().contains("upper(attrf0.textValue) like upper(:attrV0) escape '!'"));
+    assertEquals("a!_%", startsWith.getIdsBinds().get("attrV0"));
+
+    AttributeListHql equalsIgnoringCase = hqlOf(op(TXT, "iEquals", ",\"value\":\"Red\""));
+    assertTrue(equalsIgnoringCase.getPredicate(),
+        equalsIgnoringCase.getPredicate().contains("upper(attrf0.textValue) = upper(:attrV0)"));
+    assertEquals("Red", equalsIgnoringCase.getIdsBinds().get("attrV0"));
+  }
+
+  /** A negation is applied inside the exists: a record with no value row is dropped, as core drops a null column. */
+  @Test
+  public void negationsAreAppliedInsideTheExists() {
+    String[][] cases = {
+        { op(TXT, "iNotContains", ",\"value\":\"x\""), "not (upper(attrf0.textValue) like upper(:attrV0) escape '!')" },
+        { op(TXT, "iNotEqual", ",\"value\":\"x\""), "upper(attrf0.textValue) <> upper(:attrV0)" },
+        { op(NUM, "notEqual", ",\"value\":5"), "attrf0.numberValue <> :attrV0" },
+        { op(LST, "notEqual", ",\"value\":\"K\""), "attrf0.textValue <> :attrV0" } };
+    for (String[] c : cases) {
+      String predicate = hqlOf(c[0]).getPredicate();
+      assertTrue(predicate, predicate.startsWith("exists (select 1 from ETGO_Attr_Record_Value attrf0 where "));
+      assertTrue(predicate, predicate.endsWith(" and " + c[1] + ")"));
+      assertFalse(predicate, predicate.contains("not exists"));
+    }
+    assertEquals("%x%", hqlOf(cases[0][0]).getIdsBinds().get("attrV0"));
+    assertEquals(new BigDecimal("5"), hqlOf(cases[2][0]).getIdsBinds().get("attrV0"));
+  }
+
+  @Test
+  public void aListOfOptionKeysBindsACollectionInAnInOrNotIn() {
+    AttributeListHql in = hqlOf(op(LST, "equals", ",\"value\":[\"A\",\"B\"]"));
+    assertTrue(in.getPredicate(), in.getPredicate().contains("attrf0.textValue in (:attrV0)"));
+    assertEquals(List.of("A", "B"), in.getIdsBinds().get("attrV0"));
+    assertTrue(in.getIdsBinds().get("attrV0") instanceof java.util.Collection);
+
+    AttributeListHql notIn = hqlOf(op(LST, "notEqual", ",\"value\":[\"A\"]"));
+    assertTrue(notIn.getPredicate(), notIn.getPredicate().contains("attrf0.textValue not in (:attrV0)"));
+    assertFalse(notIn.getPredicate(), notIn.getPredicate().contains("not exists"));
+    assertEquals(List.of("A"), notIn.getIdsBinds().get("attrV0"));
+
+    AttributeListHql single = hqlOf(op(LST, "equals", ",\"value\":\"A\""));
+    assertTrue(single.getPredicate(), single.getPredicate().contains("attrf0.textValue = :attrV0"));
+  }
+
+  @Test
+  public void dateOperatorsCompareAtDayBoundsHalfOpenOnTheNextDay() {
+    AttributeListHql equals = hqlOf(op(DAT, "equals", ",\"value\":\"2026-03-01\""));
+    assertEquals(midnight("2026-03-01"), equals.getIdsBinds().get("attrV0From"));
+    assertEquals(midnight("2026-03-02"), equals.getIdsBinds().get("attrV0To"));
+
+    AttributeListHql before = hqlOf(op(DAT, "lessThan", ",\"value\":\"2026-03-01\""));
+    assertTrue(before.getPredicate(), before.getPredicate().endsWith(" and attrf0.dateValue < :attrV0To)"));
+    assertFalse(before.getIdsBinds().containsKey("attrV0From"));
+    assertEquals("strictly before the day", midnight("2026-03-01"), before.getIdsBinds().get("attrV0To"));
+
+    AttributeListHql after = hqlOf(op(DAT, "greaterThan", ",\"value\":\"2026-03-01\""));
+    assertTrue(after.getPredicate(), after.getPredicate().endsWith(" and attrf0.dateValue >= :attrV0From)"));
+    assertFalse(after.getIdsBinds().containsKey("attrV0To"));
+    assertEquals("strictly after the day", midnight("2026-03-02"), after.getIdsBinds().get("attrV0From"));
+
+    AttributeListHql between = hqlOf(op(DAT, "between", ",\"start\":\"2026-01-01\",\"end\":\"2026-01-31\""));
+    assertEquals(midnight("2026-01-01"), between.getIdsBinds().get("attrV0From"));
+    assertEquals(midnight("2026-02-01"), between.getIdsBinds().get("attrV0To"));
+  }
+
+  @Test
+  public void aNumberBetweenIsInclusiveOnBothEnds() {
+    AttributeListHql between = hqlOf(op(NUM, "between", ",\"start\":\"1.5\",\"end\":3"));
+    assertTrue(between.getPredicate(),
+        between.getPredicate().contains("attrf0.numberValue >= :attrV0 and attrf0.numberValue <= :attrV0End"));
+    assertEquals(new BigDecimal("1.5"), between.getIdsBinds().get("attrV0"));
+    assertEquals(new BigDecimal("3"), between.getIdsBinds().get("attrV0End"));
+  }
+
+  @Test
+  public void everyNumberComparisonUsesItsOperator() {
+    String[][] cases = { { "equals", "= :attrV0" }, { "greaterThan", "> :attrV0" }, { "greaterOrEqual", ">= :attrV0" },
+        { "lessThan", "< :attrV0" }, { "lessOrEqual", "<= :attrV0" } };
+    for (String[] c : cases) {
+      String predicate = hqlOf(op(NUM, c[0], ",\"value\":7")).getPredicate();
+      assertTrue(c[0] + ": " + predicate, predicate.endsWith(" and attrf0.numberValue " + c[1] + ")"));
+    }
+  }
+
+  @Test
+  public void isNullIsANotExistsAndIsNotNullAnExistsOverActiveRows() {
+    AttributeListHql isNull = hqlOf(op(NUM, "isNull", ""));
+    assertTrue(isNull.getPredicate(), isNull.getPredicate().startsWith("not exists (select 1 from "));
+    assertTrue(isNull.getPredicate(), isNull.getPredicate().contains("attrf0.active = true"));
+    assertFalse(isNull.getIdsBinds().containsKey("attrV0"));
+    assertEquals(NUM, isNull.getIdsBinds().get("attrDef0"));
+
+    AttributeListHql isNotNull = hqlOf(op(TXT, "isNotNull", ""));
+    assertTrue(isNotNull.getPredicate(), isNotNull.getPredicate().startsWith("exists (select 1 from "));
+    assertTrue(isNotNull.getPredicate(), isNotNull.getPredicate().contains("attrf0.active = true"));
+    assertTrue(isNotNull.getPredicate(), isNotNull.getPredicate().endsWith(":attrDef0)"));
+  }
+
+  @Test
+  public void theReadableOrgsAreBoundOnlyWithAFilterOrASort() {
+    AttributeListHql none = AttributeListHql.build(filters("[]"), List.of("O"));
+    assertNull(none.getPredicate());
+    assertNull(none.getJoin());
+    assertNull(none.getLeadingOrder());
+    assertTrue(none.getIdsBinds().isEmpty());
+    assertTrue(none.getCountBinds().isEmpty());
+
+    AttributeListHql filterOnly = hqlOf(op(NUM, "isNotNull", ""));
+    assertEquals(List.of("O"), filterOnly.getIdsBinds().get("attrOrgs"));
+    assertEquals(List.of("O"), filterOnly.getCountBinds().get("attrOrgs"));
+
+    AttributeListHql sortOnly = AttributeListHql.build(parse("attrSortDef", DAT), List.of("O"));
+    assertEquals(List.of("O"), sortOnly.getIdsBinds().get("attrOrgs"));
+    assertTrue("the count has no join, so no orgs", sortOnly.getCountBinds().isEmpty());
+    assertEquals("attrv.dateValue asc nulls last", sortOnly.getLeadingOrder());
+  }
+
+  /** Core binds alias_N and OBQuery binds _dal_*: an attribute bind with either name would overwrite a core value. */
+  @Test
+  public void bindNamesNeverCollideWithCoreOrObQueryParameters() {
+    AttributeListRequest request = AttributeListRequest.parse(params("attrFilters", "["
+        + op(TXT, "iContains", ",\"value\":\"a\"") + "," + op(NUM, "between", ",\"start\":1,\"end\":2") + ","
+        + op(DAT, "between", ",\"start\":\"2026-01-01\",\"end\":\"2026-01-02\"") + ","
+        + op(LST, "equals", ",\"value\":[\"K\"]") + "," + op(NUM, "isNull", "") + "]", "attrSortDef", NUM),
+        AttributeListRequestTest::stub);
+    AttributeListHql hql = AttributeListHql.build(request, List.of("O"));
+
+    assertTrue(hql.getPredicate(), hql.getPredicate().contains("attrf4"));
+    for (String name : hql.getIdsBinds().keySet()) {
+      assertTrue(name, name.startsWith("attr"));
+      assertFalse(name, name.startsWith("alias_") || name.contains("_dal_"));
+    }
+    String all = hql.getPredicate() + " " + hql.getJoin() + " " + hql.getLeadingOrder();
+    java.util.regex.Matcher binds = java.util.regex.Pattern.compile(":(\\w+)").matcher(all);
+    while (binds.find()) {
+      assertTrue("every bind of the fragments is supplied: " + binds.group(1),
+          hql.getIdsBinds().containsKey(binds.group(1)));
+    }
+  }
+
+  // ---- operator form: refusals ----
+
+  @Test
+  public void anOperatorThatDoesNotApplyToTheTypeIsRefused() {
+    assertInvalidFilters("does not apply to text attributes", "[" + op(TXT, "greaterThan", ",\"value\":\"1\"") + "]");
+    assertInvalidFilters("does not apply to numeric attributes", "[" + op(NUM, "iContains", ",\"value\":\"1\"") + "]");
+    assertInvalidFilters("does not apply to date attributes", "[" + op(DAT, "notEqual", ",\"value\":\"2026-01-01\"")
+        + "]");
+    assertInvalidFilters("does not apply to list attributes", "[" + op(LST, "iContains", ",\"value\":\"K\"") + "]");
+    assertInvalidFilters("does not apply to text attributes", "[" + op(TXT, "startsWith", ",\"value\":\"K\"") + "]");
+    assertInvalidFilters("operator null does not apply",
+        "[{\"definitionId\":\"" + TXT + "\",\"operator\":null,\"value\":\"x\"}]");
+  }
+
+  @Test
+  public void theOperatorFormMixedWithTheLegacyFormIsRefused() {
+    for (String legacy : new String[] { "\"min\":1", "\"max\":1", "\"prefix\":\"a\"", "\"equals\":1" }) {
+      assertInvalidFilters("send one form only", "[" + op(NUM, "equals", ",\"value\":1," + legacy) + "]");
+    }
+  }
+
+  @Test
+  public void aBetweenNeedsStartAndEndAndNoValue() {
+    assertInvalidFilters("between needs start and end", "[" + op(NUM, "between", ",\"start\":1") + "]");
+    assertInvalidFilters("between needs start and end", "[" + op(NUM, "between", ",\"end\":1") + "]");
+    assertInvalidFilters("between needs start and end",
+        "[" + op(NUM, "between", ",\"start\":1,\"end\":2,\"value\":1") + "]");
+    assertInvalidFilters("start must not be greater than end", "[" + op(NUM, "between", ",\"start\":3,\"end\":2")
+        + "]");
+    assertInvalidFilters("start date must not be after end date",
+        "[" + op(DAT, "between", ",\"start\":\"2026-02-01\",\"end\":\"2026-01-31\"") + "]");
+    assertInvalidFilters("start is not a number", "[" + op(NUM, "between", ",\"start\":\"x\",\"end\":2") + "]");
+  }
+
+  @Test
+  public void aSingleValueOperatorNeedsAValueAndNoRange() {
+    assertInvalidFilters("needs a value", "[" + op(NUM, "equals", "") + "]");
+    assertInvalidFilters("needs a value", "[" + op(NUM, "equals", ",\"value\":1,\"start\":1") + "]");
+    assertInvalidFilters("value must not be empty", "[" + op(TXT, "iContains", ",\"value\":\"  \"") + "]");
+    assertInvalidFilters("value must not be empty", "[" + op(TXT, "iContains", ",\"value\":null") + "]");
+    assertInvalidFilters("value must be a date", "[" + op(DAT, "equals", ",\"value\":\"01/03/2026\"") + "]");
+  }
+
+  @Test
+  public void aNullCheckTakesNoValue() {
+    assertInvalidFilters("isNull takes no value", "[" + op(NUM, "isNull", ",\"value\":1") + "]");
+    assertInvalidFilters("isNotNull takes no value", "[" + op(TXT, "isNotNull", ",\"start\":\"a\"") + "]");
+  }
+
+  @Test
+  public void aListOfValuesIsRefusedUnlessItHoldsOneToAHundredNonBlankStringsOfAListDefinition() {
+    assertInvalidFilters("list attributes only", "[" + op(TXT, "iEquals", ",\"value\":[\"a\"]") + "]");
+    assertInvalidFilters("list attributes only", "[" + op(NUM, "equals", ",\"value\":[1]") + "]");
+    assertInvalidFilters("needs 1 to 100 entries", "[" + op(LST, "equals", ",\"value\":[]") + "]");
+    StringBuilder many = new StringBuilder();
+    for (int i = 0; i <= 100; i++) {
+      many.append(i == 0 ? "" : ",").append("\"K").append(i).append('"');
+    }
+    assertInvalidFilters("needs 1 to 100 entries", "[" + op(LST, "equals", ",\"value\":[" + many + "]") + "]");
+    assertInvalidFilters("non-empty strings only", "[" + op(LST, "equals", ",\"value\":[\"A\",1]") + "]");
+    assertInvalidFilters("non-empty strings only", "[" + op(LST, "equals", ",\"value\":[\"A\",\" \"]") + "]");
+
+    String hundred = many.substring(0, many.lastIndexOf(","));
+    assertEquals(100, ((List<?>) filters("[" + op(LST, "equals", ",\"value\":[" + hundred + "]") + "]")
+        .getFilters().get(0).getValues().get(0)).size());
+  }
+
+  @Test
+  public void theLegacyFormMapsToTheOperatorItMeans() {
+    String[][] cases = {
+        { "{\"definitionId\":\"" + TXT + "\",\"prefix\":\"ab\"}", "startsWith", "ab" },
+        { "{\"definitionId\":\"" + TXT + "\",\"equals\":\"ab\"}", "equals", "ab" },
+        { "{\"definitionId\":\"" + NUM + "\",\"min\":2}", "greaterOrEqual", "2" },
+        { "{\"definitionId\":\"" + NUM + "\",\"max\":2}", "lessOrEqual", "2" },
+        { "{\"definitionId\":\"" + NUM + "\",\"equals\":2}", "equals", "2" },
+        { "{\"definitionId\":\"" + DAT + "\",\"equals\":\"2026-03-01\"}", "equals", "2026-03-01" },
+        { "{\"definitionId\":\"" + DAT + "\",\"min\":\"2026-03-01\"}", "greaterOrEqual", "2026-03-01" } };
+    for (String[] c : cases) {
+      AttributeListRequest.Filter filter = filters("[" + c[0] + "]").getFilters().get(0);
+      assertEquals(c[0], c[1], filter.getOperator());
+      assertEquals(c[0], c[2], String.valueOf(filter.getValues().get(0)));
+    }
+    // The legacy text prefix stays case-sensitive: no upper().
+    String prefix = hqlOf("{\"definitionId\":\"" + TXT + "\",\"prefix\":\"ab\"}").getPredicate();
+    assertTrue(prefix, prefix.contains("attrf0.textValue like :attrV0 escape '!'"));
+    assertFalse(prefix, prefix.contains("upper("));
   }
 }
