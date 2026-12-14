@@ -16,6 +16,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -95,6 +96,8 @@ public class NeoDefaultsService {
    * @return NeoResponse with defaults map and metadata
    */
   public static NeoResponse resolveDefaults(NeoContext ctx, String parentId) {
+    // ETP-6702: where the resolution is, for the failure log (read from the catch below).
+    DefaultsProgress progress = new DefaultsProgress(ctx);
     try {
       OBContext.setAdminMode();
       try {
@@ -116,11 +119,13 @@ public class NeoDefaultsService {
         // FormInitializationComponent.computeAuxiliaryInputs; without it @DESCRIPTION1@ resolves
         // to empty in NEO. Loading parent values here also lets @ParentColumn@ tokens inside the
         // aux SQL (e.g. @GL_Journal_ID@) resolve from the parent record.
+        progress.stage = "aux-inputs";
         Map<String, Object> auxParentValues = NeoParentValuesLoader.load(ctx.getAdTab(), parentId);
         NeoAuxiliaryInputResolver.injectAuxiliaryInputs(ctx.getAdTab(), windowId, vars, conn,
             auxParentValues);
 
         // Load all active, included SFField records for this entity
+        progress.stage = "load-fields";
         OBCriteria<SFField> fieldCrit = OBDal.getInstance().createCriteria(SFField.class);
         fieldCrit.add(Restrictions.eq(SFField.PROPERTY_ETGOSFENTITY + ".id",
             ctx.getSfEntity().getId()));
@@ -130,6 +135,7 @@ public class NeoDefaultsService {
 
         // Resolve the DAL entity once for property name lookup (same names as GET responses)
         Entity dalEntity = NeoDefaultsCascadeHelper.resolveDalEntity(ctx.getSfEntity());
+        progress.tableName = dalEntity != null ? dalEntity.getTableName() : null;
 
         // --- Pass 1: non-sequence fields (doctype columns included) ---
         // Sequence fields are deferred so that when we compute DocumentNo in pass 2 we can
@@ -144,9 +150,12 @@ public class NeoDefaultsService {
         FieldPartition partition = FieldPartition.of(fields);
         JSONObject defaults = new JSONObject();
 
+        progress.stage = "pass1";
         for (SFField sfField : partition.plain) {
+          progress.column = "sfField:" + sfField.getId();
           Column adColumn = sfField.getADColumn();
           String dbColumnName = adColumn.getDBColumnName();
+          progress.column = dbColumnName;
           String propertyName = NeoDefaultsCascadeHelper.resolvePropertyName(dalEntity, dbColumnName);
           try {
             // ETGO_SF_FIELD.defaultvalue overrides the AD_Column default when set.
@@ -186,7 +195,9 @@ public class NeoDefaultsService {
         String docTypeTargetId = docTypeIds[0];
         String docTypeId = docTypeIds[1];
 
+        progress.stage = "pass2";
         for (SFField sfField : partition.sequence) {
+          progress.column = "sfField:" + sfField.getId();
           // No null check on purpose: FieldPartition.of drops null-column rows before either
           // list is built, so every element here is known to have a column. The tenant does
           // hold ETGO_SF_FIELD rows with a null AD_Column (105 legacy rows from 2026-06-17 —
@@ -194,6 +205,7 @@ public class NeoDefaultsService {
           // becomes a live NPE. Keep the guard there, or add one here.
           Column adColumn = sfField.getADColumn();
           String dbColumnName = adColumn.getDBColumnName();
+          progress.column = dbColumnName;
           String propertyName = NeoDefaultsCascadeHelper.resolvePropertyName(dalEntity, dbColumnName);
 
           try {
@@ -216,10 +228,13 @@ public class NeoDefaultsService {
         // dependent fields from them exactly as on create or in the UI — a business partner's
         // payment terms, method, address and price list. Without this the cascade ran with the
         // partner empty and the defaults came back generic.
+        progress.stage = "record-context";
+        progress.column = null;
         Set<String> contextFields = NeoDefaultsRecordContext.apply(ctx, fields, dalEntity, defaults);
 
         // Keep cascade enabled for /defaults to preserve the compatibility behavior chosen
         // for this merge: dependent defaults should still be derived during form bootstrap.
+        progress.stage = "cascade";
         Tab adTab = applyCascadeAndResolveTab(ctx, sequenceFields, defaults, contextFields);
 
         // ETP-3894: FK preselection is intentionally disabled. Mandatory FKs without an
@@ -234,6 +249,7 @@ public class NeoDefaultsService {
         // the agent needs to see in the /defaults response even though they are not
         // exposed in the UI. Without this, the agent may omit them on create and hit
         // NOT NULL or MISSING_REQUIRED_FIELDS errors.
+        progress.stage = "hidden-mandatory";
         Set<String> sfFieldColumns = getSfFieldColumns(fields);
         NeoHiddenMandatoryDefaultsResolver.resolve(
             new NeoHiddenMandatoryDefaultsResolver.Request(defaults, dalEntity, adTab)
@@ -252,6 +268,7 @@ public class NeoDefaultsService {
         // would change what the legacy callouts receive. Running after leaves that boundary
         // byte-for-byte as it is today (CalloutRequestBuilder.reformatDateParams converts ISO
         // back to the UI pattern, and is a no-op on values already in it).
+        progress.stage = "canonicalize";
         canonicalizeDateDefaults(defaults, dalEntity);
 
         // ETP-4793: same treatment for boolean-valued defaults. Etendo stores booleans as
@@ -270,8 +287,29 @@ public class NeoDefaultsService {
         OBContext.restorePreviousMode();
       }
     } catch (Exception e) {
-      log.error("Error resolving defaults: {}", e.getMessage(), e);
+      // The fingerprint prefix "Error resolving defaults: <message>" is kept (Datadog groups on
+      // it); the context follows. Only values captured in `progress` are read here: the
+      // transaction may be aborted, so no new DAL query.
+      log.error("Error resolving defaults: {} | entity {} table {} tab {} stage {} column {}"
+              + " | root cause: {} (SQLState {})",
+          e.getMessage(), progress.entityId, progress.tableName, progress.tabId, progress.stage,
+          progress.column, ExceptionUtils.getRootCauseMessage(e),
+          NeoDefaultsSqlHelper.sqlStateOf(e), e);
       return NeoResponse.error(500, "Failed to resolve defaults: " + e.getMessage());
+    }
+  }
+
+  /** Where {@link #resolveDefaults} is, kept for the failure log (ETP-6702). Ids only. */
+  private static final class DefaultsProgress {
+    private final String entityId;
+    private final String tabId;
+    private String tableName;
+    private String stage = "init";
+    private String column;
+
+    private DefaultsProgress(NeoContext ctx) {
+      this.entityId = ctx.getSfEntity() != null ? ctx.getSfEntity().getId() : null;
+      this.tabId = ctx.getAdTab() != null ? ctx.getAdTab().getId() : null;
     }
   }
 
