@@ -111,9 +111,12 @@ Accounts created before ETP-6081 have no version and are not asked for anything.
 
 ## Consent to promotional mail
 
-The terms dialog of the register screen holds a checkbox, *ticked by default*, by which the account
-holder agrees to receive promotional mail. It is a choice of its own: unticking it does not block
-the sign-up, and the choice survives closing and reopening the dialog. It is recorded in
+The register screen holds a checkbox, *unticked by default* (ETP-6648, legal: the consent has to
+be an explicit opt-in; it was ticked by default before), by which the account holder agrees to
+receive promotional mail. Since ETP-6648 it sits on the form itself, below the submit button and
+above the terms notice, so it covers the SSO button too (it used to be inside the terms dialog,
+whose footer now links the published terms on `https://etendo.ai/terminos-y-condiciones/`). It is a
+choice of its own: unticking it does not block the sign-up. It is recorded in
 `ETGO_ACCOUNT.MARKETING_CONSENT` (`Y`/`N`, default `N`), on the same paths as the terms version,
 with the terms acceptance date as its date:
 

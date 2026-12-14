@@ -42,7 +42,10 @@ import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
  * <p>Buckets (voided payments are excluded everywhere):
  * <ul>
  *   <li><b>total</b>: deposited payments, i.e. {@link #DEPOSITED_STATUSES};</li>
- *   <li><b>pending</b>: neither deposited nor voided; {@code draftCount} is its count;</li>
+ *   <li><b>pending</b>: neither deposited nor voided; {@code draftCount} is its count. It holds
+ *       the payments whose money has NOT moved: drafts, ETGOERR, a remittance still in progress
+ *       (REM_SENT) and "awaiting execution" (RPAE, ETP-6247). RPAE is not collected money, so it
+ *       is never in total / byMethod / byCurrency;</li>
  *   <li><b>byMethod</b>: deposited, converted per payment method;</li>
  *   <li><b>byCurrency</b>: deposited, in the ORIGINAL currency (never approximate), organization
  *       currency first, then by amount descending.</li>
@@ -59,9 +62,10 @@ final class PaymentListSummary {
    * Confirmed payment states. Mirrors {@code DEPOSITED_STATUSES} in
    * {@code schema_forge/tools/app-shell/src/windows/custom/shared/paymentStatuses.js}; change both.
    * PPM ("Payment Made") counts as deposited because the grid does; ETGOERR lands in pending.
+   * RPAE ("awaiting execution") is deliberately NOT here (ETP-6247): the payment was registered
+   * but nothing has been executed yet, so it is not collected / paid money and lands in pending.
    */
-  static final Set<String> DEPOSITED_STATUSES = Set.of("RPR", "RPPC", "RDNC", "PPM", "PWNC",
-      "RPAE");
+  static final Set<String> DEPOSITED_STATUSES = Set.of("RPR", "RPPC", "RDNC", "PPM", "PWNC");
 
   /** Voided payments: left out of every bucket. */
   static final String VOID_STATUS = "RPVOID";

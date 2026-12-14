@@ -70,6 +70,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Address;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.AddressState;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicate;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Duplicates;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
@@ -83,6 +84,40 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * @covers com.etendoerp.go.schemaforge.InvoiceInboxApply
  */
 class InvoiceInboxApplyTest {
+
+  @Test
+  void changingKnownSupplierReevaluatesItsHistoryAndKeepsManualChoices() throws Exception {
+    OcrLookups products = mock(OcrLookups.class);
+    List<String> descriptions = List.of("Original supplier text");
+    when(products.productHistory("V2", descriptions))
+        .thenReturn(Optional.of(List.of(List.of(new HistoryProduct("P2", "Second vendor", 1)))));
+    when(products.productCandidates(descriptions)).thenReturn(List.of(List.of()));
+    JSONArray lines = new JSONArray("[{index:0,description:'Edited',product:{state:'linked',"
+        + "id:'P1',matchedBy:'history'}},{index:1,product:{state:'linked',id:'MANUAL',"
+        + "matchedBy:'manual'}}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(products, "V2", lines,
+        "{line_items:[{description:'Original supplier text'}]}");
+
+    assertEquals("P2", lines.getJSONObject(0).getJSONObject("product").getString("id"));
+    assertEquals("MANUAL", lines.getJSONObject(1).getJSONObject("product").getString("id"));
+  }
+
+  @Test
+  void choosingAnUnlinkedSupplierClearsAStaleHistoryLinkWithoutOtherEvidence() throws Exception {
+    OcrLookups products = mock(OcrLookups.class);
+    List<String> descriptions = List.of("Original supplier text");
+    when(products.productHistory(null, descriptions)).thenReturn(Optional.of(List.of(List.of())));
+    when(products.productCandidates(descriptions)).thenReturn(List.of(List.of()));
+    JSONArray lines = new JSONArray("[{index:0,product:{state:'linked',id:'P1',matchedBy:'history'}}]");
+
+    InvoiceInboxApplyRecompute.refreshSupplierProducts(products, null, lines,
+        "{line_items:[{description:'Original supplier text'}]}");
+
+    JSONObject product = lines.getJSONObject(0).getJSONObject("product");
+    assertEquals("ambiguous", product.getString("state"));
+    assertTrue(product.isNull("id"));
+  }
 
   /** What the row of the mocked inbox document holds, readable after the action ran. */
   private static final class RowState {
@@ -682,6 +717,78 @@ class InvoiceInboxApplyTest {
         org.mockito.ArgumentMatchers.argThat(r -> r.compareTo(new BigDecimal("21")) == 0));
     assertEquals("resolved", lineAt(0).getJSONObject("tax").getString("state"));
     assertTrue(state.adjusted);
+  }
+
+  // ------------------------------------------------------------------ the global discount (ETP-6361)
+
+  @Test
+  void setHeaderStoresAGlobalDiscountAndMarksTheDocumentAdjusted() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertEquals(10.0, header().getDouble("discount"), 0.0);
+    assertTrue(state.adjusted);
+    assertWritten();
+  }
+
+  @Test
+  void theTotalFollowsTheGlobalDiscount() throws Exception {
+    // two lines: 10 x 10 and 2 x 20 = 140 net at 21 %; 10 % off: 126 + 26.46
+    apply("{op:'setHeader',discount:10}");
+
+    assertEquals(152.46, header().getDouble("totalAmount"), 0.0001);
+  }
+
+  @Test
+  void aZeroOrNullDiscountRemovesTheKey() throws Exception {
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:0}");
+    assertFalse(header().has("discount"));
+
+    apply("{op:'setHeader',discount:10}");
+    apply("{op:'setHeader',discount:null}");
+    assertFalse(header().has("discount"));
+  }
+
+  @Test
+  void theLimitsOfTheDiscountAreZeroAndOneHundredInclusive() throws Exception {
+    assertSaved(apply("{op:'setHeader',discount:100}"));
+    assertEquals(100.0, header().getDouble("discount"), 0.0);
+    assertSaved(apply("{op:'setHeader',discount:0.0001}"));
+  }
+
+  @Test
+  void aDiscountOutOfRangeOrNotANumberIsRefusedAndNothingIsWritten() throws Exception {
+    String before = commit();
+    for (String value : new String[] { "-1", "-0.0001", "100.0001", "150", "'ten'", "true" }) {
+      NeoResponse response = apply("{op:'setHeader',discount:" + value + "}");
+
+      assertRefusal(response, 422, "invalid_discount");
+      JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("discount", error.getString("field"));
+      assertEquals(0, error.getInt("min"));
+      assertEquals(100, error.getInt("max"));
+    }
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void anInvalidDiscountNextToAValidEditPersistsNeither() throws Exception {
+    String before = commit();
+
+    NeoResponse response = apply("{op:'setHeader',documentNo:'FC-9',discount:101}");
+
+    assertRefusal(response, 422, "invalid_discount");
+    assertNothingWritten(before);
+  }
+
+  @Test
+  void theSameDiscountAgainWritesNothingAndDoesNotMark() throws Exception {
+    use(doc()).getJSONObject("header").put("discount", 10);
+    String before = commit();
+
+    assertSaved(apply("{op:'setHeader',discount:10}"));
+
+    assertNothingWritten(before);
   }
 
   @Test

@@ -317,6 +317,41 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   @Test
+  @DisplayName("the supplier of the invoice is persisted on the row when the vendor is matched (ETP-6361)")
+  void aMatchedSupplierIsPersistedOnTheRow() throws Exception {
+    BusinessPartner supplier = mock(BusinessPartner.class);
+    when(invoice.getBusinessPartner()).thenReturn(supplier);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(row).setBusinessPartner(supplier);
+  }
+
+  @Test
+  @DisplayName("the supplier CREATED by the confirmation is persisted on the row, so the supplier filter finds it (ETP-6361)")
+  void aCreatedSupplierIsPersistedOnTheRow() throws Exception {
+    when(invoice.getBusinessPartner()).thenReturn(createdSupplier);
+
+    InvoiceInboxConfirmWork.Done done = run(document(NEW_VENDOR, EXISTING_LINE));
+
+    assertTrue(done.createdVendor);
+    InOrder order = inOrder(row);
+    order.verify(row).setInvoice(invoice);
+    order.verify(row).setBusinessPartner(createdSupplier);
+    order.verify(row).setStatus("CONFIRMED");
+  }
+
+  @Test
+  @DisplayName("an invoice that reports no supplier never blanks the one the row already had")
+  void aMissingSupplierLeavesTheRowAsItWas() throws Exception {
+    when(invoice.getBusinessPartner()).thenReturn(null);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(row, never()).setBusinessPartner(any());
+  }
+
+  @Test
   @DisplayName("everything is written before the completion: file attached, row linked CONFIRMED, then completed once")
   void theOrderOfTheUnit() throws Exception {
     run(document(LINKED, EXISTING_LINE));
@@ -739,6 +774,38 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals("refused", stop.detail().code());
     assertEquals("Period is closed", stop.detail().params().get("message"));
     scope.verify(NeoBatchScope::runAfterCommitActions, never());
+  }
+
+  @Test
+  @DisplayName("a completion refusal that names AD message keys (closed period) stores them as the identity (ETP-6361)")
+  void aRefusalOfTheCompletionCarriesItsMessageKeys() throws Exception {
+    completion.when(() -> InvoiceCompletionService.completeInvoiceOrThrow(anyString(), any()))
+        .thenThrow(new InvoiceCompletionService.CompletionRefusal(
+            "The Period does not exist or it is not opened", java.util.List.of("PeriodNotAvailable")));
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(LINKED, EXISTING_LINE)));
+
+    assertEquals("refused", stop.detail().code());
+    assertEquals("The Period does not exist or it is not opened", stop.detail().params().get("message"));
+    assertEquals(java.util.List.of("PeriodNotAvailable"), stop.detail().params().get("messageKeys"));
+  }
+
+  @Test
+  @DisplayName("a refused creation step that names AD message keys stores them next to its reason (ETP-6361)")
+  void aRefusedStepCarriesItsMessageKeys() throws Exception {
+    JSONObject nested = new JSONObject().put("message", "The Period does not exist or it is not opened")
+        .put("messageKeys", new JSONArray("[\"PeriodNotAvailable\"]"));
+    batchFailures.add(new JSONObject().put("committed", false)
+        .put("failedAt", new JSONObject().put("id", "inv"))
+        .put("error", new JSONObject().put("message", "Batch failed")
+            .put("detail", new JSONObject().put("error", nested))));
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(LINKED, EXISTING_LINE)));
+
+    assertEquals("step_failed", stop.detail().code());
+    assertEquals(java.util.List.of("PeriodNotAvailable"), stop.detail().params().get("messageKeys"));
   }
 
   @Test

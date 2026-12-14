@@ -24,6 +24,7 @@ import org.codehaus.jettison.json.JSONObject;
 import com.etendoerp.go.attributes.AttributeRecordValues;
 import com.etendoerp.go.attributes.ConfigurableAttributeRules;
 import com.etendoerp.go.attributes.CustomFieldTargets;
+import com.etendoerp.go.attributes.CustomFieldValueClearing;
 import com.etendoerp.go.attributes.CustomFieldsFlag;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoErrorClassifier;
@@ -51,16 +52,29 @@ public class AttributeValueHandler implements NeoHandler {
    * and a {@code numberValue} that is not a number or a {@code dateValue} that is not a real {@code yyyy-MM-dd}
    * answers 422 {@code invalid_value} ({@link ConfigurableAttributeRules#checkValueInput}). A {@code POST} whose body
    * carries {@code values} is a record write (ETP-6588): every value of one record in one transaction, answered by
-   * {@link AttributeRecordValues#write}; the same body on another method answers 400.
+   * {@link AttributeRecordValues#write}; the same body on another method answers 400. ETP-6693: a {@code DELETE}, or
+   * an update setting {@code active} to false, of the value of an active mandatory field answers 422
+   * {@code business_rule} naming the definition in {@code error.field} ({@link CustomFieldValueClearing}).
    */
   @Override
   public NeoResponse handle(NeoContext context) {
     NeoResponse disabled = CustomFieldsFlag.refusalIfDisabled();
-    if (disabled != null || context == null || context.getRequestBody() == null
-        || "GET".equals(context.getHttpMethod()) || "DELETE".equals(context.getHttpMethod())) {
+    if (disabled != null || context == null) {
       return disabled;
     }
+    if ("DELETE".equals(context.getHttpMethod())) {
+      return CustomFieldValueClearing.refusal(context.getRecordId());
+    }
+    if (context.getRequestBody() == null || "GET".equals(context.getHttpMethod())) {
+      return null;
+    }
     JSONObject body = context.getRequestBody();
+    if (CustomFieldValueClearing.deactivates(body)) {
+      NeoResponse clearing = CustomFieldValueClearing.refusal(context.getRecordId());
+      if (clearing != null) {
+        return clearing;
+      }
+    }
     if (AttributeRecordValues.isRecordWrite(body)) {
       return "POST".equals(context.getHttpMethod()) ? AttributeRecordValues.write(body)
           : AttributeRecordValues.invalidRecordWrite();
