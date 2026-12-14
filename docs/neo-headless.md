@@ -12643,7 +12643,7 @@ are deliberately kept so administrators can still reach the window in Etendo cla
 deliberately NOT applied in `SFListMenu`, whose tree must keep reporting the native AD menu as-is for
 its other consumers (`useRoleMenu`'s allowed-id filter, the Explorer's spec picker).
 
-Current contents (10 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
+Current contents (11 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
 of truth; keep this table in sync when the set changes):
 
 | Window id | Window | Why it is excluded |
@@ -12654,6 +12654,7 @@ of truth; keep this table in sync when the set changes):
 | `C327DE215AC945F69363905840118177` | Configuración TBAI | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `27A453FA86974745977672F1A8DCCEFF` | Configuración Verifactu | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `B5673F73F613496C8BEA22FB55E4E1E4` | End Year Close | ETP-5116 — an action inside Fiscal Calendar (window `117`), not its own page |
+| `E66E701CCBA14B8BA480CBDE37C50D7A` | Open/Close Period Control | ETP-5592 — the Calendar's Períodos tab; granted with the Calendar (representative: Fiscal Calendar `117`) |
 | `121` | Location | ETP-5116 — classic embedded address reference window |
 | `82922976BB524D1BAA3CF8462B9219FE` | Transaction Type | ETP-5116 — classic embedded reference window |
 | `C50A8AEE6F044825B5EF54FAAE76826F` | Return to Vendor | ETP-5116 — dead window, replaced by Return to Vendor Shipment (`273673D2ED914C399A6C51DB758BE0F9`) |
@@ -13731,6 +13732,17 @@ also derives its button process ("Corregir Factura") for Finance through `reconc
 installed (SII and Verifactu are not dependencies of this module) instead of failing the
 `AD_Window` foreign key; the grant lands on the first `update.database` after the module is
 installed.
+
+**The Calendar is gated by three windows (ETP-5592):** same shape as Monitor fiscal. The Calendar
+page (Fiscal Calendar, `117`) reads the `open-close-period-control` spec (Open/Close Period Control,
+`E66E701CCBA14B8BA480CBDE37C50D7A`) for its Períodos tab and the `end-year-close` spec (End Year
+Close, `B5673F73F613496C8BEA22FB55E4E1E4`) for its Contabilidad tab, so a role holding only the
+Calendar got 403 on both tabs (27 active roles in 16 prod clients, 2026-12-14). Both windows are now
+granted FULL to Financiero with `117` (Finance 39 grants, 79 in total, 47 distinct windows). Both
+stay out of the Roles overview (`UI_EXCLUDED_WINDOW_IDS`): the Calendar row stands for the three.
+Personal roles that inherit the Finance template get the grants from `TemplateRoleAccessStartup`'s
+sweep (template fingerprint change), with no data-fix; a role granted the Calendar by hand outside
+the templates still needs the two grants by hand.
 
 **Still open (ETP-4877, unchanged by ETP-4878):** the ~21 existing tenants still holding
 per-client duplicated role copies are untouched by this mechanism (a migration, not a runtime

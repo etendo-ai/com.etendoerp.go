@@ -109,7 +109,12 @@ import org.openbravo.modulescript.ModuleScript;
  * ({@code F4675DAB02134762B66881DAE4672AD0}), FULL, to Finance only: "Monitor fiscal" is gated by
  * SII Monitor + TBAI Facturas Enviadas + Monitor Verifactu, because the page reads the
  * {@code tbai-facturas-enviadas} and {@code monitor-verifactu} specs too, and NEO checks the window
- * behind each one. Finance 37, 45 distinct windows (77 grants).
+ * behind each one. Finance 37, 45 distinct windows (77 grants). ETP-5592 then added Open/Close
+ * Period Control ({@code E66E701CCBA14B8BA480CBDE37C50D7A}) and End Year Close
+ * ({@code B5673F73F613496C8BEA22FB55E4E1E4}), FULL, to Finance only, for the same reason: the
+ * Calendar page ({@code 117}) reads the {@code open-close-period-control} and
+ * {@code end-year-close} specs for its Períodos and Contabilidad tabs. Finance 39, 47 distinct
+ * windows (79 grants).
  * "Asientos manuales" resolves to the
  * <b>Simple G/L Journal</b> window ({@code B917E8A7B0864ACEA9D941E3B7494E53}), not the classic
  * {@code G/L Journal} (window {@code 132}, which literally carries the ES label "Asientos
@@ -427,6 +432,8 @@ public class EnsureSystemRoleTemplatesScript extends ModuleScript {
         full("118"),                                          // Plan de cuentas — Account Tree
         full("125"),                                          // Esquema contable — General Ledger Configuration
         full("117"),                                          // Calendario — Fiscal Calendar
+        full("E66E701CCBA14B8BA480CBDE37C50D7A"),              // Open/Close Period Control — the Calendar's Períodos tab (ETP-5592)
+        full("B5673F73F613496C8BEA22FB55E4E1E4"),              // End Year Close — the Calendar's Contabilidad tab (ETP-5592)
         full("800027"),                                       // Activos — Assets
         full("252"),                                          // Grupo de activos — Asset Group
         full("800026"),                                       // Amortización — Amortization
