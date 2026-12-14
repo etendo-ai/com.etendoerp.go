@@ -68,7 +68,9 @@ import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
  * role's write access to that feature ({@link GoFeatureAccess}). Today: {@code ETGO_Fiscal_Decl}
  * (fiscal models 303/349 — the justificante / acuse de recibo upload) belongs to
  * {@link GoFeature#FISCAL_MODELS}; until a role has a GO Access row, that access still comes from
- * its Tax Report grant, so Finance keeps uploading and read-only roles keep getting 403.</p>
+ * its Tax Report grant, so Finance keeps uploading and read-only roles keep getting 403. The same
+ * feature access also passes the parent check ({@link #canAccessParent}), where the support table's
+ * missing entity access would otherwise deny the role with a 404 (ETP-5540).</p>
  *
  * <p><b>Known residual.</b> The rule is per table, not per record: a role with full access to
  * sales-order but read-only on purchase-order can still write attachments of a purchase order,
@@ -242,10 +244,24 @@ public final class NeoAttachmentAuthorizer {
    * ({@code EntityAccessChecker} "does not take into account admin mode"), so the surrounding
    * {@code NeoServlet} admin mode cannot weaken the decision (ADR-0003 D3). A table with no DAL
    * entity has no record to judge (the platform's own attach manager skips it too), so it is
-   * allowed here. WRITE operations are then still subject to the window tier
-   * ({@link #checkWrite}); READ operations have no further check for such a table. The decision
-   * is pinned by a test.
+   * allowed here. A GO feature support table is also reached through the feature
+   * ({@link #hasFeatureAccess}); the record, client and organization checks still apply. WRITE
+   * operations are then still subject to the window tier ({@link #checkWrite}); READ operations
+   * have no further check for such a table. The decision is pinned by a test.
    */
+  /**
+   * Whether the role reaches a GO feature support table through the feature itself (ETP-5540), at
+   * the tier entity access would give: READ needs read access to the feature, WRITE needs write
+   * access. The support table is shown only by a technical window no role is granted, so without
+   * this the parent check denies every non-admin role before {@link #checkWrite} is reached. A
+   * table no {@link GoFeature} declares runs no query.
+   */
+  static boolean hasFeatureAccess(String tableId, Access access) {
+    GoFeature feature = GoFeature.forSupportTable(tableId);
+    return feature != null
+        && GoFeatureAccess.hasAccess(feature, access == Access.WRITE ? "POST" : "GET");
+  }
+
   static boolean canAccessParent(String tableId, String recordId, Access access) {
     Entity entity = ModelProvider.getInstance().getEntityByTableId(tableId);
     if (entity == null) {
@@ -255,7 +271,7 @@ public final class NeoAttachmentAuthorizer {
     if (context == null || StringUtils.isBlank(recordId)) {
       return false;
     }
-    if (!hasEntityAccess(context, entity, access)) {
+    if (!hasEntityAccess(context, entity, access) && !hasFeatureAccess(tableId, access)) {
       return false;
     }
     try {

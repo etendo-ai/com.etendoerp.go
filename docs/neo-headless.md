@@ -2196,12 +2196,14 @@ role needs **editable** access (`AD_Window_Access.IsReadWrite = 'Y'`, or an admi
 role) to at least one active window that shows the attachment's table; otherwise the answer is
 `403` `"Access denied to spec for current role"`, which the SPA already translates. A table no
 window shows is allowed (WARN log). A few tables are only shown by a technical support window
-that no role template grants; for those `NeoAttachmentAuthorizer.PROXY_WINDOWS_BY_TABLE` also
-accepts the window that proxies the feature — today `ETGO_Fiscal_Decl` → Tax Report, the proxy
-Finance already holds for "Modelos fiscales" (ETP-5116), so justificante uploads keep working. The window id is the shared
-`RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID` (ETP-5540), the same constant the roles matrix and the ETP-5546 fiscal gates read;
-the table→feature map stays hardcoded until ETP-4802 lets a GO feature declare its support tables. For the bare-ID operations the table comes from the stored
-`C_File` row, never from the request. Reads (list, download, zip, main) are unchanged. This is
+that no role template grants; for those the GO feature that declares the table in
+`GoFeature.supportTableIds` stands in, through `GoFeatureAccess` (ETP-4802): today
+`ETGO_Fiscal_Decl` → `fiscal-models`, which Finance holds through its GO Access row or, without
+one, its Tax Report grant, so justificante uploads keep working. The feature also stands in for
+entity access in the parent-record check (`hasFeatureAccess`, ETP-5540): read access to the
+feature lets a role list, count and download the declaration's attachments, write access lets it
+upload and delete them; the record, client and organization checks still apply. For the bare-ID
+operations the table comes from the stored `C_File` row, never from the request. This is
 only the window-tier slice of ADR-0003; record/org scoping and the uniform `404` remain ETP-4570.
 
 #### GET — List attachments

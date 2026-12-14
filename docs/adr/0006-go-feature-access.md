@@ -24,7 +24,11 @@ in `GoFeature` (identifier, the classic record it was proxied through, its suppo
 **Migrated to the shared check:** `AbstractFiscalHandler`, `NeoBuiltInEndpointHandler` (fiscal
 models), `NotPostedDocumentsHandler`, `InventoryStockReportHandler`, the five financial report
 handlers, `RoleAccessMatrix` / `ReportAccessCatalog` tiers (overlay), and `NeoAttachmentAuthorizer`
-(`PROXY_WINDOWS_BY_TABLE` removed: table -> feature through `GoFeature.supportTableIds`).
+(`PROXY_WINDOWS_BY_TABLE` removed: table -> feature through `GoFeature.supportTableIds`). The
+attachment gate uses the feature in both of its checks: the write tier (`checkWrite`) and the
+parent-record check (`canAccessParent` -> `hasFeatureAccess`), because a support table is shown
+only by a technical window no role is granted, so without it every non-admin role gets the
+uniform 404 before the write tier is reached (ETP-5540, QA CP-4/CP-5).
 
 **Alternatives discarded**
 - Auto-provisioned dummy classic records (`dummy` flag in decisions.json / report-contract.json,
