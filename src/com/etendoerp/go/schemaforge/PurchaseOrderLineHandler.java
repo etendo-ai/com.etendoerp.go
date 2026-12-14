@@ -35,9 +35,28 @@ package com.etendoerp.go.schemaforge;
  * <p><b>Binding.</b> Same as {@link SalesOrderLineHandler}: resolved by {@link NeoExtension} ahead
  * of the row's {@code Java_Qualifier}, which stays {@code orderLineHandler} for the readers that
  * look it up directly. No {@code @Named}, for the same reason.
+ *
+ * <p>ETP-6709: no value for a dimension the accounting schema has deactivated
+ * ({@link InactiveDimensionFence}), and {@code project} / {@code costcenter} are withheld from
+ * {@code etendo_schema} then. The processed-order lock is not part of it: follow-up: Lock project
+ * and cost center on processed purchase orders.
  */
 @NeoExtension(spec = "purchase-order", entity = "lines")
 public class PurchaseOrderLineHandler extends OrderLineCustomization {
+
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, "salesOrder");
+    return dimensionInactive != null ? dimensionInactive : super.handle(context);
+  }
+
+  @Override
+  public java.util.Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(
+        org.openbravo.model.common.order.OrderLine.ENTITY_NAME,
+        InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES);
+  }
 
   /**
    * MCP: every line rule, as on sales lines. Any other channel: the purchase line's own pricing of

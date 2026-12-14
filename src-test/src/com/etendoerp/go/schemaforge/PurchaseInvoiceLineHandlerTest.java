@@ -59,6 +59,7 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * action surface with static-guard mocking.</p>
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandler
+ * @covers com.etendoerp.go.schemaforge.InactiveDimensionFence
  */
 public class PurchaseInvoiceLineHandlerTest {
 
@@ -152,6 +153,18 @@ public class PurchaseInvoiceLineHandlerTest {
     JSONObject body = new JSONObject().put("partnerAddressId", "ADDR").put("rate", "abc");
 
     assertEquals(422, handler.handle(action("POST", body)).getHttpStatus());
+  }
+
+  @Test
+  public void defaultTaxNeverRunsTheInactiveDimensionFence() throws Exception {
+    JSONObject body = new JSONObject().put("partnerAddressId", "ADDR").put("rate", "abc");
+
+    try (MockedStatic<InactiveDimensionFence> fence = mockStatic(InactiveDimensionFence.class)) {
+      handler.handle(action("POST", body));
+
+      fence.verify(() -> InactiveDimensionFence.checkWrite(any(), any(), any()),
+          org.mockito.Mockito.never());
+    }
   }
 
   @Test

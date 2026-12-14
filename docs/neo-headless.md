@@ -16403,28 +16403,33 @@ discards both dimensions, and `purchase-order` publishes them `editable` (hidden
 **Inactive accounting dimensions (ETP-6413).** The SPA hides `project` / `costcenter` with the display
 logic `@ACCT_DIMENSION_DISPLAY@` (ETP-4529), which only the `evaluate-display` sub-endpoint evaluated:
 `etendo_schema` listed both as editable and REST/MCP stored them even when the dimension was
-deactivated in the accounting schema. For `sales-order` and `sales-invoice` (header and lines, four
-entities) both channels now follow the same answer as the UI.
+deactivated in the accounting schema. For `sales-order` and `sales-invoice` (ETP-6413) and
+`purchase-order` and `purchase-invoice` (ETP-6709), header and lines (eight entities), both channels
+now follow the same answer as the UI.
 
 - **One decision.** `util/AccountingDimensionActivation` holds it; `NeoDisplayLogicHelper` reads its
   flags too (extracted, not copied), so the display logic and the gate cannot drift. A client that is
   **centrally maintained** is judged by `DimensionDisplayUtility.getAccountingDimensionConfiguration`
   at `$Element_<dim>_<docBaseType>_<level>` (level = the table's `AD_Dimension_Mapping`: `H` header,
   `L` lines; doc base type = the record's `transactionDocument` category, else the entity's declared
-  set — `SOO` for orders; `ARI`, `ARC`, `ARF`, `ARI_RM` for invoices — active if shown for any of
+  set — `SOO` for sales orders, `POO` for purchase orders; `ARI`, `ARC`, `ARF`, `ARI_RM` for sales
+  invoices, `API`, `APC` for purchase invoices — active if shown for any of
   them). Any other client: active when the organization's ledger has an active `C_AcctSchema_Element`
   of that type (`$Element_<dim>`). It is the *display* semantics, not the flat per-tenant switch of
   `AccountingDimensionsSupport.flatActiveDimensionsForClient` (financial-account code), which differs
   for centrally maintained clients. An answer that cannot be computed (no doc type, no level mapping,
   read error) counts as active.
 - **Schema.** `NeoHandler#schemaWithheldFields()` (new, default empty, evaluated per request) is
-  declared by the four sales customizations; `etendo_schema` drops the named fields from every view
+  declared by the four sales customizations and the four purchase ones (`PurchaseInvoiceHeaderHandler`,
+  `PurchaseInvoiceLineHandler`, `PurchaseOrderHeaderHandler`, `PurchaseOrderLineHandler`); `etendo_schema` drops the named fields from every view
   (`McpServerResolvedFields#schemaWithheld/withholdFields`, called in `McpToolRouter`), as it does for a
   field the spec excludes. Reads (`etendo_get`/`etendo_list`) are not filtered: a stored value stays
   visible.
 - **Write.** `InactiveDimensionFence` (sales-document customization support, called from
   `SalesOrderHeaderHandler`, `SalesOrderLineHandler`, `SalesInvoiceHeaderHandler`,
-  `SalesInvoiceLineHandler` after the processed-order / completed-invoice checks) refuses a create or
+  `SalesInvoiceLineHandler` after the processed-order / completed-invoice checks, and from the four
+  purchase handlers, before the parent pre-hook of the lines and after the posting gate of the invoice
+  header) refuses a create or
   update that sets an inactive dimension to a non-blank value: **422**
   `accounting_dimension_inactive` ("<fields> cannot be set: the accounting dimension is not active in
   the accounting schema."), `fields`, a `hint`, `messageKeys` `ETGO_AccountingDimensionInactive`, same
@@ -16432,9 +16437,14 @@ entities) both channels now follow the same answer as the UI.
   passes. Active dimensions behave as before (the processed-order lock and the completed-invoice rules
   are untouched).
 - **Channels.** REST single, REST `/batch` (creates) and MCP all reach it through
-  `NeoExtensionDispatcher`, so there is no divergence to declare in §4.12.9. `purchase-invoice`
-  (which shares `AbstractInvoiceHeaderHandler` / `InvoiceLineHandler` with the sales side) and
-  `purchase-order` are deliberately **not** wired: the gap exists there too and is a separate task.
+  `NeoExtensionDispatcher`, so there is no divergence to declare in §4.12.9. Purchase documents are
+  wired since ETP-6709. If `project` / `costcenter` is missing from `etendo_schema`, the dimension is
+  deactivated in *Accounting schema > Dimensions*; the feature exists and is activated there.
+  `etendo_schema` carries no note saying why a field is withheld (follow-up: Expose accounting schema
+  dimension activation in etendo_discover). The processed-order lock of the sales order does not
+  exist on `purchase-order` (follow-up: Lock project and cost center on processed purchase orders).
+  Document analytic accounting for agents: follow-up: Document analytic accounting for agents in
+  etendo_how_to.
 
 Invoicing the order (`createDraftInvoice`, and the purchase side through `CreatePurchaseInvoiceHandler`)
 builds the header with `NeoCommercialDocumentFactory.createInvoiceFromOrderHeader`, which since
