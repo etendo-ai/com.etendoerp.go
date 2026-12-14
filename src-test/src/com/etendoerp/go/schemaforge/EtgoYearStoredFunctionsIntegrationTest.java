@@ -82,9 +82,11 @@ public class EtgoYearStoredFunctionsIntegrationTest extends OBBaseTest {
 
   private String newPeriod(String yearId) {
     String id = newId();
+    // current_date, not now(): C_PERIOD_TRG2 sets the end date to the month's last day at 00:00,
+    // so a start with a time of day on that day raised @DatesWrong@ (about 1 insert in 30).
     exec("INSERT INTO c_period (c_period_id, ad_client_id, ad_org_id, createdby, updatedby, name,"
         + " periodno, c_year_id, startdate, periodtype) SELECT :id, ad_client_id, ad_org_id,"
-        + " createdby, updatedby, :nm, floor(random() * 1000000), :year, now() + floor(random() * 100000) * interval '1 day', periodtype FROM c_period LIMIT 1",
+        + " createdby, updatedby, :nm, floor(random() * 1000000), :year, current_date + floor(random() * 100000) * interval '1 day', periodtype FROM c_period LIMIT 1",
         "id", id, "year", yearId, "nm", id.substring(0, 10));
     // Inserting a period makes core create its period controls; the tests own them instead.
     exec("DELETE FROM c_periodcontrol WHERE c_period_id = :id", "id", id);
