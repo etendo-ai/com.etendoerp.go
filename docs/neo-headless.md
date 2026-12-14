@@ -16443,8 +16443,8 @@ now follow the same answer as the UI.
   `etendo_schema` carries no note saying why a field is withheld (follow-up: Expose accounting schema
   dimension activation in etendo_discover). The processed-order lock of the sales order does not
   exist on `purchase-order` (follow-up: Lock project and cost center on processed purchase orders).
-  Document analytic accounting for agents: follow-up: Document analytic accounting for agents in
-  etendo_how_to.
+  No how-to covers analytic accounting yet (follow-up: Document analytic accounting for agents in
+  etendo_how_to).
 
 Invoicing the order (`createDraftInvoice`, and the purchase side through `CreatePurchaseInvoiceHandler`)
 builds the header with `NeoCommercialDocumentFactory.createInvoiceFromOrderHeader`, which since

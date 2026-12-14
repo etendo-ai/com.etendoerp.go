@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -163,7 +164,7 @@ public class PurchaseInvoiceLineHandlerTest {
       handler.handle(action("POST", body));
 
       fence.verify(() -> InactiveDimensionFence.checkWrite(any(), any(), any()),
-          org.mockito.Mockito.never());
+          never());
     }
   }
 

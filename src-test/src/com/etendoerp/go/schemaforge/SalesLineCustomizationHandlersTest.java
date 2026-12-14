@@ -68,6 +68,7 @@ import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.invoice.ReversedInvoice;
+import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 
@@ -122,7 +123,7 @@ class SalesLineCustomizationHandlersTest {
   /** Rows: handler, its DAL entity, the document base types it passes, the line's parent property. */
   static Stream<Arguments> dimensionGatedHandlers() {
     return Stream.of(
-        Arguments.of(new SalesOrderHeaderHandler(), org.openbravo.model.common.order.Order.ENTITY_NAME,
+        Arguments.of(new SalesOrderHeaderHandler(), Order.ENTITY_NAME,
             InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, null),
         Arguments.of(new SalesOrderLineHandler(), OrderLine.ENTITY_NAME,
             InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, "salesOrder"),
@@ -135,7 +136,7 @@ class SalesLineCustomizationHandlersTest {
         Arguments.of(new PurchaseInvoiceLineHandler(), InvoiceLine.ENTITY_NAME,
             InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, "invoice"),
         Arguments.of(new PurchaseOrderHeaderHandler(),
-            org.openbravo.model.common.order.Order.ENTITY_NAME,
+            Order.ENTITY_NAME,
             InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, null),
         Arguments.of(new PurchaseOrderLineHandler(), OrderLine.ENTITY_NAME,
             InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, "salesOrder"));

@@ -24,6 +24,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -35,6 +36,7 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.common.businesspartner.Location;
+import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.plm.Product;
 
 import com.etendoerp.go.schemaforge.DefaultTaxResolver.Determination;
@@ -116,9 +118,9 @@ public class PurchaseInvoiceLineHandler extends InvoiceLineHandler {
    * for the caller (ETP-6709), as the window hides them.
    */
   @Override
-  public java.util.Set<String> schemaWithheldFields() {
+  public Set<String> schemaWithheldFields() {
     return InactiveDimensionFence.withheldFields(
-        org.openbravo.model.common.invoice.InvoiceLine.ENTITY_NAME,
+        InvoiceLine.ENTITY_NAME,
         InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES);
   }
 
