@@ -39,6 +39,12 @@ public final class SupportFeatureFlags {
   /** JSON key of the roadmap-tool capability in {@code /sws/support/capabilities} (Epic ETP-3504, 12-14). */
   public static final String CAPABILITY_SUPPORT_ROADMAP_TOOL = "supportRoadmapTool";
 
+  /** JSON keys of the answer-quality, turn-logging, strong-model and code-search capabilities (Epic ETP-3504, 12-14). */
+  public static final String CAPABILITY_SUPPORT_ANSWER_QUALITY = "supportAnswerQuality";
+  public static final String CAPABILITY_SUPPORT_TURN_LOGGING = "supportTurnLogging";
+  public static final String CAPABILITY_SUPPORT_STRONG_MODEL = "supportStrongModel";
+  public static final String CAPABILITY_SUPPORT_CODE_SEARCH = "supportCodeSearch";
+
   private SupportFeatureFlags() {
   }
 
@@ -82,6 +88,30 @@ public final class SupportFeatureFlags {
   public static boolean supportRoadmapTool(String accountEmail, String clientId) {
     return copilotNativeSupport(accountEmail, clientId)
         && isEnabled(GoFeatureFlags.FLAG_SUPPORT_ROADMAP_TOOL, accountEmail, clientId);
+  }
+
+  /** The answer-quality prompt rules of the native support; needs native support on as well. */
+  public static boolean supportAnswerQuality(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_ANSWER_QUALITY, accountEmail, clientId);
+  }
+
+  /** The per-turn diagnostics log line of the AI BFF; needs native support on as well. */
+  public static boolean supportTurnLogging(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_TURN_LOGGING, accountEmail, clientId);
+  }
+
+  /** The stronger model of the native support (the AI BFF reads its id from the environment); needs native support on as well. */
+  public static boolean supportStrongModel(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_STRONG_MODEL, accountEmail, clientId);
+  }
+
+  /** The read-only code search of the native support ({@code POST /sws/support/code-search}); needs native support on as well. */
+  public static boolean supportCodeSearch(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_CODE_SEARCH, accountEmail, clientId);
   }
 
   /**

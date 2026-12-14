@@ -1149,7 +1149,7 @@
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportRoadmapTest.java",
             "expected": true,
-            "note": "Topic matching (the 10-12 financial accounts / ARS case), plain-language statuses, generic project fields, paging past 100 items, related issues, not found and unavailable answers."
+            "note": "Topic matching (the 10-12 financial accounts / ARS case), plain-language statuses, generic project fields, paging past 100 items, related open issues and open pull requests of the org (an open pull request reads en desarrollo; no number, link or repository leaves), not found and unavailable answers."
           },
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
@@ -1159,12 +1159,141 @@
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
             "expected": true,
-            "note": "POST /sws/support/roadmap (404 with the flag off, 429, 400, fail-soft), the supportRoadmapTool capability, skipRoadmap of /diagnostics, and the suggestion and bug kinds of the escalation (refused with the flag off)."
+            "note": "POST /sws/support/roadmap (404 with the flag off, 429, 400, fail-soft), the supportRoadmapTool capability, skipRoadmap of /diagnostics, and the suggestion and bug kinds of the escalation (refused with the flag off; with it on they open the ticket but do NOT hand the chat to a person, person and system_failure still do)."
           },
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
             "expected": true,
             "note": "suggestion opens a support-type ticket and bug a Bug-type one, both tagged."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-answer-quality",
+      "flagKey": "support-answer-quality",
+      "symbols": [
+        "FLAG_SUPPORT_ANSWER_QUALITY",
+        "ETGO_FLAG_SUPPORT_ANSWER_QUALITY",
+        "etendo.go.flags.support-answer-quality",
+        "supportAnswerQuality",
+        "CAPABILITY_SUPPORT_ANSWER_QUALITY"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-turn-logging",
+      "flagKey": "support-turn-logging",
+      "symbols": [
+        "FLAG_SUPPORT_TURN_LOGGING",
+        "ETGO_FLAG_SUPPORT_TURN_LOGGING",
+        "etendo.go.flags.support-turn-logging",
+        "supportTurnLogging",
+        "CAPABILITY_SUPPORT_TURN_LOGGING"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-strong-model",
+      "flagKey": "support-strong-model",
+      "symbols": [
+        "FLAG_SUPPORT_STRONG_MODEL",
+        "ETGO_FLAG_SUPPORT_STRONG_MODEL",
+        "etendo.go.flags.support-strong-model",
+        "supportStrongModel",
+        "CAPABILITY_SUPPORT_STRONG_MODEL"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-code-search",
+      "flagKey": "support-code-search",
+      "symbols": [
+        "FLAG_SUPPORT_CODE_SEARCH",
+        "ETGO_FLAG_SUPPORT_CODE_SEARCH",
+        "etendo.go.flags.support-code-search",
+        "supportCodeSearch",
+        "CAPABILITY_SUPPORT_CODE_SEARCH",
+        "SupportCodeSearch",
+        "SupportCodeSearchEndpoint"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportCodeSearch.java",
+        "src/com/etendoerp/go/support/SupportCodeSearchEndpoint.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportCodeSearchTest.java",
+            "expected": true,
+            "note": "Org-restricted query, five results at most, credentials and secret-looking files masked, unavailable on 401/403/422 and failures."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/code-search: 404 with the flag off, 429, 400, fail-soft; the supportCodeSearch capability."
           }
         ],
         "e2e": []

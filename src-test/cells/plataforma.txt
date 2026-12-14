@@ -661,6 +661,7 @@ com.etendoerp.go.startup.TemplateRoleAccessStartupTest
 com.etendoerp.go.startup.UsageAggregationScheduleStartupTest
 com.etendoerp.go.support.SupportAppContextTest
 com.etendoerp.go.support.SupportAttachmentStoreTest
+com.etendoerp.go.support.SupportCodeSearchTest
 com.etendoerp.go.support.SupportConversationsServletTest
 com.etendoerp.go.support.SupportCopilotTranscriptChatTest
 com.etendoerp.go.support.SupportDiagnosticsTest

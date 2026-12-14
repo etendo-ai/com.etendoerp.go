@@ -59,7 +59,9 @@ import com.etendoerp.go.schemaforge.data.SupportConversation;
  * NOTHING changes in the case — in particular no human takeover without a ticket.</li>
  * <li>Otherwise the ticket is created (linked to the previous one of a reopened case), the Copilot
  * conversation and an internal note posted, moved to "Work in progress" and assigned; the case keeps
- * the ticket, the reporter and the takeover: {@code 200 {ticket, alreadyEscalated:false}}. A failure
+ * the ticket, the reporter and the takeover (not for {@code suggestion} and {@code bug}: those keep the
+ * ticket and the reporter but do NOT hand the chat to a person, the agent keeps answering; a later
+ * escalation of another kind reuses their ticket and does hand over): {@code 200 {ticket, alreadyEscalated:false}}. A failure
  * of any step after the creation is only logged.</li>
  * <li>{@code attachments} (optional, {@code [{name, mimeType, data(base64)}]}, the chat's files): uploaded to
  * the ticket last, within the same budget ({@link SupportJiraAttachments}: 10 files of 10 MB, images,
@@ -220,8 +222,9 @@ final class SupportEscalationEndpoint {
     // the case up by key; until then they would find nothing and be dropped.
     final SupportConversation[] caseHolder = { conv };
     final boolean[] linkedEarly = { false };
+    final boolean handOver = !SupportJiraEscalation.isUserReport(kind);
     req.onTicketCreated = key -> {
-      caseHolder[0] = linkCaseToTicket(caseHolder[0], chatId, reason, key, null, new Date());
+      caseHolder[0] = linkCaseToTicket(caseHolder[0], chatId, reason, key, null, new Date(), handOver);
       linkedEarly[0] = true;
       store.commitAndStart();
     };
@@ -232,7 +235,7 @@ final class SupportEscalationEndpoint {
       return;
     }
 
-    caseHolder[0] = completeLink(caseHolder[0], linkedEarly[0], result, chatId, reason);
+    caseHolder[0] = completeLink(caseHolder[0], linkedEarly[0], result, chatId, reason, handOver);
     // Committed before the lock is released: a second escalation of this chat must see it escalated.
     store.commitAndStart();
     // After the ticket work, so the Jira time budget is untouched; whatever Jira did with the files,
@@ -273,7 +276,7 @@ final class SupportEscalationEndpoint {
 
   /** Links the case to the ticket unless the early link (on creation) already did; commits nothing. */
   private SupportConversation completeLink(SupportConversation current, boolean linkedEarly,
-      SupportJiraEscalation.Result result, String chatId, String reason) {
+      SupportJiraEscalation.Result result, String chatId, String reason, boolean handOver) {
     if (linkedEarly) {
       // Already linked and committed; only what the escalation learned afterwards is left.
       if (result.reporterAccountId != null) {
@@ -283,7 +286,8 @@ final class SupportEscalationEndpoint {
       return current;
     }
     // An existing ticket was reused: this is the only link.
-    return linkCaseToTicket(current, chatId, reason, result.ticketKey, result.reporterAccountId, new Date());
+    return linkCaseToTicket(current, chatId, reason, result.ticketKey, result.reporterAccountId, new Date(),
+        handOver);
   }
 
   /**
@@ -312,16 +316,21 @@ final class SupportEscalationEndpoint {
   }
 
   /**
-   * Links the case to its ticket and puts it under human takeover (creating the case when the chat has
-   * none, reopening it when closed), and saves it. Safe to run twice.
+   * Links the case to its ticket and, when {@code handOver}, puts it under human takeover (creating the case
+   * when the chat has none, reopening it when closed), and saves it. Safe to run twice. A ticket opened for an
+   * idea or a failure report ({@link SupportJiraEscalation#isUserReport}) is linked but does NOT hand the chat
+   * to a person: the agent keeps answering. A later escalation to a person reuses that ticket and hands over.
    *
    * @return the case (the new one when it had to be created)
    */
   private SupportConversation linkCaseToTicket(SupportConversation existing, String chatId,
-      String reason, String ticketKey, String reporterAccountId, Date now) {
+      String reason, String ticketKey, String reporterAccountId, Date now, boolean handOver) {
     SupportConversation conv = existing;
     if (conv == null) {
       conv = newEscalationConversation(chatId, reason, now);
+      if (!handOver) {
+        conv.setHumanTakeover(false);
+      }
     } else if (SupportConversationsServlet.STATUS_CLOSED.equals(conv.getStatus())) {
       SupportConversationSupport.applyReopenState(conv, now, true);
     }
@@ -329,7 +338,9 @@ final class SupportEscalationEndpoint {
     if (reporterAccountId != null) {
       conv.setJiraReporterAccountId(reporterAccountId);
     }
-    conv.setHumanTakeover(true);
+    if (handOver) {
+      conv.setHumanTakeover(true);
+    }
     conv.setLastMessage(reason.length() > 120 ? reason.substring(0, 120) + "…" : reason);
     conv.setLastActivity(now);
     store.saveConversation(conv);

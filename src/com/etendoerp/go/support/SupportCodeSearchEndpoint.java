@@ -1,0 +1,97 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.support;
+
+import java.io.IOException;
+
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.dal.core.OBContext;
+
+import com.etendoerp.go.common.GoAccountResolver;
+
+/**
+ * {@code POST /sws/support/code-search} — the lookup behind the Copilot's internal {@code search_code} tool
+ * (Epic ETP-3504, 12-14). Only with {@link SupportFeatureFlags#supportCodeSearch} on (else 404, as if the
+ * endpoint did not exist). Same authentication and per-user rate limit as {@code /roadmap}
+ * ({@link SupportDiagnostics#allowCall}). Body: {@code {query}}. Answer: {@code 200 {status, results}}, see
+ * {@link SupportCodeSearch#search}; a healthy call is always a 200 (a refusal or failure of GitHub reads
+ * {@code status: "unavailable"}).
+ */
+final class SupportCodeSearchEndpoint {
+
+  private static final Logger log = LogManager.getLogger(SupportCodeSearchEndpoint.class);
+
+  private static final String FIELD_QUERY = "query";
+
+  private SupportCodeSearchEndpoint() {
+  }
+
+  private static boolean enabled(SupportConversationStore store, SupportConversationsServlet.AuthContext ctx) {
+    OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
+    try {
+      return SupportFeatureFlags.supportCodeSearch(GoAccountResolver.currentAccountEmail(), ctx.clientId);
+    } finally {
+      store.restoreTenantContext(previous);
+    }
+  }
+
+  /**
+   * Handles the code search request.
+   *
+   * @param store the conversation store
+   * @param request the request
+   * @param response the response
+   * @param ctx the authenticated identity
+   * @throws IOException if an error response cannot be written
+   */
+  static void handle(SupportConversationStore store, HttpServletRequest request,
+      HttpServletResponse response, SupportConversationsServlet.AuthContext ctx) throws IOException {
+    try {
+      if (!enabled(store, ctx)) {
+        SupportConversationsServlet.writeError(response, HttpServletResponse.SC_NOT_FOUND,
+            SupportConversationsServlet.MSG_UNKNOWN_ENDPOINT + "/code-search");
+        return;
+      }
+      if (!SupportDiagnostics.allowCall(ctx.userId)) {
+        response.setHeader("Retry-After", String.valueOf(SupportDiagnostics.RATE_WINDOW.toSeconds()));
+        SupportConversationsServlet.writeError(response, 429, "Too many requests");
+        return;
+      }
+      JSONObject body = SupportRequestBody.parse(request, response);
+      if (body == null) return;
+      String query = SupportAppContext.cleanStr(body.opt(FIELD_QUERY), SupportCodeSearch.MAX_QUERY);
+      if (query == null) {
+        SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
+            "Missing required field: query");
+        return;
+      }
+      // Outside the tenant context on purpose: this waits on GitHub, not on the database.
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
+          SupportCodeSearch.search(query, SupportDiagnostics.configSource.get()));
+    } catch (Exception e) {
+      log.error("Error searching the code", e);
+      SupportConversationsServlet.writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+          SupportConversationsServlet.MSG_INTERNAL_ERROR);
+    }
+  }
+}

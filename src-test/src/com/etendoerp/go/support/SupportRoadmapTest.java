@@ -110,10 +110,19 @@ class SupportRoadmapTest {
     return "{\"title\":" + JSONObject.quote(title) + ",\"body\":" + JSONObject.quote(body) + "}";
   }
 
-  /** GitHub with one page of roadmap items and one list of issues. */
+  /** GitHub with one page of roadmap items, one list of open issues and no open pull requests. */
   private void github(String projectPage, String issueList) {
-    fake.responder = c -> c.url.contains("/graphql") ? SupportDiagnosticsTest.ok(projectPage)
-        : SupportDiagnosticsTest.ok(issueList);
+    github(projectPage, issueList, issues());
+  }
+
+  /** GitHub with one page of roadmap items, one list of open issues and one of open pull requests. */
+  private void github(String projectPage, String issueList, String pullList) {
+    fake.responder = c -> {
+      if (c.url.contains("/graphql")) {
+        return SupportDiagnosticsTest.ok(projectPage);
+      }
+      return SupportDiagnosticsTest.ok(c.decodedUrl().contains("is:pr") ? pullList : issueList);
+    };
   }
 
   private static JSONObject lookup(String topic) throws Exception {
@@ -354,8 +363,105 @@ class SupportRoadmapTest {
       assertEquals(1, related.length());
       assertTrue(related.getJSONObject(0).getString("titulo").startsWith("Permitir cuentas financieras"));
       assertTrue(related.getJSONObject(0).getString("extracto").contains("Argentina"));
-      String q = fake.to("/search/issues").get(0).decodedUrl();
-      assertTrue(q.contains("repo:etendo-ai/etendo-ai is:issue is:open") && q.contains("moneda"), q);
+      assertEquals("issue", related.getJSONObject(0).getString("tipo"));
+      assertEquals("solicitud abierta", related.getJSONObject(0).getString("estado"));
+      assertEquals("roadmap", item.getString("tipo"));
+      List<String> queries = new ArrayList<>();
+      fake.to("/search/issues").forEach(c -> queries.add(c.decodedUrl()));
+      assertEquals(2, queries.size(), "one search for the issues and one for the pull requests");
+      assertTrue(queries.stream().anyMatch(q -> q.contains("org:etendo-ai is:issue is:open") && q.contains("moneda")),
+          queries.toString());
+      assertTrue(queries.stream().anyMatch(q -> q.contains("org:etendo-ai is:pr is:open") && q.contains("moneda")),
+          queries.toString());
+      assertTrue(queries.stream().noneMatch(q -> q.contains("repo:")), "the whole organization, not one repo");
+    }
+
+    private static final String PR_TITLE = "Feature ETP-6665: Financial Account Currency Picker Beyond EUR USD GBP";
+    private static final String PR_BODY = "## Summary\nLets the user pick any active currency when creating a financial account, "
+        + "not only EUR, USD and GBP.\n\nCloses #226 and etendo-ai/etendo-ai#326. See https://github.com/etendo-ai/com.etendoerp.go/pull/219 "
+        + "```java\nFinancialAccountCurrencyService.list();\n```";
+
+    @Test
+    @DisplayName("An open pull request that matches is a feature 'en desarrollo' (the 10-12 case: ETP-6665); no number, link, ticket key or repository leaves")
+    void openPullRequestMeansInDevelopment() throws Exception {
+      github(page(false, null, node("Informes de ventas", "", single("Status", "Done"))), issues(), issues(issue(PR_TITLE, PR_BODY)));
+
+      JSONObject out = lookup(ARS_TOPIC);
+
+      assertEquals("found", out.getString("status"));
+      JSONArray items = out.getJSONArray("items");
+      assertEquals(1, items.length());
+      JSONObject pr = items.getJSONObject(0);
+      assertEquals("pr", pr.getString("tipo"));
+      assertEquals("en desarrollo", pr.getString("estado"));
+      assertEquals("Financial Account Currency Picker Beyond EUR USD GBP", pr.getString("titulo"));
+      assertTrue(pr.getString("descripcion").contains("pick any active currency"), pr.getString("descripcion"));
+      String all = out.toString();
+      for (String leak : new String[] { "http", "#226", "#326", "ETP-6665", "etendo-ai/", "github", "FinancialAccountCurrencyService" }) {
+        assertFalse(all.contains(leak), leak + " leaked: " + all);
+      }
+    }
+
+    @Test
+    @DisplayName("A pull request is development even when the project says the same feature is only being evaluated: both come back")
+    void pullRequestAndProjectItem() throws Exception {
+      github(page(false, null, node("Multimoneda en cuentas bancarias", "", single("Status", "Triage"))), issues(),
+          issues(issue(PR_TITLE, PR_BODY)));
+
+      JSONObject out = lookup(ARS_TOPIC);
+
+      assertEquals("found", out.getString("status"));
+      JSONArray items = out.getJSONArray("items");
+      assertEquals(2, items.length());
+      assertEquals("roadmap", items.getJSONObject(0).getString("tipo"));
+      assertEquals("en evaluación", items.getJSONObject(0).getString("estado"));
+      assertEquals("pr", items.getJSONObject(1).getString("tipo"));
+      assertEquals("en desarrollo", items.getJSONObject(1).getString("estado"));
+    }
+
+    @Test
+    @DisplayName("Negative: a pull request about something else is not a match; the lookup stays not_found")
+    void unrelatedPullRequestIsDropped() throws Exception {
+      github(page(false, null, node("Informes de ventas", "", single("Status", "Done"))), issues(),
+          issues(issue("Feature ETP-1: Fix login redirect with Google", "Keeps the session after the redirect.")));
+
+      JSONObject out = lookup(ARS_TOPIC);
+
+      assertEquals("not_found", out.getString("status"));
+      assertEquals(0, out.getJSONArray("items").length());
+    }
+
+    @Test
+    @DisplayName("A pull request is found even when the project cannot be read; with nothing else failing it is not 'unavailable'")
+    void pullRequestWithoutProject() throws Exception {
+      fake.responder = c -> c.url.contains("/graphql") ? new SupportDiagnostics.Reply(502, "")
+          : SupportDiagnosticsTest.ok(c.decodedUrl().contains("is:pr") ? issues(issue(PR_TITLE, PR_BODY)) : issues());
+
+      JSONObject out = lookup(ARS_TOPIC);
+
+      assertEquals("found", out.getString("status"));
+      assertEquals("pr", out.getJSONArray("items").getJSONObject(0).getString("tipo"));
+    }
+
+    @Test
+    @DisplayName("A failing pull request search does not spoil the roadmap answer")
+    void pullRequestSearchFails() throws Exception {
+      fake.responder = c -> c.url.contains("/graphql")
+          ? SupportDiagnosticsTest.ok(page(false, null, node("Multimoneda en cuentas bancarias", "", single("Status", "Planned"))))
+          : c.decodedUrl().contains("is:pr") ? new SupportDiagnostics.Reply(500, "") : SupportDiagnosticsTest.ok(issues());
+
+      JSONObject out = lookup(ARS_TOPIC);
+
+      assertEquals("found", out.getString("status"));
+      assertEquals(1, out.getJSONArray("items").length());
+    }
+
+    @Test
+    @DisplayName("Titles lose their 'Feature ETP-123:' / 'Bug:' tag and keep the words")
+    void workTitles() {
+      assertEquals("Financial Account Currency Picker Beyond EUR USD GBP", SupportRoadmap.cleanWorkTitle(PR_TITLE));
+      assertEquals("Wrong total in invoices", SupportRoadmap.cleanWorkTitle("Bug: Wrong total in invoices"));
+      assertEquals("Feature flags for the picker", SupportRoadmap.cleanWorkTitle("Feature flags for the picker"));
     }
 
     @Test

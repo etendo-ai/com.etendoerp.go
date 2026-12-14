@@ -449,6 +449,35 @@ class SupportConversationsServletTest {
 
       assertEquals(true, new org.codehaus.jettison.json.JSONObject(capture.toString()).getBoolean("supportRoadmapTool"));
     }
+
+    @Test
+    @DisplayName("Epic ETP-3504 (12-14): publishes supportAnswerQuality, supportTurnLogging, supportStrongModel and supportCodeSearch, "
+        + "each as the core resolves it, and explicit false when off")
+    void publishesTheNewSupportCapabilities() throws Exception {
+      for (boolean on : new boolean[] { false, true }) {
+        StringWriter capture = new StringWriter();
+        HttpServletResponse response = mockResponse(capture);
+        HttpServletRequest request = authenticatedRequest("/capabilities", null);
+
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          mockObDal(dalMock);
+          flagsMock.when(() -> SupportFeatureFlags.supportAnswerQuality(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportTurnLogging(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportStrongModel(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(on);
+
+          new SupportConversationsServlet().doGet(request, response);
+        }
+
+        org.codehaus.jettison.json.JSONObject out = new org.codehaus.jettison.json.JSONObject(capture.toString());
+        for (String key : new String[] { "supportAnswerQuality", "supportTurnLogging", "supportStrongModel", "supportCodeSearch" }) {
+          assertEquals(on, out.getBoolean(key), key);
+        }
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2490,8 +2519,8 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("Roadmap tool flag on: a suggestion opens a support-type ticket and takes the case, even with no error in the "
-        + "context, and without any ticket-on-escalation-only flag (that one only governs ValerIA)")
+    @DisplayName("Roadmap tool flag on: a suggestion opens a support-type ticket and keeps the case with the agent (no human takeover), "
+        + "even with no error in the context, and without any ticket-on-escalation-only flag (that one only governs ValerIA)")
     void suggestionOpensASupportTicket() throws Exception {
       Run run = new Run();
       run.roadmapFlag = true;
@@ -2505,7 +2534,9 @@ class SupportConversationsServletTest {
       assertEquals("247", created.getString("requestTypeId"));
       assertTrue(created.getJSONObject("requestFieldValues").getString("summary").startsWith("[Sugerencia de producto]"));
       verify(run.created).setJiraTicketKey("EGS-77");
-      verify(run.created).setHumanTakeover(true);
+      // An idea is a ticket, not a hand-off: the agent keeps answering this chat.
+      verify(run.created, never()).setHumanTakeover(true);
+      verify(run.created).setHumanTakeover(false);
     }
 
     @Test
@@ -2522,12 +2553,56 @@ class SupportConversationsServletTest {
       assertEquals("248", created.getString("requestTypeId"));
       assertTrue(created.getJSONObject("requestFieldValues").getString("summary")
           .startsWith("[Fallo reportado por el usuario]"));
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created, never()).setHumanTakeover(true);
 
       Run failure = new Run();
       failure.roadmapFlag = true;
       failure.post("{\"reason\":\"x\",\"kind\":\"system_failure\"}");
       verify(failure.response).setStatus(400);
       assertEquals("not_a_system_failure", failure.json().getString("error"));
+    }
+
+    @Test
+    @DisplayName("A suggestion on a case that already has a ticket but no takeover reuses the ticket and still does not hand over")
+    void suggestionOnACaseWithoutTakeoverStaysWithTheAgent() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", false, "open");
+
+      run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-5", run.json().getString("ticket"));
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty(), "the case's ticket is reused");
+      verify(run.existing, never()).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("A real escalation to a person on a case whose ticket came from a suggestion reuses it and hands the chat over")
+    void personEscalationAfterASuggestionHandsOver() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", false, "open");
+
+      run.post(BODY_PERSON);
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-5", run.json().getString("ticket"));
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty(), "no second ticket");
+      verify(run.existing).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("Kinds person and system_failure keep handing the chat to a person, with the roadmap flag on or off")
+    void realSupportKeepsTheHandOff() throws Exception {
+      for (boolean roadmap : new boolean[] { false, true }) {
+        Run run = new Run();
+        run.roadmapFlag = roadmap;
+        run.post(BODY_PERSON);
+        verify(run.response).setStatus(200);
+        verify(run.created).setHumanTakeover(true);
+      }
     }
 
     @Test
@@ -3552,6 +3627,140 @@ class SupportConversationsServletTest {
       assertTrue(fake.calls.isEmpty());
 
       fake.responder = c -> new SupportDiagnostics.Reply(500, "");
+      Run down = new Run();
+      down.post(BODY);
+      verify(down.response).setStatus(200);
+      assertEquals("unavailable", down.json().getString("status"));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // doPost — /code-search
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("doPost — code search")
+  class DoPostCodeSearch {
+
+    private static final String PATH = "/code-search";
+    private static final String BODY = "{\"query\":\"FinancialAccount currency\"}";
+
+    private SupportDiagnosticsTest.FakeHttp fake;
+    private SupportDiagnostics.Http previousHttp;
+    private java.util.function.Supplier<SupportDiagnosticsConfig> previousConfig;
+
+    @BeforeEach
+    void installFakes() {
+      fake = new SupportDiagnosticsTest.FakeHttp();
+      previousHttp = SupportDiagnostics.http;
+      previousConfig = SupportDiagnostics.configSource;
+      SupportDiagnostics.http = fake;
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
+      SupportDiagnostics.resetRateLimit();
+      fake.responder = c -> SupportDiagnosticsTest.ok("{\"items\":[{\"path\":\"src/FinancialAccountService.java\","
+          + "\"repository\":{\"full_name\":\"etendo-ai/com.etendoerp.go\"},\"text_matches\":[{\"fragment\":"
+          + "\"String[] CURRENCIES = {\\\"EUR\\\", \\\"USD\\\", \\\"GBP\\\"};\"}]}]}");
+    }
+
+    @AfterEach
+    void removeFakes() {
+      SupportDiagnostics.http = previousHttp;
+      SupportDiagnostics.configSource = previousConfig;
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    private class Run {
+      final StringWriter capture = new StringWriter();
+      HttpServletResponse response;
+      boolean flagOn = true;
+
+      Run() throws Exception {
+        response = mockResponse(capture);
+      }
+
+      void post(String body) throws Exception {
+        HttpServletRequest request = authenticatedRequest(PATH, body);
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(flagOn);
+          OBDal obDal = mockObDal(dalMock);
+          User authUser = mockUser(USER_ID);
+          Client authClient = mock(Client.class);
+          Organization authOrg = mock(Organization.class);
+          when(obDal.get(User.class, USER_ID)).thenReturn(authUser);
+          when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
+          when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
+          new SupportConversationsServlet().doPost(request, response);
+        }
+      }
+
+      JSONObject json() throws Exception {
+        return new JSONObject(capture.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("Flag off: 404 as if the endpoint did not exist, and not a single outbound call")
+    void flagOff() throws Exception {
+      Run run = new Run();
+      run.flagOn = false;
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Flag on: 200 with repo, path and a fragment, from the org-restricted code search")
+    void flagOn() throws Exception {
+      Run run = new Run();
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(200);
+      JSONObject out = run.json();
+      assertEquals("found", out.getString("status"));
+      assertEquals("src/FinancialAccountService.java", out.getJSONArray("results").getJSONObject(0).getString("path"));
+      assertTrue(fake.to("/search/code").get(0).decodedUrl().contains("org:etendo-ai"));
+    }
+
+    @Test
+    @DisplayName("Rate limit, the one of /diagnostics: the 11th call of the same user within a minute is a 429 and costs no call")
+    void rateLimited() throws Exception {
+      for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
+        Run ok = new Run();
+        ok.post(BODY);
+        verify(ok.response).setStatus(200);
+      }
+      int callsBefore = fake.calls.size();
+
+      Run limited = new Run();
+      limited.post(BODY);
+
+      verify(limited.response).setStatus(429);
+      assertEquals(callsBefore, fake.calls.size());
+    }
+
+    @Test
+    @DisplayName("Bad requests are 400; a GitHub that refuses the token (403) is a 200 unavailable, never an error")
+    void badRequestsAndFailSoft() throws Exception {
+      Run none = new Run();
+      none.post("{}");
+      verify(none.response).setStatus(400);
+
+      Run blank = new Run();
+      blank.post("{\"query\":\"  \"}");
+      verify(blank.response).setStatus(400);
+
+      Run bad = new Run();
+      bad.post("not json");
+      verify(bad.response).setStatus(400);
+      assertTrue(fake.calls.isEmpty());
+
+      fake.responder = c -> new SupportDiagnostics.Reply(403, "{\"message\":\"Resource not accessible\"}");
       Run down = new Run();
       down.post(BODY);
       verify(down.response).setStatus(200);

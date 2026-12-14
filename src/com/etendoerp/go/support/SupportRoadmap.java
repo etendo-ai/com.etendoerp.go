@@ -75,6 +75,14 @@ final class SupportRoadmap {
   static final int PAGE_SIZE = 100;
   static final int MAX_ITEMS = 5;
   static final int MAX_ISSUES = 3;
+  /** Open pull requests that match the topic: in the answer as items "en desarrollo". */
+  static final int MAX_PULL_REQUESTS = 3;
+  /** What kind of source an item or issue came from (the {@code tipo} of the answer). */
+  static final String KIND_ROADMAP = "roadmap";
+  static final String KIND_ISSUE = "issue";
+  static final String KIND_PULL_REQUEST = "pr";
+  /** State of an open issue: a request or report is registered, nothing more is known. */
+  static final String ST_OPEN_REQUEST = "solicitud abierta";
   static final int MAX_DESCRIPTION = 400;
   static final int MAX_EXTRACT = 200;
   static final int MAX_FIELD_VALUE = 120;
@@ -420,42 +428,30 @@ final class SupportRoadmap {
     return SupportGithubInsights.mask(t, limit);
   }
 
-  // --- open issues ---
+  // --- open issues and pull requests of the organization ---
+
+  /** A leading "Feature ETP-6665:" / "Bug:" / "Fix:" tag of a title, which means nothing to a customer. */
+  private static final Pattern TITLE_TAG = Pattern.compile(
+      "(?i)^\\s*(?:feature|bug|fix|hotfix|chore|task|story|epic)\\s*(?:[A-Z][A-Z0-9]{1,9}-\\d+\\s*:?|:)\\s*");
+
+  /** An issue or pull request title in plain words: no tag, ticket key, technical name or link. */
+  static String cleanWorkTitle(String title) {
+    String t = TITLE_TAG.matcher(title == null ? "" : title).replaceFirst("");
+    return SupportGithubInsights.mask(SupportGithubInsights.cleanIssueTitle(t), SupportGithubInsights.MAX_TITLE);
+  }
 
   /**
-   * Open issues of the product repo that match the topic's terms and, scored again with the same matcher,
-   * really look related: {@code [{titulo, extracto?}]}. Empty when GitHub is off or on any failure.
+   * The open issues of the organization that match the topic's terms and, scored again with the same
+   * matcher, really look related: {@code [{tipo:"issue", titulo, estado:"solicitud abierta", extracto?}]}.
+   * Empty when GitHub is off or on any failure.
    */
   static JSONArray relatedIssues(SupportRoadmapMatcher.Topic topic, SupportDiagnosticsConfig config) {
     JSONArray out = new JSONArray();
-    if (!config.githubEnabled() || topic.searchTerms.isEmpty()) {
-      return out;
-    }
     try {
-      String query = "repo:" + config.githubRepo + " is:issue is:open (" + String.join(" OR ", topic.searchTerms) + ")";
-      String url = SupportGithubInsights.API_BASE + "/search/issues?per_page=20&q="
-          + URLEncoder.encode(query, StandardCharsets.UTF_8);
-      SupportDiagnostics.Reply reply = SupportDiagnostics.http.exec("GET", url, SupportGithubInsights.headers(config),
-          null, SupportDiagnostics.HTTP_TIMEOUT);
-      if (!reply.ok()) {
-        log.warn("[GITHUB] roadmap issues search -> HTTP {}", reply.status);
-        return out;
-      }
-      JSONArray found = new JSONObject(reply.body).optJSONArray("items");
-      List<Object[]> ranked = new ArrayList<>();
-      for (int i = 0; found != null && i < found.length(); i++) {
-        JSONObject it = found.optJSONObject(i);
-        String title = it == null ? "" : SupportGithubInsights.mask(
-            SupportGithubInsights.cleanIssueTitle(SupportGithubInsights.str(it, "title")), SupportGithubInsights.MAX_TITLE);
-        String extract = it == null ? "" : describe(SupportGithubInsights.str(it, "body"), MAX_EXTRACT);
-        SupportRoadmapMatcher.Score score = SupportRoadmapMatcher.score(topic, title, extract);
-        if (!title.isEmpty() && score.isMatch()) {
-          ranked.add(new Object[] { score.value, title, extract });
-        }
-      }
-      ranked.sort(Comparator.comparingDouble((Object[] r) -> (Double) r[0]).reversed());
+      List<Object[]> ranked = searchOpenWork(topic, config, "issue", MAX_EXTRACT);
       for (int i = 0; i < ranked.size() && out.length() < MAX_ISSUES; i++) {
-        JSONObject issue = new JSONObject().put("titulo", ranked.get(i)[1]);
+        JSONObject issue = new JSONObject().put("tipo", KIND_ISSUE).put("titulo", ranked.get(i)[1])
+            .put("estado", ST_OPEN_REQUEST);
         if (!((String) ranked.get(i)[2]).isEmpty()) {
           issue.put("extracto", ranked.get(i)[2]);
         }
@@ -468,6 +464,69 @@ final class SupportRoadmap {
     }
   }
 
+  /**
+   * The open pull requests of the organization that match the topic: a change for it is being worked on, so
+   * each is an item {@code {tipo:"pr", titulo, estado:"en desarrollo", descripcion?}} with a short plain summary of
+   * what it covers (its body, cleaned like a roadmap description). Never a number, link or repository.
+   * Empty when GitHub is off or on any failure.
+   */
+  static JSONArray relatedPullRequests(SupportRoadmapMatcher.Topic topic, SupportDiagnosticsConfig config) {
+    JSONArray out = new JSONArray();
+    try {
+      List<Object[]> ranked = searchOpenWork(topic, config, "pr", MAX_DESCRIPTION);
+      for (int i = 0; i < ranked.size() && out.length() < MAX_PULL_REQUESTS; i++) {
+        JSONObject pr = new JSONObject().put("tipo", KIND_PULL_REQUEST).put("titulo", ranked.get(i)[1])
+            .put("estado", ST_DEVELOPMENT);
+        if (!((String) ranked.get(i)[2]).isEmpty()) {
+          pr.put("descripcion", ranked.get(i)[2]);
+        }
+        out.put(pr);
+      }
+      return out;
+    } catch (JSONException | RuntimeException e) {
+      log.warn("[GITHUB] roadmap pull requests search failed: {}", e.toString());
+      return new JSONArray();
+    }
+  }
+
+  /**
+   * One GitHub issue search ({@code org:} owner, {@code is:open}, {@code is:issue} or {@code is:pr}) for the
+   * topic's terms, each result scored again with the matcher; {@code [score, cleaned title, cleaned body]},
+   * best first. Only the matcher's own terms go into the query, so no qualifier can get through.
+   */
+  private static List<Object[]> searchOpenWork(SupportRoadmapMatcher.Topic topic, SupportDiagnosticsConfig config,
+      String type, int extractLimit) throws JSONException {
+    List<Object[]> ranked = new ArrayList<>();
+    if (!config.githubEnabled() || topic.searchTerms.isEmpty()) {
+      return ranked;
+    }
+    String query = "org:" + config.roadmapOwner + " is:" + type + " is:open archived:false ("
+        + String.join(" OR ", topic.searchTerms) + ")";
+    String url = SupportGithubInsights.API_BASE + "/search/issues?per_page=20&q="
+        + URLEncoder.encode(query, StandardCharsets.UTF_8);
+    SupportDiagnostics.Reply reply = SupportDiagnostics.http.exec("GET", url, SupportGithubInsights.headers(config),
+        null, SupportDiagnostics.HTTP_TIMEOUT);
+    if (!reply.ok()) {
+      log.warn("[GITHUB] roadmap {} search -> HTTP {}", type, reply.status);
+      return ranked;
+    }
+    JSONArray found = new JSONObject(reply.body).optJSONArray("items");
+    for (int i = 0; found != null && i < found.length(); i++) {
+      JSONObject it = found.optJSONObject(i);
+      if (it == null) {
+        continue;
+      }
+      String title = cleanWorkTitle(SupportGithubInsights.str(it, "title"));
+      String extract = describe(SupportGithubInsights.str(it, "body"), extractLimit);
+      SupportRoadmapMatcher.Score score = SupportRoadmapMatcher.score(topic, title, extract);
+      if (!title.isEmpty() && score.isMatch()) {
+        ranked.add(new Object[] { score.value, title, extract });
+      }
+    }
+    ranked.sort(Comparator.comparingDouble((Object[] r) -> (Double) r[0]).reversed());
+    return ranked;
+  }
+
   // --- the lookup ---
 
   /**
@@ -475,9 +534,11 @@ final class SupportRoadmap {
    *
    * @param topic the feature, in the model's own words
    * @param config the GitHub settings
-   * @return {@code {status, items:[{titulo, estado, descripcion?, campos?:[{nombre, tipo, valor}]}],
-   *     issues:[{titulo, extracto?}]}}; {@code status} is found (roadmap items match), issues_only (only open
-   *     issues match), not_found (the whole project was read and nothing matches) or unavailable (GitHub is
+   * @return {@code {status, items:[{tipo, titulo, estado, descripcion?, campos?:[{nombre, tipo, valor}]}],
+   *     issues:[{tipo, titulo, estado, extracto?}]}}; {@code items} are the roadmap items ({@code tipo}
+   *     "roadmap") plus the open pull requests of the organization ({@code tipo} "pr", always "en desarrollo");
+   *     {@code issues} the open issues ({@code tipo} "issue"). {@code status} is found (roadmap items or open
+   *     pull requests match), issues_only (only open issues match), not_found (the whole project was read and nothing matches) or unavailable (GitHub is
    *     off, failed, was too slow, or the project was only partly read and nothing matched). Never null.
    */
   static JSONObject lookup(String topic, SupportDiagnosticsConfig config) {
@@ -492,14 +553,21 @@ final class SupportRoadmap {
       long deadline = System.nanoTime() + budget.toNanos();
       Future<Fetch> project = SupportDiagnostics.submit(() -> fetchProject(config, deadline));
       Future<JSONArray> issues = SupportDiagnostics.submit(() -> relatedIssues(parsed, config));
+      Future<JSONArray> pulls = SupportDiagnostics.submit(() -> relatedPullRequests(parsed, config));
       Fetch fetch = SupportDiagnostics.await(project, deadline, null, "roadmap");
       JSONArray related = SupportDiagnostics.await(issues, deadline, new JSONArray(), "roadmap-issues");
-      if (fetch == null || fetch.failed) {
-        return result(STATUS_UNAVAILABLE, new JSONArray(), new JSONArray());
+      JSONArray inDevelopment = SupportDiagnostics.await(pulls, deadline, new JSONArray(), "roadmap-pulls");
+      boolean projectFailed = fetch == null || fetch.failed;
+      JSONArray items = projectFailed ? new JSONArray() : rank(parsed, fetch.items);
+      // An open pull request for the feature means it is being developed, even when the project says nothing.
+      for (int i = 0; i < inDevelopment.length(); i++) {
+        items.put(inDevelopment.getJSONObject(i));
       }
-      JSONArray items = rank(parsed, fetch.items);
       if (items.length() > 0) {
         return result(STATUS_FOUND, items, related);
+      }
+      if (projectFailed) {
+        return result(STATUS_UNAVAILABLE, new JSONArray(), new JSONArray());
       }
       if (!fetch.complete) {
         return result(STATUS_UNAVAILABLE, items, related);
@@ -535,7 +603,7 @@ final class SupportRoadmap {
   }
 
   private static JSONObject toJson(Item item) throws JSONException {
-    JSONObject o = new JSONObject().put("titulo", item.title).put("estado", item.status);
+    JSONObject o = new JSONObject().put("tipo", KIND_ROADMAP).put("titulo", item.title).put("estado", item.status);
     if (!item.description.isEmpty()) {
       o.put("descripcion", item.description);
     }

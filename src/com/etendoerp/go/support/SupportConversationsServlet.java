@@ -65,6 +65,8 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *                                                              issues, known errors and server log (flag-gated)
  *   POST /sws/support/roadmap                                — Copilot native support: roadmap lookup of
  *                                                              one topic (flag support-roadmap-tool)
+ *   POST /sws/support/code-search                            — Copilot native support: read-only code search
+ *                                                              of the org, for internal use (flag support-code-search)
  *
  * Conversations and messages are persisted through a {@link SupportConversationStore}
  * ({@link DalSupportConversationStore}: OBDal) against the AD-registered entities
@@ -247,6 +249,11 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/roadmap".equals(pathInfo)) {
       SupportRoadmapEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    if ("/code-search".equals(pathInfo)) {
+      SupportCodeSearchEndpoint.handle(store, request, response, ctx);
       return;
     }
 
@@ -886,6 +893,14 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
           SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_ROADMAP_TOOL,
           SupportFeatureFlags.supportRoadmapTool(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_ANSWER_QUALITY,
+          SupportFeatureFlags.supportAnswerQuality(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_TURN_LOGGING,
+          SupportFeatureFlags.supportTurnLogging(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_STRONG_MODEL,
+          SupportFeatureFlags.supportStrongModel(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_CODE_SEARCH,
+          SupportFeatureFlags.supportCodeSearch(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);

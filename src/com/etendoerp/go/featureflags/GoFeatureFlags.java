@@ -497,6 +497,50 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_ROADMAP_TOOL = "support-roadmap-tool";
   /**
+   * Epic ETP-3504 (12-14) — <b>answer-quality prompt rules</b> of the Copilot's native support (read the
+   * whole message, check the configuration before recommending a change, no closing offer in every answer,
+   * no claims about what the team knows or plans without a tool result). Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}. Off (the default and every failure), the prompt is byte for
+   * byte the old one.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code supportAnswerQuality} by {@code GET /sws/support/capabilities}. Locally
+   * {@code etendo.go.flags.support-answer-quality} / {@code ETGO_FLAG_SUPPORT_ANSWER_QUALITY}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_ANSWER_QUALITY = "support-answer-quality";
+  /**
+   * Epic ETP-3504 (12-14) — <b>one structured diagnostics log line per turn</b> in the AI BFF (chat id,
+   * model, duration, finish reason, tool calls with duration and outcome; never message text, tool
+   * arguments, emails or tokens). Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportTurnLogging} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-turn-logging} / {@code ETGO_FLAG_SUPPORT_TURN_LOGGING}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TURN_LOGGING = "support-turn-logging";
+  /**
+   * Epic ETP-3504 (12-14) — the Copilot's native support runs on the <b>stronger model</b> the AI BFF reads from
+   * its {@code SUPPORT_STRONG_MODEL} environment variable (intended value {@code anthropic/claude-sonnet-5-5})
+   * instead of {@code OPENCODE_MODEL}. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportStrongModel} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-strong-model} / {@code ETGO_FLAG_SUPPORT_STRONG_MODEL}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_STRONG_MODEL = "support-strong-model";
+  /**
+   * Epic ETP-3504 (12-14) — <b>read-only code access</b> for the Copilot's native support: the AI BFF gets the
+   * internal {@code search_code} tool, served by {@code POST /sws/support/code-search} (GitHub code search
+   * restricted to the product organization, secrets masked). Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportCodeSearch} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-code-search} / {@code ETGO_FLAG_SUPPORT_CODE_SEARCH}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_CODE_SEARCH = "support-code-search";
+  /**
    * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
    * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
    * reverses it (same amount, opposite sign). Positive polarity: {@code true} = suggestions on;

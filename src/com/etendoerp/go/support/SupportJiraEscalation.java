@@ -515,6 +515,14 @@ final class SupportJiraEscalation {
     }
   }
 
+  /**
+   * Whether the kind is an idea or a failure report the user asked to pass on ({@link #KIND_SUGGESTION},
+   * {@link #KIND_BUG}): the ticket is opened but the chat is not handed to a person.
+   */
+  static boolean isUserReport(String kind) {
+    return KIND_SUGGESTION.equals(kind) || KIND_BUG.equals(kind);
+  }
+
   /** What a ticket of a user-sent idea or report starts with, so support tells it at a glance; empty for the other kinds. */
   static String kindTag(String kind) {
     if (KIND_SUGGESTION.equals(kind)) {
