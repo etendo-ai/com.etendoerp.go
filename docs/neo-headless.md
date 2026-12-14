@@ -4341,18 +4341,25 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     outstanding, and refuses a fully remitted installment. Known gap: the explicit-conversion and
     write-off checks (`ReconciliationConversionSupport.outstandingOf`,
     `ReconciliationWriteoffSupport`) still read the outstanding.
-  - **Payment Reactivate / Eliminar** (`ReactivatePaymentHandler`) refuse a `REM_SENT` payment with
-    `422 ETGO_PaymentInRemittance`: the remittance owns it until it is collected, reactivated or
-    returned. **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658), with
-    the same 422, message key and body (`remittanceId`, `remittanceDocumentNo`), any payment a
-    remittance line references: by `FIN_Payment_ID` (a payment a remittance created, once it is no
-    longer `REM_SENT`: collected, returned) or through one of its schedule details
-    (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a draft remittance that selected an
-    installment before a manual payment took it). Removing deletes those details, which
-    `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger `REM_FIN_PMT_ISINREMITTANCE_TRG`
-    forbid; both used to surface as the generic `500 Payment removal failed` with raw SQL, after the
-    payment had been reactivated. The check runs first, before any reactivation or delete, so the
-    refusal changes nothing. Reactivar does not delete details and keeps the `REM_SENT` check only.
+  - **Payment Reactivate / Eliminar** (`ReactivatePaymentHandler`) refuse **any payment a remittance line
+    references**, at any status (remitted `REM_SENT`, collected, returned), with `422 ETGO_PaymentInRemittance`
+    (`InvoiceRemittance.paymentRefusal`): the remittance owns it, and Classic refuses the same set with
+    `REM_PaymentInRemittance` (in English, mentioning "Linked Items", and logged twice as ERROR). The text names
+    the remittance and its status (`{0}` document number, `{1}` status name in the request language: "Este
+    cobro o pago está en la remesa 1000056 (Cobrada parcialmente); gestiónalo desde la remesa."). `error`
+    carries `remittanceId`, `remittanceDocumentNo` (as before, so the SPA keeps «Ver remesa») plus
+    `remittanceStatus` (code) and `remittanceStatusLabel` (name). A payment registered by hand has no line and
+    is never refused. In Reactivate the `RPVOID` refusal (`ETGO_PaymentVoidNotReactivable`) still goes first.
+    The SPA keeps offering Reactivar/Eliminar and shows this refusal; it is answered by the handler before
+    Core/Classic runs, so `REM_PaymentInRemittance` is never reached and nothing is logged as ERROR. Same handler on REST, batch and MCP, so no divergence to declare in §4.12.9.
+    **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658) a payment a remittance line
+    references through one of its schedule details (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a
+    draft remittance that selected an installment before a manual payment took it), with the same 422, message
+    key and body as above (one builder, `inRemittanceResponse`: two text arguments, status fields). Removing
+    deletes those details, which `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger
+    `REM_FIN_PMT_ISINREMITTANCE_TRG` forbid; both used to surface as the generic `500 Payment removal failed`
+    with raw SQL, after the payment had been reactivated. The check runs first, before any reactivation or
+    delete, so the refusal changes nothing. Reactivar does not delete details and keeps `paymentRefusal` only.
   - **Payment Eliminar on a payment-out paid by bank transfer** (`ReactivatePaymentHandler.handleRemove`):
     a Compras payment keeps its `PSD2_PIS_PAYMENT` attempts, which reference the payment through the
     `psd2_pis_payment_fin_payment` foreign key (no cascade). Deleting the payment with one attached
@@ -17892,13 +17899,35 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
   still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
   because it only holds remittance lines.
-- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` whenever
-  `reactivationBlocked` is `true` (it stays `true` for either reason); for `remittance`,
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` | `voidedPayments`
+  whenever `reactivationBlocked` is `true` (it stays `true` for any reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
-  are absent. The fiscal reason keeps its fields unchanged.
+  are absent. The fiscal reason keeps its fields unchanged. For `voidedPayments`,
+  `reactivationBlockedPayments` = the document numbers (array of strings, ordered), and the fiscal and
+  remittance fields are absent.
+- **A returned line no longer holds the invoice (ETP-6247 CP-61).** `REMITTANCES_HOLDING_INVOICE_HQL` ignores the
+  lines whose payment is voided (`RPVOID`: a remittance return voids the receipt); lines with no payment (draft
+  remittance, `PE`) stay in, so the CP-43 cases are unchanged (PE holds through the schedule detail; PR/SB hold
+  through the `REM_SENT` payment; CT/CP hold through the collected payment).
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with the advisory
   "This invoice cannot be reactivated: it is in remittance 1000028 (PE). Remove it from the remittance to edit it." (the closing sentence follows the first remittance's status, as above).
 Same guard and same code path on REST and MCP, so no divergence to declare in §4.12.9.
+
+**ETP-6247 CP-61 — third reason, `voidedPayments`: the invoice links to voided or returned receipts/payments.**
+Evaluated after the remittance one. Condition: a `FIN_Payment_Detail` with `isprepayment = false` whose payment is
+`RPVOID` and whose schedule details belong to the invoice (`VOIDED_PAYMENTS_OF_INVOICE_HQL`). It is the Classic
+condition (`APRM_GEN_PAYMENTSCHEDULE_INV`, RE branch: "La factura tiene pagos relacionados") restricted to voided
+payments: a return voids the receipt but keeps the canceled detail linked, so the invoice looks pending again yet
+Classic refuses to reactivate it, and the remittance line still points at it. An invoice with a *live* payment and no
+remittance is NOT covered: it reaches Classic as before. Refused before `ReactivationUnpost`, on sales and purchase
+invoices alike, REST and MCP (same guard). It fails OPEN on a read error (`log.warn`).
+- **422** (`checkReactivation`, same flat shape): `messageKeys=["ETGO_InvoiceReactivateVoidedPayments"]` (also an
+  `AD_MESSAGE`, with the `neo_hints_{es,en}` text for a client that renders by key); `messageParams.payments` = array of
+  document numbers (distinct, ordered); English `message` "The invoice has voided or returned payments (1000150) and
+  cannot be reactivated." (several joined by ", ").
+- **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="voidedPayments"`, `reactivationBlockedPayments=[...]`.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
+  reactivated: it has voided or returned payments (1000150)."
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the
