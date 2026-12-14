@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -39,8 +40,12 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  * purchase invoice with the original file attached, creating the vendor and the products the
  * document needs, all or nothing. A batch is the SPA sending one request per document.
  *
- * <p>The request body is optional and only carries {@code {"updated": "<token>"}}, the token the
- * panel read (a stale one is refused 409 {@code stale_document}). The flow, each step a class of its
+ * <p>The request body is optional and only carries {@code {"updated": "<token>", "timing":
+ * {"shareMs": n}}}: the token the panel read (a stale one is refused 409 {@code stale_document}) and,
+ * ETP-6615, the share of the confirm dialog's time this document gets in a batch (clamped to
+ * {@value InvoiceInboxTiming#MAX_SHARE_MS} ms; a malformed {@code timing} is ignored, never refused).
+ * Right after the commit the processing time of the document is frozen
+ * ({@link InvoiceInboxTiming#freezeAtConfirm}) and sent with the event. The flow, each step a class of its
  * own: {@link InvoiceInboxConfirmClaim} (guards, row lock, idempotency),
  * {@link InvoiceInboxConfirmChecks} (validation, duplicates, address, rate, on the stored document),
  * {@link InvoiceInboxConfirmWork} (the unit of work, one commit: the completion), and on a failure
@@ -56,7 +61,8 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  * createdProducts, alreadyConfirmed}}; refusals 403 {@code access_denied} / {@code org_not_allowed} /
  * {@code QUOTA_EXCEEDED}, 404 {@code not_found}, 409 {@code not_confirmable} / {@code stale_document},
  * 422 {@code not_valid} / {@code duplicate_invoice} / {@code missing_exchange_rate} /
- * {@code price_list_tax_included} / {@code vendor_address_missing} / {@code confirm_failed}.</p>
+ * {@code price_list_tax_included} / {@code vendor_address_missing} /
+ * {@code vendor_address_incomplete} / {@code confirm_failed}.</p>
  */
 final class InvoiceInboxConfirm {
 
@@ -66,12 +72,16 @@ final class InvoiceInboxConfirm {
   static final String CODE_PRICE_LIST_TAX_INCLUDED = "price_list_tax_included";
   static final String CODE_MISSING_EXCHANGE_RATE = "missing_exchange_rate";
   static final String CODE_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
+  /** 422: a NEW vendor's address lacks fields the confirm requires; {@code error.fields} names them. */
+  static final String CODE_VENDOR_ADDRESS_INCOMPLETE = "vendor_address_incomplete";
   static final String CODE_CONFIRM_FAILED = "confirm_failed";
   /** The {@code ERROR_CODE} a row carries after a failed confirmation. */
   static final String CONFIRM_FAILED = "CONFIRM_FAILED";
 
   private static final Logger log = LogManager.getLogger(InvoiceInboxConfirm.class);
   private static final String KEY_UPDATED = "updated";
+  private static final String KEY_TIMING = "timing";
+  private static final String KEY_SHARE_MS = "shareMs";
 
   private InvoiceInboxConfirm() {
   }
@@ -84,25 +94,28 @@ final class InvoiceInboxConfirm {
    * @return the answer described on the class
    */
   static NeoResponse confirm(String recordId, JSONObject body) {
-    String token;
+    long startedNanos = System.nanoTime();
+    Request request;
     try {
-      token = parse(body);
+      request = parse(body);
     } catch (IllegalArgumentException refusal) {
       return InvoiceInboxEditGate.refuse(400, InvoiceInboxEditGate.CODE_INVALID_REQUEST,
           InvoiceInboxMessages.INVALID_REQUEST, null, "max", "0");
     }
-    InvoiceInboxConfirmClaim.Opened opened = InvoiceInboxConfirmClaim.open(recordId, token);
+    InvoiceInboxConfirmClaim.Opened opened = InvoiceInboxConfirmClaim.open(recordId, request.token);
     if (opened.response() != null) {
       return opened.response();
     }
     try {
-      return opened.alreadyConfirmed() ? answerAlready(opened.row()) : confirmRow(opened.row());
+      return opened.alreadyConfirmed() ? answerAlready(opened.row())
+          : confirmRow(opened.row(), request.shareMs, startedNanos);
     } catch (JSONException e) {
       throw new IllegalStateException("Could not build the confirm answer", e);
     }
   }
 
-  private static NeoResponse confirmRow(IncomingDocument row) throws JSONException {
+  private static NeoResponse confirmRow(IncomingDocument row, long shareMs, long startedNanos)
+      throws JSONException {
     JSONObject document = document(row);
     Optional<OcrLookups> lookups = InvoiceInboxReview.lookupsFor(row.getTargetType());
     NeoResponse refusal = InvoiceInboxConfirmChecks.preflight(row, document, lookups);
@@ -129,7 +142,9 @@ final class InvoiceInboxConfirm {
           NeoErrorResponses.fromException(e, "POST", "Inbox confirm " + rowId, null)));
     }
     // The invoice is completed and committed: from here nothing may answer a failure.
-    InvoiceInboxTelemetry.documentConfirmed(done.adjusted, clientId);
+    InvoiceInboxTiming.Times times = InvoiceInboxTiming.freezeAtConfirm(rowId,
+        shareSeconds(shareMs, startedNanos));
+    InvoiceInboxTelemetry.documentConfirmed(done.adjusted, clientId, times);
     return answerDone(rowId, done);
   }
 
@@ -215,14 +230,29 @@ final class InvoiceInboxConfirm {
         .put("totalMismatch", totalMismatch);
   }
 
-  /** The token of a body that carries nothing else; empty when it has none or there is no body. */
-  private static String parse(JSONObject body) {
+  /** What a request carries: the stale-check token and the dialog share of the batch, in ms. */
+  private static final class Request {
+    private final String token;
+    private final long shareMs;
+
+    private Request(String token, long shareMs) {
+      this.token = token;
+      this.shareMs = shareMs;
+    }
+  }
+
+  /**
+   * The token (empty when it has none or there is no body) and the dialog share of a body that
+   * carries nothing else than {@code updated} and {@code timing}.
+   */
+  private static Request parse(JSONObject body) {
     if (body == null) {
-      return "";
+      return new Request("", 0L);
     }
     Iterator<?> keys = body.keys();
     while (keys.hasNext()) {
-      if (!KEY_UPDATED.equals(keys.next())) {
+      Object key = keys.next();
+      if (!KEY_UPDATED.equals(key) && !KEY_TIMING.equals(key)) {
         throw new IllegalArgumentException("unknown key");
       }
     }
@@ -230,7 +260,36 @@ final class InvoiceInboxConfirm {
     if (updated != null && !JSONObject.NULL.equals(updated) && !(updated instanceof String)) {
       throw new IllegalArgumentException("updated must be a string");
     }
-    return updated instanceof String ? ((String) updated).trim() : "";
+    return new Request(updated instanceof String ? ((String) updated).trim() : "",
+        shareMsOf(body.opt(KEY_TIMING)));
+  }
+
+  /**
+   * The dialog share of a {@code timing} value, clamped; 0 for anything malformed (not an object,
+   * {@code shareMs} missing, not a number, not finite or negative): the time is a measure, never a
+   * reason to refuse a confirmation.
+   */
+  private static long shareMsOf(Object timing) {
+    if (!(timing instanceof JSONObject)) {
+      return 0L;
+    }
+    Object share = ((JSONObject) timing).opt(KEY_SHARE_MS);
+    if (!(share instanceof Number)) {
+      return 0L;
+    }
+    double value = ((Number) share).doubleValue();
+    if (!Double.isFinite(value) || value < 0) {
+      return 0L;
+    }
+    return (long) Math.min(value, InvoiceInboxTiming.MAX_SHARE_MS);
+  }
+
+  /** The dialog share plus the server's own measure of this confirm (entry to after the commit). */
+  private static BigDecimal shareSeconds(long shareMs, long startedNanos) {
+    double serverSeconds = Math.min((System.nanoTime() - startedNanos) / 1_000_000_000d,
+        InvoiceInboxTiming.MAX_SERVER_CONFIRM_SECONDS);
+    return InvoiceInboxTiming.secondsOfMillis(shareMs)
+        .add(InvoiceInboxTiming.measuredSeconds(Math.max(serverSeconds, 0d)));
   }
 
   /** The stored document, the empty skeleton when it cannot be read: judged as an empty one. */

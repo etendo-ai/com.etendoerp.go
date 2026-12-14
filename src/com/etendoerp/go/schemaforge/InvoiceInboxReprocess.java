@@ -271,6 +271,7 @@ final class InvoiceInboxReprocess {
     return session().createNativeQuery("UPDATE etgo_incoming_document SET status = 'PROCESSING',"
         + " error_code = NULL, error_detail = :marker, processing_lease = NULL,"
         + " processing_attempts = 0, reviewed = 'N', updated = now(), updatedby = :" + P_USER
+        + ", " + InvoiceInboxTiming.START_EXTRACTION
         + " WHERE etgo_incoming_document_id = :" + P_ID + " AND status IN (:" + P_STATES + ")"
         + " AND ad_client_id IN (:" + P_CLIENTS + ")")
         .setParameter("marker", MARKER)

@@ -32,7 +32,8 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
 /** Retrieves and decodes the product catalog candidates used by invoice OCR. */
 final class PurchaseInvoiceOcrProductSearch {
   private static final Logger log = LogManager.getLogger(PurchaseInvoiceOcrLookups.class);
-  private static final int PRODUCT_CANDIDATES = 3;
+  /** The candidates the search is usually asked for. */
+  static final int DEFAULT_CANDIDATES = 3;
   private static final String PRODUCT_MIN_SIMILARITY = "50";
   private static final String KEY_ID = "id";
   private static final String KEY_NAME = "name";
@@ -41,10 +42,24 @@ final class PurchaseInvoiceOcrProductSearch {
   }
 
   static List<Candidate> search(String description) {
+    return search(description, DEFAULT_CANDIDATES);
+  }
+
+  /**
+   * The candidates of one description, from {@link #PRODUCT_MIN_SIMILARITY} up. The search ranks and
+   * truncates by its own score, which counts a name that contains the text as 100, so a caller that
+   * re-ranks by whole-string similarity (the invoice inbox, ETP-6361) asks for more than the usual
+   * three.
+   *
+   * @param description the line description
+   * @param limit       the most candidates to ask for
+   * @return the candidates in the order the search gave
+   */
+  static List<Candidate> search(String description, int limit) {
     List<Candidate> candidates = new ArrayList<>();
     try {
-      JSONObject found = NeoSimSearchEndpoint.searchTerm("Product", description,
-          PRODUCT_CANDIDATES, PRODUCT_MIN_SIMILARITY);
+      JSONObject found = NeoSimSearchEndpoint.searchTerm("Product", description, limit,
+          PRODUCT_MIN_SIMILARITY);
       JSONArray rows = OcrLookupRows.rowsOf(found);
       for (int i = 0; rows != null && i < rows.length(); i++) {
         JSONObject row = rows.getJSONObject(i);

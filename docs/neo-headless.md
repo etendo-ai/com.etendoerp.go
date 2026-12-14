@@ -328,6 +328,26 @@ strict order:
 3. **Run the callout cascade** (`NeoDefaultsCascadeHelper.executeCalloutCascadeForCreate`),
    passing the *step-1 snapshot* as `protectedFields` — never a snapshot taken after step 2.
 
+**A child tab's cascade needs its parent record (ETP-6277).** The defaults cascade and the
+create cascade (and the trigger-field re-fire used by the MCP write path) are skipped when the tab
+is a child tab (`tabLevel > 0`) and the form state names no parent record — neither the parent key
+(`parentId`, or the parent property in the create body) nor the record's own `id`
+(`CalloutRequestBuilder.lacksParentRecord`, structural: tab level, parent tab, parent key
+column; it resolves the key with the same steps as the callout request, so the two cannot
+disagree). Classic never fires a line callout without its header, and core callouts such as
+`SL_Order_Amt` read the header unguarded: with an empty `inpcOrderId` they threw
+`Index 0 out of bounds for length 0`, five times per `GET .../lines/defaults` without `parentId`.
+The skipped callouts produced nothing in the response anyway (the cascade swallows their error),
+so the response does not change; the skip is logged at DEBUG only (an agent may call a parentless
+`/defaults` often). The interactive `POST .../callout` endpoint is not guarded: a direct call is an
+explicit request for that callout and still answers `500 Callout execution failed: <message>`.
+Every callout failure is logged as `Error executing callout: <message> (callout=<class>
+field=<field> spec=<spec> entity=<entity> tab=<AD_Tab id>)` — the message prefix is the Datadog
+fingerprint and must stay first; unresolved parts print `?`. The production log forwarder indexes
+only the first line of an event, so the stack trace is not searchable in Datadog (follow-up:
+Forward multi-line Java stack traces to Datadog). The callout that threw is still core's:
+follow-up: Guard SL_Order_Amt against an order that is not found.
+
 Only fields present in the step-1 snapshot are protected from callout overwrite; a field the
 backend itself filled in during step 2 with a generic, context-agnostic default is **not**
 protected and can be corrected by a callout that resolves a more specific value from a field the
@@ -1626,7 +1646,13 @@ classification.)
   The GO app never offers Reactivate on a draft (row action and form gated on `CO`); the only UI
   path that can send it is the bulk "Procesar" over a mixed draft+completed selection with
   "Reactivar" chosen, where a draft row already failed and now fails with this sentence instead.
-- All three live in `NeoProcessService.executeDbProcedure`, which MCP (`etendo_action`, and each
+- **A feature may refuse the DocAction before it runs (ETP-6693).** After the checks above and
+  before anything is written on the record, the CDI-discovered `NeoRecordProcessGuard`s are asked
+  with the DocAction value that will actually run; a refusal answers the same `422 business_rule`
+  envelope, plus `error.field` when the guard names one. Only the DocAction procedure itself is
+  guarded. The extension point, its call sites and its limits are in §5.3.8; its first user is the
+  custom-fields completion guard (`ETGO_CustomFieldMandatoryMissing`).
+- All of these live in `NeoProcessService.executeDbProcedure`, which MCP (`etendo_action`, and each
   document of `etendo_action_batch`, where it is that document's `ok:false` result while the
   others carry on) also reaches, so every channel behaves the same; MCP reads `status >= 400` and
   the flat body, so the 422 needs no change there. No divergence to declare in §4.12.9.
@@ -1857,6 +1883,10 @@ Button actions are fields whose AD_Column has `AD_Reference_ID = '28'` (Button t
 The `recordId` from the URL path is injected into the process parameters automatically. Request body contains additional process parameters as JSON.
 
 Process access is checked before execution. If the current role lacks access to the process, the request returns `403 Forbidden`.
+
+Right before the process runs (classic or OBUIAPP), the CDI-discovered `NeoRecordProcessGuard`s are asked through
+`NeoRecordProcessGuards.beforeButton` with the button's database column name; a refusal answers `422 business_rule`
+and the process does not run (ETP-6693, §5.3.8).
 
 #### 4.3.7 Asynchronous batch jobs — `async:true`, status polling, cancel (ETP-5677)
 
@@ -2505,6 +2535,23 @@ Multi-node safe: the claim is
 WHERE status = 'PROCESSING' AND (processing_lease IS NULL OR processing_lease < now())
 AND processing_attempts < 3` (database clock; 1 row updated = this node owns the pass).
 
+**The extraction clock (ETP-6615).** The row measures how long it was in `PROCESSING`, with the
+database clock (wall time: it includes queue time and worker or OCR outages, and a row whose values
+exceed 0-86400 s keeps them but its confirmed event is sent without the three properties, see
+`docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current pass, `NULL` outside `PROCESSING`) and
+`EXTRACTION_SECONDS` (sum of all passes, reprocesses included). `InvoiceInboxIntake.ingest` starts it
+(`extraction_started = now()` just before the commit; the new row also gets `extraction_seconds = 0`,
+`review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it, keeping the sum. It stops, in the
+very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at every exit of
+`PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease` (the release branch is NOT an
+exit: the row stays `PROCESSING`), `failExhausted`, and the final writes `persist` /
+`persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the commit). A
+row created before the columns keeps `NULL` for ever ("not measured", see Confirm). All four columns
+are written with native SQL that never sets `UPDATED`, so none of it can make the open panel's token
+stale; consequently **any DAL writer of an inbox row must take `FOR UPDATE` BEFORE loading it**
+(Apply, MarkReviewed, ConfirmWork, the Processor already do), or its flush would overwrite seconds a
+concurrent time write just added.
+
 **One document, one isolated unit.** Context: the row's user, client and organization with the
 user's default role (else any active role of the user in the client), admin mode; access is not
 re-validated on resume. The OCR runs outside any transaction; the extraction is stored write-once
@@ -2552,21 +2599,37 @@ is a warning, not an error.
 
 **Matching** (`InboxMatcher`, in `ocr/`, names no document type; the type's lookups are
 `PurchaseInvoiceOcrLookups`):
-- Vendor: by tax id first (`vendorsByTaxId`, with or without VAT prefix; one hit `linked`, several
-  `ambiguous`), then by name: `linked` only for a unique exact normalized name with no conflicting
-  tax id; a contains hit stays `ambiguous`; nothing is `new` (name read) or `none`. A name search (exact or
-  partial) classifies each candidate in three tiers (ETP-6051). **Certain**: the unique exact name, or the
-  tax id match, with no tax id conflict: `linked`. **Probable**: partial or repeated name matches where no tax
-  id conflicts (one side may lack it): `ambiguous`, ordered best first (exact name, then closest name length).
-  **Weak**: both tax ids present and different: listed after the others and never probable. Every candidate
-  carries an explicit boolean `probable` (`header.vendor.candidates[i].probable`): `true` only on the first one
-  and only when the best non-conflicting candidate is strictly better than the next (a tie leaves all of them
-  `false`); an `ambiguous` result from a tax id search, or from an exact name that contradicts the stored tax
-  id, has every candidate `false`. When every name hit is weak the result is `new` with no candidates. The key
-  is absent only on documents stored before it existed. The name search reads up to 100 rows and keeps 10
-  candidates.
-- Products per line: `OcrProductMatch.classify` as is (`AUTO_MATCHED` -> `linked`, `SUGGESTED` ->
-  `ambiguous`, `NONE` -> `new`).
+- Vendor (ETP-6361): by tax id first (`vendorsByTaxId`, with or without VAT prefix; one hit `linked` /
+  `matchedBy: taxId`, several `ambiguous` with every candidate `probable: false`), then by name. A unique
+  exact normalized name with no conflicting tax id is `linked` / `matchedBy: name`; a unique exact name whose
+  tax id is present on both sides and different stays `ambiguous` with that ONE candidate (nothing
+  preselected, confirm blocked until the reviewer chooses or creates the vendor). Everything else is
+  scored by WHOLE-NAME similarity (0-100, two decimals; contained text is never 100) between the printed
+  name and each active vendor of the tenant, both in the same normal form (`VendorNameNormalizer`, Java
+  and SQL twin: lower case, no accents, no punctuation, legal suffixes `SL SLU SA SAU LDA LTD INC GMBH SRL
+  SPA BV LLC` removed as whole words, never the first word). The score is the database's pg_trgm
+  `similarity()` (`OcrLookups.similarVendors`: floor 50, best first, ties by name then id, up to 3 kept). Without the
+  `pg_trgm` extension (checked once and cached) the search answers empty and `similarity()` is never issued,
+  so the processor's transaction is not aborted: the vendor then falls to `new` / `none`.
+  A partner whose tax id is present on both sides and different is excluded (a conflict never links). With
+  the best similarity `s`: `s < 70` keeps the existing flow (`new` when the document names the vendor,
+  else `none`; no candidates); `s >= 70` is `linked` / `matchedBy: similarity`, `id` the best, `similarity`
+  = `s` (number), `candidates` (up to 3) each with a numeric `similarity` and `probable: true` only on the
+  first. The backend does not encode any collapse: the SPA decides how to show the band (the candidate list
+  is shown EXPANDED for `70 <= similarity <= 80`, 80 included, and COLLAPSED above 80). A manual choice (`selectVendor` / `newVendor`) drops `similarity`; a reprocess re-matches
+  every vendor the matcher chose (also by similarity) and keeps the user's.
+- Products per line (ETP-6361, inbox only; the OCR review / MCP flows keep `OcrProductMatch`): the search
+  is asked for 10 candidates per line and re-ranked here by `text_similarity_percent` (the whole string,
+  not `similarity_percent`, which scores a contained text as 100): similarity descending, then name, then
+  id; below 50 dropped; 3 kept. A unique exact normalized name is `linked` / `matchedBy: exact`. The best
+  `>= 70` is `linked` / `matchedBy: suggested` (best preselected, `similarity` on the line and on every
+  candidate, numeric). The best in `[50, 70)` is `ambiguous` (candidates listed, `id` null, nothing
+  preselected, the line `similarity` is the best). No candidate `>= 50` is `new`. There is no link by
+  similarity alone any more (`matchedBy: similarity` is never produced for a product). With supplier
+  memory: a single history product is still `linked` / `matchedBy: history`, conflicting history with no
+  catalog candidate stays `ambiguous` with the history alternatives. An `ambiguous` product is
+  `line[i].product` in `validation.missing`, so the document is `ERROR` / `MISSING_FIELDS` and confirm is
+  refused until the reviewer chooses one (`selectProduct`) or declares it new.
 - Tax per line: `resolved` (vendor with address), `pending_vendor` (new vendor or no address; valid
   only when the line prints a rate), `no_tax_at_rate`, `unknown`.
 - Duplicate: linked vendor + document number against non-voided purchase invoices
@@ -2598,10 +2661,12 @@ document is untrusted data):
 ```json
 { "version": 1,
   "header": {
-    "vendor": { "state": "linked|ambiguous|new|none", "matchedBy": "taxId|name", "id": null,
-      "name": "...", "candidates": [{ "id": "", "name": "", "taxId": "", "probable": false }],
+    "vendor": { "state": "linked|ambiguous|new|none", "matchedBy": "taxId|name|similarity|manual", "id": null,
+      "name": "...", "similarity": 78.5,
+      "candidates": [{ "id": "", "name": "", "taxId": "", "similarity": 78.5, "probable": false }],
       "extracted": { "name": "", "taxId": "", "address": "", "postalCode": "", "city": "",
-        "country": "", "email": "", "phone": "" },
+        "country": "", "email": "", "phone": "", "countryName": "", "buildingNumber": "",
+        "buildingName": "", "region": "c_region id", "regionName": "" },
       "addressState": "PRESENT|MISSING|UNKNOWN", "locationId": null },
     "documentNo": "", "invoiceDate": "yyyy-MM-dd|null", "invoiceDateRaw": "",
     "totalAmount": 0.0, "totalSource": "printed|lines",
@@ -2613,8 +2678,9 @@ document is untrusted data):
       "taxId": "", "orgTaxId": "" } },
   "lines": [{ "index": 0, "description": "", "quantity": 1, "unitPrice": 10.0, "taxRate": 21,
     "taxLabel": "",
-    "product": { "state": "linked|ambiguous|new", "id": null, "matchedBy": "exact|similarity|suggested|manual",
-      "candidates": [{ "id": "", "name": "", "similarity": "92" }] },
+    "product": { "state": "linked|ambiguous|new", "id": null, "matchedBy": "exact|suggested|history|manual",
+      "similarity": 78.5,
+      "candidates": [{ "id": "", "name": "", "similarity": 78.5 }] },
     "tax": { "state": "resolved|pending_vendor|no_tax_at_rate|unknown", "id": null, "name": "",
       "rate": 21, "candidates": [] } }],
   "validation": { "valid": false, "missing": ["vendor", "invoiceDate", "amount", "lines",
@@ -2759,7 +2825,7 @@ key, non-object, missing `index`/`id`: 400 `invalid_request`; no `updated`: 400 
 | `addLine` | none | `{index: max+1, manual: true, description:"", quantity:1, unitPrice:0, product:none}` (`manual` = ETP-6051 marker of a line the user added: written only here, never accepted from a request, absent on OCR and legacy lines); `taxRate` = the previous (last) line's, else the vendor address' default tax and its rate; `pending_vendor` without address; over 100 lines: 422 `too_many_lines` |
 | `removeLine` | `index` | 422 `line_not_found` when absent |
 | `selectVendor` | `id` | must resolve through `OcrLookups.vendorById` (else 422 `unknown_vendor`); `vendor = linked, matchedBy manual`, address state/location read again, taxes rebuilt |
-| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`) | patch of `vendor.extracted`; `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
+| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `buildingNumber`, `buildingName`, `region`) | patch of `vendor.extracted`. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`address`** (max 60), **`city`** (max 60) and **`postalCode`** (max 10), the `C_Location` columns, are bounded with and without the flag: longer is the same 422 `invalid_value` `{field}` at apply, not a failure at confirm. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to (ISO code, name/label as before, or the explicit marker `id:<c_country_id>` with the exact id of an ACTIVE country, e.g. `id:105`, which the SPA stores for a country whose label maps to no ISO code; a bare id such as `106` is NOT a country, and there is no prefix or fuzzy matching, so an unknown id or other text resolves to none), in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
 | `selectProduct` | `index`, `id` | `OcrLookups.productById` (else 422 `unknown_product`); `product = linked, matchedBy manual`. **ETP-6051, manual lines only** (`line.manual === true`, see *Manual line pricing*): it ALWAYS takes the price list price, overwriting the current `unitPrice` (typed, or the previous product's), as the purchase-invoice window does; with no usable list price the current `unitPrice` is left as is. An OCR/legacy line is never touched |
 | `newProduct` | `index`, `name?`, `categoryId?`, `uomId?` | `product = new` with `new = {name, categoryId, uomId, categorySource, uomSource}`: ONLY ids (and their sources) are stored, validated by `OcrLookups.productCategoryById` / `uomById` (422 `unknown_category` / `unknown_uom`); `null` clears (and drops the source). A field the operation does not mention keeps its stored value and source; naming the id already stored keeps its source (`ocr`/`default`) and changes nothing; naming another id stores it with `categorySource`/`uomSource = manual`. From a line that was not `new` (ambiguous, none, linked) the base is what the worker would have pre-filled for it (printed unit, defaults: see *New product pre-fill*), so an unmodified "create" takes that data. `review` and `apply` answers add `new.category` and `new.uom` (names) at read time from those ids, in the request language (`NeoTrl`, active and tenant-visible rows; no name when the id no longer resolves); the sources travel as stored. A name stored by an earlier version is ignored and replaced |
 | `setCurrency` | `currencyId` | the user picks the document currency (ETP-6051). The id must be an active currency of the system or of the row's tenant, else 422 `invalid_currency`; a DIFFERENT id must also be the organization currency or one the invoice's own selector offers (`CurrencyOptionsHandler.selectableCurrencies`: a conversion range to or from the organization currency), else the same 422. The id already stored skips that check (it may be a vendor default with no conversion; the live verdict decides whether `exchangeRate` stays a blocker). Stores `header.currencyId` and `currencySource = manual` (so a later vendor change keeps it), drops `currencyUnavailable` and the `currency_symbol_ambiguous` notice. A different id marks `ADJUSTED` (`InvoiceInboxAdjustedPolicy.currencyChanged`); the same id as stored changes nothing and does not mark, but still persists when it was not yet the user's choice (source not `manual`, or `currencyUnavailable` set), which clears the blocker without an adjustment. No custom rate is accepted and line prices are never re-priced |
@@ -2866,8 +2932,9 @@ one minimal unit per distinct tax). Cases carry optional `scale` per case and `t
 per line, and `docTaxAmount` on the expected tax rows of a line-based tax.
 
 **Product matching in the inbox.** Entities without OCR memory keep the ETP-6051 catalog
-policy. A single same-name or highest similarity match is linked, and a doubtful candidate is
-linked as `matchedBy: "suggested"` with alternatives retained for review.
+policy through `OcrProductMatch` (OCR review, MCP). The invoice inbox no longer uses it (ETP-6361):
+see *Matching* above (exact name, `suggested` from 70 %, `ambiguous` from 50 % to under 70 %, `new`
+below).
 
 **Optional OCR product memory (ETP-6364).** The line entity may reference a writable internal
 text column through `ETGO_SF_ENTITY.OCR_MEMORY_COLUMN_ID`. The configuration comes from
@@ -2881,9 +2948,9 @@ The inbox first looks for that text in active lines of completed or closed purch
 the linked supplier in the current client and readable organizations. The same text resolves
 automatically with `matchedBy: "history"` when it identifies one active product. Conflicting history
 allows the catalog policy to resolve a confident match, and otherwise the reviewer must choose.
-The opt-in catalog policy uses exact/normalized matches, whole-string similarity or a unique safe
-typo match. A partial name or an unresolved candidate appears as `ambiguous`. Standalone purchase
-invoice OCR keeps its existing catalog policy.
+When the history does not resolve a line, the inbox ranks the catalog by whole-string similarity as
+described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). Standalone
+purchase invoice OCR keeps its existing catalog policy.
 
 **`ADJUSTED`** is sticky (only ever set) and decided in ONE place, `InvoiceInboxAdjustedPolicy`. An
 operation marks when it changes what is stored (compared at the stored scale, `10` equals `10.0000`,
@@ -3095,7 +3162,8 @@ dropped on the next write.
   still translates the refusals by `error.code` / failure code.
 
 **Confirm (ETP-6051): `confirm`.** `POST /sws/neo/invoice-inbox/header/{id}/action/confirm`, optional body
-`{"updated": "<token>"}` (no other key), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
+`{"updated": "<token>", "timing": {"shareMs": n}}` (no other key; `timing` is ETP-6615, see the KPI
+bullet), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
 split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`, `...Attachment`,
 `...Failure`). ONE document per request: a batch is the SPA sending one request per document, so a
 failure never touches its neighbours. Hidden from MCP like the other actions of the inbox (§4.12.9).
@@ -3112,7 +3180,8 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   NOT confirmable (409 `not_confirmable`), although it stays editable and discardable;
   the optional `updated` token (409 `stale_document`).
 - **Judged on the stored `CURRENT_DATA`** (never on what the browser showed): 422 `not_valid` + `error.missing`
-  (the row moves as the status policy says, like `mark-reviewed`); 422 `vendor_address_missing`; 422
+  (the row moves as the status policy says, like `mark-reviewed`); 422 `vendor_address_missing` (linked vendor, or flag OFF); 422
+  `vendor_address_incomplete` (new vendor, flag ON, `error.fields`, ETP-6361); 422
   `missing_exchange_rate`; 422 `price_list_tax_included` (message key `ETGO_InvoiceInboxPriceListTaxIncluded`:
   the price list that will price the invoice, the linked vendor's purchase list else the default purchase list,
   has `IsTaxIncluded = Y`; refused before anything is written and WITHOUT moving the row, since the fix is in the
@@ -3126,7 +3195,24 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   verdict gains `vendorAddress` and `exchangeRate` (status `ERROR` / `MISSING_FIELDS`, in the review answer
   and the list), so the panel tells it before the click. A new vendor needs an address the document prints
   (address, postal code, city or country); it is never invented, and a printed country that matches no
-  country is refused rather than guessed. A foreign-currency document needs a `C_Conversion_Rate` valid on the
+  country is refused rather than guessed. **With the `structured-address-for-sepa` flag ON** (ETP-6361) the
+  same rule the confirm enforces applies: street (`address`), `city` and country are required together
+  (a blank country is Spain; the building number is not required, a blank one becomes `s/n`). With the flag
+  OFF nothing changes at API level: the flat rule above (postal code + city alone is enough), the bare
+  `vendorAddress` code with no detail, and `vendor_address_missing` at confirm. With the flag ON, a gap of a
+  NEW vendor adds, next to `missing`, `validation.missingDetail.vendorAddress = {"structured": true,
+  "require": "all", "fields": [...]}` naming what is missing with the keys of `vendor.extracted` (`address`,
+  `city`, `countryName`; a printed country that matches none is `countryName`; a valid `id:<c_country_id>` marker counts as resolved). `missingDetail` is absent when
+  no code has a detail (flag OFF, or a linked vendor with a missing address), so a reader of `missing` alone is
+  unaffected. The same `missingDetail` travels in the `not_valid` refusal. `mark-reviewed` is gated by the
+  same address rule server-side (it answers `not_valid` with `vendorAddress` in `missing`). A confirm refused
+  for the structured gap is 422 `vendor_address_incomplete` with `error.fields` and `error.require` (`all`;
+  message key `ETGO_InvoiceInboxVendorAddressIncomplete`, no internal field names in the text); if the failure
+  still happens while creating the address (flag ON), the row records `detailCode`
+  `vendor_address_incomplete` with `detailParams {fields, require}` instead of the raw handler text.
+  Note: the stored `validation` of a row is frozen at processing time and computed with the uploader's
+  account, so with the flag ON a new vendor whose OCR printed only postal code + city is listed as
+  `ERROR` / `MISSING_FIELDS`; the review GET recomputes the verdict live in the reader's request. A foreign-currency document needs a `C_Conversion_Rate` valid on the
   invoice date.
 - **One transaction.** Everything is written flush-only BEFORE the completion and the completion is the SINGLE
   commit (the precedent of `CreateDraftInvoiceHandler.handleCreate`): the vendor and its address (new), the
@@ -3222,9 +3308,45 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   never compared**: a document whose printed total differs from its lines is created with the lines' total,
   like any purchase invoice (product decision 4: the mismatch warns and does not block).
 - **KPI.** The confirm NEVER writes `ADJUSTED`. After the commit, only on the first transition, it emits
-  `backend_invoice_inbox_document_confirmed` {`adjusted`, `account_id`} (`InvoiceInboxTelemetry`, same bounded
+  `backend_invoice_inbox_document_confirmed` {`adjusted`, `account_id`, and (ETP-6615) `extraction_seconds`,
+  `review_seconds`, `processing_seconds`} (`InvoiceInboxTelemetry`, same bounded
   background sender as the other backend KPIs; `adjusted` added to the telemetry allow-list). The row is the
   source of truth (`status = CONFIRMED`, `adjusted`); the event can be re-derived.
+- **Processing time (ETP-6615).** Four nullable columns of `ETGO_INCOMING_DOCUMENT` (AD columns, no `AD_FIELD`):
+  `EXTRACTION_SECONDS`, `REVIEW_SECONDS`, `PROCESSING_SECONDS` (`DECIMAL(14,3)`, DAL `extractionSeconds` /
+  `reviewSeconds` / `processingSeconds`) and `EXTRACTION_STARTED` (`TIMESTAMP`, internal clock, `NULL` outside
+  `PROCESSING`). `processing_seconds = extraction_seconds + review_seconds`, written ONCE, right
+  after the confirm unit commits, by `InvoiceInboxTiming.freezeAtConfirm` (own short transaction, native
+  `UPDATE ... WHERE status = 'CONFIRMED' AND processing_seconds IS NULL RETURNING ...`; it never throws: a failure
+  is logged and the document stays confirmed without times). Before the sum, `review_seconds` receives the
+  confirm's share: `timing.shareMs` of the body (the SPA's batch dialog time divided by the number of documents,
+  clamped to 600000 ms; a malformed `timing` is IGNORED, never refused) plus the server's own duration of this
+  confirm (entry of `InvoiceInboxConfirm.confirm` to after the commit, capped at 600 s). The network round trip of
+  the confirm request is not counted (accepted, documented debt). An `alreadyConfirmed` answer and a failed
+  confirm never reach the freeze, so a retry freezes once and emits once. **Deploy order:** an older backend
+  answers 400 to a body carrying `timing`, so this backend must be live before the SPA that sends it. The event
+  carries the three times only when all three are known and each is within 0-86400 s (Doubles rounded to one
+  decimal); otherwise none. `NULL` means "not measured": a document created before the columns existed has
+  `NULL`s for ever (SQL `NULL` arithmetic) and its event has no times; nothing defaults to 0. They are
+  allow-listed and bounded 0-86400 in `NeoTelemetryService` (see `docs/backend-observability.md`); `durationMs`
+  is a different property (milliseconds) and is not reused.
+- **Review time (ETP-6615): `POST /sws/neo/invoice-inbox/review-time`** (`InvoiceInboxReviewTime`, built-in endpoint
+  routed by one delegating branch in `NeoBuiltInEndpointHandler`, like the upload and the reprocess; flag first
+  `403 feature_disabled`, then window access `403 access_denied`). Body `{"entries":[{"id":"<32hex>","ms":41230,
+  "source":"panel"|"upload"}]}`: 1 to 50 entries, body at most 16 KB, `ms` a finite whole number at least 0
+  (`400 invalid_request` otherwise, nothing applied). `200 {applied, ignored, results:[{id, outcome:
+  applied|ignored, reason}]}`, one result per distinct id in request order; `reason` is `not_found` (also another
+  client's id), `org_not_allowed`, `confirmed`, `discarded` or `not_measured` (a row created before the columns).
+  The seconds are added to `REVIEW_SECONDS` by one native statement per document (`InvoiceInboxTiming.addReview`):
+  `SET review_seconds = LEAST(review_seconds + :s, 14400) WHERE status IN ('PROCESSING','PENDING_REVIEW','READY',
+  'ERROR') AND review_seconds IS NOT NULL AND ad_client_id IN (readable clients)`. `PROCESSING` is accepted on
+  purpose (the upload share arrives while the documents are still being read); `IS NOT NULL` is mandatory because
+  Postgres `LEAST`/`GREATEST` ignore `NULL`. Caps clamp, never reject: a `panel` report adds at most 300000 ms, the
+  `upload` share of a document at most 600000 ms (ids repeated in the body are summed per source BEFORE the cap),
+  and the lifetime `review_seconds` is capped at 14400 s (4 h). One transaction per request. A built-in endpoint
+  and not an action of the spec because it carries many documents per call and an action run emits
+  `neo.write.completed`: a ping every 30 seconds would pollute the usage telemetry. REST only (not an MCP tool).
+  The write never sets `UPDATED`, so a ping never makes the panel's token stale (no `409 stale_document`).
 - **New summary columns** of `ETGO_INCOMING_DOCUMENT`, synced by `InvoiceInboxSummary` on every save and
   exposed as read-only fields of the `invoice-inbox` spec: `ERROR_DETAIL` (`errorDetail`, varchar 2000),
   `C_CURRENCY_ID` (`currency`, the document currency), `NEW_PRODUCTS` (`newProducts`, lines whose product
@@ -3304,7 +3426,9 @@ implements is `docs/plans/ETP-6361-api-contract.md`; the behaviour, in short:
   `200 {queued, skipped, results:[{id, outcome: queued|skipped, status, reason}]}` in request order; `reason` is
   `processing`, `confirmed`, `discarded`, `not_found` (also another client's id) or `org_not_allowed`.
   `PENDING_REVIEW`, `READY` and `ERROR` rows are requeued in ONE conditional statement (`PROCESSING`, lease and
-  attempts cleared, `error_code` cleared, `reviewed` cleared) and committed before the worker is told. The
+  attempts cleared, `error_code` cleared, `reviewed` cleared, and (ETP-6615) the extraction clock restarted with
+  `extraction_started = now()`, the accumulated `extraction_seconds` and `review_seconds` untouched) and committed
+  before the worker is told. The
   `ERROR_DETAIL` of the requeued row holds the marker `{"v":1,"code":"reprocess",...}` (no schema change): that is
   what makes the claimed pass a reprocess. The worker (`InvoiceInboxProcessor.reprocess`) makes ONE new OCR call,
   builds the new document, and lays the user's edits over it (`InvoiceInboxReprocessMerge`): an edit is whatever the
@@ -4215,7 +4339,16 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     `ReconciliationWriteoffSupport`) still read the outstanding.
   - **Payment Reactivate / Eliminar** (`ReactivatePaymentHandler`) refuse a `REM_SENT` payment with
     `422 ETGO_PaymentInRemittance`: the remittance owns it until it is collected, reactivated or
-    returned.
+    returned. **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658), with
+    the same 422, message key and body (`remittanceId`, `remittanceDocumentNo`), any payment a
+    remittance line references: by `FIN_Payment_ID` (a payment a remittance created, once it is no
+    longer `REM_SENT`: collected, returned) or through one of its schedule details
+    (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a draft remittance that selected an
+    installment before a manual payment took it). Removing deletes those details, which
+    `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger `REM_FIN_PMT_ISINREMITTANCE_TRG`
+    forbid; both used to surface as the generic `500 Payment removal failed` with raw SQL, after the
+    payment had been reactivated. The check runs first, before any reactivation or delete, so the
+    refusal changes nothing. Reactivar does not delete details and keeps the `REM_SENT` check only.
   - **Payment Eliminar on a payment-out paid by bank transfer** (`ReactivatePaymentHandler.handleRemove`):
     a Compras payment keeps its `PSD2_PIS_PAYMENT` attempts, which reference the payment through the
     `psd2_pis_payment_fin_payment` foreign key (no cascade). Deleting the payment with one attached
@@ -4283,6 +4416,29 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     unconditionally, like the rest of the remittance schema.
 
 Flag, debt and retirement: `docs/feature-flags-and-tenant-upgrade.md` → `sepa-remittances`.
+
+### 4.6d Fiscal year status from its periods: `C_Year.EM_Etgo_Period_Status` (ETP-5592)
+
+The Calendar list (spec `fiscal-calendar`, entity `year`) shows and filters each year by the status
+of its periods. Stored computed column (`Computation_Mode = S`, `Refresh_Mode = S`, see
+`STORED-COMPUTED-COLUMNS.md`) `C_Year.EM_Etgo_Period_Status`, DAL/NEO property `etgoPeriodStatus`,
+function `ETGO_YEAR_PERIOD_STATUS`: the core `C_Period.Status` logic widened from one period to
+the year — the status shared by every `C_PeriodControl` row of the year's periods, `M` (Mixed)
+when they differ, `NULL` without periods. Reference: core list `F6A9745024274BD48686CAC8A063AA3E`
+(N/O/C/P/M, the same as `C_Period.Status`). Two dependencies: `C_PeriodControl` (resolver through
+`C_Period`, watched `PeriodStatus` and `C_Period_ID`) and `C_Period` (`NEW/OLD.c_year_id`, watched
+`C_Year_ID`, covers creating and deleting periods). Closing a period updates up to one row per
+document type, but the engine recomputes the year once per transaction. `M` only appears on
+tenants from before the current onboarding, which opens or leaves unopened whole years.
+
+**Year closed: `C_Year.EM_Etgo_Is_Closed` (ETP-5592).** Whether Close Year ran for the year, `Y`/`N`
+(YesNo), DAL/NEO property `etgoIsClosed`, function `ETGO_YEAR_IS_CLOSED`, also stored `S`/`S`. The
+source is `AD_Org_Closing`: core Close Year (`CreateRegFactAcct`) inserts one row per organization
+closed and Undo Close Year (`DropRegFactAcct`) deletes it. One dependency on that table
+(`NEW/OLD.c_year_id`, watched `C_Year_ID` and `IsActive`). The Calendar shows the "Año cerrado" tag
+and picks the kebab action (Cerrar Año / Deshacer Cierre de Año) from it. It replaced "the year has
+closing entries in `Fact_Acct`", which was wrong both ways: a closed year with nothing to regularize
+has none (16 such years on production, 2026-12-14), and the opening entries land in the next year.
 
 ### 4.7 Preview File Endpoint — retired for preview panels, pending removal (ETP-4315 Phase 9)
 
@@ -11974,6 +12130,103 @@ The reads of `SMFCR_RULE` / `SMFCR_SYNC_LOG` are guarded by the runtime model, b
 `com.etendoerp.go` declares no dependency on `com.smf.currency.conversionrate` (the spec's
 `EM_SMFCR_Is_Synced` field already requires it).
 
+#### 5.3.8 Checks before a record is processed — `NeoRecordProcessGuard` (ETP-6693)
+
+A `NeoHandler` / `@NeoExtension` belongs to **one** entity. Some features must check a record before it is
+processed on **every** window they declare (custom fields: "the mandatory fields are filled before completing"),
+so they cannot be one entity's customization, and shared code must not name their entities either.
+`NeoRecordProcessGuard` (`com.etendoerp.go.schemaforge`) is the generic, CDI-discovered extension point for that,
+modelled on `NeoListContributor` (the list-page / list-enrichment hook the same feature uses). Shared code reaches the
+guards only through the runner `NeoRecordProcessGuards`; it names no entity and no feature.
+
+**The contract.**
+
+| Method | Called | Answer |
+|---|---|---|
+| `boolean isActive()` | first, before the runner reads the record; must be cheap (typically the feature flag) | `false` skips the guard for this call, at no query cost (default `true`) |
+| `Refusal beforeDocAction(Tab tab, String recordId, String docAction)` | before a DocAction-style procedure, or the invoice completion that replaces it | `null` lets it run; a `Refusal` stops it (default `null`) |
+| `Refusal beforeButton(Tab tab, String recordId, String buttonColumn)` | before the process of a button column (`buttonColumn` is its database name, e.g. `Processing`) | same |
+
+`Refusal(messageKey, message, field)`: the `neo_hints` / `AD_MESSAGE` key (published in `messageKeys`), the text
+already worded in the request language (`NeoMessageText.text(...)`), and the field the refusal is about (published in
+`error.field`; `null` for none). `NeoRecordProcessGuards.response` turns it into the same `422 business_rule`
+envelope as a refusal of the procedure itself (§4.3.9), so every guard answers alike:
+
+```json
+{ "status": "error",
+  "message": "Fill in the mandatory custom fields before completing: Project code, Region.",
+  "messageKeys": ["ETGO_CustomFieldMandatoryMissing"],
+  "error": { "status": 422, "code": "business_rule",
+             "message": "Fill in the mandatory custom fields before completing: Project code, Region.",
+             "messageKeys": ["ETGO_CustomFieldMandatoryMissing"],
+             "field": "<first missing definition id>" } }
+```
+
+**Call sites** — one per way a record is processed, so REST (`/action/...`), MCP `etendo_action` and each document of
+`etendo_action_batch` all pass through one of them:
+
+| Call site | Guard method | When it asks |
+|---|---|---|
+| `NeoProcessService.executeDbProcedure` (through `DbProcedurePreChecks.refusal`) | `beforeDocAction` | only when the procedure **is** the record's DocAction one: the request names a `docAction`, or the procedure is the process of the tab table's `DocAction` / `Processing` button column (structural: the AD column binding). Any other procedure on a draft (`UpdateLines`, `Calculate_Freight`, …) is not asked, although the stored DocAction of a draft is `CO`. The value passed is the one that will **run** (`DocActionResolution#docActionToRun`: the request's `docAction`, else the stored one — the SPA's Confirm sends `fieldValues.documentAction`). After the idempotency and reactivation checks of §4.3.9, before anything is written on the record |
+| `AbstractInvoiceHeaderHandler.refuseCompletionBeforeWrites` (sales and purchase invoice header handlers) | `beforeDocAction` with `CO` | on an invoice completion request, which replaces `C_Invoice_Post` so the call site above never sees it. Called next to `InvoiceCompletionLineGuard`, **before** the pre-completion writes (total discount, rectification codes): a pre-hook refusal would not roll them back |
+| `NeoButtonActionHelper.executeButtonActionCore` | `beforeButton` | every button process, classic or OBUIAPP, after the process-access check, right before it runs |
+
+**Rules for an implementation.**
+
+- Live in the feature's own package, be `@Dependent`, and implement the interface; `WeldUtils.getInstances` finds it.
+  No registration, no `ETGO_SF_ENTITY` row. Without a CDI container (a plain unit test of a caller) the runner
+  discovers nothing.
+- Decline cheaply (`null`) for any process you do not care about: the guards run before **every** DocAction procedure
+  and **every** button process. Put the feature flag in `isActive()`.
+- The guards are asked in discovery order; the first refusal wins and the rest are not asked.
+- A guard that **throws** fails the process: the exception propagates and the procedure never runs unchecked. On the
+  DB-procedure path only the DocAction lookup (not a DocAction record, or one this call cannot read) is swallowed, as
+  "nothing to guard". A guard that needs pending writes visible (an earlier operation of the same batch) flushes them
+  itself; a pending invalid write then surfaces there and fails the process.
+- Guards run in the caller's `OBContext` (not admin mode); take admin mode yourself if you read beyond the role's
+  access.
+- Branch on structure, never on identity (see "Extending NEO Headless" in the project `CLAUDE.md`): the runner names
+  no entity; what a guard applies to is the feature's own declaration (custom fields: the `CustomFieldTargets`
+  allowlist and its lock rule).
+
+**Minimal implementation:**
+
+```java
+@Dependent
+public class MyFeatureCompletionGuard implements NeoRecordProcessGuard {
+  @Override
+  public boolean isActive() {
+    return MyFeatureFlag.isEnabled();             // checked before the record is read
+  }
+
+  @Override
+  public Refusal beforeDocAction(Tab tab, String recordId, String docAction) {
+    if (!"CO".equals(docAction) || !appliesTo(tab)) {
+      return null;                                // decline: let the process run
+    }
+    String missing = whatIsMissing(tab, recordId);
+    return missing == null ? null
+        : new Refusal("ETGO_MyFeatureMissing",
+            NeoMessageText.text("ETGO_MyFeatureMissing", (Object) missing), null);
+  }
+}
+```
+
+Pass a single `String` argument to `NeoMessageText.text` cast to `Object`, as above: passed bare, `text(key, name)`
+binds to the `text(String key, String language, Object... args)` overload, the name is taken as the language and the
+`{0}` placeholder is left unfilled (the bug fixed in both mandatory messages during ETP-6693).
+
+**Not covered, on purpose.** Documents generated and processed by other documents (invoices from orders, shipments and
+returns: `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ReturnInvoiceSupport`,
+`InvoiceInboxConfirmWork`) and payments registered or confirmed from an invoice (`PaymentRegistrationService`,
+`PaymentDraftEditService#confirmDraftPayment`) are processed by services that call none of the three sites, so no guard
+is asked there. For custom fields this is the open deferred item `mandatory-not-enforced-system-generated` of the
+`custom-fields` flag (`flags-registry.json`). A new path that processes a record on the user's behalf must call the
+runner, or be added to that list.
+
+**The one implementation today:** `CustomFieldsCompletionGuard` — see `docs/product-attributes.md` → "Completion
+guard" for its windows, the button each `PROCESSED` window completes with, and its limits.
+
 ## 6. Parent-Child Tab Filtering
 
 When an entity maps to a child tab (`tabLevel > 0`), the servlet automatically filters records by the parent record. The caller provides the parent record ID via the `parentId` query parameter:
@@ -12502,7 +12755,7 @@ are deliberately kept so administrators can still reach the window in Etendo cla
 deliberately NOT applied in `SFListMenu`, whose tree must keep reporting the native AD menu as-is for
 its other consumers (`useRoleMenu`'s allowed-id filter, the Explorer's spec picker).
 
-Current contents (10 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
+Current contents (11 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
 of truth; keep this table in sync when the set changes):
 
 | Window id | Window | Why it is excluded |
@@ -12513,6 +12766,7 @@ of truth; keep this table in sync when the set changes):
 | `C327DE215AC945F69363905840118177` | Configuración TBAI | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `27A453FA86974745977672F1A8DCCEFF` | Configuración Verifactu | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `B5673F73F613496C8BEA22FB55E4E1E4` | End Year Close | ETP-5116 — an action inside Fiscal Calendar (window `117`), not its own page |
+| `E66E701CCBA14B8BA480CBDE37C50D7A` | Open/Close Period Control | ETP-5592 — the Calendar's Períodos tab; granted with the Calendar (representative: Fiscal Calendar `117`) |
 | `121` | Location | ETP-5116 — classic embedded address reference window |
 | `82922976BB524D1BAA3CF8462B9219FE` | Transaction Type | ETP-5116 — classic embedded reference window |
 | `C50A8AEE6F044825B5EF54FAAE76826F` | Return to Vendor | ETP-5116 — dead window, replaced by Return to Vendor Shipment (`273673D2ED914C399A6C51DB758BE0F9`) |
@@ -12922,6 +13176,20 @@ own button-derived desired set — the end state is correct, it just isn't a str
 **Superseded by ETP-5565:** the standalone ids are now part of `reconcileProcessAccess`'s desired
 set and `reconcileStandaloneClassicProcessAccess` no longer exists, so a re-run is a strict no-op
 (see §8d.1).
+
+**Tax report error answers (ETP-6659).** `POST /sws/neo/tax-report` (and MCP `generate_tax_report`)
+validates the dates with `AbstractSqlReportHandler.validateDateRange`, after the `orgId` check and
+before anything is resolved or queried: 400 `dates_required` / `date_from_invalid` /
+`date_to_invalid` / `date_range_invalid` (strict `yyyy-MM-dd`). A query failure goes through
+`NeoErrorResponses.fromException`: a missing exchange rate (`@NoConversionRate@` raised by
+`C_CURRENCY_RATE`, SQLState `P0001`) is a 422 `business_rule` with the translated message, a class-22
+database error a 422 `invalid_value`, anything else a 500 `server_error` logged at ERROR with its
+stack. Declared behaviour changes: `dateFrom` after `dateTo` was an empty 200 and is now 400; the
+missing-dates answer is the actionable envelope instead of the plain message; a remaining 500 carries
+the sanitized exception text instead of `"Internal Server Error"`. SQL, currency conversion and the
+dynamic view are unchanged.
+follow-up: Decide the tax report behaviour when an exchange rate is missing.
+follow-up: Index multi-line Java stack traces of etendo-core in Datadog.
 
 **Tax Report dynamic view (ETP-6618, flag `dynamic-tax-report`).** `TaxReportHandler`
 (`@NeoExtension(spec = "tax-report", entity = "tax-report")` since ETP-6618; the row's
@@ -13590,6 +13858,17 @@ also derives its button process ("Corregir Factura") for Finance through `reconc
 installed (SII and Verifactu are not dependencies of this module) instead of failing the
 `AD_Window` foreign key; the grant lands on the first `update.database` after the module is
 installed.
+
+**The Calendar is gated by three windows (ETP-5592):** same shape as Monitor fiscal. The Calendar
+page (Fiscal Calendar, `117`) reads the `open-close-period-control` spec (Open/Close Period Control,
+`E66E701CCBA14B8BA480CBDE37C50D7A`) for its Períodos tab and the `end-year-close` spec (End Year
+Close, `B5673F73F613496C8BEA22FB55E4E1E4`) for its Contabilidad tab, so a role holding only the
+Calendar got 403 on both tabs (27 active roles in 16 prod clients, 2026-12-14). Both windows are now
+granted FULL to Financiero with `117` (Finance 39 grants, 79 in total, 47 distinct windows). Both
+stay out of the Roles overview (`UI_EXCLUDED_WINDOW_IDS`): the Calendar row stands for the three.
+Personal roles that inherit the Finance template get the grants from `TemplateRoleAccessStartup`'s
+sweep (template fingerprint change), with no data-fix; a role granted the Calendar by hand outside
+the templates still needs the two grants by hand.
 
 **Still open (ETP-4877, unchanged by ETP-4878):** the ~21 existing tenants still holding
 per-client duplicated role copies are untouched by this mechanism (a migration, not a runtime
@@ -16121,6 +16400,42 @@ fence and no channel divergence to declare in §4.12.9. Only `sales-order` is fe
 discards both dimensions, and `purchase-order` publishes them `editable` (hidden from its form,
 `readOnlyLogic` `@Posted@='Y'` only) without this lock — a known, separate gap.
 
+**Inactive accounting dimensions (ETP-6413).** The SPA hides `project` / `costcenter` with the display
+logic `@ACCT_DIMENSION_DISPLAY@` (ETP-4529), which only the `evaluate-display` sub-endpoint evaluated:
+`etendo_schema` listed both as editable and REST/MCP stored them even when the dimension was
+deactivated in the accounting schema. For `sales-order` and `sales-invoice` (header and lines, four
+entities) both channels now follow the same answer as the UI.
+
+- **One decision.** `util/AccountingDimensionActivation` holds it; `NeoDisplayLogicHelper` reads its
+  flags too (extracted, not copied), so the display logic and the gate cannot drift. A client that is
+  **centrally maintained** is judged by `DimensionDisplayUtility.getAccountingDimensionConfiguration`
+  at `$Element_<dim>_<docBaseType>_<level>` (level = the table's `AD_Dimension_Mapping`: `H` header,
+  `L` lines; doc base type = the record's `transactionDocument` category, else the entity's declared
+  set — `SOO` for orders; `ARI`, `ARC`, `ARF`, `ARI_RM` for invoices — active if shown for any of
+  them). Any other client: active when the organization's ledger has an active `C_AcctSchema_Element`
+  of that type (`$Element_<dim>`). It is the *display* semantics, not the flat per-tenant switch of
+  `AccountingDimensionsSupport.flatActiveDimensionsForClient` (financial-account code), which differs
+  for centrally maintained clients. An answer that cannot be computed (no doc type, no level mapping,
+  read error) counts as active.
+- **Schema.** `NeoHandler#schemaWithheldFields()` (new, default empty, evaluated per request) is
+  declared by the four sales customizations; `etendo_schema` drops the named fields from every view
+  (`McpServerResolvedFields#schemaWithheld/withholdFields`, called in `McpToolRouter`), as it does for a
+  field the spec excludes. Reads (`etendo_get`/`etendo_list`) are not filtered: a stored value stays
+  visible.
+- **Write.** `InactiveDimensionFence` (sales-document customization support, called from
+  `SalesOrderHeaderHandler`, `SalesOrderLineHandler`, `SalesInvoiceHeaderHandler`,
+  `SalesInvoiceLineHandler` after the processed-order / completed-invoice checks) refuses a create or
+  update that sets an inactive dimension to a non-blank value: **422**
+  `accounting_dimension_inactive` ("<fields> cannot be set: the accounting dimension is not active in
+  the accounting schema."), `fields`, a `hint`, `messageKeys` `ETGO_AccountingDimensionInactive`, same
+  shape as `CompletedInvoiceWriteFence.reject`. The stored value, `null` or blank is not a change and
+  passes. Active dimensions behave as before (the processed-order lock and the completed-invoice rules
+  are untouched).
+- **Channels.** REST single, REST `/batch` (creates) and MCP all reach it through
+  `NeoExtensionDispatcher`, so there is no divergence to declare in §4.12.9. `purchase-invoice`
+  (which shares `AbstractInvoiceHeaderHandler` / `InvoiceLineHandler` with the sales side) and
+  `purchase-order` are deliberately **not** wired: the gap exists there too and is a separate task.
+
 Invoicing the order (`createDraftInvoice`, and the purchase side through `CreatePurchaseInvoiceHandler`)
 builds the header with `NeoCommercialDocumentFactory.createInvoiceFromOrderHeader`, which since
 ETP-6413 copies the order's `project` and `costcenter` onto the invoice header. The lines already got
@@ -17626,20 +17941,32 @@ every channel, so no divergence to declare. Full user-facing description:
 fiscal-code validation*.
 
 **ETP-6419 — `VerifactuInvTypeGuard` refuses a sales-invoice write that sets a VERI\*FACTU type GO
-does not offer.** Called from the `@NeoExtension` sales-invoice/header handler
+does not offer for that invoice.** Called from the `@NeoExtension` sales-invoice/header handler
 (`SalesInvoiceHeaderHandler#handle`), so it covers every CRUD write channel the same way: REST single
-(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. When the body
-sets `etvfacInvType` to a code outside `InvoiceSifPreset.VF_OFFERED_INV_TYPES` (`F1`, `F2`, `R1`–`R5`;
-the single source of the allowed set, so in practice it refuses `F3`, which GO hides since ETP-5117),
-the request answers 422 and nothing is stored:
+(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. The offered set
+depends on the invoice's **document type** (`InvoiceSifPreset.vfOfferedInvTypes`, the single source,
+shared with the `sifDefaults` preview and mirrored by the SIF tab's dropdown): `F1`, `F2` on an
+ordinary type; `R1`–`R5` on a rectificative one (`RectificativeSupport.isRectificative`, the same
+criterion as the `isRectificative` flag the SPA reads). The document type is the `transactionDocument`
+the body sends when it sends one (create, or an update that changes it), otherwise — or when the
+sent id does not resolve — the stored invoice's. When it cannot be resolved — none sent on a create,
+an unknown id with no stored invoice to fall back on, SIF General's
+`em_etsg_isrectificative` column absent, a read error — the full set (`VF_OFFERED_INV_TYPES`: `F1`,
+`F2`, `R1`–`R5`) applies, so an unknown kind never blocks a write. `F3` (hidden since ETP-5117) is in
+neither set. A code outside the set answers 422 and nothing is stored:
 `{success:false, message, messageKeys:["ETGO_InvoiceVerifactuInvTypeNotOffered"],
-messageParams:{field, value, allowed:[...]}}`. The sent value is trimmed, a `{id}` reference object is
+messageParams:{field, value, allowed:[...]}}`, where `allowed` (and the English `message`) list the
+set for that invoice's document type. The sent value is trimmed, a `{id}` reference object is
 accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
 always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
-Classic draft that already holds `F3` stays editable and echoing it back passes. If the stored invoice
-cannot be read, the value counts as changed (refused). `F1`/`F2` on a rectificative invoice is still
-cleared by `SalesRectificativeFiscalDefaults`, unchanged. `purchase-invoice` does not expose the
-field, so it is unaffected.
+Classic draft that already holds `F3` stays editable and echoing it back passes — unless the same
+body also moves the invoice to another `transactionDocument`: then the echoed value is checked
+against the new type's set (echoing `R1` while switching a rectificative to an ordinary type is
+refused, since nothing would clear that `R1` afterwards). If the stored invoice
+cannot be read, the value counts as changed. Because the guard runs in the pre-hook, an `F1`/`F2` sent
+on a rectificative is now refused up front (QA CP-7) instead of answering 200 and being cleared after
+the save by `SalesRectificativeFiscalDefaults` (which still clears an `F*` the insert stamped by
+default). `purchase-invoice` does not expose the field, so it is unaffected.
 
 **ETP-6179 — the one-step invoice-creating actions take the SIF fields and reach the guard.**
 `createDraftInvoice` (sales order, sales quotation, goods shipment), `createPurchaseInvoice`
