@@ -193,8 +193,16 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
-  @Override
-  public NeoResponse handle(NeoContext context) {
+  /** The document-type lock, checked on a CRUD write only; {@code null} lets the request go on. */
+  private NeoResponse validateDocTypeLockOnCrud(NeoContext context) {
+    if (!NeoEndpointType.CRUD.equals(context.getEndpointType())) {
+      return null;
+    }
+    return validateDocTypeLock(context);
+  }
+
+  /** The answers given before anything is captured or written on the request: selectors and write fences. */
+  private NeoResponse answerBeforeCapture(NeoContext context) {
     // ETP-6365: the header's own selectors — payment method, and the currency currencyOptions lists
     NeoResponse ownSelector = HeaderCurrencySelector.handleIfHeaderSelector(context);
     if (ownSelector != null) {
@@ -207,9 +215,14 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
       return invoiceGuard;
     }
     // ETP-6419: a write may only set a VERI*FACTU invoice type the SIF tab offers (never F3).
-    NeoResponse invTypeRefusal = VerifactuInvTypeGuard.check(context);
-    if (invTypeRefusal != null) {
-      return invTypeRefusal;
+    return VerifactuInvTypeGuard.check(context);
+  }
+
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse early = answerBeforeCapture(context);
+    if (early != null) {
+      return early;
     }
     NeoHandlerUtils.mirrorAccountingDateOnCreate(context, "invoiceDate", "accountingDate");
     // ETP-5840 (QA CP-12b): an update that changes the invoice date copies it into the accounting
@@ -238,9 +251,9 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     // to the ORDER is still rejected, by the core, in C_INVOICE_POST (@QtyInvoicedHigherOrdered@).
     // ETP-5710: refuse to complete an invoice with a line that kept a net amount of 0 next to a
     // quantity and a price — before the discount is recalculated and before the document action runs.
-    NeoResponse unpricedLines = InvoiceCompletionLineGuard.refuseIfLinesHaveNoAmount(context);
-    if (unpricedLines != null) {
-      return unpricedLines;
+    NeoResponse completionRefusal = refuseCompletionBeforeWrites(context);
+    if (completionRefusal != null) {
+      return completionRefusal;
     }
     // Must run BEFORE completeInvoiceIfNeeded: the discount line has to reflect the final set of
     // product lines before ProcessInvoiceUtil.process() completes/posts the document (ETP-4388).
@@ -249,11 +262,9 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     if (completionResponse != null) {
       return completionResponse;
     }
-    if (NeoEndpointType.CRUD.equals(context.getEndpointType())) {
-      NeoResponse lockError = validateDocTypeLock(context);
-      if (lockError != null) {
-        return lockError;
-      }
+    NeoResponse lockError = validateDocTypeLockOnCrud(context);
+    if (lockError != null) {
+      return lockError;
     }
     // ETP-5745: refuse reactivation of a fiscally-accepted invoice already rectified by a
     // completed rectificativa.
