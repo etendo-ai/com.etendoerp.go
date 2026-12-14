@@ -328,6 +328,26 @@ strict order:
 3. **Run the callout cascade** (`NeoDefaultsCascadeHelper.executeCalloutCascadeForCreate`),
    passing the *step-1 snapshot* as `protectedFields` — never a snapshot taken after step 2.
 
+**A child tab's cascade needs its parent record (ETP-6277).** The defaults cascade and the
+create cascade (and the trigger-field re-fire used by the MCP write path) are skipped when the tab
+is a child tab (`tabLevel > 0`) and the form state names no parent record — neither the parent key
+(`parentId`, or the parent property in the create body) nor the record's own `id`
+(`CalloutRequestBuilder.lacksParentRecord`, structural: tab level, parent tab, parent key
+column; it resolves the key with the same steps as the callout request, so the two cannot
+disagree). Classic never fires a line callout without its header, and core callouts such as
+`SL_Order_Amt` read the header unguarded: with an empty `inpcOrderId` they threw
+`Index 0 out of bounds for length 0`, five times per `GET .../lines/defaults` without `parentId`.
+The skipped callouts produced nothing in the response anyway (the cascade swallows their error),
+so the response does not change; the skip is logged at DEBUG only (an agent may call a parentless
+`/defaults` often). The interactive `POST .../callout` endpoint is not guarded: a direct call is an
+explicit request for that callout and still answers `500 Callout execution failed: <message>`.
+Every callout failure is logged as `Error executing callout: <message> (callout=<class>
+field=<field> spec=<spec> entity=<entity> tab=<AD_Tab id>)` — the message prefix is the Datadog
+fingerprint and must stay first; unresolved parts print `?`. The production log forwarder indexes
+only the first line of an event, so the stack trace is not searchable in Datadog (follow-up:
+Forward multi-line Java stack traces to Datadog). The callout that threw is still core's:
+follow-up: Guard SL_Order_Amt against an order that is not found.
+
 Only fields present in the step-1 snapshot are protected from callout overwrite; a field the
 backend itself filled in during step 2 with a generic, context-agnostic default is **not**
 protected and can be corrected by a callout that resolves a more specific value from a field the
@@ -1626,7 +1646,13 @@ classification.)
   The GO app never offers Reactivate on a draft (row action and form gated on `CO`); the only UI
   path that can send it is the bulk "Procesar" over a mixed draft+completed selection with
   "Reactivar" chosen, where a draft row already failed and now fails with this sentence instead.
-- All three live in `NeoProcessService.executeDbProcedure`, which MCP (`etendo_action`, and each
+- **A feature may refuse the DocAction before it runs (ETP-6693).** After the checks above and
+  before anything is written on the record, the CDI-discovered `NeoRecordProcessGuard`s are asked
+  with the DocAction value that will actually run; a refusal answers the same `422 business_rule`
+  envelope, plus `error.field` when the guard names one. Only the DocAction procedure itself is
+  guarded. The extension point, its call sites and its limits are in §5.3.8; its first user is the
+  custom-fields completion guard (`ETGO_CustomFieldMandatoryMissing`).
+- All of these live in `NeoProcessService.executeDbProcedure`, which MCP (`etendo_action`, and each
   document of `etendo_action_batch`, where it is that document's `ok:false` result while the
   others carry on) also reaches, so every channel behaves the same; MCP reads `status >= 400` and
   the flat body, so the 422 needs no change there. No divergence to declare in §4.12.9.
@@ -1857,6 +1883,10 @@ Button actions are fields whose AD_Column has `AD_Reference_ID = '28'` (Button t
 The `recordId` from the URL path is injected into the process parameters automatically. Request body contains additional process parameters as JSON.
 
 Process access is checked before execution. If the current role lacks access to the process, the request returns `403 Forbidden`.
+
+Right before the process runs (classic or OBUIAPP), the CDI-discovered `NeoRecordProcessGuard`s are asked through
+`NeoRecordProcessGuards.beforeButton` with the button's database column name; a refusal answers `422 business_rule`
+and the process does not run (ETP-6693, §5.3.8).
 
 #### 4.3.7 Asynchronous batch jobs — `async:true`, status polling, cancel (ETP-5677)
 
@@ -11973,6 +12003,103 @@ changing a range never changes an existing invoice.
 The reads of `SMFCR_RULE` / `SMFCR_SYNC_LOG` are guarded by the runtime model, but
 `com.etendoerp.go` declares no dependency on `com.smf.currency.conversionrate` (the spec's
 `EM_SMFCR_Is_Synced` field already requires it).
+
+#### 5.3.8 Checks before a record is processed — `NeoRecordProcessGuard` (ETP-6693)
+
+A `NeoHandler` / `@NeoExtension` belongs to **one** entity. Some features must check a record before it is
+processed on **every** window they declare (custom fields: "the mandatory fields are filled before completing"),
+so they cannot be one entity's customization, and shared code must not name their entities either.
+`NeoRecordProcessGuard` (`com.etendoerp.go.schemaforge`) is the generic, CDI-discovered extension point for that,
+modelled on `NeoListContributor` (the list-page / list-enrichment hook the same feature uses). Shared code reaches the
+guards only through the runner `NeoRecordProcessGuards`; it names no entity and no feature.
+
+**The contract.**
+
+| Method | Called | Answer |
+|---|---|---|
+| `boolean isActive()` | first, before the runner reads the record; must be cheap (typically the feature flag) | `false` skips the guard for this call, at no query cost (default `true`) |
+| `Refusal beforeDocAction(Tab tab, String recordId, String docAction)` | before a DocAction-style procedure, or the invoice completion that replaces it | `null` lets it run; a `Refusal` stops it (default `null`) |
+| `Refusal beforeButton(Tab tab, String recordId, String buttonColumn)` | before the process of a button column (`buttonColumn` is its database name, e.g. `Processing`) | same |
+
+`Refusal(messageKey, message, field)`: the `neo_hints` / `AD_MESSAGE` key (published in `messageKeys`), the text
+already worded in the request language (`NeoMessageText.text(...)`), and the field the refusal is about (published in
+`error.field`; `null` for none). `NeoRecordProcessGuards.response` turns it into the same `422 business_rule`
+envelope as a refusal of the procedure itself (§4.3.9), so every guard answers alike:
+
+```json
+{ "status": "error",
+  "message": "Fill in the mandatory custom fields before completing: Project code, Region.",
+  "messageKeys": ["ETGO_CustomFieldMandatoryMissing"],
+  "error": { "status": 422, "code": "business_rule",
+             "message": "Fill in the mandatory custom fields before completing: Project code, Region.",
+             "messageKeys": ["ETGO_CustomFieldMandatoryMissing"],
+             "field": "<first missing definition id>" } }
+```
+
+**Call sites** — one per way a record is processed, so REST (`/action/...`), MCP `etendo_action` and each document of
+`etendo_action_batch` all pass through one of them:
+
+| Call site | Guard method | When it asks |
+|---|---|---|
+| `NeoProcessService.executeDbProcedure` (through `DbProcedurePreChecks.refusal`) | `beforeDocAction` | only when the procedure **is** the record's DocAction one: the request names a `docAction`, or the procedure is the process of the tab table's `DocAction` / `Processing` button column (structural: the AD column binding). Any other procedure on a draft (`UpdateLines`, `Calculate_Freight`, …) is not asked, although the stored DocAction of a draft is `CO`. The value passed is the one that will **run** (`DocActionResolution#docActionToRun`: the request's `docAction`, else the stored one — the SPA's Confirm sends `fieldValues.documentAction`). After the idempotency and reactivation checks of §4.3.9, before anything is written on the record |
+| `AbstractInvoiceHeaderHandler.refuseCompletionBeforeWrites` (sales and purchase invoice header handlers) | `beforeDocAction` with `CO` | on an invoice completion request, which replaces `C_Invoice_Post` so the call site above never sees it. Called next to `InvoiceCompletionLineGuard`, **before** the pre-completion writes (total discount, rectification codes): a pre-hook refusal would not roll them back |
+| `NeoButtonActionHelper.executeButtonActionCore` | `beforeButton` | every button process, classic or OBUIAPP, after the process-access check, right before it runs |
+
+**Rules for an implementation.**
+
+- Live in the feature's own package, be `@Dependent`, and implement the interface; `WeldUtils.getInstances` finds it.
+  No registration, no `ETGO_SF_ENTITY` row. Without a CDI container (a plain unit test of a caller) the runner
+  discovers nothing.
+- Decline cheaply (`null`) for any process you do not care about: the guards run before **every** DocAction procedure
+  and **every** button process. Put the feature flag in `isActive()`.
+- The guards are asked in discovery order; the first refusal wins and the rest are not asked.
+- A guard that **throws** fails the process: the exception propagates and the procedure never runs unchecked. On the
+  DB-procedure path only the DocAction lookup (not a DocAction record, or one this call cannot read) is swallowed, as
+  "nothing to guard". A guard that needs pending writes visible (an earlier operation of the same batch) flushes them
+  itself; a pending invalid write then surfaces there and fails the process.
+- Guards run in the caller's `OBContext` (not admin mode); take admin mode yourself if you read beyond the role's
+  access.
+- Branch on structure, never on identity (see "Extending NEO Headless" in the project `CLAUDE.md`): the runner names
+  no entity; what a guard applies to is the feature's own declaration (custom fields: the `CustomFieldTargets`
+  allowlist and its lock rule).
+
+**Minimal implementation:**
+
+```java
+@Dependent
+public class MyFeatureCompletionGuard implements NeoRecordProcessGuard {
+  @Override
+  public boolean isActive() {
+    return MyFeatureFlag.isEnabled();             // checked before the record is read
+  }
+
+  @Override
+  public Refusal beforeDocAction(Tab tab, String recordId, String docAction) {
+    if (!"CO".equals(docAction) || !appliesTo(tab)) {
+      return null;                                // decline: let the process run
+    }
+    String missing = whatIsMissing(tab, recordId);
+    return missing == null ? null
+        : new Refusal("ETGO_MyFeatureMissing",
+            NeoMessageText.text("ETGO_MyFeatureMissing", (Object) missing), null);
+  }
+}
+```
+
+Pass a single `String` argument to `NeoMessageText.text` cast to `Object`, as above: passed bare, `text(key, name)`
+binds to the `text(String key, String language, Object... args)` overload, the name is taken as the language and the
+`{0}` placeholder is left unfilled (the bug fixed in both mandatory messages during ETP-6693).
+
+**Not covered, on purpose.** Documents generated and processed by other documents (invoices from orders, shipments and
+returns: `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ReturnInvoiceSupport`,
+`InvoiceInboxConfirmWork`) and payments registered or confirmed from an invoice (`PaymentRegistrationService`,
+`PaymentDraftEditService#confirmDraftPayment`) are processed by services that call none of the three sites, so no guard
+is asked there. For custom fields this is the open deferred item `mandatory-not-enforced-system-generated` of the
+`custom-fields` flag (`flags-registry.json`). A new path that processes a record on the user's behalf must call the
+runner, or be added to that list.
+
+**The one implementation today:** `CustomFieldsCompletionGuard` — see `docs/product-attributes.md` → "Completion
+guard" for its windows, the button each `PROCESSED` window completes with, and its limits.
 
 ## 6. Parent-Child Tab Filtering
 

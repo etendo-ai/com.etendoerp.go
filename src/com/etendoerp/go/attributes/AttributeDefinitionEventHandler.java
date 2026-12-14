@@ -142,6 +142,57 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
         throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_TYPE_LOCKED);
       }
     }
+    rejectMandatoryListWithoutOption(event, entity, type, update);
+  }
+
+  /**
+   * ETP-6693: a list field cannot become mandatory (marked so, or turned into a list, or reactivated while marked so)
+   * without an active option: no record could fill it. A new list field has no options yet, so it is created as
+   * optional and marked mandatory once its options exist. Records that already lack the field are not checked
+   * (no retroactive validation).
+   */
+  private static void rejectMandatoryListWithoutOption(EntityPersistenceEvent event, Entity entity, String type,
+      boolean update) {
+    Property mandatoryProp = entity.getProperty(ETGOAttrDef.PROPERTY_MANDATORY);
+    Property activeProp = entity.getProperty(ETGOAttrDef.PROPERTY_ACTIVE);
+    boolean binds = Boolean.TRUE.equals(event.getCurrentState(mandatoryProp))
+        && Boolean.TRUE.equals(event.getCurrentState(activeProp))
+        && ConfigurableAttributeRules.TYPE_ENUM.equals(type);
+    if (!binds) {
+      return;
+    }
+    if (update) {
+      EntityUpdateEvent u = (EntityUpdateEvent) event;
+      boolean bound = Boolean.TRUE.equals(u.getPreviousState(mandatoryProp))
+          && Boolean.TRUE.equals(u.getPreviousState(activeProp))
+          && ConfigurableAttributeRules.TYPE_ENUM.equals(u.getPreviousState(entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE)));
+      if (bound) {
+        return; // unchanged: the option handler keeps the last option from going
+      }
+    }
+    String id = event.getTargetInstance().getId() == null ? null : event.getTargetInstance().getId().toString();
+    if (id == null || activeOptionCount(id, null) == 0) {
+      throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_MANDATORY_LIST_NEEDS_OPTION);
+    }
+  }
+
+  /**
+   * The active options of a definition, leaving one out.
+   *
+   * @param definitionId the definition
+   * @param excludedOptionId an option not to count (the one being deactivated or deleted), or {@code null}
+   * @return how many active options remain
+   */
+  static long activeOptionCount(String definitionId, String excludedOptionId) {
+    String hql = "select count(o.id) from ETGO_Attr_Def_Option o where o.attributeDefinition.id = :d and o.active = true"
+        + (excludedOptionId == null ? "" : " and o.id <> :excluded");
+    Query<Long> q = OBDal.getInstance().getSession().createQuery(hql, Long.class);
+    q.setParameter("d", definitionId);
+    if (excludedOptionId != null) {
+      q.setParameter("excluded", excludedOptionId);
+    }
+    q.setHibernateFlushMode(FlushMode.MANUAL);
+    return q.uniqueResult();
   }
 
   private static boolean hasValues(String definitionId) {
