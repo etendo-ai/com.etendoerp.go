@@ -141,6 +141,14 @@ public final class InboxDocument {
    */
   public static final String MATCHED_SUGGESTED = "suggested";
   public static final String MATCHED_HISTORY = "history";
+  /** {@code matchedBy} value of a product whose name is the description's own (accents and case aside). */
+  public static final String MATCHED_EXACT = "exact";
+  /**
+   * {@code matchedBy} value of a VENDOR the matcher linked by whole-name similarity (ETP-6361): the best
+   * candidate from 70 %. Never produced for a product (those are {@code exact}, {@code suggested},
+   * {@code history} or {@code manual}).
+   */
+  public static final String MATCHED_SIMILARITY = "similarity";
 
   /** Notice code: the document carries a number already in another inbox document. */
   public static final String N_DUPLICATE_IN_INBOX = "duplicate_in_inbox";

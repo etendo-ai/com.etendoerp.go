@@ -177,6 +177,13 @@ class RoleAccessMatrixTest {
   }
 
   @Test
+  @DisplayName("ETP-5592: the Calendar's Open/Close Period Control tab window is UI-hidden (11 ids)")
+  void testPeriodControlWindowIsUiExcluded() {
+    assertTrue(RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.contains("E66E701CCBA14B8BA480CBDE37C50D7A"));
+    assertEquals(11, RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.size());
+  }
+
+  @Test
   @DisplayName("withoutUiExcluded drops the UI-hidden windows and keeps order")
   void testWithoutUiExcludedDropsHiddenWindows() {
     String hiddenId = RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS.iterator().next();

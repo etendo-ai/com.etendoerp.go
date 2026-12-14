@@ -59,6 +59,12 @@ final class InvoiceInboxFailureDetail {
   static final String SEARCH_KEY_EXISTS = "search_key_exists";
   /** The chosen payment term does not generate the due date of the document (ETP-6360). */
   static final String PAYMENT_TERM_MISMATCH = "payment_term_mismatch";
+  /**
+   * The new vendor's address lacks what the confirm requires (ETP-6361). {@code params.fields} names
+   * the fields as the keys of {@code vendor.extracted} ({@code address}, {@code city},
+   * {@code countryName}, ...), {@code params.require} is {@code all} or {@code any}.
+   */
+  static final String VENDOR_ADDRESS_INCOMPLETE = "vendor_address_incomplete";
   /** A step the server refused without any message: the step and the HTTP status are all there is. */
   static final String STEP_REFUSED_STATUS = "step_refused_status";
   /** Text that arrives already built from outside: it cannot be an identifier. */
@@ -81,6 +87,8 @@ final class InvoiceInboxFailureDetail {
   static final String P_NAME = "name";
   static final String P_REASON = "reason";
   static final String P_MISSING = "missing";
+  static final String P_FIELDS = "fields";
+  static final String P_REQUIRE = "require";
   /**
    * The AD message keys ({@code AD_MESSAGE.VALUE}) the refused step or completion named, e.g.
    * {@code PeriodNotAvailable}: a stable identity the SPA translates by, instead of the prose.
@@ -365,6 +373,8 @@ final class InvoiceInboxFailureDetail {
             P_INVOICE, string(params, P_INVOICE), P_DOCUMENT, string(params, P_DOCUMENT));
       case PAYMENT_TERM_MISMATCH:
         return InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_PAYMENT_TERM_MISMATCH);
+      case VENDOR_ADDRESS_INCOMPLETE:
+        return InvoiceInboxMessages.text(InvoiceInboxMessages.VENDOR_ADDRESS_INCOMPLETE);
       case SEARCH_KEY_EXISTS:
         return stepText(params) + ": "
             + InvoiceInboxMessages.text(InvoiceInboxMessages.CONFIRM_SEARCH_KEY_EXISTS);

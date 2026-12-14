@@ -270,7 +270,7 @@ public final class TemplateRoleWindowAccess {
   }
 
   /**
-   * Finance ("Financiero") column of the ETP-4878 matrix — 37 grants: 25 from the original ticket
+   * Finance ("Financiero") column of the ETP-4878 matrix — 39 grants: 25 from the original ticket
    * matrix (27 minus the two ETP-5116 over-grants removed below — Categoría del producto /
    * Product Category and Inventario físico / Physical Inventory, neither of which Financiero
    * should have access to), plus {@code 107} (Receipt-Invoice Link, ETP-5075 — see {@link
@@ -292,7 +292,12 @@ public final class TemplateRoleWindowAccess {
    * {@link #REMITTANCE_WINDOW_ID}, Financiero-only, FULL), and 2 more from ETP-6479: TBAI
    * Facturas Enviadas ({@code 71F24BF89DE748B483BE87594747D6FB}) and Monitor Verifactu ({@code
    * F4675DAB02134762B66881DAE4672AD0}), Financiero-only, FULL — with SII Monitor, the three windows
-   * that gate the "Monitor fiscal" page (see the class javadoc).
+   * that gate the "Monitor fiscal" page (see the class javadoc), and 2 more from ETP-5592: Open/Close
+   * Period Control ({@code E66E701CCBA14B8BA480CBDE37C50D7A}) and End Year Close ({@code
+   * B5673F73F613496C8BEA22FB55E4E1E4}), granted with the Calendar ({@code 117}) because the
+   * Calendar page reads their specs for its Períodos and Contabilidad tabs: without them a role
+   * holding the Calendar got 403 on both tabs. Both are hidden from the role matrix ({@code
+   * RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS}): the Calendar row stands for the three.
    */
   private static List<WindowGrant> financeGrants() {
     return list(
@@ -311,6 +316,8 @@ public final class TemplateRoleWindowAccess {
         full("118"),                                          // Plan de cuentas — Account Tree
         full("125"),                                          // Esquema contable — General Ledger Configuration
         full("117"),                                          // Calendario — Fiscal Calendar
+        full("E66E701CCBA14B8BA480CBDE37C50D7A"),              // Open/Close Period Control — the Calendar's Períodos tab (ETP-5592)
+        full("B5673F73F613496C8BEA22FB55E4E1E4"),              // End Year Close — the Calendar's Contabilidad tab (ETP-5592)
         full("800027"),                                       // Activos — Assets
         full("252"),                                          // Grupo de activos — Asset Group
         full("800026"),                                       // Amortización — Amortization

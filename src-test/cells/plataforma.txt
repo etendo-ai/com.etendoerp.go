@@ -376,6 +376,7 @@ com.etendoerp.go.schemaforge.ForeignOriginalTest
 com.etendoerp.go.schemaforge.HiddenMandatoryDefaultsTest
 com.etendoerp.go.schemaforge.InvoiceCompletionQuotaHookTest
 com.etendoerp.go.schemaforge.ListReferenceSelectorExecutorTest
+com.etendoerp.go.schemaforge.MessageKeyedExceptionTest
 com.etendoerp.go.schemaforge.MissingRequiredFieldsExceptionTest
 com.etendoerp.go.schemaforge.NativeSqlNoDoubleColonCastTest
 com.etendoerp.go.schemaforge.NeoActionPathTest
@@ -444,6 +445,7 @@ com.etendoerp.go.schemaforge.NeoHintsTest
 com.etendoerp.go.schemaforge.NeoHookDispatcherTest
 com.etendoerp.go.schemaforge.NeoListAggregateQueryTest
 com.etendoerp.go.schemaforge.NeoListContributorsTest
+com.etendoerp.go.schemaforge.NeoMessageTextTest
 com.etendoerp.go.schemaforge.NeoRecordProcessGuardsTest
 com.etendoerp.go.schemaforge.NeoOpenAPIEndpointTest
 com.etendoerp.go.schemaforge.NeoParentTabFilterResolverTest
