@@ -1373,7 +1373,7 @@
         {
           "id": "attr-filters-not-in-distinct",
           "kind": "precondition",
-          "note": "ETP-6591 (decision D2, Román 2026-12-14): the attribute list page combines with criteria and _sortBy, but a _distinct value fetch with attribute parameters is still refused (400 custom_fields_with_list_criteria), so the SPA leaves attrFilters out of the column-filter dropdown queries. Therefore, with a custom-field filter active, the options of every other column's dropdown come from the list without that filter: the user can pick a value that yields an empty list. Fix before custom fields are opened to external users (ETP-6592): apply the attribute exists clauses on the _distinct path too, then drop the SPA's stripping.",
+          "note": "ETP-6591 (decision D2, Román 2026-12-14): the attribute list page combines with criteria and _sortBy, but a _distinct value fetch never applies the attribute parameters: on REST, NeoCrudHandler#handleDistinctFetch answers before CustomFieldsFlag#refusalForListParameters, so they are silently ignored, and only other callers get 400 custom_fields_with_list_criteria. The SPA leaves attrFilters out of the column-filter dropdown queries. Therefore, with a custom-field filter active, the options of every other column's dropdown come from the list without that filter: the user can pick a value that yields an empty list. Fix before custom fields are opened to external users (ETP-6592): apply the attribute exists clauses on the _distinct path too, then drop the SPA's stripping.",
           "refs": [
             "AttributeListRequest#refusal",
             "NeoCrudHandler#handleDistinctFetch",
@@ -1393,7 +1393,7 @@
         {
           "id": "server-export-attr-filters-unverified",
           "kind": "precondition",
-          "note": "ETP-6591: the CSV export goes through the list GET, so it carries the attribute filter and sort. The server-side XLSX export (NeoXlsxExportWriter) and the report drawer were not checked. Therefore an export from a list filtered by a custom field may contain rows the user filtered out, with nothing in the file saying so. Verify (and fix if needed) before custom fields are opened to external users (ETP-6592).",
+          "note": "ETP-6591: the CSV export goes through the list GET, so it carries the attribute filter and sort; the attribute page has no size cap of its own, so it returns as many rows as the export asks (importConfig.limit.maxRows, default 5000), like a list without attributes. The server-side XLSX export (NeoXlsxExportWriter) and the report drawer were not checked. Therefore an export from a list filtered by a custom field may contain rows the user filtered out, with nothing in the file saying so. Verify (and fix if needed) before custom fields are opened to external users (ETP-6592).",
           "refs": [
             "NeoXlsxExportWriter",
             "NeoCsvExportService#tryExport",

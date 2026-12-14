@@ -235,7 +235,9 @@ public final class NeoListAggregateQuery {
    * One page of record ids of the filtered set narrowed by an extra predicate, in the order of the extra
    * leading expressions followed by the list's own order (core's {@code _sortBy} order, which always ends in
    * the id). Every fragment is a server-side constant on {@code e}; request values travel in
-   * {@code extraParams}, whose names must not start with core's {@code alias_}. Needs core's alias mode
+   * {@code extraParams}, whose names must not start with core's {@code alias_} nor be one of OBQuery's
+   * {@code _dal_*} names (its readable client/organization filters): either would overwrite a core value.
+   * Needs core's alias mode
    * ({@code _use_alias}, always set by the REST list path) so the main alias is {@code e}. Read only: the session
    * is not flushed.
    *
@@ -271,7 +273,8 @@ public final class NeoListAggregateQuery {
    * without its join (the join must not change the number of rows). Read only: the session is not flushed.
    *
    * @param extraPredicate an HQL predicate ANDed onto the filters, or {@code null}
-   * @param extraParams the named parameters of the predicate, or {@code null}
+   * @param extraParams the named parameters of the predicate, or {@code null}; same naming rule as
+   *     {@link #idsPage}: never {@code alias_*} nor {@code _dal_*}
    * @return the total
    */
   public long count(String extraPredicate, Map<String, Object> extraParams) {

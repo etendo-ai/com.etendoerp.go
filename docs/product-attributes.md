@@ -160,8 +160,10 @@ receipt-invoice links), invoice-inbox, remittance and match-rule stay out. Addin
 (`e.salesTransaction=true AND ...` on Sales Order, `e.receipt='Y'` on Payment In), never by naming a spec in shared
 code. It is applied to value writes (a value for a purchase order on a Sales Order field answers 422
 `custom_field_record_outside_window`, `messageKeys: [ETGO_CustomFieldsRecordOutsideWindow]`, from the
-`attributeValue` pre-hook; `AttributeValueEventHandler` repeats the check for every write path) and to the attribute
-filter/sort list query. A header clause with `@token@` placeholders fails closed.
+`attributeValue` pre-hook; `AttributeValueEventHandler` repeats the check for every write path). On a value write a
+header clause with `@token@` placeholders fails closed. The attribute filter/sort list does not apply the clause itself:
+it inherits the list's own where clause from core (the tab where as the normal list resolves it, placeholders
+included, plus the read predicate), see "NEO contract".
 
 ## NEO contract
 
@@ -208,7 +210,11 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   a normal list with the same parameters returns, filtered further by the attributes. With an attribute sort the
   order is `attribute value [asc|desc] nulls last`, then the list's own `_sortBy` order, then the id; the count uses
   the same where (without the sort join, which never changes the number of rows: one value per record and
-  definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N`).
+  definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N` nor OBQuery's
+  `_dal_*`). The page has no size cap of its own: it reads as many rows as `_endRow` asks, like the normal list and
+  the export (`importConfig.limit.maxRows`, default 5000).
+- Attribute parameters together with a query-string `id` answer 400: a read by id carries no list read predicate
+  (`NeoReadPredicates.forRestListGet`), so its count could otherwise probe the values of records the list hides.
 - Each `attrFilters` entry has one of two forms, never both (mixing them answers 400):
   - **Operator form** (the one the SPA uses): `{"definitionId":"<id>","operator":"<op>","value":<v>}`;
     `between` sends `"start"` and `"end"` (inclusive) instead of `value`; `isNull` / `isNotNull` send no value.
