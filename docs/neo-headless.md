@@ -17633,8 +17633,9 @@ depends on the invoice's **document type** (`InvoiceSifPreset.vfOfferedInvTypes`
 shared with the `sifDefaults` preview and mirrored by the SIF tab's dropdown): `F1`, `F2` on an
 ordinary type; `R1`–`R5` on a rectificative one (`RectificativeSupport.isRectificative`, the same
 criterion as the `isRectificative` flag the SPA reads). The document type is the `transactionDocument`
-the body sends when it sends one (create, or an update that changes it), otherwise the stored
-invoice's. When it cannot be resolved — none sent on a create, unknown id, SIF General's
+the body sends when it sends one (create, or an update that changes it), otherwise — or when the
+sent id does not resolve — the stored invoice's. When it cannot be resolved — none sent on a create,
+an unknown id with no stored invoice to fall back on, SIF General's
 `em_etsg_isrectificative` column absent, a read error — the full set (`VF_OFFERED_INV_TYPES`: `F1`,
 `F2`, `R1`–`R5`) applies, so an unknown kind never blocks a write. `F3` (hidden since ETP-5117) is in
 neither set. A code outside the set answers 422 and nothing is stored:
@@ -17643,7 +17644,10 @@ messageParams:{field, value, allowed:[...]}}`, where `allowed` (and the English 
 set for that invoice's document type. The sent value is trimmed, a `{id}` reference object is
 accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
 always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
-Classic draft that already holds `F3` stays editable and echoing it back passes. If the stored invoice
+Classic draft that already holds `F3` stays editable and echoing it back passes — unless the same
+body also moves the invoice to another `transactionDocument`: then the echoed value is checked
+against the new type's set (echoing `R1` while switching a rectificative to an ordinary type is
+refused, since nothing would clear that `R1` afterwards). If the stored invoice
 cannot be read, the value counts as changed. Because the guard runs in the pre-hook, an `F1`/`F2` sent
 on a rectificative is now refused up front (QA CP-7) instead of answering 200 and being cleared after
 the save by `SalesRectificativeFiscalDefaults` (which still clears an `F*` the insert stamped by

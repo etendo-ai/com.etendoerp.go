@@ -1462,6 +1462,7 @@ public class SalesInvoiceHeaderHandlerTest {
   private static DocumentType docType(boolean rectificative) {
     DocumentType dt = mock(DocumentType.class);
     when(dt.isEtsgIsRectificative()).thenReturn(rectificative);
+    when(dt.getId()).thenReturn(rectificative ? RECT_DOC_TYPE : NORMAL_DOC_TYPE);
     return dt;
   }
 
@@ -1587,6 +1588,28 @@ public class SalesInvoiceHeaderHandlerTest {
     assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
         invTypeWithDocTypeCtx("PATCH", "inv-rect", "R1", NORMAL_DOC_TYPE), null, true),
         NORMAL_TYPES);
+    // Review W1: echoing the stored R1 while moving a rectificative to an ordinary type is a
+    // change — it would otherwise leave an R code on an ordinary invoice, which nothing clears.
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-rect", "R1", NORMAL_DOC_TYPE), "R1", true),
+        NORMAL_TYPES);
+    // ...while echoing it with the SAME document type sent is still not a change.
+    assertInvTypeNotRefused("R1 echoed with its own doc type", handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-normal", "R1", NORMAL_DOC_TYPE), "R1", false));
+  }
+
+  /**
+   * Review S1: on an update whose sent document type id does not resolve, the stored invoice's
+   * document type decides before the full set does.
+   */
+  @Test
+  public void handle_updateWithUnresolvableSentDocType_usesTheStoredDocType() throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-normal", "R2", "dt-unknown"), "F1", false),
+        NORMAL_TYPES);
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-rect", "F1", "dt-unknown"), null, true),
+        RECT_TYPES);
   }
 
   /** ETP-6419: echoing an unchanged stored value outside the set is still not refused. */

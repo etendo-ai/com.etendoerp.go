@@ -50,16 +50,19 @@ import com.etendoerp.go.schemaforge.util.NeoAdminMode;
  * <p><b>Rule.</b> On a CRUD {@code POST}/{@code PUT}/{@code PATCH} whose body carries a non-blank
  * {@code etvfacInvType} outside the set offered for the invoice's document type, answer 422 — but
  * only when the value actually changes: on a create always, on an update only when it differs
- * from the stored one. A draft already holding {@code F3} (created in Classic) stays editable on
- * its other fields, and a client that echoes the record back unchanged is not refused. A
+ * from the stored one, or when the body also moves the invoice to another document type. A draft
+ * already holding {@code F3} (created in Classic) stays editable on its other fields, and a client
+ * that echoes the record back unchanged is not refused. A
  * blank/null value is not this guard's concern (clearing the field is allowed).
  *
  * <p><b>Which document type.</b> The {@code transactionDocument} the body sends when it sends one
- * (a create, or an update that changes it); otherwise, on an update, the stored invoice's. Whether
- * it is rectificative is {@link RectificativeSupport#isRectificative} — the criterion the preview,
- * the after-write defaults and the {@code isRectificative} flag the SIF tab reads all use. When the
- * document type cannot be resolved (none sent on a create, unknown id, SIF General's flag column
- * absent, a read failure) the full offered set applies: an unknown kind never blocks a write.
+ * (a create, or an update that changes it); otherwise, or when the sent id does not resolve, on
+ * an update the stored invoice's. Whether it is rectificative is
+ * {@link RectificativeSupport#isRectificative} — the criterion the preview, the after-write
+ * defaults and the {@code isRectificative} flag the SIF tab reads all use. When the document type
+ * cannot be resolved (none sent on a create, an unknown id with no stored one, SIF General's flag
+ * column absent, a read failure) the full offered set applies: an unknown kind never blocks a
+ * write.
  *
  * <p><b>Placement.</b> Entity customization, not shared NEO code: called from the pre-hook of
  * {@link SalesInvoiceHeaderHandler}, which every channel reaches through
@@ -106,11 +109,12 @@ final class VerifactuInvTypeGuard {
     NeoAdminMode.enter();
     try {
       Invoice stored = update ? storedInvoice(recordId) : null;
-      if (stored != null && requested.equals(stored.getEtvfacInvType())) {
+      if (stored != null && requested.equals(stored.getEtvfacInvType())
+          && !changesDocType(sentDocTypeId, stored)) {
         return null;
       }
       List<String> allowed =
-          InvoiceSifPreset.vfOfferedInvTypes(isRectificative(sentDocTypeId, stored));
+          InvoiceSifPreset.vfOfferedInvTypes(invoiceKind(sentDocTypeId, stored));
       return allowed.contains(requested) ? null : reject(requested, allowed);
     } catch (JSONException e) {
       log.warn("Could not build the VERI*FACTU invoice type refusal: {}", e.getMessage());
@@ -118,6 +122,20 @@ final class VerifactuInvTypeGuard {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * Whether the body moves the invoice to another document type than the stored one. An echoed
+   * value is only "unchanged" while the document type stays: echoing an {@code R*} code while
+   * switching a rectificative to an ordinary type would otherwise leave it there, and nothing
+   * clears an {@code R*} code on an ordinary invoice.
+   */
+  private static boolean changesDocType(String sentDocTypeId, Invoice stored) {
+    if (sentDocTypeId == null) {
+      return false;
+    }
+    DocumentType storedDocType = stored.getTransactionDocument();
+    return storedDocType == null || !sentDocTypeId.equals(storedDocType.getId());
   }
 
   /** The code a body value names: a plain string, or the {@code id} of a reference object. */
@@ -142,25 +160,28 @@ final class VerifactuInvTypeGuard {
   }
 
   /**
-   * Whether the invoice's document type is rectificative: the one the body sends, else the stored
-   * invoice's. {@code null} when it cannot be told (see the class javadoc).
+   * The kind of the invoice's document type: the one the body sends, else (when none is sent, or
+   * the sent id does not resolve) the stored invoice's.
+   * {@link InvoiceSifPreset.VfInvoiceKind#UNKNOWN} when it cannot be told (see the class javadoc).
    */
-  private static Boolean isRectificative(String sentDocTypeId, Invoice stored) {
+  private static InvoiceSifPreset.VfInvoiceKind invoiceKind(String sentDocTypeId, Invoice stored) {
     try {
-      DocumentType docType;
-      if (sentDocTypeId != null) {
-        docType = OBDal.getInstance().get(DocumentType.class, sentDocTypeId);
-      } else {
-        docType = stored != null ? stored.getTransactionDocument() : null;
+      DocumentType docType = sentDocTypeId != null
+          ? OBDal.getInstance().get(DocumentType.class, sentDocTypeId)
+          : null;
+      if (docType == null && stored != null) {
+        docType = stored.getTransactionDocument();
       }
       if (docType == null || !RectificativeSupport.isColumnPresent()) {
-        return null;
+        return InvoiceSifPreset.VfInvoiceKind.UNKNOWN;
       }
-      return RectificativeSupport.isRectificative(docType);
+      return RectificativeSupport.isRectificative(docType)
+          ? InvoiceSifPreset.VfInvoiceKind.RECTIFICATIVE
+          : InvoiceSifPreset.VfInvoiceKind.ORDINARY;
     } catch (RuntimeException e) {
       log.warn("Could not resolve the document type of a sales invoice write: {}",
           e.getMessage());
-      return null;
+      return InvoiceSifPreset.VfInvoiceKind.UNKNOWN;
     }
   }
 

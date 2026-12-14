@@ -176,20 +176,31 @@ final class InvoiceSifPreset {
       .collect(Collectors.toUnmodifiableList());
 
   /**
+   * The kind of invoice the VERI*FACTU invoice types are offered for (ETP-6419): its document type
+   * is ordinary, rectificative, or could not be told.
+   */
+  enum VfInvoiceKind {
+    ORDINARY, RECTIFICATIVE, UNKNOWN
+  }
+
+  /**
    * The VERI*FACTU invoice types GO offers for an invoice of the given kind (ETP-6419): the
-   * rectification codes on a rectificative document type, the normal types on any other — the
-   * same split {@link #verifactuFields} presents in the preview and the SIF tab's dropdown
+   * rectification codes on a rectificative document type, the normal types on an ordinary one —
+   * the same split {@link #verifactuFields} presents in the preview and the SIF tab's dropdown
    * ({@code useSifFieldPatcher.js} {@code verifactuInvTypeOptionsFor}) presents.
    *
-   * @param rectificative whether the invoice's document type is rectificative; {@code null} when
-   *     it cannot be resolved, which answers every offered type ({@link #VF_OFFERED_INV_TYPES})
+   * @param kind the invoice's kind; {@link VfInvoiceKind#UNKNOWN} (or {@code null}) answers every
+   *     offered type ({@link #VF_OFFERED_INV_TYPES})
    * @return the offered codes, never {@code null}
    */
-  static List<String> vfOfferedInvTypes(Boolean rectificative) {
-    if (rectificative == null) {
-      return VF_OFFERED_INV_TYPES;
+  static List<String> vfOfferedInvTypes(VfInvoiceKind kind) {
+    if (kind == VfInvoiceKind.RECTIFICATIVE) {
+      return RECTIFICATION_CODES;
     }
-    return rectificative.booleanValue() ? RECTIFICATION_CODES : VF_NORMAL_TYPES;
+    if (kind == VfInvoiceKind.ORDINARY) {
+      return VF_NORMAL_TYPES;
+    }
+    return VF_OFFERED_INV_TYPES;
   }
 
   private static final String TYPE_DATE = "date";
