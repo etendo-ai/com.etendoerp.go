@@ -135,7 +135,7 @@ public class NeoDefaultsService {
 
         // Resolve the DAL entity once for property name lookup (same names as GET responses)
         Entity dalEntity = NeoDefaultsCascadeHelper.resolveDalEntity(ctx.getSfEntity());
-        progress.tableName = dalEntity != null ? dalEntity.getTableName() : null;
+        progress.recordTable(dalEntity);
 
         // --- Pass 1: non-sequence fields (doctype columns included) ---
         // Sequence fields are deferred so that when we compute DocumentNo in pass 2 we can
@@ -191,6 +191,8 @@ public class NeoDefaultsService {
         // then calls Utility.getDocumentNo(conn, vars, windowId, tableName,
         //   docTypeTargetId, docTypeId, false, false)
         // — the same call that UIDefinition.getFieldProperties line 210 makes.
+        progress.stage = "doctype";
+        progress.column = null;
         String[] docTypeIds = resolveDocTypeIdsFromDefaults(defaults, dalEntity);
         String docTypeTargetId = docTypeIds[0];
         String docTypeId = docTypeIds[1];
@@ -308,8 +310,21 @@ public class NeoDefaultsService {
     private String column;
 
     private DefaultsProgress(NeoContext ctx) {
-      this.entityId = ctx.getSfEntity() != null ? ctx.getSfEntity().getId() : null;
-      this.tabId = ctx.getAdTab() != null ? ctx.getAdTab().getId() : null;
+      String entity = null;
+      String tab = null;
+      try {
+        entity = ctx.getSfEntity() != null ? ctx.getSfEntity().getId() : null;
+        tab = ctx.getAdTab() != null ? ctx.getAdTab().getId() : null;
+      } catch (RuntimeException e) {
+        // Context is best effort: it must never make resolveDefaults throw instead of answering 500.
+        log.debug("Could not read the context ids for the failure log: {}", e.getMessage());
+      }
+      this.entityId = entity;
+      this.tabId = tab;
+    }
+
+    private void recordTable(Entity dalEntity) {
+      this.tableName = dalEntity != null ? dalEntity.getTableName() : null;
     }
   }
 

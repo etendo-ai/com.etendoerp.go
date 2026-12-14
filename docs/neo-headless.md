@@ -1001,7 +1001,7 @@ context client is not `0`:
   either way, only `metadata.notes` differs);
 - a row it cannot find by primary key is accepted, and a failed lookup falls back to the first
   row. A lookup that fails with an SQL error is rolled back to the savepoint of the default
-  query (§4.3.6a), so it no longer aborts the transaction; the lookup reads only the primary key
+  query ("NEO defaults: failure logging and SQL isolation", below), so it no longer aborts the transaction; the lookup reads only the primary key
   and `AD_Client_ID` with names from the DAL model, so this is not expected in practice.
 
 The rule is structural (a default may never point at another tenant's row) and names no entity.
@@ -1016,7 +1016,8 @@ Tests: `NeoDefaultTenantGuardTest` (applicability, ordering, batching across the
 unknown ids, lookup failure, null rows) and the `testResolveSqlDefaultOutcomeTenantGuard*` cases in
 `NeoDefaultsServiceTest`. Background and the list of known unscoped defaults:
 `etendo_schema_forge` `docs/etendo-ad/unscoped-sql-defaults.md`.
-#### 4.3.6a NEO defaults: failure logging and SQL isolation (ETP-6702)
+
+#### NEO defaults: failure logging and SQL isolation (ETP-6702)
 
 **Failure log.** When `/defaults` (and the MCP defaults tool, `McpSchemaResponseHints`,
 `NeoBackgroundDefaultsService`, `NeoReferenceSelectorValidation`) fails in
@@ -1028,7 +1029,7 @@ Error resolving defaults: <message> | entity <SFEntity id> table <table> tab <AD
   stage <stage> column <column> | root cause: <root message> (SQLState <state>)
 ```
 
-`stage` is one of `init`, `aux-inputs`, `load-fields`, `pass1`, `pass2`, `record-context`,
+`stage` is one of `init`, `aux-inputs`, `load-fields`, `pass1`, `doctype`, `pass2`, `record-context`,
 `cascade`, `hidden-mandatory`, `canonicalize`. `column` is the column being resolved in pass 1 / 2
 (`sfField:<id>` while the field's column is still being read) and empty elsewhere. Only ids and
 names are logged, never values. The HTTP code (500) and the body (`Failed to resolve defaults:
