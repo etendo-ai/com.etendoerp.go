@@ -2201,8 +2201,12 @@ accepts the window that proxies the feature — today `ETGO_Fiscal_Decl` → Tax
 Finance already holds for "Modelos fiscales" (ETP-5116), so justificante uploads keep working. The window id is the shared
 `RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID` (ETP-5540), the same constant the roles matrix and the ETP-5546 fiscal gates read;
 the table→feature map stays hardcoded until ETP-4802 lets a GO feature declare its support tables. For the bare-ID operations the table comes from the stored
-`C_File` row, never from the request. Reads (list, download, zip, main) are unchanged. This is
-only the window-tier slice of ADR-0003; record/org scoping and the uniform `404` remain ETP-4570.
+`C_File` row, never from the request. The same proxy also stands in for entity access in the
+parent-record check that ETP-4570 runs before every operation, reads included (list, count,
+download, zip, main): for a proxied table, access to the proxy window (editable for writes)
+replaces the role's entity access to the table, and the record's client/org and active checks
+still apply. Before ETP-5540 added this, Finance got the uniform `404` on every justificante
+list and upload.
 
 #### GET — List attachments
 

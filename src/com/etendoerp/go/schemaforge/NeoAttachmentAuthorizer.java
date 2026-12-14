@@ -66,7 +66,9 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  * <p><b>Proxy windows.</b> Some tables are only shown by a technical support window that no role
  * template grants, while the feature itself is granted through a different, proxy window. For those
  * tables {@link #PROXY_WINDOWS_BY_TABLE} adds the proxy to the candidate set, so the rule matches the
- * access the feature already has. Today: {@code ETGO_Fiscal_Decl} (fiscal models 303/349 — the
+ * access the feature already has. The parent-record check honours it too: there, proxy window access
+ * stands in for the entity access the role lacks (ETP-5540, tier-matched; record scoping
+ * unchanged). Today: {@code ETGO_Fiscal_Decl} (fiscal models 303/349 — the
  * justificante / acuse de recibo upload) is shown only by "Fiscal Declarations NEO Support", while
  * Finance reaches "Modelos fiscales" through its Tax Report grant (ETP-5116, {@code
  * TemplateRoleWindowAccess#financeGrants()}). The proxy window id is the shared {@link
@@ -248,7 +250,9 @@ public final class NeoAttachmentAuthorizer {
   /**
    * Decides on the parent business record with the caller's real privileges: role access to the
    * entity, then readable (or writable) client/organization of the row, and the row must exist and
-   * be active. Both primitives read the session's role data, which admin mode does not widen
+   * be active. For a table in {@link #PROXY_WINDOWS_BY_TABLE}, access to its proxy window stands
+   * in for the entity access ({@link #hasProxyWindowAccess}); the record checks still apply.
+   * Both primitives read the session's role data, which admin mode does not widen
    * ({@code EntityAccessChecker} "does not take into account admin mode"), so the surrounding
    * {@code NeoServlet} admin mode cannot weaken the decision (ADR-0003 D3). A table with no DAL
    * entity has no record to judge (the platform's own attach manager skips it too), so it is
@@ -265,7 +269,7 @@ public final class NeoAttachmentAuthorizer {
     if (context == null || StringUtils.isBlank(recordId)) {
       return false;
     }
-    if (!hasEntityAccess(context, entity, access)) {
+    if (!hasEntityAccess(context, entity, access) && !hasProxyWindowAccess(tableId, access)) {
       return false;
     }
     try {
@@ -280,6 +284,19 @@ public final class NeoAttachmentAuthorizer {
     } catch (OBSecurityException e) {
       return false;
     }
+  }
+
+  /**
+   * Whether the role reaches a proxied table through its proxy window (ETP-5540), at the tier
+   * entity access would give: READ needs the window, WRITE needs it editable. A table outside
+   * {@link #PROXY_WINDOWS_BY_TABLE} runs no query. When ETP-4802's {@code GoFeature} replaces the
+   * map, this becomes {@code GoFeatureAccess.hasAccess(GoFeature.forSupportTable(tableId), method)}:
+   * the parent check needs the feature access as much as {@link #checkWrite} does.
+   */
+  static boolean hasProxyWindowAccess(String tableId, Access access) {
+    String method = access == Access.WRITE ? "POST" : "GET";
+    return PROXY_WINDOWS_BY_TABLE.getOrDefault(tableId, Collections.emptyList()).stream()
+        .anyMatch(windowId -> NeoAccessHelper.hasWindowAccess(windowId, method));
   }
 
   /**
