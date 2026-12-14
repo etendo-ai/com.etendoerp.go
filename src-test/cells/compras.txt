@@ -6,7 +6,7 @@
 # Tests comunes a ventas y compras (src-test/cells/compartidos/ventas-compras.txt)
 @incluye ventas-compras
 
-# --- con mocks (69)
+# --- con mocks (71)
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerTest
@@ -39,9 +39,11 @@ com.etendoerp.go.schemaforge.InvoiceInboxMarkReviewedTest
 com.etendoerp.go.schemaforge.InvoiceInboxMessagesTest
 com.etendoerp.go.schemaforge.InvoiceInboxProcessorTest
 com.etendoerp.go.schemaforge.InvoiceInboxReviewTest
+com.etendoerp.go.schemaforge.InvoiceInboxReviewTimeTest
 com.etendoerp.go.schemaforge.InvoiceInboxStatusPolicyTest
 com.etendoerp.go.schemaforge.InvoiceInboxSummaryTest
 com.etendoerp.go.schemaforge.InvoiceInboxTelemetryTest
+com.etendoerp.go.schemaforge.InvoiceInboxTimingTest
 com.etendoerp.go.schemaforge.InvoiceInboxUploadEndpointTest
 com.etendoerp.go.schemaforge.InvoiceInboxValidatorTest
 com.etendoerp.go.schemaforge.InvoiceInboxVendorStateTest
@@ -77,7 +79,7 @@ com.etendoerp.go.schemaforge.ocr.OcrUnitMatcherTest
 com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheckTest
 com.etendoerp.go.schemaforge.ocr.TaxIdNormalizerTest
 
-# --- integración (BD) (16)
+# --- integración (BD) (19)
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerNegativeQuantityIntegrationTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerGrossAmountIntegrationTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerNegativeQuantityIntegrationTest
@@ -89,6 +91,9 @@ com.etendoerp.go.schemaforge.InvoiceInboxDiscardIntegrationTest
 com.etendoerp.go.schemaforge.InvoiceInboxIntakeIntegrationTest
 com.etendoerp.go.schemaforge.InvoiceInboxPriceListIntegrationTest
 com.etendoerp.go.schemaforge.InvoiceInboxProcessorInboxDuplicatesIntegrationTest
+com.etendoerp.go.schemaforge.InvoiceInboxReprocessIntegrationTest
+com.etendoerp.go.schemaforge.InvoiceInboxReviewTimeIntegrationTest
+com.etendoerp.go.schemaforge.InvoiceInboxTimingIntegrationTest
 com.etendoerp.go.schemaforge.InvoiceInboxWorkStoreIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsProductDefaultsIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTaxCurrencyIntegrationTest

@@ -126,6 +126,12 @@ class NeoBuiltInEndpointHandler {
       servlet.writeResponse(response, InvoiceInboxReprocess.handle(request));
       return true;
     }
+    // ETP-6615: review time of inbox documents. Same delegation again: the flag, the access check
+    // and the work live in InvoiceInboxReviewTime.
+    if (InvoiceInboxReviewTime.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxReviewTime.handle(request));
+      return true;
+    }
     AbstractFiscalHandler fiscalHandler = fiscalHandlerFor(pathInfo.specName);
     if (fiscalHandler != null) {
       fiscalHandler.handle(pathInfo.entityName, method, request, response);

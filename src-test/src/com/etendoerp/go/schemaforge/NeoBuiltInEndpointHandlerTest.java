@@ -1901,6 +1901,88 @@ public class NeoBuiltInEndpointHandlerTest {
   }
 
   /**
+   * ETP-6615 — {@code POST /invoice-inbox/review-time} delegates to the review-time endpoint and
+   * writes the answer it returns; the branch itself decides nothing (flag, access and body are the
+   * endpoint's).
+   */
+  @Test
+  public void handleInvoiceInboxReviewTimePostDelegatesToTheEndpointAndWritesItsResponse()
+      throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    NeoResponse answer = NeoResponse.ok(new JSONObject());
+
+    try (MockedStatic<InvoiceInboxReviewTime> endpoint =
+        mockStatic(InvoiceInboxReviewTime.class)) {
+      endpoint.when(() -> InvoiceInboxReviewTime.serves(any(), any(), any())).thenCallRealMethod();
+      endpoint.when(() -> InvoiceInboxReviewTime.handle(request)).thenReturn(answer);
+
+      boolean handled = handler.handle(
+          new NeoServlet.NeoPathInfo("invoice-inbox", "review-time", null), "POST", request,
+          response);
+
+      assertTrue(handled);
+      verify(servlet).writeResponse(response, answer);
+      endpoint.verify(() -> InvoiceInboxReviewTime.handle(request));
+    }
+  }
+
+  /**
+   * ETP-6615 — the branch is exact: another verb on the path, another entity of the invoice-inbox
+   * spec or another spec is not the review-time endpoint's. The upload and reprocess routes keep
+   * their own answers.
+   */
+  @Test
+  public void handleInvoiceInboxOtherVerbOrEntityDoesNotTakeTheReviewTimeBranch() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+
+    try (MockedStatic<InvoiceInboxReviewTime> endpoint =
+        mockStatic(InvoiceInboxReviewTime.class)) {
+      endpoint.when(() -> InvoiceInboxReviewTime.serves(any(), any(), any())).thenCallRealMethod();
+
+      assertFalse(handler.handle(new NeoServlet.NeoPathInfo("invoice-inbox", "review-time", null),
+          "GET", request, response));
+      assertFalse(handler.handle(new NeoServlet.NeoPathInfo("invoice-inbox", "header", null),
+          "POST", request, response));
+      assertFalse(handler.handle(new NeoServlet.NeoPathInfo("purchase-invoice", "review-time", null),
+          "POST", request, response));
+
+      endpoint.verify(() -> InvoiceInboxReviewTime.handle(any()), never());
+      verify(servlet, never()).writeResponse(any(), any());
+    }
+  }
+
+  /**
+   * ETP-6615 — the new branch does not capture the neighbours: {@code upload} still goes to the
+   * upload endpoint and never to the review-time one.
+   */
+  @Test
+  public void handleInvoiceInboxUploadStillGoesToTheUploadEndpointNotToReviewTime()
+      throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    HttpServletResponse response = mock(HttpServletResponse.class);
+    NeoResponse answer = NeoResponse.ok(new JSONObject());
+
+    try (MockedStatic<InvoiceInboxUploadEndpoint> upload =
+        mockStatic(InvoiceInboxUploadEndpoint.class);
+        MockedStatic<InvoiceInboxReviewTime> reviewTime =
+            mockStatic(InvoiceInboxReviewTime.class)) {
+      upload.when(() -> InvoiceInboxUploadEndpoint.serves(any(), any(), any()))
+          .thenCallRealMethod();
+      upload.when(() -> InvoiceInboxUploadEndpoint.handle(request)).thenReturn(answer);
+      reviewTime.when(() -> InvoiceInboxReviewTime.serves(any(), any(), any()))
+          .thenCallRealMethod();
+
+      assertTrue(handler.handle(new NeoServlet.NeoPathInfo("invoice-inbox", "upload", null),
+          "POST", request, response));
+
+      verify(servlet).writeResponse(response, answer);
+      reviewTime.verify(() -> InvoiceInboxReviewTime.handle(any()), never());
+    }
+  }
+
+  /**
    * ETP-4570 — default answers of a mocked {@link NeoAttachmentAuthorizer}: the parent-record
    * authorization allows, the write tier (null) allows, and {@code notFound()} is the real one.
    */
