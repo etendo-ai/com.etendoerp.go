@@ -111,6 +111,15 @@ Six call sites, one policy.
 > authorized before every listing; removing them is left to a follow-up. MCP callers of the
 > helpers are not covered by this change.
 >
+> **Proxy windows in the parent check (ETP-5540, 2026-12-14):** a table listed in
+> `PROXY_WINDOWS_BY_TABLE` (today `ETGO_Fiscal_Decl`) is reachable by its proxy window as well
+> as by entity access: READ needs the role to reach the proxy window, WRITE needs it editable.
+> Only the entity-access step is replaced. The record checks (exists, active, client/org via
+> `TenantOwnership`) apply exactly as for any other table. Without this, ETP-4570 answered `404`
+> to Finance on every justificante list and upload: Finance reaches the fiscal models only
+> through Tax Report, and so holds no entity access to `ETGO_Fiscal_Decl`, while the proxy was
+> only honoured by the later write tier (ETP-5205).
+>
 > **Implementation status (ETP-5205, 2026-09-29):** a first slice of `NeoAttachmentAuthorizer`
 > exists and covers only the **window-access tier for WRITE** operations (upload, delete,
 > description, mark-main): the role needs editable access to at least one active window showing
@@ -224,6 +233,7 @@ Every cell must have a test. This is the PRD's acceptance criterion, expressed c
 | S6 | Attachment ID that **does not exist** | ❌ `404` — byte-identical to S2–S5 |
 | S7 | Client-supplied `tableName`/`recordId` **mismatching** the attachment's real parent | ❌ `404` (no fallback to client context) |
 | S8 | Legitimate **multi-org / administrator** role with broad readable orgs | ✅ allow, via the normal permission model (D4) |
+| S9 | No entity access to a **proxied** table (`PROXY_WINDOWS_BY_TABLE`), but access to its proxy window (e.g. Finance via Tax Report on `ETGO_Fiscal_Decl`) | ✅ allow at the proxy window's tier (READ: any access, WRITE: editable); S3–S5 still apply (ETP-5540) |
 
 **Operations** — every scenario above is exercised for each:
 
