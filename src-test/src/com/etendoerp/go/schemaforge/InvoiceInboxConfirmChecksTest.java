@@ -274,6 +274,22 @@ class InvoiceInboxConfirmChecksTest {
   // ------------------------------------------------------------------ the references
 
   @Test
+  @DisplayName("ETP-6361: a new vendor's address gap is vendor_address_incomplete with the fields to fill")
+  void incompleteNewVendorAddress() throws Exception {
+    JSONObject gap = new JSONObject(
+        "{structured:true,require:'all',fields:['address','city']}");
+    verdict(new InvoiceInboxValidator.Result(List.of("vendorAddress"), "MISSING_FIELDS",
+        new JSONObject().put("vendorAddress", gap)));
+
+    NeoResponse response = preflight(document(NEW_VENDOR, "[]"));
+
+    assertRefusal(response, 422, "vendor_address_incomplete");
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("[\"address\",\"city\"]", error.getJSONArray("fields").toString());
+    assertEquals("all", error.getString("require"));
+  }
+
+  @Test
   @DisplayName("a linked vendor that no longer resolves for the tenant is vendor_address_missing")
   void aStaleVendor() throws Exception {
     when(lookups.vendorById("V1")).thenReturn(Optional.empty());
