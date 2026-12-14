@@ -24,6 +24,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -116,6 +117,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
   private MockedStatic<InvoiceCompletionService> completion;
   private MockedStatic<InvoiceInboxConfirmAttachment> attachment;
   private MockedStatic<InvoiceInboxTelemetry> telemetry;
+  private MockedStatic<InvoiceInboxTiming> timing;
 
   @Before
   public void prepareContext() {
@@ -138,12 +140,17 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
     completion = Mockito.mockStatic(InvoiceCompletionService.class);
     attachment = Mockito.mockStatic(InvoiceInboxConfirmAttachment.class);
     telemetry = Mockito.mockStatic(InvoiceInboxTelemetry.class);
+    // The freeze commits a transaction of its own and the completion is mocked here: not run.
+    timing = Mockito.mockStatic(InvoiceInboxTiming.class, invocation -> "freezeAtConfirm".equals(
+        invocation.getMethod().getName()) ? InvoiceInboxTiming.Times.NONE
+        : invocation.callRealMethod());
   }
 
   @After
   public void cleanUp() {
     RequestContext.get().setRequest(null);
     NeoExtensionIndex.invalidate();
+    timing.close();
     telemetry.close();
     attachment.close();
     completion.close();
@@ -234,7 +241,7 @@ public class InvoiceInboxConfirmIntegrationTest extends WeldBaseTest {
         OBContext.getOBContext()), Mockito.times(1));
     attachment.verify(() -> InvoiceInboxConfirmAttachment.attach(id, invoiceId),
         Mockito.times(1));
-    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(false, CLIENT_ID),
+    telemetry.verify(() -> InvoiceInboxTelemetry.documentConfirmed(eq(false), eq(CLIENT_ID), any()),
         Mockito.times(1));
   }
 

@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -32,6 +34,7 @@ import static org.mockito.Mockito.when;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
@@ -46,6 +49,7 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -79,6 +83,7 @@ class InvoiceInboxIntakeTest {
   private MockedStatic<NeoAttachmentStore> store;
   private MockedStatic<OBMessageUtils> messages;
   private OBDal dal;
+  private org.hibernate.Session session;
   private OBProvider provider;
   private Client client;
   private Organization organization;
@@ -97,6 +102,9 @@ class InvoiceInboxIntakeTest {
     organization = mock(Organization.class);
     when(dal.get(Client.class, CLIENT_ID)).thenReturn(client);
     when(dal.get(Organization.class, ORG_ID)).thenReturn(organization);
+    // The native statement that starts the extraction clock (ETP-6615).
+    session = mock(org.hibernate.Session.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+    when(dal.getSession()).thenReturn(session);
     dalStatic = mockStatic(OBDal.class);
     dalStatic.when(OBDal::getInstance).thenReturn(dal);
     providerStatic = mockStatic(OBProvider.class);
@@ -335,6 +343,11 @@ class InvoiceInboxIntakeTest {
     verify(row).setReviewed(false);
     // ETP-6048: a new row is waiting for the worker, never claimed (no lease) and not processed yet.
     verify(row).setProcessingAttempts(0L);
+    // ETP-6615: measured from the start (NULL would mean "not measured"); the rest is native SQL.
+    verify(row).setExtractionSeconds(BigDecimal.ZERO);
+    verify(row).setReviewSeconds(BigDecimal.ZERO);
+    verify(row, never()).setProcessingSeconds(any());
+    verify(row, never()).setExtractionStarted(any());
     verify(row, never()).setProcessingLease(any());
     verify(row, never()).setProcessedAt(any());
     verify(row, never()).setErrorCode(any());
@@ -356,6 +369,55 @@ class InvoiceInboxIntakeTest {
     verify(dal, never()).rollbackAndClose();
     assertTrue(warnings.isEmpty(), warnings.toString());
     assertTempFileRemoved();
+  }
+
+  @Test
+  @DisplayName("the extraction clock is started by one native statement, after the store accepted and before the commit")
+  void theExtractionClockStartsInTheIngestTransaction() {
+    IncomingDocument row = rowWithId("ROW-1");
+    providerReturns(row);
+    storeAnswers(upload -> created());
+
+    InvoiceInboxIntake.Result result =
+        InvoiceInboxIntake.ingest(part(10), "invoice.pdf", CLIENT_ID, ORG_ID);
+
+    assertTrue(result.isAccepted());
+    org.mockito.InOrder order = inOrder(session, dal);
+    order.verify(session).createNativeQuery(contains("extraction_started = now()"));
+    order.verify(dal).commitAndClose();
+    verify(session, org.mockito.Mockito.times(1)).createNativeQuery(contains("extraction_started"));
+  }
+
+  @Test
+  @DisplayName("a file the store rejected never starts a clock: no native statement, no commit")
+  void aRejectedFileNeverStartsTheClock() {
+    IncomingDocument row = rowWithId("ROW-1");
+    providerReturns(row);
+    storeAnswers(upload -> NeoResponse.error(400, "bad content"));
+
+    InvoiceInboxIntake.Result result =
+        InvoiceInboxIntake.ingest(part(10), "invoice.pdf", CLIENT_ID, ORG_ID);
+
+    assertFalse(result.isAccepted());
+    verify(session, never()).createNativeQuery(contains("extraction_started"));
+    verify(dal, never()).commitAndClose();
+  }
+
+  @Test
+  @DisplayName("a failure of the clock statement rejects the file as store_failed and commits nothing")
+  void aFailingClockStatementRejectsTheFile() {
+    IncomingDocument row = rowWithId("ROW-1");
+    providerReturns(row);
+    storeAnswers(upload -> created());
+    doThrow(new IllegalStateException("db down")).when(session)
+        .createNativeQuery(contains("extraction_started"));
+
+    InvoiceInboxIntake.Result result =
+        InvoiceInboxIntake.ingest(part(10), "invoice.pdf", CLIENT_ID, ORG_ID);
+
+    assertFalse(result.isAccepted());
+    assertEquals("store_failed", result.getCode());
+    verify(dal, never()).commitAndClose();
   }
 
   // ---------------------------------------------------------------- the attachment store answers

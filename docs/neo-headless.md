@@ -328,6 +328,26 @@ strict order:
 3. **Run the callout cascade** (`NeoDefaultsCascadeHelper.executeCalloutCascadeForCreate`),
    passing the *step-1 snapshot* as `protectedFields` — never a snapshot taken after step 2.
 
+**A child tab's cascade needs its parent record (ETP-6277).** The defaults cascade and the
+create cascade (and the trigger-field re-fire used by the MCP write path) are skipped when the tab
+is a child tab (`tabLevel > 0`) and the form state names no parent record — neither the parent key
+(`parentId`, or the parent property in the create body) nor the record's own `id`
+(`CalloutRequestBuilder.lacksParentRecord`, structural: tab level, parent tab, parent key
+column; it resolves the key with the same steps as the callout request, so the two cannot
+disagree). Classic never fires a line callout without its header, and core callouts such as
+`SL_Order_Amt` read the header unguarded: with an empty `inpcOrderId` they threw
+`Index 0 out of bounds for length 0`, five times per `GET .../lines/defaults` without `parentId`.
+The skipped callouts produced nothing in the response anyway (the cascade swallows their error),
+so the response does not change; the skip is logged at DEBUG only (an agent may call a parentless
+`/defaults` often). The interactive `POST .../callout` endpoint is not guarded: a direct call is an
+explicit request for that callout and still answers `500 Callout execution failed: <message>`.
+Every callout failure is logged as `Error executing callout: <message> (callout=<class>
+field=<field> spec=<spec> entity=<entity> tab=<AD_Tab id>)` — the message prefix is the Datadog
+fingerprint and must stay first; unresolved parts print `?`. The production log forwarder indexes
+only the first line of an event, so the stack trace is not searchable in Datadog (follow-up:
+Forward multi-line Java stack traces to Datadog). The callout that threw is still core's:
+follow-up: Guard SL_Order_Amt against an order that is not found.
+
 Only fields present in the step-1 snapshot are protected from callout overwrite; a field the
 backend itself filled in during step 2 with a generic, context-agnostic default is **not**
 protected and can be corrected by a callout that resolves a more specific value from a field the
@@ -1626,7 +1646,13 @@ classification.)
   The GO app never offers Reactivate on a draft (row action and form gated on `CO`); the only UI
   path that can send it is the bulk "Procesar" over a mixed draft+completed selection with
   "Reactivar" chosen, where a draft row already failed and now fails with this sentence instead.
-- All three live in `NeoProcessService.executeDbProcedure`, which MCP (`etendo_action`, and each
+- **A feature may refuse the DocAction before it runs (ETP-6693).** After the checks above and
+  before anything is written on the record, the CDI-discovered `NeoRecordProcessGuard`s are asked
+  with the DocAction value that will actually run; a refusal answers the same `422 business_rule`
+  envelope, plus `error.field` when the guard names one. Only the DocAction procedure itself is
+  guarded. The extension point, its call sites and its limits are in §5.3.8; its first user is the
+  custom-fields completion guard (`ETGO_CustomFieldMandatoryMissing`).
+- All of these live in `NeoProcessService.executeDbProcedure`, which MCP (`etendo_action`, and each
   document of `etendo_action_batch`, where it is that document's `ok:false` result while the
   others carry on) also reaches, so every channel behaves the same; MCP reads `status >= 400` and
   the flat body, so the 422 needs no change there. No divergence to declare in §4.12.9.
@@ -1857,6 +1883,10 @@ Button actions are fields whose AD_Column has `AD_Reference_ID = '28'` (Button t
 The `recordId` from the URL path is injected into the process parameters automatically. Request body contains additional process parameters as JSON.
 
 Process access is checked before execution. If the current role lacks access to the process, the request returns `403 Forbidden`.
+
+Right before the process runs (classic or OBUIAPP), the CDI-discovered `NeoRecordProcessGuard`s are asked through
+`NeoRecordProcessGuards.beforeButton` with the button's database column name; a refusal answers `422 business_rule`
+and the process does not run (ETP-6693, §5.3.8).
 
 #### 4.3.7 Asynchronous batch jobs — `async:true`, status polling, cancel (ETP-5677)
 
@@ -2505,6 +2535,23 @@ Multi-node safe: the claim is
 WHERE status = 'PROCESSING' AND (processing_lease IS NULL OR processing_lease < now())
 AND processing_attempts < 3` (database clock; 1 row updated = this node owns the pass).
 
+**The extraction clock (ETP-6615).** The row measures how long it was in `PROCESSING`, with the
+database clock (wall time: it includes queue time and worker or OCR outages, and a row whose values
+exceed 0-86400 s keeps them but its confirmed event is sent without the three properties, see
+`docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current pass, `NULL` outside `PROCESSING`) and
+`EXTRACTION_SECONDS` (sum of all passes, reprocesses included). `InvoiceInboxIntake.ingest` starts it
+(`extraction_started = now()` just before the commit; the new row also gets `extraction_seconds = 0`,
+`review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it, keeping the sum. It stops, in the
+very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at every exit of
+`PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease` (the release branch is NOT an
+exit: the row stays `PROCESSING`), `failExhausted`, and the final writes `persist` /
+`persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the commit). A
+row created before the columns keeps `NULL` for ever ("not measured", see Confirm). All four columns
+are written with native SQL that never sets `UPDATED`, so none of it can make the open panel's token
+stale; consequently **any DAL writer of an inbox row must take `FOR UPDATE` BEFORE loading it**
+(Apply, MarkReviewed, ConfirmWork, the Processor already do), or its flush would overwrite seconds a
+concurrent time write just added.
+
 **One document, one isolated unit.** Context: the row's user, client and organization with the
 user's default role (else any active role of the user in the client), admin mode; access is not
 re-validated on resume. The OCR runs outside any transaction; the extraction is stored write-once
@@ -3095,7 +3142,8 @@ dropped on the next write.
   still translates the refusals by `error.code` / failure code.
 
 **Confirm (ETP-6051): `confirm`.** `POST /sws/neo/invoice-inbox/header/{id}/action/confirm`, optional body
-`{"updated": "<token>"}` (no other key), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
+`{"updated": "<token>", "timing": {"shareMs": n}}` (no other key; `timing` is ETP-6615, see the KPI
+bullet), served by `InvoiceInboxHeaderHandler` (class `InvoiceInboxConfirm`,
 split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`, `...Attachment`,
 `...Failure`). ONE document per request: a batch is the SPA sending one request per document, so a
 failure never touches its neighbours. Hidden from MCP like the other actions of the inbox (§4.12.9).
@@ -3222,9 +3270,45 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   never compared**: a document whose printed total differs from its lines is created with the lines' total,
   like any purchase invoice (product decision 4: the mismatch warns and does not block).
 - **KPI.** The confirm NEVER writes `ADJUSTED`. After the commit, only on the first transition, it emits
-  `backend_invoice_inbox_document_confirmed` {`adjusted`, `account_id`} (`InvoiceInboxTelemetry`, same bounded
+  `backend_invoice_inbox_document_confirmed` {`adjusted`, `account_id`, and (ETP-6615) `extraction_seconds`,
+  `review_seconds`, `processing_seconds`} (`InvoiceInboxTelemetry`, same bounded
   background sender as the other backend KPIs; `adjusted` added to the telemetry allow-list). The row is the
   source of truth (`status = CONFIRMED`, `adjusted`); the event can be re-derived.
+- **Processing time (ETP-6615).** Four nullable columns of `ETGO_INCOMING_DOCUMENT` (AD columns, no `AD_FIELD`):
+  `EXTRACTION_SECONDS`, `REVIEW_SECONDS`, `PROCESSING_SECONDS` (`DECIMAL(14,3)`, DAL `extractionSeconds` /
+  `reviewSeconds` / `processingSeconds`) and `EXTRACTION_STARTED` (`TIMESTAMP`, internal clock, `NULL` outside
+  `PROCESSING`). `processing_seconds = extraction_seconds + review_seconds`, written ONCE, right
+  after the confirm unit commits, by `InvoiceInboxTiming.freezeAtConfirm` (own short transaction, native
+  `UPDATE ... WHERE status = 'CONFIRMED' AND processing_seconds IS NULL RETURNING ...`; it never throws: a failure
+  is logged and the document stays confirmed without times). Before the sum, `review_seconds` receives the
+  confirm's share: `timing.shareMs` of the body (the SPA's batch dialog time divided by the number of documents,
+  clamped to 600000 ms; a malformed `timing` is IGNORED, never refused) plus the server's own duration of this
+  confirm (entry of `InvoiceInboxConfirm.confirm` to after the commit, capped at 600 s). The network round trip of
+  the confirm request is not counted (accepted, documented debt). An `alreadyConfirmed` answer and a failed
+  confirm never reach the freeze, so a retry freezes once and emits once. **Deploy order:** an older backend
+  answers 400 to a body carrying `timing`, so this backend must be live before the SPA that sends it. The event
+  carries the three times only when all three are known and each is within 0-86400 s (Doubles rounded to one
+  decimal); otherwise none. `NULL` means "not measured": a document created before the columns existed has
+  `NULL`s for ever (SQL `NULL` arithmetic) and its event has no times; nothing defaults to 0. They are
+  allow-listed and bounded 0-86400 in `NeoTelemetryService` (see `docs/backend-observability.md`); `durationMs`
+  is a different property (milliseconds) and is not reused.
+- **Review time (ETP-6615): `POST /sws/neo/invoice-inbox/review-time`** (`InvoiceInboxReviewTime`, built-in endpoint
+  routed by one delegating branch in `NeoBuiltInEndpointHandler`, like the upload and the reprocess; flag first
+  `403 feature_disabled`, then window access `403 access_denied`). Body `{"entries":[{"id":"<32hex>","ms":41230,
+  "source":"panel"|"upload"}]}`: 1 to 50 entries, body at most 16 KB, `ms` a finite whole number at least 0
+  (`400 invalid_request` otherwise, nothing applied). `200 {applied, ignored, results:[{id, outcome:
+  applied|ignored, reason}]}`, one result per distinct id in request order; `reason` is `not_found` (also another
+  client's id), `org_not_allowed`, `confirmed`, `discarded` or `not_measured` (a row created before the columns).
+  The seconds are added to `REVIEW_SECONDS` by one native statement per document (`InvoiceInboxTiming.addReview`):
+  `SET review_seconds = LEAST(review_seconds + :s, 14400) WHERE status IN ('PROCESSING','PENDING_REVIEW','READY',
+  'ERROR') AND review_seconds IS NOT NULL AND ad_client_id IN (readable clients)`. `PROCESSING` is accepted on
+  purpose (the upload share arrives while the documents are still being read); `IS NOT NULL` is mandatory because
+  Postgres `LEAST`/`GREATEST` ignore `NULL`. Caps clamp, never reject: a `panel` report adds at most 300000 ms, the
+  `upload` share of a document at most 600000 ms (ids repeated in the body are summed per source BEFORE the cap),
+  and the lifetime `review_seconds` is capped at 14400 s (4 h). One transaction per request. A built-in endpoint
+  and not an action of the spec because it carries many documents per call and an action run emits
+  `neo.write.completed`: a ping every 30 seconds would pollute the usage telemetry. REST only (not an MCP tool).
+  The write never sets `UPDATED`, so a ping never makes the panel's token stale (no `409 stale_document`).
 - **New summary columns** of `ETGO_INCOMING_DOCUMENT`, synced by `InvoiceInboxSummary` on every save and
   exposed as read-only fields of the `invoice-inbox` spec: `ERROR_DETAIL` (`errorDetail`, varchar 2000),
   `C_CURRENCY_ID` (`currency`, the document currency), `NEW_PRODUCTS` (`newProducts`, lines whose product
@@ -3304,7 +3388,9 @@ implements is `docs/plans/ETP-6361-api-contract.md`; the behaviour, in short:
   `200 {queued, skipped, results:[{id, outcome: queued|skipped, status, reason}]}` in request order; `reason` is
   `processing`, `confirmed`, `discarded`, `not_found` (also another client's id) or `org_not_allowed`.
   `PENDING_REVIEW`, `READY` and `ERROR` rows are requeued in ONE conditional statement (`PROCESSING`, lease and
-  attempts cleared, `error_code` cleared, `reviewed` cleared) and committed before the worker is told. The
+  attempts cleared, `error_code` cleared, `reviewed` cleared, and (ETP-6615) the extraction clock restarted with
+  `extraction_started = now()`, the accumulated `extraction_seconds` and `review_seconds` untouched) and committed
+  before the worker is told. The
   `ERROR_DETAIL` of the requeued row holds the marker `{"v":1,"code":"reprocess",...}` (no schema change): that is
   what makes the claimed pass a reprocess. The worker (`InvoiceInboxProcessor.reprocess`) makes ONE new OCR call,
   builds the new document, and lays the user's edits over it (`InvoiceInboxReprocessMerge`): an edit is whatever the
@@ -11973,6 +12059,103 @@ changing a range never changes an existing invoice.
 The reads of `SMFCR_RULE` / `SMFCR_SYNC_LOG` are guarded by the runtime model, but
 `com.etendoerp.go` declares no dependency on `com.smf.currency.conversionrate` (the spec's
 `EM_SMFCR_Is_Synced` field already requires it).
+
+#### 5.3.8 Checks before a record is processed — `NeoRecordProcessGuard` (ETP-6693)
+
+A `NeoHandler` / `@NeoExtension` belongs to **one** entity. Some features must check a record before it is
+processed on **every** window they declare (custom fields: "the mandatory fields are filled before completing"),
+so they cannot be one entity's customization, and shared code must not name their entities either.
+`NeoRecordProcessGuard` (`com.etendoerp.go.schemaforge`) is the generic, CDI-discovered extension point for that,
+modelled on `NeoListContributor` (the list-page / list-enrichment hook the same feature uses). Shared code reaches the
+guards only through the runner `NeoRecordProcessGuards`; it names no entity and no feature.
+
+**The contract.**
+
+| Method | Called | Answer |
+|---|---|---|
+| `boolean isActive()` | first, before the runner reads the record; must be cheap (typically the feature flag) | `false` skips the guard for this call, at no query cost (default `true`) |
+| `Refusal beforeDocAction(Tab tab, String recordId, String docAction)` | before a DocAction-style procedure, or the invoice completion that replaces it | `null` lets it run; a `Refusal` stops it (default `null`) |
+| `Refusal beforeButton(Tab tab, String recordId, String buttonColumn)` | before the process of a button column (`buttonColumn` is its database name, e.g. `Processing`) | same |
+
+`Refusal(messageKey, message, field)`: the `neo_hints` / `AD_MESSAGE` key (published in `messageKeys`), the text
+already worded in the request language (`NeoMessageText.text(...)`), and the field the refusal is about (published in
+`error.field`; `null` for none). `NeoRecordProcessGuards.response` turns it into the same `422 business_rule`
+envelope as a refusal of the procedure itself (§4.3.9), so every guard answers alike:
+
+```json
+{ "status": "error",
+  "message": "Fill in the mandatory custom fields before completing: Project code, Region.",
+  "messageKeys": ["ETGO_CustomFieldMandatoryMissing"],
+  "error": { "status": 422, "code": "business_rule",
+             "message": "Fill in the mandatory custom fields before completing: Project code, Region.",
+             "messageKeys": ["ETGO_CustomFieldMandatoryMissing"],
+             "field": "<first missing definition id>" } }
+```
+
+**Call sites** — one per way a record is processed, so REST (`/action/...`), MCP `etendo_action` and each document of
+`etendo_action_batch` all pass through one of them:
+
+| Call site | Guard method | When it asks |
+|---|---|---|
+| `NeoProcessService.executeDbProcedure` (through `DbProcedurePreChecks.refusal`) | `beforeDocAction` | only when the procedure **is** the record's DocAction one: the request names a `docAction`, or the procedure is the process of the tab table's `DocAction` / `Processing` button column (structural: the AD column binding). Any other procedure on a draft (`UpdateLines`, `Calculate_Freight`, …) is not asked, although the stored DocAction of a draft is `CO`. The value passed is the one that will **run** (`DocActionResolution#docActionToRun`: the request's `docAction`, else the stored one — the SPA's Confirm sends `fieldValues.documentAction`). After the idempotency and reactivation checks of §4.3.9, before anything is written on the record |
+| `AbstractInvoiceHeaderHandler.refuseCompletionBeforeWrites` (sales and purchase invoice header handlers) | `beforeDocAction` with `CO` | on an invoice completion request, which replaces `C_Invoice_Post` so the call site above never sees it. Called next to `InvoiceCompletionLineGuard`, **before** the pre-completion writes (total discount, rectification codes): a pre-hook refusal would not roll them back |
+| `NeoButtonActionHelper.executeButtonActionCore` | `beforeButton` | every button process, classic or OBUIAPP, after the process-access check, right before it runs |
+
+**Rules for an implementation.**
+
+- Live in the feature's own package, be `@Dependent`, and implement the interface; `WeldUtils.getInstances` finds it.
+  No registration, no `ETGO_SF_ENTITY` row. Without a CDI container (a plain unit test of a caller) the runner
+  discovers nothing.
+- Decline cheaply (`null`) for any process you do not care about: the guards run before **every** DocAction procedure
+  and **every** button process. Put the feature flag in `isActive()`.
+- The guards are asked in discovery order; the first refusal wins and the rest are not asked.
+- A guard that **throws** fails the process: the exception propagates and the procedure never runs unchecked. On the
+  DB-procedure path only the DocAction lookup (not a DocAction record, or one this call cannot read) is swallowed, as
+  "nothing to guard". A guard that needs pending writes visible (an earlier operation of the same batch) flushes them
+  itself; a pending invalid write then surfaces there and fails the process.
+- Guards run in the caller's `OBContext` (not admin mode); take admin mode yourself if you read beyond the role's
+  access.
+- Branch on structure, never on identity (see "Extending NEO Headless" in the project `CLAUDE.md`): the runner names
+  no entity; what a guard applies to is the feature's own declaration (custom fields: the `CustomFieldTargets`
+  allowlist and its lock rule).
+
+**Minimal implementation:**
+
+```java
+@Dependent
+public class MyFeatureCompletionGuard implements NeoRecordProcessGuard {
+  @Override
+  public boolean isActive() {
+    return MyFeatureFlag.isEnabled();             // checked before the record is read
+  }
+
+  @Override
+  public Refusal beforeDocAction(Tab tab, String recordId, String docAction) {
+    if (!"CO".equals(docAction) || !appliesTo(tab)) {
+      return null;                                // decline: let the process run
+    }
+    String missing = whatIsMissing(tab, recordId);
+    return missing == null ? null
+        : new Refusal("ETGO_MyFeatureMissing",
+            NeoMessageText.text("ETGO_MyFeatureMissing", (Object) missing), null);
+  }
+}
+```
+
+Pass a single `String` argument to `NeoMessageText.text` cast to `Object`, as above: passed bare, `text(key, name)`
+binds to the `text(String key, String language, Object... args)` overload, the name is taken as the language and the
+`{0}` placeholder is left unfilled (the bug fixed in both mandatory messages during ETP-6693).
+
+**Not covered, on purpose.** Documents generated and processed by other documents (invoices from orders, shipments and
+returns: `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ReturnInvoiceSupport`,
+`InvoiceInboxConfirmWork`) and payments registered or confirmed from an invoice (`PaymentRegistrationService`,
+`PaymentDraftEditService#confirmDraftPayment`) are processed by services that call none of the three sites, so no guard
+is asked there. For custom fields this is the open deferred item `mandatory-not-enforced-system-generated` of the
+`custom-fields` flag (`flags-registry.json`). A new path that processes a record on the user's behalf must call the
+runner, or be added to that list.
+
+**The one implementation today:** `CustomFieldsCompletionGuard` — see `docs/product-attributes.md` → "Completion
+guard" for its windows, the button each `PROCESSED` window completes with, and its limits.
 
 ## 6. Parent-Child Tab Filtering
 
