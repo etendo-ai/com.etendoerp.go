@@ -141,6 +141,13 @@ public class NeoTelemetryService {
   private static final String PROP_AI_RECOMMENDATION_ACCEPTED = "ai_recommendation_accepted";
   private static final String PROP_ADJUSTED = "adjusted";
   /**
+   * ETP-6615: seconds a confirmed invoice inbox document took, split in the machine's reading, the
+   * person's review and their sum. Doubles of one decimal, bounded to one day.
+   */
+  private static final String PROP_EXTRACTION_SECONDS = "extraction_seconds";
+  private static final String PROP_REVIEW_SECONDS = "review_seconds";
+  private static final String PROP_PROCESSING_SECONDS = "processing_seconds";
+  /**
    * Customer portal KPI property keys (ETP-6209, {@code PortalKpiTelemetry}). Shape only:
    * {@code third_party} is a keyed HMAC pseudonym of the customer (never its id or name), the rest
    * are fixed vocabularies — the document type, the link's origin, the email piece.
@@ -259,6 +266,9 @@ public class NeoTelemetryService {
       PROP_INVOICE_TYPE,
       PROP_CURRENCY_ORIGIN,
       PROP_ADJUSTED,
+      PROP_EXTRACTION_SECONDS,
+      PROP_REVIEW_SECONDS,
+      PROP_PROCESSING_SECONDS,
       PROP_THIRD_PARTY,
       PROP_ENTRY_DOC_TYPE,
       PROP_ORIGIN,
@@ -663,6 +673,10 @@ public class NeoTelemetryService {
     // ETP-6247: distinct invoices of one remittance.
     bounds.put(PROP_INVOICE_COUNT, new NumericBounds(0, 1000000));
     bounds.put(PROP_HTTP_STATUS, new NumericBounds(100, 599));
+    // ETP-6615: seconds of one invoice inbox document; a day is far beyond any real value.
+    bounds.put(PROP_EXTRACTION_SECONDS, new NumericBounds(0, 86400));
+    bounds.put(PROP_REVIEW_SECONDS, new NumericBounds(0, 86400));
+    bounds.put(PROP_PROCESSING_SECONDS, new NumericBounds(0, 86400));
     bounds.put("position", new NumericBounds(0, 1000000));
     bounds.put(PROP_REQ_BYTES, new NumericBounds(0, 1000000000));
     bounds.put(PROP_RESP_BYTES, new NumericBounds(0, 1000000000));

@@ -30,9 +30,90 @@ warning until tables appear, a failure logs an error and the next event retries.
 `custom-fields` flag (`raw-sql-delete-orphans`). A definition, in turn, is deleted only when it has no values (see the
 NEO contract below).
 
-**Mandatory is not enforced yet.** A definition can be marked `mandatory`, but no write path checks it. It must be
-enforced before the feature is shown publicly: a precondition of the alpha rollout (ETP-6592), recorded as
-`mandatory-not-enforced` on the `custom-fields` flag.
+**Mandatory fields (ETP-6693).** A definition marked `mandatory` binds only while it is active, on every channel
+(REST single and batch, MCP, any DAL write):
+
+- **A mandatory value cannot be cleared**: `null` for it in a record write, `DELETE .../attributeValue/<id>`, or an
+  update setting the value's `active` to false answers 422 `business_rule` (`messageKeys:
+  [ETGO_CustomFieldMandatory]`, "{name} is mandatory: it cannot be left empty."), with the definition id in
+  `error.field` on the record write and the single-value endpoint (the `attributeValue` pre-hook,
+  `CustomFieldValueClearing`). `AttributeValueEventHandler` enforces it on every other write path, without the field.
+  It is checked after the tenant guard and the lock rule, so another client's row still answers the neutral 404 and a
+  closed record its lock refusal. Deleting the **record** still deletes its values: `CustomFieldRecordCleanup` is a
+  bulk HQL delete, which fires no value event.
+- **A record write must leave every active mandatory field of the window with a value**, sent in that write or
+  already stored (an inactive value row does not count). The first one left empty, in display order, is refused with
+  the same key, its id in `error.field`. A field made mandatory after the record got its values counts too. Creating
+  the business record is not gated: a record may exist without its custom fields until they are written or it is
+  completed. The single-value endpoint checks only the clearing rule above.
+- **Completing a record needs its mandatory fields**: 422 `business_rule` (`messageKeys:
+  [ETGO_CustomFieldMandatoryMissing]`, "Fill in the mandatory custom fields before completing: {names}."), the first
+  missing id in `error.field`. See "Completion guard" below.
+- **No retroactive validation**: marking a field mandatory is never refused because records lack it; they are refused
+  only when their custom fields are next written or the record is completed. Settings says so next to the toggle.
+- **A mandatory list keeps an option**: deactivating or deleting the last active option of an active mandatory list
+  field, and marking a list field mandatory (or reactivating it, or turning a mandatory field into a list) while it has
+  no active option, answer 422 `business_rule` (`messageKeys: [ETGO_CustomFieldMandatoryListNeedsOption]`). So a new
+  mandatory list field is created optional and marked mandatory once its options exist (Settings does it in that
+  order). Deleting the definition itself takes its options with it and is not refused for this reason.
+
+#### Completion guard
+
+`CustomFieldsCompletionGuard` implements the generic, CDI-discovered `NeoRecordProcessGuard` (`schemaforge`
+package, run by `NeoRecordProcessGuards`, modelled on `NeoListContributor`). Shared code calls the runner at the
+three places a record is processed, and names no entity:
+
+| Call site | Runs before | Windows it covers |
+|---|---|---|
+| `NeoProcessService.executeDbProcedure` (through `DbProcedurePreChecks.refusal`) | the DocAction procedure only — the request names a `docAction`, or the procedure is the one of the table's `DocAction` / `Processing` button column (any other procedure on a draft, e.g. `UpdateLines`, `Calculate_Freight`, `Generatetemplate`, is not checked although its stored DocAction is `CO`) — on the DocAction value that will **actually** run (`DocActionResolution#docActionToRun`: the request's `docAction`, else the stored one, which is what the SPA's Confirm sends `fieldValues.documentAction` for) | the `DOCUMENT` windows completed by `C_Order_Post` / `M_InOut_Post`: sales-quotation, sales-order, return-from-customer, purchase-order, return-to-vendor, goods-shipment, return-material-receipt, goods-receipt, return-to-vendor-shipment |
+| `AbstractInvoiceHeaderHandler.refuseCompletionBeforeWrites` (sales and purchase invoice handlers, next to `InvoiceCompletionLineGuard`) | the invoice completion, which replaces `C_Invoice_Post`; checked before the pre-completion writes (total discount, rectification codes), which a pre-hook refusal would not roll back | sales-invoice, purchase-invoice |
+| `NeoButtonActionHelper.executeButtonActionCore` | every button process, classic or OBUIAPP | the `PROCESSED` windows, on the button their allowlist entry declares (`CustomFieldTargets#completionButton`): `Processing` for goods-movements, internal-consumption and physical-inventory, `EM_APRM_Process_Payment` (Process Payment) for payment-in and payment-out |
+
+The guard declines unless the flag is on (`NeoRecordProcessGuard#isActive`, read before the runner loads the record), resolves the record's window structurally (the active mandatory
+definitions on the tab's table, grouped by window; the record's membership by the window's header-tab where clause),
+answers only for `DOCUMENT` windows on DocAction `CO` and `PROCESSED` windows on their declared button, and only while
+the record is still editable by its lock rule (a void, a reactivation or a process of a closed record is never
+checked). Other buttons of a `PROCESSED` window (generate lines, update quantities, add scheduled payments, remove a
+draft payment) are not completions and are not checked. A `NONE` window is never completed.
+
+The SPA shows the refusal as the generic action toast (V1; no DetailView change).
+
+Before reading the values the guard flushes the session, so values written earlier in the same transaction (a batch)
+count. A pending write that cannot flush, or any other failure inside the guard, fails the process: the runner
+propagates it and the procedure never runs unchecked. The extension point itself (contract, call sites, rules for a
+new guard) is documented in `neo-headless.md` §5.3.8.
+
+**Not guarded, on purpose:** documents generated by other documents (`CreateDraftInvoiceHandler`,
+`CreatePurchaseInvoiceHandler`, `ReturnInvoiceSupport`, `InvoiceInboxConfirmWork`) and payments registered or
+confirmed from an invoice (`PaymentRegistrationService`, `PaymentDraftEditService#confirmDraftPayment`) are processed
+by services that call none of the three sites. Recorded as `mandatory-not-enforced-system-generated` on the
+`custom-fields` flag. Once such a document or payment is completed, its custom fields lock (`DOCUMENT` /
+`PROCESSED`), so a mandatory field left empty there cannot be filled afterwards from the app.
+
+#### Mandatory messages
+
+| Key | English (`neo_hints_en`) | Spanish (`neo_hints_es`) |
+|---|---|---|
+| `ETGO_CustomFieldMandatory` | `{0} is mandatory: it cannot be left empty.` | `{0} es obligatorio: no puede quedar vacío.` |
+| `ETGO_CustomFieldMandatoryMissing` | `Fill in the mandatory custom fields before completing: {0}.` | `Completa los campos personalizados obligatorios antes de completar: {0}.` |
+| `ETGO_CustomFieldMandatoryListNeedsOption` | `A mandatory list field needs at least one active option.` | `Un campo de lista obligatorio necesita al menos una opción activa.` |
+
+`{0}` is the field's name for `ETGO_CustomFieldMandatory`, and the names of every missing field, comma-separated, in
+display order, for `ETGO_CustomFieldMandatoryMissing`. They are catalog keys only (`NeoMessageText`), in the request
+language.
+
+#### Known limitations (mandatory)
+
+- **`error.field` only where NEO raises the refusal itself.** The record write (`POST .../attributeValue` with
+  `values`), the single-value pre-hook (`DELETE`, or `active` set to false, on `.../attributeValue/<id>`) and the
+  completion guard name the definition in `error.field`. A refusal raised by a DAL event handler on any other path
+  (`AttributeValueEventHandler`, `AttributeOptionEventHandler`, `AttributeDefinitionEventHandler`) carries the key and
+  its text but no `error.field`; `ETGO_CustomFieldMandatoryListNeedsOption` never names a field.
+- **Windows whose header-tab where clause has `@token@` placeholders are skipped by the completion guard.** A
+  header-level check cannot resolve them (`CustomFieldTargets#windowFilter` fails closed, so such a window cannot
+  receive values either); the guard logs a warning (`Mandatory custom fields not checked on window <spec>`) and lets
+  the process run.
+- **Generated documents and payments** are not checked (above, `mandatory-not-enforced-system-generated`).
 
 A definition applies to every record of its window. Custom fields V1 dropped the PoC's per-category scoping
 (decision 2026-12-03): there is no categorizer configuration and no scope rows.
@@ -151,6 +232,9 @@ filter/sort list query. A header clause with `@token@` placeholders fails closed
   | `ETGO_CustomFieldOptionInUse` | renaming the key of, deactivating or deleting an option a value uses (relabelling `name` is allowed) |
   | `ETGO_CustomFieldRecordNotEditable` / `ETGO_CustomFieldRecordProcessed` | creating, changing or deleting a value of a record its window's lock rule closes (ETP-6588): the first for a document out of draft (`DOCUMENT`), the second for a processed record of a window without draft (`PROCESSED`: payments, inventory, consumption, goods movements) |
   | `ETGO_CustomFieldDefinitionInUse` | deleting a definition that has values; deactivate it instead (ETP-6588) |
+  | `ETGO_CustomFieldMandatory` | clearing the value of an active mandatory field: delete, or update setting `active` false (ETP-6693; `error.field` on the single-value endpoint) |
+  | `ETGO_CustomFieldMandatoryListNeedsOption` | deactivating or deleting the last active option of a mandatory list field, or making a list field mandatory without an active option (ETP-6693) |
+  | `ETGO_CustomFieldMandatoryMissing` | completing a record whose active mandatory fields have no value; the first missing id in `error.field` (ETP-6693, completion guard) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
 - The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
@@ -174,8 +258,9 @@ organization, active, and inside the window's header-tab where clause. The recor
   "values": { "<definitionId>": "text | number | yyyy-MM-dd | option key", "<definitionId>": null } }
 ```
 
-- Merge semantics: a definition that is not a key of `values` is left alone; `null` deletes its value; anything else
-  creates or replaces it. Every value is checked first, then all of them are written in the request's transaction;
+- Merge semantics: a definition that is not a key of `values` is left alone; `null` deletes its value (refused for an
+  active mandatory field, ETP-6693); anything else creates or replaces it. After the merge every active mandatory
+  field of the window must have a value, or nothing is written. Every value is checked first, then all of them are written in the request's transaction;
   a refusal raised while writing (the value event handler's) rolls the whole request back. Nothing is half written.
 - The keys are definition ids, as in a grid row's `_attributes` (decision 2026-12-09). NEO accepts nothing else: the
   public API (ETP-6584) exposes the readable code (`value`) to integrators and its gateway translates codes to ids
@@ -232,6 +317,7 @@ update and delete of a value through every path, the single-value endpoint and b
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |
 | blank text, a non-string for `T`/`L` | 422 `business_rule` (`ETGO_CustomFieldValueEmpty` / `ETGO_CustomFieldValueTypeMismatch`) |
 | a list key that is not an active option | 422 `business_rule` (`ETGO_CustomFieldEnumValueNotOption`) |
+| `null` for an active mandatory field, or a write that leaves one without a value (ETP-6693) | 422 `business_rule` (`ETGO_CustomFieldMandatory`) |
 
 A refusal tied to one key of `values` names it in `error.field`.
 
@@ -250,7 +336,8 @@ text. Shared NEO code reaches the feature only through the generic, CDI-discover
 `CustomFieldsListContributor` answers the list page when attribute filter/sort parameters are present (an entity's own
 `NeoHandler#listPage` wins) and enriches the list response only for an explicit `attrGrid=true` request. Only the
 REST list `GET` reaches it: the batch endpoint carries writes and deletes, never a list, so there is no batch path to
-diverge.
+diverge. The completion check reaches shared code the same way, through the CDI-discovered `NeoRecordProcessGuard`
+(`CustomFieldsCompletionGuard`, see "Completion guard").
 
 Product remains the original regression fixture. The integration suite also exercises a `BusinessPartner` definition,
 generic value create/read/update/delete, and the same attribute filter/sort HQL against the `BusinessPartner` DAL entity.
