@@ -79,25 +79,14 @@ public class ObserverFlushGuardTest {
       "schemaforge/NeoMessageText.java", "schemaforge/MessageKeyedException.java",
       "schemaforge/NeoRefusalException.java", "schemaforge/NeoHints.java");
 
-  /**
-   * A comment, a text block, a string or a char literal, matched in one left-to-right pass. Every
-   * repetition is a single-character class or unrolled ({@code normal*+(?:escape normal*+)*+}), so
-   * the match does not recurse once per character: a long literal cannot overflow the stack.
-   */
-  private static final Pattern NOISE = Pattern.compile("/\\*.*?\\*/|//[^\\n]*+"
-      + "|\"\"\".*?(?<!\\\\)\"\"\""
-      + "|\"[^\"\\\\\\n]*+(?:\\\\.[^\"\\\\\\n]*+)*+\""
-      + "|'(?:\\\\.|[^'\\\\])'", Pattern.DOTALL);
   /** Calls that flush the session before answering: no-argument forms only. */
   private static final Pattern FLUSHING_CALL = Pattern.compile(
-      "\\.(?:flush|getConnection)\\s*\\(\\s*\\)|\\bnew\\s+DalConnectionProvider\\s*\\(\\s*\\)");
+      "\\.(?:flush|getConnection)\\s*\\(\\s*\\)|\\bDalConnectionProvider\\s*\\(\\s*\\)");
   /** An observer parameter, also when other annotations (with arguments) sit beside it. */
   private static final Pattern OBSERVER_PARAMETER = Pattern.compile(
-      "@Observes(?:\\s+@[\\w.]+(?:\\s*\\([^()]*+\\))?)*+\\s+(?:final\\s+)?"
-          + "Entity(?:New|Update|Delete)Event\\b");
-  /** A method header; parameters may hold one level of parentheses, as in {@code @Priority(1)}. */
-  private static final Pattern METHOD_HEADER = Pattern.compile(
-      "(\\w+)\\s*\\(([^()]*+(?:\\([^()]*+\\)[^()]*+)*+)\\)\\s*(?:throws\\s+[\\w.,\\s]+)?\\{");
+      "@Observes\\b[^,]*?\\bEntity(?:New|Update|Delete)Event\\b");
+  /** What follows a method's parameter list: an optional throws clause, then its body. */
+  private static final Pattern HEADER_TAIL = Pattern.compile("\\s*(?:throws[\\w.,\\s]+)?\\{");
   private static final Pattern ABSTRACT_OBSERVER = Pattern.compile(
       "abstract\\s+class\\s+\\w+(?:<[^{]*?>)?\\s+extends\\s+EntityPersistenceEventObserver\\b");
   private static final Pattern CALL = Pattern.compile("\\b(\\w+)\\s*\\(");
@@ -114,7 +103,7 @@ public class ObserverFlushGuardTest {
         violations.add(sourceRoot().relativize(file) + ": " + violation);
       }
     }
-    assertEquals("DAL observers must not flush (use getConnection(false) or FlushMode.MANUAL): "
+    assertEquals("DAL observers must not flush (take getConnection(false)): "
         + violations, List.of(), violations);
   }
 
@@ -165,9 +154,10 @@ public class ObserverFlushGuardTest {
   public void anObserverWithAnnotatedParameterIsScanned() {
     String source = "class C {\n"
         + "  public void onDelete(@Observes @Priority(RUN_FIRST) EntityDeleteEvent event) {\n"
-        + "    ConnectionProvider cp = new DalConnectionProvider();\n  }\n}";
+        + "    ConnectionProvider cp = new org.openbravo.service.db.DalConnectionProvider();\n"
+        + "  }\n}";
 
-    assertEquals(List.of("onDelete: new DalConnectionProvider()"),
+    assertEquals(List.of("onDelete: DalConnectionProvider()"),
         observerViolations(scrub(source)));
   }
 
@@ -184,7 +174,7 @@ public class ObserverFlushGuardTest {
   public void longLiteralsAndTextBlocksAreScrubbedWithoutDeepRecursion() {
     String longText = "x\\\"y".repeat(50_000);
     String source = "class E {\n  String a = \"" + longText + "\";\n"
-        + "  String b = \"\"\"\n    OBDal.getInstance().flush();\n    \"\"\";\n"
+        + "  String b = \"\"\"\n    \\\"\"\" OBDal.getInstance().flush();\n    \"\"\";\n"
         + "  void f() { g(); }\n}";
 
     String scrubbed = scrub(source);
@@ -220,32 +210,55 @@ public class ObserverFlushGuardTest {
     return violations;
   }
 
+  /** A method header: its name, its parameter text and the index of its body's opening brace. */
+  private record Header(String name, String parameters, int bodyOpen) {
+  }
+
+  /**
+   * Every method header in the source: a name, its parameter list, an optional throws clause and
+   * the opening brace of the body. The parameter list is closed by
+   * counting parentheses, so annotations with arguments ({@code @Priority(1)}) stay inside it.
+   */
+  private static List<Header> headers(String source) {
+    List<Header> headers = new ArrayList<>();
+    Matcher start = CALL.matcher(source);
+    Matcher tail = HEADER_TAIL.matcher(source);
+    while (start.find()) {
+      int close = matching(source, start.end() - 1, '(', ')');
+      if (close > 0 && tail.region(close + 1, source.length()).lookingAt()) {
+        headers.add(new Header(start.group(1), source.substring(start.end(), close),
+            tail.end() - 1));
+      }
+    }
+    return headers;
+  }
+
   /** Method name to the bodies declared with it (overloads share a name). */
   private static Map<String, List<String>> methodBodies(String source) {
     Map<String, List<String>> methods = new HashMap<>();
-    Matcher header = METHOD_HEADER.matcher(source);
-    while (header.find()) {
-      String name = header.group(1);
-      if (!KEYWORDS.contains(name)) {
-        methods.computeIfAbsent(name, k -> new ArrayList<>())
-            .add(body(source, header.end() - 1));
+    for (Header header : headers(source)) {
+      if (!KEYWORDS.contains(header.name())) {
+        int close = matching(source, header.bodyOpen(), '{', '}');
+        String body = close > 0 ? source.substring(header.bodyOpen(), close + 1)
+            : source.substring(header.bodyOpen());
+        methods.computeIfAbsent(header.name(), k -> new ArrayList<>()).add(body);
       }
     }
     return methods;
   }
 
-  /** The text between the brace at {@code open} and its matching brace. */
-  private static String body(String source, int open) {
+  /** Index of the bracket closing the one at {@code open}, or -1 when it is never closed. */
+  private static int matching(String source, int open, char opening, char closing) {
     int depth = 0;
     for (int i = open; i < source.length(); i++) {
       char c = source.charAt(i);
-      if (c == '{') {
+      if (c == opening) {
         depth++;
-      } else if (c == '}' && --depth == 0) {
-        return source.substring(open, i + 1);
+      } else if (c == closing && --depth == 0) {
+        return i;
       }
     }
-    return source.substring(open);
+    return -1;
   }
 
   /** The observer methods and every method of the class they reach, in call order. */
@@ -269,10 +282,9 @@ public class ObserverFlushGuardTest {
   private static List<String> observerMethods(String source) {
     boolean abstractBase = ABSTRACT_OBSERVER.matcher(source).find();
     List<String> observers = new ArrayList<>();
-    Matcher header = METHOD_HEADER.matcher(source);
-    while (header.find()) {
-      if (abstractBase || OBSERVER_PARAMETER.matcher(header.group(2)).find()) {
-        observers.add(header.group(1));
+    for (Header header : headers(source)) {
+      if (abstractBase || OBSERVER_PARAMETER.matcher(header.parameters()).find()) {
+        observers.add(header.name());
       }
     }
     return observers;
@@ -289,10 +301,50 @@ public class ObserverFlushGuardTest {
 
   // ── files ──────────────────────────────────────────────────────────────
 
-  /** Comments and string/char literals removed, so neither can fake or hide a call. */
-  private static String scrub(String source) {
-    return NOISE.matcher(source).replaceAll(
-        match -> match.group().startsWith("/") ? "" : "\"\"");
+  /**
+   * Comments removed and every text block, string or char literal replaced by {@code ""}, so
+   * neither can fake or hide a call. A character scan, not a regex: it cannot recurse on a long
+   * literal, and a backslash escape (including {@code \"""} in a text block) never closes one.
+   */
+  static String scrub(String source) {
+    StringBuilder out = new StringBuilder(source.length());
+    int i = 0;
+    while (i < source.length()) {
+      int end = noiseEnd(source, i);
+      if (end < 0) {
+        out.append(source.charAt(i++));
+      } else {
+        out.append(source.charAt(i) == '/' ? "" : "\"\"");
+        i = end;
+      }
+    }
+    return out.toString();
+  }
+
+  /** End (exclusive) of the comment or literal starting at {@code i}, or -1 when none does. */
+  private static int noiseEnd(String source, int i) {
+    if (source.startsWith("/*", i)) {
+      int close = source.indexOf("*/", i + 2);
+      return close < 0 ? source.length() : close + 2;
+    }
+    if (source.startsWith("//", i)) {
+      int newline = source.indexOf('\n', i);
+      return newline < 0 ? source.length() : newline;
+    }
+    if (source.startsWith("\"\"\"", i)) {
+      return quotedEnd(source, i + 3, "\"\"\"");
+    }
+    char c = source.charAt(i);
+    return c == '"' || c == '\'' ? quotedEnd(source, i + 1, String.valueOf(c)) : -1;
+  }
+
+  /** End (exclusive) of a literal whose body starts at {@code from}; escapes are skipped. */
+  private static int quotedEnd(String source, int from, String close) {
+    int i = from;
+    while (i < source.length() && !source.startsWith(close, i)) {
+      i += source.charAt(i) == '\\' ? 2 : 1;
+    }
+    return Math.min(i + close.length(), source.length());
   }
 
   private static String read(Path file) throws IOException {
