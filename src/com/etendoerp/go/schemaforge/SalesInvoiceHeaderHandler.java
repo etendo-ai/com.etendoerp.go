@@ -204,8 +204,12 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
         InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES);
   }
 
-  @Override
-  public NeoResponse handle(NeoContext context) {
+  /**
+   * The guards that run before anything is captured or defaulted, in order: the header's own
+   * selectors, the completed-invoice write fence, the inactive-dimension fence and the VERI*FACTU
+   * invoice type. Returns the first refusal or response, or {@code null} to carry on.
+   */
+  private NeoResponse checkEarlyGuards(NeoContext context) {
     // ETP-6365: the header's own selectors — payment method, and the currency currencyOptions lists
     NeoResponse ownSelector = HeaderCurrencySelector.handleIfHeaderSelector(context);
     if (ownSelector != null) {
@@ -227,6 +231,15 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     NeoResponse invTypeRefusal = VerifactuInvTypeGuard.check(context);
     if (invTypeRefusal != null) {
       return invTypeRefusal;
+    }
+    return null;
+  }
+
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse earlyRefusal = checkEarlyGuards(context);
+    if (earlyRefusal != null) {
+      return earlyRefusal;
     }
     NeoHandlerUtils.mirrorAccountingDateOnCreate(context, "invoiceDate", "accountingDate");
     // ETP-5840 (QA CP-12b): an update that changes the invoice date copies it into the accounting
