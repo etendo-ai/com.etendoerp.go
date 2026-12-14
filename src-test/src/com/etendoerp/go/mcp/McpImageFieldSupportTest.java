@@ -155,15 +155,16 @@ class McpImageFieldSupportTest {
     }
 
     @Test
-    @DisplayName("the guidance forbids base64 and URLs and names both upload tools")
+    @DisplayName("the guidance forbids base64 and URLs and names the upload tool and its inline option")
     void guidanceIsActionable() {
       String hint = McpImageFieldSupport.IMAGE_FIELD_HINT;
       assertTrue(hint.contains("base64"), hint);
       assertTrue(hint.contains("URL"), hint);
-      assertTrue(hint.contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD), hint);
-      assertTrue(hint.contains(McpConstants.TOOL_NEO_UPLOAD_IMAGE), hint);
-      assertTrue(hint.indexOf(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD)
-              < hint.indexOf(McpConstants.TOOL_NEO_UPLOAD_IMAGE),
+      assertTrue(hint.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD), hint);
+      assertTrue(hint.contains("purpose:'" + McpConstants.PURPOSE_IMAGE + "'"), hint);
+      assertTrue(hint.contains("data_base64"), hint);
+      assertTrue(hint.indexOf("the bytes never pass through the conversation")
+              < hint.indexOf("data_base64"),
           "the cheap path must be named first: " + hint);
     }
 
@@ -252,8 +253,8 @@ class McpImageFieldSupportTest {
       assertEquals(McpConstants.ERROR_INVALID_IMAGE_REFERENCE,
           error.getString(McpConstants.KEY_ERROR));
       String hint = error.getString(McpConstants.KEY_HINT);
-      assertTrue(hint.contains(McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD), hint);
-      assertTrue(hint.contains(McpConstants.TOOL_NEO_UPLOAD_IMAGE), hint);
+      assertTrue(hint.contains(McpConstants.TOOL_NEO_REQUEST_UPLOAD), hint);
+      assertTrue(hint.contains("data_base64"), hint);
       JSONArray rejected = error.getJSONArray("invalidImageFields");
       assertEquals(1, rejected.length());
       assertEquals(property, rejected.getJSONObject(0).getString("field"));

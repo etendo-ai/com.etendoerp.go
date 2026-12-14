@@ -106,6 +106,10 @@ final class McpAuthorizationService {
       case McpConstants.TOOL_NEO_REQUEST_IMAGE_UPLOAD:
       case McpConstants.TOOL_NEO_UPLOAD_IMAGE:
       case McpConstants.TOOL_NEO_GET_IMAGE_UPLOAD:
+      // ETP-6568: the consolidated pair asks what the five tools it replaced asked, never less.
+      // Each purpose then keeps its own checks (attachment write tier, OCR spec allow-list).
+      case McpConstants.TOOL_NEO_REQUEST_UPLOAD:
+      case McpConstants.TOOL_NEO_GET_UPLOAD:
       // ETP-5715: uploading and deleting a document's attachments change business data.
       case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
       case McpConstants.TOOL_NEO_DELETE_ATTACHMENT:
@@ -124,6 +128,9 @@ final class McpAuthorizationService {
       // ETP-5873: a batch of actions asks what each action asks, never less.
       case McpConstants.TOOL_NEO_ACTION_BATCH:
         return SCOPE_PROCESS;
+      // ETP-6568: the one report tool asks for the scope generate_* always asked.
+      case McpConstants.TOOL_NEO_REPORT:
+        return SCOPE_REPORT;
       default:
         return toolName.startsWith(McpConstants.GENERATE_PREFIX)
             ? SCOPE_REPORT

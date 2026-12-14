@@ -63,6 +63,7 @@ import com.etendoerp.go.usage.IsolatedDalRead;
  * with a mocked Hibernate session (one load, the 30 s backoff, an aborted transaction).
  *
  * @covers com.etendoerp.go.schemaforge.ClassicMessageRemap
+ * @covers com.etendoerp.go.schemaforge.RemapPunctuation
  */
 public class ClassicMessageRemapTest {
 
@@ -897,5 +898,160 @@ public class ClassicMessageRemapTest {
       // A literal entry has no AD_MESSAGE identity, so nothing is published in messageKeys.
       assertFalse(key, error.has("messageKeys"));
     }
+  }
+
+  // ── group D: the PSD2 bank sync lines (refresh-first sync) ─────────────────────────────────────
+
+  /** The AD_MESSAGE texts of com.etendoerp.psd2.bank.integration, as the module ships them. */
+  private static Map<String, List<String>> psd2Texts() {
+    return Map.of(
+        "PSD2_ConnectionWentInactive", List.of("The connection for account %0 was found inactive "
+            + "during synchronization. Please reconnect the account."),
+        "PSD2_ConnectionStaleReconnect", List.of("The connection for account %0 has not refreshed "
+            + "successfully since it last failed: %1. Please reconnect the account."),
+        "PSD2_ImportDateBeyondMaxInterval", List.of("The requested start date exceeds the maximum "
+            + "fetch interval of %0 days supported by this provider. Only transactions within the "
+            + "last %0 days may be available."),
+        "PSD2_ErrorRetrievingRransactionsForTheAccount", List.of("Transactions for %0 could not be "
+            + "obtained through connection %1. Error: %2."),
+        "PSD2_NoActiveConnectionForAccount", List.of("No active bank connection found for "
+            + "financial account %s. Connect the account first."));
+  }
+
+  /** Classic sentence, request language, expected GO text: one row per group D message. */
+  private static String[][] groupDSamples() {
+    return new String[][] {
+        {"The connection for account Main was found inactive during synchronization. Please "
+            + "reconnect the account.", "es_ES",
+            "La conexión de la cuenta Main se ha encontrado inactiva durante la sincronización. "
+                + "Vuelve a conectar la cuenta."},
+        {"The connection for account Main was found inactive during synchronization. Please "
+            + "reconnect the account.", "en_US",
+            "The connection for account Main was found inactive during synchronization. "
+                + "Reconnect the account."},
+        {"The connection for account Main has not refreshed successfully since it last failed: "
+            + "Bank unreachable. Please reconnect the account.", "es_ES",
+            "La conexión de la cuenta Main no se ha actualizado correctamente desde su último "
+                + "fallo: Bank unreachable. Vuelve a conectar la cuenta."},
+        {"The connection for account Main has not refreshed successfully since it last failed: "
+            + "Bank unreachable. Please reconnect the account.", "en_US",
+            "The connection for account Main has not refreshed successfully since it last "
+                + "failed: Bank unreachable. Reconnect the account."},
+        {"The requested start date exceeds the maximum fetch interval of 90 days supported by "
+            + "this provider. Only transactions within the last 90 days may be available.", "es_ES",
+            "La fecha de inicio solicitada supera el intervalo máximo de 90 días que admite este "
+                + "banco. Solo pueden estar disponibles los movimientos de los últimos 90 días."},
+        {"The requested start date exceeds the maximum fetch interval of 90 days supported by "
+            + "this provider. Only transactions within the last 90 days may be available.", "en_US",
+            "The requested start date exceeds the maximum fetch interval of 90 days supported by "
+                + "this bank. Only movements from the last 90 days may be available."},
+        {"Transactions for Main could not be obtained through connection c-1. Error: boom.",
+            "es_ES", "No se han podido obtener los movimientos de Main a través de la conexión "
+            + "c-1. Error: boom."},
+        {"Transactions for Main could not be obtained through connection c-1. Error: boom.",
+            "en_US", "The movements of Main could not be obtained through connection c-1. "
+            + "Error: boom."},
+        {"No active bank connection found for financial account Main. Connect the account first.",
+            "es_ES", "No hay ninguna conexión bancaria activa para la cuenta financiera Main. "
+            + "Conecta primero la cuenta."},
+        {"No active bank connection found for financial account Main. Connect the account first.",
+            "en_US", "There is no active bank connection for financial account Main. Connect the "
+            + "account first."}};
+  }
+
+  /** Each of the five PSD2 sync messages is reworded in Spanish and in English. */
+  @Test
+  public void thePsd2SyncMessagesAreRewordedInSpanishAndEnglish() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+
+    for (String[] sample : groupDSamples()) {
+      assertEquals(sample[1] + " " + sample[0], sample[2],
+          ClassicMessageRemap.remapText(sample[0], sample[1]));
+    }
+  }
+
+  /**
+   * The refresh-first sync prefixes the module's line with a GO sentence on the same line: the
+   * prefix stays, the module's sentence is reworded.
+   */
+  @Test
+  public void aPsd2LineAfterAGoSentenceIsStillRemapped() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    String prefix = "The bank has not reported new movements yet.";
+
+    for (String[] sample : groupDSamples()) {
+      assertEquals(sample[1] + " " + sample[0], prefix + " " + sample[2],
+          ClassicMessageRemap.remapText(prefix + " " + sample[0], sample[1]));
+    }
+  }
+
+  /** A PSD2 line inside a REST error body is reworded and keeps its message key. */
+  @Test
+  public void aPsd2LineInAnErrorBodyIsRemappedAndKeepsItsKey() throws Exception {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    NeoResponse response = NeoResponse.ensureTopLevelMessage(NeoResponse.error(400,
+        "No active bank connection found for financial account Main. Connect the account first."));
+
+    ClassicMessageRemap.apply(response, "es_ES");
+
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("No hay ninguna conexión bancaria activa para la cuenta financiera Main. "
+        + "Conecta primero la cuenta.", error.getString("message"));
+    assertEquals("PSD2_NoActiveConnectionForAccount",
+        error.getJSONArray("messageKeys").getString(0));
+  }
+
+  /**
+   * A provider text that already ends in a period ({@code Please try again later.}) followed by the
+   * period of the GO sentence reads "later..": the result has one period, in both languages.
+   */
+  @Test
+  public void aProviderTextEndingInAPeriodDoesNotDoubleIt() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    String stale = "The connection for account Main has not refreshed successfully since it last "
+        + "failed: Please try again later.. Please reconnect the account.";
+
+    assertEquals("The connection for account Main has not refreshed successfully since it last "
+        + "failed: Please try again later. Reconnect the account.",
+        ClassicMessageRemap.remapText(stale, "en_US"));
+    assertEquals("La conexión de la cuenta Main no se ha actualizado correctamente desde su "
+        + "último fallo: Please try again later. Vuelve a conectar la cuenta.",
+        ClassicMessageRemap.remapText(stale, "es_ES"));
+  }
+
+  /**
+   * The same doubled period when the provider text is the LAST argument, followed only by the
+   * template's closing period ({@code Error: %2.}): Classic produces "Error: Timeout..", the
+   * remap must answer one period. Today the closing fragment matches the first period, so the
+   * argument is "Timeout" and the second period is left over.
+   */
+  @Test
+  public void aTrailingProviderTextEndingInAPeriodDoesNotDoubleIt() {
+    ClassicMessageRemap.setTextsForTest(psd2Texts());
+    String fetch = "Transactions for Main could not be obtained through connection c-1. "
+        + "Error: Timeout..";
+
+    assertEquals("The movements of Main could not be obtained through connection c-1. "
+        + "Error: Timeout.", ClassicMessageRemap.remapText(fetch, "en_US"));
+  }
+
+  /** collapseDoubledPeriod: only right after an argument that ends in exactly one period. */
+  @Test
+  public void collapseDoubledPeriodActsOnlyRightAfterAnArgumentEndingInAPeriod() {
+    assertEquals("failed: later.", RemapPunctuation.collapseDoubledPeriod("failed: later..",
+        new Object[] {"later."}));
+    // only the occurrence that follows the argument; other doubled periods are not touched
+    assertEquals("a later. and other..", RemapPunctuation.collapseDoubledPeriod(
+        "a later.. and other..", new Object[] {"later."}));
+    // an argument that ends in an ellipsis keeps it
+    assertEquals("wait...", RemapPunctuation.collapseDoubledPeriod("wait...",
+        new Object[] {"wait.."}));
+    // an argument without a final period, or a lone period, changes nothing
+    assertEquals("failed: later..", RemapPunctuation.collapseDoubledPeriod("failed: later..",
+        new Object[] {"later"}));
+    assertEquals("a..", RemapPunctuation.collapseDoubledPeriod("a..", new Object[] {"."}));
+    assertEquals("one. Two.", RemapPunctuation.collapseDoubledPeriod("one. Two.",
+        new Object[] {"one."}));
+    assertEquals("x", RemapPunctuation.collapseDoubledPeriod("x", new Object[0]));
   }
 }

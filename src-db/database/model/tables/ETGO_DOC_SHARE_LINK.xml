@@ -85,6 +85,6 @@
         <unique-column name="SHARE_CODE"/>
       </unique>
       <check name="ETGO_DOC_SHARE_LINK_ACTIVE_CHK"><![CDATA[ISACTIVE IN ('Y', 'N')]]></check>
-      <check name="ETGO_DOC_SHARE_LINK_REVOKED_CHK"><![CDATA[REVOKED IN ('Y', 'N')]]></check>
+      <check name="ETGO_DOC_SHARE_NK_REVOKED_CHK"><![CDATA[REVOKED IN ('Y', 'N')]]></check>
     </table>
   </database>

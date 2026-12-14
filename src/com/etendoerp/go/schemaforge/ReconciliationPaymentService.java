@@ -145,19 +145,29 @@ final class ReconciliationPaymentService {
    */
   private static FIN_PaymentMethod resolveMethod(FIN_FinancialAccount account, Invoice invoice,
       boolean isReceipt, FIN_PaymentMethod chosenMethod) {
+    FIN_PaymentMethod paymentMethod;
     if (chosenMethod != null) {
       if (!PaymentRegistrationService.isMethodAllowed(account, chosenMethod,
           PaymentRegistrationService.allowProperty(isReceipt))) {
         throw new OBException("The payment method '" + chosenMethod.getName() + "' is not "
             + "configured for this financial account.");
       }
-      return chosenMethod;
+      paymentMethod = chosenMethod;
+    } else {
+      paymentMethod = PaymentRegistrationService.resolvePaymentMethod(account, invoice, isReceipt);
+      if (paymentMethod == null) {
+        throw new OBException("No payment method configured for this financial account. "
+            + "Please configure a payment method in the financial account settings.");
+      }
     }
-    FIN_PaymentMethod paymentMethod =
-        PaymentRegistrationService.resolvePaymentMethod(account, invoice, isReceipt);
-    if (paymentMethod == null) {
-      throw new OBException("No payment method configured for this financial account. "
-          + "Please configure a payment method in the financial account settings.");
+    // ETP-6247 (CP-54): a chosen remittance method is refused; the implicit resolution already
+    // passes over remittance methods, so it only returns one when the account has nothing else.
+    // Either way a payment born with it would never be settled.
+    NeoResponse remittanceMethod = RemittanceMethodPaymentGuard.check(paymentMethod, isReceipt);
+    if (remittanceMethod != null) {
+      throw new NeoRefusalException(remittanceMethod, isReceipt
+          ? RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD
+          : RemittanceMethodPaymentGuard.MSG_PAYMENT_REMITTANCE_METHOD);
     }
     return paymentMethod;
   }

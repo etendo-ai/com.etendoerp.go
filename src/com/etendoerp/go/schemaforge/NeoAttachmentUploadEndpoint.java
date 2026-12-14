@@ -75,7 +75,7 @@ public final class NeoAttachmentUploadEndpoint {
 
   /** One answer for unknown, used and expired links, so a token cannot be probed. */
   static final String INVALID_LINK_MESSAGE = "This upload link is not valid, has already been used, "
-      + "or has expired. Request a new one with etendo_request_attachment_upload.";
+      + "or has expired. Request a new one with etendo_request_upload (purpose:attachment).";
 
   private static final Logger log = LogManager.getLogger(NeoAttachmentUploadEndpoint.class);
   private static final long MAX_BYTES = NeoAttachmentPolicy.MAX_SIZE_MB * 1024L * 1024L;

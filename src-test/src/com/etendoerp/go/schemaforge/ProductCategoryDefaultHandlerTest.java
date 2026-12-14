@@ -22,11 +22,18 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -67,6 +74,9 @@ import org.openbravo.model.common.plm.ProductCategory;
  * {@link ProductCategoryDefaultHandler} for the QA finding that motivated this: a category in a
  * "real" organization and one in the wildcard organization {@code '0'} both count as the same
  * client's default, even though {@code AD_Org_ID} differs between them.
+ *
+ * @covers com.etendoerp.go.schemaforge.ProductCategoryDefaultHandler
+ * @covers com.etendoerp.go.schemaforge.SystemCategoryIds
  */
 public class ProductCategoryDefaultHandlerTest {
 
@@ -441,6 +451,33 @@ public class ProductCategoryDefaultHandlerTest {
 
       assertNull(new ProductCategoryDefaultHandler().afterHandle(
           getCtx("cat-normal", categoryBody("cat-normal"))));
+    }
+  }
+
+  @Test
+  public void testAfterHandleKeepsTheResponseWhenCategoryLookupFailsAfterReadingARow()
+      throws Exception {
+    OBDal dal = mock(OBDal.class);
+    Connection connection = mock(Connection.class);
+    Savepoint savepoint = mock(Savepoint.class);
+    PreparedStatement lookup = mock(PreparedStatement.class);
+    ResultSet rows = mock(ResultSet.class);
+    when(dal.getConnection(false)).thenReturn(connection);
+    when(connection.setSavepoint()).thenReturn(savepoint);
+    when(connection.prepareStatement(anyString())).thenReturn(lookup);
+    when(lookup.executeQuery()).thenReturn(rows);
+    when(rows.next()).thenReturn(true).thenThrow(new SQLException("lookup failed"));
+    when(rows.getString(1)).thenReturn("cat-sys");
+
+    try (MockedStatic<OBDal> dalStatic = Mockito.mockStatic(OBDal.class)) {
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+
+      assertNull(new ProductCategoryDefaultHandler().afterHandle(
+          getCtx("cat-sys", categoryBody("cat-sys"))));
+      verify(connection).rollback(savepoint);
+      verify(connection, never()).rollback();
+      verify(connection, never()).close();
+      dalStatic.verify(OBDal::getReadOnlyInstance, never());
     }
   }
 

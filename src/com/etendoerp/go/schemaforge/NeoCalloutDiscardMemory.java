@@ -50,7 +50,8 @@ import org.codehaus.jettison.json.JSONObject;
  * key decides it, and a key once seen producing a kept output is never marked skippable later.
  * The residual assumption — the callout's set of output fields does not depend on any other
  * field of the body — is what makes this an optimisation for bulk writes of uniform rows and why
- * it is confined to a batch: it is never consulted outside one, and dies with the request.</p>
+ * it is confined to a batch: it is never consulted outside one, and dies with the request (or with the async job whose
+ * committed rows it spans).</p>
  *
  * <p>Generic: nothing here, nor in the code that consults it, names a callout or an entity.</p>
  */
@@ -62,6 +63,35 @@ final class NeoCalloutDiscardMemory {
   private final Map<String, Boolean> decisions = new HashMap<>();
   /** Skips per skippable key, for the end-of-batch summary. Insertion-ordered for a stable log. */
   private final Map<String, Integer> skips = new LinkedHashMap<>();
+
+  /**
+   * A copy of this memory's decisions with no skip counts (ETP-6540): the starting point of the next
+   * row of an async job, so what the committed rows learned is reused without being counted twice.
+   *
+   * @return a new memory holding the same decisions and no skip counts
+   */
+  NeoCalloutDiscardMemory copyDecisions() {
+    NeoCalloutDiscardMemory copy = new NeoCalloutDiscardMemory();
+    copy.decisions.putAll(decisions);
+    return copy;
+  }
+
+  /**
+   * Adds what a row of an async job did to this job-level memory (ETP-6540). The row's skip counts
+   * always count (they happened); its decisions only when {@code includeDecisions}, i.e. when the
+   * row committed. A key already decided here keeps its decision (the first outcome per key wins).
+   *
+   * @param row
+   *          the memory of the row that just ended
+   * @param includeDecisions
+   *          whether the row committed, so its decisions may be kept
+   */
+  void absorb(NeoCalloutDiscardMemory row, boolean includeDecisions) {
+    if (includeDecisions) {
+      row.decisions.forEach(decisions::putIfAbsent);
+    }
+    row.skips.forEach((key, count) -> skips.merge(key, count, Integer::sum));
+  }
 
   /**
    * Builds the memory key for one callout invocation.

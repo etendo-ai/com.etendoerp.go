@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mockConstruction;
@@ -148,6 +150,8 @@ class AgingReportHandlerTest {
   private MockedStatic<NeoAccessHelper> mockAccessGranted() {
     MockedStatic<NeoAccessHelper> accessMock = mockStatic(NeoAccessHelper.class);
     accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(anyString())).thenReturn(true);
+    // ETP-6631: the role may report on any requested organization unless a test says otherwise.
+    accessMock.when(() -> NeoAccessHelper.canReportOnOrg(anyString())).thenReturn(true);
     return accessMock;
   }
 
@@ -299,6 +303,7 @@ class AgingReportHandlerTest {
         accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(
                 "EB4C4053F3B94A17A08D1DD7E89CEB7E"))
             .thenReturn(true);
+        accessMock.when(() -> NeoAccessHelper.canReportOnOrg(anyString())).thenReturn(true);
 
         NeoContext ctx = NeoContext.builder().httpMethod("GET")
             .queryParams(java.util.Map.of("recOrPay", "PAYABLES"))
@@ -417,6 +422,7 @@ class AgingReportHandlerTest {
         accessMock.when(() -> NeoAccessHelper.hasObuiappProcessAccess(
                 "EB4C4053F3B94A17A08D1DD7E89CEB7E"))
             .thenReturn(true);
+        accessMock.when(() -> NeoAccessHelper.canReportOnOrg(anyString())).thenReturn(true);
         paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
             .thenReturn(Collections.singletonList("RPR"));
         OBDal dal = mock(OBDal.class);
@@ -528,6 +534,132 @@ class AgingReportHandlerTest {
         assertEquals("organization_not_resolved", foreign.getBody().getString("error"));
         assertEquals(unknown.getBody().toString(), foreign.getBody().toString());
         assertTrue(daoConstruction.constructed().isEmpty());
+      }
+    }
+
+    /**
+     * ETP-6631: the handler runs in admin mode and the aging SQL filters by organization only, so
+     * an in-tenant organization the role cannot read used to be served. It must answer 403 with
+     * the flat {@code ORG_ACCESS_DENIED} body before the tree, the schema or the DAO are touched.
+     */
+    @Test
+    @DisplayName("An in-tenant organization the role cannot read answers 403 ORG_ACCESS_DENIED")
+    void unreadableOrganizationAnswers403() throws Exception {
+      OBDal dal = mock(OBDal.class);
+      Organization ownOrg = mock(Organization.class);
+      ownedBy(ownOrg, "own-client");
+      try (MockedStatic<NeoAccessHelper> accessMock = mockAccessGranted();
+           MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+           MockedStatic<OBContext> contextMock = mockOwnTenantContext();
+           MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+           MockedConstruction<OrganizationStructureProvider> orgProviderConstruction =
+               mockConstruction(OrganizationStructureProvider.class);
+           MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class)) {
+        accessMock.when(() -> NeoAccessHelper.canReportOnOrg("restricted-org")).thenReturn(false);
+        paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
+            .thenReturn(Collections.singletonList("RPR"));
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        when(dal.get(Organization.class, "restricted-org")).thenReturn(ownOrg);
+
+        NeoResponse result = handler.handle(agingRequest("restricted-org", null));
+
+        assertEquals(403, result.getHttpStatus());
+        JSONObject errorBody = result.getBody();
+        assertEquals(403, errorBody.getInt("status"));
+        assertEquals("org_access_denied", errorBody.getString("error"));
+        assertEquals("ORG_ACCESS_DENIED", errorBody.getString("code"));
+        assertTrue(errorBody.getString("detail").contains("no access"));
+        assertTrue(orgProviderConstruction.constructed().isEmpty(),
+            "the org tree must not be resolved for a denied organization");
+        assertTrue(daoConstruction.constructed().isEmpty());
+      }
+    }
+
+    /** ETP-6631: a readable explicit organization is served as before (200, DAO built once). */
+    @Test
+    @DisplayName("An explicit readable organization runs the report")
+    void readableOrganizationRunsTheReport() throws Exception {
+      OBDal dal = mock(OBDal.class);
+      Organization org = mock(Organization.class);
+      ownedBy(org, "own-client");
+      AcctSchema schema = mock(AcctSchema.class);
+      when(schema.getId()).thenReturn("SCHEMA-1");
+      when(schema.getCurrency()).thenReturn(mock(Currency.class));
+      when(org.getGeneralLedger()).thenReturn(schema);
+      try (MockedStatic<NeoAccessHelper> accessMock = mockAccessGranted();
+           MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+           MockedStatic<OBContext> contextMock = mockOwnTenantContext();
+           MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+           MockedConstruction<OrganizationStructureProvider> orgProviderConstruction =
+               mockConstruction(OrganizationStructureProvider.class, (provider, ignored) ->
+                   when(provider.getChildTree("org-id", true))
+                       .thenReturn(Collections.singleton("org-id")));
+           MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class,
+               (dao, ignored) -> when(dao.getOpenReceivablesAgingSchedule(
+                       any(), anyString(), anyString(),
+                       any(), anyString(), anyString(), anyString(),
+                       anyString(), anyString(), any(), anyString(),
+                       anyBoolean(),
+                       anyBoolean()))
+                   .thenReturn(new FieldProvider[0]))) {
+        paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
+            .thenReturn(Collections.singletonList("RPR"));
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        when(dal.get(Organization.class, "org-id")).thenReturn(org);
+
+        NeoResponse result = handler.handle(agingRequest("org-id", null));
+
+        assertEquals(200, result.getHttpStatus());
+        assertEquals(1, daoConstruction.constructed().size());
+        accessMock.verify(() -> NeoAccessHelper.canReportOnOrg("org-id"));
+      }
+    }
+
+    /**
+     * ETP-6631: an omitted orgId falls back to the session organization (the caller's own), so the
+     * readable-organization rule is not applied to it, even when it would answer false.
+     */
+    @Test
+    @DisplayName("An omitted organization is not checked against the readable set")
+    void omittedOrganizationIsNotChecked() throws Exception {
+      OBDal dal = mock(OBDal.class);
+      Organization sessionOrg = mock(Organization.class);
+      when(sessionOrg.getId()).thenReturn("session-org");
+      ownedBy(sessionOrg, "own-client");
+      OBContext obContext = mock(OBContext.class);
+      when(obContext.getCurrentOrganization()).thenReturn(sessionOrg);
+      when(obContext.getReadableClients()).thenReturn(new String[] { "own-client", "0" });
+      @SuppressWarnings("unchecked")
+      OBQuery<AcctSchema> schemaQuery = mock(OBQuery.class);
+      try (MockedStatic<NeoAccessHelper> accessMock = mockAccessGranted();
+           MockedStatic<FIN_Utility> paymentStatusMock = mockStatic(FIN_Utility.class);
+           MockedStatic<OBContext> contextMock = mockStatic(OBContext.class);
+           MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+           MockedConstruction<OrganizationStructureProvider> orgProviderConstruction =
+               mockConstruction(OrganizationStructureProvider.class, (provider, ignored) ->
+                   when(provider.getChildTree("session-org", true))
+                       .thenReturn(Collections.singleton("session-org")));
+           MockedConstruction<AgingDao> daoConstruction = mockConstruction(AgingDao.class)) {
+        contextMock.when(OBContext::getOBContext).thenReturn(obContext);
+        accessMock.when(() -> NeoAccessHelper.canReportOnOrg(anyString())).thenReturn(false);
+        paymentStatusMock.when(FIN_Utility::getListPaymentConfirmed)
+            .thenReturn(Collections.singletonList("RPR"));
+        obDalMock.when(OBDal::getInstance).thenReturn(dal);
+        when(dal.get(Organization.class, "session-org")).thenReturn(sessionOrg);
+        when(dal.createQuery(eq(AcctSchema.class), anyString())).thenReturn(schemaQuery);
+        when(schemaQuery.setNamedParameter(anyString(), anyString())).thenReturn(schemaQuery);
+        when(schemaQuery.setMaxResult(1)).thenReturn(schemaQuery);
+        when(schemaQuery.uniqueResult()).thenReturn(null);
+
+        JSONObject body = new JSONObject();
+        body.put("recOrPay", "RECEIVABLES");
+        NeoResponse result = handler.handle(
+            NeoContext.builder().httpMethod("POST").requestBody(body).build());
+
+        // It got past the org gate and stopped at the unresolved schema, not at 403.
+        assertEquals(422, result.getHttpStatus());
+        assertEquals("accounting_schema_unresolved", result.getBody().getString("error"));
+        accessMock.verify(() -> NeoAccessHelper.canReportOnOrg(anyString()), never());
       }
     }
 

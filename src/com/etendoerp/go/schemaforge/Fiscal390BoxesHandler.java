@@ -350,7 +350,10 @@ class Fiscal390BoxesHandler extends AbstractFiscalHandler {
     ResolvedTaxReport taxReport = resolveTaxReport390(orgId, year);
     AcctSchema acctSchema = resolveAcctSchema();
     List<Period> periods = resolvePeriods(orgId, year, ANNUAL_PERIOD);
-    Map<String, BigDecimal> inputs = Fiscal390DerivedBoxes.parseInputs(rawInputs);
+    // The layout year picks classic's report class (AEAT390_<year>_Y), i.e. which boxes the file
+    // has: an input of a box the layout does not have ([112] before 2026) is dropped.
+    Map<String, BigDecimal> inputs = Fiscal390DerivedBoxes.dropInputsNotInExercise(
+        Fiscal390DerivedBoxes.parseInputs(rawInputs), taxReport.layoutYear);
     Fiscal390BoxesCalculator.Result result = Fiscal390BoxesCalculator.compute(
         classicEngine(org, taxReport.report, acctSchema, periods), inputs);
     return Fiscal390SnapshotSupport.buildResponse(result, taxReport, inputs);

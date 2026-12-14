@@ -133,7 +133,14 @@ public final class NeoInternalTenant {
     return internal;
   }
 
-  static boolean isInternalDomain(String email) {
+  /**
+   * Whether an address is on one of the configured internal domains (the part after its last
+   * {@code @}, case ignored).
+   *
+   * @param email the address, possibly {@code null}
+   * @return {@code true} when its domain is internal
+   */
+  public static boolean isInternalDomain(String email) {
     String domain = StringUtils.lowerCase(
         StringUtils.substringAfterLast(StringUtils.trimToEmpty(email), "@"), Locale.ROOT);
     if (domain.isEmpty()) {

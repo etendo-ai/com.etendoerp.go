@@ -491,4 +491,52 @@ class NeoReadPredicatesTest {
 
     assertEquals("e.x = 1", where.toString());
   }
+
+  // ---- resolveListPage ----
+
+  @Test
+  @DisplayName("resolveListPage — The entity's own listPage wins and no contributor is asked")
+  void resolveListPageCustomizationWinsOverContributors() {
+    NeoListPage own = new NeoListPage(List.of("A"), 1);
+    NeoHandler customization = mock(NeoHandler.class);
+    when(customization.listPage(any())).thenReturn(own);
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(customization);
+
+      assertSame(own, NeoReadPredicates.resolveListPage(context(QUALIFIER)));
+
+      contributors.verifyNoInteractions();
+    }
+  }
+
+  @Test
+  @DisplayName("resolveListPage — A customization that declines falls through to the contributors with its read predicate")
+  void resolveListPageDeclinedFallsThroughToContributors() {
+    NeoListPage contributed = new NeoListPage(List.of("B"), 1);
+    NeoHandler customization = mock(NeoHandler.class);
+    when(customization.listPage(any())).thenReturn(null);
+    when(customization.readPredicates(any())).thenReturn(List.of("e.a = 1"));
+    NeoContext context = context(QUALIFIER);
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(customization);
+      contributors.when(() -> NeoListContributors.listPage(context, "(e.a = 1)")).thenReturn(contributed);
+
+      assertSame(contributed, NeoReadPredicates.resolveListPage(context));
+    }
+  }
+
+  @Test
+  @DisplayName("resolveListPage — A null context or a read by id takes no page")
+  void resolveListPageNullContextOrRecordIdIsNull() {
+    NeoContext byId = NeoContext.builder().specName(SPEC).entityName(ENTITY).httpMethod("GET")
+        .recordId("ID1").build();
+    try (MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      assertNull(NeoReadPredicates.resolveListPage(null));
+      assertNull(NeoReadPredicates.resolveListPage(byId));
+
+      contributors.verifyNoInteractions();
+    }
+  }
 }

@@ -128,6 +128,7 @@ final class InvoiceInboxApply {
   static final String CODE_UNKNOWN_UOM = "unknown_uom";
   static final String CODE_UNKNOWN_TAX = "unknown_tax";
   static final String CODE_INVALID_CURRENCY = "invalid_currency";
+  static final String CODE_INVALID_DISCOUNT = "invalid_discount";
 
   static final String OP_SET_HEADER = "setHeader";
   static final String OP_SET_LINE = "setLine";
@@ -171,7 +172,7 @@ final class InvoiceInboxApply {
       "postalCode", "city", "countryName", "email", "phone");
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
-      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE,
+      OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE, K_DISCOUNT,
           InvoiceInboxPaymentTerms.TERM_ID, InvoiceInboxPaymentTerms.DUE, InvoiceInboxPaymentTerms.NEW_DAYS),
       OP_SET_LINE, Set.of(KEY_OP, K_INDEX, K_DESCRIPTION, K_QUANTITY, K_UNIT_PRICE, K_TAX_RATE,
           K_DISCOUNT, KEY_TAX_ID),
@@ -550,6 +551,49 @@ final class InvoiceInboxApply {
         edit.changed(InvoiceInboxAdjustedPolicy.valueEdit(true));
       }
     }
+    if (op.has(K_DISCOUNT)) {
+      setGlobalDiscount(edit, header, op.get(K_DISCOUNT));
+    }
+  }
+
+  /**
+   * The document-level discount (ETP-6361): a number from 0 to 100 inclusive, the range of the total
+   * discount of the invoice and order windows; {@code null} or zero removes it, absent equals zero.
+   * Anything else is a 422 {@value #CODE_INVALID_DISCOUNT} and nothing is stored.
+   */
+  private static void setGlobalDiscount(Edit edit, JSONObject header, Object value)
+      throws JSONException {
+    BigDecimal parsed;
+    if (JSONObject.NULL.equals(value)) {
+      parsed = BigDecimal.ZERO;
+    } else {
+      try {
+        parsed = parseNumber(value, K_DISCOUNT, null, BigDecimal.ZERO, HUNDRED, DISCOUNT_SCALE);
+      } catch (Refusal invalid) {
+        throw invalidDiscount();
+      }
+    }
+    BigDecimal stored = storedNumber(header, K_DISCOUNT, DISCOUNT_SCALE);
+    if (parsed.compareTo(stored == null ? BigDecimal.ZERO : stored) == 0) {
+      return;
+    }
+    if (parsed.signum() == 0) {
+      header.remove(K_DISCOUNT);
+    } else {
+      header.put(K_DISCOUNT, parsed.doubleValue());
+    }
+    edit.changed(InvoiceInboxAdjustedPolicy.valueEdit(true));
+  }
+
+  private static Refusal invalidDiscount() {
+    JSONObject details = InvoiceInboxEditGate.details("field", K_DISCOUNT);
+    try {
+      details.put("min", 0).put("max", 100);
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not build the error details", e);
+    }
+    return new Refusal(InvoiceInboxEditGate.refuse(422, CODE_INVALID_DISCOUNT,
+        InvoiceInboxMessages.INVALID_DISCOUNT, details));
   }
 
   private static void setLine(Edit edit, JSONObject op) throws JSONException {

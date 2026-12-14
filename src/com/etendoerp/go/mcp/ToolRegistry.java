@@ -17,8 +17,8 @@
 
 package com.etendoerp.go.mcp;
 
-import static com.etendoerp.go.mcp.McpJsonSchema.KEY_REQUIRED;
 import static com.etendoerp.go.mcp.McpJsonSchema.booleanProp;
+import static com.etendoerp.go.mcp.McpJsonSchema.KEY_REQUIRED;
 import static com.etendoerp.go.mcp.McpJsonSchema.buildObjectSchema;
 import static com.etendoerp.go.mcp.McpJsonSchema.enumProp;
 import static com.etendoerp.go.mcp.McpJsonSchema.numericProp;
@@ -51,9 +51,6 @@ import com.etendoerp.go.schemaforge.NeoVectorSearchEndpoint;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 import com.etendoerp.go.schemaforge.data.SFSpec;
-import com.etendoerp.go.schemaforge.util.NeoReportCallability;
-import com.etendoerp.go.schemaforge.util.NeoReportContract;
-import com.etendoerp.go.schemaforge.util.NeoReportParam;
 
 /**
  * Generates MCP tool definitions dynamically based on ETGO_SF_SPEC configuration
@@ -71,7 +68,11 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  *       etendo_defaults): registered ONCE with a required {@code spec} parameter that has an enum
  *       listing all accessible window spec names. This avoids MCP tool name collisions.</li>
  *   <li><b>Process tools</b>: one per process spec, named by spec (e.g. "complete_order")</li>
- *   <li><b>Report tools</b>: one per report spec, prefixed with "generate_"</li>
+ *   <li><b>Report tool</b>: {@code etendo_report}, registered ONCE with a {@code spec} enum of the
+ *       callable reports the role can reach (ETP-6568; it used to be one {@code generate_<report>}
+ *       tool per report)</li>
+ *   <li><b>Upload tools</b>: {@code etendo_request_upload} and {@code etendo_get_upload}, registered
+ *       once; {@code purpose} picks the flow (ETP-6568)</li>
  *   <li><b>etendo_discover</b>: always included when the user has read access</li>
  * </ul>
  */
@@ -135,9 +136,13 @@ public class ToolRegistry {
     // the two tools that can: etendo_schema (to read the action contracts) and etendo_action.
     List<String> actionReportSpecs = new ArrayList<>();
 
+    // ETP-6568: the reachable callable report specs; they become the spec enum of ONE etendo_report
+    // tool instead of one generate_<report> tool each.
+    List<McpReportTool.Entry> reportSpecs = new ArrayList<>();
+
     for (SFSpec spec : specs) {
       processSpec(spec, accessibleWindowSpecs, creatableWindowSpecs, updatableWindowSpecs,
-          deletableWindowSpecs, tools, permissions);
+          deletableWindowSpecs, tools, permissions, reportSpecs);
       if (ToolRegistryActionSpecs.isActionReportSpec(spec)) {
         actionReportSpecs.add(spec.getName());
       }
@@ -146,13 +151,16 @@ public class ToolRegistry {
     registerCrudTools(tools, accessibleWindowSpecs, creatableWindowSpecs,
         updatableWindowSpecs, deletableWindowSpecs, permissions, actionReportSpecs);
 
-    // ETP-5184: the image-upload tools are built-in and type-driven, not spec-driven — they create
-    // an AD_Image row and nothing else, and the same three tools serve every image-typed field in
-    // the instance. Gated on write scope because they do write a row.
+    if (!reportSpecs.isEmpty()) {
+      tools.add(McpReportTool.definition(reportSpecs));
+    }
+
+    // ETP-6568: ONE upload-request tool and ONE status tool replace the five upload tools (image,
+    // attachment, invoice document). `purpose` picks the flow and is offered only when this session
+    // can serve it; the image flow is type-driven (an AD_Image row and nothing else), so it is always
+    // there. Gated on write scope because every purpose writes something.
     if (permissions.canWrite) {
-      tools.add(McpImageToolDefinitions.requestImageUpload());
-      tools.add(McpImageToolDefinitions.uploadImage());
-      tools.add(McpImageToolDefinitions.getImageUpload());
+      McpUploadTools.addTo(tools, accessibleWindowSpecs);
     }
 
     // IMP-53: every published tool, whatever its kind, accepts the presentation flag.
@@ -172,7 +180,7 @@ public class ToolRegistry {
   private void processSpec(SFSpec spec, List<String> accessibleWindowSpecs,
       List<String> creatableWindowSpecs, List<String> updatableWindowSpecs,
       List<String> deletableWindowSpecs, List<McpToolDefinition> tools,
-      ScopePermissions permissions) {
+      ScopePermissions permissions, List<McpReportTool.Entry> reportSpecs) {
     try {
       String specType = spec.getSpecType();
       if ("W".equals(specType)) {
@@ -184,20 +192,16 @@ public class ToolRegistry {
         tools.add(buildProcessTool(spec.getName(), spec));
         return;
       }
-      // A generate_ tool is emitted only for a report spec that clears two independent gates.
+      // A report spec is offered through etendo_report only when it clears two independent gates.
       // ETP-4596: the role must be able to reach it — a process-less report spec gates on its
       // constituent windows (AD_TAB_ID) via hasReportSpecAccess instead of always being offered.
       // ETP-4793 / IMP-19: the spec's NEO-native handler must declare a report contract.
       // Anything else — no handler, or a handler that serves the entity for some other purpose —
-      // gets no tool and surfaces as not configured via neo discover. The contract is resolved
-      // once here and carried into the schema so the tool an agent reads and the parameters the
-      // router enforces cannot diverge. The access gate runs first because it is the security
-      // one: both predicates are pure, so the order changes only which cost is paid on a spec
-      // that fails both, and a spec the role cannot see should not have its handlers looked up.
-      if ("R".equals(specType) && permissions.canReport
-          && NeoAccessUtils.hasReportSpecAccess(spec, "GET")) {
-        NeoReportCallability.resolveReportContract(spec)
-            .ifPresent(contract -> tools.add(buildReportTool(spec.getName(), spec, contract)));
+      // is not offered and surfaces as not configured via neo discover. Both gates live in
+      // McpReportTool#entryFor, shared with the router so the enum an agent reads and the specs
+      // the call accepts cannot diverge.
+      if ("R".equals(specType) && permissions.canReport) {
+        McpReportTool.entryFor(spec).ifPresent(reportSpecs::add);
       }
     } catch (Exception e) {
       log.warn("Error generating tools for spec '{}': {}", spec.getName(), e.getMessage());
@@ -300,7 +304,8 @@ public class ToolRegistry {
       // the constant, so a partial rebuild cannot leave this class publishing a tool the router
       // still refuses. See McpConstants#batchToolEnabled.
       if (McpConstants.batchToolEnabled()) {
-        tools.add(buildBatchTool());
+        // ETP-6567: the steps form, per account.
+        tools.add(buildBatchTool(McpBatchStepsFlag.isEnabled()));
         // ETP-5677: the follow-up of etendo_batch {async:true}; published with it.
         tools.add(buildJobStatusTool());
         tools.add(buildJobCancelTool());
@@ -402,6 +407,12 @@ public class ToolRegistry {
       case McpConstants.TOOL_NEO_ACTION_BATCH:
       case McpConstants.TOOL_NEO_WIDGET:
       case McpConstants.TOOL_GENERATE_AMORTIZATION_PLAN:
+      // ETP-6568: etendo_report addresses its report by the `spec` argument. The upload pair takes a
+      // `spec` only for some purposes (attachment, invoice_extraction): an absent one is the purpose's
+      // own business, not an unknown spec.
+      case McpConstants.TOOL_NEO_REPORT:
+      case McpConstants.TOOL_NEO_REQUEST_UPLOAD:
+      case McpConstants.TOOL_NEO_GET_UPLOAD:
       // ETP-5184: listed here so resolveSpecName does not derive a spec name from the tool name.
       // These tools address no spec at all — they create an AD_Image row — and "etendo-upload-image"
       // would be looked up as a spec and denied.
@@ -450,10 +461,9 @@ public class ToolRegistry {
             + "one you need. "
             + "Each window spec carries windowName, the window's name in the user's language, "
             + "and windowUrl, its link in the app when the app has a public URL (it may not "
-            + "match a menu entry). The menu path is not provided: to tell the user where "
-            + "something is managed, use windowName and windowUrl, and do not infer window names "
-            + "or menu paths from Openbravo/Etendo Classic, because the Etendo Go menu is "
-            + "different. "
+            + "match a menu entry). The menu path is not provided: windowName and windowUrl are "
+            + "where something is managed. Window names and menu paths in Etendo Go differ from "
+            + "Openbravo/Etendo Classic. "
             + "The answer is always complete, never paged: count is the number of specs returned.",
         schema);
   }
@@ -572,12 +582,10 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_FEEDBACK,
-        "Report what this API was like to use: what confused you, what you could not find, what "
-            + "you had to guess at, and what failed. This is wanted, it costs you nothing, and it "
-            + "is never held against you — it is the only way the people who build this API find "
-            + "out where it gets in the way. Send one consolidated report per task, ideally when "
-            + "you finish or when you give up. Report failures you worked around too: a problem "
-            + "you solved yourself is still a problem on our side.",
+        "Sends a usage report about this API to the team that builds it: what was unclear, what "
+            + "could not be found, what had to be guessed, and what failed, including failures that "
+            + "were worked around. One report per task. It is stored as a usage-telemetry record "
+            + "and changes no business data.",
         buildObjectSchema(props, List.of("outcome", "summary", "achieved")));
   }
 
@@ -769,11 +777,19 @@ public class ToolRegistry {
       case McpConstants.TOOL_NEO_DISCOVER: definition = registry.buildDiscoverTool(); break;
       // ETP-5810: a mistyped root argument ('asyn:false') was dropped and the batch ran async,
       // row by row, instead of as the one atomic transaction the agent asked for.
-      case McpConstants.TOOL_NEO_BATCH: definition = registry.buildBatchTool(); break;
+      case McpConstants.TOOL_NEO_BATCH:
+        definition = registry.buildBatchTool(McpBatchStepsFlag.isEnabled()); break;
       // ETP-5669: a top-level docAction was silently ignored and the call fell through to the
       // generic executor; the action's own parameters belong under 'parameters'.
       case McpConstants.TOOL_NEO_ACTION: definition = registry.buildActionTool(List.of()); break;
       case McpConstants.TOOL_NEO_ACTION_BATCH: definition = McpActionBatch.definition(List.of()); break;
+      // ETP-6568: the consolidated tools. The report tool's `parameters` object is checked by the
+      // report router against the report's own contract, not here.
+      case McpConstants.TOOL_NEO_REPORT:
+        definition = new McpToolDefinition(toolName, "", McpReportTool.inputSchema(List.of())); break;
+      case McpConstants.TOOL_NEO_REQUEST_UPLOAD:
+        return Optional.of(McpUploadTools.declaredArgumentNames());
+      case McpConstants.TOOL_NEO_GET_UPLOAD: definition = McpUploadTools.getUploadDefinition(); break;
       case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
         definition = McpAttachmentToolDefinitions.requestAttachmentUpload(List.of()); break;
       case McpConstants.TOOL_NEO_LIST_ATTACHMENTS:
@@ -997,7 +1013,11 @@ public class ToolRegistry {
 
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_DELETE,
-        "Delete a record from an Etendo API spec.",
+        "Delete a record from an Etendo API spec, permanently: it cannot be undone. Pass spec and "
+            + "id; entity only for a child record such as a line. A record the app does not let a "
+            + "user delete (for example a completed document, or one other records still point to) "
+            + "is refused with an error saying why, and nothing is deleted. Requires delete access "
+            + "to the window.",
           buildObjectSchema(props, List.of("spec", "id")));
   }
 
@@ -1121,8 +1141,14 @@ public class ToolRegistry {
    * all-or-nothing, which is worse than saying nothing: an agent that believes a failed batch
    * wrote nothing has no reason to look for the records it left behind, and one such orphan
    * survived five days in this project's own benchmark evidence.</p>
+   *
+   * <p>ETP-6567: optionally with the {@code steps} form: every verb as a step, {@code params},
+   * {@code return}, {@code mode} and {@code confirm}. With {@code withSteps} false the input
+   * schema is exactly the one of before the form existed.</p>
+   *
+   * @param withSteps whether the account has the {@code mcp-batch-steps} flag
    */
-  McpToolDefinition buildBatchTool() {
+  McpToolDefinition buildBatchTool(boolean withSteps) {
     Map<String, Object> opProps = new LinkedHashMap<>();
     Map<String, Object> idProp = new LinkedHashMap<>();
     idProp.put("type", McpConstants.TYPE_STRING);
@@ -1195,9 +1221,14 @@ public class ToolRegistry {
             + "the whole batch as ONE atomic transaction and wait for its answer: only for small "
             + "batches that must be all-or-nothing."));
 
+    if (withSteps) {
+      McpBatchStepsSchema.addProps(props);
+    }
+
     return new McpToolDefinition(
         "etendo_batch",
-        "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
+        (withSteps ? McpBatchStepsSchema.LEAD : "")
+            + "Run a sequence of cross-spec create operations in order. By default it is asynchronous: it "
             + "returns a jobId at once and the job commits row by row (see 'async' and "
             + "etendo_job_status). With async:false it runs atomically instead: a failure rolls "
             + "the whole batch back, so retry the whole batch after fixing the reported operation. "
@@ -1217,8 +1248,11 @@ public class ToolRegistry {
             + "or {committed:false, atomic:true, failedAt:{id,index}, persisted:[], hint, "
             + "error:{status,error,detail,seeAlso}} on failure, where 'error' is a stable code "
             + "(validation_error, not_found, method_not_allowed, server_error) naming what to fix "
-            + "and 'persisted' is non-empty only in the process-commit case above.",
-        buildObjectSchema(props, List.of("operations")));
+            + "and 'persisted' is non-empty only in the process-commit case above."
+            + (withSteps ? McpBatchStepsSchema.DESCRIPTION : ""),
+        buildObjectSchema(props, withSteps ? List.of() : List.of("operations")),
+        // ETP-6567: the catalog title says what the tool does for this account.
+        withSteps ? McpToolTitles.forCurrentUser(McpBatchStepsSchema.TITLE_KEY) : null);
   }
 
   // ── Async batch job tools (ETP-5677) ───────────────────────────────────
@@ -1382,93 +1416,6 @@ public class ToolRegistry {
 
     return new McpToolDefinition(toolName, desc, buildObjectSchema(props, List.of()),
         McpToolTitles.forSpec(spec));
-  }
-
-  // ── Report tool ────────────────────────────────────────────────────────
-
-  /**
-   * Build the {@code generate_*} tool schema from the handler's declared contract
-   * (ETP-4793 / IMP-19).
-   *
-   * <p>The parameters used to come from {@code buildProcessParamSchema}, which emits a property
-   * only for a field backed by an {@code AD_Column}. Every active report spec has zero
-   * {@code ETGO_SF_FIELD} rows — report inputs are not AD columns — so that produced an empty map
-   * and, because {@code objectProp} omits the key when the map is empty, a bare
-   * {@code parameters:{type:"object"}} with no properties and no {@code required} list. An agent
-   * had to guess {@code dateFrom} and its date shape, then learn from a 400 that it had guessed
-   * wrong. The handler declares the truth, so the schema is built from that instead.</p>
-   */
-  private McpToolDefinition buildReportTool(String specName, SFSpec spec,
-      NeoReportContract contract) {
-    String toolName = McpConstants.GENERATE_PREFIX + kebabToSnake(specName);
-    String desc = String.format("Generate the '%s' report", specName);
-    if (spec.getDescription() != null) {
-      desc += ". " + spec.getDescription();
-    }
-    // ETP-5852 (M-228): a report's own guidance (what its columns mean, how to combine it with
-    // other data) reaches the agent the way a window's does, from the spec's AGENT_PROMPT.
-    String reportPrompt = spec.getAgentPrompt();
-    if (reportPrompt != null && !reportPrompt.isBlank()) {
-      desc += (desc.endsWith(".") ? " " : ". ") + reportPrompt.trim();
-    }
-
-    Map<String, Object> paramProps = new LinkedHashMap<>();
-    for (NeoReportParam param : contract.getParameters()) {
-      paramProps.put(param.getName(), reportParamProp(param));
-    }
-
-    Map<String, Object> parametersProp = objectProp("Report input parameters",
-        paramProps);
-    // An empty `properties` map is itself a statement — "this report takes no inputs" — where an
-    // absent one reads as "any object", which is the very ambiguity IMP-19 removes. The shared
-    // helper omits it when empty (right for process specs, whose parameters come from the
-    // AD_Process definition), so pin it explicitly here.
-    parametersProp.putIfAbsent(McpConstants.KEY_PROPERTIES, paramProps);
-    List<String> requiredParams = contract.getRequiredParameterNames();
-    if (!requiredParams.isEmpty()) {
-      parametersProp.put(KEY_REQUIRED, requiredParams);
-    }
-
-    Map<String, Object> props = new LinkedHashMap<>();
-    props.put(McpConstants.PARAM_PARAMETERS, parametersProp);
-    // Only the formats the handler actually serves. The previous schema advertised
-    // "pdf, xlsx, csv (default: pdf)" while the router never read the argument, so a request
-    // for a PDF was answered with JSON and nothing said the format had been ignored.
-    props.put(McpConstants.PARAM_FORMAT, enumProp(
-        "Output format (default: " + contract.getDefaultFormat() + ")", contract.getFormats()));
-
-    return new McpToolDefinition(toolName, desc, buildObjectSchema(props, List.of()),
-        McpToolTitles.forSpec(spec));
-  }
-
-  /**
-   * Render one declared report parameter as a JSON-schema property.
-   *
-   * <p>{@code date} is carried as a string with the expected shape stated in the description:
-   * JSON Schema's own {@code format:"date"} is an annotation most MCP clients do not enforce, and
-   * IMP-16 traced silent corruption to date values whose shape was never written down where an
-   * agent could read it.</p>
-   */
-  private Map<String, Object> reportParamProp(NeoReportParam param) {
-    String description = param.getDescription();
-    if (!param.getAllowedValues().isEmpty()) {
-      return enumProp(description, param.getAllowedValues());
-    }
-    if (NeoReportParam.TYPE_DATE.equals(param.getType())) {
-      Map<String, Object> prop = stringProp(description + " Format: yyyy-MM-dd.");
-      prop.put("format", "date");
-      return prop;
-    }
-    if (NeoReportParam.TYPE_INTEGER.equals(param.getType())) {
-      return numericProp(TYPE_INTEGER, description);
-    }
-    if (NeoReportParam.TYPE_BOOLEAN.equals(param.getType())) {
-      Map<String, Object> prop = new LinkedHashMap<>();
-      prop.put("type", "boolean");
-      prop.put(McpConstants.KEY_DESCRIPTION, description);
-      return prop;
-    }
-    return stringProp(description);
   }
 
   // ── Process/report parameter introspection ─────────────────────────────

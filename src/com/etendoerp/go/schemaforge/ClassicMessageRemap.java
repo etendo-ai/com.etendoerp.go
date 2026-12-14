@@ -153,6 +153,14 @@ public final class ClassicMessageRemap {
       // C — misleading in both products, corrected in GO only
       Entry.ofAdMessage("TBAI_SetKey"),
       Entry.ofAdMessage("TBAI_NullCertificate"),
+      // D — ETP-6500: the PSD2 bank sync module's lines that the refresh-first sync can show to the
+      // user (see the sync answer of FinancialAccountBankConnectionHandler): the warnings of a run
+      // that imported nothing, the per-connection fetch error and the no-connection refusal.
+      Entry.ofAdMessage("PSD2_ConnectionWentInactive"),
+      Entry.ofAdMessage("PSD2_ConnectionStaleReconnect"),
+      Entry.ofAdMessage("PSD2_ImportDateBeyondMaxInterval"),
+      Entry.ofAdMessage("PSD2_ErrorRetrievingRransactionsForTheAccount"),
+      Entry.ofAdMessage("PSD2_NoActiveConnectionForAccount"),
       // Literal Classic sentences with no AD_MESSAGE (SIIUtils.invoicePreviousValidations,
       // ETP-5745). GO labels: sifDataTabs.field.invoiceType ("Tipo factura") and the purchase
       // invoice's POReference override ("Nº documento"), see purchase-invoice.md.
@@ -838,6 +846,9 @@ public final class ClassicMessageRemap {
         if (at < 0) {
           return null;
         }
+        if (i == argIndexes.length) {
+          at = RemapPunctuation.lastOfClosingPunctuationRun(normalized, literal, at);
+        }
         groups[i - 1] = new int[] { cursor, at };
         cursor = at + literal.length();
       }
@@ -913,6 +924,7 @@ public final class ClassicMessageRemap {
       if (go == null) {
         return null;
       }
+      go = RemapPunctuation.collapseDoubledPeriod(go, args);
       int start = match.start;
       int end = match.end;
       boolean spaceBefore = normalized.isSpace(start - 1);

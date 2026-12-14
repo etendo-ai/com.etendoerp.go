@@ -29,10 +29,12 @@ import org.hibernate.criterion.Order;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.ui.Window;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
+import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
 
 /**
  * The {@code etendo_discover} tool handler and its spec selection (IMP-53), split out of
@@ -144,7 +146,17 @@ final class McpDiscoverTool {
    * link — so the agent does not guess a menu path. Each key is omitted when it cannot be resolved,
    * and process and report specs ({@code specType} other than {@code W}) are left untouched.
    * ETP-6365: the name is the header entity's customization one when it declares one
-   * ({@code NeoHandler#windowDisplayName}), as the SPA names the window.
+   * ({@code NeoHandler#windowDisplayName}), as the SPA names the window. ETP-6609: a spec the app
+   * shows inside a page of another name declares that page in its {@code window} section of
+   * {@code MCP_CONFIG} ({@link McpWindowSection}): the link goes to that page, else to the spec name.
+   *
+   * <p>Only for a spec the user can open as a window ({@link #opensAsWindow}): an API-only spec
+   * (a reference window edited inline from another one, a retired log) keeps no link, so the agent
+   * never sends a person to a page that does not exist.</p>
+   *
+   * <p>ETP-6609: every W spec row also says when the session's {@code recordUrlTemplate} does not
+   * fit it ({@link McpRecordUrls#addRecordLinkHints}): {@code recordLinks:false} when the app opens
+   * none of its records, its own {@code recordUrlTemplate} when they live under another route.</p>
    *
    * @param header the spec's header entity, or {@code null}
    */
@@ -153,14 +165,37 @@ final class McpDiscoverTool {
     if (!"W".equals(specType)) {
       return;
     }
+    McpRecordUrls.addRecordLinkHints(specJson, spec);
+    if (!opensAsWindow(spec)) {
+      return;
+    }
     String windowName = McpToolTitles.windowNameForSpec(spec, header);
     if (windowName != null) {
       specJson.put(McpToolTitles.KEY_WINDOW_NAME, windowName);
     }
-    String windowUrl = McpRecordUrls.buildWindowUrl(spec.getName());
+    String windowUrl = McpRecordUrls.buildWindowUrl(McpWindowSection.appPath(spec));
     if (windowUrl != null) {
       specJson.put(McpRecordUrls.KEY_WINDOW_URL, windowUrl);
     }
+  }
+
+  /**
+   * Whether the user can open a W spec as a window of the app (ETP-6421). The authoritative list is
+   * the SPA's menu, which the backend cannot read, so this takes the backend's own record of it:
+   * <ul>
+   *   <li>a spec backed by an {@code AD_Window} opens when that window is one Etendo GO shows in its
+   *   UI ({@link RoleAccessMatrix#isShownInUi}: active and not UI-excluded, the same window set the
+   *   role permission matrix lists);</li>
+   *   <li>a spec with no {@code AD_Window} is a page the app builds itself (a custom layout such as
+   *   {@code not-posted-documents}), so it opens.</li>
+   * </ul>
+   *
+   * @param spec the W spec
+   * @return whether the window links apply to it
+   */
+  static boolean opensAsWindow(SFSpec spec) {
+    Window window = spec.getADWindow();
+    return window == null || RoleAccessMatrix.isShownInUi(window);
   }
 
   /**

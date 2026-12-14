@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
 
@@ -133,6 +135,56 @@ class InboxLineMatcherTest {
     JSONArray lines = matcher.review(items("First", "Second"), LOCATION, DATE);
 
     assertEquals("new", lines.getJSONObject(1).getJSONObject(PRODUCT).getString(STATE));
+  }
+
+  @Test
+  void aUniqueSupplierMemoryWinsOverTheCatalog() throws Exception {
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("P-MEM", "Catalog A", 1))));
+    lookups.products = List.of(List.of(new Candidate("P-CAT", "Vendor description", "100")));
+
+    JSONObject product = matcher.review(items("Vendor description"), "SUPPLIER", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+
+    assertEquals("SUPPLIER", lookups.historyVendor);
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("P-MEM", product.getString("id"));
+    assertEquals("history", product.getString("matchedBy"));
+  }
+
+  @Test
+  void conflictingHistoryWithNoCertainCatalogResultRequiresAChoice() throws Exception {
+    lookups.history = Optional.of(List.of(List.of(
+        new HistoryProduct("P1", "Catalog A", 2), new HistoryProduct("P2", "Catalog B", 1))));
+
+    JSONObject product = matcher.review(items("Vendor description"), "SUPPLIER", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+    assertEquals(2, product.getJSONArray("candidates").length());
+  }
+
+  @Test
+  void aPartialNameWithOnlyAHighLegacyScoreRemainsUnresolvedWhenOptedIn() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+
+    JSONObject product = product("Meter", new Candidate("P1", "Cubic Meter", "100"));
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+  }
+
+  @Test
+  void wholeStringScoreAndSafeSingleTypoCanLinkWithoutHistory() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+    JSONObject similarity = product("Bolsa de pellets",
+        new Candidate("P1", "Bolsa especial de pellets", "96", "88", "fuzzy"),
+        new Candidate("P2", "Pellets industriales", "95", "73", "fuzzy"));
+    assertEquals("P1", similarity.getString("id"));
+
+    JSONObject typo = product("Tornilo M8", new Candidate("P3", "Tornillo M8", "60"),
+        new Candidate("P4", "Tornillo M9", "60"));
+    assertEquals("P3", typo.getString("id"));
   }
 
   // ---------------------------------------------------------------- products

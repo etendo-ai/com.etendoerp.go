@@ -32,6 +32,9 @@ import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.domain.Validation;
@@ -212,7 +215,73 @@ public final class SelectorValidationResolver {
     // Simplify constant CASE WHEN expressions left by FROM DUAL unwrapping after param substitution.
     // Hibernate HQL cannot evaluate string-literal CASE predicates reliably — simplify them away.
     String simplified = SqlToHqlTranslator.simplifyConstantCaseExpressions(hql);
+    coerceBooleanParams(simplified, queryParams, targetEntityName);
     return new SelectorQueryBuilder.HqlWithParams(simplified, queryParams);
+  }
+
+  /**
+   * Hibernate types a named parameter from the property it is compared with, so a context value
+   * such as {@code "Y"} bound against a Yes/No (boolean) property fails with a
+   * {@code ClassCastException} (ETP-6541). Replaces, in place, the String value of every
+   * {@code :valParamN} whose every occurrence is a plain comparison with a boolean property of the
+   * target entity by the matching {@link Boolean}. The value stays a bound parameter. Anything else
+   * (other properties, values other than Y/N/true/false, literals) is left untouched. Total: any
+   * failure keeps the parameters as they are.
+   */
+  private static void coerceBooleanParams(String hql, Map<String, Object> queryParams,
+      String targetEntityName) {
+    if (queryParams.isEmpty() || StringUtils.isBlank(targetEntityName)) {
+      return;
+    }
+    try {
+      Entity entity = ModelProvider.getInstance().getEntity(targetEntityName);
+      if (entity == null) {
+        return;
+      }
+      for (Map.Entry<String, Object> entry : queryParams.entrySet()) {
+        if (entry.getValue() instanceof String && isOnlyComparedWithBoolean(hql, entry.getKey(), entity)) {
+          String text = ((String) entry.getValue()).trim();
+          if (isYes(text)) {
+            entry.setValue(Boolean.TRUE);
+          } else if (isNo(text)) {
+            entry.setValue(Boolean.FALSE);
+          }
+        }
+      }
+    } catch (Exception e) {
+      log.debug("Boolean coercion of validation params skipped: {}", e.getMessage());
+    }
+  }
+
+  private static boolean isOnlyComparedWithBoolean(String hql, String param, Entity entity) {
+    String name = Pattern.quote(param);
+    Pattern propFirst = Pattern.compile("\\be\\.(\\w+)\\s*(?:=|<>|!=)\\s*:" + name + "\\b");
+    Pattern paramFirst = Pattern.compile(":" + name + "\\b\\s*(?:=|<>|!=)\\s*e\\.(\\w+)(?![\\w.])");
+    int compared = 0;
+    for (Pattern pattern : new Pattern[] { propFirst, paramFirst }) {
+      Matcher m = pattern.matcher(hql);
+      while (m.find()) {
+        Property prop = entity.getProperty(m.group(1), false);
+        if (prop == null || !prop.isPrimitive() || !prop.isBoolean()) {
+          return false;
+        }
+        compared++;
+      }
+    }
+    Matcher all = Pattern.compile(":" + name + "\\b").matcher(hql);
+    int occurrences = 0;
+    while (all.find()) {
+      occurrences++;
+    }
+    return compared > 0 && compared == occurrences;
+  }
+
+  private static boolean isYes(String value) {
+    return "Y".equalsIgnoreCase(value) || "true".equalsIgnoreCase(value);
+  }
+
+  private static boolean isNo(String value) {
+    return "N".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value);
   }
 
   /**

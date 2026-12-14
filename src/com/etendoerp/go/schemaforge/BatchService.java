@@ -38,6 +38,7 @@ import org.hibernate.Session;
 import org.hibernate.criterion.MatchMode;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
@@ -504,10 +505,20 @@ public class BatchService {
           return failure;
         }
       }
-      // Mark before the call: commitAndClose closes the session even on failure,
-      // so a subsequent rollbackQuietly would log a misleading "no session" error.
-      commitAttempted = true;
-      OBDal.getInstance().commitAndClose();
+      // commitAndClose closes the session even on failure, so a subsequent rollbackQuietly would
+      // log a misleading "no session" error: mark it before the call. ETP-6540: a row of an async
+      // job commits with commitAndStart instead. That keeps the session, and the entities it
+      // loaded, for the next row of the job, the way a synchronous batch keeps one session for all
+      // its rows. On failure that session is still open, so it is rolled back below.
+      boolean keepSession = NeoBatchScope.inJob();
+      commitAttempted = !keepSession;
+      if (keepSession) {
+        SessionHandler.getInstance().commitAndStart();
+      } else {
+        OBDal.getInstance().commitAndClose();
+      }
+      // ETP-6540: durable; inside an async job this row may now hand what it learned to the next ones.
+      NeoBatchScope.markCommitted();
       log.info("[BATCH] committed {} operation(s)", opResults.length());
       // ETP-5791: side effects deferred until the batch is durable (see
       // NeoBatchScope#runAfterCommit). A rollback above returns before this line, and the scope

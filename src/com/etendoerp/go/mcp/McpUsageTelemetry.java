@@ -507,6 +507,14 @@ final class McpUsageTelemetry {
         return "action";
       case "etendo_action_batch":
         return "action_batch";
+      // ETP-6568: the consolidated tools get their own buckets; the old upload names keep theirs
+      // below, so history stays comparable (see docs/mcp-usage-telemetry.md).
+      case McpConstants.TOOL_NEO_REPORT:
+        return "report";
+      case McpConstants.TOOL_NEO_REQUEST_UPLOAD:
+        return "upload";
+      case McpConstants.TOOL_NEO_GET_UPLOAD:
+        return "upload_status";
       case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
         return "attachment_upload";
       case McpConstants.TOOL_NEO_LIST_ATTACHMENTS:

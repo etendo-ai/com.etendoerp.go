@@ -791,6 +791,18 @@ timings for the row claim, tenant personalization, and the complete claim. The s
 tenant selection and residual onboarding time through commit. These entries make pool and classic
 runs directly comparable without changing the NDJSON response or the provisioning transaction.
 
+Since ETP-6482 the post-commit steps are timed as well, each in a `finally` so a failing
+best-effort step still shows its time: `phase=initial_period_state`, `default_contact_category`,
+`complete_committed`, `subscription_period` (paid purchases only), `sample_data`,
+`remittance_setup` and `costing_schedule`, plus `phase=onboarding_total` on a successful run. They
+use the same fields as the entries above (`mode`, `correlationId`, `clientId`, `elapsedMs`) and run
+on every path that calls `runOnboarding` (HTTP, paid purchase, signup API).
+
+`POST /sws/go/onboarding` is a long-running streamed request (14-30 s is normal in production), so
+`RequestTimingFilter` compares it against its own 120 s slow-request threshold instead of the
+global 10 s one. A run beyond 120 s still logs `Slow Etendo GO request` at ERROR. See
+`docs/backend-observability.md` → *Slow request log*.
+
 ### Where `POOL-…` stays visible after a claim
 
 Until ETP-5548 the claim renamed only the client, organization and admin user, so a claimed tenant
@@ -978,7 +990,9 @@ act on held it at 5/7 permanently.
 **Where the plan comes from.** No endpoint answers "what plan is the environment I am inside
 on". `GET /sws/go/onboarding/first-steps` and `/sws/go/me` are account-scoped and do not know
 which client the shell opened; `POST /sws/go/login` returns only a JWT and the role list. So the
-browser derives it: `GET /sws/go/environments` reports `plan` per environment (ETP-4686) and the
+browser derives it: `GET /sws/go/environments` reports `plan` per environment (ETP-4686) (and `logoUrl`, ETP-6610: a
+relative same-origin path to the company logo, JSON `null` when there is no servable logo or no
+secret, and never failing the list) and the
 session's client id is in `localStorage.sf_auth_client_id` — `useTenantPlan` matches the two. It
 uses the same predicate as the company switcher's Demo/Productivo badge, so the badge and the
 checklist length cannot disagree.
