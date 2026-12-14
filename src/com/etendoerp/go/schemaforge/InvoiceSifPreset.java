@@ -175,6 +175,23 @@ final class InvoiceSifPreset {
       .concat(VF_NORMAL_TYPES.stream(), RECTIFICATION_CODES.stream())
       .collect(Collectors.toUnmodifiableList());
 
+  /**
+   * The VERI*FACTU invoice types GO offers for an invoice of the given kind (ETP-6419): the
+   * rectification codes on a rectificative document type, the normal types on any other — the
+   * same split {@link #verifactuFields} presents in the preview and the SIF tab's dropdown
+   * ({@code useSifFieldPatcher.js} {@code verifactuInvTypeOptionsFor}) presents.
+   *
+   * @param rectificative whether the invoice's document type is rectificative; {@code null} when
+   *     it cannot be resolved, which answers every offered type ({@link #VF_OFFERED_INV_TYPES})
+   * @return the offered codes, never {@code null}
+   */
+  static List<String> vfOfferedInvTypes(Boolean rectificative) {
+    if (rectificative == null) {
+      return VF_OFFERED_INV_TYPES;
+    }
+    return rectificative.booleanValue() ? RECTIFICATION_CODES : VF_NORMAL_TYPES;
+  }
+
   private static final String TYPE_DATE = "date";
   private static final String TYPE_TEXT = "text";
   private static final String TYPE_BOOLEAN = "boolean";

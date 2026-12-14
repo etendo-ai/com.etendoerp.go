@@ -1452,6 +1452,169 @@ public class SalesInvoiceHeaderHandlerTest {
         invTypeWriteCtx("PATCH", "inv-clear", JSONObject.NULL), "F1"));
   }
 
+  // ── ETP-6419 QA pass 1: the offered set depends on the invoice's document type ──
+
+  private static final String NORMAL_DOC_TYPE = "dt-normal";
+  private static final String RECT_DOC_TYPE = "dt-rect";
+  private static final List<String> NORMAL_TYPES = List.of("F1", "F2");
+  private static final List<String> RECT_TYPES = List.of("R1", "R2", "R3", "R4", "R5");
+
+  private static DocumentType docType(boolean rectificative) {
+    DocumentType dt = mock(DocumentType.class);
+    when(dt.isEtsgIsRectificative()).thenReturn(rectificative);
+    return dt;
+  }
+
+  /**
+   * Runs {@code handle()} with SIF General's rectificative column present (unless
+   * {@code columnPresent} is false), both document types readable by id, and a stored draft
+   * holding {@code storedInvType} on {@code storedDocType} (null = none).
+   */
+  private static NeoResponse handleInvTypeWriteWithDocTypes(NeoContext ctx, String storedInvType,
+      Boolean storedRectificative, boolean columnPresent) throws Exception {
+    RectificativeSupport.setColumnPresentForTests(columnPresent);
+    try {
+      return handleInvTypeWriteStubbed(ctx, dal -> {
+        DocumentType normal = docType(false);
+        DocumentType rect = docType(true);
+        when(dal.get(DocumentType.class, NORMAL_DOC_TYPE)).thenReturn(normal);
+        when(dal.get(DocumentType.class, RECT_DOC_TYPE)).thenReturn(rect);
+        if (ctx.getRecordId() != null) {
+          Invoice stored = mock(Invoice.class);
+          when(stored.getEtvfacInvType()).thenReturn(storedInvType);
+          DocumentType storedDt = storedRectificative == null ? null
+              : (storedRectificative ? rect : normal);
+          when(stored.getTransactionDocument()).thenReturn(storedDt);
+          when(dal.get(Invoice.class, ctx.getRecordId())).thenReturn(stored);
+        }
+      });
+    } finally {
+      RectificativeSupport.setColumnPresentForTests(null);
+    }
+  }
+
+  private static NeoResponse handleInvTypeWriteWithDocTypes(NeoContext ctx, String storedInvType,
+      Boolean storedRectificative) throws Exception {
+    return handleInvTypeWriteWithDocTypes(ctx, storedInvType, storedRectificative, true);
+  }
+
+  private static NeoContext invTypeWithDocTypeCtx(String method, String recordId, String invType,
+      String docTypeId) throws JSONException {
+    return invTypeWriteBodyCtx(method, recordId, new JSONObject()
+        .put(VF_INV_TYPE, invType).put("transactionDocument", docTypeId));
+  }
+
+  /** The refusal names exactly {@code allowed} in messageParams and in the English message. */
+  private static void assertInvTypeRefusedWith(NeoResponse result, List<String> allowed)
+      throws JSONException {
+    assertNotNull("must be refused", result);
+    assertEquals(422, result.getHttpStatus());
+    JSONObject body = result.getBody();
+    assertEquals(VerifactuInvTypeGuard.MSG_INV_TYPE_NOT_OFFERED,
+        body.getJSONArray("messageKeys").getString(0));
+    JSONArray sent = body.getJSONObject("messageParams").getJSONArray("allowed");
+    List<String> got = new java.util.ArrayList<>();
+    for (int i = 0; i < sent.length(); i++) {
+      got.add(sent.getString(i));
+    }
+    assertEquals(allowed, got);
+    assertTrue(body.getString("message"),
+        body.getString("message").contains("must be one of " + String.join(", ", allowed)));
+  }
+
+  /** ETP-6419 CP-4: a create of an ordinary Factura with R2 is refused; only F1/F2 are offered. */
+  @Test
+  public void handle_createOrdinaryInvoiceWithRectificationCode_isRefused() throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("POST", null, "R2", NORMAL_DOC_TYPE), null, null), NORMAL_TYPES);
+  }
+
+  /** ETP-6419 CP-4: an update setting R1 on a stored ordinary Factura is refused. */
+  @Test
+  public void handle_updateOrdinaryInvoiceToRectificationCode_isRefused() throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PATCH", "inv-normal", "R1"), "F1", false), NORMAL_TYPES);
+  }
+
+  /**
+   * ETP-6419 CP-7: an update setting F1 on a rectificative is refused, instead of answering 200
+   * and having the after-write defaults clear it (the stored value is null on a rectificative).
+   */
+  @Test
+  public void handle_updateRectificativeToNormalType_isRefused() throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PATCH", "inv-rect", "F1"), null, true), RECT_TYPES);
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PUT", "inv-rect", "F2"), "R1", true), RECT_TYPES);
+  }
+
+  /** ETP-6419: a create of a rectificative with F1 is refused; only R1-R5 are offered. */
+  @Test
+  public void handle_createRectificativeWithNormalType_isRefused() throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("POST", null, "F1", RECT_DOC_TYPE), null, null), RECT_TYPES);
+  }
+
+  /** ETP-6419: F3 on an ordinary Factura is refused with the ordinary set, not the full one. */
+  @Test
+  public void handle_updateOrdinaryInvoiceToF3_isRefusedWithOrdinarySet() throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PATCH", "inv-normal", "F3"), "F1", false), NORMAL_TYPES);
+  }
+
+  /** ETP-6419: the codes offered for the document type are accepted, on create and on update. */
+  @Test
+  public void handle_writeWithTypeOfferedForDocType_isNotRefused() throws Exception {
+    for (String code : NORMAL_TYPES) {
+      assertInvTypeNotRefused(code + " create", handleInvTypeWriteWithDocTypes(
+          invTypeWithDocTypeCtx("POST", null, code, NORMAL_DOC_TYPE), null, null));
+      assertInvTypeNotRefused(code + " update", handleInvTypeWriteWithDocTypes(
+          invTypeWriteCtx("PATCH", "inv-normal", code), "F3", false));
+    }
+    for (String code : RECT_TYPES) {
+      assertInvTypeNotRefused(code + " create", handleInvTypeWriteWithDocTypes(
+          invTypeWithDocTypeCtx("POST", null, code, RECT_DOC_TYPE), null, null));
+      assertInvTypeNotRefused(code + " update", handleInvTypeWriteWithDocTypes(
+          invTypeWriteCtx("PATCH", "inv-rect", code), null, true));
+    }
+  }
+
+  /** ETP-6419: the document type the body sends wins over the stored one on an update. */
+  @Test
+  public void handle_updateChangingDocType_usesTheSentDocType() throws Exception {
+    assertInvTypeNotRefused("R1 with a rectificative sent", handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-normal", "R1", RECT_DOC_TYPE), "F1", false));
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-rect", "R1", NORMAL_DOC_TYPE), null, true),
+        NORMAL_TYPES);
+  }
+
+  /** ETP-6419: echoing an unchanged stored value outside the set is still not refused. */
+  @Test
+  public void handle_updateEchoingStoredValueOutsideDocTypeSet_isNotRefused() throws Exception {
+    assertInvTypeNotRefused("R2 echoed on ordinary", handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PATCH", "inv-normal", "R2"), "R2", false));
+    assertInvTypeNotRefused("F1 echoed on rectificative", handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PATCH", "inv-rect", "F1"), "F1", true));
+  }
+
+  /**
+   * ETP-6419: when the document type cannot be resolved (unknown id, none stored, SIF General's
+   * column absent) the full offered set applies — an unknown kind never blocks a write.
+   */
+  @Test
+  public void handle_writeWithUnresolvableDocType_fallsBackToFullOfferedSet() throws Exception {
+    assertInvTypeNotRefused("unknown doc type id", handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("POST", null, "R2", "dt-unknown"), null, null));
+    assertInvTypeNotRefused("no stored doc type", handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("PATCH", "inv-nodt", "R2"), "F1", null));
+    assertInvTypeNotRefused("column absent", handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("POST", null, "R2", NORMAL_DOC_TYPE), null, null, false));
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("POST", null, "F3", "dt-unknown"), null, null),
+        List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5"));
+  }
+
   /** ETP-6419: the match is case-sensitive, so a lowercase {@code f3} is not an offered code. */
   @Test
   public void handle_createWithLowercaseVerifactuInvTypeF3_isRefused() throws Exception {

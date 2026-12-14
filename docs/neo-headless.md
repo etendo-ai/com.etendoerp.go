@@ -17626,20 +17626,28 @@ every channel, so no divergence to declare. Full user-facing description:
 fiscal-code validation*.
 
 **ETP-6419 — `VerifactuInvTypeGuard` refuses a sales-invoice write that sets a VERI\*FACTU type GO
-does not offer.** Called from the `@NeoExtension` sales-invoice/header handler
+does not offer for that invoice.** Called from the `@NeoExtension` sales-invoice/header handler
 (`SalesInvoiceHeaderHandler#handle`), so it covers every CRUD write channel the same way: REST single
-(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. When the body
-sets `etvfacInvType` to a code outside `InvoiceSifPreset.VF_OFFERED_INV_TYPES` (`F1`, `F2`, `R1`–`R5`;
-the single source of the allowed set, so in practice it refuses `F3`, which GO hides since ETP-5117),
-the request answers 422 and nothing is stored:
+(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. The offered set
+depends on the invoice's **document type** (`InvoiceSifPreset.vfOfferedInvTypes`, the single source,
+shared with the `sifDefaults` preview and mirrored by the SIF tab's dropdown): `F1`, `F2` on an
+ordinary type; `R1`–`R5` on a rectificative one (`RectificativeSupport.isRectificative`, the same
+criterion as the `isRectificative` flag the SPA reads). The document type is the `transactionDocument`
+the body sends when it sends one (create, or an update that changes it), otherwise the stored
+invoice's. When it cannot be resolved — none sent on a create, unknown id, SIF General's
+`em_etsg_isrectificative` column absent, a read error — the full set (`VF_OFFERED_INV_TYPES`: `F1`,
+`F2`, `R1`–`R5`) applies, so an unknown kind never blocks a write. `F3` (hidden since ETP-5117) is in
+neither set. A code outside the set answers 422 and nothing is stored:
 `{success:false, message, messageKeys:["ETGO_InvoiceVerifactuInvTypeNotOffered"],
-messageParams:{field, value, allowed:[...]}}`. The sent value is trimmed, a `{id}` reference object is
+messageParams:{field, value, allowed:[...]}}`, where `allowed` (and the English `message`) list the
+set for that invoice's document type. The sent value is trimmed, a `{id}` reference object is
 accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
 always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
 Classic draft that already holds `F3` stays editable and echoing it back passes. If the stored invoice
-cannot be read, the value counts as changed (refused). `F1`/`F2` on a rectificative invoice is still
-cleared by `SalesRectificativeFiscalDefaults`, unchanged. `purchase-invoice` does not expose the
-field, so it is unaffected.
+cannot be read, the value counts as changed. Because the guard runs in the pre-hook, an `F1`/`F2` sent
+on a rectificative is now refused up front (QA CP-7) instead of answering 200 and being cleared after
+the save by `SalesRectificativeFiscalDefaults` (which still clears an `F*` the insert stamped by
+default). `purchase-invoice` does not expose the field, so it is unaffected.
 
 **ETP-6179 — the one-step invoice-creating actions take the SIF fields and reach the guard.**
 `createDraftInvoice` (sales order, sales quotation, goods shipment), `createPurchaseInvoice`

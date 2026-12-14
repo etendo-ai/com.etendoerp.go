@@ -27,37 +27,48 @@ import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.invoice.Invoice;
 
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
+import com.etendoerp.go.schemaforge.util.NeoAdminMode;
 
 /**
  * Refuses a sales-invoice CRUD write that sets the VERI*FACTU invoice type
- * ({@code etvfacInvType}) to a code GO does not offer (ETP-6419).
+ * ({@code etvfacInvType}) to a code GO does not offer for that invoice (ETP-6419).
  *
- * <p><b>Why.</b> The SIF tab offers {@code F1}, {@code F2} and {@code R1}-{@code R5}
- * ({@link InvoiceSifPreset#VF_OFFERED_INV_TYPES}); {@code F3} was removed in ETP-5117. The CRUD
- * write path (REST single, REST batch, MCP {@code etendo_create}/{@code etendo_update}) accepted
- * any value of the AD list, so an agent could store {@code F3}, and the completion then failed on
- * {@code ETVFAC_reversed_invoice}, asking for a Rectificaciones tab a normal invoice does not have
- * — a state the user cannot get out of from GO. A write channel must never be more permissive
- * than the UI.
+ * <p><b>Why.</b> The SIF tab offers {@code F1}/{@code F2} on an ordinary invoice and
+ * {@code R1}-{@code R5} on a rectificative one ({@link InvoiceSifPreset#vfOfferedInvTypes});
+ * {@code F3} was removed in ETP-5117. The CRUD write path (REST single, REST batch, MCP
+ * {@code etendo_create}/{@code etendo_update}) accepted any value of the AD list, so an agent
+ * could store {@code F3} (the completion then failed on {@code ETVFAC_reversed_invoice}, asking for
+ * a Rectificaciones tab a normal invoice does not have), an {@code R*} code on an ordinary invoice,
+ * or an {@code F*} code on a rectificative one — which {@link SalesRectificativeFiscalDefaults}
+ * then cleared after the save, so the request answered 200 and stored nothing (QA CP-7). A write
+ * channel must never be more permissive than the UI, nor silently drop what it was asked to store.
  *
  * <p><b>Rule.</b> On a CRUD {@code POST}/{@code PUT}/{@code PATCH} whose body carries a non-blank
- * {@code etvfacInvType} outside the offered set, answer 422 — but only when the value actually
- * changes: on a create always, on an update only when it differs from the stored one. A draft
- * already holding {@code F3} (created in Classic) stays editable on its other fields, and a client
- * that echoes the record back unchanged is not refused. A blank/null value is not this guard's
- * concern (clearing the field is allowed, and {@link SalesRectificativeFiscalDefaults} clears it
- * itself on a rectificative).
+ * {@code etvfacInvType} outside the set offered for the invoice's document type, answer 422 — but
+ * only when the value actually changes: on a create always, on an update only when it differs
+ * from the stored one. A draft already holding {@code F3} (created in Classic) stays editable on
+ * its other fields, and a client that echoes the record back unchanged is not refused. A
+ * blank/null value is not this guard's concern (clearing the field is allowed).
+ *
+ * <p><b>Which document type.</b> The {@code transactionDocument} the body sends when it sends one
+ * (a create, or an update that changes it); otherwise, on an update, the stored invoice's. Whether
+ * it is rectificative is {@link RectificativeSupport#isRectificative} — the criterion the preview,
+ * the after-write defaults and the {@code isRectificative} flag the SIF tab reads all use. When the
+ * document type cannot be resolved (none sent on a create, unknown id, SIF General's flag column
+ * absent, a read failure) the full offered set applies: an unknown kind never blocks a write.
  *
  * <p><b>Placement.</b> Entity customization, not shared NEO code: called from the pre-hook of
  * {@link SalesInvoiceHeaderHandler}, which every channel reaches through
  * {@code @NeoExtension(spec = "sales-invoice", entity = "header")}. Returning the refusal from the
- * pre-hook short-circuits the default CRUD, so nothing is stored.
+ * pre-hook short-circuits the default CRUD, so nothing is stored — and it runs before the
+ * after-write {@link SalesRectificativeFiscalDefaults} could clear the value.
  *
- * <p>When the stored invoice cannot be read the value counts as changed, so the refusal stands:
- * the code is not one GO offers either way, and the write it blocks would set it.
+ * <p>When the stored invoice cannot be read the value counts as changed, so the refusal stands
+ * against the full offered set at least.
  */
 final class VerifactuInvTypeGuard {
 
@@ -67,6 +78,8 @@ final class VerifactuInvTypeGuard {
   static final String MSG_INV_TYPE_NOT_OFFERED = "ETGO_InvoiceVerifactuInvTypeNotOffered";
 
   static final String FIELD_INV_TYPE = Invoice.PROPERTY_ETVFACINVTYPE;
+
+  static final String FIELD_DOC_TYPE = Invoice.PROPERTY_TRANSACTIONDOCUMENT;
 
   private VerifactuInvTypeGuard() {
   }
@@ -84,20 +97,26 @@ final class VerifactuInvTypeGuard {
     }
     JSONObject body = context.getRequestBody();
     String requested = body != null ? sentValue(body.opt(FIELD_INV_TYPE)) : null;
-    if (StringUtils.isBlank(requested)
-        || InvoiceSifPreset.VF_OFFERED_INV_TYPES.contains(requested)) {
+    if (StringUtils.isBlank(requested)) {
       return null;
     }
     String recordId = context.getRecordId();
-    if (StringUtils.isNotBlank(recordId) && !"POST".equals(context.getHttpMethod())
-        && requested.equals(storedValue(recordId))) {
-      return null;
-    }
+    boolean update = StringUtils.isNotBlank(recordId) && !"POST".equals(context.getHttpMethod());
+    String sentDocTypeId = sentValue(body.opt(FIELD_DOC_TYPE));
+    NeoAdminMode.enter();
     try {
-      return reject(requested);
+      Invoice stored = update ? storedInvoice(recordId) : null;
+      if (stored != null && requested.equals(stored.getEtvfacInvType())) {
+        return null;
+      }
+      List<String> allowed =
+          InvoiceSifPreset.vfOfferedInvTypes(isRectificative(sentDocTypeId, stored));
+      return allowed.contains(requested) ? null : reject(requested, allowed);
     } catch (JSONException e) {
       log.warn("Could not build the VERI*FACTU invoice type refusal: {}", e.getMessage());
       return null;
+    } finally {
+      OBContext.restorePreviousMode();
     }
   }
 
@@ -112,18 +131,36 @@ final class VerifactuInvTypeGuard {
     return StringUtils.trimToNull(String.valueOf(raw));
   }
 
-  /** The stored {@code etvfacInvType} of {@code invoiceId}, or {@code null} when unreadable. */
-  private static String storedValue(String invoiceId) {
-    OBContext.setAdminMode(true);
+  /** The stored invoice {@code invoiceId}, or {@code null} when missing or unreadable. */
+  private static Invoice storedInvoice(String invoiceId) {
     try {
-      Invoice stored = OBDal.getInstance().get(Invoice.class, invoiceId);
-      return stored != null ? stored.getEtvfacInvType() : null;
+      return OBDal.getInstance().get(Invoice.class, invoiceId);
     } catch (RuntimeException e) {
-      log.warn("Could not read the stored VERI*FACTU invoice type of {}: {}", invoiceId,
+      log.warn("Could not read the stored sales invoice {}: {}", invoiceId, e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * Whether the invoice's document type is rectificative: the one the body sends, else the stored
+   * invoice's. {@code null} when it cannot be told (see the class javadoc).
+   */
+  private static Boolean isRectificative(String sentDocTypeId, Invoice stored) {
+    try {
+      DocumentType docType;
+      if (sentDocTypeId != null) {
+        docType = OBDal.getInstance().get(DocumentType.class, sentDocTypeId);
+      } else {
+        docType = stored != null ? stored.getTransactionDocument() : null;
+      }
+      if (docType == null || !RectificativeSupport.isColumnPresent()) {
+        return null;
+      }
+      return RectificativeSupport.isRectificative(docType);
+    } catch (RuntimeException e) {
+      log.warn("Could not resolve the document type of a sales invoice write: {}",
           e.getMessage());
       return null;
-    } finally {
-      OBContext.restorePreviousMode();
     }
   }
 
@@ -133,10 +170,11 @@ final class VerifactuInvTypeGuard {
    * ({@link RectificationFiscalCodeGuard}). The English {@code message} is the wire contract for
    * channels without an i18n layer (MCP, scripts).
    */
-  private static NeoResponse reject(String requested) throws JSONException {
-    List<String> allowed = InvoiceSifPreset.VF_OFFERED_INV_TYPES;
+  private static NeoResponse reject(String requested, List<String> allowed)
+      throws JSONException {
     String message = FIELD_INV_TYPE + " must be one of " + String.join(", ", allowed)
-        + " (got " + requested + "): GO does not offer that VERI*FACTU invoice type.";
+        + " (got " + requested + "): GO does not offer that VERI*FACTU invoice type for this "
+        + "invoice's document type.";
     JSONObject body = new JSONObject();
     body.put("success", false);
     body.put("message", message);
