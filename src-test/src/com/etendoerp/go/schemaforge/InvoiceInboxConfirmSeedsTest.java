@@ -194,6 +194,38 @@ class InvoiceInboxConfirmSeedsTest {
   }
 
   @Test
+  @DisplayName("ETP-6361: the explicit id:<c_country_id> marker of a listed (active) country is a printed country")
+  void aCountryIdMarkerIsMatchedExactly() {
+    List<CountryRow> list = List.of(new CountryRow("106", "ES", "Spain"),
+        new CountryRow("105", "NL", "Netherlands"), new CountryRow("100", "US", "United States"));
+
+    assertEquals("100", InvoiceInboxConfirmSeeds.countryId("id:100", list));
+    assertEquals("105", InvoiceInboxConfirmSeeds.countryId("id:105", list));
+    assertEquals("106", InvoiceInboxConfirmSeeds.countryId("id:106", list));
+    assertEquals("105", InvoiceInboxConfirmSeeds.countryId("  id:105  ", list));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a bare id, an unknown or inactive id marker, and malformed markers resolve to nothing")
+  void aBareIdOrABadMarkerIsNeverACountry() {
+    // the active list: 100 (US) is NOT in it, as an inactive country would not be
+    List<CountryRow> list = List.of(new CountryRow("106", "ES", "Spain"),
+        new CountryRow("105", "NL", "Netherlands"));
+
+    assertNull(InvoiceInboxConfirmSeeds.countryId("106", list), "a bare number is not an id");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("100", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("28001", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:999", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:100", list), "inactive/absent country");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("ID:106", list), "the marker is case-sensitive");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id: 106", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:106 x", list));
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:10", list), "no prefix matching");
+    assertNull(InvoiceInboxConfirmSeeds.countryId("id:1060", list));
+  }
+
+  @Test
   @DisplayName("a printed country that matches nothing is never guessed, and no Spain means none")
   void anUnmatchedCountryIsNeverGuessed() {
     assertNull(InvoiceInboxConfirmSeeds.countryId("Norway", spainAndFrance()));

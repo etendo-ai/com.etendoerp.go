@@ -22,6 +22,7 @@ import static com.etendoerp.go.schemaforge.InvoiceInboxApplyValues.invalidValue;
 import static com.etendoerp.go.schemaforge.InvoiceInboxApplyValues.text;
 
 import java.util.Iterator;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
@@ -37,13 +38,24 @@ import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
  *
  * <p>{@code buildingNumber} and {@code buildingName} are honored only while the
  * {@code structured-address-for-sepa} flag is on for the account: with it off they are ignored
- * silently and never stored. Their length is bounded by {@link StructuredAddressComposer}.
+ * silently and never stored. Their length is bounded by {@link StructuredAddressComposer}; the flat
+ * {@code address}, {@code city} and {@code postalCode} are bounded by their {@code C_Location}
+ * columns (60, 60, 10).
  * {@code region} (a {@code C_Region} id, {@code null} or blank to clear) is honored with and without
  * the flag; it must exist, be active and readable, and belong to the country the vendor's
  * {@code countryName} resolves to; its display name is stored next to it as {@code regionName} so the
  * picker can show it after a reload. A change of country drops a stored region of another country.</p>
  */
 final class InvoiceInboxApplyVendorAddress {
+
+  /**
+   * The length of the {@code C_Location} columns the flat address fields end in: {@code ADDRESS1}
+   * (also the street, whose own cap is the same 60), {@code CITY} and {@code POSTAL}. A longer value
+   * is refused here with {@code invalid_value} instead of failing only at confirm.
+   */
+  private static final Map<String, Integer> ADDRESS_MAX_LENGTH = Map.of(
+      InvoiceInboxConfirmSeeds.K_ADDRESS, 60, InvoiceInboxConfirmSeeds.K_CITY, 60,
+      InvoiceInboxConfirmSeeds.K_POSTAL_CODE, 10);
 
   private InvoiceInboxApplyVendorAddress() {
   }
@@ -110,7 +122,12 @@ final class InvoiceInboxApplyVendorAddress {
     String cleaned = isStructuredKey(key) ? cleanedStructured(fields.get(key), key)
         : cleanText(fields.get(key), key, null);
     if (cleaned.equals(text(extracted, key))) {
+      // resending an untouched (possibly OCR-long) value is a no-op, never refused
       return false;
+    }
+    Integer max = ADDRESS_MAX_LENGTH.get(key);
+    if (max != null && cleaned.length() > max) {
+      throw invalidValue(key, null);
     }
     merged.put(key, cleaned);
     return true;

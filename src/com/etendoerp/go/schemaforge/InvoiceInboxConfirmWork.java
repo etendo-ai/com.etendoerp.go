@@ -258,10 +258,24 @@ final class InvoiceInboxConfirmWork {
       return;
     }
     JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
+    List<InvoiceInboxConfirmSeeds.CountryRow> countries = InvoiceInboxLiveChecks.countries();
     String countryId = InvoiceInboxConfirmSeeds.countryId(
-        InvoiceInboxConfirmSeeds.printedCountry(extracted), InvoiceInboxLiveChecks.countries());
-    if (!S_NEW.equals(vendor.optString(K_STATE, ""))
-        || !InvoiceInboxConfirmSeeds.hasUsableAddress(extracted) || countryId == null) {
+        InvoiceInboxConfirmSeeds.printedCountry(extracted), countries);
+    if (!S_NEW.equals(vendor.optString(K_STATE, ""))) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    // The same rule the review told (ETP-6361): an identifier with the fields, never the raw
+    // "Missing required field(s): streetName" of the address handler.
+    InvoiceInboxAddressGap gap = InvoiceInboxAddressGap.of(extracted,
+        InvoiceInboxApplyVendorAddress.structuredEnabled(), () -> countries);
+    if (gap != null) {
+      // flag off: the refusal as before the flag; flag on: the identifier with the fields
+      if (gap.structured()) {
+        throw new Stop(gap.failure());
+      }
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    if (countryId == null) {
       throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
     }
     boolean categoryType = ContactTypeRules.isEnabled();
@@ -598,10 +612,22 @@ final class InvoiceInboxConfirmWork {
       return InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.SEARCH_KEY_EXISTS,
           java.util.Arrays.copyOf(params, i));
     }
+    List<String> missing = missingOf(result);
+    // Only under the structured rule: with the flag off the failure stays the generic step_failed
+    // with the handler's own text, exactly as before ETP-6361.
+    if (InvoiceInboxFailureDetail.STEP_VENDOR_ADDRESS.equals(
+        step.get(InvoiceInboxFailureDetail.P_STEP))
+        && InvoiceInboxApplyVendorAddress.structuredEnabled()) {
+      List<String> required = missing.isEmpty() ? InvoiceInboxAddressGap.requiredIn(reason)
+          : missing;
+      if (!required.isEmpty()) {
+        // the address handler refused required fields: report them as the review names them
+        return InvoiceInboxAddressGap.incomplete(required);
+      }
+    }
     params[i++] = InvoiceInboxFailureDetail.P_REASON;
     params[i++] = reason;
     params[i++] = InvoiceInboxFailureDetail.P_MISSING;
-    List<String> missing = missingOf(result);
     // an empty list stays out of the params, exactly as the former null did
     params[i++] = missing.isEmpty() ? null : missing;
     params[i++] = InvoiceInboxFailureDetail.P_MESSAGE_KEYS;

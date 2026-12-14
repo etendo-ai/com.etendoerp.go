@@ -138,7 +138,9 @@ final class InvoiceInboxConfirmSeeds {
 
   /**
    * The country id of the address: Spain when the document prints none, the matching one when it
-   * prints one, {@code null} when it prints one that matches nothing.
+   * prints one (by ISO code, by name or label, or by the explicit marker {@code id:<c_country_id>} with the
+   * exact id of an active country, which the SPA stores for a country whose label maps to no ISO code; a
+   * bare id is not matched), {@code null} when it prints one that matches nothing.
    *
    * @param printed   the country as printed, may be blank
    * @param countries the countries to match against
@@ -154,12 +156,40 @@ final class InvoiceInboxConfirmSeeds {
       // (the popup's DEFAULT_COUNTRY_LABEL_ALIASES): a local DB can list Spain as "Spain" in es_ES.
       return firstByNames(countries, DEFAULT_COUNTRY_ALIASES);
     }
+    String marked = idMarked(printed);
+    if (marked != null) {
+      for (CountryRow row : countries) {
+        if (marked.equals(row.id)) {
+          return row.id;
+        }
+      }
+      return null;
+    }
     for (CountryRow row : countries) {
       if (wanted.equalsIgnoreCase(row.isoCode) || wanted.equals(fold(row.name))) {
         return row.id;
       }
     }
     return null;
+  }
+
+  /**
+   * The explicit id marker of a country: {@code id:<c_country_id>} (the SPA stores it for a country
+   * whose label maps to no ISO code).
+   */
+  static final String COUNTRY_ID_MARKER = "id:";
+
+  /**
+   * The id inside a {@code id:<c_country_id>} marker: the value is trimmed, the prefix is exactly
+   * {@code id:} (case-sensitive) and what follows is taken as it is, so {@code ID:100} or {@code id: 100}
+   * are no marker. {@code null} when the value is not a marker. A bare number such as {@code 106} is NOT
+   * an id: the core ids are numeric and an OCR-read number must never become a country.
+   */
+  private static String idMarked(String printed) {
+    String trimmed = StringUtils.trimToEmpty(printed);
+    // the marker, an ISO code and a name can never clash: an ISO code has no colon, a name never starts with "id:"
+    return trimmed.startsWith(COUNTRY_ID_MARKER) ? trimmed.substring(COUNTRY_ID_MARKER.length())
+        : null;
   }
 
   private static String firstByNames(List<CountryRow> countries, List<String> aliases) {

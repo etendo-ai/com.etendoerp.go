@@ -148,7 +148,10 @@ final class PurchaseInvoiceOcrVendorSimilarity {
     }
   }
 
-  /** The country a new vendor's address is created with: Spain when blank, else by ISO code or name. */
+  /**
+   * The country a new vendor's address is created with: Spain when blank, else by ISO code, by name or
+   * label, or by the explicit {@code id:<c_country_id>} marker (an active country; a bare id is no match).
+   */
   static Optional<String> countryIdByPrinted(String printed) {
     try {
       return Optional.ofNullable(InvoiceInboxConfirmSeeds.countryId(printed,

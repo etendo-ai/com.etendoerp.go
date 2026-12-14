@@ -544,6 +544,23 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   @Test
+  @DisplayName("ETP-6361: flag ON, a new vendor without a street is a vendor_address_incomplete failure with its fields, nothing created")
+  void aNewVendorWithoutAStreetUnderTheStructuredFlag() throws Exception {
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(true);
+
+      InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+          () -> run(document("{state:'new',extracted:{name:'Acme',city:'Madrid',postalCode:'28001'}}",
+              EXISTING_LINE)));
+
+      assertEquals("vendor_address_incomplete", stop.detail().code());
+      assertEquals(java.util.List.of("address"), stop.detail().params().get("fields"));
+    }
+    assertTrue(batches.isEmpty());
+  }
+
+  @Test
   @DisplayName("a linked vendor of another client, or without an address now, is vendor_address_missing")
   void aLinkedVendorThatCannotBeUsed() throws Exception {
     tenant.when(() -> TenantOwnership.loadOwnedByClient(eq(BusinessPartner.class), anyString()))
@@ -615,6 +632,31 @@ class InvoiceInboxConfirmWorkTest {
       assertEquals(c[2], stop.detail().params().get("step"));
       assertEquals("Name is required", stop.detail().params().get("reason"));
       assertNull(stop.refusal());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the address handler's required-field refusal is vendor_address_incomplete only under the structured flag")
+  void addressHandlerRefusalMappingFollowsTheFlag() throws Exception {
+    for (boolean structured : new boolean[] { true, false }) {
+      try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+          mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+        address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(structured);
+        batches.clear();
+        batchFailures.clear();
+        batchFailures.add(failureOf("loc", "Missing required field(s): streetName", null));
+
+        InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+            () -> run(document(NEW_VENDOR, EXISTING_LINE)));
+
+        if (structured) {
+          assertEquals("vendor_address_incomplete", stop.detail().code());
+          assertEquals(java.util.List.of("address"), stop.detail().params().get("fields"));
+        } else {
+          assertEquals("step_failed", stop.detail().code());
+          assertEquals("Missing required field(s): streetName", stop.detail().params().get("reason"));
+        }
+      }
     }
   }
 

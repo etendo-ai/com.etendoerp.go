@@ -2094,6 +2094,33 @@ class InvoiceInboxApplyTest {
   }
 
   @Test
+  void aFlatAddressValueLongerThanItsColumnIsRefusedWithOrWithoutTheFlag() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address:'" + "C".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertRefusal(apply("{op:'newVendor',fields:{city:'" + "M".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertRefusal(apply("{op:'newVendor',fields:{postalCode:'" + "1".repeat(11) + "'}}"), 422,
+        "invalid_value");
+    assertSaved(apply("{op:'newVendor',fields:{address:'" + "C".repeat(60) + "',city:'"
+        + "M".repeat(60) + "',postalCode:'" + "1".repeat(10) + "'}}"));
+  }
+
+  @Test
+  void resendingAnUntouchedLongOcrAddressIsANoOpButNewLongInputIsRefused() throws Exception {
+    String longAddress = "C".repeat(70);
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',address:'"
+        + longAddress + "'},addressState:'UNKNOWN',locationId:null}");
+    String before = commit();
+
+    apply("{op:'newVendor',fields:{address:'" + longAddress + "'}}");
+
+    assertNothingWritten(before);
+    assertRefusal(apply("{op:'newVendor',fields:{address:'" + longAddress + "X'}}"), 422,
+        "invalid_value");
+  }
+
+  @Test
   void aRegionOfTheCountryIsStoredWithItsNameWithoutTheFlag() throws Exception {
     useVendor(SPAIN_VENDOR);
     knowRegion("R_MD", "Madrid", "C_ES");

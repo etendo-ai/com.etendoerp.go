@@ -937,7 +937,8 @@ public interface OcrLookups {
 
   /**
    * The country a printed country name stands for (ETP-6361), as a new vendor's address is created
-   * with: a blank name is the default country (Spain), a printed one is matched by ISO code or name.
+   * with: a blank name is the default country (Spain), a printed one is matched by ISO code, by name or label, or by the
+   * explicit {@code id:<c_country_id>} marker of an active country (a bare id is not matched).
    *
    * <p>Default: unknown.</p>
    *

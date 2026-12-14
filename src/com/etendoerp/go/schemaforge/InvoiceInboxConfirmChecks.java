@@ -170,8 +170,27 @@ final class InvoiceInboxConfirmChecks {
     if (!onlyLive) {
       return InvoiceInboxMarkReviewed.notValid(row, verdict);
     }
-    return missing.contains(InvoiceInboxLiveChecks.VENDOR_ADDRESS) ? vendorAddressMissing()
-        : missingRate(row, document);
+    if (!missing.contains(InvoiceInboxLiveChecks.VENDOR_ADDRESS)) {
+      return missingRate(row, document);
+    }
+    JSONObject gap = verdict.getDetails().optJSONObject(InvoiceInboxLiveChecks.VENDOR_ADDRESS);
+    return gap == null ? vendorAddressMissing() : vendorAddressIncomplete(gap);
+  }
+
+  /**
+   * A new vendor's address lacks fields (ETP-6361): 422 {@code vendor_address_incomplete} with
+   * {@code error.fields} (keys of {@code vendor.extracted}) and {@code error.require} ({@code all} or
+   * {@code any}); no internal field name reaches the text.
+   */
+  private static NeoResponse vendorAddressIncomplete(JSONObject gap) {
+    JSONObject details = InvoiceInboxEditGate.details("fields", gap.optJSONArray("fields"));
+    try {
+      details.put("require", gap.optString("require", InvoiceInboxAddressGap.REQUIRE_ALL));
+    } catch (JSONException e) {
+      throw new IllegalStateException("Could not build the address details", e);
+    }
+    return InvoiceInboxEditGate.refuse(422, InvoiceInboxConfirm.CODE_VENDOR_ADDRESS_INCOMPLETE,
+        InvoiceInboxMessages.VENDOR_ADDRESS_INCOMPLETE, details);
   }
 
   static NeoResponse vendorAddressMissing() {

@@ -202,8 +202,8 @@ class InvoiceInboxMessagesTest {
       }
     }
 
-    assertEquals(56, defaults.size());
-    assertEquals(56, keys.size());
+    assertEquals(57, defaults.size());
+    assertEquals(57, keys.size());
     assertEquals(keys, defaults.keySet());
   }
 

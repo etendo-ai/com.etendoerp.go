@@ -200,7 +200,49 @@ without the flag. Errors: 422 `invalid_value` (too long), 422 `unknown_region`, 
 the contact address uses it instead of splitting the address line (a `buildingName` alone still splits the
 line into street and number and is sent as typed); `region` is always seeded when it is
 still valid for the country (a stale one is left out). The country is the typed `countryName` (else the
-read `country`); `validation.missing` keeps `vendorAddress` unchanged.
+read `country`). `countryName` accepts, exactly: the ISO code, the (translated) name or label as before, or the explicit
+marker `id:<c_country_id>` with the exact id of an ACTIVE country (what the SPA stores for a country whose
+label maps to no ISO code, locale independent; e.g. `id:105`). The marker is case-sensitive, trimmed as a
+whole, with nothing between `id:` and the id. A BARE id (`106`, `100`, a postal fragment) is NOT a country:
+the core ids are numeric and an OCR-read number must never become one. No prefix or fuzzy matching: an
+unknown id or any other text resolves to no country (the address is then missing `countryName`, and a region
+of that country is `region_country_mismatch`).
+
+Length caps (the `C_Location` columns, with and without the flag): `fields.address` max 60, `fields.city`
+max 60, `fields.postalCode` max 10; longer is 422 `invalid_value` (`error.field` = the key), like
+`buildingNumber` / `buildingName`.
+
+**Address validation (live, `validation.missing`).** With `structured-address-for-sepa` ON, a new vendor
+needs street (`address`), `city` and country together, exactly what confirm enforces (blank country = Spain;
+building number/name optional). With the flag OFF nothing changes at API level: any of address, postal
+code, city or country is enough, a gap is the bare `vendorAddress` code with no detail, and confirm answers
+`vendor_address_missing`. A structured gap keeps the code `vendorAddress` in `validation.missing` and adds a
+detail:
+
+```json
+{ "valid": false, "missing": ["vendorAddress"],
+  "missingDetail": { "vendorAddress": { "structured": true, "require": "all",
+                                         "fields": ["address", "city"] } } }
+```
+
+`fields` use the keys of `vendor.extracted` (`address`, `city`, `countryName`); `require` is always `all`
+(every field listed must be filled). A printed country that matches no country is `countryName`.
+`missingDetail` is absent when no code carries a detail (flag OFF, or a linked vendor with a missing address).
+The same `missingDetail` is in the `not_valid` refusal body, and `mark-reviewed` is gated by the same
+address rule server-side (422 `not_valid`, `vendorAddress` in `missing`). Confirm refused for the structured
+gap: 422 `vendor_address_incomplete` (`error.fields`, `error.require`, message key
+`ETGO_InvoiceInboxVendorAddressIncomplete`); `vendor_address_missing` stays for a linked vendor and for flag
+OFF. If creating the address still fails with the flag ON, the row gets `ERROR_DETAIL`
+`{"code":"vendor_address_incomplete","params":{"fields":[..],"require":"all"}}` (`confirm_failed` envelope:
+`error.detailCode` / `error.detailParams`) instead of `step_failed` with the raw
+`Missing required field(s): streetName` text.
+
+**Listed status (flag ON).** The stored `validation` of a row is frozen at processing time and computed with
+the uploader's account: with the flag ON, a new vendor whose OCR printed only postal code + city ends as
+`ERROR` / `MISSING_FIELDS` in the list. The review GET recomputes the verdict live in the reader's request.
+
+Resending an untouched stored value (e.g. an OCR address longer than its cap) in `newVendor.fields` is a
+no-op; only a NEW value over the cap is refused.
 
 ### 7.4 Known limitations (follow-up)
 

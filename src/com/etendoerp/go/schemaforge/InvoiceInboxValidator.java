@@ -88,10 +88,16 @@ public final class InvoiceInboxValidator {
   public static final class Result {
     private final List<String> missing;
     private final String errorCode;
+    private final JSONObject details;
 
     Result(List<String> missing, String errorCode) {
+      this(missing, errorCode, new JSONObject());
+    }
+
+    Result(List<String> missing, String errorCode, JSONObject details) {
       this.missing = missing;
       this.errorCode = errorCode;
+      this.details = details;
     }
 
     /** Returns whether nothing is missing and no error applies. */
@@ -110,13 +116,27 @@ public final class InvoiceInboxValidator {
     }
 
     /**
+     * Returns the details of the missing codes that have any (ETP-6361), by code; empty when none.
+     * Today only {@code vendorAddress} of a new vendor, see {@link InvoiceInboxAddressGap#toJson}.
+     */
+    public JSONObject getDetails() {
+      return details;
+    }
+
+    /**
      * The {@code validation} block of the document.
      *
-     * @return {@code {valid, missing[]}}
+     * @return {@code {valid, missing[]}}, plus {@code missingDetail} (code to detail) only when some
+     *     missing code has one
      * @throws JSONException when the object cannot be built
      */
     public JSONObject toJson() throws JSONException {
-      return new JSONObject().put(K_VALID, isValid()).put(K_MISSING, new JSONArray(missing));
+      JSONObject json = new JSONObject().put(K_VALID, isValid()).put(K_MISSING,
+          new JSONArray(missing));
+      if (details.length() > 0) {
+        json.put(InvoiceInboxAddressGap.MISSING_DETAIL, details);
+      }
+      return json;
     }
   }
 
@@ -154,6 +174,20 @@ public final class InvoiceInboxValidator {
    * @return the verdict
    */
   public static Result validate(JSONObject document, List<String> extraMissing) {
+    return validate(document, extraMissing, null);
+  }
+
+  /**
+   * As {@link #validate(JSONObject, List)}, with the details of some of the extra codes (ETP-6361),
+   * by code; they are reported only for the codes that are reported.
+   *
+   * @param document     the {@code CURRENT_DATA} object
+   * @param extraMissing the extra missing codes, may be {@code null}
+   * @param details      the details by code, may be {@code null}
+   * @return the verdict
+   */
+  public static Result validate(JSONObject document, List<String> extraMissing,
+      JSONObject details) {
     Result base = validate(document);
     if (extraMissing == null || extraMissing.isEmpty()
         || FOREIGN_RECEIVER.equals(base.getErrorCode())) {
@@ -162,7 +196,7 @@ public final class InvoiceInboxValidator {
     List<String> missing = new ArrayList<>(base.getMissing());
     missing.addAll(extraMissing);
     return new Result(missing, base.getErrorCode() == null ? MISSING_FIELDS
-        : base.getErrorCode());
+        : base.getErrorCode(), details == null ? new JSONObject() : details);
   }
 
   private static boolean isForeignReceiver(JSONObject header) {
