@@ -138,6 +138,7 @@ public final class NeoReadPredicates {
     try {
       customPage = resolveListPage(context);
     } catch (IllegalArgumentException e) {
+      // a plain IAE has no catalog key: getMessageKey() is null here
       throw new NeoRefusalException(NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage()), null);
     }
     return customPage == null ? jsonService.fetch(params)

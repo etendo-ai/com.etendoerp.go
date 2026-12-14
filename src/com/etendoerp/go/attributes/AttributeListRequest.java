@@ -35,7 +35,10 @@ import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
-/** Parses and validates attribute filter/sort query parameters without accessing the DAL. */
+/**
+ * Parses and validates attribute filter/sort query parameters. Parsing does not query entities; only the refusal
+ * path reads the DB, to build the translated text through {@link NeoMessageText} (the AD_MESSAGE translation row).
+ */
 public final class AttributeListRequest {
 
   static final String FILTERS = "attrFilters";
