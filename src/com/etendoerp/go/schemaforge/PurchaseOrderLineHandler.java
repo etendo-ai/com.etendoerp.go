@@ -17,6 +17,10 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Set;
+
+import org.openbravo.model.common.order.OrderLine;
+
 /**
  * Customization of purchase-order/lines (ETP-5881, ETP-6012, ETP-5852). On REST it keeps the
  * purchase line's own rules: the prices of a created line from the order's (purchase) price list
@@ -35,9 +39,42 @@ package com.etendoerp.go.schemaforge;
  * <p><b>Binding.</b> Same as {@link SalesOrderLineHandler}: resolved by {@link NeoExtension} ahead
  * of the row's {@code Java_Qualifier}, which stays {@code orderLineHandler} for the readers that
  * look it up directly. No {@code @Named}, for the same reason.
+ *
+ * <p>ETP-6709: no value for a dimension the accounting schema has deactivated
+ * ({@link InactiveDimensionFence}), and {@code project} / {@code costcenter} are withheld from
+ * {@code etendo_schema} then. The processed-order lock is not part of it: follow-up: Lock project
+ * and cost center on processed purchase orders.
  */
 @NeoExtension(spec = "purchase-order", entity = "lines")
 public class PurchaseOrderLineHandler extends OrderLineCustomization {
+
+  /**
+   * Runs the inactive-dimension fence (ETP-6709) before the parent's pre-hook.
+   *
+   * @param context
+   *     the request context
+   * @return the fence's 422 when a write sends a deactivated dimension, otherwise the parent's
+   *     answer
+   */
+  @Override
+  public NeoResponse handle(NeoContext context) {
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, "salesOrder");
+    return dimensionInactive != null ? dimensionInactive : super.handle(context);
+  }
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6709), as the window hides them.
+   *
+   * @return the field names to withhold
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(
+        OrderLine.ENTITY_NAME,
+        InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES);
+  }
 
   /**
    * MCP: every line rule, as on sales lines. Any other channel: the purchase line's own pricing of
