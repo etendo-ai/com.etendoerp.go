@@ -1638,6 +1638,65 @@ public class SalesInvoiceHeaderHandlerTest {
         List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5"));
   }
 
+  /**
+   * ETP-6419: when reading the sent document type throws, the kind is unknown and the full offered
+   * set applies — a document type read failure never blocks a write.
+   */
+  @Test
+  public void handle_writeWhenDocTypeReadFails_fallsBackToFullOfferedSet() throws Exception {
+    String brokenDocType = "dt-broken";
+    RectificativeSupport.setColumnPresentForTests(true);
+    try {
+      Consumer<OBDal> failingDocTypeRead = dal -> when(dal.get(DocumentType.class, brokenDocType))
+          .thenThrow(new RuntimeException("doc type read failed"));
+      assertInvTypeNotRefused("R2 with an unreadable doc type", handleInvTypeWriteStubbed(
+          invTypeWithDocTypeCtx("POST", null, "R2", brokenDocType), failingDocTypeRead));
+      assertInvTypeNotRefused("F1 with an unreadable doc type", handleInvTypeWriteStubbed(
+          invTypeWithDocTypeCtx("POST", null, "F1", brokenDocType), failingDocTypeRead));
+      assertInvTypeRefusedWith(handleInvTypeWriteStubbed(
+          invTypeWithDocTypeCtx("POST", null, "F3", brokenDocType), failingDocTypeRead),
+          List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5"));
+    } finally {
+      RectificativeSupport.setColumnPresentForTests(null);
+    }
+  }
+
+  /**
+   * ETP-6419: on an update that sends a document type while the stored invoice has none, the body
+   * moves the invoice to a document type, so an echoed stored value is re-checked against the
+   * sent document type's set instead of being exempted.
+   */
+  @Test
+  public void handle_updateSendingDocTypeOnInvoiceWithoutOne_rechecksEchoedValue()
+      throws Exception {
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-nodt", "R1", NORMAL_DOC_TYPE), "R1", null),
+        NORMAL_TYPES);
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWithDocTypeCtx("PATCH", "inv-nodt", "F1", RECT_DOC_TYPE), "F1", null),
+        RECT_TYPES);
+    assertInvTypeNotRefused("echoed F1 offered for the sent ordinary type",
+        handleInvTypeWriteWithDocTypes(
+            invTypeWithDocTypeCtx("PATCH", "inv-nodt", "F1", NORMAL_DOC_TYPE), "F1", null));
+  }
+
+  /**
+   * ETP-6419: a POST that carries a recordId is a create — the stored value is not read, so
+   * echoing it is no exemption, and the stored document type does not decide the offered set.
+   */
+  @Test
+  public void handle_postWithRecordId_isCheckedAsACreate() throws Exception {
+    // On a PATCH this echo would be exempt (handle_updateEchoingStoredVerifactuInvTypeF3_...).
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("POST", "inv-f3", "F3"), "F3"));
+    // On a PATCH the stored ordinary type would refuse R2 with F1/F2; a create of unknown kind
+    // falls back to the full set.
+    assertInvTypeNotRefused("R2 on POST over a stored ordinary invoice",
+        handleInvTypeWriteWithDocTypes(invTypeWriteCtx("POST", "inv-normal", "R2"), "R2", false));
+    assertInvTypeRefusedWith(handleInvTypeWriteWithDocTypes(
+        invTypeWriteCtx("POST", "inv-normal", "F3"), "F3", false),
+        List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5"));
+  }
+
   /** ETP-6419: the match is case-sensitive, so a lowercase {@code f3} is not an offered code. */
   @Test
   public void handle_createWithLowercaseVerifactuInvTypeF3_isRefused() throws Exception {
