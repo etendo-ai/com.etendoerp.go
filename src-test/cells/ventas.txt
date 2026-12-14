@@ -71,3 +71,4 @@ com.etendoerp.go.schemaforge.util.StructuredAddressComposerTest
 # --- integración (BD) (2)
 com.etendoerp.go.schemaforge.BusinessPartnerHandlerChildDataSqlIntegrationTest
 com.etendoerp.go.schemaforge.ContactSepaMandateIntegrationTest
+com.etendoerp.go.schemaforge.InactiveDimensionFenceTest
