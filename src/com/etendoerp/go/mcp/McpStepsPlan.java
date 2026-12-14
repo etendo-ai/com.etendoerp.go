@@ -32,8 +32,7 @@ import org.codehaus.jettison.json.JSONObject;
 
 /**
  * What a flow of steps is checked against before anything runs, and the plan an agent reviews
- * before an irreversible step: shared by {@code etendo_routine} (ETP-6621) and the {@code steps}
- * form of {@code etendo_batch} (ETP-6567).
+ * before an irreversible step, for {@code etendo_routine} (ETP-6621).
  *
  * <p>The confirmation is stateless: a plan carries {@code confirm}, a SHA-256 of the canonical
  * steps, parameters and {@code return} of the call; the same call sent back with that value runs.

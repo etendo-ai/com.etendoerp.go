@@ -132,7 +132,7 @@ final class McpStepReferences {
   /**
    * The value a reference names: {@code $ref:<id>} is the step's record id, {@code
    * $ref:<id>.<path>} a value of its result. Path segments are keys, {@code [n]} or {@code .n}
-   * array positions; in {@code etendo_batch} {@code [*]} maps the rest of the path over an array.
+   * array positions; {@code [*]} maps the rest of the path over an array.
    */
   private static Object valueOf(String reference, McpRoutineSteps.Ctx ctx, boolean missingIsAbsent)
       throws McpRoutineSteps.Refusal {

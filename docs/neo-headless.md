@@ -6985,8 +6985,8 @@ reference.
 
 > **`etendo_batch` is live again** since ETP-5415, after being switched off by ETP-5335 — see §4.12.9
 > for what converged and what is still deliberately unequal. This envelope applies to it and to the
-> REST `/batch` endpoint it shares `BatchService` with. The `steps` form of the tool (ETP-6567, §4.12.47)
-> is a different engine, is not atomic, and does not use this envelope.
+> REST `/batch` endpoint it shares `BatchService` with. Its ETP-6567 `steps` form was removed by ETP-6694
+> (§4.12.47): flows of different verbs are `etendo_routine` `exec` (§4.12.44).
 
 `BatchService` serves both the REST `/batch` endpoint and `etendo_batch`, and its failure body forwards
 the offending sub-response verbatim under `error.detail`. For a REST caller that is useful; for an
@@ -8047,10 +8047,6 @@ this fix.
 ---
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
-
-> **Declared divergence: the MCP `steps` form (ETP-6567).** `etendo_batch` with `steps` exists only on the
-> MCP, only behind the per-account flag `mcp-batch-steps`, and is **not atomic** (each step commits by itself);
-> REST `/sws/neo/batch` and the MCP `operations` form stay atomic and create-only. See §4.12.47.
 
 > **Declared field constraints: one check on every channel, two envelopes (ETP-4558).** REST
 > single and every batch create (REST `/batch`, MCP `etendo_batch`) run
@@ -16085,9 +16081,7 @@ spec defaults (`readOnlyHint=false`, **`destructiveHint=true`**, `idempotentHint
 `openWorldHint=true`) would otherwise report `etendo_create` as destructive. `openWorldHint` is `false`
 everywhere except the tools that reach parties outside the system (ETP-5715): `etendo_send_document_email`
 (delivers a message to third parties) and `etendo_extract_invoice_document` (sends the user's PDF to an
-external, paid AI model; it is read-only for the ERP but is neither free nor local), and, since ETP-6567,
-`etendo_batch`, because a step of its `steps` form may send an email (the hint is on the tool, whatever the
-flag says). The attachment tools
+external, paid AI model; it is read-only for the ERP but is neither free nor local). The attachment tools
 hand links to the user and reach nobody else, so they stay closed-world.
 
 | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` |
@@ -19344,8 +19338,8 @@ per-account flag `mcp-routines` (off by default; `docs/feature-flags-and-tenant-
 off the tool is neither listed nor routed (`tool_disabled`). Design and decisions:
 `docs/proposals/mcp-routines.md` in schema_forge. Since ETP-6621 a step also takes `forEach` and `when`, `exec`
 and `run` take `return`, and a step with `etendo_action` is planned and confirmed on every call (see **Plan and
-confirm** below): the same engine and the same checks as the `steps` form of `etendo_batch` (§4.12.47), which is
-being retired in favour of this tool (ETP-6694).
+confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
+(ETP-6567), which ETP-6694 removed together with its flag `mcp-batch-steps`.
 
 | `mode` | Arguments | What it does |
 |---|---|---|
@@ -19394,10 +19388,10 @@ run, and a direct save).
   `steps` or more than 20, a step without a valid unique `id`, a tool outside the list, `args` that is not an
   object, an unknown step key, a reference to a step that does not run earlier, a `$param.` that is not declared
   (inline steps declare none), a malformed `forEach`/`when`/`return`, a step whose tool scope or literal spec
-  the caller lacks (the static check `McpToolRouter.stepChecker`, shared with §4.12.47), a call the caps are
+  the caller lacks (the static check `McpToolRouter.stepChecker`), a call the caps are
   certain to stop, and on `run` a missing required, mistyped or unknown parameter.
 
-**Plan and confirm** (`McpStepsPlan`, shared with the `steps` form of `etendo_batch`)
+**Plan and confirm** (`McpStepsPlan`)
 
 - A step with `etendo_action` cannot be undone: it may complete, post or void a document. When the steps of an
   `exec`, or of the routine version a `run` uses, include one, the call runs nothing and answers the plan:
@@ -19552,8 +19546,8 @@ documentation describe Etendo Classic.
     rest; a failed lookup leaves `yours` out and keeps the guide. `appUrl` is the instance's app base
     URL when configured.
   - Its description names routines only when the flag is on (`tools/list` is per caller).
-  - `usage` describes the `steps` form of `etendo_batch` only when the account has `mcp-batch-steps`
-    (ETP-6567, §4.12.47); otherwise it says `etendo_batch` creates many records as a job.
+  - `usage` says `etendo_batch` creates many records as a job and that a flow of different calls is
+    `etendo_routine` `exec`.
   - Its `tools/list` entry carries `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads it with
     the session instead of deferring it. claude.ai ignores the flag today (anthropics/claude-ai-mcp#1105).
   - Telemetry verb `how_to`.
@@ -19623,52 +19617,32 @@ the customization did not read the paging params; before, a list of at most `lim
 **REST is unchanged**: the SPA reads the customization's own body; the map, the filtering and the
 refusals exist only on `etendo_list` (declared in §4.12.9).
 
-#### 4.12.47 `etendo_batch` steps: every verb, references, forEach, when, return and a dry-run (ETP-6567, etendo-ai#51)
+#### 4.12.47 Flow step rules: references, forEach, when and the plan (`etendo_routine`; ETP-6567 → ETP-6694)
 
-Part A of etendo-ai#51 (part B is `etendo_routine`, §4.12.44). `etendo_batch` only created records
-(`operations`). With the per-account flag `mcp-batch-steps` (off by default;
-`docs/feature-flags-and-tenant-upgrade.md`) it also accepts **`steps`**: a flow of any MCP verb in one call.
-`operations` and `steps` are alternatives, never both (and `async`, `_onlyReturnIds`,
-`skipRedundantCallouts` belong to `operations` and are refused with `steps`). With the flag off the tool
-declares no `steps`, and a call carrying one is refused by the unknown-argument guard (`unknown_argument`,
-`steps`); `operations` behaves exactly as before.
-
-| Argument | Meaning |
-|---|---|
-| `steps` | At most 20 steps `{id, tool, args, forEach?, when?, returnResult?}`, run in order. |
-| `params` | `{<name>: value}` for `$param.<name>`; every one sent must be used, every one used must be sent. |
-| `return` | `{<name>: <reference>}`: the answer carries `result:{…}` and the step summaries, not the step bodies. Without it the answer is the summaries plus the last step's result (or the steps marked `returnResult`), as in a routine. |
-| `mode` | `plan` or `run` (see *Dry-run*). |
-| `confirm` | With `mode:"run"` on a flow that has an irreversible step: the value a plan answered. |
-
-**Steps.** `tool` is any of `etendo_list`, `etendo_get`, `etendo_create`, `etendo_update`, `etendo_delete`,
-`etendo_action`, `etendo_selectors`, `etendo_defaults`, `etendo_get_document_pdf`,
-`etendo_send_document_email` or a report: `etendo_report` (ETP-6568) or a legacy `generate_<spec>`. `etendo_batch`, `etendo_routine` and
-`etendo_action_batch` are not steps (no nesting). Every step runs through `McpToolRouter.route`, exactly as
-the separate call: the scope of its tool, access to its spec, the unknown-argument guard, hooks, `McpWriteUsage`,
-`McpPrintTrigger` and the error envelopes are the ones a direct call gets. The call itself needs the scope of `etendo_batch`
-(`etendo:process`) even when every step only reads: a flow of `etendo_list` and `etendo_get` steps is refused to
-a read-only token (accepted on review of ETP-6567; read-only flows use the separate calls). The engine is the one of routines
-(`McpRoutineSteps`) with `Profile.BATCH`; `Profile.ROUTINE` keeps routines exactly as in §4.12.44.
+These rules first shipped as the `steps` form of `etendo_batch` (ETP-6567, etendo-ai#51 part A, behind the
+per-account flag `mcp-batch-steps`). ETP-6621 gave them to `etendo_routine` (§4.12.44) and ETP-6694 removed the
+batch form and its flag (kill, decided 2026-12-11, owner sign-off on ETP-6694): `etendo_batch` is again the
+`operations` form only — atomic creates, sync or as a job — a call carrying `steps`, `params`, `return`, `mode`
+or `confirm` answers `unknown_argument`, and its description points flows of different calls to
+`etendo_routine` `exec`. The engine is `McpRoutineSteps`; what follows is what a step of a routine may say.
 
 **References** (a string value anywhere in `args`, `when` and `return`):
 
 - `$ref:<id>` — the record id (`data.id`) of an earlier step; `$ref:<id>.<path>` — a value of its result.
   Segments are keys, `[n]` or `.n`; `[*]` maps the rest of the path over an array and yields an array (elements
   that lack the path are left out, so a skipped iteration does not break it): `$ref:lines.data[*].id`.
-- `$param.<name>` — a value of `params`. An optional parameter that was not sent drops its key, as in routines.
+- `$param.<name>` — a parameter of a saved routine. An optional one that was not sent drops its key.
 - `$item` / `$item.<path>` — the current item of the step's `forEach` (only valid in a step that has one).
 - A reference to a step that was skipped fails the step that uses it, naming it.
 
-**forEach.** An array, or a `$ref:`/`$param.` that resolves to one. The step runs once per item, each call
-committing by itself; its result is `{data:[<each iteration's result>], count}` and its summary adds
-`iterations` and `recordIds`. A source that is not an array fails the step. Caps: 100 items per `forEach`,
-and 100 tool calls in the whole call. What the call alone says is checked **before anything runs**, and also
-refuses a plan (422, field `steps`): a literal or `$param` list longer than 100 items, or more than 100 calls
-counted from the steps without `when` (one call each) and every literal or `$param` `forEach` (its whole
-list, with or without `when`: the engine reserves it before the first iteration). A `$ref` list is only known
-when its step has run, so it is checked **before the first iteration** of its step: the earlier steps are
-done, nothing of that step is.
+**forEach.** An array, or a `$ref:` that resolves to one. The step runs once per item, each call committing by
+itself; its result is `{data:[<each iteration's result>], count}` and its summary adds `iterations` and
+`recordIds`. A source that is not an array fails the step. Caps: 100 items per `forEach`, and 100 tool calls in
+the whole call. What the call alone says is checked **before anything runs**, and also refuses a plan (422,
+field `steps`): a literal list longer than 100 items, or more than 100 calls counted from the steps without
+`when` (one call each) and every literal `forEach` (its whole list, with or without `when`: the engine reserves
+it before the first iteration). A `$ref` list is only known when its step has run, so it is checked **before
+the first iteration** of its step: the earlier steps are done, nothing of that step is.
 
 **when.** `{<reference>: <condition>}`; all keys must hold (AND) or the step is skipped (`skipped:true` in its
 summary). A condition is an `etendo_list` filter value and nothing else: an exact value (numbers compare
@@ -19679,63 +19653,39 @@ A path the result (or the item) does not have reads as `null` inside `when`, so 
 nothing" is `{"$ref:find.data[0].id": null}` on an empty list; a reference to a step that has not run or was
 skipped still fails the step.
 
-**Dry-run.** The irreversible tools are `etendo_delete`, `etendo_send_document_email` and `etendo_action` (an
-action runs a process that commits on its own and may post, void or close; no structural metadata says which
-can be undone). A call **without `mode`** whose flow has one of them runs nothing and answers a plan: each
-step with `write`/`irreversible`/`maxCalls`, `writes`, `maxCalls` (the sum of the steps: exact for literal
-and `$param` lists, 100 for each `$ref` list, never clipped, so it can exceed the 100-call cap when `$ref` lists
-are involved), `irreversible` (the step ids) and `confirm`. Sending the same `steps`, `params` and
-`return` with `mode:"run"` and that `confirm` runs it; a `mode:"run"` without a matching `confirm` is refused
-(422, field `confirm`). A flow with no irreversible step runs at once; `mode:"plan"` always only plans. The
-plan answer and the run both check, before anything runs, the scope of every step's tool and, for a literal
-`spec`, the role's access to it. `confirm` is a SHA-256 of the canonical (sorted keys) JSON of `steps`,
-`params` and `return`: stateless, no table. It proves the call repeats the announced plan, not who asked for it:
-a client able to compute it can skip the plan answer.
+**The plan.** `etendo_action` is irreversible: it runs a process that commits on its own and may post, void or
+close, and no structural metadata says which can be undone (`McpStepsPlan.IRREVERSIBLE` also lists
+`etendo_delete` and `etendo_send_document_email`, which a routine cannot run). The plan answer lists each step
+with `write`/`irreversible`/`maxCalls`, plus `writes`, `maxCalls` (the sum of the steps: exact for literal
+lists, 100 for each `$ref` list, never clipped, so it can exceed the 100-call cap when `$ref` lists are
+involved), `irreversible` (the step ids) and `confirm`. How a routine asks for and takes it: §4.12.44, **Plan
+and confirm**.
 
-**Not atomic, on purpose.** Like a routine: each step (each `forEach` iteration) commits when it succeeds; the
-first failure rolls back only itself and stops the call. The failure answer is `{ok:false, pipelineId, status,
-error, detail, failedAt:{id,index,tool,item?}, stepError, completed, pending, hint}`; when the failing step is a
-`forEach`, `completed` also lists it with `partial:true`, the iterations already committed and their
-`recordIds`, and `failedAt.item` is the index of the failing item. Use `operations` with `async:false` when pure
-creates must be all-or-nothing. The answer and the engine's summary and stop log lines of a call carry a generated `pipelineId`.
+**Not atomic, on purpose.** Each step (each `forEach` iteration) commits when it succeeds; the first failure
+rolls back only itself and stops the call. When the failing step is a `forEach`, `completed` also lists it with
+`partial:true`, the iterations already committed and their `recordIds`, and `failedAt.item` is the index of
+the failing item. Pure creates that must be all-or-nothing use `etendo_batch` `operations` with `async:false`.
 
-Example — an order with three lines, completed (two calls: the plan, then the run):
+Example — an order with three lines, completed (two calls: the plan, then the same call with its `confirm`):
 
 ```json
-{"steps":[
-  {"id":"so","tool":"etendo_create","args":{"spec":"sales-order","entity":"header","fields":{"businessPartner":"$param.bp"}}},
-  {"id":"lines","tool":"etendo_create","forEach":"$param.products",
+{"mode":"exec","steps":[
+  {"id":"so","tool":"etendo_create","args":{"spec":"sales-order","entity":"header","fields":{"businessPartner":"<id>"}}},
+  {"id":"lines","tool":"etendo_create","forEach":["P1","P2","P3"],
    "args":{"spec":"sales-order","entity":"lines","parentId":"$ref:so","fields":{"product":"$item"}}},
   {"id":"done","tool":"etendo_action","when":{"$ref:lines.count":{"gte":1}},
    "args":{"spec":"sales-order","entity":"header","id":"$ref:so","action":"documentAction",
            "parameters":{"docAction":"CO"}}}],
- "params":{"bp":"Acme","products":["P1","P2","P3"]},
  "return":{"orderId":"$ref:so","lineIds":"$ref:lines.data[*].data.id"}}
 ```
 
-The first call answers the plan (the flow has an `etendo_action`); the second repeats it with `mode:"run"` and
-the `confirm` of the plan.
+Code: `McpRoutineSteps` (engine), `McpStepsPlan` (plan, confirm, the up-front budget, the static step check),
+`McpStepConditions` (`when`), `McpStepReferences` (references). Tests: `McpRoutineToolTest`,
+`McpStepConditionsTest`, `McpToolRouterRouteTest`.
 
-**What the flag changes on the tool itself.** With `mcp-batch-steps` on, `etendo_batch`'s description opens with
-both forms, its title is "Run a batch of operations" (`title.etendo_batch_steps`) and it is `openWorldHint:true`
-(a step may send an email); `etendo_how_to` describes the steps form. With it off the tool is published exactly
-as before ("Create records in batch", closed-world).
-
-Code: `McpBatchSteps` (contract), `McpStepsPlan` (plan, confirm, the up-front budget and the static step check,
-shared with `etendo_routine`), `McpRoutineSteps` (engine), `McpStepConditions` (`when`), `McpStepReferences`
-(references), `McpBatchStepsFlag` (flag). Tests: `McpBatchStepsTest`, `McpStepConditionsTest`,
-`McpRoutineToolTest`, `ToolRegistryTest`, `McpToolRouterRouteTest` (including a step re-authorized when it
-runs), `McpToolAnnotationsTest`, `McpHowToToolTest`.
-
-Limits and what is not here: no asynchronous mode for `steps` (volumes beyond the caps use `operations`; the
-follow-up was dropped, ETP-6622); every `etendo_action` forces the plan (follow-up: Per-action reversibility for
-the etendo_routine plan-then-confirm); the `pipelineId` is in the answer and the logs but not in the usage events
-of the writes (follow-up: pipelineId in MCP usage telemetry). **Being retired** (decided 2026-12-11): since
-ETP-6621 `etendo_routine` offers the same `forEach`, `when`, `return` and plan-then-confirm (§4.12.44), so this
-form and its flag go away in ETP-6694, `etendo_batch` keeping `operations` and pointing flows to
-`etendo_routine` `exec`.
-Part C (ETP-6568, §4.12.48) added `etendo_report` to the allowed step tools (`McpRoutineSteps.BATCH_STEP_TOOLS`);
-the legacy `generate_<spec>` names stay accepted as steps.
+Limits: every `etendo_action` forces the plan (follow-up: Per-action reversibility for the etendo_routine
+plan-then-confirm); no `pipelineId` in the usage events of the writes (follow-up: pipelineId in MCP usage
+telemetry). Steps may call `etendo_report` (ETP-6568, §4.12.48) and the legacy `generate_<spec>` names.
 
 #### 4.12.48 One report tool and one upload tool pair (ETP-6568, etendo-ai#51 part C)
 

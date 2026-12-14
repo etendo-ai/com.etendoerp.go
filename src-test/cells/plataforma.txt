@@ -5,7 +5,6 @@
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
 # --- con mocks (724)
-com.etendoerp.go.mcp.McpBatchStepsTest
 com.etendoerp.go.mcp.McpStepConditionsTest
 com.etendoerp.go.attributes.AttributeDefinitionEventHandlerTest
 com.etendoerp.go.attributes.AttributeGridPayloadTest

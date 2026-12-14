@@ -45,11 +45,9 @@ import org.codehaus.jettison.json.JSONObject;
  * routine cannot be promised. Each step commits when it succeeds; the first failure rolls back only
  * that step and stops the routine, and the answer lists what was done and what was not.</p>
  *
- * <p>The same engine runs {@code etendo_routine} and the {@code steps} form of
- * {@code etendo_batch}, selected by a {@link Profile}. Both have {@code forEach} with
- * {@code $item}, {@code when}, {@code [*]} in paths, the call cap and the {@code return}
- * projection (ETP-6567 for the batch, ETP-6621 for routines); they differ only in the tools a step
- * may call and in who owns the refusals.</p>
+ * <p>The engine of {@code etendo_routine} (ETP-6621): {@code forEach} with {@code $item},
+ * {@code when}, {@code [*]} in paths, the call cap and the {@code return} projection. A
+ * {@link Profile} carries the tools a step may call and the tool that owns the refusals.</p>
  */
 final class McpRoutineSteps {
 
@@ -98,25 +96,6 @@ final class McpRoutineSteps {
       McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
       McpConstants.TOOL_NEO_REPORT);
 
-  /**
-   * The tools a step of {@code etendo_batch} may call: every verb (ETP-6567). A report is
-   * {@code etendo_report} (ETP-6568) or a legacy {@code generate_<spec>} name, still accepted.
-   * Nesting is never allowed: {@code etendo_batch}, {@code etendo_routine} and
-   * {@code etendo_action_batch} are not steps.
-   */
-  static final List<String> BATCH_STEP_TOOLS = List.of(
-      McpConstants.TOOL_NEO_LIST,
-      McpConstants.TOOL_NEO_GET,
-      McpConstants.TOOL_NEO_SELECTORS,
-      McpConstants.TOOL_NEO_DEFAULTS,
-      McpConstants.TOOL_NEO_CREATE,
-      McpConstants.TOOL_NEO_UPDATE,
-      McpConstants.TOOL_NEO_DELETE,
-      McpConstants.TOOL_NEO_ACTION,
-      McpConstants.TOOL_NEO_SEND_DOCUMENT_EMAIL,
-      McpConstants.TOOL_NEO_GET_DOCUMENT_PDF,
-      McpConstants.TOOL_NEO_REPORT);
-
   /** What a use of the engine allows: which tools a step may call and who owns the refusals. */
   static final class Profile {
     final String owner;
@@ -131,10 +110,6 @@ final class McpRoutineSteps {
   /** {@code etendo_routine}: every key of a step, no delete and no email (ETP-6621). */
   static final Profile ROUTINE = new Profile(McpConstants.TOOL_NEO_ROUTINE,
       tool -> STEP_TOOLS.contains(tool) || tool.startsWith(McpConstants.GENERATE_PREFIX));
-
-  /** The {@code steps} form of {@code etendo_batch} (ETP-6567). */
-  static final Profile BATCH = new Profile(McpConstants.TOOL_NEO_BATCH,
-      tool -> BATCH_STEP_TOOLS.contains(tool) || tool.startsWith(McpConstants.GENERATE_PREFIX));
 
   static final String PIPELINE_ID = "pipelineId";
   static final String KEY_OK = "ok";
@@ -350,7 +325,7 @@ final class McpRoutineSteps {
     }
     String tool = json.optString(STEP_TOOL, null);
     if (tool == null || !profile.tools.test(tool)) {
-      throw refusal(profile, FIELD_STEPS, toolRefusal(profile, id, tool));
+      throw refusal(profile, FIELD_STEPS, toolRefusal(id, tool));
     }
     Object stepArgs = json.opt(STEP_ARGS);
     if (!(stepArgs instanceof JSONObject)) {
@@ -366,17 +341,11 @@ final class McpRoutineSteps {
         json.opt(STEP_FOR_EACH), (JSONObject) json.opt(STEP_WHEN));
   }
 
-  /** The refusal text of a step whose tool the profile cannot run. */
-  private static String toolRefusal(Profile profile, String id, String tool) {
-    String who = "etendo_batch";
-    List<String> tools = BATCH_STEP_TOOLS;
-    if (profile == ROUTINE) {
-      who = "a routine";
-      tools = STEP_TOOLS;
-    }
-    String allowed = tools + " or a legacy report tool (" + McpConstants.GENERATE_PREFIX
+  /** The refusal text of a step whose tool a routine cannot run. */
+  private static String toolRefusal(String id, String tool) {
+    String allowed = STEP_TOOLS + " or a legacy report tool (" + McpConstants.GENERATE_PREFIX
         + "<spec>)";
-    return STEP + id + "' calls '" + tool + "', which " + who + " cannot run. A step may call "
+    return STEP + id + "' calls '" + tool + "', which a routine cannot run. A step may call "
         + allowed + ".";
   }
 

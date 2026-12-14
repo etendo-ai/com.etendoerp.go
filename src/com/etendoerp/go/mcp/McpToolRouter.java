@@ -303,7 +303,7 @@ public class McpToolRouter {
         if (!McpConstants.batchToolEnabled()) {
           return wrapAsErrorContent(McpRouterErrorBodies.batchDisabled());
         }
-        return routeBatch(arguments, scopes);
+        return handleBatch(arguments);
       case McpConstants.TOOL_NEO_JOB_STATUS:
       case McpConstants.TOOL_NEO_JOB_CANCEL:
         if (!McpConstants.batchToolEnabled()) {
@@ -1923,22 +1923,7 @@ public class McpToolRouter {
   // ── etendo_batch ─────────────────────────────────────────────────────────
 
   /**
-   * The flag-gated dispatch of {@code etendo_batch} (ETP-6567): the 'steps' form when the flag is
-   * on, a refusal for keys only that form reads, otherwise the operations form.
-   */
-  private JSONObject routeBatch(JSONObject arguments, Set<String> scopes) {
-    boolean stepsFlag = McpBatchStepsFlag.isEnabled();
-    if (stepsFlag && arguments != null && arguments.has(McpBatchSteps.PARAM_STEPS)) {
-      return McpBatchSteps.route(arguments,
-          (stepTool, stepArgs) -> route(stepTool, stepArgs, scopes), stepChecker(scopes));
-    }
-    JSONObject stepsOnlyKey = stepsFlag && arguments != null
-        ? McpBatchSteps.rejectStepsOnlyKeys(arguments) : null;
-    return stepsOnlyKey != null ? stepsOnlyKey : handleBatch(arguments);
-  }
-
-  /**
-   * The static check of a step of {@code etendo_routine} or {@code etendo_batch} steps, before
+   * The static check of a step of {@code etendo_routine}, before
    * anything runs: the scope of its tool and, when it names its spec literally, the role's access
    * to it. Each step is checked again, for real, when it is routed.
    */
