@@ -37,8 +37,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -68,9 +71,11 @@ import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.common.invoice.InvoiceLine;
 import org.openbravo.model.common.invoice.ReversedInvoice;
+import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
 
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
 
 /**
@@ -91,6 +96,7 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  * @covers com.etendoerp.go.schemaforge.PurchaseOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesOrderLineHandler
+ * @covers com.etendoerp.go.schemaforge.SalesQuotationLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesOrderHeaderHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandler
@@ -113,6 +119,40 @@ class SalesLineCustomizationHandlersTest {
             "lines", invoiceLine, "grossAmount"),
         Arguments.of(PurchaseInvoiceLineHandler.class, InvoiceLineHandler.class,
             "purchase-invoice", "lines", invoiceLine, "grossAmount"));
+  }
+
+  /**
+   * The order line customizations inherit {@link OrderLineHandler#completeFilteredWrite}: a create
+   * that names its order through {@code salesOrder} and sends no {@code orderDate} gets the
+   * header's date, for sales orders, purchase orders and sales quotations alike.
+   */
+  @ParameterizedTest
+  @MethodSource("orderLineHandlers")
+  void orderLineCustomizationsInheritTheHeaderOrderDateOnCreate(NeoHandler handler)
+      throws Exception {
+    Date headerDate = Date.from(
+        LocalDate.of(2026, 8, 3).atStartOfDay(ZoneId.systemDefault()).toInstant());
+    OBDal dal = mock(OBDal.class);
+    Order order = mock(Order.class);
+    when(order.getOrderDate()).thenReturn(headerDate);
+    when(dal.get(Order.class, "ORDER1")).thenReturn(order);
+    NeoContext context = NeoContext.builder().specName("any").entityName("lines")
+        .httpMethod("POST").endpointType(NeoEndpointType.CRUD).build();
+    JSONObject body = new JSONObject().put("salesOrder", "ORDER1");
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      handler.completeFilteredWrite(context, body);
+    }
+
+    assertEquals(NeoDateFormat.toWireDate(headerDate), body.getString("orderDate"));
+    assertEquals("2026-08-03", body.getString("orderDate"));
+  }
+
+  static Stream<Arguments> orderLineHandlers() {
+    return Stream.of(Arguments.of(new SalesOrderLineHandler()),
+        Arguments.of(new PurchaseOrderLineHandler()),
+        Arguments.of(new SalesQuotationLineHandler()));
   }
 
   /** Rows: handler, its DAL entity, the document base types it passes, the line's parent property. */

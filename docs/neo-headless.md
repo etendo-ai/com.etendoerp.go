@@ -15472,6 +15472,23 @@ net and is left alone. The impact was low:
 `C_INVOICELINE_TRG2` passes `TaxBaseAmt` to `C_INVOICELINETAX_INSERT` only as the alternate tax
 base, and the invoice's taxes and totals come from `LineNetAmt`.
 
+##### The order date of a new line (ETP-6704)
+
+`C_OrderLine.DateOrdered` is NOT NULL and its only default is `@DateOrdered@`, a header value that
+`NeoMandatoryDefaultsService` resolves only when the body carries a `parentId`. A create that names
+its order through `salesOrder` alone, or that sends `orderDate` empty or `null`, therefore reached
+the INSERT with a null date and failed on the NOT NULL constraint. `OrderLineHandler`
+(sales-order, purchase-order and sales-quotation lines, through `OrderLineCustomization`) now
+overrides `completeFilteredWrite`: on a `POST` (REST single and `/batch`, whose creates always carry
+`POST`) whose body has no usable `orderDate` (absent, `null`, blank or `"null"`), it loads the order
+named by `salesOrder` (or `parentId`) and writes the header's date, formatted with
+`NeoDateFormat.toWireDate`. A date the caller sent is kept as sent, a `PUT`/`PATCH` is never touched
+(the method that selects `executeUpdate`), and a lookup failure is logged and leaves the body as it
+was, so the existing error path answers.
+
+The MCP write verbs do not call `completeFilteredWrite`, so this does not cover them:
+follow-up: MCP etendo_create of an order line without parentId does not inherit the order date
+
 ##### Where a caller's value is replaced
 
 The rules keep what the caller sent, **with exactly two exceptions**, both because the body cannot

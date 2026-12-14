@@ -22,6 +22,8 @@ import java.math.RoundingMode;
 
 import javax.inject.Named;
 
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONObject;
@@ -47,6 +49,11 @@ import org.openbravo.model.financialmgmt.tax.TaxRate;
  * PDF's "CÓD." column can show the SKU instead of falling back to the line number (ETP-4941),
  * via the shared {@link NeoHandlerUtils#enrichLinesWithProductCode}.
  *
+ * <p>On create (REST and {@code /batch}) a line with no {@code orderDate} inherits the header's
+ * (ETP-6704): {@code C_OrderLine.DateOrdered} is NOT NULL and its only default is
+ * {@code @DateOrdered@}, which the mandatory-defaults service resolves only from a {@code parentId}.
+ * See {@link #completeFilteredWrite}.
+ *
  * <p>Registered via {@code javaQualifier = "orderLineHandler"} on the lines
  * entity of sales-order, purchase-order and sales-quotation specs.
  */
@@ -55,6 +62,8 @@ public class OrderLineHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(OrderLineHandler.class);
   private static final String FIELD_PRODUCT_CODE = "productCode";
+  private static final String FIELD_ORDER_DATE = "orderDate";
+  private static final String METHOD_POST = "POST";
   private static final String LINE_TABLE = "c_orderline";
   private static final String LINE_ID_COL = "c_orderline_id";
 
@@ -83,6 +92,46 @@ public class OrderLineHandler implements NeoHandler {
     }
 
     return null;
+  }
+
+  /**
+   * Creates only (REST and /batch): a line that reaches the save with no order date inherits the
+   * header's (ETP-6704). {@code C_OrderLine.DateOrdered} is NOT NULL and its only default is
+   * {@code @DateOrdered@}, which {@code NeoMandatoryDefaultsService} resolves only from a
+   * {@code parentId}; a body that names the order through {@code salesOrder}, or sends
+   * {@code orderDate} empty, reached the INSERT with null. Never overrides a date the caller sent,
+   * never touches an update (the method that picks {@code executeUpdate} is never {@code POST}),
+   * and never throws.
+   *
+   * <p>follow-up: Derive parent values from the link-to-parent column when parentId is absent
+   */
+  @Override
+  public void completeFilteredWrite(NeoContext context, JSONObject body) {
+    if (body == null || !METHOD_POST.equals(context.getHttpMethod()) || !isMissingOrderDate(body)) {
+      return;
+    }
+    String orderId = OrderLineDiscountSupport.parentOrderId(body);
+    if (StringUtils.isBlank(orderId) || "null".equals(orderId)) {
+      return;
+    }
+    try {
+      Order order = OBDal.getInstance().get(Order.class, orderId);
+      if (order == null || order.getOrderDate() == null) {
+        return;
+      }
+      body.put(FIELD_ORDER_DATE, NeoDateFormat.toWireDate(order.getOrderDate()));
+    } catch (Exception e) {
+      log.warn("[OrderLineHandler] Could not inherit orderDate from order {}", orderId, e);
+    }
+  }
+
+  /** Whether the body carries no usable order date: absent, JSON null, blank or "null". */
+  private static boolean isMissingOrderDate(JSONObject body) {
+    if (!body.has(FIELD_ORDER_DATE) || body.isNull(FIELD_ORDER_DATE)) {
+      return true;
+    }
+    String value = body.optString(FIELD_ORDER_DATE, null);
+    return StringUtils.isBlank(value) || "null".equals(value);
   }
 
   @Override
