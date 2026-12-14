@@ -1399,6 +1399,15 @@
             "NeoCsvExportService#tryExport",
             "ETP-6591"
           ]
+        },
+        {
+          "id": "list-attribute-sorts-by-key",
+          "kind": "precondition",
+          "note": "ETP-6591 (decision S1, Román 2026-12-14): AttributeListHql sorts a list attribute by textValue, which holds the option KEY (option.value), while the grid shows the option LABEL. Therefore, when keys differ from labels, sorting a list custom-field column gives an order that looks random to the user. Fix before custom fields are opened to external users (ETP-6592): sort by the option label (join the enum option row) or by the option's sequence.",
+          "refs": [
+            "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
+            "ETP-6591"
+          ]
         }
       ]
     }
