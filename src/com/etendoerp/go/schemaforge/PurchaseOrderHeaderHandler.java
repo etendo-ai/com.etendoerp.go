@@ -194,6 +194,8 @@ public class PurchaseOrderHeaderHandler extends AbstractOrderHeaderHandler {
   /**
    * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
    * for the caller (ETP-6709), as the window hides them.
+   *
+   * @return the field names to withhold
    */
   @Override
   public Set<String> schemaWithheldFields() {

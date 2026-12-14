@@ -135,8 +135,7 @@ class SalesLineCustomizationHandlersTest {
             InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, null),
         Arguments.of(new PurchaseInvoiceLineHandler(), InvoiceLine.ENTITY_NAME,
             InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, "invoice"),
-        Arguments.of(new PurchaseOrderHeaderHandler(),
-            Order.ENTITY_NAME,
+        Arguments.of(new PurchaseOrderHeaderHandler(), Order.ENTITY_NAME,
             InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, null),
         Arguments.of(new PurchaseOrderLineHandler(), OrderLine.ENTITY_NAME,
             InactiveDimensionFence.PURCHASE_ORDER_DOC_BASE_TYPES, "salesOrder"));
