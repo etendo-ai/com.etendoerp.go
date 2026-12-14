@@ -919,7 +919,8 @@ public class FinancialAccountHandler implements NeoHandler {
     // validateBodyCountry already proved a non-cleared body id resolves (and wrote back the trimmed
     // id); a cleared one is JSON null here. The repeated loadCountry is a session-cache hit.
     Country effectiveCountry = bodyHasCountry
-        ? loadCountryOrNull(FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY))
+        ? FinancialAccountCountrySupport.countryOrNull(
+            FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY), this::loadCountry)
         : FinancialAccountCountrySupport.storedCountry(stored);
     if (effectiveCountry == null) {
       // Update only: the country was explicitly cleared, or left untouched on a legacy row that
@@ -968,10 +969,6 @@ public class FinancialAccountHandler implements NeoHandler {
     }
     body.put(FIELD_COUNTRY, countryId);
     return null;
-  }
-
-  private Country loadCountryOrNull(String countryId) {
-    return StringUtils.isBlank(countryId) ? null : loadCountry(countryId);
   }
 
   // ---------------------------------------------------------------------------
