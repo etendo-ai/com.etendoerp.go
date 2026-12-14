@@ -31,7 +31,6 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import java.util.Optional;
-import java.util.Set;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
@@ -197,13 +196,13 @@ class FinancialAccountHandlerEndpointTypeTest {
 
   @ParameterizedTest(name = "{0}")
   @ValueSource(strings = { "currency", "C_Currency_ID" })
-  @DisplayName("handle: the account currency SELECTOR is served with EUR/USD/GBP always offered")
+  @DisplayName("handle: the account currency SELECTOR is served through HeaderCurrencySelector (same list as a document header)")
   void handleServesTheAccountCurrencySelector(String field) {
     NeoContext context = currencySelector("account", field);
     NeoResponse served = NeoResponse.ok(new JSONObject());
     try (MockedStatic<HeaderCurrencySelector> selector = mockStatic(HeaderCurrencySelector.class)) {
-      selector.when(() -> HeaderCurrencySelector.handleIfCurrencySelector(context,
-          Set.of("EUR", "USD", "GBP"))).thenReturn(served);
+      selector.when(() -> HeaderCurrencySelector.handleIfCurrencySelector(context))
+          .thenReturn(served);
       assertSame(served, handler.handle(context));
     }
   }
@@ -225,11 +224,11 @@ class FinancialAccountHandlerEndpointTypeTest {
   }
 
   @Test
-  @DisplayName("offersReference: the account currency is judged by its own list, other fields are not")
+  @DisplayName("offersReference: the account currency is judged like a document header currency, other fields are not")
   void offersReferenceDelegatesTheCurrency() {
     try (MockedStatic<CurrencyOptionsHandler> options = mockStatic(CurrencyOptionsHandler.class)) {
-      options.when(() -> CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered("currency", "ARS",
-          null, Set.of("EUR", "USD", "GBP"))).thenReturn(Optional.of(Boolean.TRUE));
+      options.when(() -> CurrencyOptionsHandler.offersHeaderCurrency("currency", "ARS",
+          null)).thenReturn(Optional.of(Boolean.TRUE));
       assertEquals(Optional.of(Boolean.TRUE), handler.offersReference("currency", "ARS", null));
     }
     assertEquals(Optional.empty(), handler.offersReference("country", "ES", null));

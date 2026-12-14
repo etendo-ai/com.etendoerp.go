@@ -71,7 +71,8 @@ import com.etendoerp.go.schemaforge.util.NeoHandlerLookup;
  * document header's currency is the case — chosen from its {@code currencyOptions} action (every
  * currency with a conversion range against the organization currency), while the generic
  * {@code Currency} selector keeps its EUR/USD/GBP allowlist for every other picker. A financial
- * account's currency is another (ETP-6665): its customization also offers EUR/USD/GBP.
+ * account's currency is another (ETP-6665): it offers and accepts the same list as a document
+ * header.
  *
  * <p><b>Context.</b> The UI resolves a selector against the whole form. Here the form is the
  * <i>merged record</i>: the parent record (child tabs; found through {@code parentId} or the

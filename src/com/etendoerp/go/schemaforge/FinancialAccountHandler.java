@@ -100,11 +100,6 @@ public class FinancialAccountHandler implements NeoHandler {
 
   static final String SPEC = "financial-account";
 
-  /**
-   * ETP-6665: ISO codes the account currency always offers, on top of the organization currency and
-   * the currencies with a conversion range against it (what a document header offers).
-   */
-  static final Set<String> ALWAYS_OFFERED_CURRENCY_ISO = Set.of("EUR", "USD", "GBP");
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
   private static final String METHOD_PUT = "PUT";
@@ -295,15 +290,15 @@ public class FinancialAccountHandler implements NeoHandler {
   }
 
   /**
-   * {@inheritDoc} ETP-6665: the account currency is accepted when its selector lists it
-   * ({@link CurrencyOptionsHandler#offersCurrencyOrAlwaysOffered}) rather than through the generic
-   * {@code Currency} selector and its EUR/USD/GBP allowlist.
+   * {@inheritDoc} ETP-6665: the account currency is accepted when a document header would accept it
+   * ({@link CurrencyOptionsHandler#offersHeaderCurrency}: organization currency or a currency with
+   * a conversion range against it) rather than through the generic {@code Currency} selector and
+   * its EUR/USD/GBP allowlist.
    */
   @Override
   public Optional<Boolean> offersReference(String propertyName, String candidateId,
       Map<String, String> mergedRecord) {
-    return CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered(propertyName, candidateId,
-        mergedRecord, ALWAYS_OFFERED_CURRENCY_ISO);
+    return CurrencyOptionsHandler.offersHeaderCurrency(propertyName, candidateId, mergedRecord);
   }
 
   @Override
@@ -316,10 +311,9 @@ public class FinancialAccountHandler implements NeoHandler {
       return accountAction;
     }
     if (ENTITY_ACCOUNT.equals(context.getEntityName())) {
-      // ETP-6665: the account serves its own currency selector (organization currency, ranged
-      // currencies and EUR/USD/GBP) instead of the generic EUR/USD/GBP-only one.
-      NeoResponse currency = HeaderCurrencySelector.handleIfCurrencySelector(context,
-          ALWAYS_OFFERED_CURRENCY_ISO);
+      // ETP-6665: the account serves the same currency selector as a document header
+      // (organization currency + ranged currencies) instead of the generic EUR/USD/GBP-only one.
+      NeoResponse currency = HeaderCurrencySelector.handleIfCurrencySelector(context);
       if (currency != null) {
         return currency;
       }

@@ -1567,11 +1567,12 @@ quotation, sales order, purchase order, sales and purchase invoice) is chosen fr
 `currencyOptions` action — the organization currency plus every active currency with a conversion
 range against it on any date — while the generic `Currency` selector keeps the
 `CurrencyIsoAllowlistSelectorPolicy` EUR/USD/GBP allowlist for every other picker. The financial
-account's `currency` (ETP-6665) is also served by its customization: `FinancialAccountHandler`
-answers the SELECTOR of `account` through `HeaderCurrencySelector.handleIfCurrencySelector(context,
-Set.of("EUR","USD","GBP"))` and the write check through
-`CurrencyOptionsHandler.offersCurrencyOrAlwaysOffered`, so an account may use the organization
-currency, any currency with a conversion range against it, and EUR/USD/GBP. Judged by the generic selector, a CHF the header itself listed was refused
+account's `currency` (ETP-6665) is served by its customization too, with the same list as the
+document headers: `FinancialAccountHandler` answers the SELECTOR of `account` through
+`HeaderCurrencySelector.handleIfCurrencySelector(context)` and the write check through
+`CurrencyOptionsHandler.offersHeaderCurrency`, so an account may use the organization currency or
+any currency with a conversion range against it, and nothing else (a currency with no rate would
+fail later at posting, payments and the consolidated balance). Judged by the generic selector, a CHF the header itself listed was refused
 on save. The entity's customization now answers for such a field through
 `NeoHandler#offersReference(propertyName, candidateId, record)` (default `Optional.empty()` = ask
 the generic selector; `true`/`false` replaces its answer), resolved with
@@ -12161,7 +12162,7 @@ at 00:00).
 movements, manual G/L journals, invoices generated from returns, costing — are converted by core at
 posting time with its own midnight rule (`ValidFrom ≤ D 00:00`): on the day a timed range is created
 they still use the range that was in force at 00:00; from the next day on they pick the new one.
-Since ETP-6665 a financial account can be in a manual currency, so for financial-account movements
+Since ETP-6665 a financial account can be in any currency a document header offers (organization currency or ranged), so for financial-account movements
 this is reachable (G/L journals are still limited to EUR/USD/GBP by
 `CurrencyIsoAllowlistSelectorPolicy`; the downloaded USD/GBP ranges start at 00:00).
 follow-up: Financial account movements in a manual currency use the midnight conversion range. Invoices
