@@ -1,0 +1,166 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.schemaforge;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+
+import java.util.UUID;
+
+import org.hibernate.query.NativeQuery;
+import org.junit.After;
+import org.junit.Test;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
+import org.openbravo.test.base.OBBaseTest;
+
+/**
+ * DB-backed proof of {@code ETGO_YEAR_PERIOD_STATUS}, the function behind the stored computed
+ * column {@code C_Year.EM_Etgo_Period_Status} (ETP-5592). It runs synchronously inside the
+ * period open/close transaction, so it must be total: any exception would roll that back.
+ *
+ * <p>Fixtures are inserted with native SQL (copying an existing row for the mandatory columns)
+ * and rolled back in {@code @After}.
+ *
+ * @covers com.etendoerp.go.schemaforge.EtgoYearPeriodStatusFunctionIntegrationTest
+ */
+public class EtgoYearPeriodStatusFunctionIntegrationTest extends OBBaseTest {
+
+  @After
+  public void rollbackChanges() {
+    while (OBContext.getOBContext() != null
+        && OBContext.getOBContext().isInAdministratorMode()) {
+      OBContext.restorePreviousMode();
+    }
+    OBDal.getInstance().rollbackAndClose();
+  }
+
+  private static String newId() {
+    return UUID.randomUUID().toString().replace("-", "").toUpperCase();
+  }
+
+  private void exec(String sql, String... idParams) {
+    NativeQuery<?> q = OBDal.getInstance().getSession().createNativeQuery(sql);
+    for (int i = 0; i + 1 < idParams.length; i += 2) {
+      q.setParameter(idParams[i], idParams[i + 1]);
+    }
+    q.executeUpdate();
+  }
+
+  private String status(String yearId) {
+    NativeQuery<?> q = yearId == null
+        ? OBDal.getInstance().getSession().createNativeQuery("SELECT etgo_year_period_status(NULL)")
+        : OBDal.getInstance().getSession()
+            .createNativeQuery("SELECT etgo_year_period_status(:id)").setParameter("id", yearId);
+    return (String) q.uniqueResult();
+  }
+
+  private String newYear() {
+    String id = newId();
+    exec("INSERT INTO c_year (c_year_id, ad_client_id, ad_org_id, createdby, updatedby, year,"
+        + " c_calendar_id) SELECT :id, ad_client_id, ad_org_id, createdby, updatedby, :yr,"
+        + " c_calendar_id FROM c_year LIMIT 1", "id", id, "yr", id.substring(0, 10));
+    return id;
+  }
+
+  private String newPeriod(String yearId) {
+    String id = newId();
+    exec("INSERT INTO c_period (c_period_id, ad_client_id, ad_org_id, createdby, updatedby, name,"
+        + " periodno, c_year_id, startdate, periodtype) SELECT :id, ad_client_id, ad_org_id,"
+        + " createdby, updatedby, :nm, floor(random() * 1000000), :year, now() + floor(random() * 100000) * interval '1 day', periodtype FROM c_period LIMIT 1",
+        "id", id, "year", yearId, "nm", id.substring(0, 10));
+    // Inserting a period makes core create its period controls; the tests own them instead.
+    exec("DELETE FROM c_periodcontrol WHERE c_period_id = :id", "id", id);
+    return id;
+  }
+
+  private void addControl(String periodId, String docBase, String periodStatus) {
+    exec("INSERT INTO c_periodcontrol (c_periodcontrol_id, ad_client_id, ad_org_id, createdby,"
+        + " updatedby, c_period_id, docbasetype, periodstatus, periodaction) SELECT :id,"
+        + " ad_client_id, ad_org_id, createdby, updatedby, :period, :doc, :st, periodaction"
+        + " FROM c_periodcontrol LIMIT 1",
+        "id", newId(), "period", periodId, "doc", docBase, "st", periodStatus);
+  }
+
+  private String yearWithControls(String... statuses) {
+    String year = newYear();
+    String period = newPeriod(year);
+    for (int i = 0; i < statuses.length; i++) {
+      addControl(period, "T" + i, statuses[i]);
+    }
+    return year;
+  }
+
+  private void inAdminMode(Runnable body) {
+    setTestUserContext();
+    OBContext.setAdminMode(true);
+    try {
+      body.run();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  @Test
+  public void nullIdYieldsNull() {
+    inAdminMode(() -> assertNull(status(null)));
+  }
+
+  @Test
+  public void unknownYearYieldsNull() {
+    inAdminMode(() -> assertNull(status(newId())));
+  }
+
+  @Test
+  public void yearWithoutPeriodsYieldsNull() {
+    inAdminMode(() -> assertNull(status(newYear())));
+  }
+
+  @Test
+  public void periodWithoutControlsYieldsNull() {
+    inAdminMode(() -> {
+      String year = newYear();
+      newPeriod(year);
+      assertNull(status(year));
+    });
+  }
+
+  @Test
+  public void uniformStatusIsReturnedAsIs() {
+    inAdminMode(() -> {
+      for (String st : new String[] { "N", "O", "C", "P" }) {
+        assertEquals(st, status(yearWithControls(st, st)));
+      }
+    });
+  }
+
+  @Test
+  public void mixedStatusesYieldM() {
+    inAdminMode(() -> assertEquals("M", status(yearWithControls("O", "C"))));
+  }
+
+  @Test
+  public void statusesAcrossPeriodsOfTheYearAreCombined() {
+    inAdminMode(() -> {
+      String year = newYear();
+      addControl(newPeriod(year), "T0", "O");
+      addControl(newPeriod(year), "T0", "C");
+      assertEquals("M", status(year));
+    });
+  }
+}
