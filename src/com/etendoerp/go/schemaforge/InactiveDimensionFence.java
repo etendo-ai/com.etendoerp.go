@@ -40,9 +40,9 @@ import com.etendoerp.go.schemaforge.util.AccountingDimensionActivation;
 import com.etendoerp.go.schemaforge.util.NeoAdminMode;
 
 /**
- * Keeps the project and cost center of the sales documents (sales order and sales invoice, header
+ * Keeps the project and cost center of the sales and purchase documents (order and invoice, header
  * and lines) out of NEO — schema and writes — while the dimension is deactivated in the accounting
- * schema, as the UI keeps them out of the form (ETP-6413).
+ * schema, as the UI keeps them out of the form (ETP-6413; purchase documents ETP-6709).
  *
  * <p><b>Why.</b> The window hides both fields with the display logic {@code @ACCT_DIMENSION_DISPLAY@}
  * (ETP-4529), which only the {@code evaluate-display} sub-endpoint evaluates. {@code etendo_schema}
@@ -61,10 +61,15 @@ import com.etendoerp.go.schemaforge.util.NeoAdminMode;
  * ({@link ProcessedOrderDimensionFence}) and the completed-invoice rules
  * ({@link CompletedInvoiceWriteFence}) keep deciding on their own.
  *
- * <p><b>Placement.</b> Sales-document customization support, called only from the sales-order and
- * sales-invoice handlers, which pass what is specific to them (the document base types, the line's
- * parent property). Fails open when the record or the configuration cannot be read, like the other
- * fences of this package. Purchase documents are deliberately not wired.</p>
+ * <p><b>Placement.</b> Document customization support, called only from the sales and purchase
+ * order and invoice handlers, which pass what is specific to them (the document base types, the
+ * line's parent property). Fails open when the record or the configuration cannot be read, like the
+ * other fences of this package.</p>
+ *
+ * <p>Scope limits: follow-up: Withhold other inactive accounting dimensions and documents; agents
+ * cannot read the dimension activation: follow-up: Expose accounting schema dimension activation
+ * in etendo_discover; a sales invoice still showing the fields: follow-up: Investigate sales
+ * invoice dimensions shown while inactive.</p>
  */
 final class InactiveDimensionFence {
 
@@ -77,6 +82,10 @@ final class InactiveDimensionFence {
   static final Set<String> SALES_ORDER_DOC_BASE_TYPES = Set.of("SOO");
   /** Document base types of the sales invoice window: invoice, credit memo, pro forma, return. */
   static final Set<String> SALES_INVOICE_DOC_BASE_TYPES = Set.of("ARI", "ARC", "ARF", "ARI_RM");
+  /** Document base types of the purchase order window. */
+  static final Set<String> PURCHASE_ORDER_DOC_BASE_TYPES = Set.of("POO");
+  /** Document base types of the purchase invoice window: vendor invoice and vendor credit memo. */
+  static final Set<String> PURCHASE_INVOICE_DOC_BASE_TYPES = Set.of("API", "APC");
 
   static final String CODE_DIMENSION_INACTIVE = "accounting_dimension_inactive";
   /** Stable identity sent in {@code messageKeys}; plain string, as in the sibling fences. */
@@ -137,7 +146,7 @@ final class InactiveDimensionFence {
   // ---------------------------------------------------------------------------
 
   /**
-   * Fences a create or update of a sales header or line.
+   * Fences a create or update of an order or invoice header or line.
    *
    * @param context        the request
    * @param docBaseTypes   the document base types the entity can carry, used when the record's own

@@ -2201,17 +2201,15 @@ role needs **editable** access (`AD_Window_Access.IsReadWrite = 'Y'`, or an admi
 role) to at least one active window that shows the attachment's table; otherwise the answer is
 `403` `"Access denied to spec for current role"`, which the SPA already translates. A table no
 window shows is allowed (WARN log). A few tables are only shown by a technical support window
-that no role template grants; for those `NeoAttachmentAuthorizer.PROXY_WINDOWS_BY_TABLE` also
-accepts the window that proxies the feature — today `ETGO_Fiscal_Decl` → Tax Report, the proxy
-Finance already holds for "Modelos fiscales" (ETP-5116), so justificante uploads keep working. The window id is the shared
-`RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID` (ETP-5540), the same constant the roles matrix and the ETP-5546 fiscal gates read;
-the table→feature map stays hardcoded until ETP-4802 lets a GO feature declare its support tables. For the bare-ID operations the table comes from the stored
-`C_File` row, never from the request. The same proxy also stands in for entity access in the
-parent-record check that ETP-4570 runs before every operation, reads included (list, count,
-download, zip, main): for a proxied table, access to the proxy window (editable for writes)
-replaces the role's entity access to the table, and the record's client/org and active checks
-still apply. Before ETP-5540 added this, Finance got the uniform `404` on every justificante
-list and upload.
+that no role template grants; for those the GO feature that declares the table in
+`GoFeature.supportTableIds` stands in, through `GoFeatureAccess` (ETP-4802): today
+`ETGO_Fiscal_Decl` → `fiscal-models`, which Finance holds through its GO Access row or, without
+one, its Tax Report grant, so justificante uploads keep working. The feature also stands in for
+entity access in the parent-record check (`hasFeatureAccess`, ETP-5540): read access to the
+feature lets a role list, count and download the declaration's attachments, write access lets it
+upload and delete them; the record, client and organization checks still apply. For the bare-ID
+operations the table comes from the stored `C_File` row, never from the request. This is
+only the window-tier slice of ADR-0003; record/org scoping and the uniform `404` remain ETP-4570.
 
 #### GET — List attachments
 
@@ -4346,18 +4344,25 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     outstanding, and refuses a fully remitted installment. Known gap: the explicit-conversion and
     write-off checks (`ReconciliationConversionSupport.outstandingOf`,
     `ReconciliationWriteoffSupport`) still read the outstanding.
-  - **Payment Reactivate / Eliminar** (`ReactivatePaymentHandler`) refuse a `REM_SENT` payment with
-    `422 ETGO_PaymentInRemittance`: the remittance owns it until it is collected, reactivated or
-    returned. **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658), with
-    the same 422, message key and body (`remittanceId`, `remittanceDocumentNo`), any payment a
-    remittance line references: by `FIN_Payment_ID` (a payment a remittance created, once it is no
-    longer `REM_SENT`: collected, returned) or through one of its schedule details
-    (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a draft remittance that selected an
-    installment before a manual payment took it). Removing deletes those details, which
-    `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger `REM_FIN_PMT_ISINREMITTANCE_TRG`
-    forbid; both used to surface as the generic `500 Payment removal failed` with raw SQL, after the
-    payment had been reactivated. The check runs first, before any reactivation or delete, so the
-    refusal changes nothing. Reactivar does not delete details and keeps the `REM_SENT` check only.
+  - **Payment Reactivate / Eliminar** (`ReactivatePaymentHandler`) refuse **any payment a remittance line
+    references**, at any status (remitted `REM_SENT`, collected, returned), with `422 ETGO_PaymentInRemittance`
+    (`InvoiceRemittance.paymentRefusal`): the remittance owns it, and Classic refuses the same set with
+    `REM_PaymentInRemittance` (in English, mentioning "Linked Items", and logged twice as ERROR). The text names
+    the remittance and its status (`{0}` document number, `{1}` status name in the request language: "Este
+    cobro o pago está en la remesa 1000056 (Cobrada parcialmente); gestiónalo desde la remesa."). `error`
+    carries `remittanceId`, `remittanceDocumentNo` (as before, so the SPA keeps «Ver remesa») plus
+    `remittanceStatus` (code) and `remittanceStatusLabel` (name). A payment registered by hand has no line and
+    is never refused. In Reactivate the `RPVOID` refusal (`ETGO_PaymentVoidNotReactivable`) still goes first.
+    The SPA keeps offering Reactivar/Eliminar and shows this refusal; it is answered by the handler before
+    Core/Classic runs, so `REM_PaymentInRemittance` is never reached and nothing is logged as ERROR. Same handler on REST, batch and MCP, so no divergence to declare in §4.12.9.
+    **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658) a payment a remittance line
+    references through one of its schedule details (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a
+    draft remittance that selected an installment before a manual payment took it), with the same 422, message
+    key and body as above (one builder, `inRemittanceResponse`: two text arguments, status fields). Removing
+    deletes those details, which `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger
+    `REM_FIN_PMT_ISINREMITTANCE_TRG` forbid; both used to surface as the generic `500 Payment removal failed`
+    with raw SQL, after the payment had been reactivated. The check runs first, before any reactivation or
+    delete, so the refusal changes nothing. Reactivar does not delete details and keeps `paymentRefusal` only.
   - **Payment Eliminar on a payment-out paid by bank transfer** (`ReactivatePaymentHandler.handleRemove`):
     a Compras payment keeps its `PSD2_PIS_PAYMENT` attempts, which reference the payment through the
     `psd2_pis_payment_fin_payment` foreign key (no cascade). Deleting the payment with one attached
@@ -12459,12 +12464,16 @@ NEO Headless enforces security at multiple levels:
 
 **Known limitations (ETP-4596):** one report spec — `tax-report` — is wired to neither a classic `AD_Process` nor a populated `AD_TAB_ID` yet, so it still hits `hasReportSpecAccess`'s permissive fallback and remains reachable by any authenticated role regardless of `AD_Window_Access`. Closing this needs a functional decision on its process/window mapping (pending, tracked separately); once linked, it gates with zero further code changes. Unrelated to access control: `bank-reconciliation`'s handler currently returns `500` for correctly-authorized roles due to a pre-existing `ReconciliationHandler` dispatch bug ("No AD_Tab linked to entity") — the RBAC gate added above is confirmed correct for it; the report itself is separately non-functional today even for authorized users.
 
-**`inventory-stock-report` is no longer on this list — resolved by a still-later ETP-5116 pass.** Same underlying gap as above (no `AD_Process`, no `AD_TAB_ID`, so `hasReportSpecAccess`'s discovery-listing fallback still applies), but this one was confirmed over-permissive in **production** — every authenticated role, including ones that should have none, could retrieve this data — so it was closed at the handler level directly rather than waiting on the generic mechanism: a brand-new pseudo-`AD_Window` (`6346B88619F948F9A42224BDB0B239FA`, 0 tabs, permission anchor only) was created, `TemplateRoleWindowAccess` grants it to Compras/Financiero/Almacén (not Ventas), and `InventoryStockReportHandler#handle` now calls `NeoAccessHelper.hasWindowAccess` on that window id explicitly at the top of the method — a real, explicit gate, not a proxy hoping the discovery-listing fallback happens to line up. The MCP tool-discovery/listing path is unaffected (still permissive, a separate and smaller informational-leak issue, tracked separately) — only the actual data-serving `handle()` call is now denied.
+**GO feature access (ETP-4802):** the six GO features that have no classic window/process of their own (Modelos fiscales, Monitor fiscal, Documentos no contabilizados, Informes financieros, Escaneo inteligente, Informes de inventario) are granted through the **GO Access** subtab of the Role window (`ETGO_Go_Access`: role, feature, `IsReadWrite`) and checked by `GoFeatureAccess` ("may this role use feature X with this method": admin, then the role's active GO Access row, then the feature's legacy proxy/anchor grant, otherwise deny). The roles matrices, the report catalog, the attachment gate (`NeoAttachmentAuthorizer`, table to feature through `GoFeature.supportTableIds`), the handler gates and the SPA access endpoints (`SFWindowAccessMap`, which also publishes the six feature ids as `windowAccess` keys, and `SFListMenu`) all use it. The rows are kept in step with the classic grants (`GoAccessLegacyMirror`) and seeded from them, so no role changes access; see `docs/adr/0006-go-feature-access.md`. The `tax-report` limitation above is unchanged: it is not a GO feature yet and keeps the permissive fallback until its grant source is decided.
+
+**`inventory-stock-report` is no longer on this list — resolved by a still-later ETP-5116 pass.** Same underlying gap as above (no `AD_Process`, no `AD_TAB_ID`, so `hasReportSpecAccess`'s discovery-listing fallback still applies), but this one was confirmed over-permissive in **production** — every authenticated role, including ones that should have none, could retrieve this data — so it was closed at the handler level directly rather than waiting on the generic mechanism: a brand-new pseudo-`AD_Window` (`6346B88619F948F9A42224BDB0B239FA`, 0 tabs, permission anchor only) was created, `TemplateRoleWindowAccess` grants it to Compras/Financiero/Almacén (not Ventas), and `InventoryStockReportHandler#handle` now calls `NeoAccessHelper.hasWindowAccess` on that window id explicitly at the top of the method — a real, explicit gate, not a proxy hoping the discovery-listing fallback happens to line up. The MCP tool-discovery/listing path is unaffected (still permissive, a separate and smaller informational-leak issue, tracked separately) — only the actual data-serving `handle()` call is now denied. **ETP-4802:** the gate is now `GoFeatureAccess.hasReadAccess(GoFeature.INVENTORY_STOCK_REPORT)` (the role's GO Access row first, the classic grant on this window otherwise); see ADR-0006.
 
 **Fiscal models (`fiscal303`/`fiscal349`/`fiscal-models-catalog`) had NO access control at all until ETP-5546.** Unlike the two gaps above, these endpoints aren't report specs — `AbstractFiscalHandler` is a plain `NeoHandler`, so none of the `hasReportSpecAccess`/discovery-listing machinery in items 4/6 above ever applied to them, and nothing else filled the gap either: any authenticated role got `200` from `GET /fiscal303/declarations`, `GET /fiscal303/boxes`, `POST /fiscal303/submit`, `GET /fiscal349/boxes` and `POST /fiscal349/validate-vies` regardless of whether its role held the "Modelos Fiscales" grant. "Modelos Fiscales" access is represented in `AD_Window_Access` by the role's grant on the Tax Report window (`RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID = 3E8FEA1EA7404D979306C9EE7FD2E7E8`, the single backend constant since ETP-5540, proxy per ETP-5116 — only the Finanzas template grants it), the same convention as the other window-grant proxies in this section — but prior to ETP-5546 nothing ever checked it for these entities. Fixed with two gates, both calling the same item-3 helper (`NeoAccessHelper.hasWindowAccess(TAX_MODELS_PROXY_WINDOW_ID, httpMethod)`, tiered read/write exactly as in item 3):
 
 - `AbstractFiscalHandler.handle(String entityName, String method, HttpServletRequest, HttpServletResponse)` — the single entry point every `/fiscal303/*` and `/fiscal349/*` sub-route funnels through (`declarations`, `incidents`, `boxes`, `submit`, `modified`, `validate-vies`) — now checks access as the very first thing it does, before any entity routing. A denied request gets `403 Forbidden` ("Access denied") regardless of which sub-route it named.
 - `NeoBuiltInEndpointHandler.handleFiscalModelsCatalogEndpoint` — `GET`/`PUT /sws/neo/fiscal-models-catalog` isn't routed through `AbstractFiscalHandler` at all, so it needed its own, separate call to the same helper at the top of the method.
+
+**ETP-4802:** both gates now call `GoFeatureAccess.hasAccess(GoFeature.FISCAL_MODELS, httpMethod)` (the role's GO Access row first, the classic Tax Report grant otherwise) instead of `NeoAccessHelper.hasWindowAccess(TAX_MODELS_PROXY_WINDOW_ID, ...)`; see ADR-0006.
 
 **`PUT /sws/neo/fiscal-models-catalog` writes a System row (ETP-5831).** The catalog is the `ETGO_FiscalModelsCatalog` `AD_Preference`, and core's `Preferences.setPreferenceValue` stores it at client `0` / org `0` with `Visibleat_Client_ID` = the tenant. The NEO tenant write guard (`NeoTenantWriteGuard`, ETP-5819) refuses that row on flush (`OBSecurityException` → `403`), so between ETP-5819 and ETP-5831 every save failed and the change was lost. `NeoFiscalModelsCatalogService.saveActiveModels` now runs the write **and its flush** inside `NeoTenantWriteGuard.allowingSystemRows` (System rows only, never another tenant). Other NEO writers of `AD_Preference` through the same core helper (favorites, saved filters, grid views) are not covered by this change.
 
@@ -16446,28 +16455,33 @@ discards both dimensions, and `purchase-order` publishes them `editable` (hidden
 **Inactive accounting dimensions (ETP-6413).** The SPA hides `project` / `costcenter` with the display
 logic `@ACCT_DIMENSION_DISPLAY@` (ETP-4529), which only the `evaluate-display` sub-endpoint evaluated:
 `etendo_schema` listed both as editable and REST/MCP stored them even when the dimension was
-deactivated in the accounting schema. For `sales-order` and `sales-invoice` (header and lines, four
-entities) both channels now follow the same answer as the UI.
+deactivated in the accounting schema. For `sales-order` and `sales-invoice` (ETP-6413) and
+`purchase-order` and `purchase-invoice` (ETP-6709), header and lines (eight entities), both channels
+now follow the same answer as the UI.
 
 - **One decision.** `util/AccountingDimensionActivation` holds it; `NeoDisplayLogicHelper` reads its
   flags too (extracted, not copied), so the display logic and the gate cannot drift. A client that is
   **centrally maintained** is judged by `DimensionDisplayUtility.getAccountingDimensionConfiguration`
   at `$Element_<dim>_<docBaseType>_<level>` (level = the table's `AD_Dimension_Mapping`: `H` header,
   `L` lines; doc base type = the record's `transactionDocument` category, else the entity's declared
-  set — `SOO` for orders; `ARI`, `ARC`, `ARF`, `ARI_RM` for invoices — active if shown for any of
+  set — `SOO` for sales orders, `POO` for purchase orders; `ARI`, `ARC`, `ARF`, `ARI_RM` for sales
+  invoices, `API`, `APC` for purchase invoices — active if shown for any of
   them). Any other client: active when the organization's ledger has an active `C_AcctSchema_Element`
   of that type (`$Element_<dim>`). It is the *display* semantics, not the flat per-tenant switch of
   `AccountingDimensionsSupport.flatActiveDimensionsForClient` (financial-account code), which differs
   for centrally maintained clients. An answer that cannot be computed (no doc type, no level mapping,
   read error) counts as active.
 - **Schema.** `NeoHandler#schemaWithheldFields()` (new, default empty, evaluated per request) is
-  declared by the four sales customizations; `etendo_schema` drops the named fields from every view
+  declared by the four sales customizations and the four purchase ones (`PurchaseInvoiceHeaderHandler`,
+  `PurchaseInvoiceLineHandler`, `PurchaseOrderHeaderHandler`, `PurchaseOrderLineHandler`); `etendo_schema` drops the named fields from every view
   (`McpServerResolvedFields#schemaWithheld/withholdFields`, called in `McpToolRouter`), as it does for a
   field the spec excludes. Reads (`etendo_get`/`etendo_list`) are not filtered: a stored value stays
   visible.
 - **Write.** `InactiveDimensionFence` (sales-document customization support, called from
   `SalesOrderHeaderHandler`, `SalesOrderLineHandler`, `SalesInvoiceHeaderHandler`,
-  `SalesInvoiceLineHandler` after the processed-order / completed-invoice checks) refuses a create or
+  `SalesInvoiceLineHandler` after the processed-order / completed-invoice checks, and from the four
+  purchase handlers, before the parent pre-hook of the lines and after the posting gate of the invoice
+  header) refuses a create or
   update that sets an inactive dimension to a non-blank value: **422**
   `accounting_dimension_inactive` ("<fields> cannot be set: the accounting dimension is not active in
   the accounting schema."), `fields`, a `hint`, `messageKeys` `ETGO_AccountingDimensionInactive`, same
@@ -16475,9 +16489,14 @@ entities) both channels now follow the same answer as the UI.
   passes. Active dimensions behave as before (the processed-order lock and the completed-invoice rules
   are untouched).
 - **Channels.** REST single, REST `/batch` (creates) and MCP all reach it through
-  `NeoExtensionDispatcher`, so there is no divergence to declare in §4.12.9. `purchase-invoice`
-  (which shares `AbstractInvoiceHeaderHandler` / `InvoiceLineHandler` with the sales side) and
-  `purchase-order` are deliberately **not** wired: the gap exists there too and is a separate task.
+  `NeoExtensionDispatcher`, so there is no divergence to declare in §4.12.9. Purchase documents are
+  wired since ETP-6709. If `project` / `costcenter` is missing from `etendo_schema`, the dimension is
+  deactivated in *Accounting schema > Dimensions*; the feature exists and is activated there.
+  `etendo_schema` carries no note saying why a field is withheld (follow-up: Expose accounting schema
+  dimension activation in etendo_discover). The processed-order lock of the sales order does not
+  exist on `purchase-order` (follow-up: Lock project and cost center on processed purchase orders).
+  No how-to covers analytic accounting yet (follow-up: Document analytic accounting for agents in
+  etendo_how_to).
 
 Invoicing the order (`createDraftInvoice`, and the purchase side through `CreatePurchaseInvoiceHandler`)
 builds the header with `NeoCommercialDocumentFactory.createInvoiceFromOrderHeader`, which since
@@ -17897,13 +17916,35 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
   still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
   because it only holds remittance lines.
-- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` whenever
-  `reactivationBlocked` is `true` (it stays `true` for either reason); for `remittance`,
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` | `voidedPayments`
+  whenever `reactivationBlocked` is `true` (it stays `true` for any reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
-  are absent. The fiscal reason keeps its fields unchanged.
+  are absent. The fiscal reason keeps its fields unchanged. For `voidedPayments`,
+  `reactivationBlockedPayments` = the document numbers (array of strings, ordered), and the fiscal and
+  remittance fields are absent.
+- **A returned line no longer holds the invoice (ETP-6247 CP-61).** `REMITTANCES_HOLDING_INVOICE_HQL` ignores the
+  lines whose payment is voided (`RPVOID`: a remittance return voids the receipt); lines with no payment (draft
+  remittance, `PE`) stay in, so the CP-43 cases are unchanged (PE holds through the schedule detail; PR/SB hold
+  through the `REM_SENT` payment; CT/CP hold through the collected payment).
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with the advisory
   "This invoice cannot be reactivated: it is in remittance 1000028 (PE). Remove it from the remittance to edit it." (the closing sentence follows the first remittance's status, as above).
 Same guard and same code path on REST and MCP, so no divergence to declare in §4.12.9.
+
+**ETP-6247 CP-61 — third reason, `voidedPayments`: the invoice links to voided or returned receipts/payments.**
+Evaluated after the remittance one. Condition: a `FIN_Payment_Detail` with `isprepayment = false` whose payment is
+`RPVOID` and whose schedule details belong to the invoice (`VOIDED_PAYMENTS_OF_INVOICE_HQL`). It is the Classic
+condition (`APRM_GEN_PAYMENTSCHEDULE_INV`, RE branch: "La factura tiene pagos relacionados") restricted to voided
+payments: a return voids the receipt but keeps the canceled detail linked, so the invoice looks pending again yet
+Classic refuses to reactivate it, and the remittance line still points at it. An invoice with a *live* payment and no
+remittance is NOT covered: it reaches Classic as before. Refused before `ReactivationUnpost`, on sales and purchase
+invoices alike, REST and MCP (same guard). It fails OPEN on a read error (`log.warn`).
+- **422** (`checkReactivation`, same flat shape): `messageKeys=["ETGO_InvoiceReactivateVoidedPayments"]` (also an
+  `AD_MESSAGE`, with the `neo_hints_{es,en}` text for a client that renders by key); `messageParams.payments` = array of
+  document numbers (distinct, ordered); English `message` "The invoice has voided or returned payments (1000150) and
+  cannot be reactivated." (several joined by ", ").
+- **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="voidedPayments"`, `reactivationBlockedPayments=[...]`.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
+  reactivated: it has voided or returned payments (1000150)."
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the
