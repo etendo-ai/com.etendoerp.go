@@ -79,9 +79,22 @@ public final class CustomFieldTargets {
   /** Allowed spec name to the rule that locks its records' custom fields (ETP-6588, review W1). */
   private static final Map<String, CustomFieldLock> LOCK_BY_SPEC;
 
+  /**
+   * ETP-6693: a {@link CustomFieldLock#PROCESSED} window to the button column whose process completes its records,
+   * the one {@link CustomFieldsCompletionGuard} checks the mandatory fields before. A {@code DOCUMENT} window
+   * completes through its DocAction ({@code CO}); a {@code NONE} window is never completed.
+   */
+  private static final Map<String, String> COMPLETION_BUTTON_BY_SPEC;
+
+  /** The standard "Process now" button column of an inventory document. */
+  private static final String PROCESSING_BUTTON = "Processing";
+  /** The Process Payment button column of a payment (Advanced Payables and Receivables). */
+  private static final String PROCESS_PAYMENT_BUTTON = "EM_APRM_Process_Payment";
+
   static {
     Map<String, String> m = new LinkedHashMap<>();
     Map<String, CustomFieldLock> locks = new LinkedHashMap<>();
+    Map<String, String> buttons = new LinkedHashMap<>();
     // Lock rules: DOCUMENT = DocStatus + Processed, PROCESSED = Processed only (no DocStatus column; payments keep
     // their lifecycle in Status, which is Processed=N only at RPAP), NONE = masters, assets and projects, whose
     // Processed flag is no lifecycle the user sees as "closed" (decision 2026-12-10).
@@ -106,12 +119,12 @@ public final class CustomFieldTargets {
     allow(m, locks, "purchase-invoice", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
     allow(m, locks, "return-to-vendor", HEADER_ENTITY, CustomFieldLock.DOCUMENT);
     // Inventory documents
-    allow(m, locks, "goods-movements", "movement", CustomFieldLock.PROCESSED);
-    allow(m, locks, "internal-consumption", "internalConsumption", CustomFieldLock.PROCESSED);
-    allow(m, locks, "physical-inventory", "inventory", CustomFieldLock.PROCESSED);
+    allowProcessed(m, locks, buttons, "goods-movements", "movement", PROCESSING_BUTTON);
+    allowProcessed(m, locks, buttons, "internal-consumption", "internalConsumption", PROCESSING_BUTTON);
+    allowProcessed(m, locks, buttons, "physical-inventory", "inventory", PROCESSING_BUTTON);
     // Treasury documents and masters
-    allow(m, locks, "payment-in", "finPayment", CustomFieldLock.PROCESSED);
-    allow(m, locks, "payment-out", HEADER_ENTITY, CustomFieldLock.PROCESSED);
+    allowProcessed(m, locks, buttons, "payment-in", "finPayment", PROCESS_PAYMENT_BUTTON);
+    allowProcessed(m, locks, buttons, "payment-out", HEADER_ENTITY, PROCESS_PAYMENT_BUTTON);
     allow(m, locks, "financial-account", "account", CustomFieldLock.NONE);
     allow(m, locks, "payment-term", HEADER_ENTITY, CustomFieldLock.NONE);
     // Finance masters / projects
@@ -121,6 +134,24 @@ public final class CustomFieldTargets {
     allow(m, locks, "cost-center", "costCenter", CustomFieldLock.NONE);
     HEADER_ENTITY_BY_SPEC = java.util.Collections.unmodifiableMap(m);
     LOCK_BY_SPEC = java.util.Collections.unmodifiableMap(locks);
+    COMPLETION_BUTTON_BY_SPEC = java.util.Collections.unmodifiableMap(buttons);
+  }
+
+  /** Declares a {@link CustomFieldLock#PROCESSED} window with the button column that completes its records. */
+  private static void allowProcessed(Map<String, String> m, Map<String, CustomFieldLock> locks,
+      Map<String, String> buttons, String spec, String entity, String completionButton) {
+    allow(m, locks, spec, entity, CustomFieldLock.PROCESSED);
+    buttons.put(spec, completionButton);
+  }
+
+  /**
+   * The button column whose process completes the records of a {@link CustomFieldLock#PROCESSED} window (ETP-6693).
+   *
+   * @param specName an allowed spec name, or {@code null}
+   * @return the button's database column name, or {@code null} for a window that is not {@code PROCESSED}
+   */
+  public static String completionButton(String specName) {
+    return specName == null ? null : COMPLETION_BUTTON_BY_SPEC.get(specName);
   }
 
   /** Declares one window: its header entity and its lock rule, together so neither map can miss a spec. */
