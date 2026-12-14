@@ -46,7 +46,8 @@ final class SupportRoadmapMatcher {
    */
   static final List<List<String>> SYNONYM_GROUPS = List.of(
       List.of("moneda", "currency", "divisa", "multimoneda", "multicurrency", "multi moneda", "multi currency",
-          "tipo de cambio", "tasa de cambio", "exchange rate", "ars", "eur", "usd", "gbp", "mxn", "dolar", "euro"),
+          "tipo de cambio", "tasa de cambio", "exchange rate", "ars", "eur", "usd", "gbp", "mxn", "dolar", "euro",
+          "peso", "peso argentino", "libra esterlina"),
       List.of("cuenta financiera", "cuenta bancaria", "cuenta de banco", "cuenta banco", "financial account",
           "bank account", "cuenta corriente"),
       List.of("conciliacion", "reconciliation", "extracto bancario", "bank statement", "conciliar"),
@@ -184,8 +185,11 @@ final class SupportRoadmapMatcher {
     }
   }
 
-  /** At most this many terms go to the GitHub issue search. */
-  static final int MAX_SEARCH_TERMS = 8;
+  /**
+   * At most this many terms go to the GitHub issue search. The terms are joined with OR and GitHub refuses (422)
+   * a search with more than 5 operators, so 6 terms is the most a query can carry.
+   */
+  static final int MAX_SEARCH_TERMS = 6;
 
   static Topic parse(String text) {
     Topic topic = new Topic();

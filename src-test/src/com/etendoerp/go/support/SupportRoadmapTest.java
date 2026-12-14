@@ -188,6 +188,23 @@ class SupportRoadmapTest {
     }
 
     @Test
+    @DisplayName("12-14 e2e: 'pesos argentinos' is the currency concept, so the team's own item still matches")
+    void currencyNamesAreTheCurrencyConcept() {
+      String topic = "cuentas financieras en pesos argentinos o cualquier moneda";
+      assertTrue(matches(topic, "Conversión de divisas: facturar en cualquier moneda con divisas y tasas manuales"));
+      assertTrue(matches(topic, "Financial Account Currency Picker Beyond EUR USD GBP"));
+      assertFalse(matches(topic, "Informes de ventas por cliente"));
+    }
+
+    @Test
+    @DisplayName("12-14 e2e: the issue search never has more than 5 OR/AND/NOT operators (GitHub answers 422 above that)")
+    void searchQueryStaysWithinGithubOperatorLimit() {
+      SupportRoadmapMatcher.Topic topic = SupportRoadmapMatcher.parse(
+          "cuentas financieras en pesos argentinos o cualquier moneda divisa currency dolar euro");
+      assertTrue(topic.searchTerms.size() - 1 <= 5, "operators: " + (topic.searchTerms.size() - 1));
+    }
+
+    @Test
     @DisplayName("The issue search terms are plain [a-z0-9] words, a few: no qualifier can get in")
     void searchTermsAreSafe() {
       SupportRoadmapMatcher.Topic topic = SupportRoadmapMatcher.parse(
