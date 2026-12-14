@@ -17,6 +17,7 @@
 
 package com.etendoerp.go.schemaforge;
 
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -98,6 +99,22 @@ public final class NeoReadPredicates {
         .channel(channel)
         .context(context)
         .build());
+  }
+
+  /**
+   * The page an entity customization took over for a REST list {@code GET} ({@link NeoHandler#listPage}).
+   *
+   * @param context the REST list read context
+   * @return the page, or {@code null} when there is no customization or it declines
+   */
+  static NeoListPage resolveListPage(NeoContext context) {
+    if (context == null || context.getRecordId() != null) {
+      return null;
+    }
+    NeoHandler customization = customization(context, NeoExtensionChannel.REST_SINGLE);
+    NeoListPage customized = customization == null ? null : customization.listPage(context);
+    return customized != null ? customized : NeoListContributors.listPage(context,
+        resolve(context, NeoExtensionChannel.REST_SINGLE));
   }
 
   /**

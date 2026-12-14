@@ -273,7 +273,7 @@ final class McpDocumentEmailTool {
     } else if (pdf.getStatus() == NeoDocumentPdf.Status.STALE) {
       problem.put(McpConstants.KEY_HINT, McpDocumentPdfTool.STALE_RETRY_HINT
           + "Otherwise the server could not regenerate it: tell the user the PDF could not be "
-          + "generated and report it with etendo_feedback.");
+          + "generated.");
     }
     return problem;
   }
@@ -284,8 +284,7 @@ final class McpDocumentEmailTool {
       return DRAFT_SEND_HINT;
     }
     String advice = McpDocumentPdfTool.JUST_COMPLETED_HINT + "Otherwise the server could not "
-        + "generate it: tell the user the PDF could not be generated and report it with "
-        + "etendo_feedback.";
+        + "generate it: tell the user the PDF could not be generated.";
     return pdf.getDocumentStatus() == null
         ? McpDocumentPdfTool.UNKNOWN_STATUS_DRAFT_REMARK + advice : advice;
   }

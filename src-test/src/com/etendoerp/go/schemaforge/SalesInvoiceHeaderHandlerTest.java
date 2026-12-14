@@ -43,6 +43,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import javax.servlet.http.HttpServletRequest;
 
@@ -90,9 +91,13 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *       and the {@code followUp} annotation written by {@code afterHandle()} (ETP-5576).</li>
  *   <li>{@code afterHandle()} on a CRUD write — the TicketBAI / VERI*FACTU rectificative defaults
  *       are applied to the written invoice and echoed in the write response (ETP-5747).</li>
+ *   <li>{@code handle()} on a CRUD write — {@link VerifactuInvTypeGuard} refuses a VERI*FACTU
+ *       invoice type GO does not offer (ETP-6419).</li>
  * </ul>
  *
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.AbstractInvoiceHeaderHandler
+ * @covers com.etendoerp.go.schemaforge.VerifactuInvTypeGuard
  */
 public class SalesInvoiceHeaderHandlerTest {
 
@@ -1247,6 +1252,59 @@ public class SalesInvoiceHeaderHandlerTest {
   }
 
   /**
+   * ETP-6693: a record-process guard that refuses the completion (an empty mandatory custom field) answers
+   * its 422 before the total discount is recalculated and before the document action runs: a pre-hook refusal
+   * does not roll those writes back.
+   */
+  @Test
+  public void handle_completionRefusedByARecordProcessGuard_returnsBeforeTheDiscountAndTheProcess()
+      throws Exception {
+    JSONObject body = new JSONObject().put("documentAction", "CO");
+    NeoContext ctx = NeoContext.builder()
+        .httpMethod("PATCH")
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId("ar-inv-guarded")
+        .requestBody(body)
+        .build();
+    ProcessInvoiceUtil processInvoiceUtil = mock(ProcessInvoiceUtil.class);
+    TotalDiscountService totalDiscountService = mock(TotalDiscountService.class);
+    SalesInvoiceHeaderHandler handler = handlerWithTotalDiscountMock(totalDiscountService);
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
+         MockedStatic<NeoDefaultsService> defaultsMock = Mockito.mockStatic(NeoDefaultsService.class);
+         MockedStatic<WeldUtils> weldMock = Mockito.mockStatic(WeldUtils.class);
+         MockedStatic<NeoRecordProcessGuards> guards = Mockito.mockStatic(NeoRecordProcessGuards.class)) {
+      obContextMock.when(() -> OBContext.setAdminMode(anyBoolean())).thenAnswer(i -> null);
+      obContextMock.when(OBContext::restorePreviousMode).thenAnswer(i -> null);
+
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      Connection conn = mock(Connection.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      ResultSet rs = mock(ResultSet.class);
+      when(dal.getConnection()).thenReturn(conn);
+      when(conn.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(false); // no unpriced line: only the guard can refuse
+      weldMock.when(() -> WeldUtils.getInstanceFromStaticBeanManager(ProcessInvoiceUtil.class))
+          .thenReturn(processInvoiceUtil);
+      guards.when(() -> NeoRecordProcessGuards.beforeDocAction(any(), eq("ar-inv-guarded"), eq("CO")))
+          .thenReturn(NeoResponse.error(422, "custom field is mandatory"));
+
+      NeoResponse result = handler.handle(ctx);
+
+      assertNotNull(result);
+      assertEquals(422, result.getHttpStatus());
+      guards.verify(() -> NeoRecordProcessGuards.beforeDocAction(any(), eq("ar-inv-guarded"), eq("CO")));
+      Mockito.verify(totalDiscountService, Mockito.never()).recalculate(anyString(), anyBoolean());
+      Mockito.verify(processInvoiceUtil, Mockito.never()).process(any(), any(), any(), any(),
+          any(), any(), any());
+    }
+  }
+
+  /**
    * Non-completion requests must not trigger discount recalculation at all — only the CO path
    * does (guarded by {@code applyTotalDiscountBeforeComplete}'s own completion check).
    */
@@ -1271,6 +1329,187 @@ public class SalesInvoiceHeaderHandlerTest {
 
       Mockito.verifyNoInteractions(totalDiscountService);
     }
+  }
+
+  // ── VERI*FACTU invoice type: a write may only set a code GO offers ────────────
+
+  private static final String VF_INV_TYPE = "etvfacInvType";
+
+  /** A CRUD write of {@code etvfacInvType = value} on {@code recordId} (null = create). */
+  private static NeoContext invTypeWriteCtx(String method, String recordId, Object value)
+      throws JSONException {
+    return invTypeWriteBodyCtx(method, recordId, new JSONObject().put(VF_INV_TYPE, value));
+  }
+
+  /** A CRUD write of {@code body} on {@code recordId} (null = create). */
+  private static NeoContext invTypeWriteBodyCtx(String method, String recordId,
+      JSONObject body) {
+    return NeoContext.builder()
+        .specName("sales-invoice").entityName("header")
+        .httpMethod(method)
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId(recordId)
+        .requestBody(body)
+        .build();
+  }
+
+  /**
+   * Runs {@code handle()} against a stored draft whose {@code etvfacInvType} is
+   * {@code storedInvType}, and checks nothing was saved through the DAL.
+   */
+  private static NeoResponse handleInvTypeWrite(NeoContext ctx, String storedInvType)
+      throws Exception {
+    return handleInvTypeWriteStubbed(ctx, dal -> {
+      Invoice stored = mock(Invoice.class);
+      when(stored.getEtvfacInvType()).thenReturn(storedInvType);
+      when(stored.isProcessed()).thenReturn(false);
+      if (ctx.getRecordId() != null) {
+        when(dal.get(Invoice.class, ctx.getRecordId())).thenReturn(stored);
+      }
+    });
+  }
+
+  /**
+   * Runs {@code handle()} with the stored invoice read stubbed by {@code stubStored}, and checks
+   * nothing was saved through the DAL.
+   */
+  private static NeoResponse handleInvTypeWriteStubbed(NeoContext ctx,
+      Consumer<OBDal> stubStored) throws Exception {
+    SalesInvoiceHeaderHandler handler = handlerWithTotalDiscountMock(
+        mock(TotalDiscountService.class));
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+         MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(dal);
+      dalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      stubStored.accept(dal);
+      NeoResponse result = handler.handle(ctx);
+      Mockito.verify(dal, Mockito.never()).save(any());
+      return result;
+    }
+  }
+
+  private static void assertInvTypeRefused(NeoResponse result) throws JSONException {
+    assertNotNull("a VERI*FACTU type GO does not offer must be refused", result);
+    assertEquals(422, result.getHttpStatus());
+    JSONObject body = result.getBody();
+    assertFalse(body.getBoolean("success"));
+    assertEquals(VerifactuInvTypeGuard.MSG_INV_TYPE_NOT_OFFERED,
+        body.getJSONArray("messageKeys").getString(0));
+    String message = body.getString("message");
+    assertTrue(message, message.contains(VF_INV_TYPE));
+    for (String code : List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5")) {
+      assertTrue(message, message.contains(code));
+    }
+  }
+
+  /** ETP-6419: an update that changes etvfacInvType to F3 (never offered by the UI) is refused. */
+  @Test
+  public void handle_updateSettingVerifactuInvTypeF3_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-f3", "F3"), "F1"));
+  }
+
+  /** ETP-6419: same rule on PUT (REST full update), with a code outside any VERI*FACTU list. */
+  @Test
+  public void handle_putSettingUnknownVerifactuInvType_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("PUT", "inv-xx", "XX"), "F1"));
+  }
+
+  /** ETP-6419: a create that sets etvfacInvType to F3 is refused. */
+  @Test
+  public void handle_createWithVerifactuInvTypeF3_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("POST", null, "F3"), null));
+  }
+
+  /**
+   * ETP-6419: a draft that already holds F3 (created in Classic) stays editable — echoing the
+   * unchanged value is not a change, so it is not refused.
+   */
+  @Test
+  public void handle_updateEchoingStoredVerifactuInvTypeF3_isNotRefused() throws Exception {
+    NeoResponse result = handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-f3-echo", "F3"), "F3");
+    assertTrue("an unchanged F3 must not be refused",
+        result == null || result.getHttpStatus() != 422);
+  }
+
+  /** ETP-6419: every code GO offers (F1, F2, R1-R5) is accepted, on update and on create. */
+  @Test
+  public void handle_writeWithOfferedVerifactuInvType_isNotRefused() throws Exception {
+    for (String code : List.of("F1", "F2", "R1", "R2", "R3", "R4", "R5")) {
+      NeoResponse update = handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-ok", code), "F3");
+      assertTrue(code + " on update", update == null || update.getHttpStatus() != 422);
+      NeoResponse create = handleInvTypeWrite(invTypeWriteCtx("POST", null, code), null);
+      assertTrue(code + " on create", create == null || create.getHttpStatus() != 422);
+    }
+  }
+
+  private static void assertInvTypeNotRefused(String why, NeoResponse result) {
+    assertTrue(why, result == null || result.getHttpStatus() != 422);
+  }
+
+  /**
+   * ETP-6419: when the stored invoice is not found, an F3 on PATCH counts as a change and is
+   * refused — the guard fails closed.
+   */
+  @Test
+  public void handle_updateSettingF3WhenStoredInvoiceMissing_isRefused() throws Exception {
+    NeoContext ctx = invTypeWriteCtx("PATCH", "inv-gone", "F3");
+    assertInvTypeRefused(handleInvTypeWriteStubbed(ctx,
+        dal -> when(dal.get(Invoice.class, "inv-gone")).thenReturn(null)));
+  }
+
+  /** ETP-6419: when reading the stored invoice throws, an F3 on PATCH is still refused. */
+  @Test
+  public void handle_updateSettingF3WhenStoredInvoiceReadFails_isRefused() throws Exception {
+    NeoContext ctx = invTypeWriteCtx("PATCH", "inv-broken", "F3");
+    assertInvTypeRefused(handleInvTypeWriteStubbed(ctx,
+        dal -> when(dal.get(Invoice.class, "inv-broken"))
+            .thenThrow(new RuntimeException("read failed"))));
+  }
+
+  /** ETP-6419: a reference object {@code {id:"F3"}} names F3 just like the plain string. */
+  @Test
+  public void handle_createWithVerifactuInvTypeF3AsReferenceObject_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, new JSONObject().put("id", "F3")), null));
+  }
+
+  /** ETP-6419: surrounding whitespace does not hide F3 on a create. */
+  @Test
+  public void handle_createWithPaddedVerifactuInvTypeF3_isRefused() throws Exception {
+    NeoResponse result = handleInvTypeWrite(invTypeWriteCtx("POST", null, " F3 "), null);
+    assertInvTypeRefused(result);
+    assertEquals("F3", result.getBody().getJSONObject("messageParams").getString("value"));
+  }
+
+  /** ETP-6419: echoing a stored F3 padded or as a reference object is not a change. */
+  @Test
+  public void handle_updateEchoingStoredF3PaddedOrAsReference_isNotRefused() throws Exception {
+    assertInvTypeNotRefused("padded echo",
+        handleInvTypeWrite(invTypeWriteCtx("PATCH", "inv-f3", " F3 "), "F3"));
+    assertInvTypeNotRefused("reference-object echo", handleInvTypeWrite(
+        invTypeWriteCtx("PATCH", "inv-f3", new JSONObject().put("id", "F3")), "F3"));
+  }
+
+  /** ETP-6419: clearing the field (null, JSON null, blank) or omitting it is not refused. */
+  @Test
+  public void handle_writeWithBlankOrMissingVerifactuInvType_isNotRefused() throws Exception {
+    assertInvTypeNotRefused("JSON null", handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, JSONObject.NULL), null));
+    assertInvTypeNotRefused("null", handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, null), null));
+    assertInvTypeNotRefused("blank", handleInvTypeWrite(
+        invTypeWriteCtx("POST", null, ""), null));
+    assertInvTypeNotRefused("missing", handleInvTypeWrite(
+        invTypeWriteBodyCtx("POST", null, new JSONObject().put("description", "x")), null));
+    assertInvTypeNotRefused("JSON null on update", handleInvTypeWrite(
+        invTypeWriteCtx("PATCH", "inv-clear", JSONObject.NULL), "F1"));
+  }
+
+  /** ETP-6419: the match is case-sensitive, so a lowercase {@code f3} is not an offered code. */
+  @Test
+  public void handle_createWithLowercaseVerifactuInvTypeF3_isRefused() throws Exception {
+    assertInvTypeRefused(handleInvTypeWrite(invTypeWriteCtx("POST", null, "f3"), null));
   }
 
   /**

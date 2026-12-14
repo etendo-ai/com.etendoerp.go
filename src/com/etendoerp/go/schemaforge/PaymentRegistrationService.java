@@ -94,6 +94,7 @@ public final class PaymentRegistrationService {
   // Package-visible: shared with PaymentCreditSourcesService.
   static final String KEY_RECEIPT = "receipt";
   private static final String KEY_LABEL = "label";
+  private static final String KEY_IS_REMITTANCE = "isRemittance";
   private static final String FIELD_PIS = "pis";
   private static final String KEY_VIA_PIS = "viaPis";
   // Package-visible: shared with PaymentCreditSourcesService.
@@ -177,6 +178,9 @@ public final class PaymentRegistrationService {
       FIN_Payment payment = registerPaymentCore(invoice, schedule, amount, paymentDate, account,
           isReceipt);
       return builtPaymentResponse(payment);
+    } catch (NeoRefusalException e) {
+      // ETP-6247 (CP-54): the remittance-method refusal keeps its own 422 and message key.
+      return e.getResponse();
     } catch (OBException e) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e);
     }
@@ -208,6 +212,14 @@ public final class PaymentRegistrationService {
     if (paymentMethod == null) {
       throw new OBException("No payment method configured for this financial account. "
           + "Please configure a payment method in the financial account settings.");
+    }
+    // ETP-6247 (CP-54): the quick-pay path takes the invoice's own method, which is a remittance
+    // method on a remittance invoice. Same refusal as the advanced path, before anything is written.
+    NeoResponse remittanceMethodError = RemittanceMethodPaymentGuard.check(paymentMethod, isReceipt);
+    if (remittanceMethodError != null) {
+      throw new NeoRefusalException(remittanceMethodError,
+          isReceipt ? RemittanceMethodPaymentGuard.MSG_RECEIPT_REMITTANCE_METHOD
+              : RemittanceMethodPaymentGuard.MSG_PAYMENT_REMITTANCE_METHOD);
     }
 
     DocumentType docType = resolveArApDocType(org, isReceipt);
@@ -515,6 +527,9 @@ public final class PaymentRegistrationService {
         crit.setFilterOnReadableOrganization(false);
         crit.add(Restrictions.eq(FIN_PaymentMethod.PROPERTY_ACTIVE, Boolean.TRUE));
         crit.add(Restrictions.eq(paymentMethodAllowProperty(isReceipt), Boolean.TRUE));
+        // ETP-6247 (CP-54): the remittance return method is never offered; it is applied by the
+        // return process, not picked by a user.
+        crit.add(Restrictions.eq(FIN_PaymentMethod.PROPERTY_ETARISRETURN, Boolean.FALSE));
         crit.add(Restrictions.in(FIN_PaymentMethod.PROPERTY_ORGANIZATION + ".id", naturalTree));
         crit.addOrderBy(FIN_PaymentMethod.PROPERTY_NAME, true);
 
@@ -528,6 +543,9 @@ public final class PaymentRegistrationService {
           // inactive cannot be paid), so a method merely NAMED like a transfer must no longer
           // trip it. Same predicate the runtime uses for the Automatic Withdrawn invariant.
           item.put("isBankTransfer", FinancialAccountSupport.isBankTransferMethod(pm));
+          // ETP-6247 (CP-54): a remittance method (SEPA collection / payment type). The dialog
+          // never preselects it and the backend refuses to confirm one (RemittanceMethodPaymentGuard).
+          item.put(KEY_IS_REMITTANCE, RemittanceSepaProvisioning.isRemittanceMethod(pm));
           arr.put(item);
         }
         return itemsResponse(arr);
@@ -665,8 +683,9 @@ public final class PaymentRegistrationService {
     Organization org = invoice.getOrganization();
     FIN_PaymentMethod paymentMethod = resolveRequestedMethod(
         account, invoice, isReceipt, body.optString("fin_paymentmethod_id", null));
-    if (paymentMethod == null) {
-      throw new OBException("No payment method configured for this financial account.");
+    NeoResponse remittanceMethodError = RemittanceMethodPaymentGuard.checkResolved(paymentMethod, isReceipt);
+    if (remittanceMethodError != null) {
+      return remittanceMethodError;
     }
     DocumentType docType = resolveArApDocType(org, isReceipt);
     checkPeriodOpen(invoice, docType, paymentDate);
@@ -1091,7 +1110,13 @@ public final class PaymentRegistrationService {
     FIN_PaymentMethod invoiceMethod = resolveInvoiceMethod(invoice);
 
     String allowProp = allowProperty(isReceipt);
-    if (invoiceMethod != null && isMethodAllowed(account, invoiceMethod, allowProp)) {
+    boolean invoiceMethodAllowed =
+        invoiceMethod != null && isMethodAllowed(account, invoiceMethod, allowProp);
+    // ETP-6247 (CP-54): this is an IMPLICIT choice (the user named no method), so a method a
+    // remittance owns is passed over for any other allowed one. Only when nothing else exists is
+    // it returned, so the caller's RemittanceMethodPaymentGuard answers its 422 instead of a
+    // misleading "no method configured".
+    if (invoiceMethodAllowed && !RemittanceMethodPaymentGuard.isRemittanceOwned(invoiceMethod)) {
       return invoiceMethod;
     }
 
@@ -1106,9 +1131,20 @@ public final class PaymentRegistrationService {
     // (DB/insertion order); we don't want that same non-determinism here.
     fallback.addOrderBy(FinAccPaymentMethod.PROPERTY_DEFAULT, false);
     fallback.addOrderBy(FinAccPaymentMethod.PROPERTY_PAYMENTMETHOD + "." + FIN_PaymentMethod.PROPERTY_NAME, true);
-    fallback.setMaxResults(1);
-    List<FinAccPaymentMethod> methods = fallback.list();
-    return methods.isEmpty() ? null : methods.get(0).getPaymentMethod();
+    FIN_PaymentMethod remittanceOwned = null;
+    for (FinAccPaymentMethod link : fallback.list()) {
+      FIN_PaymentMethod candidate = link.getPaymentMethod();
+      if (candidate == null) {
+        continue;
+      }
+      if (!RemittanceMethodPaymentGuard.isRemittanceOwned(candidate)) {
+        return candidate;
+      }
+      if (remittanceOwned == null) {
+        remittanceOwned = candidate;
+      }
+    }
+    return invoiceMethodAllowed ? invoiceMethod : remittanceOwned;
   }
 
   /** The invoice's own payment method, falling back to its business partner's. */

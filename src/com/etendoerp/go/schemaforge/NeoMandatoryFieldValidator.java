@@ -105,7 +105,8 @@ public final class NeoMandatoryFieldValidator {
 
   private static Property resolveMandatoryProperty(Column column, Entity dalEntity) {
     if (!column.isActive() || !column.isMandatory()
-        || Boolean.TRUE.equals(column.isKeyColumn()) || isSafePrimitive(column)) {
+        || Boolean.TRUE.equals(column.isKeyColumn()) || isSafePrimitive(column)
+        || isAuditColumn(column)) {
       return null;
     }
     Property property = dalEntity.getPropertyByColumnName(column.getDBColumnName());
@@ -113,6 +114,15 @@ public final class NeoMandatoryFieldValidator {
       return null;
     }
     return property;
+  }
+
+  /** Audit identity and timestamps are supplied by the authenticated DAL context, never by clients. */
+  private static boolean isAuditColumn(Column column) {
+    String columnName = column.getDBColumnName();
+    return "CREATED".equalsIgnoreCase(columnName)
+        || "UPDATED".equalsIgnoreCase(columnName)
+        || "CREATEDBY".equalsIgnoreCase(columnName)
+        || "UPDATEDBY".equalsIgnoreCase(columnName);
   }
 
   private static boolean isSafePrimitive(Column column) {

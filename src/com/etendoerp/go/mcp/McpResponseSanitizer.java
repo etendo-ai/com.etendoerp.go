@@ -215,6 +215,7 @@ final class McpResponseSanitizer {
       return;
     }
     object.remove(RESERVED_REF_KEY);
+    removeInternalArtefacts(object);
     // Snapshot the key set: jettison's iterator is backed by the underlying map, and descending
     // into a value must not be done while that iterator is live.
     List<String> keys = new ArrayList<>();
@@ -233,6 +234,29 @@ final class McpResponseSanitizer {
       } else {
         stripValue(value);
       }
+    }
+  }
+
+  /** Serialisation timestamp the DAL converter stamps on every row (milliseconds). */
+  static final String RECORD_TIME_KEY = "recordTime";
+  /** Key of the computed-columns proxy; on a serialised row it is only the record id again. */
+  static final String COMPUTED_COLUMNS_KEY = "_computedColumns";
+
+  /**
+   * Drops two converter artefacts that carry nothing for the user (ETP-6583): {@code recordTime},
+   * the moment the row was serialised, and {@code _computedColumns} when it is a plain value (the
+   * proxy rendered as the record id the row already has). The OpenAI plugin review asks for
+   * internal timestamps and identifiers to be removed from tool results. Concurrency uses
+   * {@code updated}, not {@code recordTime}, and a {@code _computedColumns} object or array
+   * (real computed values) is kept. MCP surface only: REST keeps both (NeoFieldFilter).
+   */
+  private static void removeInternalArtefacts(JSONObject object) throws JSONException {
+    if (object.opt(RECORD_TIME_KEY) instanceof Number) {
+      object.remove(RECORD_TIME_KEY);
+    }
+    Object computed = object.opt(COMPUTED_COLUMNS_KEY);
+    if (computed != null && !(computed instanceof JSONObject) && !(computed instanceof JSONArray)) {
+      object.remove(COMPUTED_COLUMNS_KEY);
     }
   }
 

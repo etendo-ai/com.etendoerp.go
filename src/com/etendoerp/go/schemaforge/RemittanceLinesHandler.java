@@ -22,6 +22,7 @@ import java.math.BigDecimal;
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
@@ -75,6 +76,22 @@ public class RemittanceLinesHandler implements NeoHandler {
       return checkDelete(context.getRecordId());
     }
     return null;
+  }
+
+  /**
+   * ETP-6247: on a read, «Pendiente» ({@code dueOutstanding}) of a line whose remittance is no
+   * longer pending becomes the free part of its due, see {@link RemittanceLineOutstanding} (a
+   * documented exception to «no synthetic column from afterHandle»). A pending remittance, a write
+   * and a refusal are left as they are; the computation is fail-safe.
+   */
+  @Override
+  public NeoResponse afterHandle(NeoContext context) {
+    JSONArray rows = NeoHandlerUtils.extractGetDataArray(context);
+    if (rows == null || !isFlagEnabled()) {
+      return null;
+    }
+    RemittanceLineOutstanding.apply(rows);
+    return NeoResponse.ok(context.getPreviousResult().getBody());
   }
 
   /**

@@ -29,14 +29,18 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
+import org.apache.logging.log4j.ThreadContext;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.dal.core.OBContext;
 
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
@@ -341,6 +345,35 @@ public class McpToolRouterTest {
 
     assertEquals("Product A - Variant B",
         new JSONObject(rendered).getJSONObject("row").getString("name$_identifier"));
+  }
+
+  /**
+   * ETP-6583: the converter's serialisation timestamp and the id echo of the computed-columns
+   * proxy never reach the agent, at any depth; real computed values (an object) and the
+   * concurrency token {@code updated} stay.
+   */
+  @Test
+  public void testRenderDropsInternalConverterArtefacts() throws Exception {
+    JSONObject nested = new JSONObject().put("id", "L1").put("recordTime", 1796834689419L)
+        .put("_computedColumns", "L1");
+    JSONObject row = new JSONObject().put("id", "R1").put("updated", "2026-12-08T22:00:12+00:00")
+        .put("recordTime", 1796834689419L).put("_computedColumns", "R1")
+        .put("lines", new JSONArray().put(nested));
+    JSONObject withValues = new JSONObject().put("_computedColumns",
+        new JSONObject().put("deliveryStatus", 100));
+    JSONObject body = new JSONObject().put("data", row).put("other", withValues);
+
+    JSONObject parsed = new JSONObject(McpResponseSanitizer.render(body));
+
+    JSONObject cleaned = parsed.getJSONObject("data");
+    assertFalse(cleaned.has("recordTime"));
+    assertFalse(cleaned.has("_computedColumns"));
+    assertEquals("2026-12-08T22:00:12+00:00", cleaned.getString("updated"));
+    JSONObject line = cleaned.getJSONArray("lines").getJSONObject(0);
+    assertFalse(line.has("recordTime"));
+    assertFalse(line.has("_computedColumns"));
+    assertEquals(100, parsed.getJSONObject("other").getJSONObject("_computedColumns")
+        .getInt("deliveryStatus"));
   }
 
   /**
@@ -1086,6 +1119,72 @@ public class McpToolRouterTest {
         assertFalse("etendo_list should not be blocked by access control for a read-only window, "
             + "got: " + errorText, errorText.contains("Access denied"));
       }
+    }
+  }
+
+  /**
+   * The route of a dispatched call (neo_spec / neo_entity) is in the log context while the tool
+   * runs, and gone afterwards.
+   */
+  @Test
+  public void testRouteScopeIsInTheLogContextDuringTheCallAndGoneAfterwards() throws Exception {
+    McpToolRouter router = new McpToolRouter();
+    SFSpec spec = mock(SFSpec.class);
+    AtomicReference<String> specSeen = new AtomicReference<>();
+    AtomicReference<String> entitySeen = new AtomicReference<>();
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
+      ctxMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      when(spec.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_SALES_ORDER))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
+              ArgumentMatchers.<String>any()))
+          .thenAnswer(inv -> {
+            specSeen.set(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+            entitySeen.set(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+            return null;
+          });
+
+      JSONObject args = new JSONObject().put("spec", SPEC_SALES_ORDER).put("entity", "header");
+      router.route(TOOL_NEO_LIST, args, Set.of("neo:*"));
+
+      assertEquals(SPEC_SALES_ORDER, specSeen.get());
+      assertEquals("header", entitySeen.get());
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
+    }
+  }
+
+  /** ETP-6278: a tool that throws does not leave its route on the thread. */
+  @Test
+  public void testRouteScopeIsGoneWhenTheToolThrows() throws Exception {
+    McpToolRouter router = new McpToolRouter();
+    SFSpec spec = mock(SFSpec.class);
+
+    try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<McpToolRouterSupport> supportMock = mockStatic(McpToolRouterSupport.class)) {
+      ctxMock.when(OBContext::setAdminMode).thenAnswer(inv -> null);
+      ctxMock.when(OBContext::restorePreviousMode).thenAnswer(inv -> null);
+      when(spec.getSpecType()).thenReturn("W");
+      supportMock.when(() -> McpToolRouterSupport.findActiveSpecByName(SPEC_SALES_ORDER))
+          .thenReturn(spec);
+      supportMock.when(() -> McpToolRouterSupport.hasSpecAccess(spec, "W", "GET"))
+          .thenReturn(true);
+      supportMock.when(() -> McpToolRouterSupport.validateArgs(ArgumentMatchers.<JSONObject>any(),
+              ArgumentMatchers.<String>any()))
+          .thenThrow(new IllegalStateException("boom"));
+
+      JSONObject args = new JSONObject().put("spec", SPEC_SALES_ORDER).put("entity", "header");
+      JSONObject result = router.route(TOOL_NEO_LIST, args, Set.of("neo:*"));
+
+      assertNotNull(result);
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_SPEC));
+      assertNull(ThreadContext.get(NeoRequestLogContext.NEO_ENTITY));
     }
   }
 

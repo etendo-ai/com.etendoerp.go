@@ -226,9 +226,8 @@ validate_base_ref() {
     exit 1
   fi
 
-  # Sonar gets the base as a bare name and reads the local branch of that name before origin's:
-  # a stale local main would count code already in main as new (ETP-6067). Checked here, before
-  # the tests run, so a base that needs fixing by hand stops the run at once.
+  # Sonar gets the base as a bare name. The PR-mode scan below makes it read origin/<name> before
+  # the local <name> (ETP-6608); this prints that base and tidies the local branch when it can.
   "$SCRIPT_DIR/scripts/sonar-base-branch.sh" "$BASE_REF" || exit 1
 }
 
@@ -295,6 +294,8 @@ if [[ -n "$JACOCO_XML" ]]; then
   fi
 fi
 SONAR_PR_KEY=""
+# Plain `env` unless PR mode replaces it (an empty array trips `set -u` on macOS's bash 3.2).
+SCANNER_ENV=(env)
 if [[ "$CHANGED_ONLY" == "true" && -n "$BASE_REF" ]]; then
   PR_SRC_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'HEAD')"
   PR_BASE_BRANCH="${BASE_REF#origin/}"   # Sonar wants a branch NAME, not origin/<name>
@@ -304,12 +305,24 @@ if [[ "$CHANGED_ONLY" == "true" && -n "$BASE_REF" ]]; then
     -Dsonar.pullrequest.branch="$PR_SRC_BRANCH"
     -Dsonar.pullrequest.base="$PR_BASE_BRANCH"
   )
+  # ETP-6608: the scanner resolves sonar.pullrequest.base=<name> to the LOCAL <name> before
+  # origin/<name> (GitScmProvider.resolveTargetRef), so a stale local develop (one checked out in
+  # another worktree cannot even be fast-forwarded) counts code already merged as new. With
+  # CIRCLECI=true it tries origin first. CI is dropped so the scanner does not also take the run for
+  # a CircleCI build (that needs CI=true AND CIRCLECI=true). The merge base it logs is checked below.
+  SCANNER_ENV=(env -u CI CIRCLECI=true)
   echo "==> Running sonar-scanner (PR mode: key=$SONAR_PR_KEY branch=$PR_SRC_BRANCH base=$PR_BASE_BRANCH)..."
 else
   echo "==> Running sonar-scanner..."
 fi
 export SONAR_PR_KEY
-sonar-scanner "${SCANNER_ARGS[@]}"
+SCANNER_LOG="$REPORT_DIR/sonar-scanner.log"
+"${SCANNER_ENV[@]}" sonar-scanner "${SCANNER_ARGS[@]}" 2>&1 | tee "$SCANNER_LOG"
+# Safety net for the CIRCLECI trick above: fail when the merge base the scanner logged is not the
+# merge base of HEAD and origin/<name> (ETP-6608).
+if [[ -n "$SONAR_PR_KEY" ]]; then
+  "$SCRIPT_DIR/scripts/sonar-base-branch.sh" --verify "$BASE_REF" "$SCANNER_LOG" || exit 1
+fi
 
 # ── Step 2: Get task ID from report-task.txt ───────────────────────
 REPORT_TASK_FILE=".scannerwork/report-task.txt"

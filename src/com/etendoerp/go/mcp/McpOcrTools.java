@@ -83,8 +83,8 @@ final class McpOcrTools {
   /** Key of the expiry of the reservation, reported by the upload-link answer. */
   static final String KEY_RESERVATION_EXPIRES_AT = "reservationExpiresAt";
   private static final String HINT_RESTAGE =
-      "Request a new upload link with " + McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD
-          + " and upload the document again.";
+      "Request a new upload link with " + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " (purpose:'"
+          + McpConstants.PURPOSE_INVOICE_EXTRACTION + "') and upload the document again.";
 
   private McpOcrTools() {
   }

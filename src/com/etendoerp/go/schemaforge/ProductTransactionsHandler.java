@@ -19,7 +19,6 @@ package com.etendoerp.go.schemaforge;
 import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -34,6 +33,8 @@ import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.query.NativeQuery;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 
 /**
  * Post-hook for the warehouse {@code productTransactions} entity (M_Transaction).
@@ -70,8 +71,10 @@ import org.openbravo.dal.service.OBDal;
  *       injected here cannot be filtered or sorted, which is why the tab does not offer to.</li>
  *   <li>{@code etgoProcessTime} &mdash; the date and time of the movement, the one date the Movements tab and the
  *       side panel use (the tab reads both its day and its time from here): {@code M_Transaction.TrxProcessDate}
- *       as the wall clock the database stores, with no time-zone conversion, as an ISO local date-time
- *       ({@code yyyy-MM-ddTHH:mm:ss}, fractions dropped). It is read by the same statement as the stock
+ *       as an <b>instant with the server's real offset</b> ({@code yyyy-MM-dd'T'HH:mm:ss+HH:mm}, fractions
+ *       dropped, the same shape core gives {@code created}/{@code updated}; the offset is the server
+ *       zone's, never forced to UTC). The column holds the server wall clock, so the client must convert
+ *       the instant to the user's zone to show the right time and day (ETP-6620). It is read by the same statement as the stock
  *       and is display only: it changes neither the order nor any other field. A row with no process date
  *       carries none.</li>
  * </ul>
@@ -138,8 +141,6 @@ public class ProductTransactionsHandler implements NeoHandler {
   // page cannot change their running sum), then only the page rows are kept. The order key is the process
   // timestamp (M_Transaction.TrxProcessDate, NOT NULL, the date the Movements tab shows and sorts by) then the
   // transaction id, so two movements never tie and the sum is deterministic.
-  private static final String PROCESS_TIME_PATTERN = "yyyy-MM-dd'T'HH:mm:ss";
-
   // The same statement also returns the transaction's process timestamp (column 3): no extra round trip.
   private static final String STOCK_AFTER_SQL =
       "SELECT s.m_transaction_id AS tx_id, s.stock_after AS stock_after, "
@@ -344,18 +345,20 @@ public class ProductTransactionsHandler implements NeoHandler {
   }
 
   /**
-   * The process timestamp as the wall clock the database stores, {@code yyyy-MM-ddTHH:mm:ss}, with no
-   * time-zone conversion ({@code toLocalDateTime} reads the fields the driver built from the stored
-   * wall clock). Null for a missing or unreadable value.
+   * The process timestamp as an instant carrying the server's real offset,
+   * {@code yyyy-MM-dd'T'HH:mm:ss+HH:mm} ({@link NeoDateFormat#toWireInstant}), the shape core gives
+   * {@code created}/{@code updated}. The column is a wall clock in the server zone, so the driver's
+   * value is read in that same zone to recover the instant; the client converts it to its own zone.
+   * Null for a missing or unreadable value.
    */
   private static String toProcessTime(Object value) {
-    LocalDateTime wallClock = null;
     if (value instanceof Timestamp) {
-      wallClock = ((Timestamp) value).toLocalDateTime();
-    } else if (value instanceof LocalDateTime) {
-      wallClock = (LocalDateTime) value;
+      return NeoDateFormat.toWireInstant((Timestamp) value);
     }
-    return wallClock == null ? null : wallClock.format(DateTimeFormatter.ofPattern(PROCESS_TIME_PATTERN));
+    if (value instanceof LocalDateTime) {
+      return NeoDateFormat.toWireInstant(Timestamp.valueOf((LocalDateTime) value));
+    }
+    return null;
   }
 
   /** Null for a missing or unreadable value: unlike {@code ProductHandlerUtils.toBigDecimal}, never 0. */

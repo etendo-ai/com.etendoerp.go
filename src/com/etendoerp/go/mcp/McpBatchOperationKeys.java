@@ -42,7 +42,7 @@ final class McpBatchOperationKeys {
 
   /** Lazy holder: the batch tool definition is built once, not on every etendo_batch call. */
   private static final class Holder {
-    static final Set<String> VALUE = keysOf(new ToolRegistry().buildBatchTool().getInputSchema());
+    static final Set<String> VALUE = keysOf(new ToolRegistry().buildBatchTool(false).getInputSchema());
   }
 
   /**

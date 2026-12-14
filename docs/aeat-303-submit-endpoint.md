@@ -60,7 +60,7 @@ Body (JSON):
 | `testMode` | no (default `false`) | `true` routes to ServValiDos (validation only, no cert, no declaration-record persistence — see "Persistence" below, which now also covers the test-mode PDF attach); `false` routes to production `PresBasicaDos` |
 | `idi` | no (default `ES`) | Justificante language: `ES`/`EN`/`CA`/`GL`/`VA` |
 | `nrc` | no | Only forwarded to AEAT when the declaration type is `I` (ingreso) — see `resolveNrcForSubmission` below; ignored for any other type even if present in the body |
-| `presenterNif` / `presenterName` | **required for production**, ignored in test mode | NIF/name of the certificate holder — AEAT's Firma No Criptográfica verifies these against the certificate. The frontend defaults them from the same org-identification data (`orgIdent`) already used for file generation, but they're editable in `AeatSubmitFlow`'s confirm screen in case the certificate holder differs from the declarant |
+| `presenterNif` / `presenterName` | **required**, in test mode too (DIR-04, ETP-5716) | NIF/name of the certificate holder — AEAT's Firma No Criptográfica verifies these against the certificate. The frontend defaults them from the same org-identification data (`orgIdent`) already used for file generation, but they're editable in `AeatSubmitFlow`'s confirm screen in case the certificate holder differs from the declarant |
 
 The `.303` file content itself is **never accepted from the client** — `handleSubmit` always
 regenerates it server-side via the same reflective `OBTL_TaxReport_I.generateElectronicFile(...)`
@@ -116,14 +116,28 @@ shape minus `declarationData`/`csv`/etc:
 |---|---|---|---|
 | (none — plain `sendError`, no JSON body) | `400` | `id` query param missing/blank | Not a `buildFailureJson` shape — a bare `sendError`, matches the sibling entities' convention |
 | (none — plain `sendError`, no JSON body) | `404` | `id` doesn't resolve to a declaration belonging to the current client/org (`belongsTo`) | Same as above — no JSON body |
-| `MISSING_PRESENTER` | `400` | Production (`testMode=false`) and either `presenterNif` or `presenterName` is blank | Test mode never triggers this — presenter fields are optional there |
+| `INVALID_BOX_INPUT` | `400` | The request carries box [112] `303FUEL_ADVANCE_PAYMENT` that is not a number, is negative, or is greater than zero in a period that cannot carry it — a quarter (`T1`–`T4`) or a monthly January (`01`) — for an exercise of 2026 on (`Fiscal303SubmissionSupport.normalizeFuelAdvancePayment`, ETP-5716) | Checked while the file is generated, before any AEAT call; `GET /fiscal303/generate` answers the same case with a plain `400`. See "Box [112]" below |
+| `MISSING_PRESENTER` | `400` | Either `presenterNif` or `presenterName` is blank, production or test mode | Since DIR-04 (ETP-5716) test mode triggers it too: a validation run with a blank presenter used to answer `200`. Checked after the production-only `ALREADY_SUBMITTED` guard, before any AEAT call |
 | (none — plain `sendError`, no JSON body) | `409` | The corrective/ordinaria consistency rule is violated — see "Corrective/ordinaria consistency guard" below | Checked for BOTH `testMode` values (unlike every other row in this table, which is production-only) — a test-mode filing of an inconsistent declaration is just as wrong a state to validate as a production one |
 | `NO_CERTIFICATE` | `409` | Production and `AEAT303SubmissionService.hasOrgCertificate(org)` is false | Checked **before** constructing `AEAT303SubmissionService` for the actual submission — session-cert upload is NOT supported by this endpoint (see below). The `errors` text is `ETGO_FiscalSubmitNoCertificate` in the request language (`NeoMessageText`, ETP-6158; was a hardcoded English sentence) — see neo-headless.md §4.17 |
 | `ALREADY_SUBMITTED` | `409` | Production and the declaration's `DeclarationStatus` is already in the submitted family (`submitted`, `submitted_ext`, `submitted_ack`) | The idempotency guard (BUG-1 fix, widened in ETP-5438) — see dedicated section below |
 | `SNAPSHOT_FAILED` | `500` | Production, file generated, but the submission snapshot (the `GET /fiscal303/boxes` figures) could not be computed or would not fit the column | Checked **before** the AEAT call — the declaration is never sent to Hacienda without its frozen figures (ETP-5438). See "Submission snapshot" below |
-| `NOT_VALIDATED` | `200` | Test mode (`testMode=true`) and the validator answered "model not available" (`EV0` … "No existe información del modelo", ETP-5716) — see "Validation before a real presentation" below | Body `{ "status": "ERROR", "testMode": true, "errorCode": "NOT_VALIDATED", "errors": [<the AEAT text>] }`; no AEAT incident is stored (the previous ones are kept). The one `errorCode` that reached the AEAT: it says the file could not be validated, not that it is wrong |
+| `NOT_VALIDATED` | `200` | Test mode (`testMode=true`) and the validator answered with its own service failure (`EV0` with an AEAT-side marker: "No existe información del modelo", "jdbc/… no disponible", "Error al generar el PDF"…, ETP-5716) — see "Validation before a real presentation" below | Body `{ "status": "ERROR", "testMode": true, "errorCode": "NOT_VALIDATED", "errors": [<the AEAT text>] }`; no AEAT incident is stored (the previous ones are kept). The one `errorCode` that reached the AEAT: it says the file could not be validated, not that it is wrong |
 | `VALIDATION_UNAVAILABLE` | `502` | Production, the pre-presentation validation got no answer and `PRESENT_WHEN_VALIDATOR_UNANSWERED` is `false` (it ships `true`, so this does not fire) | `stage: "validation"`; see "Validation before a real presentation" below |
 | `SUBMISSION_FAILED` | `500` (file-generation failure) or `502` (AEAT call itself threw `OBException`) | File regeneration threw, or `AEAT303SubmissionService.submitProduction`/`submitValidation` threw `OBException` (e.g. connection error, unsupported-charset gate, non-JSON response) | The one case where a raised exception maps to this code; a non-`OBException` runtime exception is a known, accepted gap (see "Known gaps") |
+| `AEAT_UNAVAILABLE` | `200` (the filing service answered with its own outage) or `502` (it could not be connected to) | Production (`testMode=false`): PresBasicaDos answered only `EV0` errors with an AEAT-side service-failure marker (`FiscalAeatSubmissionSupport.isFilingServiceFailure`, same rule as the validator's `isAeatServiceFailure`), or `submitProduction` failed in the **connect phase** — the request certainly never reached the AEAT (`classifyFilingNoAnswer` → `NOT_SENT`, see below) — ETP-5716 | Nothing presented, nothing judged: the declaration stays a draft, **no AEAT incident is written** (the previous ones are kept), the attempt row is `not_validated` (code `EV0`) or `connection_failure`. `errors` carries the AEAT text (empty when it did not answer); `preValidation` still applies. The front end shows `fm.aeat.error.aeatUnavailable` ("…try again later") in an amber banner. A non-connection `OBException` stays `SUBMISSION_FAILED`; a genuine rejection stays `200 ERROR` with incidents |
+| `AEAT_UNCONFIRMED` | `502` | Production: `submitProduction` failed **after the request may have been sent** — read timeout, reset/EOF after sending, or any transport failure that cannot be placed in the connect phase (`classifyFilingNoAnswer` → `UNCONFIRMED`) — ETP-5716 review W1 | The AEAT may have received and registered the filing, so it is never presented as "try again": the declaration stays a draft, **no AEAT incident is written**, the attempt row is `connection_failure` (the closest existing outcome: no answer came back). `errors` is empty; `preValidation` still applies. The front end shows an amber "Presentación sin confirmar" banner telling the user to check the AEAT Sede and, if it appears as filed, register it through `fm.present.register_section.title` ("Registrar presentación"); otherwise send it again |
+
+**No answer from a real filing: connect phase vs after sending (ETP-5716).** The classic service wraps
+the `IOException` of its `HttpURLConnection` in an `OBException`. `FiscalAeatSubmissionSupport.classifyFilingNoAnswer`
+reads the OUTERMOST `IOException` of the cause chain (the one the connection threw; a nested cause only
+says why): `ConnectException`, `UnknownHostException`, `NoRouteToHostException`,
+`PortUnreachableException`, `SSLHandshakeException` (the request body is written only after the TLS
+handshake) and a `SocketTimeoutException` whose message is the JDK's "Connect timed out" are the
+connect phase → `AEAT_UNAVAILABLE`. Any other `IOException` — "Read timed out", "Connection reset",
+EOF, or one that cannot be placed — is `AEAT_UNCONFIRMED`: the safe default, because telling the
+user to retry a filing the AEAT may already hold risks a double presentation. No `IOException` →
+`SUBMISSION_FAILED`. Test mode is never classified (nothing is filed there).
 
 An AEAT-side rejection that the service parses successfully (e.g. the E0100803 "double space in
 razón social" case from real hands-on testing) is **not** an `errorCode` — it's a normal `200`
@@ -131,6 +145,38 @@ response with `status: "ERROR"` and the AEAT's own messages in `errors[]`. `erro
 for pre-flight failures that never reached the AEAT, plus the two validator outcomes above
 (`NOT_VALIDATED`, `VALIDATION_UNAVAILABLE`), which say the file could not be validated, not that the
 AEAT rejected it.
+
+### Box [112] — fuel advance payments (ETP-5716)
+
+Box [112] of the 2026 design (DR303e26v101, page 3 position 391: *pago a cuenta de entregas de
+gasolinas, gasóleos y biocarburantes posteriores a la ultimación del régimen de depósito distinto
+del aduanero atribuible a la Administración del Estado*, the sum of box 36 of the period's modelos
+319) is a manual input: Etendo does not keep the modelo 319. The frontend sends it as
+`303FUEL_ADVANCE_PAYMENT` (`BOX_PARAM_MAP[112]`, value of `manualOverrides[112]`), like every other
+manual box, to `/generate` and `/submit`. Before forwarding it, `normalizeFuelAdvancePayment`:
+
+- drops it for an exercise before 2026 (the year selects the `AEAT303_*_<year>` tax report and so
+  the classic report class; only `AEAT303Report2026` reads it), and drops a blank value;
+- answers `400` (`INVALID_BOX_INPUT` on `/submit`) when it is not a number or is negative — the box
+  is unsigned ("Num") and classic `AEAT303Report2026.getFuelAdvancePayment` rejects it too;
+- in any period other than the canonical monthly `02`–`12` — a quarter (`T1`–`T4`), a monthly
+  January (`01`) or a non-canonical code — drops a zero like a blank and answers the
+  same `400` for an amount greater than zero: the record design makes [112] available only to
+  MONTHLY declarations from period 02 on (DR303e26v101 page 3 [112] Nota 2 "Sólo para periodo 02
+  y siguientes"; page 1 position 130 Nota 8 "0 = Para los periodos 1T, 2T, 3T, 4T y 01"). A typed
+  amount is rejected, not silently discarded, so the file never differs from what the user
+  entered (`isFuelAdvancePaymentPeriod`);
+- otherwise forwards it normalised to cents with a dot (`123,45` → `123.45`).
+
+Classic writes it at position 391, takes it off the result — [71] = [69] − [70] + [109] − [112]
+(position 408) — and sets page 1 position 130 ("con derecho a deducir pago a cuenta …") to `0`
+for 1T–4T and 01, and for a monthly 02–12 to `1` when [112] is greater than zero, `2` otherwise
+(`AEAT303Report2026.checkFuelAdvancePaymentPeriod` throws an `OBException` if a [112] greater than
+zero reaches it for a quarter or January anyway). The screen locks the cell for those periods too
+(`fiscal-models.md`, "Casilla 112"), and the 390 preload drops a [112] stored on them. `GET /fiscal303/boxes` does not compute it (it is a manual box, the
+screen applies it like [70]/[109]); the 390 preload reads it from `manualOverrides`
+(`aeat-390-endpoints.md`, "303 → 390 mapping"). Tests: `Fiscal303SubmitHandlerTest`
+(`*Box112*`, `testNormalizeFuelAdvancePayment_*`), classic `AEAT303Report2026Test`.
 
 ## Reuse pattern: direct import, not reflection
 
@@ -430,21 +476,21 @@ service's default timeouts are restored for the presentation):
 | no errors (warnings allowed) | the presentation goes ahead, as before |
 | errors (at least one) | **not presented**: `200` with the usual result shape, `status: "ERROR"`, `testMode: false`, `stage: "validation"`, the AEAT `errors`; they replace the declaration's AEAT incidents; nothing else changes (draft) |
 | no answer, or an answer with neither a PDF nor an error | `FiscalAeatSubmissionSupport.PRESENT_WHEN_VALIDATOR_UNANSWERED` (`true`): present anyway. When `false`: `502`, `errorCode: "VALIDATION_UNAVAILABLE"`, `stage: "validation"` |
-| "model not available": only `EV0` errors with the text "No existe información del modelo" (`FiscalAeatValidationOutcome.isModelNotAvailable`, ETP-5716) | `NOT_VALIDATED` — treated as **no answer**, not as a rejection: with `PRESENT_WHEN_VALIDATOR_UNANSWERED = true` the presentation **goes ahead**, and PresBasicaDos still validates the file when it files it. No AEAT incident is stored (the previous ones are kept); the attempt row records outcome `not_validated`, error code `EV0`. Any other error — another `EV0` text, or a real error next to it — is a rejection (row above) |
+| a validator service failure: only `EV0` errors carrying an AEAT-side failure marker — "No existe información del modelo", "impresión OSGI", "jdbc/", "no disponible", "Error al generar el PDF", "error interno" (`FiscalAeatValidationOutcome.isAeatServiceFailure`, ETP-5716) | `NOT_VALIDATED` — treated as **no answer**, not as a rejection: with `PRESENT_WHEN_VALIDATOR_UNANSWERED = true` the presentation **goes ahead**, and PresBasicaDos still validates the file when it files it. No AEAT incident is stored (the previous ones are kept); the attempt row records outcome `not_validated`, error code `EV0`. Any other error — an `EV0` that names none of those causes, a marker under another code, or a real error next to it — is a rejection (row above) |
 
 It writes its own attempt row (path `pre_submission_validation`); the presentation that follows
 writes its `direct_submission` row. No PDF is attached for this validation. `testMode = true` is
-unchanged, except for the "model not available" answer: a test-mode submit that gets it returns
+unchanged, except for a validator service failure: a test-mode submit that gets it returns
 `200 { status: "ERROR", testMode: true, errorCode: "NOT_VALIDATED", errors: [<the AEAT text>] }` and
-stores no incident. An `EV0` returned by the filing service itself (PresBasicaDos) is not matched:
-it stays an error. Same rule as `/fiscal390/submit` — see `aeat-390-endpoints.md` ("Model not
-available" is not a rejection).
+stores no incident. An `EV0` service failure returned by the real filing service itself (PresBasicaDos):
+it is `AEAT_UNAVAILABLE` instead (see the error table). Same rule as `/fiscal390/submit` — see
+`aeat-390-endpoints.md` ("A validator service failure is not a rejection").
 
 **`preValidation` on the presentation's answer (ETP-5716).** When a real presentation goes ahead
 without a verdict from that validation — no answer, an answer with neither a PDF nor an error, or
-"model not available" (`PreSubmissionValidation.notValidated`) — its answer carries
+a validator service failure (`PreSubmissionValidation.notValidated`) — its answer carries
 `"preValidation": "NOT_VALIDATED"`, on success (`200 SUCCESS`) and on failure alike (`200 ERROR`
-from PresBasicaDos, `502 SUBMISSION_FAILED`). An accepted validation, and test mode, leave the
+from PresBasicaDos, `502 SUBMISSION_FAILED`, `AEAT_UNAVAILABLE`, `AEAT_UNCONFIRMED`). An accepted validation, and test mode, leave the
 field out. The front end says, next to the result, that the file was presented without being
 validated first (`FiscalAeatSubmissionSupport.withPreValidation`).
 

@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -32,8 +33,11 @@ import static org.mockito.Mockito.when;
 
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
+import org.apache.logging.log4j.core.LogEvent;
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.PropertyValueException;
 import org.hibernate.TransientObjectException;
@@ -49,8 +53,10 @@ import org.openbravo.base.exception.OBSecurityException;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.OBError;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
+import org.openbravo.service.json.JsonConstants;
 import org.openbravo.service.json.JsonUtils;
 
+import com.etendoerp.go.mcp.LogCapture;
 import com.etendoerp.go.schemaforge.NeoErrorClassifier.Classification;
 import com.etendoerp.go.schemaforge.util.NeoErrorSanitizer;
 
@@ -103,6 +109,17 @@ class NeoErrorClassifierTest {
   }
 
   @Test
+  @DisplayName("an unparseable value wrapped by core (OBException over ParseException) is 422")
+  void unparseableValueWrappedByCoreIsInvalidValue() {
+    Classification c = NeoErrorClassifier.classify(
+        new OBException("Exception when updating Order(1)",
+            new java.text.ParseException("Unparseable date: \"x\"", 0)), "PUT");
+    assertEquals(422, c.status());
+    assertEquals("invalid_value", c.code());
+    assertFalse(c.isServerSide());
+  }
+
+  @Test
   void invalidPropertyPathIsNotAnUnknownReference() throws Exception {
     JSONObject errors = new JSONObject().put("id", "Property not found invalid error when parsing path");
     assertFalse(com.etendoerp.go.schemaforge.util.NeoValidationErrorResponseBuilder
@@ -139,6 +156,55 @@ class NeoErrorClassifierTest {
 
       assertEquals(status, c.status());
       assertEquals(code, c.code());
+    }
+
+    @ParameterizedTest(name = "P0001 {0} -> {1} {2}")
+    @CsvSource(delimiter = '|', value = {
+        "ERROR: deadlock detected|409|retryable_conflict",
+        "ERROR: could not serialize access due to concurrent update|409|retryable_conflict",
+        "ERROR: could not serialize access due to read/write dependencies among transactions|409|retryable_conflict",
+        "ERROR: x|422|business_rule",
+        "ERROR: @20502@ deadlock detected|422|business_rule",
+        "ERROR: Order deadlock detected|422|business_rule",
+    })
+    void classifiesRethrownConcurrencyFailureByPrimaryLine(String message, int status,
+        String code) {
+      Classification c = NeoErrorClassifier.classify(dbFailure("P0001", message), "POST");
+
+      assertEquals(status, c.status());
+      assertEquals(code, c.code());
+    }
+
+    @Test
+    @DisplayName("a rethrown deadlock is retryable whatever lines the driver appends")
+    void rethrownDeadlockIgnoresAppendedLines() {
+      for (String message : List.of(
+          "ERROR: deadlock detected\n  Where: PL/pgSQL function c_orderlinetax_insert() line 97 at RAISE",
+          "ERROR: deadlock detected\nDETAIL: Process 1 waits for ShareLock")) {
+        Classification c = NeoErrorClassifier.classify(dbFailure("P0001", message), "POST");
+
+        assertEquals(409, c.status(), message);
+        assertEquals(NeoErrorClassifier.CODE_RETRYABLE_CONFLICT, c.code(), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a rethrown deadlock behind a JDBC batch is retryable, decided by the next exception")
+    void rethrownDeadlockBehindABatchIsRetryable() {
+      BatchUpdateException batch = new BatchUpdateException(
+          "Batch entry 0 insert into C_OrderLine (...) was aborted: ERROR: deadlock detected",
+          "XX000", new int[0]);
+      batch.setNextException(new SQLException(
+          "ERROR: deadlock detected\n  Where: PL/pgSQL function c_orderlinetax_insert() line 97 at RAISE",
+          "P0001"));
+
+      Classification c = NeoErrorClassifier.classify(new javax.persistence.PersistenceException(
+          new GenericJDBCException("could not execute batch", batch)), "POST");
+
+      assertEquals(409, c.status());
+      assertEquals(NeoErrorClassifier.CODE_RETRYABLE_CONFLICT, c.code());
+      assertTrue(c.messageKeys().isEmpty());
+      assertEquals(NeoErrorClassifier.MSG_RETRYABLE_CONFLICT, NeoErrorClassifier.displayMessage(c));
     }
 
     @Test
@@ -222,14 +288,11 @@ class NeoErrorClassifierTest {
 
       assertEquals(422, c.status());
       assertEquals(List.of("NotEnoughStock"), c.messageKeys());
-      OBError translated = new OBError();
-      translated.setMessage("No hay stock suficiente");
       try (MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
-        msg.when(() -> OBMessageUtils.translateError(any(), any(), any(),
-            org.mockito.ArgumentMatchers.eq("@NotEnoughStock@"))).thenReturn(translated);
-
-        // Translated from its key in the request language, never the generic fallback.
-        assertEquals("No hay stock suficiente", NeoErrorClassifier.displayMessage(c));
+        // A key no catalog words: the text the exception was resolved to when it was thrown, never
+        // the generic fallback, and never a database translation (the session is rolled back).
+        assertEquals("Not enough stock", NeoErrorClassifier.displayMessage(c));
+        msg.verify(() -> OBMessageUtils.translateError(any(), any(), any(), anyString()), never());
       }
     }
 
@@ -327,6 +390,35 @@ class NeoErrorClassifierTest {
         // No request language here: the English catalog applies.
         assertEquals("The record could not be saved: a system process removed it while saving it.",
             NeoErrorClassifier.displayMessage(c));
+      }
+    }
+
+    /**
+     * The display text of a keyed refusal is resolved without the database: it is shown after the
+     * write was rolled back, and a database read there ran on a connection a failed write could leave
+     * unusable (HTML 500 "Expected command status BEGIN, got COMMIT", ETP-6587 QA).
+     */
+    @Test
+    @DisplayName("a keyed refusal shows its catalog text in the request language without the database")
+    void keyedRefusalNeverReadsTheDatabase() {
+      MessageKeyedException keyed = mock(MessageKeyedException.class);
+      when(keyed.getMessageKey()).thenReturn("ETGO_CustomFieldValueEmpty");
+      when(keyed.getMessage()).thenReturn("A custom field value cannot be empty.");
+
+      try (MockedStatic<com.etendoerp.go.schemaforge.util.NeoLanguage> lang =
+              mockStatic(com.etendoerp.go.schemaforge.util.NeoLanguage.class);
+          MockedStatic<com.etendoerp.go.schemaforge.util.NeoMessageTranslator> translator =
+              mockStatic(com.etendoerp.go.schemaforge.util.NeoMessageTranslator.class,
+                  org.mockito.Mockito.CALLS_REAL_METHODS);
+          MockedStatic<OBMessageUtils> msg = mockStatic(OBMessageUtils.class)) {
+        lang.when(com.etendoerp.go.schemaforge.util.NeoLanguage::requestCode).thenReturn("es_ES");
+        Classification c = NeoErrorClassifier.classify(keyed, "PUT");
+
+        assertEquals("El valor de un campo personalizado no puede estar vacío. Para vaciar el campo,"
+            + " borra su valor.", NeoErrorClassifier.displayMessage(c));
+        translator.verify(() -> com.etendoerp.go.schemaforge.util.NeoMessageTranslator
+            .translateDbMessage(anyString()), never());
+        msg.verify(() -> OBMessageUtils.translateError(any(), any(), any(), anyString()), never());
       }
     }
 
@@ -522,7 +614,7 @@ class NeoErrorClassifierTest {
         json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(coreBody);
 
         RuntimeException fk = dbFailure("23503", "ERROR: still referenced");
-        JSONObject written = new JSONObject(NeoErrorResponses.writeFailure(fk, fk, "DELETE"));
+        JSONObject written = new JSONObject(NeoErrorResponses.writeFailure(fk, fk, "DELETE", null));
         JSONObject inner = written.getJSONObject("response");
 
         assertEquals("m", inner.getJSONObject("error").getString("message"),
@@ -535,6 +627,175 @@ class NeoErrorClassifierTest {
         NeoResponse response = NeoErrorResponses.fromClassifiedWriteFailure(inner);
         assertEquals(409, response.getHttpStatus());
         assertEquals(NeoErrorClassifier.MSG_RECORD_IN_USE,
+            response.getBody().getJSONObject("error").getString("message"));
+      }
+    }
+
+    private Map<String, String> writeParams(String entity, String id) {
+      Map<String, String> params = new HashMap<>();
+      params.put(JsonConstants.ENTITYNAME, entity);
+      params.put(JsonConstants.TAB_PARAMETER, "186");
+      params.put(JsonConstants.WINDOW_ID, "143");
+      if (id != null) {
+        params.put(JsonConstants.ID, id);
+      }
+      return params;
+    }
+
+    private static final String CORE_BODY = "{\"response\":{\"status\":-1,\"error\":{\"message\":\"m\"}}}";
+
+    private LogEvent onlyEvent(LogCapture capture) {
+      assertEquals(1, capture.events().size());
+      return capture.events().get(0);
+    }
+
+    @Test
+    @DisplayName("a server-side write failure names operation, entity, tab, window and record")
+    void writeFailureLogsOperationEntityTabWindowAndRecord() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.writeFailure(boom, boom, "PUT", writeParams("Order", "ABC123"));
+
+        LogEvent event = onlyEvent(capture);
+        String message = event.getMessage().getFormattedMessage();
+        assertTrue(message.startsWith("Write failed: 500 server_error"), message);
+        assertTrue(message.contains("operation=PUT"), message);
+        assertTrue(message.contains("entity=Order"), message);
+        assertTrue(message.contains("tab=186"), message);
+        assertTrue(message.contains("window=143"), message);
+        assertTrue(message.contains("record=ABC123"), message);
+        assertFalse(message.contains("batch="), message);
+        assertTrue(message.contains("cause=NullPointerException"), message);
+        assertSame(boom, event.getThrown(), "the logged error type and stack head stay the same");
+      }
+    }
+
+    @Test
+    @DisplayName("cause names the class of the root of the chain, never its message")
+    void writeFailureNamesTheRootCauseClassOnly() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        IllegalStateException root = new IllegalStateException("taxID=B12345678");
+        OBException wrapped = new OBException("wrapper", root);
+
+        NeoErrorResponses.writeFailure(wrapped, wrapped, "PUT", writeParams("Order", "ABC123"));
+
+        String message = onlyEvent(capture).getMessage().getFormattedMessage();
+        assertTrue(message.contains("cause=IllegalStateException]"), message);
+        assertFalse(message.contains("B12345678"), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a write failure inside a caller-owned transaction says batch=true")
+    void writeFailureInABatchSaysBatch() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        BatchService.beginCallerOwnedTransaction();
+        try {
+          NullPointerException boom = new NullPointerException("boom");
+          NeoErrorResponses.writeFailure(boom, boom, "POST", writeParams("Order", null));
+        } finally {
+          BatchService.endCallerOwnedTransaction();
+        }
+        assertTrue(onlyEvent(capture).getMessage().getFormattedMessage().contains("batch=true"));
+      }
+    }
+
+    @Test
+    @DisplayName("a create has no record: the key is left out, never null or [invalid]")
+    void writeFailureOmitsAbsentRecordOnCreate() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.writeFailure(boom, boom, "POST", writeParams("Order", null));
+
+        String message = onlyEvent(capture).getMessage().getFormattedMessage();
+        assertTrue(message.contains("operation=POST"), message);
+        assertFalse(message.contains("record="), message);
+        assertFalse(message.contains("null"), message);
+        assertFalse(message.contains("[invalid]"), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a context value that is not an opaque id is logged as [invalid], never as is")
+    void writeFailureLogsInvalidContextValuesAsInvalid() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.writeFailure(boom, boom, "PUT",
+            writeParams("x y {\"taxID\":\"B1\"}", "A".repeat(65)));
+
+        String message = onlyEvent(capture).getMessage().getFormattedMessage();
+        assertTrue(message.contains("entity=[invalid]"), message);
+        assertTrue(message.contains("record=[invalid]"), message);
+        assertFalse(message.contains("taxID"), message);
+      }
+    }
+
+    @Test
+    @DisplayName("a refused write keeps the 'Write refused' prefix and carries the context, no stack")
+    void refusalWarnCarriesTheWriteContext() {
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_BODY);
+        RuntimeException fk = dbFailure("23503", "ERROR: still referenced");
+
+        NeoErrorResponses.writeFailure(fk, fk, "DELETE", writeParams("Order", "ABC123"));
+
+        LogEvent event = onlyEvent(capture);
+        String message = event.getMessage().getFormattedMessage();
+        assertTrue(message.startsWith("Write refused: 409 record_in_use"), message);
+        assertTrue(message.contains("operation=DELETE"), message);
+        assertTrue(message.contains("entity=Order"), message);
+        assertNull(event.getThrown(), "a 4xx logs no stack trace");
+      }
+    }
+
+    @Test
+    @DisplayName("fromException logs a 5xx exactly as before: no write context suffix")
+    void fromExceptionLineIsUnchanged() {
+      try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+          LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+        obdal.when(OBDal::getInstance).thenReturn(mock(OBDal.class));
+        NullPointerException boom = new NullPointerException("boom");
+
+        NeoErrorResponses.fromException(boom, "GET", "NEO GET request", null);
+
+        assertEquals("NEO GET request failed: 500 server_error",
+            onlyEvent(capture).getMessage().getFormattedMessage());
+      }
+    }
+
+    @Test
+    @DisplayName("writeFailure answers a rethrown deadlock as a retryable conflict")
+    void writeFailureAnswersARethrownDeadlockAsRetryable() throws Exception {
+      String coreBody = "{\"response\":{\"status\":-1,\"error\":{\"message\":\"m\"}}}";
+      try (MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class)) {
+        json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(coreBody);
+
+        RuntimeException deadlock = dbFailure("P0001", "ERROR: deadlock detected");
+        JSONObject inner = new JSONObject(NeoErrorResponses.writeFailure(deadlock, deadlock, "POST", null))
+            .getJSONObject("response");
+
+        JSONObject classification = NeoErrorResponses.classificationOf(inner);
+        assertNotNull(classification);
+        assertEquals(409, classification.getInt("status"));
+        assertEquals("retryable_conflict", classification.getString("code"));
+
+        NeoResponse response = NeoErrorResponses.fromClassifiedWriteFailure(inner);
+        assertEquals(409, response.getHttpStatus());
+        assertEquals(NeoErrorClassifier.MSG_RETRYABLE_CONFLICT,
             response.getBody().getJSONObject("error").getString("message"));
       }
     }

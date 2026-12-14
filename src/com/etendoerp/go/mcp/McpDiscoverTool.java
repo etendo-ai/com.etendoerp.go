@@ -146,24 +146,34 @@ final class McpDiscoverTool {
    * link — so the agent does not guess a menu path. Each key is omitted when it cannot be resolved,
    * and process and report specs ({@code specType} other than {@code W}) are left untouched.
    * ETP-6365: the name is the header entity's customization one when it declares one
-   * ({@code NeoHandler#windowDisplayName}), as the SPA names the window.
+   * ({@code NeoHandler#windowDisplayName}), as the SPA names the window. ETP-6609: a spec the app
+   * shows inside a page of another name declares that page in its {@code window} section of
+   * {@code MCP_CONFIG} ({@link McpWindowSection}): the link goes to that page, else to the spec name.
    *
    * <p>Only for a spec the user can open as a window ({@link #opensAsWindow}): an API-only spec
    * (a reference window edited inline from another one, a retired log) keeps no link, so the agent
    * never sends a person to a page that does not exist.</p>
    *
+   * <p>ETP-6609: every W spec row also says when the session's {@code recordUrlTemplate} does not
+   * fit it ({@link McpRecordUrls#addRecordLinkHints}): {@code recordLinks:false} when the app opens
+   * none of its records, its own {@code recordUrlTemplate} when they live under another route.</p>
+   *
    * @param header the spec's header entity, or {@code null}
    */
   static void addWindowLinks(JSONObject specJson, SFSpec spec, String specType, SFEntity header)
       throws JSONException {
-    if (!"W".equals(specType) || !opensAsWindow(spec)) {
+    if (!"W".equals(specType)) {
+      return;
+    }
+    McpRecordUrls.addRecordLinkHints(specJson, spec);
+    if (!opensAsWindow(spec)) {
       return;
     }
     String windowName = McpToolTitles.windowNameForSpec(spec, header);
     if (windowName != null) {
       specJson.put(McpToolTitles.KEY_WINDOW_NAME, windowName);
     }
-    String windowUrl = McpRecordUrls.buildWindowUrl(spec.getName());
+    String windowUrl = McpRecordUrls.buildWindowUrl(McpWindowSection.appPath(spec));
     if (windowUrl != null) {
       specJson.put(McpRecordUrls.KEY_WINDOW_URL, windowUrl);
     }

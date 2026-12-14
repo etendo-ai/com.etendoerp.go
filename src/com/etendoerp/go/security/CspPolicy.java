@@ -30,6 +30,11 @@ import java.util.regex.Pattern;
  * automation (ETP-4573) consumes; a unit test fails when this class and that file differ.
  * {@code upgrade-insecure-requests} is deliberately absent: browsers ignore it in Report-Only and
  * it is added at enforcement (ETP-4574).
+ *
+ * <p>{@code script-src} is explicit and carries only {@code 'wasm-unsafe-eval'}, which allows
+ * WebAssembly compilation observed in RUM (etendo-ai/etendo-ai#291; source not yet attributed). It
+ * never allows JS {@code eval}/{@code new Function}, inline scripts or external origins:
+ * {@code 'unsafe-eval'} and {@code 'unsafe-inline'} stay forbidden (ADR-0002).
  */
 public final class CspPolicy {
 
@@ -62,7 +67,8 @@ public final class CspPolicy {
       "https://forms.hscollectedforms.net", "https://js.hs-banner.com");
 
   /** Directives that do not depend on the deployment, in emission order. */
-  static final List<String> BASELINE = List.of("default-src 'self'", "object-src 'none'",
+  static final List<String> BASELINE = List.of("default-src 'self'",
+      "script-src 'self' 'wasm-unsafe-eval'", "object-src 'none'",
       "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
       "img-src 'self' blob: data: " + HUBSPOT_TRACKING_ORIGIN + " " + SALT_EDGE_LOGO_ORIGIN,
       "frame-src 'self' blob:");

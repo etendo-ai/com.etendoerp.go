@@ -213,6 +213,10 @@ public class Fiscal390SubmissionSupportTest {
   private static final String PRODUCTION_BODY =
       "{\"testMode\":false,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SL\"}";
 
+  /** A validation run ("Validar sin presentar") — the presenter is required there too (DIR-04). */
+  private static final String TEST_MODE_BODY =
+      "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SL\"}";
+
   private JSONObject submit(String body, HttpServletResponse resp, StringWriter out)
       throws Exception {
     support.handleSubmit("org1", 2026, "0A", request(body), resp);
@@ -402,6 +406,155 @@ public class Fiscal390SubmissionSupportTest {
     assertFalse(rows.get(1).testMode());
   }
 
+  /**
+   * ETP-5716: the REAL filing service answers with its own outage (EV0, its database connection
+   * unavailable). Not a rejection: {@code 200 AEAT_UNAVAILABLE} with the AEAT text, the
+   * declaration stays a draft, NO AEAT incident is written (the previous ones stay), and the
+   * filing's attempt row is {@code not_validated} with code EV0.
+   */
+  @Test
+  public void testProductionAeatServiceFailureIsUnavailableAndStoresNoIncident()
+      throws Exception {
+    validatorAnswers(acceptedByTheValidator());
+    AEAT303SubmissionResult outage = new AEAT303SubmissionResult();
+    outage.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    outage.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF");
+    when(service.submitProduction(any())).thenReturn(outage);
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_OK);
+    assertEquals("ERROR", json.getString("status"));
+    assertFalse(json.getBoolean("testMode"));
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, json.getString("errorCode"));
+    assertEquals(1, json.getJSONArray("errors").length());
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    verify(attachManager, never()).upload(any(), anyString(), anyString(), anyString(), any());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(2, VALIDATION_ENDPOINT,
+        PRODUCTION_ENDPOINT);
+    assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    assertEquals(Outcome.NOT_VALIDATED, rows.get(1).outcome());
+    assertEquals(List.of("EV0"), rows.get(1).errorCodes());
+  }
+
+  /**
+   * ETP-5716: the REAL filing could not even connect (refused): the request certainly never
+   * reached the AEAT — {@code 502 AEAT_UNAVAILABLE} ("try again later"), not the red
+   * {@code SUBMISSION_FAILED}; draft, no incident, the attempt row is {@code connection_failure}.
+   * A failure that is not a connection one stays SUBMISSION_FAILED
+   * ({@link #testServiceExceptionIs502}).
+   */
+  @Test
+  public void testProductionConnectFailureIsUnavailable() throws Exception {
+    validatorAnswers(acceptedByTheValidator());
+    when(service.submitProduction(any())).thenThrow(
+        new OBException("refused", new java.net.ConnectException("Connection refused")));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, json.getString("errorCode"));
+    assertFalse(json.getBoolean("testMode"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(2, VALIDATION_ENDPOINT,
+        PRODUCTION_ENDPOINT);
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+  }
+
+  /**
+   * ETP-5716 (review W1): the REAL filing was sent but no answer came back (read timeout). The
+   * AEAT may have received it, so "try again" would risk a double filing: {@code 502
+   * AEAT_UNCONFIRMED} (check the Sede), draft, no incident, attempt row
+   * {@code connection_failure}.
+   */
+  @Test
+  public void testProductionReadTimeoutIsUnconfirmed() throws Exception {
+    validatorAnswers(acceptedByTheValidator());
+    when(service.submitProduction(any())).thenThrow(
+        new OBException("timeout", new SocketTimeoutException("Read timed out")));
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(PRODUCTION_BODY, resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED, json.getString("errorCode"));
+    assertEquals("ERROR", json.getString("status"));
+    assertFalse(json.getBoolean("testMode"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(2, VALIDATION_ENDPOINT,
+        PRODUCTION_ENDPOINT);
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+  }
+
+  /** A service failure in TEST mode keeps its own answer (NOT_VALIDATED), never AEAT_UNAVAILABLE. */
+  @Test
+  public void testFilingServiceFailureMatchesOnlyARealFiling() {
+    AEAT303SubmissionResult outage = new AEAT303SubmissionResult();
+    outage.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    outage.addError("EV0 - Conexión a jdbc/Conexion_Oracle no disponible");
+    AEAT303SubmissionResult genuine = new AEAT303SubmissionResult();
+    genuine.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    genuine.addError("E0100803 - Razon social del Declarante");
+
+    assertTrue(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, outage));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(true, outage));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, genuine));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, null));
+    assertFalse(FiscalAeatSubmissionSupport.isFilingServiceFailure(false, success(false)));
+  }
+
+  private static FiscalAeatSubmissionSupport.FilingNoAnswer noAnswer(Throwable io) {
+    return FiscalAeatSubmissionSupport.classifyFilingNoAnswer(false,
+        new OBException("AEAT communication error", io));
+  }
+
+  /**
+   * Review W1: a real filing without an answer is split by the phase the transport failed in.
+   * Connect phase (the request never left) → NOT_SENT; anything after it, or an IO failure that
+   * cannot be placed → UNCONFIRMED (the AEAT may have the filing). No IO cause, or test mode →
+   * NONE.
+   */
+  @Test
+  public void testClassifyFilingNoAnswerSplitsConnectFromAfterSend() {
+    FiscalAeatSubmissionSupport.FilingNoAnswer notSent =
+        FiscalAeatSubmissionSupport.FilingNoAnswer.NOT_SENT;
+    FiscalAeatSubmissionSupport.FilingNoAnswer unconfirmed =
+        FiscalAeatSubmissionSupport.FilingNoAnswer.UNCONFIRMED;
+    assertEquals(notSent, noAnswer(new java.net.ConnectException("Connection refused")));
+    assertEquals(notSent, noAnswer(new java.net.UnknownHostException("www1.agenciatributaria.gob.es")));
+    assertEquals(notSent, noAnswer(new java.net.NoRouteToHostException("No route to host")));
+    assertEquals(notSent, noAnswer(new SocketTimeoutException("Connect timed out")));
+    assertEquals(notSent, noAnswer(new SocketTimeoutException("connect timed out")));
+    assertEquals(notSent, noAnswer(new javax.net.ssl.SSLHandshakeException("handshake")));
+    assertEquals(unconfirmed, noAnswer(new SocketTimeoutException("Read timed out")));
+    assertEquals(unconfirmed, noAnswer(new SocketTimeoutException()));
+    assertEquals(unconfirmed, noAnswer(new java.net.SocketException("Connection reset")));
+    assertEquals(unconfirmed, noAnswer(new java.io.EOFException()));
+    assertEquals(unconfirmed, noAnswer(new java.io.IOException("Premature EOF")));
+    // The OUTERMOST IOException decides: a handshake failure caused by a reset is still
+    // connect-phase; a read failure caused by a connect-looking exception is not.
+    assertEquals(notSent, noAnswer(new javax.net.ssl.SSLHandshakeException("closed") {
+      { initCause(new java.net.SocketException("Connection reset")); }
+    }));
+    assertEquals(unconfirmed, noAnswer(new java.net.SocketException("reset") {
+      { initCause(new java.net.ConnectException("x")); }
+    }));
+    assertEquals(FiscalAeatSubmissionSupport.FilingNoAnswer.NONE,
+        FiscalAeatSubmissionSupport.classifyFilingNoAnswer(false, new OBException("no IO")));
+    assertEquals(FiscalAeatSubmissionSupport.FilingNoAnswer.NONE,
+        FiscalAeatSubmissionSupport.classifyFilingNoAnswer(true,
+            new OBException("x", new java.net.ConnectException("refused"))));
+  }
+
   // ── guards ──────────────────────────────────────────────────────────
 
   @Test
@@ -445,7 +598,7 @@ public class Fiscal390SubmissionSupportTest {
         anyString())).thenReturn(success(true));
     StringWriter out = new StringWriter();
 
-    submit("{\"testMode\":true}", response(out), out);
+    submit(TEST_MODE_BODY, response(out), out);
 
     verify(service).submitValidation(anyString(), anyString(), anyString(), anyString(),
         anyString());
@@ -460,6 +613,51 @@ public class Fiscal390SubmissionSupportTest {
 
     verify(resp).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     assertEquals(Fiscal390SubmissionSupport.ERR_MISSING_PRESENTER, json.getString("errorCode"));
+    assertTheAeatWasNeverCalled();
+  }
+
+  /**
+   * DIR-04 (ETP-5716): a validation run ("Validar sin presentar") with a blank presenter name is
+   * refused like a production one — before the AEAT is called — instead of answering 200.
+   */
+  @Test
+  public void testMissingPresenterIs400EvenInTestMode() throws Exception {
+    StringWriter out = new StringWriter();
+    HttpServletResponse resp = response(out);
+
+    JSONObject json = submit(
+        "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\"  \"}", resp, out);
+
+    verify(resp).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    assertEquals(Fiscal390SubmissionSupport.ERR_MISSING_PRESENTER, json.getString("errorCode"));
+    assertTheAeatWasNeverCalled();
+  }
+
+  /**
+   * DIR-04 (ETP-5716): each half of the presenter is required on its own — a blank, empty or
+   * whitespace-only NIF or name (the other half valid) is {@code 400 MISSING_PRESENTER} before
+   * the AEAT is called, in a validation run and in a real filing alike.
+   */
+  @Test
+  public void testEachBlankPresenterHalfIs400InBothModes() throws Exception {
+    String[][] presenters = {
+        { "", "ACME SL" }, { "   ", "ACME SL" }, { "\t", "ACME SL" },
+        { "B12345678", "" }, { "B12345678", "   " }, { "B12345678", "\t" } };
+    for (boolean testMode : new boolean[] { true, false }) {
+      for (String[] p : presenters) {
+        JSONObject body = new JSONObject().put("testMode", testMode)
+            .put("presenterNif", p[0]).put("presenterName", p[1]);
+        StringWriter out = new StringWriter();
+        HttpServletResponse resp = response(out);
+
+        JSONObject json = submit(body.toString(), resp, out);
+
+        String label = "testMode=" + testMode + " nif='" + p[0] + "' name='" + p[1] + "'";
+        verify(resp).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+        assertEquals(label, Fiscal390SubmissionSupport.ERR_MISSING_PRESENTER,
+            json.getString("errorCode"));
+      }
+    }
     assertTheAeatWasNeverCalled();
   }
 
@@ -541,7 +739,7 @@ public class Fiscal390SubmissionSupportTest {
     when(service.submitValidation("390", FILE, "2026", "0A", "ES")).thenReturn(success(true));
     StringWriter out = new StringWriter();
 
-    JSONObject json = submit("{\"testMode\":true}", response(out), out);
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
 
     assertEquals("TEST_SUCCESS", json.getString("status"));
     verify(service, never()).submitProduction(any());
@@ -572,10 +770,33 @@ public class Fiscal390SubmissionSupportTest {
     when(service.submitValidation("390", FILE, "2026", "0A", "ES")).thenReturn(r);
     StringWriter out = new StringWriter();
 
-    JSONObject json = submit("{\"testMode\":true}", response(out), out);
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
 
     assertEquals("ERROR", json.getString("status"));
     assertTrue(json.getBoolean("testMode"));
+    assertEquals(FiscalAeatSubmissionSupport.ERR_NOT_VALIDATED, json.getString("errorCode"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    List<FiscalAeatValidationOutcome> rows = attemptRows(1, VALIDATION_ENDPOINT);
+    assertEquals(Outcome.NOT_VALIDATED, rows.get(0).outcome());
+  }
+
+  /**
+   * ETP-5716 live QA: "Validar sin presentar" answered with the validator's own outage (EV0, its
+   * database connection unavailable). Not a rejection of the file: NOT_VALIDATED, no AEAT
+   * incident, the attempt row says not_validated.
+   */
+  @Test
+  public void testTestModeWithTheValidatorDownIsNotValidated() throws Exception {
+    AEAT303SubmissionResult r = new AEAT303SubmissionResult();
+    r.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    r.setTestMode(true);
+    r.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF");
+    when(service.submitValidation("390", FILE, "2026", "0A", "ES")).thenReturn(r);
+    StringWriter out = new StringWriter();
+
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
+
     assertEquals(FiscalAeatSubmissionSupport.ERR_NOT_VALIDATED, json.getString("errorCode"));
     verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
     List<FiscalAeatValidationOutcome> rows = attemptRows(1, VALIDATION_ENDPOINT);
@@ -606,7 +827,7 @@ public class Fiscal390SubmissionSupportTest {
         .thenReturn(modelNotLoadedAndAnotherError());
     StringWriter out = new StringWriter();
 
-    JSONObject json = submit("{\"testMode\":true}", response(out), out);
+    JSONObject json = submit(TEST_MODE_BODY, response(out), out);
 
     assertEquals("ERROR", json.getString("status"));
     assertTrue(json.getBoolean("testMode"));
@@ -1079,18 +1300,24 @@ public class Fiscal390SubmissionSupportTest {
         "aeat390goval", "390", Fiscal390SubmissionSupport.legacyValidationFileName(2026, "0A"));
   }
 
+  private static Attachment namedAttachment(String name) {
+    Attachment attachment = mock(Attachment.class);
+    when(attachment.getName()).thenReturn(name);
+    return attachment;
+  }
+
   /**
    * Only the attachments of THIS declaration named like the validation PDF — its current name or
-   * the legacy one — are looked up and removed; then the new PDF is attached under the new name.
+   * the legacy one — are looked up. The new PDF is attached under the new name; the legacy one is
+   * removed only after it is stored.
    */
   @Test
   public void testReplaceAttachedPdfRemovesOnlyTheSupersededDocument() throws Exception {
     assertEquals(VALIDATION_PDF, Fiscal390SubmissionSupport.validationFileName(2026, "0A"));
     assertEquals(LEGACY_VALIDATION_PDF,
         Fiscal390SubmissionSupport.legacyValidationFileName(2026, "0A"));
-    Attachment current = mock(Attachment.class);
-    Attachment legacy = mock(Attachment.class);
-    OBCriteria<Attachment> criteria = attachmentsCriteria(List.of(current, legacy));
+    Attachment legacy = namedAttachment(LEGACY_VALIDATION_PDF);
+    OBCriteria<Attachment> criteria = attachmentsCriteria(List.of(legacy));
 
     replaceValidationPdf();
 
@@ -1104,16 +1331,56 @@ public class Fiscal390SubmissionSupportTest {
         "name in (" + LEGACY_VALIDATION_PDF + ", " + VALIDATION_PDF + ")"), where);
     verify(criteria).setFilterOnReadableOrganization(false);
 
-    // The new PDF is stored FIRST; the superseded ones are removed only afterwards.
+    // The new PDF is stored FIRST; the superseded one is removed only afterwards.
     InOrder order = inOrder(attachManager);
     ArgumentCaptor<File> file = ArgumentCaptor.forClass(File.class);
     order.verify(attachManager).upload(any(), eq("TAB1"), eq(DECL_ID), eq("org1"),
         file.capture());
-    order.verify(attachManager).delete(current);
     order.verify(attachManager).delete(legacy);
     assertEquals(VALIDATION_PDF, file.getValue().getName());
-    verify(attachManager, times(2)).delete(any());
+    verify(attachManager, times(1)).delete(any());
     verify(obDal, never()).commitAndClose();
+  }
+
+  /**
+   * Repro (ETP-5716 live QA): a second accepted validation. The upload of the classic attachment
+   * manager OVERWRITES IN PLACE an attachment of the record with the same file name, so the
+   * previous {@code VALIDACION-390-2026-0A.pdf} row IS the row that now holds the new content —
+   * deleting it afterwards left the declaration with no PDF at all. It must never be deleted.
+   */
+  @Test
+  public void testReplaceAttachedPdfNeverDeletesTheSameNameRowTheUploadOverwrites()
+      throws Exception {
+    Attachment current = namedAttachment(VALIDATION_PDF);
+    attachmentsCriteria(List.of(current));
+
+    replaceValidationPdf();
+
+    verify(attachManager).upload(any(), eq("TAB1"), eq(DECL_ID), eq("org1"), any());
+    verify(attachManager, never()).delete(current);
+  }
+
+  /**
+   * Duplicates of the current name (left by an older version): one is kept — the upload
+   * overwrites it — and the others are removed BEFORE the upload, so the manager cannot pick a
+   * row that is then deleted. Exactly one PDF of that name remains, with the newest content.
+   */
+  @Test
+  public void testReplaceAttachedPdfCollapsesSameNameDuplicatesBeforeTheUpload()
+      throws Exception {
+    Attachment kept = namedAttachment(VALIDATION_PDF);
+    Attachment duplicate = namedAttachment(VALIDATION_PDF);
+    Attachment legacy = namedAttachment(LEGACY_VALIDATION_PDF);
+    attachmentsCriteria(List.of(kept, duplicate, legacy));
+
+    replaceValidationPdf();
+
+    InOrder order = inOrder(attachManager);
+    order.verify(attachManager).delete(duplicate);
+    order.verify(attachManager).upload(any(), eq("TAB1"), eq(DECL_ID), eq("org1"), any());
+    order.verify(attachManager).delete(legacy);
+    verify(attachManager, never()).delete(kept);
+    verify(attachManager, times(2)).delete(any());
   }
 
   /** The previous PDF cannot be removed (or looked up): the new one is attached all the same. */
@@ -1181,7 +1448,7 @@ public class Fiscal390SubmissionSupportTest {
     StringWriter out = new StringWriter();
 
     try {
-      submit("{\"testMode\":true}", response(out), out);
+      submit(TEST_MODE_BODY, response(out), out);
       fail("the RuntimeException must go on");
     } catch (IllegalStateException expected) {
       assertEquals("not a JSON object", expected.getMessage());

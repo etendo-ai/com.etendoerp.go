@@ -20,14 +20,18 @@ package com.etendoerp.go.schemaforge;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Date;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.Session;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -36,12 +40,21 @@ import org.mockito.Mockito;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.database.ExternalConnectionPool;
+import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.ad.utility.Sequence;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
+import org.openbravo.model.common.enterprise.Organization;
+
+import com.etendoerp.go.common.GoAccountResolver;
+import com.etendoerp.go.featureflags.FeatureFlagContext;
+import com.etendoerp.go.featureflags.GoFeatureFlags;
+import com.etendoerp.go.schemaforge.data.Account;
 
 /**
  * The customer's SEPA mandate is STORED on the contact, through the real NEO REST dispatch of the
@@ -60,6 +73,8 @@ import org.openbravo.model.common.businesspartner.BusinessPartner;
  *
  * @covers com.etendoerp.go.schemaforge.handlers.ContactSepaMandateDefaults
  * @covers com.etendoerp.go.schemaforge.BusinessPartnerHandler
+ * @covers com.etendoerp.go.schemaforge.SepaRemittancesFlag
+ * @covers com.etendoerp.go.common.GoAccountResolver
  */
 public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
 
@@ -86,7 +101,7 @@ public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
     setTestAdminContext();
     OBContext.setAdminMode();
     BatchService.beginCallerOwnedTransaction();
-    flag = Mockito.mockStatic(SepaRemittancesFlag.class, Mockito.CALLS_REAL_METHODS);
+    flag = Mockito.mockStatic(SepaRemittancesFlag.class);
     flag.when(SepaRemittancesFlag::isEnabled).thenReturn(true);
     ensureContactIdentifierSequence();
   }
@@ -127,7 +142,9 @@ public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
   @After
   public void rollBack() {
     try {
-      flag.close();
+      if (flag != null) {
+        flag.closeOnDemand();
+      }
       BatchService.endCallerOwnedTransaction();
       OBDal.getInstance().rollbackAndClose();
     } finally {
@@ -152,6 +169,55 @@ public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
         NeoRestTestClient.findKey(lastCreated, "obsepadMandateIdentifier"));
     assertNotNull(lastCreated.toString(),
         NeoRestTestClient.findKey(lastCreated, "obsepadMandateDate"));
+  }
+
+  /** The uncommitted account is visible to {@link GoAccountResolver#currentAccountEmail()}. */
+  @Test
+  public void contactCreationEvaluatesSepaInTheRequestSession() throws Exception {
+    flag.close();
+    String email = UUID.randomUUID() + "@example.com";
+    savePlatformAccount(email);
+    Session requestSession = OBDal.getInstance().getSession();
+    String readOnlyPool = ExternalConnectionPool.READONLY_POOL;
+    boolean hadReadOnlySession = SessionHandler.isSessionHandlerPresent(readOnlyPool);
+    OBContext requestContext = OBContext.getOBContext();
+    boolean checkedOrgAndClient = requestContext.doOrgClientAccessCheck();
+    String clientId = requestContext.getCurrentClient().getId();
+    User user = requestContext.getUser();
+    String username = user.getUsername();
+    user.setUsername(email + "+sepa");
+
+    AtomicBoolean enabled = new AtomicBoolean(true);
+    try (MockedStatic<GoFeatureFlags> provider = Mockito.mockStatic(GoFeatureFlags.class)) {
+      provider.when(() -> GoFeatureFlags.isEnabled(Mockito.eq(GoFeatureFlags.FLAG_SEPA_REMITTANCES),
+          Mockito.any(FeatureFlagContext.class))).thenAnswer(invocation -> {
+            FeatureFlagContext targeting = invocation.getArgument(1);
+            assertSame(requestSession, OBDal.getInstance().getSession());
+            assertEquals(hadReadOnlySession, SessionHandler.isSessionHandlerPresent(readOnlyPool));
+            assertSame(requestContext, OBContext.getOBContext());
+            assertTrue(requestContext.isInAdministratorMode());
+            assertEquals(checkedOrgAndClient, requestContext.doOrgClientAccessCheck());
+            assertEquals(email, targeting.getTargetingKey());
+            assertEquals(clientId,
+                targeting.getAttributes().get(FeatureFlagContext.ATTRIBUTE_CLIENT_ID));
+            return enabled.get();
+          });
+
+      String nif = randomNif();
+      BusinessPartner customer = create(new JSONObject().put("taxID", nif));
+      assertEquals(nif, storedMandateId(customer));
+      assertEquals(LocalDate.now().toString(), storedMandateDate(customer));
+
+      enabled.set(false);
+      BusinessPartner otherCustomer = create(new JSONObject().put("taxID", randomNif()));
+      assertNull(storedMandateId(otherCustomer));
+      assertNull(storedMandateDate(otherCustomer));
+    } finally {
+      user.setUsername(username);
+      if (!hadReadOnlySession && SessionHandler.isSessionHandlerPresent(readOnlyPool)) {
+        SessionHandler.getInstance().rollback(readOnlyPool);
+      }
+    }
   }
 
   /** What the caller sends always wins over the defaults. */
@@ -417,6 +483,20 @@ public class ContactSepaMandateIntegrationTest extends WeldBaseTest {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  private static void savePlatformAccount(String email) {
+    OBDal dal = OBDal.getInstance();
+    Account account = OBProvider.getInstance().get(Account.class);
+    account.setNewOBObject(true);
+    account.setClient(dal.get(Client.class, "0"));
+    account.setOrganization(dal.get(Organization.class, "0"));
+    account.setActive(true);
+    account.setEmail(email);
+    account.setName("SEPA mandate test account");
+    account.setStatus("active");
+    dal.save(account);
+    dal.flush();
+  }
 
   private BusinessPartner create(JSONObject body) throws Exception {
     String name = "SF mandate IT " + System.nanoTime();

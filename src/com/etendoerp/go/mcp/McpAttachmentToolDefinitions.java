@@ -54,7 +54,8 @@ final class McpAttachmentToolDefinitions {
       + "make it the document's MAIN attachment — the one used as the supplier's document of a "
       + "purchase invoice; the previous main one is replaced. The URL works exactly once and "
       + "expires in 10 minutes. To attach the document the user already uploaded to create the "
-      + "invoice (" + McpConstants.TOOL_NEO_REQUEST_DOCUMENT_EXTRACTION_UPLOAD + "), pass its "
+      + "invoice (" + McpConstants.TOOL_NEO_REQUEST_UPLOAD + " with purpose:'"
+      + McpConstants.PURPOSE_INVOICE_EXTRACTION + "'), pass its "
       + "staged_document_id instead of name: it is attached right away, with no link and no second "
       + "upload (use main:true for a supplier invoice). Requires write access to the document's window.";
 
@@ -75,7 +76,9 @@ final class McpAttachmentToolDefinitions {
   }
 
   /**
-   * Registers the three tools, each only for the scopes that may call it.
+   * Registers the attachment tools other than the upload request, each only for the scopes that may
+   * call it. The upload request ({@code purpose:"attachment"}) and the document-reading upload
+   * ({@code purpose:"invoice_extraction"}) are published by {@link McpUploadTools} since ETP-6568.
    *
    * @param tools      the tool list being built
    * @param specNames  the window specs the caller can address
@@ -92,7 +95,6 @@ final class McpAttachmentToolDefinitions {
       tools.add(McpDocumentPdfToolDefinition.definition(specNames));
     }
     if (canWrite) {
-      tools.add(requestAttachmentUpload(specNames));
       tools.add(deleteAttachment(specNames));
       addSendEmail(tools, specNames);
       addDocumentExtraction(tools, specNames);
@@ -103,7 +105,6 @@ final class McpAttachmentToolDefinitions {
   private static void addDocumentExtraction(List<McpToolDefinition> tools, List<String> specNames) {
     List<String> offered = McpOcrToolDefinitions.supportedSpecs(specNames);
     if (!offered.isEmpty()) {
-      tools.add(McpOcrToolDefinitions.requestUpload(offered));
       tools.add(McpOcrToolDefinitions.extract(offered));
     }
   }
@@ -116,6 +117,14 @@ final class McpAttachmentToolDefinitions {
     }
   }
 
+  /**
+   * The pre-ETP-6568 {@code etendo_request_attachment_upload} definition. No longer published; it
+   * stays so the unknown-argument guard of the old name keeps judging calls against the schema the
+   * tool always had.
+   *
+   * @param specNames the window specs to offer
+   * @return the definition
+   */
   static McpToolDefinition requestAttachmentUpload(List<String> specNames) {
     Map<String, Object> props = documentProps(specNames);
     props.put(McpAttachmentTools.PARAM_NAME, stringProp("The file name WITH its extension, e.g. "

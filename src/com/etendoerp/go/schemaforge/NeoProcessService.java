@@ -862,18 +862,11 @@ public class NeoProcessService {
       String docAction = DocActionResolution.requestedDocAction(params);
       String tabId = params.optString(INP_TAB_ID, null);
       boolean docActionOnRecord = docAction != null && tabId != null;
+      NeoResponse refused = DbProcedurePreChecks.refusal(process, params, tabId, recordId, docAction);
+      if (refused != null) {
+        return refused;
+      }
       if (docActionOnRecord) {
-        // ETP-6013 — Reactivate on a draft is refused with an explanation, not the procedure's
-        // ActionNotSupported. Before anything is written on the record.
-        NeoResponse notReactivatable = DocActionReactivationRule.refusal(tabId, recordId, docAction);
-        if (notReactivatable != null) {
-          return notReactivatable;
-        }
-        // ETP-5783 — a document already in the status this action leads to has nothing to run.
-        NeoResponse alreadyApplied = DocActionIdempotency.alreadyApplied(tabId, recordId, docAction);
-        if (alreadyApplied != null) {
-          return alreadyApplied;
-        }
         setDocAction(tabId, recordId, docAction);
       }
 

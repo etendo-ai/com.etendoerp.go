@@ -263,11 +263,15 @@ public class FinancialAccountsPageHandler implements NeoHandler {
           + " UNION ALL "
           + "SELECT c.fin_financial_account_id, 'BANK_CONNECTION' "
           + "  FROM psd2_finacc_connection c "
-          + " WHERE c.ad_client_id = ? AND c.ad_org_id = ANY (?)";
+          + " WHERE c.ad_client_id = ? AND c.ad_org_id = ANY (?) "
+          + " UNION ALL "
+          + "SELECT rm.fin_financial_account_id, 'REMITTANCES' "
+          + "  FROM rem_remittance rm "
+          + " WHERE rm.ad_client_id = ? AND rm.ad_org_id = ANY (?)";
 
   /** Number of {@code UNION ALL} branches in {@link #DELETE_BLOCKERS_BY_ACCOUNT_SQL}, each bound
    *  with (clientId, orgs) — kept in sync manually with the SQL above. */
-  private static final int DELETE_BLOCKERS_SQL_BRANCH_COUNT = 10;
+  private static final int DELETE_BLOCKERS_SQL_BRANCH_COUNT = 11;
 
   /** Maps each {@code DELETE_BLOCKERS_BY_ACCOUNT_SQL} reason code to the exact wording
    *  {@code FinancialAccountDeleteSupport.findDeleteBlockers} uses for the same check, so the
@@ -286,6 +290,7 @@ public class FinancialAccountsPageHandler implements NeoHandler {
         FinancialAccountDeleteSupport.REASON_BANK_FILE_EXCEPTIONS);
     DELETE_BLOCKER_REASON_BY_CODE.put("BPARTNER_DEFAULT", FinancialAccountDeleteSupport.REASON_BPARTNER_DEFAULT);
     DELETE_BLOCKER_REASON_BY_CODE.put("BANK_CONNECTION", FinancialAccountDeleteSupport.REASON_BANK_CONNECTION);
+    DELETE_BLOCKER_REASON_BY_CODE.put("REMITTANCES", FinancialAccountDeleteSupport.REASON_REMITTANCES);
   }
 
   @Override
