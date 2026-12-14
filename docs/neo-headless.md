@@ -1163,6 +1163,7 @@ rethrew (`WHEN OTHERS … RAISE EXCEPTION '%', SQLERRM` loses the original `40P0
 | FK violation (`23503`) on a `DELETE` | `409` | `record_in_use` | translated constraint or `ForeignKeyViolation` AD message, generic if unavailable |
 | FK violation on any other verb, Hibernate `TransientObjectException`, an unknown id in the body (core's import-set error keyed `id`, recognised by its fixed `New object … refered to but not present in the import set` template — core's body has no category, and `id` alone also carries invalid property paths) | `400` | `unknown_reference` | generic, **byte-identical for a missing and a foreign id** |
 | check violation (`23514`), data exception (class `22`) | `422` | `invalid_value` | translated constraint or AD message, generic if unavailable |
+| a `java.text.ParseException` anywhere in the chain — a value the caller sent could not be parsed, e.g. an `updated` token core cannot read (core wraps it in a plain `OBException("Exception when updating …")`; ETP-6278, it was a `500`) | `422` | `invalid_value` | generic |
 | `OBSecurityException` / `SecurityException` | `403` | `forbidden` | generic |
 | deadlock (`40P01`), serialization failure (`40001`), or a `P0001` whose primary line is PostgreSQL's deadlock / serialization text (a PL/pgSQL function rethrew it) | `409` | `retryable_conflict` | generic — retry. follow-up: Investigate the C_OrderLine insert deadlock on concurrent sales order line creation |
 | statement timeout (`57014`), connection (class `08`), resources (class `53`), shutdown (`57P0x`) | `503` | `service_unavailable` | generic — retry later |
@@ -1193,7 +1194,20 @@ Rules every funnel follows:
   is committed yet, so there it is classified as usual. A customization or process that commits
   internally *before* throwing is not detectable structurally; its refusal is still classified.
 - **One log line per refusal.** A 4xx logs one `WARN` with the class and keys, no stack trace. A 5xx
-  logs `ERROR` with the stack trace.
+  logs `ERROR` with the stack trace. A write-failure line (`Write failed: <status> <code>` /
+  `Write refused: <status> <code>`) carries, appended after that prefix, the context of the write
+  (ETP-6278): ` [operation=PUT entity=Order tab=<AD_Tab_ID> window=<AD_Window_ID> record=<id>
+  batch=true cause=NullPointerException]`. `operation` is `POST`/`PUT`/`DELETE`; `batch=true` appears
+  only inside a caller-owned (batch) transaction; `cause` is the simple class name of the deepest
+  throwable in the chain, never its message — the stack trace reaches Datadog as separate, partial
+  `line_kind:stacktrace` events, so this is what says *why* on the line itself; a key with no value (a POST has no `record`) is left out; a value that is not
+  a plain opaque id (`[A-Za-z0-9_-]{1,64}`) is logged as `[invalid]`. The request route comes from the
+  `neo_spec` / `neo_entity` MDC keys (`NeoRequestLogContext.route`, opened by `NeoServlet` and
+  `McpToolRouter`; `/sws/neo/batch` has `neo_spec=batch` and no `neo_entity`). The throwable passed to
+  log4j is unchanged, and `NeoBatchJsonDataService` no longer puts the request body in its
+  "Infinite loop in flushing" message. The exception text of a database failure can still carry data
+  values: follow-up: Redact data values from the exception text of NEO server-error logs.
+  follow-up: Find the root cause of the NEO write server errors from the contextual logs.
 - **Translation in the request's language.** `NeoMessageTranslator.translateDbMessage` translates
   through core's `translateError` with the `OBContext` language, after the rollback so it reads
   `AD_Message` on a usable session. Inside `/batch` the refusal is translated again once the batch
@@ -8697,7 +8711,46 @@ The parent of a create, per channel: REST single takes body `parentId` (the SPA)
 }
 ```
 
-Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. The row carries nothing that tells F1 from F5 (that lives only in the XML), so plain ids are returned. `aeatsiiFacturaId` is kept for compatibility; TBAI and Verifactu are unchanged. Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
+Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. Plain ids are returned (rows written before record identification carry no type/number). `aeatsiiFacturaId` is kept for compatibility; TBAI and Verifactu are unchanged. Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
+
+**The record of each row — `aeatsiiFacturaRecords`.** Alongside the ids, `enrich` stamps one object per active `aeatsii_facturas` row, oldest first: `id` (the row id, which is the `c_file.ad_record_id` of the `…_EnvioNNN.xml` / `…_RespuestaNNN.xml` attached to it), `recordType`, `recordNumber`, `status` (the `estado` code) and `errorMessage` (the AEAT `motivo`); missing values are empty strings.
+
+```json
+"aeatsiiFacturaRecords": [
+  { "id": "A1…", "recordType": "F1", "recordNumber": "FWD-77", "status": "CO", "errorMessage": "" },
+  { "id": "B2…", "recordType": "F5", "recordNumber": "26ES…01", "status": "IN", "errorMessage": "El NIF no está identificado…" }
+]
+```
+
+Each row is one send attempt of one record, so the SIF tab joins every SII attachment to its row by the attachment's record id and shows on it the type and state of the attempt that produced it — **Tipo** (the invoice type only; `recordNumber` is returned but not displayed) and **Estado** (status badge, with `errorMessage` under the response file only); an older rejected attempt keeps reading "Incorrecto" next to the later accepted one. The generic attachments endpoint is untouched: the join happens in the SPA, from this invoice-specific key. Queried apart from `aeatsiiFacturaIds` on purpose: on an SII module that predates record identification `record_type` does not exist, that query fails and only this key is absent. Not behind any flag.
+
+##### Per-record SII state — `aeatsiiRecords` (ETP-6284, CP-42/CP-43)
+
+The SII module (`org.openbravo.module.sii`) now writes on every `aeatsii_facturas` row which record it answers: `RECORD_TYPE` (the `TipoFactura` sent: F1, F5, LC…) and `RECORD_NUMBER` (the `NumSerieFacturaEmisor` sent: the DUA for F5/LC, the supplier invoice number for F1), for every send path (manual `MultiEnvioFactura`, `MultiInvoiceSIIModification`, background `SendInvoicesGroupsToAEAT`) and for ordinary single-record invoices too. Its `SIIRecordStatus` derives the latest state per record; the rules (header = worst latest state; "Enviar a SII" on a sent invoice re-sends as A0 only the records that never reached the AEAT while the registral flag is off; the registral flag and `AEATSII_REACTIVATE_INV` read "any record accepted"; a registral send goes A1 for accepted records and A0 for the rest, in two requests) live there and in the module's AD (auxiliary input `AEATSII_AnyRecordAccepted`). Rows without identity (sent before this change, or written by a query / duplicate correction / unsubscription) fall back to the previous one-unit behaviour.
+
+`SifSubRecordAttachments.enrich` stamps that state as `aeatsiiRecords`, latest row per record in first-appearance order, calling `SIIRecordStatus.historyOf` (DAL, not the JDBC lookups above):
+
+```json
+"aeatsiiRecords": [
+  { "type": "F5", "number": "26ES…01", "estado": "CO", "motivo": "", "comunicacion": "A0",
+    "created": "2026-12-10T09:12:01Z", "accepted": true, "pending": false },
+  { "type": "F1", "number": "FWD-77", "estado": "IN", "motivo": "El NIF no está identificado…",
+    "comunicacion": "A0", "created": "2026-12-10T09:12:01Z", "accepted": false, "pending": true }
+]
+```
+
+`accepted` = latest state CO/AE; `pending` = the record never reached the AEAT, so "Enviar a SII" sends it again as A0. The key is **absent** when the invoice has no identified record; the SPA then uses the header status as before. Fail-safe like the other keys (including a runtime whose SII module predates `SIIRecordStatus`: the `LinkageError` is caught). `aeatsiiRecords` is detail-only (one DAL read per invoice). List rows carry instead the stored computed column `C_Invoice.EM_ETGO_Sii_Pending_Records` (`eTGOSiiPendingRecords` on the `sales-invoice` / `purchase-invoice` headers, read-only): function `ETGO_SII_PENDING_RECORDS(c_invoice_id)` applies the same `pending` rule in SQL ('Y' / 'N', total, `EXCEPTION WHEN OTHERS` → 'N'), `Computation_Mode = 'S'`, `Refresh_Mode = 'S'`, one dependency on `AEATSII_FACTURAS` (insert / delete, update watching `Estado`, `Record_Type`, `Record_Number`, `Isactive`; resolver `SELECT COALESCE(NEW.c_invoice_id, OLD.c_invoice_id) FROM dual`). It lives in this module, not in the SII module, because the Classic SII module also runs on cores without the EPL-1807 engine; this module therefore declares an `AD_MODULE_DEPENDENCY` on Spain SII. The SPA row kebab uses it to offer "Enviar a SII" without a per-row request. No GO handler changed for the send itself: `SiiSendHandler` still routes to `MultiEnvioFactura` (flag off) or `MultiInvoiceSIIModification` (flag on), and the per-record selection happens inside them, identically on REST, batch and MCP.
+
+**Partly accepted send is a warning (ETP-6284).** `MultiEnvioFactura` counts successes per AEAT response line, not per invoice, so an import invoice sent as F1 + F5 whose F1 the AEAT rejected (live repro FC1000110: F1 rejected with 1117, F5 accepted, header `IN`) answered `severity: success` and the SPA said "Enviado al SII correctamente". `SiiSendHandler` now passes every send answer (both routes) through `SiiSendOutcome.apply`: on a 2xx answer it reads the `aeatsii_facturas` rows this send wrote (created at or after the moment the send started, via `SIIRecordStatus`; an invoice with no identified record falls back to its header `aeatsiiEstado`), and when the newest state of any of them is `IN` (rejected) or `AE` (accepted with errors) the body becomes:
+
+```json
+{ "status": "warning",
+  "message": "Enviado al SII, pero la AEAT rechazó algunos registros: F1: Error en el bloque de la Contraparte…",
+  "messages": [{ "type": "warning", "text": "<same text>" }],
+  "siiRecordIssues": [{ "type": "F1", "number": "3242342342", "estado": "IN", "motivo": "Error en el bloque…" }] }
+```
+
+The HTTP status stays 200 (the invoice was sent). `message` is worded in the request language captured before the Classic call (catalog-only keys `ETGO_SiiSendRecordsRejected` / `ETGO_SiiSendRecordsAcceptedWithErrors`, `IN` records first). Records this send did not write (an accepted record that is never resent) are not reported, so an old `AE` does not reappear when a pending record is resent. All accepted → the answer is untouched. A send the process refuses (every record rejected, a validation error) is already a 4xx and is untouched too. Same on REST and MCP: both reach the action through the invoice header customization.
 
 ##### Document exchange rate (ETP-5840)
 
