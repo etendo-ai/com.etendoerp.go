@@ -54,12 +54,18 @@ public final class AttributeListQuery {
    * @param context the REST list read context; its AD tab identifies the target table, and its default list path
    *                remembered the DAL params the list is fetched with
    * @return the page, or {@code null} when the request names no attribute filter or sort
-   * @throws IllegalArgumentException when an attribute parameter is invalid, or the request is not a list read
+   * @throws IllegalArgumentException when an attribute parameter is invalid, the request carries an {@code id}
+   *     (a read by id has no list read predicate), or it is not a list read
    */
   public static NeoListPage page(NeoContext context) {
     Map<String, String> q = context.getQueryParams();
     if (!AttributeListRequest.applies(q)) {
       return null;
+    }
+    // A query-string id makes this a read by id, which carries no list read predicate
+    // (NeoReadPredicates.forRestListGet): the page and its count must not run without it.
+    if (context.isReadById()) {
+      throw new IllegalArgumentException("Custom-field filters and sorting cannot be combined with id");
     }
     if (!CustomFieldTargets.isHeaderRequest(context)) {
       throw new IllegalArgumentException("Custom fields are not available for this window");

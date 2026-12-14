@@ -19,6 +19,7 @@ package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -68,10 +69,13 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
  * Hibernate emits to {@code build/poc/*.sql}; this fixture is for query correctness, not scale measurements.
  *
  * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
+ * @covers com.etendoerp.go.attributes.AttributeListQuery
  */
 public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
+  /** QA Testing sample client: another tenant, never readable from client A. */
+  private static final String CLIENT_B = "4028E6C72959682B01295A070852010D";
   private static final Path OUT = Path.of("build", "poc");
   private static final int PAGE = 50;
   private static final int MATCHING_PRODUCTS = PAGE * 4;
@@ -347,6 +351,55 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(Set.of(midnight, afternoon), new HashSet<>(range.getIds()));
   }
 
+  /**
+   * The attribute page starts from the list's own query, so the entity's read predicate (Product: no system category)
+   * and the session's readable clients still apply: a matching value on a hidden product or on another client's
+   * product is neither listed nor counted.
+   */
+  @Test
+  public void theAttributePageKeepsTheReadPredicateAndTheTenantFilters() {
+    String definition = newDefinition("rp", "N", 95);
+    String visible = newProduct("RP_VISIBLE");
+    String hidden = newProduct("RP_SYSCAT");
+    Product hiddenProduct = OBDal.getInstance().get(Product.class, hidden);
+    hiddenProduct.setProductCategory(OBDal.getInstance().get(ProductCategory.class, newCategory("SYSTEM", true)));
+    newValue(visible, definition, null, BigDecimal.ONE);
+    newValue(hidden, definition, null, BigDecimal.ONE);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    Object[] otherClientProduct = (Object[]) OBDal.getInstance().getSession()
+        .createNativeQuery("select m_product_id, ad_org_id from m_product where ad_client_id = '" + CLIENT_B
+            + "' order by m_product_id limit 1").uniqueResult();
+    assertTrue("client B needs a product", otherClientProduct != null);
+    exec("insert into etgo_attr_record_value (etgo_attr_record_value_id, ad_client_id, ad_org_id, isactive, created,"
+        + " createdby, updated, updatedby, record_id, etgo_attr_def_id, value_number) values (get_uuid(), '" + CLIENT_B
+        + "', '" + otherClientProduct[1] + "', 'Y', now(), '100', now(), '100', '" + otherClientProduct[0] + "', '"
+        + definition + "', 1)");
+    asClientA();
+
+    NeoListPage page = dateListPage(Map.of("attrFilters",
+        "[{\"definitionId\":\"" + definition + "\",\"operator\":\"equals\",\"value\":1}]"));
+
+    assertEquals(List.of(visible), page.getIds());
+    assertEquals(1, page.getTotalRows());
+  }
+
+  /** A query-string id makes the request a read by id, which has no list read predicate: refused before any query. */
+  @Test
+  public void attributeParametersWithAQueryStringIdAreRefused() {
+    Map<String, String> params = new HashMap<>(Map.of("attrSortDef", defNumber, "id", sampleProduct,
+        "_noCount", "false"));
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).httpMethod("GET").queryParams(params).build();
+    try {
+      listPage(context);
+      fail("an attribute page with a query-string id must be refused");
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("cannot be combined with id"));
+    }
+  }
+
   private static NeoListPage dateListPage(Map<String, String> filter) {
     Map<String, String> params = new HashMap<>(filter);
     params.put("_startRow", "0");
@@ -397,10 +450,15 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   }
 
   private String newCategory() {
+    return newCategory("", false);
+  }
+
+  private String newCategory(String suffix, boolean systemCategory) {
     ProductCategory category = OBProvider.getInstance().get(ProductCategory.class);
-    category.setSearchKey(marker + "_CATEGORY");
-    category.setName(marker + "_CATEGORY");
+    category.setSearchKey(marker + "_CATEGORY" + suffix);
+    category.setName(marker + "_CATEGORY" + suffix);
     category.setPlannedMargin(BigDecimal.ZERO);
+    category.set("etgoIssystemcategory", systemCategory);
     OBDal.getInstance().save(category);
     return category.getId();
   }
