@@ -50,6 +50,8 @@ import org.openbravo.model.ad.utility.Attachment;
 import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.schemaforge.NeoAttachmentAuthorizer.Access;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 
 /**
  * ETP-4570 — SEC-11b parent-record authorization matrix (ADR-0003 scenarios S1–S8) for
@@ -75,6 +77,9 @@ public class NeoAttachmentParentAuthorizationTest {
   private static final String OWN_ORG = "org-own";
   private static final String OTHER_ORG = "org-other";
   private static final String OTHER_CLIENT = "client-other";
+  /** {@code ETGO_Fiscal_Decl}, the support table of {@link GoFeature#FISCAL_MODELS}. */
+  private static final String FISCAL_DECL_TABLE_ID = "F8B5925363A64980B7522FFD98A1628B";
+  private static final String FISCAL_DECL_TABLE_NAME = "ETGO_Fiscal_Decl";
 
   /** Releases inline mocks, like the neighbouring tests. */
   @After
@@ -238,7 +243,143 @@ public class NeoAttachmentParentAuthorizationTest {
     }
   }
 
+  // ── proxied tables (ETP-5540, QA CP-4 / CP-5) ──────────────────────────────
+
+  /**
+   * Finance reaches the fiscal models through Tax Report and holds no window on
+   * {@code ETGO_Fiscal_Decl}, so it has no entity access to it: the fiscal-models feature must
+   * stand in for it, or listing and uploading a justificante answer the uniform 404.
+   */
+  @Test
+  public void fiscalDeclarationParentIsReachableThroughTheTaxReportProxy() {
+    try (Env env = fiscalDeclEnv(parent(OWN_CLIENT, OWN_ORG, true))) {
+      env.entityReadable = false;
+      env.entityWritable = false;
+      env.proxyMethods = Set.of("GET", "POST");
+      assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.READ));
+      assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.WRITE));
+      assertNotNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.READ));
+      assertNotNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.WRITE));
+    }
+  }
+
+  /** A read-only proxy grant stands in for read entity access only: WRITE needs it editable. */
+  @Test
+  public void readOnlyProxyAccessAllowsReadButNotWrite() {
+    try (Env env = fiscalDeclEnv(parent(OWN_CLIENT, OWN_ORG, true))) {
+      env.entityReadable = false;
+      env.entityWritable = false;
+      env.proxyMethods = Set.of("GET");
+      assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.READ));
+      assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.WRITE));
+      assertNotNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.READ));
+      assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.WRITE));
+    }
+  }
+
+  /** A role with neither entity access nor the proxy window (e.g. Purchases) stays denied. */
+  @Test
+  public void noEntityAccessAndNoProxyAccessIsDeniedForReadAndWrite() {
+    try (Env env = fiscalDeclEnv(parent(OWN_CLIENT, OWN_ORG, true))) {
+      env.entityReadable = false;
+      env.entityWritable = false;
+      assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.READ));
+      assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.WRITE));
+      assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.READ));
+      assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.WRITE));
+    }
+  }
+
+  /** The proxy grant does not leak to a table no feature declares, which never queries feature access. */
+  @Test
+  public void proxyAccessDoesNotApplyToANonProxiedTable() {
+    try (Env env = new Env(parent(OWN_CLIENT, OWN_ORG, true))) {
+      env.entityReadable = false;
+      env.entityWritable = false;
+      env.proxyMethods = Set.of("GET", "POST");
+      assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(TABLE_NAME, RECORD_ID, Access.READ));
+      assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(TABLE_NAME, RECORD_ID, Access.WRITE));
+      assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.READ));
+      assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.WRITE));
+      env.featureAccess.verify(() -> GoFeatureAccess.hasAccess(any(GoFeature.class), anyString()),
+          Mockito.never());
+    }
+  }
+
+  /** Only the entity-access step is replaced: the record must still be visible to the tenant. */
+  @Test
+  public void proxyAccessStillRejectsAParentInANonReadableOrganization() {
+    try (Env env = proxyOnlyEnv(parent(OWN_CLIENT, OTHER_ORG, true))) {
+      assertDeniedThroughProxy(Access.READ);
+      assertDeniedThroughProxy(Access.WRITE);
+    }
+  }
+
+  @Test
+  public void proxyAccessStillRejectsACrossClientParent() {
+    try (Env env = proxyOnlyEnv(parent(OTHER_CLIENT, OWN_ORG, true))) {
+      assertDeniedThroughProxy(Access.READ);
+      assertDeniedThroughProxy(Access.WRITE);
+    }
+  }
+
+  @Test
+  public void proxyAccessStillRejectsAnInactiveParent() {
+    try (Env env = proxyOnlyEnv(parent(OWN_CLIENT, OWN_ORG, false))) {
+      assertDeniedThroughProxy(Access.READ);
+      assertDeniedThroughProxy(Access.WRITE);
+    }
+  }
+
+  @Test
+  public void proxyAccessStillRequiresAWritableOrganizationForWrite() {
+    try (Env env = proxyOnlyEnv(parent(OWN_CLIENT, OWN_ORG, true))) {
+      env.writableOrgs = Set.of();
+      assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.READ));
+      assertDeniedThroughProxy(Access.WRITE);
+    }
+  }
+
+  /** Entity access short-circuits: the feature access is not even looked up. */
+  @Test
+  public void entityAccessSkipsTheProxyLookup() {
+    try (Env env = fiscalDeclEnv(parent(OWN_CLIENT, OWN_ORG, true))) {
+      assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.READ));
+      assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
+          Access.WRITE));
+      env.featureAccess.verify(() -> GoFeatureAccess.hasAccess(any(GoFeature.class), anyString()),
+          Mockito.never());
+    }
+  }
+
   // ── helpers ────────────────────────────────────────────────────────────────
+
+  /** Fiscal-declaration Env where only the proxy (full) grants access, never the entity. */
+  private static Env proxyOnlyEnv(BaseOBObject parent) {
+    Env env = fiscalDeclEnv(parent);
+    env.entityReadable = false;
+    env.entityWritable = false;
+    env.proxyMethods = Set.of("GET", "POST");
+    return env;
+  }
+
+  private static void assertDeniedThroughProxy(Access access) {
+    assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID, access));
+    assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, access));
+  }
+
+  /** An {@link Env} whose attachment table is {@code ETGO_Fiscal_Decl}, the proxied table. */
+  static Env fiscalDeclEnv(BaseOBObject parent) {
+    return new Env(parent, FISCAL_DECL_TABLE_ID, FISCAL_DECL_TABLE_NAME);
+  }
 
   static BaseOBObject parent(String clientId, String orgId, boolean active) {
     BaseOBObject row = mock(BaseOBObject.class, withSettings()
@@ -262,6 +403,7 @@ public class NeoAttachmentParentAuthorizationTest {
         mockStatic(NeoAttachmentsHelper.class, Mockito.CALLS_REAL_METHODS);
     final OBDal dal = mock(OBDal.class);
     final OBContext context = mock(OBContext.class);
+    final MockedStatic<GoFeatureAccess> featureAccess = mockStatic(GoFeatureAccess.class);
     final MockedStatic<NeoAttachmentAuthorizer> authorizer =
         mockStatic(NeoAttachmentAuthorizer.class, Mockito.CALLS_REAL_METHODS);
     final Entity entity = mock(Entity.class);
@@ -271,19 +413,25 @@ public class NeoAttachmentParentAuthorizationTest {
     boolean entityWritable = true;
     String[] readableOrgs = {OWN_ORG};
     Set<String> writableOrgs = Set.of(OWN_ORG);
+    /** HTTP methods the role is allowed on the fiscal-models GO feature; none by default. */
+    Set<String> proxyMethods = Set.of();
 
     Env(BaseOBObject parent) {
+      this(parent, TABLE_ID, TABLE_NAME);
+    }
+
+    Env(BaseOBObject parent, String tableId, String tableName) {
       obDal.when(OBDal::getInstance).thenReturn(dal);
       obContext.when(OBContext::getOBContext).thenReturn(context);
       ModelProvider provider = mock(ModelProvider.class);
       model.when(ModelProvider::getInstance).thenReturn(provider);
-      when(provider.getEntityByTableId(TABLE_ID)).thenReturn(entity);
+      when(provider.getEntityByTableId(tableId)).thenReturn(entity);
       when(entity.getName()).thenReturn(ENTITY_NAME);
       helper.when(() -> NeoAttachmentsHelper.resolveTableId(anyString())).thenAnswer(inv ->
-          TABLE_NAME.equalsIgnoreCase(inv.getArgument(0)) ? TABLE_ID : "OTHER-TABLE");
+          tableName.equalsIgnoreCase(inv.getArgument(0)) ? tableId : "OTHER-TABLE");
       Table table = mock(Table.class);
-      when(table.getId()).thenReturn(TABLE_ID);
-      when(table.getDBTableName()).thenReturn(TABLE_NAME);
+      when(table.getId()).thenReturn(tableId);
+      when(table.getDBTableName()).thenReturn(tableName);
       when(attachment.getTable()).thenReturn(table);
       when(attachment.getRecord()).thenReturn(RECORD_ID);
       Client c = mock(Client.class);
@@ -300,11 +448,15 @@ public class NeoAttachmentParentAuthorizationTest {
       when(context.getWritableOrganizations()).thenAnswer(inv -> writableOrgs);
       authorizer.when(() -> NeoAttachmentAuthorizer.hasEntityAccess(any(), any(), any()))
           .thenAnswer(inv -> inv.getArgument(2) == Access.WRITE ? entityWritable : entityReadable);
+      featureAccess.when(() -> GoFeatureAccess.hasAccess(any(GoFeature.class), anyString()))
+          .thenAnswer(inv -> GoFeature.FISCAL_MODELS == inv.getArgument(0)
+              && proxyMethods.contains(inv.getArgument(1)));
     }
 
     @Override
     public void close() {
       authorizer.close();
+      featureAccess.close();
       helper.close();
       model.close();
       obContext.close();
