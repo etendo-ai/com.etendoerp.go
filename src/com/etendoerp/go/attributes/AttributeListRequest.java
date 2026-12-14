@@ -29,8 +29,10 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /** Parses and validates attribute filter/sort query parameters without accessing the DAL. */
@@ -88,6 +90,36 @@ public final class AttributeListRequest {
   public static final String CODE_WITH_LIST_CRITERIA = "custom_fields_with_list_criteria";
   /** Message key of that refusal ({@code neo_hints_*.properties}). */
   public static final String MSG_WITH_LIST_CRITERIA = "ETGO_CustomFieldsWithListCriteria";
+
+  /** {@code error.code} of attribute filter/sort parameters on a read by id ({@code ?id=} or the path). */
+  public static final String CODE_WITH_RECORD_ID = "custom_fields_with_record_id";
+  /** Message key of that refusal ({@code neo_hints_*.properties}). */
+  public static final String MSG_WITH_RECORD_ID = "ETGO_CustomFieldsWithRecordId";
+  /** {@code error.code} of a malformed attribute list parameter; its message key names what is wrong. */
+  public static final String CODE_INVALID_PARAMETER = "custom_fields_invalid_parameter";
+
+  // Message keys of the malformed-parameter refusals (neo_hints_*.properties, ETP-6591).
+  static final String MSG_INVALID_DEFINITION_ID = "ETGO_CustomFieldsInvalidDefinitionId";
+  static final String MSG_SORT_DIRECTION = "ETGO_CustomFieldsSortDirection";
+  static final String MSG_FILTERS_NOT_ARRAY = "ETGO_CustomFieldsFiltersNotArray";
+  static final String MSG_TOO_MANY_FILTERS = "ETGO_CustomFieldsTooManyFilters";
+  static final String MSG_FILTER_NOT_OBJECT = "ETGO_CustomFieldsFilterNotObject";
+  static final String MSG_MIXED_FILTER_FORMS = "ETGO_CustomFieldsMixedFilterForms";
+  static final String MSG_OPERATOR_NOT_FOR_TYPE = "ETGO_CustomFieldsOperatorNotForType";
+  static final String MSG_OPERATOR_TAKES_NO_VALUE = "ETGO_CustomFieldsOperatorTakesNoValue";
+  static final String MSG_BETWEEN_NEEDS_RANGE = "ETGO_CustomFieldsBetweenNeedsRange";
+  static final String MSG_OPERATOR_NEEDS_VALUE = "ETGO_CustomFieldsOperatorNeedsValue";
+  static final String MSG_VALUE_LIST_NOT_FOR_TYPE = "ETGO_CustomFieldsValueListNotForType";
+  static final String MSG_VALUE_LIST_SIZE = "ETGO_CustomFieldsValueListSize";
+  static final String MSG_VALUE_LIST_ENTRIES = "ETGO_CustomFieldsValueListEntries";
+  static final String MSG_EMPTY_OPERAND = "ETGO_CustomFieldsEmptyOperand";
+  static final String MSG_RANGE_REVERSED = "ETGO_CustomFieldsRangeReversed";
+  static final String MSG_PREFIX_TEXT_ONLY = "ETGO_CustomFieldsPrefixTextOnly";
+  static final String MSG_RANGE_NUMBER_OR_DATE_ONLY = "ETGO_CustomFieldsRangeNumberOrDateOnly";
+  static final String MSG_EQUALS_COMBINED = "ETGO_CustomFieldsEqualsCombined";
+  static final String MSG_FILTER_WITHOUT_OPERAND = "ETGO_CustomFieldsFilterWithoutOperand";
+  static final String MSG_NOT_A_NUMBER = "ETGO_CustomFieldsNotANumber";
+  static final String MSG_NOT_A_DATE = "ETGO_CustomFieldsNotADate";
 
   /** The value-fetch parameters that never read the attribute parameters (accepted debt of the flag). */
   static final List<String> VALUE_FETCH_PARAMETERS = List.of("_distinct", "_summary");
@@ -203,8 +235,33 @@ public final class AttributeListRequest {
     return null;
   }
 
-  private static NeoResponse error(String code, String key) {
-    return NeoErrorResponses.toResponse(400, code, NeoMessageText.text(key), List.of(key));
+  /**
+   * The refusal of attribute filter/sort parameters on a read by id ({@code ?id=} or {@code /<entity>/<id>}): 400
+   * {@code custom_fields_with_record_id}. A read by id is not a list, so they would otherwise be ignored in silence
+   * (the path id) or run without the list read predicate (the query-string id).
+   *
+   * @param context the NEO request; {@code null} is untouched
+   * @return the 400 response, or {@code null} when the request names no attribute filter or sort or is not a read by id
+   */
+  public static NeoResponse refusalWithRecordId(NeoContext context) {
+    boolean withId = context != null && applies(context.getQueryParams()) && context.isReadById();
+    return withId ? error(CODE_WITH_RECORD_ID, MSG_WITH_RECORD_ID) : null;
+  }
+
+  private static NeoResponse error(String code, String key, Object... args) {
+    return NeoErrorResponses.toResponse(400, code, NeoMessageText.text(key, args), List.of(key));
+  }
+
+  /**
+   * A malformed attribute list parameter: a 400 {@code custom_fields_invalid_parameter} worded in the request language
+   * and keyed by {@code key}, thrown so the list GET answers it as is.
+   *
+   * @param key  the message key ({@code neo_hints_*.properties})
+   * @param args the placeholder values, in order
+   * @return the refusal to throw
+   */
+  static NeoRefusalException invalid(String key, Object... args) {
+    return new NeoRefusalException(error(CODE_INVALID_PARAMETER, key, args), key);
   }
 
   /**
@@ -214,7 +271,8 @@ public final class AttributeListRequest {
    * @param params      the request query parameters
    * @param definitions resolves a definition id to its checked definition; throws when it is not usable
    * @return the parsed request
-   * @throws IllegalArgumentException when a parameter is malformed or does not fit the definition's type
+   * @throws NeoRefusalException (400 {@value #CODE_INVALID_PARAMETER}) when a parameter is malformed or does not fit
+   *     the definition's type
    */
   public static AttributeListRequest parse(Map<String, String> params,
       Function<String, Definition> definitions) {
@@ -230,7 +288,7 @@ public final class AttributeListRequest {
       request.sortDefinition = definitions.apply(checkedId(params.get(SORT_DEF), SORT_DEF));
       String direction = params.getOrDefault(SORT_DIR, "asc").toLowerCase();
       if (!"asc".equals(direction) && !"desc".equals(direction)) {
-        throw new IllegalArgumentException(SORT_DIR + " must be asc or desc");
+        throw invalid(MSG_SORT_DIRECTION, SORT_DIR);
       }
       request.descending = "desc".equals(direction);
     }
@@ -242,15 +300,15 @@ public final class AttributeListRequest {
     try {
       array = new JSONArray(raw);
     } catch (JSONException e) {
-      throw new IllegalArgumentException(FILTERS + " must be a JSON array of filter objects");
+      throw invalid(MSG_FILTERS_NOT_ARRAY, FILTERS);
     }
     if (array.length() > MAX_FILTERS) {
-      throw new IllegalArgumentException(FILTERS + " supports at most " + MAX_FILTERS + " filters");
+      throw invalid(MSG_TOO_MANY_FILTERS, FILTERS, MAX_FILTERS);
     }
     for (int index = 0; index < array.length(); index++) {
       Object item = array.opt(index);
       if (!(item instanceof JSONObject)) {
-        throw new IllegalArgumentException(FILTERS + " entries must be objects");
+        throw invalid(MSG_FILTER_NOT_OBJECT, FILTERS);
       }
       JSONObject json = (JSONObject) item;
       String id = checkedId(json.optString("definitionId", null), FILTERS + "[" + index + "].definitionId");
@@ -260,8 +318,7 @@ public final class AttributeListRequest {
       if (!json.has(KEY_OPERATOR)) {
         parsedFilters.add(parseFilter(definition, legacy));
       } else if (legacy.hasMin || legacy.hasMax || legacy.hasPrefix || legacy.hasEquals) {
-        throw new IllegalArgumentException(FILTERS + "[" + index + "] uses operator together with min, max, prefix"
-            + " or equals; send one form only");
+        throw invalid(MSG_MIXED_FILTER_FORMS, FILTERS + "[" + index + "]");
       } else {
         parsedFilters.add(parseOperatorFilter(definition, json));
       }
@@ -349,41 +406,55 @@ public final class AttributeListRequest {
   private static Filter parseOperatorFilter(Definition definition, JSONObject json) {
     String operator = optional(json, KEY_OPERATOR);
     if (operator == null || !operatorsOf(definition).contains(operator)) {
-      throw new IllegalArgumentException("operator " + operator + " does not apply to " + typeName(definition)
-          + " attributes");
+      throw invalid(MSG_OPERATOR_NOT_FOR_TYPE, operator);
     }
-    boolean nullCheck = OP_IS_NULL.equals(operator) || OP_IS_NOT_NULL.equals(operator);
-    boolean between = OP_BETWEEN.equals(operator);
-    boolean hasValue = json.has(KEY_VALUE);
-    boolean hasRange = json.has(KEY_START) || json.has(KEY_END);
-    if (nullCheck) {
-      if (hasValue || hasRange) {
-        throw new IllegalArgumentException(operator + " takes no value");
-      }
-      return new Filter(definition, operator, List.of());
+    if (OP_IS_NULL.equals(operator) || OP_IS_NOT_NULL.equals(operator)) {
+      return nullCheckFilter(definition, operator, json);
     }
-    if (between) {
-      if (hasValue || !json.has(KEY_START) || !json.has(KEY_END)) {
-        throw new IllegalArgumentException("between needs start and end, and no value");
-      }
-      return new Filter(definition, operator, betweenValues(definition, optional(json, KEY_START),
-          optional(json, KEY_END)));
+    if (OP_BETWEEN.equals(operator)) {
+      return betweenFilter(definition, json);
     }
-    if (hasRange || !hasValue) {
-      throw new IllegalArgumentException(operator + " needs a value, and no start or end");
+    return valueFilter(definition, operator, json);
+  }
+
+  /** {@code isNull} / {@code isNotNull}: no value and no range. */
+  private static Filter nullCheckFilter(Definition definition, String operator, JSONObject json) {
+    if (json.has(KEY_VALUE) || hasRange(json)) {
+      throw invalid(MSG_OPERATOR_TAKES_NO_VALUE, operator);
+    }
+    return new Filter(definition, operator, List.of());
+  }
+
+  /** {@code between}: {@code start} and {@code end}, and no value. */
+  private static Filter betweenFilter(Definition definition, JSONObject json) {
+    if (json.has(KEY_VALUE) || !json.has(KEY_START) || !json.has(KEY_END)) {
+      throw invalid(MSG_BETWEEN_NEEDS_RANGE);
+    }
+    return new Filter(definition, OP_BETWEEN, betweenValues(definition, optional(json, KEY_START),
+        optional(json, KEY_END)));
+  }
+
+  /** Any other operator: one value (or, on a list definition, an array of option keys), and no range. */
+  private static Filter valueFilter(Definition definition, String operator, JSONObject json) {
+    if (hasRange(json) || !json.has(KEY_VALUE)) {
+      throw invalid(MSG_OPERATOR_NEEDS_VALUE, operator);
     }
     Object raw = json.opt(KEY_VALUE);
     if (raw instanceof JSONArray) {
       if (!definition.isEnumeration()) {
-        throw new IllegalArgumentException("a list of values applies to list attributes only");
+        throw invalid(MSG_VALUE_LIST_NOT_FOR_TYPE);
       }
       return new Filter(definition, operator, List.of(optionKeys((JSONArray) raw)));
     }
     String value = optional(json, KEY_VALUE);
     if (value == null || value.isBlank()) {
-      throw new IllegalArgumentException("value must not be empty");
+      throw invalid(MSG_EMPTY_OPERAND, KEY_VALUE);
     }
     return new Filter(definition, operator, List.of(typedScalar(definition, value, KEY_VALUE)));
+  }
+
+  private static boolean hasRange(JSONObject json) {
+    return json.has(KEY_START) || json.has(KEY_END);
   }
 
   private static List<Object> betweenValues(Definition definition, String start, String end) {
@@ -391,14 +462,14 @@ public final class AttributeListRequest {
       BigDecimal from = decimal(start, KEY_START);
       BigDecimal to = decimal(end, KEY_END);
       if (from.compareTo(to) > 0) {
-        throw new IllegalArgumentException("start must not be greater than end");
+        throw invalid(MSG_RANGE_REVERSED, KEY_START, KEY_END);
       }
       return List.of(from, to);
     }
     LocalDate from = date(start, KEY_START);
     LocalDate to = date(end, KEY_END);
     if (from.isAfter(to)) {
-      throw new IllegalArgumentException("start date must not be after end date");
+      throw invalid(MSG_RANGE_REVERSED, KEY_START, KEY_END);
     }
     return List.of(from, to);
   }
@@ -406,13 +477,13 @@ public final class AttributeListRequest {
   /** The option keys of a list filter: 1 to {@value #MAX_LIST_VALUES} non-blank strings. */
   private static List<String> optionKeys(JSONArray array) {
     if (array.length() == 0 || array.length() > MAX_LIST_VALUES) {
-      throw new IllegalArgumentException("a list of values needs 1 to " + MAX_LIST_VALUES + " entries");
+      throw invalid(MSG_VALUE_LIST_SIZE, MAX_LIST_VALUES);
     }
     List<String> keys = new ArrayList<>();
     for (int i = 0; i < array.length(); i++) {
       Object item = array.opt(i);
       if (!(item instanceof String) || ((String) item).isBlank()) {
-        throw new IllegalArgumentException("a list of values holds non-empty strings only");
+        throw invalid(MSG_VALUE_LIST_ENTRIES);
       }
       keys.add((String) item);
     }
@@ -437,26 +508,16 @@ public final class AttributeListRequest {
     return definition.isEnumeration() ? LIST_OPERATORS : TEXT_OPERATORS;
   }
 
-  private static String typeName(Definition definition) {
-    if (definition.isNumber()) {
-      return "numeric";
-    }
-    if (definition.isDate()) {
-      return "date";
-    }
-    return definition.isEnumeration() ? "list" : "text";
-  }
-
   /** Refuses an operand the definition's type does not support, and {@code equals} combined with another one. */
   private static void checkOperandsFitType(Definition definition, FilterOperands operands) {
     if (operands.hasPrefix && (definition.isNumber() || definition.isDate() || definition.isEnumeration())) {
-      throw new IllegalArgumentException("prefix applies to text attributes only");
+      throw invalid(MSG_PREFIX_TEXT_ONLY);
     }
     if ((operands.hasMin || operands.hasMax) && !definition.isNumber() && !definition.isDate()) {
-      throw new IllegalArgumentException("min/max applies to numeric or date attributes only");
+      throw invalid(MSG_RANGE_NUMBER_OR_DATE_ONLY);
     }
     if (operands.hasEquals && (operands.hasMin || operands.hasMax || operands.hasPrefix)) {
-      throw new IllegalArgumentException("equals cannot be combined with a range or prefix in one filter");
+      throw invalid(MSG_EQUALS_COMBINED);
     }
   }
 
@@ -466,7 +527,7 @@ public final class AttributeListRequest {
       decimal(operands.equalsValue, OPERAND_EQUALS);
     }
     if (minNumber != null && maxNumber != null && minNumber.compareTo(maxNumber) > 0) {
-      throw new IllegalArgumentException("min must not be greater than max");
+      throw invalid(MSG_RANGE_REVERSED, OPERAND_MIN, OPERAND_MAX);
     }
   }
 
@@ -476,26 +537,26 @@ public final class AttributeListRequest {
       date(operands.equalsValue, OPERAND_EQUALS);
     }
     if (minDate != null && maxDate != null && minDate.isAfter(maxDate)) {
-      throw new IllegalArgumentException("min date must not be after max date");
+      throw invalid(MSG_RANGE_REVERSED, OPERAND_MIN, OPERAND_MAX);
     }
   }
 
   /** Refuses a blank {@code prefix} or {@code equals}, and a filter that sends no operand at all. */
   private static void checkOperandsNotEmpty(FilterOperands operands) {
     if (operands.hasPrefix && (operands.prefixValue == null || operands.prefixValue.isBlank())) {
-      throw new IllegalArgumentException("prefix must not be empty");
+      throw invalid(MSG_EMPTY_OPERAND, OPERAND_PREFIX);
     }
     if (operands.hasEquals && (operands.equalsValue == null || operands.equalsValue.isBlank())) {
-      throw new IllegalArgumentException("equals must not be empty");
+      throw invalid(MSG_EMPTY_OPERAND, OPERAND_EQUALS);
     }
     if (!operands.hasMin && !operands.hasMax && !operands.hasPrefix && !operands.hasEquals) {
-      throw new IllegalArgumentException("each attribute filter needs min, max, prefix or equals");
+      throw invalid(MSG_FILTER_WITHOUT_OPERAND);
     }
   }
 
   private static String checkedId(String id, String parameter) {
     if (id == null || !id.matches("[0-9A-Fa-f]{32}")) {
-      throw new IllegalArgumentException(parameter + " is not a valid attribute definition id");
+      throw invalid(MSG_INVALID_DEFINITION_ID, parameter);
     }
     return id;
   }
@@ -503,14 +564,14 @@ public final class AttributeListRequest {
   private static BigDecimal decimal(String value, String parameter) {
     try { return new BigDecimal(value.trim()); }
     catch (NumberFormatException | NullPointerException e) {
-      throw new IllegalArgumentException(parameter + " is not a number");
+      throw invalid(MSG_NOT_A_NUMBER, parameter);
     }
   }
 
   private static LocalDate date(String value, String parameter) {
     try { return LocalDate.parse(value); }
     catch (DateTimeParseException | NullPointerException e) {
-      throw new IllegalArgumentException(parameter + " must be a date in yyyy-MM-dd format");
+      throw invalid(MSG_NOT_A_DATE, parameter);
     }
   }
 

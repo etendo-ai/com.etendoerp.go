@@ -213,8 +213,12 @@ included, plus the read predicate), see "NEO contract".
   definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N` nor OBQuery's
   `_dal_*`). The page reads as many rows as `_endRow` asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the
   export default (`importConfig.limit.maxRows`, 5000); the ceiling only bounds the id list spliced into the row read.
-- Attribute parameters together with a query-string `id` answer 400: a read by id carries no list read predicate
-  (`NeoReadPredicates.forRestListGet`), so its count could otherwise probe the values of records the list hides.
+- Attribute filter/sort parameters on a read by id answer 400 `custom_fields_with_record_id`
+  (`messageKeys: [ETGO_CustomFieldsWithRecordId]`), for a query-string `id` and for the path id
+  (`GET /<spec>/<entity>/<id>?attrFilters=…`) alike (ETP-6591; the path id used to answer 200 and ignore them): a read
+  by id carries no list read predicate (`NeoReadPredicates.forRestListGet`), so its count could otherwise probe the
+  values of records the list hides. Refused at the toggle point (`CustomFieldsFlag.refusalForListParameters`), before
+  any query. `attrGrid=true` alone is not a filter and is not refused.
 - Each `attrFilters` entry has one of two forms, never both (mixing them answers 400):
   - **Operator form** (the one the SPA uses): `{"definitionId":"<id>","operator":"<op>","value":<v>}`;
     `between` sends `"start"` and `"end"` (inclusive) instead of `value`; `isNull` / `isNotNull` send no value.
@@ -239,7 +243,17 @@ included, plus the read predicate), see "NEO contract".
     belongs to its day: `equals` = the whole day, `lessThan` = strictly before the day, `greaterThan` = strictly after
     it, `between` and legacy `min`/`max` are inclusive days.
   - An operator that does not fit the definition's type, a value that does not parse, `start` after `end`, a value
-    sent with `isNull`, or a list of values on a non-list definition answers 400.
+    sent with `isNull`, or a list of values on a non-list definition answers 400 `custom_fields_invalid_parameter`.
+    Every malformed-parameter refusal carries one key in `messageKeys` and its text in the request language
+    (catalog `neo_hints_{en,es}.properties`, through `NeoMessageText`; a `{0}` placeholder names the parameter):
+    `ETGO_CustomFieldsInvalidDefinitionId`, `…SortDirection`, `…FiltersNotArray`, `…TooManyFilters` (20),
+    `…FilterNotObject`, `…MixedFilterForms`, `…OperatorNotForType`, `…OperatorTakesNoValue`, `…BetweenNeedsRange`,
+    `…OperatorNeedsValue`, `…ValueListNotForType`, `…ValueListSize` (1-100), `…ValueListEntries`, `…EmptyOperand`,
+    `…RangeReversed`, `…PrefixTextOnly`, `…RangeNumberOrDateOnly`, `…EqualsCombined`, `…FilterWithoutOperand`,
+    `…NotANumber`, `…NotADate` (all `ETGO_CustomFields…`), plus `ETGO_CustomFieldsDefinitionNotUsable` for a
+    definition that is not an active definition of the window and `ETGO_CustomFieldsListReadOnly` for a request that
+    is not a list read. They are thrown as `NeoRefusalException` and the list GET (`NeoCrudHandler`) answers the
+    refusal as is; a list page that throws a plain `IllegalArgumentException` still answers an unkeyed 400.
 - `attrGrid` and the filter/sort parameters are accepted only on the header list of an allowed window; anywhere else
   (another spec, a child tab) the request answers 400 `custom_fields_window_not_allowed`.
 - `_summary` with any custom-field parameter answers 400 `custom_fields_with_list_criteria`

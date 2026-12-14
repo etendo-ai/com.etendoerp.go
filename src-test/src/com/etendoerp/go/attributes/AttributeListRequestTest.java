@@ -25,19 +25,27 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.temporal.Temporal;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.ResourceBundle;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 import org.mockito.MockedStatic;
 
+import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoMessageText;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
@@ -47,6 +55,7 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  *
  * @covers com.etendoerp.go.attributes.AttributeListRequest
  * @covers com.etendoerp.go.attributes.AttributeListHql
+ * @covers com.etendoerp.go.attributes.AttributeListQuery
  */
 public class AttributeListRequestTest {
 
@@ -68,7 +77,7 @@ public class AttributeListRequestTest {
     if (LST.equals(id)) {
       return new AttributeListRequest.Definition(LST, false, false, true);
     }
-    throw new IllegalArgumentException("unknown definition");
+    throw AttributeListRequest.invalid(AttributeListQuery.MSG_DEFINITION_NOT_USABLE);
   }
 
   private static Map<String, String> params(String... kv) {
@@ -83,13 +92,37 @@ public class AttributeListRequestTest {
     return AttributeListRequest.parse(params(kv), AttributeListRequestTest::stub);
   }
 
-  private static void assertInvalid(String expected, String... kv) {
-    try {
-      parse(kv);
-      fail("expected: " + expected);
-    } catch (IllegalArgumentException e) {
-      assertTrue(e.getMessage(), e.getMessage().contains(expected));
+  /**
+   * The parameters are refused with a 400 {@code custom_fields_invalid_parameter} keyed {@code expectedKey}, worded
+   * through {@link NeoMessageText} (stubbed: {@code key|arg0|arg1...}) so it reaches the user translated.
+   *
+   * @return the refusal, for further checks
+   */
+  private static NeoRefusalException assertInvalid(String expectedKey, String... kv) {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class,
+        i -> "text".equals(i.getMethod().getName()) ? renderKey(i.getRawArguments()) : null)) {
+      try {
+        parse(kv);
+      } catch (NeoRefusalException e) {
+        assertEquals(e.getMessage(), expectedKey, e.getMessageKey());
+        JSONObject error = e.getResponse().getBody().optJSONObject("error");
+        assertEquals(400, e.getResponse().getHttpStatus());
+        assertEquals(AttributeListRequest.CODE_INVALID_PARAMETER, error.optString("code"));
+        assertEquals(expectedKey, error.optJSONArray("messageKeys").optString(0));
+        return e;
+      }
+      fail("expected: " + expectedKey);
+      return null;
     }
+  }
+
+  private static String renderKey(Object[] raw) {
+    StringBuilder text = new StringBuilder(String.valueOf(raw[0]));
+    Object[] args = raw.length > 1 && raw[1] instanceof Object[] ? (Object[]) raw[1] : new Object[0];
+    for (Object arg : args) {
+      text.append('|').append(arg);
+    }
+    return text.toString();
   }
 
   @Test
@@ -118,27 +151,27 @@ public class AttributeListRequestTest {
 
   @Test
   public void malformedAndUnknownDefinitionsAreRefused() {
-    assertInvalid("not a valid attribute definition id", "attrFilterDef", "' or 1=1 --", "attrFilterMin", "1");
-    assertInvalid("not a valid attribute definition id", "attrSortDef", "");
-    assertInvalid("unknown definition", "attrSortDef", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    assertInvalid(AttributeListRequest.MSG_INVALID_DEFINITION_ID, "attrFilterDef", "' or 1=1 --", "attrFilterMin", "1");
+    assertInvalid(AttributeListRequest.MSG_INVALID_DEFINITION_ID, "attrSortDef", "");
+    assertInvalid(AttributeListQuery.MSG_DEFINITION_NOT_USABLE, "attrSortDef", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
   }
 
   @Test
   public void badValuesAreRefused() {
-    assertInvalid("is not a number", "attrFilterDef", NUM, "attrFilterMin", "1;drop");
-    assertInvalid("is not a number", "attrFilterDef", NUM, "attrFilterEq", "x");
-    assertInvalid("must be asc or desc", "attrSortDef", NUM, "attrSortDir", "asc;drop");
+    assertInvalid(AttributeListRequest.MSG_NOT_A_NUMBER, "attrFilterDef", NUM, "attrFilterMin", "1;drop");
+    assertInvalid(AttributeListRequest.MSG_NOT_A_NUMBER, "attrFilterDef", NUM, "attrFilterEq", "x");
+    assertInvalid(AttributeListRequest.MSG_SORT_DIRECTION, "attrSortDef", NUM, "attrSortDir", "asc;drop");
   }
 
   @Test
   public void aFilterParameterOfTheWrongTypeIsRefused() {
-    assertInvalid("text attributes only", "attrFilterDef", NUM, "attrFilterPrefix", "x");
-    assertInvalid("numeric or date attributes only", "attrFilterDef", TXT, "attrFilterMin", "1");
+    assertInvalid(AttributeListRequest.MSG_PREFIX_TEXT_ONLY, "attrFilterDef", NUM, "attrFilterPrefix", "x");
+    assertInvalid(AttributeListRequest.MSG_RANGE_NUMBER_OR_DATE_ONLY, "attrFilterDef", TXT, "attrFilterMin", "1");
   }
 
   @Test
   public void aFilterDefinitionWithoutAConditionIsRefused() {
-    assertInvalid("needs min, max, prefix or equals", "attrFilterDef", NUM);
+    assertInvalid(AttributeListRequest.MSG_FILTER_WITHOUT_OPERAND, "attrFilterDef", NUM);
   }
 
   @Test
@@ -277,8 +310,8 @@ public class AttributeListRequestTest {
     return AttributeListHql.build(filters("[" + String.join(",", filterObjects) + "]"), List.of("O"));
   }
 
-  private static void assertInvalidFilters(String expected, String json) {
-    assertInvalid(expected, "attrFilters", json);
+  private static NeoRefusalException assertInvalidFilters(String expected, String json) {
+    return assertInvalid(expected, "attrFilters", json);
   }
 
   @Test
@@ -433,63 +466,63 @@ public class AttributeListRequestTest {
 
   @Test
   public void anOperatorThatDoesNotApplyToTheTypeIsRefused() {
-    assertInvalidFilters("does not apply to text attributes", "[" + op(TXT, "greaterThan", ",\"value\":\"1\"") + "]");
-    assertInvalidFilters("does not apply to numeric attributes", "[" + op(NUM, "iContains", ",\"value\":\"1\"") + "]");
-    assertInvalidFilters("does not apply to date attributes", "[" + op(DAT, "notEqual", ",\"value\":\"2026-01-01\"")
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, "[" + op(TXT, "greaterThan", ",\"value\":\"1\"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, "[" + op(NUM, "iContains", ",\"value\":\"1\"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, "[" + op(DAT, "notEqual", ",\"value\":\"2026-01-01\"")
         + "]");
-    assertInvalidFilters("does not apply to list attributes", "[" + op(LST, "iContains", ",\"value\":\"K\"") + "]");
-    assertInvalidFilters("does not apply to text attributes", "[" + op(TXT, "startsWith", ",\"value\":\"K\"") + "]");
-    assertInvalidFilters("operator null does not apply",
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, "[" + op(LST, "iContains", ",\"value\":\"K\"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, "[" + op(TXT, "startsWith", ",\"value\":\"K\"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE,
         "[{\"definitionId\":\"" + TXT + "\",\"operator\":null,\"value\":\"x\"}]");
   }
 
   @Test
   public void theOperatorFormMixedWithTheLegacyFormIsRefused() {
     for (String legacy : new String[] { "\"min\":1", "\"max\":1", "\"prefix\":\"a\"", "\"equals\":1" }) {
-      assertInvalidFilters("send one form only", "[" + op(NUM, "equals", ",\"value\":1," + legacy) + "]");
+      assertInvalidFilters(AttributeListRequest.MSG_MIXED_FILTER_FORMS, "[" + op(NUM, "equals", ",\"value\":1," + legacy) + "]");
     }
   }
 
   @Test
   public void aBetweenNeedsStartAndEndAndNoValue() {
-    assertInvalidFilters("between needs start and end", "[" + op(NUM, "between", ",\"start\":1") + "]");
-    assertInvalidFilters("between needs start and end", "[" + op(NUM, "between", ",\"end\":1") + "]");
-    assertInvalidFilters("between needs start and end",
+    assertInvalidFilters(AttributeListRequest.MSG_BETWEEN_NEEDS_RANGE, "[" + op(NUM, "between", ",\"start\":1") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_BETWEEN_NEEDS_RANGE, "[" + op(NUM, "between", ",\"end\":1") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_BETWEEN_NEEDS_RANGE,
         "[" + op(NUM, "between", ",\"start\":1,\"end\":2,\"value\":1") + "]");
-    assertInvalidFilters("start must not be greater than end", "[" + op(NUM, "between", ",\"start\":3,\"end\":2")
+    assertInvalidFilters(AttributeListRequest.MSG_RANGE_REVERSED, "[" + op(NUM, "between", ",\"start\":3,\"end\":2")
         + "]");
-    assertInvalidFilters("start date must not be after end date",
+    assertInvalidFilters(AttributeListRequest.MSG_RANGE_REVERSED,
         "[" + op(DAT, "between", ",\"start\":\"2026-02-01\",\"end\":\"2026-01-31\"") + "]");
-    assertInvalidFilters("start is not a number", "[" + op(NUM, "between", ",\"start\":\"x\",\"end\":2") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_NOT_A_NUMBER, "[" + op(NUM, "between", ",\"start\":\"x\",\"end\":2") + "]");
   }
 
   @Test
   public void aSingleValueOperatorNeedsAValueAndNoRange() {
-    assertInvalidFilters("needs a value", "[" + op(NUM, "equals", "") + "]");
-    assertInvalidFilters("needs a value", "[" + op(NUM, "equals", ",\"value\":1,\"start\":1") + "]");
-    assertInvalidFilters("value must not be empty", "[" + op(TXT, "iContains", ",\"value\":\"  \"") + "]");
-    assertInvalidFilters("value must not be empty", "[" + op(TXT, "iContains", ",\"value\":null") + "]");
-    assertInvalidFilters("value must be a date", "[" + op(DAT, "equals", ",\"value\":\"01/03/2026\"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NEEDS_VALUE, "[" + op(NUM, "equals", "") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_NEEDS_VALUE, "[" + op(NUM, "equals", ",\"value\":1,\"start\":1") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_EMPTY_OPERAND, "[" + op(TXT, "iContains", ",\"value\":\"  \"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_EMPTY_OPERAND, "[" + op(TXT, "iContains", ",\"value\":null") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_NOT_A_DATE, "[" + op(DAT, "equals", ",\"value\":\"01/03/2026\"") + "]");
   }
 
   @Test
   public void aNullCheckTakesNoValue() {
-    assertInvalidFilters("isNull takes no value", "[" + op(NUM, "isNull", ",\"value\":1") + "]");
-    assertInvalidFilters("isNotNull takes no value", "[" + op(TXT, "isNotNull", ",\"start\":\"a\"") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_TAKES_NO_VALUE, "[" + op(NUM, "isNull", ",\"value\":1") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_OPERATOR_TAKES_NO_VALUE, "[" + op(TXT, "isNotNull", ",\"start\":\"a\"") + "]");
   }
 
   @Test
   public void aListOfValuesIsRefusedUnlessItHoldsOneToAHundredNonBlankStringsOfAListDefinition() {
-    assertInvalidFilters("list attributes only", "[" + op(TXT, "iEquals", ",\"value\":[\"a\"]") + "]");
-    assertInvalidFilters("list attributes only", "[" + op(NUM, "equals", ",\"value\":[1]") + "]");
-    assertInvalidFilters("needs 1 to 100 entries", "[" + op(LST, "equals", ",\"value\":[]") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_VALUE_LIST_NOT_FOR_TYPE, "[" + op(TXT, "iEquals", ",\"value\":[\"a\"]") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_VALUE_LIST_NOT_FOR_TYPE, "[" + op(NUM, "equals", ",\"value\":[1]") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_VALUE_LIST_SIZE, "[" + op(LST, "equals", ",\"value\":[]") + "]");
     StringBuilder many = new StringBuilder();
     for (int i = 0; i <= 100; i++) {
       many.append(i == 0 ? "" : ",").append("\"K").append(i).append('"');
     }
-    assertInvalidFilters("needs 1 to 100 entries", "[" + op(LST, "equals", ",\"value\":[" + many + "]") + "]");
-    assertInvalidFilters("non-empty strings only", "[" + op(LST, "equals", ",\"value\":[\"A\",1]") + "]");
-    assertInvalidFilters("non-empty strings only", "[" + op(LST, "equals", ",\"value\":[\"A\",\" \"]") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_VALUE_LIST_SIZE, "[" + op(LST, "equals", ",\"value\":[" + many + "]") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_VALUE_LIST_ENTRIES, "[" + op(LST, "equals", ",\"value\":[\"A\",1]") + "]");
+    assertInvalidFilters(AttributeListRequest.MSG_VALUE_LIST_ENTRIES, "[" + op(LST, "equals", ",\"value\":[\"A\",\" \"]") + "]");
 
     String hundred = many.substring(0, many.lastIndexOf(","));
     assertEquals(100, ((List<?>) filters("[" + op(LST, "equals", ",\"value\":[" + hundred + "]") + "]")
@@ -515,5 +548,68 @@ public class AttributeListRequestTest {
     String prefix = hqlOf("{\"definitionId\":\"" + TXT + "\",\"prefix\":\"ab\"}").getPredicate();
     assertTrue(prefix, prefix.contains("attrf0.textValue like :attrV0 escape '!'"));
     assertFalse(prefix, prefix.contains("upper("));
+  }
+
+  // ---- ETP-6591 live QA (BUG-3/BUG-5): keyed, translatable refusals ----
+
+  private static NeoContext readContext(String recordId, String... kv) {
+    return NeoContext.builder().httpMethod("GET").recordId(recordId).queryParams(params(kv)).build();
+  }
+
+  @Test
+  public void attributeFiltersOrSortOnAReadByIdAreRefusedWithAKey() {
+    try (MockedStatic<NeoMessageText> messages = mockStatic(NeoMessageText.class)) {
+      messages.when(() -> NeoMessageText.text(any(String.class))).thenAnswer(i -> i.getArgument(0));
+      NeoContext[] refused = {
+          readContext(NUM, "attrFilters", "[]"),
+          readContext(NUM, "attrSortDef", NUM),
+          readContext(null, "id", NUM, "attrFilterDef", NUM, "attrFilterMin", "1"),
+      };
+      for (NeoContext context : refused) {
+        NeoResponse response = AttributeListRequest.refusalWithRecordId(context);
+        assertEquals(400, response.getHttpStatus());
+        JSONObject error = response.getBody().optJSONObject("error");
+        assertEquals(AttributeListRequest.CODE_WITH_RECORD_ID, error.optString("code"));
+        assertEquals(AttributeListRequest.MSG_WITH_RECORD_ID, error.optJSONArray("messageKeys").optString(0));
+      }
+    }
+  }
+
+  @Test
+  public void aListOrAReadByIdWithoutAttributeFiltersIsNotRefused() {
+    assertNull(AttributeListRequest.refusalWithRecordId(null));
+    assertNull(AttributeListRequest.refusalWithRecordId(readContext(null, "attrFilters", "[]")));
+    assertNull(AttributeListRequest.refusalWithRecordId(readContext(NUM, "attrGrid", "true")));
+    assertNull(AttributeListRequest.refusalWithRecordId(readContext(NUM)));
+  }
+
+  @Test
+  public void aRefusalCarriesTheParameterItNames() {
+    NeoRefusalException e = assertInvalidFilters(AttributeListRequest.MSG_NOT_A_NUMBER,
+        "[" + op(NUM, "between", ",\"start\":\"x\",\"end\":2") + "]");
+    assertEquals(AttributeListRequest.MSG_NOT_A_NUMBER + "|start", e.getMessage());
+  }
+
+  /** Every refusal key of the attribute list parameters is worded in both catalogs, so no language falls back. */
+  @Test
+  public void everyRefusalKeyIsInTheEnglishAndSpanishCatalogs() throws Exception {
+    List<String> keys = new ArrayList<>();
+    for (Class<?> type : new Class<?>[] { AttributeListRequest.class, AttributeListQuery.class }) {
+      for (Field field : type.getDeclaredFields()) {
+        if (field.getName().startsWith("MSG_") && Modifier.isStatic(field.getModifiers())) {
+          field.setAccessible(true);
+          keys.add((String) field.get(null));
+        }
+      }
+    }
+    assertTrue(keys.toString(), keys.size() >= 26);
+    for (String language : new String[] { "en", "es" }) {
+      ResourceBundle bundle = ResourceBundle.getBundle(
+          "com.etendoerp.go.schemaforge.messages.neo_hints", new Locale(language),
+          ResourceBundle.Control.getNoFallbackControl(ResourceBundle.Control.FORMAT_DEFAULT));
+      for (String key : keys) {
+        assertTrue(language + " lacks " + key, bundle.containsKey(key));
+      }
+    }
   }
 }

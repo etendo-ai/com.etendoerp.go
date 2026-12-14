@@ -25,6 +25,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
 import com.etendoerp.go.schemaforge.data.ETGOAttrDef;
@@ -42,6 +43,9 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  */
 public final class AttributeListQuery {
 
+  static final String MSG_LIST_READ_ONLY = "ETGO_CustomFieldsListReadOnly";
+  static final String MSG_DEFINITION_NOT_USABLE = "ETGO_CustomFieldsDefinitionNotUsable";
+
   /** Above any legitimate export (SPA MAX_REPORT_ROWS); bounds the id list NeoCustomListPage splices into HQL. */
   private static final int MAX_PAGE = 10000;
 
@@ -55,8 +59,9 @@ public final class AttributeListQuery {
    * @param context the REST list read context; its AD tab identifies the target table, and its default list path
    *                remembered the DAL params the list is fetched with
    * @return the page, or {@code null} when the request names no attribute filter or sort
-   * @throws IllegalArgumentException when an attribute parameter is invalid, the request carries an {@code id}
-   *     (a read by id has no list read predicate), or it is not a list read
+   * @throws NeoRefusalException (400, keyed and worded in the request language) when an attribute parameter is
+   *     invalid, the request is a read by id (it has no list read predicate; the toggle point
+   *     {@link CustomFieldsFlag#refusalForListParameters} refuses it first), or it is not a list read
    */
   public static NeoListPage page(NeoContext context) {
     Map<String, String> q = context.getQueryParams();
@@ -66,14 +71,15 @@ public final class AttributeListQuery {
     // A query-string id makes this a read by id, which carries no list read predicate
     // (NeoReadPredicates.forRestListGet): the page and its count must not run without it.
     if (context.isReadById()) {
-      throw new IllegalArgumentException("Custom-field filters and sorting cannot be combined with id");
+      throw new NeoRefusalException(AttributeListRequest.refusalWithRecordId(context),
+          AttributeListRequest.MSG_WITH_RECORD_ID);
     }
     if (!CustomFieldTargets.isHeaderRequest(context)) {
-      throw new IllegalArgumentException("Custom fields are not available for this window");
+      throw new NeoRefusalException(CustomFieldTargets.windowNotAllowed(400), CustomFieldTargets.MSG_WINDOW_NOT_ALLOWED);
     }
     NeoListAggregateQuery list = NeoListAggregateQuery.sortedOf(context);
     if (list == null) {
-      throw new IllegalArgumentException("Custom-field filters and sorting apply to a list read only");
+      throw AttributeListRequest.invalid(MSG_LIST_READ_ONLY);
     }
     // The fragments read e.client and e.organization: the listed table must carry them.
     AttributeTargetResolver.entity(context.getAdTab() == null ? null : context.getAdTab().getTable());
@@ -105,7 +111,7 @@ public final class AttributeListQuery {
         && def.getSpec().getId().equals(targetSpec.getId())
         && Arrays.asList(OBContext.getOBContext().getReadableClients()).contains(def.getClient().getId());
     if (!usable) {
-      throw new IllegalArgumentException("The attribute definition is not an active definition of this client");
+      throw AttributeListRequest.invalid(MSG_DEFINITION_NOT_USABLE);
     }
     String dataType = def.getDataType();
     return new AttributeListRequest.Definition(def.getId(), "N".equals(dataType), "D".equals(dataType),

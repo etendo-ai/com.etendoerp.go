@@ -81,6 +81,7 @@ import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.NeoServlet;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -424,9 +425,47 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     try {
       listPage(context);
       fail("an attribute page with a query-string id must be refused");
-    } catch (IllegalArgumentException e) {
-      assertTrue(e.getMessage(), e.getMessage().contains("cannot be combined with id"));
+    } catch (NeoRefusalException e) {
+      assertEquals(AttributeListRequest.MSG_WITH_RECORD_ID, e.getMessageKey());
+      assertEquals(400, e.getResponse().getHttpStatus());
     }
+  }
+
+  /**
+   * ETP-6591 (live QA BUG-3/BUG-5): a read by id is not a list, so attribute filter/sort parameters are refused on
+   * the REST path with a keyed 400, the same for the path id (it used to answer 200 and ignore them) and for a
+   * query-string id (it used to answer an untranslated message with no key).
+   */
+  @Test
+  public void attributeParametersOnAReadByIdAreRefusedWithAKeyedErrorOnTheRestPath() throws Exception {
+    for (boolean pathId : new boolean[] { true, false }) {
+      Map<String, String> query = new HashMap<>();
+      query.put("attrFilters", "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"isNotNull\"}]");
+      if (!pathId) {
+        query.put("id", sampleProduct);
+      }
+
+      RestCall call = restList(query, pathId ? sampleProduct : null);
+
+      assertEquals(call.body(), 400, call.response.getHttpStatus());
+      JSONObject error = call.response.getBody().getJSONObject("error");
+      assertEquals(call.body(), AttributeListRequest.CODE_WITH_RECORD_ID, error.getString("code"));
+      assertEquals(AttributeListRequest.MSG_WITH_RECORD_ID, error.getJSONArray("messageKeys").getString(0));
+    }
+  }
+
+  /** A malformed attribute filter answers a keyed 400 on the REST path, so the SPA and API clients read it translated. */
+  @Test
+  public void aMalformedAttributeFilterIsRefusedWithAKeyedErrorOnTheRestPath() throws Exception {
+    Map<String, String> query = new HashMap<>();
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"iContains\",\"value\":\"1\"}]");
+
+    RestCall call = restList(query);
+
+    assertEquals(call.body(), 400, call.response.getHttpStatus());
+    JSONObject error = call.response.getBody().getJSONObject("error");
+    assertEquals(call.body(), AttributeListRequest.CODE_INVALID_PARAMETER, error.getString("code"));
+    assertEquals(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, error.getJSONArray("messageKeys").getString(0));
   }
 
   // ---- ETP-6591: through the real REST list path (NeoCrudHandler builds the DAL params) ----
@@ -571,6 +610,11 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
    * and the contributors are the real ones. They are package-private in {@code schemaforge}, hence the reflection.
    */
   private static RestCall restList(Map<String, String> query) throws Exception {
+    return restList(query, null);
+  }
+
+  /** {@link #restList(Map)} with an id in the path ({@code /product/<entity>/<recordId>}), or none when null. */
+  private static RestCall restList(Map<String, String> query, String recordId) throws Exception {
     SFSpec spec = CustomFieldTargets.spec("product");
     SFEntity header = CustomFieldTargets.header(spec);
     Class<?> crudType = Class.forName("com.etendoerp.go.schemaforge.NeoCrudHandler");
@@ -610,7 +654,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     entityCrud.setAccessible(true);
     try (MockedStatic<CustomFieldsFlag> flag = mockStatic(CustomFieldsFlag.class, CALLS_REAL_METHODS)) {
       flag.when(CustomFieldsFlag::isEnabled).thenReturn(true);
-      invoke(entityCrud, handler.get(), spec, path.newInstance("product", header.getName(), null), "GET",
+      invoke(entityCrud, handler.get(), spec, path.newInstance("product", header.getName(), recordId), "GET",
           mock(HttpServletRequest.class), mock(HttpServletResponse.class));
     }
     call.hooksCalled = hooksCalled.get();
