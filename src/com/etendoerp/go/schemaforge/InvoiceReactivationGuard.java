@@ -591,16 +591,17 @@ public final class InvoiceReactivationGuard {
         + fiscalSystemList + " and is rectified by " + plural + " " + rectificativaList + ".";
 
     JSONObject body = new JSONObject();
-    body.put("success", false);
-    body.put("message", message);
-    body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_FISCAL_RECTIFIED)));
+    body.put(NeoProcessService.SUCCESS, false);
+    body.put(NeoProcessService.MESSAGE, message);
+    body.put(NeoProcessService.MESSAGE_KEYS,
+        new JSONArray(List.of(MSG_REACTIVATE_FISCAL_RECTIFIED)));
     JSONObject messageParams = new JSONObject();
     // A real JSONArray, not pre-joined — ETP-5745: lets the frontend apply a locale-aware
     // conjunction ("SII y TicketBAI") instead of the generic comma join every other array-valued
     // messageParam gets (see translateInvoiceReactivateFiscalRectified in backendErrors.js).
     messageParams.put("fiscalSystem", new JSONArray(fiscalSystems));
     messageParams.put("rectificativas", new JSONArray(rectificativaDocNos));
-    body.put("messageParams", messageParams);
+    body.put(NeoProcessService.MESSAGE_PARAMS, messageParams);
     return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
   }
 
@@ -615,10 +616,10 @@ public final class InvoiceReactivationGuard {
     Block block = Block.inRemittances(remittances);
     List<String> docNos = block.remittanceDocNos();
     JSONObject body = new JSONObject();
-    body.put("success", false);
-    body.put("message", "Invoice is in " + block.remittanceSummary() + ". "
+    body.put(NeoProcessService.SUCCESS, false);
+    body.put(NeoProcessService.MESSAGE, "Invoice is in " + block.remittanceSummary() + ". "
         + block.remittanceHint());
-    body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_IN_REMITTANCE)));
+    body.put(NeoProcessService.MESSAGE_KEYS, new JSONArray(List.of(MSG_REACTIVATE_IN_REMITTANCE)));
     JSONObject messageParams = new JSONObject();
     messageParams.put("remittances", new JSONArray(docNos));
     List<String> statuses = new ArrayList<>();
@@ -628,7 +629,7 @@ public final class InvoiceReactivationGuard {
     messageParams.put("remittanceStatuses", new JSONArray(statuses));
     messageParams.put("remittanceStatus", first.status);
     messageParams.put("remittanceId", first.id);
-    body.put("messageParams", messageParams);
+    body.put(NeoProcessService.MESSAGE_PARAMS, messageParams);
     return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
   }
 
@@ -638,13 +639,15 @@ public final class InvoiceReactivationGuard {
    */
   private static NeoResponse rejectVoidedPayments(List<String> docNos) throws JSONException {
     JSONObject body = new JSONObject();
-    body.put("success", false);
-    body.put("message", "The invoice has voided or returned payments (" + String.join(", ", docNos)
-        + ") and cannot be reactivated.");
-    body.put("messageKeys", new JSONArray(List.of(MSG_REACTIVATE_VOIDED_PAYMENTS)));
+    body.put(NeoProcessService.SUCCESS, false);
+    body.put(NeoProcessService.MESSAGE,
+        "The invoice has voided or returned payments (" + String.join(", ", docNos)
+            + ") and cannot be reactivated.");
+    body.put(NeoProcessService.MESSAGE_KEYS,
+        new JSONArray(List.of(MSG_REACTIVATE_VOIDED_PAYMENTS)));
     JSONObject messageParams = new JSONObject();
     messageParams.put("payments", new JSONArray(docNos));
-    body.put("messageParams", messageParams);
+    body.put(NeoProcessService.MESSAGE_PARAMS, messageParams);
     return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
   }
 }
