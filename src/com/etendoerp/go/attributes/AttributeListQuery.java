@@ -42,8 +42,6 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  */
 public final class AttributeListQuery {
 
-  private static final int MAX_PAGE = 1000;
-
   private AttributeListQuery() {
   }
 
@@ -82,7 +80,8 @@ public final class AttributeListQuery {
         Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
 
     int start = parseInt(q.get("_startRow"), 0);
-    int size = Math.min(Math.max(parseInt(q.get("_endRow"), 99) - start + 1, 1), MAX_PAGE);
+    // No cap of its own: the page is as large as the list (or export) would read without attributes.
+    int size = Math.max(parseInt(q.get("_endRow"), 99) - start + 1, 1);
     List<String> page = list.idsPage(hql.getJoin(), hql.getPredicate(), hql.getIdsBinds(), hql.getLeadingOrder(),
         start, size);
 
