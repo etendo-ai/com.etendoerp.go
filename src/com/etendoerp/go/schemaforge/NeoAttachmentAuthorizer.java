@@ -17,10 +17,8 @@
 
 package com.etendoerp.go.schemaforge;
 
-import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
@@ -41,8 +39,9 @@ import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.ad.ui.Window;
 import org.openbravo.model.ad.utility.Attachment;
 
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
-import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
 
 /**
  * Authorization for NEO attachment operations — first slice of ADR-0003's centralized
@@ -63,17 +62,15 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  * {@link NeoAccessHelper#hasWindowAccessForSpec}; whether that should fail closed is ADR-0003
  * open question 3.</p>
  *
- * <p><b>Proxy windows.</b> Some tables are only shown by a technical support window that no role
- * template grants, while the feature itself is granted through a different, proxy window. For those
- * tables {@link #PROXY_WINDOWS_BY_TABLE} adds the proxy to the candidate set, so the rule matches the
- * access the feature already has. The parent-record check honours it too: there, proxy window access
- * stands in for the entity access the role lacks (ETP-5540, tier-matched; record scoping
- * unchanged). Today: {@code ETGO_Fiscal_Decl} (fiscal models 303/349 — the
- * justificante / acuse de recibo upload) is shown only by "Fiscal Declarations NEO Support", while
- * Finance reaches "Modelos fiscales" through its Tax Report grant (ETP-5116, {@code
- * TemplateRoleWindowAccess#financeGrants()}). The proxy window id is the shared {@link
- * RoleAccessMatrix#TAX_MODELS_PROXY_WINDOW_ID} (ETP-5540); the table-to-feature link stays
- * hardcoded here until ETP-4802 lets a GO feature declare its support tables.</p>
+ * <p><b>GO feature support tables.</b> Some tables are only shown by a technical support window that
+ * no role template grants, while the feature itself is granted through GO Access (ETP-4802). A table
+ * that a {@link GoFeature} declares in {@link GoFeature#supportTableIds()} is also authorized by the
+ * role's write access to that feature ({@link GoFeatureAccess}). Today: {@code ETGO_Fiscal_Decl}
+ * (fiscal models 303/349 — the justificante / acuse de recibo upload) belongs to
+ * {@link GoFeature#FISCAL_MODELS}; until a role has a GO Access row, that access still comes from
+ * its Tax Report grant, so Finance keeps uploading and read-only roles keep getting 403. The same
+ * feature access also passes the parent check ({@link #canAccessParent}), where the support table's
+ * missing entity access would otherwise deny the role with a 404 (ETP-5540).</p>
  *
  * <p><b>Known residual.</b> The rule is per table, not per record: a role with full access to
  * sales-order but read-only on purchase-order can still write attachments of a purchase order,
@@ -87,13 +84,6 @@ public final class NeoAttachmentAuthorizer {
 
   /** Already mapped by the UI to a translated message ({@code backendError.accessDeniedToSpec}). */
   static final String ACCESS_DENIED = "Access denied to spec for current role";
-
-  /** {@code ETGO_Fiscal_Decl} — fiscal model declarations (303/349). */
-  static final String FISCAL_DECL_TABLE_ID = "F8B5925363A64980B7522FFD98A1628B";
-
-  /** Extra windows whose editable access also authorizes writes on a table; see class comment. */
-  static final Map<String, List<String>> PROXY_WINDOWS_BY_TABLE =
-      Map.of(FISCAL_DECL_TABLE_ID, List.of(RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID));
 
   /** What an operation needs on the attachment's parent business record. */
   public enum Access {
@@ -250,16 +240,28 @@ public final class NeoAttachmentAuthorizer {
   /**
    * Decides on the parent business record with the caller's real privileges: role access to the
    * entity, then readable (or writable) client/organization of the row, and the row must exist and
-   * be active. For a table in {@link #PROXY_WINDOWS_BY_TABLE}, access to its proxy window stands
-   * in for the entity access ({@link #hasProxyWindowAccess}); the record checks still apply.
-   * Both primitives read the session's role data, which admin mode does not widen
+   * be active. Both primitives read the session's role data, which admin mode does not widen
    * ({@code EntityAccessChecker} "does not take into account admin mode"), so the surrounding
    * {@code NeoServlet} admin mode cannot weaken the decision (ADR-0003 D3). A table with no DAL
    * entity has no record to judge (the platform's own attach manager skips it too), so it is
-   * allowed here. WRITE operations are then still subject to the window tier
-   * ({@link #checkWrite}); READ operations have no further check for such a table. The decision
-   * is pinned by a test.
+   * allowed here. A GO feature support table is also reached through the feature
+   * ({@link #hasFeatureAccess}); the record, client and organization checks still apply. WRITE
+   * operations are then still subject to the window tier ({@link #checkWrite}); READ operations
+   * have no further check for such a table. The decision is pinned by a test.
    */
+  /**
+   * Whether the role reaches a GO feature support table through the feature itself (ETP-5540), at
+   * the tier entity access would give: READ needs read access to the feature, WRITE needs write
+   * access. The support table is shown only by a technical window no role is granted, so without
+   * this the parent check denies every non-admin role before {@link #checkWrite} is reached. A
+   * table no {@link GoFeature} declares runs no query.
+   */
+  static boolean hasFeatureAccess(String tableId, Access access) {
+    GoFeature feature = GoFeature.forSupportTable(tableId);
+    return feature != null
+        && GoFeatureAccess.hasAccess(feature, access == Access.WRITE ? "POST" : "GET");
+  }
+
   static boolean canAccessParent(String tableId, String recordId, Access access) {
     Entity entity = ModelProvider.getInstance().getEntityByTableId(tableId);
     if (entity == null) {
@@ -269,7 +271,7 @@ public final class NeoAttachmentAuthorizer {
     if (context == null || StringUtils.isBlank(recordId)) {
       return false;
     }
-    if (!hasEntityAccess(context, entity, access) && !hasProxyWindowAccess(tableId, access)) {
+    if (!hasEntityAccess(context, entity, access) && !hasFeatureAccess(tableId, access)) {
       return false;
     }
     try {
@@ -284,19 +286,6 @@ public final class NeoAttachmentAuthorizer {
     } catch (OBSecurityException e) {
       return false;
     }
-  }
-
-  /**
-   * Whether the role reaches a proxied table through its proxy window (ETP-5540), at the tier
-   * entity access would give: READ needs the window, WRITE needs it editable. A table outside
-   * {@link #PROXY_WINDOWS_BY_TABLE} runs no query. When ETP-4802's {@code GoFeature} replaces the
-   * map, this becomes {@code GoFeatureAccess.hasAccess(GoFeature.forSupportTable(tableId), method)}:
-   * the parent check needs the feature access as much as {@link #checkWrite} does.
-   */
-  static boolean hasProxyWindowAccess(String tableId, Access access) {
-    String method = access == Access.WRITE ? "POST" : "GET";
-    return PROXY_WINDOWS_BY_TABLE.getOrDefault(tableId, Collections.emptyList()).stream()
-        .anyMatch(windowId -> NeoAccessHelper.hasWindowAccess(windowId, method));
   }
 
   /**
@@ -341,8 +330,14 @@ public final class NeoAttachmentAuthorizer {
    * @return {@code null} when allowed, otherwise a {@code 403} response
    */
   static NeoResponse checkWrite(String tableId) {
+    GoFeature feature = GoFeature.forSupportTable(tableId);
+    if (feature != null && GoFeatureAccess.hasAccess(feature, "POST")) {
+      return null;
+    }
     Set<String> windowIds = findWindowIdsForTable(tableId);
-    windowIds.addAll(PROXY_WINDOWS_BY_TABLE.getOrDefault(tableId, Collections.emptyList()));
+    if (windowIds.isEmpty() && feature != null) {
+      return NeoResponse.error(403, ACCESS_DENIED);
+    }
     if (windowIds.isEmpty()) {
       log.warn("Attachment write on table {} allowed: no active window shows it", tableId);
       return null;

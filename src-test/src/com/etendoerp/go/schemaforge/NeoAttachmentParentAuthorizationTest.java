@@ -50,8 +50,8 @@ import org.openbravo.model.ad.utility.Attachment;
 import org.openbravo.model.common.enterprise.Organization;
 
 import com.etendoerp.go.schemaforge.NeoAttachmentAuthorizer.Access;
-import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
-import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
+import com.etendoerp.go.schemaforge.util.GoFeature;
+import com.etendoerp.go.schemaforge.util.GoFeatureAccess;
 
 /**
  * ETP-4570 — SEC-11b parent-record authorization matrix (ADR-0003 scenarios S1–S8) for
@@ -77,6 +77,8 @@ public class NeoAttachmentParentAuthorizationTest {
   private static final String OWN_ORG = "org-own";
   private static final String OTHER_ORG = "org-other";
   private static final String OTHER_CLIENT = "client-other";
+  /** {@code ETGO_Fiscal_Decl}, the support table of {@link GoFeature#FISCAL_MODELS}. */
+  private static final String FISCAL_DECL_TABLE_ID = "F8B5925363A64980B7522FFD98A1628B";
   private static final String FISCAL_DECL_TABLE_NAME = "ETGO_Fiscal_Decl";
 
   /** Releases inline mocks, like the neighbouring tests. */
@@ -245,8 +247,8 @@ public class NeoAttachmentParentAuthorizationTest {
 
   /**
    * Finance reaches the fiscal models through Tax Report and holds no window on
-   * {@code ETGO_Fiscal_Decl}, so it has no entity access to it: the proxy window must stand in
-   * for it, or listing and uploading a justificante answer the uniform 404.
+   * {@code ETGO_Fiscal_Decl}, so it has no entity access to it: the fiscal-models feature must
+   * stand in for it, or listing and uploading a justificante answer the uniform 404.
    */
   @Test
   public void fiscalDeclarationParentIsReachableThroughTheTaxReportProxy() {
@@ -294,7 +296,7 @@ public class NeoAttachmentParentAuthorizationTest {
     }
   }
 
-  /** The proxy grant does not leak to a table outside the map, which never queries window access. */
+  /** The proxy grant does not leak to a table no feature declares, which never queries feature access. */
   @Test
   public void proxyAccessDoesNotApplyToANonProxiedTable() {
     try (Env env = new Env(parent(OWN_CLIENT, OWN_ORG, true))) {
@@ -305,7 +307,7 @@ public class NeoAttachmentParentAuthorizationTest {
       assertFalse(NeoAttachmentAuthorizer.authorizeByRecord(TABLE_NAME, RECORD_ID, Access.WRITE));
       assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.READ));
       assertNull(NeoAttachmentAuthorizer.authorizeById(ATT_ID, Access.WRITE));
-      env.windowAccess.verify(() -> NeoAccessHelper.hasWindowAccess(anyString(), anyString()),
+      env.featureAccess.verify(() -> GoFeatureAccess.hasAccess(any(GoFeature.class), anyString()),
           Mockito.never());
     }
   }
@@ -345,7 +347,7 @@ public class NeoAttachmentParentAuthorizationTest {
     }
   }
 
-  /** Entity access short-circuits: the proxy window is not even looked up. */
+  /** Entity access short-circuits: the feature access is not even looked up. */
   @Test
   public void entityAccessSkipsTheProxyLookup() {
     try (Env env = fiscalDeclEnv(parent(OWN_CLIENT, OWN_ORG, true))) {
@@ -353,7 +355,7 @@ public class NeoAttachmentParentAuthorizationTest {
           Access.READ));
       assertTrue(NeoAttachmentAuthorizer.authorizeByRecord(FISCAL_DECL_TABLE_NAME, RECORD_ID,
           Access.WRITE));
-      env.windowAccess.verify(() -> NeoAccessHelper.hasWindowAccess(anyString(), anyString()),
+      env.featureAccess.verify(() -> GoFeatureAccess.hasAccess(any(GoFeature.class), anyString()),
           Mockito.never());
     }
   }
@@ -376,7 +378,7 @@ public class NeoAttachmentParentAuthorizationTest {
 
   /** An {@link Env} whose attachment table is {@code ETGO_Fiscal_Decl}, the proxied table. */
   static Env fiscalDeclEnv(BaseOBObject parent) {
-    return new Env(parent, NeoAttachmentAuthorizer.FISCAL_DECL_TABLE_ID, FISCAL_DECL_TABLE_NAME);
+    return new Env(parent, FISCAL_DECL_TABLE_ID, FISCAL_DECL_TABLE_NAME);
   }
 
   static BaseOBObject parent(String clientId, String orgId, boolean active) {
@@ -401,7 +403,7 @@ public class NeoAttachmentParentAuthorizationTest {
         mockStatic(NeoAttachmentsHelper.class, Mockito.CALLS_REAL_METHODS);
     final OBDal dal = mock(OBDal.class);
     final OBContext context = mock(OBContext.class);
-    final MockedStatic<NeoAccessHelper> windowAccess = mockStatic(NeoAccessHelper.class);
+    final MockedStatic<GoFeatureAccess> featureAccess = mockStatic(GoFeatureAccess.class);
     final MockedStatic<NeoAttachmentAuthorizer> authorizer =
         mockStatic(NeoAttachmentAuthorizer.class, Mockito.CALLS_REAL_METHODS);
     final Entity entity = mock(Entity.class);
@@ -411,7 +413,7 @@ public class NeoAttachmentParentAuthorizationTest {
     boolean entityWritable = true;
     String[] readableOrgs = {OWN_ORG};
     Set<String> writableOrgs = Set.of(OWN_ORG);
-    /** HTTP methods the role is allowed on the Tax Report proxy window; none by default. */
+    /** HTTP methods the role is allowed on the fiscal-models GO feature; none by default. */
     Set<String> proxyMethods = Set.of();
 
     Env(BaseOBObject parent) {
@@ -446,15 +448,15 @@ public class NeoAttachmentParentAuthorizationTest {
       when(context.getWritableOrganizations()).thenAnswer(inv -> writableOrgs);
       authorizer.when(() -> NeoAttachmentAuthorizer.hasEntityAccess(any(), any(), any()))
           .thenAnswer(inv -> inv.getArgument(2) == Access.WRITE ? entityWritable : entityReadable);
-      windowAccess.when(() -> NeoAccessHelper.hasWindowAccess(anyString(), anyString()))
-          .thenAnswer(inv -> RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID.equals(inv.getArgument(0))
+      featureAccess.when(() -> GoFeatureAccess.hasAccess(any(GoFeature.class), anyString()))
+          .thenAnswer(inv -> GoFeature.FISCAL_MODELS == inv.getArgument(0)
               && proxyMethods.contains(inv.getArgument(1)));
     }
 
     @Override
     public void close() {
       authorizer.close();
-      windowAccess.close();
+      featureAccess.close();
       helper.close();
       model.close();
       obContext.close();
