@@ -19,7 +19,10 @@ package com.etendoerp.go.schemaforge;
 
 import java.util.Map;
 
+import org.hibernate.FlushMode;
+import org.hibernate.Session;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
 
 /**
@@ -39,7 +42,7 @@ public class MessageKeyedException extends OBException {
    * @param messageKey the {@code AD_MESSAGE.VALUE}
    */
   public MessageKeyedException(String messageKey) {
-    super(OBMessageUtils.messageBD(messageKey));
+    super(messageWithoutFlush(messageKey));
     this.messageKey = messageKey;
   }
 
@@ -51,8 +54,35 @@ public class MessageKeyedException extends OBException {
    * @param params     placeholder name (without the {@code @}) to value
    */
   public MessageKeyedException(String messageKey, Map<String, String> params) {
-    super(OBMessageUtils.parseTranslation(OBMessageUtils.messageBD(messageKey), params));
+    super(OBMessageUtils.parseTranslation(messageWithoutFlush(messageKey), params));
     this.messageKey = messageKey;
+  }
+
+  /**
+   * {@code OBMessageUtils.messageBD(messageKey)}, read with the session's flush mode set to
+   * {@code MANUAL} and restored afterwards (ETP-6634).
+   *
+   * <p>These exceptions are thrown from DAL event observers, that is, while Hibernate is flushing.
+   * {@code messageBD} queries {@code AD_MESSAGE} through the session, and a query under the default
+   * {@code AUTO} mode may flush first: a flush nested in the running one fires the same observer
+   * again. {@code MANUAL} keeps the read a plain read, with today's wording. Without a session on
+   * this thread nothing is flushing, so {@code messageBD} runs as before.
+   *
+   * @param messageKey the {@code AD_MESSAGE.VALUE}
+   * @return the message text, as {@code messageBD} words it
+   */
+  static String messageWithoutFlush(String messageKey) {
+    if (!SessionHandler.isSessionHandlerPresent()) {
+      return OBMessageUtils.messageBD(messageKey);
+    }
+    Session session = SessionHandler.getInstance().getSession();
+    FlushMode previous = session.getHibernateFlushMode();
+    session.setHibernateFlushMode(FlushMode.MANUAL);
+    try {
+      return OBMessageUtils.messageBD(messageKey);
+    } finally {
+      session.setHibernateFlushMode(previous);
+    }
   }
 
   /** Text the caller already resolved, kept apart from the key in the constructor signature. */

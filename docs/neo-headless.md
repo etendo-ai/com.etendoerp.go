@@ -8944,6 +8944,28 @@ adds `messageKeys: [key]`. Only the six `ETGO_ExchangeRate*`/`ETGO_RateRefDate*`
 `ETGO_FinAcc*` country refusals (§4.12.1.9) use this; every other `AD_MESSAGE` of the module is
 still resolved by `OBMessageUtils.messageBD`.
 
+**Observers must not flush (ETP-6634).** A DAL event observer (`@Observes EntityNewEvent /
+EntityUpdateEvent / EntityDeleteEvent`) runs *inside* Hibernate's flush. Anything it calls must not
+start another one: no `OBDal.flush()`, and no `OBDal.getConnection()` without an argument (it
+flushes before returning the connection) — take `getConnection(false)`, or query under
+`FlushMode.MANUAL`. A nested flush dirty-checks the same entity, fires the same observer again, and
+a refusal refuses again: before the fix, `NeoMessageText` read `AD_MESSAGE` through
+`getConnection()`, so a refusal worded with `MessageKeyedException.withArgs` from an update observer
+recursed until `StackOverflowError` (~150 nested passes per request). The error could strike inside
+the JDBC driver mid-exchange, the 422 still looked clean, and the corrupted pooled connection then
+hung or failed later requests until Tomcat restarted. What protects it now:
+- `NeoMessageText` reads with `getConnection(false)`; the `MessageKeyedException(key)` /
+  `(key, params)` constructors run `OBMessageUtils.messageBD` with the session in `FlushMode.MANUAL`,
+  restoring the previous mode in `finally` (same wording as before).
+- `NeoMessageText`'s read never swallows an `Error`: one anywhere in the failure's cause chain (Weld
+  wraps an observer's `Error` in a `RuntimeException`) is rethrown, so the request fails as a visible
+  500 instead of a clean-looking refusal on a broken connection.
+- `ObserverFlushGuardTest` (source scan) fails the build when a method reachable from an observer
+  method of the same class — or any method of an abstract observer base — calls `flush()` or
+  `getConnection()`, and when the shared refusal builders (`NeoMessageText`,
+  `MessageKeyedException`, `NeoRefusalException`, `NeoHints`) make either call at all. Calls into
+  other classes are not followed: a helper that observers start calling joins that builder list.
+
 ##### REST `/sws/neo/batch` is unaffected
 
 It shares `BatchService` and passes **no** preprocessor, so none of the MCP compensations above
