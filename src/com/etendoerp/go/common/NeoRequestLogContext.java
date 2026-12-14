@@ -54,9 +54,14 @@ public final class NeoRequestLogContext {
   /** W3C trace id of the browser's {@code traceparent}, when well formed. */
   public static final String FRONTEND_TRACE_ID = "frontend_trace_id";
 
+  /** ETP-6278: spec name of the NEO route being served (or the MCP tool's spec). */
+  public static final String NEO_SPEC = "neo_spec";
+  /** ETP-6278: entity name of the NEO route being served, when the route has one. */
+  public static final String NEO_ENTITY = "neo_entity";
+
   /** The keys this class owns, and the only ones it clears. */
   static final String[] KEYS = { REQUEST_ID, FEATURE_KEY, OPERATION, AD_USER_ID, AD_CLIENT_ID,
-      FRONTEND_TRACE_ID };
+      FRONTEND_TRACE_ID, NEO_SPEC, NEO_ENTITY };
 
   private static final Pattern OPAQUE_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
@@ -86,10 +91,56 @@ public final class NeoRequestLogContext {
   }
 
   private static void putOpaque(String key, String value) {
-    if (value != null && OPAQUE_ID.matcher(value).matches()) {
+    if (isOpaque(value)) {
       ThreadContext.put(key, value);
     } else {
       ThreadContext.remove(key);
+    }
+  }
+
+  /**
+   * Whether a value is a plain opaque identifier ({@code [A-Za-z0-9_-]{1,64}}): the only kind of
+   * value this class, and the write-failure log context, put in a log line.
+   *
+   * @param value the candidate
+   * @return true when it is safe to log
+   */
+  public static boolean isOpaque(String value) {
+    return value != null && OPAQUE_ID.matcher(value).matches();
+  }
+
+  /**
+   * ETP-6278 — opens the route scope of a NEO request: the spec and entity it serves. A value
+   * that is null or not an opaque id is not put. On {@code close()} the values the thread held
+   * before are restored (or the keys removed), so scopes nest and a pooled thread never keeps a
+   * route, also when the dispatch throws. Works with or without {@link NeoRequestContextFilter}.
+   *
+   * @param spec the spec name, or null
+   * @param entity the entity name, or null
+   * @return the scope; close it in a try-with-resources
+   */
+  public static Scope route(String spec, String entity) {
+    String previousSpec = ThreadContext.get(NEO_SPEC);
+    String previousEntity = ThreadContext.get(NEO_ENTITY);
+    putOpaque(NEO_SPEC, spec);
+    putOpaque(NEO_ENTITY, entity);
+    return () -> {
+      restore(NEO_SPEC, previousSpec);
+      restore(NEO_ENTITY, previousEntity);
+    };
+  }
+
+  /** A route scope: an {@link AutoCloseable} whose {@code close()} throws nothing. */
+  public interface Scope extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static void restore(String key, String previous) {
+    if (previous == null) {
+      ThreadContext.remove(key);
+    } else {
+      ThreadContext.put(key, previous);
     }
   }
 

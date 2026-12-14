@@ -8,6 +8,7 @@ com.etendoerp.psd2.bank.integration=master
 com.etendoerp.service.integration.amazon.s3=master
 com.etendoerp.sif.general=main
 com.etendoerp.verifactu=master
+com.etendoerp.webhookevents=master
 com.smf.currency.apiconfig=master
 com.smf.currency.conversionrate=master
 com.smf.ticketbai=master

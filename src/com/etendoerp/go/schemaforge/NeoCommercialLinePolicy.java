@@ -434,12 +434,15 @@ public final class NeoCommercialLinePolicy {
       if (StringUtils.isBlank(taxId) || "null".equals(taxId)) {
         return;
       }
-      TaxRate taxEntity = OBDal.getInstance().get(TaxRate.class, taxId);
-      if (taxEntity == null || taxEntity.getRate() == null) {
+      // ETP-6323: the line rate, not c_tax.rate — on a summary (withholding) tax that column is
+      // meaningless, and the client derives the line gross from what is published here.
+      BigDecimal rate = TaxAmountCalculator.lineRate(
+          OBDal.getInstance().get(TaxRate.class, taxId));
+      if (rate == null) {
         return;
       }
       JSONObject rateUpdate = new JSONObject();
-      rateUpdate.put(VALUE_KEY, taxEntity.getRate().doubleValue());
+      rateUpdate.put(VALUE_KEY, rate.doubleValue());
       updates.put("taxRate", rateUpdate);
     } catch (Exception e) {
       log.debug("Could not inject tax rate into callout response: {}", e.getMessage());
@@ -462,22 +465,35 @@ public final class NeoCommercialLinePolicy {
       return null;
     }
     BigDecimal rate = (taxId == null || taxId.isEmpty()) ? BigDecimal.ZERO
-        : BigDecimal.valueOf(fetchTaxRate(taxId));
+        : fetchTaxRate(taxId);
     return baseNetAmt.multiply(BigDecimal.ONE.add(rate.movePointLeft(2)));
   }
 
-  private static double fetchTaxRate(String taxId) {
-    String sql = "SELECT rate FROM c_tax WHERE c_tax_id = ?";
+  /**
+   * The percentage the line gross adds to the net under {@code taxId}: {@code c_tax.rate} for a
+   * plain tax; for a summary tax ({@code IsSummary}, a withholding «21 % − 15 % R») its children's,
+   * through {@link TaxAmountCalculator#lineRate} — its own rate is meaningless (0, 21 or anything
+   * else in the data) and gave 121.00 instead of 106.00 on 100.00 (ETP-6323). 0 when unreadable.
+   */
+  private static BigDecimal fetchTaxRate(String taxId) {
+    String sql = "SELECT rate, issummary FROM c_tax WHERE c_tax_id = ?";
     try (PreparedStatement ps = OBDal.getInstance().getConnection(false).prepareStatement(sql)) {
       ps.setString(1, taxId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          return rs.getDouble(1);
+          return "Y".equals(rs.getString(2)) ? summaryLineRate(taxId)
+              : BigDecimal.valueOf(rs.getDouble(1));
         }
       }
     } catch (Exception e) {
       log.debug("Could not fetch tax rate for taxId={}: {}", taxId, e.getMessage());
     }
-    return 0;
+    return BigDecimal.ZERO;
+  }
+
+  /** The children's {@link TaxAmountCalculator#lineRate} of the summary tax {@code taxId}. */
+  private static BigDecimal summaryLineRate(String taxId) {
+    BigDecimal rate = TaxAmountCalculator.lineRate(OBDal.getInstance().get(TaxRate.class, taxId));
+    return rate == null ? BigDecimal.ZERO : rate;
   }
 }

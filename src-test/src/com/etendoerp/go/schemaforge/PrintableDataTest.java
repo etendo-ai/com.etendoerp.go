@@ -18,6 +18,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Iterator;
@@ -78,7 +79,8 @@ class PrintableDataTest {
       + "\"netAmount\":100,\"taxAmount\":21,\"grandTotal\":121,\"grossAmount\":110,"
       + "\"grossSubtotal\":110,\"discountPerProduct\":-10,\"etgoTotalDiscount\":null,"
       + "\"totalDiscountPct\":null,\"totalDiscountAmt\":null,\"hasAnyDiscount\":true,"
-      + "\"hasTotalDiscount\":false,\"verifactuQrDataUrl\":null}";
+      + "\"hasTotalDiscount\":false,\"verifactuQrDataUrl\":null,\"ticketbaiQrDataUrl\":null,"
+      + "\"ticketbaiId\":null}";
 
   @Test
   @DisplayName("the same data as buildInvoiceData for the shared fixture, key for key and value for value")
@@ -142,8 +144,8 @@ class PrintableDataTest {
   @Test
   @DisplayName("the Verifactu QR: blank is no QR at all (D2), a URL is a PNG data URL")
   void verifactuQr() throws Exception {
-    assertEquals("", NeoPrintableCommons.verifactuQrDataUrl("  "));
-    String qr = NeoPrintableCommons.verifactuQrDataUrl(
+    assertEquals("", NeoPrintableCommons.fiscalQrDataUrl("  "));
+    String qr = NeoPrintableCommons.fiscalQrDataUrl(
         "https://prewww2.aeat.es/wlpl/TIKE-CONT/ValidarQR?nif=B123&numserie=F1&fecha=30-10-2026&importe=121.00");
     assertTrue(qr.startsWith("data:image/png;base64,"), qr.substring(0, 30));
     // node qrcode's {width: 400, margin: 1}: the symbol and its quiet zone fill 400 px exactly
@@ -157,6 +159,52 @@ class PrintableDataTest {
       darkNearTheEdge = png.getRGB(x, 20) == 0xFF000000;
     }
     assertTrue(darkNearTheEdge, "the symbol starts one module in, not centred in a larger margin");
+  }
+
+  private static final String AEAT_URL =
+      "https://prewww2.aeat.es/wlpl/TIKE-CONT/ValidarQR?nif=B123&numserie=F1&fecha=30-10-2026&importe=121.00";
+  private static final String TBAI_URL =
+      "https://batuz.eus/QRTBAI/?id=TBAI-B12345678-301026-btFpwP8dcLGAF-237&s=F&nf=1&i=121.00&cr=007";
+  private static final String TBAI_ID = "TBAI-B12345678-301026-btFpwP8dcLGAF-237";
+
+  @Test
+  @DisplayName("ETP-6598: a TicketBAI URL prints the TicketBAI QR and identifier, never the Verifactu one")
+  void ticketbaiQrWinsOverVerifactu() throws Exception {
+    JSONObject header = new JSONObject(HEADER).put("tbaiUrl", TBAI_URL).put("tbaiIdtbai", TBAI_ID)
+        .put("etvfacQRURL", AEAT_URL);
+    JSONObject data = SalesInvoicePrintableData.build(header, new JSONArray(LINES),
+        new JSONObject(SESSION));
+
+    assertEquals("ticketbai", SalesInvoicePrintableData.fiscalQr(header));
+    assertEquals(NeoPrintableCommons.fiscalQrDataUrl(TBAI_URL), data.getString("ticketbaiQrDataUrl"));
+    assertEquals(TBAI_ID, data.getString("ticketbaiId"));
+    assertTrue(data.isNull("verifactuQrDataUrl"), "never both QRs");
+  }
+
+  @Test
+  @DisplayName("ETP-6598: no TicketBAI URL keeps the Verifactu QR; a blank one counts as absent")
+  void verifactuQrWithoutTicketbai() throws Exception {
+    JSONObject header = new JSONObject(HEADER).put("tbaiUrl", "  ").put("tbaiIdtbai", TBAI_ID)
+        .put("etvfacQRURL", AEAT_URL);
+    JSONObject data = SalesInvoicePrintableData.build(header, new JSONArray(LINES),
+        new JSONObject(SESSION));
+
+    assertEquals("verifactu", SalesInvoicePrintableData.fiscalQr(header));
+    assertEquals(NeoPrintableCommons.fiscalQrDataUrl(AEAT_URL), data.getString("verifactuQrDataUrl"));
+    assertTrue(data.isNull("ticketbaiQrDataUrl"));
+    assertTrue(data.isNull("ticketbaiId"), "no identifier without its QR");
+  }
+
+  @Test
+  @DisplayName("ETP-6598: neither URL prints no fiscal QR; a TicketBAI URL without identifier prints only the QR")
+  void noFiscalQrAndTicketbaiWithoutId() throws Exception {
+    assertNull(SalesInvoicePrintableData.fiscalQr(new JSONObject(HEADER)
+        .put("tbaiUrl", JSONObject.NULL)));
+    JSONObject data = SalesInvoicePrintableData.build(new JSONObject(HEADER).put("tbaiUrl", TBAI_URL),
+        new JSONArray(LINES), new JSONObject(SESSION));
+    assertTrue(data.getString("ticketbaiQrDataUrl").startsWith("data:image/png;base64,"));
+    assertTrue(data.isNull("ticketbaiId"));
+    assertTrue(data.isNull("verifactuQrDataUrl"));
   }
 
   @Test
@@ -359,7 +407,9 @@ class PrintableDataTest {
             NeoPrintableDataBuilder.PrintableDataException.class, () -> builder.build("R1"),
             builder.document());
       }
-      reads.when(() -> NeoPrintableReads.readRecord("sales-invoice", "header", "R1"))
+      // ETP-6598: the invoice header is read with the browser's _extraProperties (TicketBAI columns)
+      reads.when(() -> NeoPrintableReads.readRecord("sales-invoice", "header", "R1",
+              java.util.Map.of("_extraProperties", "tbaiUrl,tbaiIdtbai")))
           .thenReturn(new JSONObject(HEADER));
       assertEquals("INV-001", new SalesInvoicePrintableData().build("R1").getString("documentNo"));
       reads.when(() -> NeoPrintableReads.readRecord("goods-shipment", "goodsShipment", "R1"))

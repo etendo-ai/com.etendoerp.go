@@ -20,11 +20,9 @@ package com.etendoerp.go.schemaforge;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.order.Order;
@@ -54,7 +52,7 @@ import org.openbravo.model.materialmgmt.transaction.ShipmentInOutLine;
  *   line order, each rounded on its own (one {@code C_InvoiceTax} per child), a cascading child on
  *   the base plus the taxes before it, and a tax computed on another tax ({@code BaseAmount} TAX /
  *   LNATAX) on that tax's amount — the invoice's rule ({@code C_INVOICELINETAX_INSERT}, arithmetic
- *   of {@code C_GET_TAX_AMT_FROM_NET}), mirrored by {@link #taxAmount}.</li>
+ *   of {@code C_GET_TAX_AMT_FROM_NET}), mirrored by {@link TaxAmountCalculator#taxAmount}.</li>
  * </ol>
  *
  * <p>Known limits, all ± rounding or configuration the generated invoice resolves itself: a price
@@ -74,12 +72,6 @@ final class OrderInvoicePendingAmount {
   /** The scale {@link TotalDiscountService} rounds each discount line to. */
   private static final int DISCOUNT_SCALE = 2;
   private static final int DEFAULT_PRECISION = 2;
-  /** {@code C_Tax.BaseAmount} values whose base is (or includes) another tax's amount. */
-  private static final Set<String> BASE_ON_TAX = Set.of("TAX", "LNATAX", "TBATAX");
-  /** {@code C_Tax.BaseAmount} values whose base starts from the line net. */
-  private static final Set<String> BASE_ON_NET = Set.of("LNA", "LNATAX", "TBA", "TBATAX");
-  /** Guards a misconfigured cycle of summary parents or tax bases. */
-  private static final int MAX_TAX_DEPTH = 10;
 
   /** One invoiceable slice: its net amount and the tax of its order line. */
   record Part(String taxId, BigDecimal net, TaxRate tax) { }
@@ -172,70 +164,10 @@ final class OrderInvoicePendingAmount {
         base = base.subtract(base.multiply(discountPct)
             .divide(HUNDRED, DISCOUNT_SCALE, RoundingMode.HALF_UP));
       }
-      total = total.add(base).add(taxAmount(taxByKey.get(entry.getKey()), base, precision));
+      total = total.add(base).add(TaxAmountCalculator.taxAmount(taxByKey.get(entry.getKey()), base,
+          precision));
     }
     return total.setScale(precision, RoundingMode.HALF_UP);
-  }
-
-  /**
-   * The tax {@code tax} puts on {@code base}, as the invoice's {@code C_INVOICELINETAX_INSERT}
-   * applies it (the arithmetic of {@code C_GET_TAX_AMT_FROM_NET}; core has no Java counterpart): a
-   * summary tax is the sum of ALL its children in line order — the insert does not filter on
-   * {@code IsActive} — never its own rate.
-   *
-   * @param tax       the tax; {@code null} means none
-   * @param base      the (already discounted) taxable base
-   * @param precision the currency's standard precision
-   * @return the tax amount, at {@code precision}
-   * @throws IllegalStateException when summary parents or tax bases nest deeper than
-   *     {@value #MAX_TAX_DEPTH} levels (a configuration cycle)
-   */
-  static BigDecimal taxAmount(TaxRate tax, BigDecimal base, int precision) {
-    return taxAmount(tax, base, precision, BigDecimal.ZERO, 0);
-  }
-
-  private static BigDecimal taxAmount(TaxRate tax, BigDecimal base, int precision,
-      BigDecimal accumulated, int depth) {
-    if (tax == null) {
-      return BigDecimal.ZERO;
-    }
-    if (depth > MAX_TAX_DEPTH) {
-      // A cycle of summary parents or tax bases: no figure is better than a wrong one. The
-      // callers leave the annotation out on any exception.
-      throw new IllegalStateException("Tax nesting too deep: " + tax.getId());
-    }
-    if (Boolean.TRUE.equals(tax.isSummaryLevel())) {
-      BigDecimal sum = BigDecimal.ZERO;
-      for (TaxRate child : childrenInLineOrder(tax)) {
-        sum = sum.add(taxAmount(child, base, precision, accumulated.add(sum), depth + 1));
-      }
-      return sum;
-    }
-    String baseAmount = tax.getBaseAmount();
-    // As the DB functions: LNA / LNATAX (and TBA / TBATAX, see the known limits) start from the
-    // line net; anything else — TAX, or no value at all — from 0.
-    BigDecimal taxBase = baseAmount != null && BASE_ON_NET.contains(baseAmount) ? base
-        : BigDecimal.ZERO;
-    if (baseAmount != null && BASE_ON_TAX.contains(baseAmount)) {
-      taxBase = taxBase.add(taxAmount(tax.getTaxBase(), base, precision, accumulated, depth + 1));
-    }
-    if (Boolean.TRUE.equals(tax.isCascade())) {
-      taxBase = taxBase.add(accumulated);
-    }
-    BigDecimal rate = tax.getRate() == null ? BigDecimal.ZERO : tax.getRate();
-    return taxBase.multiply(rate).divide(HUNDRED, precision, RoundingMode.HALF_UP);
-  }
-
-  /**
-   * Every child of {@code parent}, active or not, in line order: {@code C_INVOICELINETAX_INSERT}
-   * (and {@code C_ORDERLINETAX_INSERT}) loop {@code WHERE Parent_Tax_ID = p_tax_id ORDER BY Line}
-   * with no {@code IsActive} filter, so the invoice applies a deactivated child too.
-   */
-  private static List<TaxRate> childrenInLineOrder(TaxRate parent) {
-    List<TaxRate> children = new ArrayList<>(parent.getFinancialMgmtTaxRateParentTaxRateList());
-    children.sort(Comparator.comparing(TaxRate::getLineNo,
-        Comparator.nullsLast(Comparator.naturalOrder())));
-    return children;
   }
 
   private static int precisionOf(Currency currency) {

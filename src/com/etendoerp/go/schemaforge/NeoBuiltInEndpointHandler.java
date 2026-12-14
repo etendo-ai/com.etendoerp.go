@@ -120,6 +120,12 @@ class NeoBuiltInEndpointHandler {
       servlet.writeResponse(response, InvoiceInboxUploadEndpoint.handle(request));
       return true;
     }
+    // ETP-6361: reprocess of inbox documents. Same delegation as the upload: the flag, the access
+    // check and the work live in InvoiceInboxReprocess.
+    if (InvoiceInboxReprocess.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxReprocess.handle(request));
+      return true;
+    }
     AbstractFiscalHandler fiscalHandler = fiscalHandlerFor(pathInfo.specName);
     if (fiscalHandler != null) {
       fiscalHandler.handle(pathInfo.entityName, method, request, response);

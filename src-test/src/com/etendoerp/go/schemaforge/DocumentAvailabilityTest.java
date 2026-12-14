@@ -629,6 +629,26 @@ class DocumentAvailabilityTest {
     }
 
     @Test
+    @DisplayName("the remittance reason closes with the advice that matches the first remittance's status")
+    void remittedInvoiceAdviceFollowsTheFirstRemittanceStatus() {
+      Map<String, String> expected = Map.of(
+          "PE", "Remove it from the remittance to edit it.",
+          "PR", "Reactivate the remittance and remove the invoice from it to edit it.",
+          "CT", "The invoice is already collected in that remittance and cannot be edited.",
+          "PP", "The invoice is already paid in that remittance and cannot be edited.");
+      for (Map.Entry<String, String> e : expected.entrySet()) {
+        InvoiceReactivationGuard.Block block = InvoiceReactivationGuard.Block.inRemittances(
+            List.of(new InvoiceReactivationGuard.RemittanceRef("R1", "1000028", e.getKey())));
+        try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
+          guard.when(() -> InvoiceReactivationGuard.computeBlock("I1")).thenReturn(block);
+          assertEquals("This invoice cannot be reactivated: it is in remittance 1000028 ("
+              + e.getKey() + "). " + e.getValue(),
+              InvoiceDocumentAvailability.unavailable(invoice("CO")).get("documentAction:RE"));
+        }
+      }
+    }
+
+    @Test
     @DisplayName("the reactivation reason is self-contained: it ends at the rectificativas, no trailing sentence")
     void reactivationReasonHasNoTrailingSentence() {
       try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
@@ -641,6 +661,26 @@ class DocumentAvailabilityTest {
         assertTrue(reason.startsWith("This invoice cannot be reactivated: it was accepted by "));
         assertTrue(reason.endsWith("is already rectified by R-1, R-2."), reason);
         assertFalse(reason.contains("The other documentAction values still apply"), reason);
+      }
+    }
+
+    @Test
+    @DisplayName("an invoice held by a remittance rules Reactivate out, naming the remittance and its status")
+    void remittedInvoiceRulesOutReactivate() {
+      // Built before the static mock: mockStatic stubs every static of the guard.
+      InvoiceReactivationGuard.Block inRemittance = InvoiceReactivationGuard.Block.inRemittances(
+          List.of(new InvoiceReactivationGuard.RemittanceRef("R1", "1000028", "PE")));
+      try (MockedStatic<InvoiceReactivationGuard> guard = mockStatic(InvoiceReactivationGuard.class)) {
+        guard.when(() -> InvoiceReactivationGuard.computeBlock("I1")).thenReturn(inRemittance);
+
+        Map<String, String> unavailable = new SalesInvoiceHeaderHandler()
+            .unavailableActions(invoice("CO"));
+
+        assertEquals(Set.of("documentAction:RE"), withoutTheImportActions(unavailable).keySet());
+        assertEquals("This invoice cannot be reactivated: it is in remittance 1000028 (PE). "
+            + "Remove it from the remittance to edit it.", unavailable.get("documentAction:RE"));
+        assertEquals(unavailable, new PurchaseInvoiceHeaderHandler()
+            .unavailableActions(invoice("CO")));
       }
     }
 

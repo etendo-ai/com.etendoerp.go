@@ -27,13 +27,16 @@ import static com.etendoerp.go.schemaforge.NeoPrintableCommons.truthy;
 import static com.etendoerp.go.schemaforge.NeoPrintableCommons.value;
 
 import java.util.List;
+import java.util.Map;
 
 import javax.enterprise.context.Dependent;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.openbravo.service.json.JsonConstants;
 
 /**
  * The sales invoice's printable data — the Java port of {@code buildInvoiceData}
@@ -51,8 +54,11 @@ import org.codehaus.jettison.json.JSONObject;
  * emails) silently differs from the one the user previews. {@code PrintableDataTest} pins the
  * key set the browser builds.</p>
  *
- * <p>The Verifactu QR (ETP-4912) is encoded from {@code etvfacQRURL} verbatim, as the browser does
- * (D1/D2). The browser drops a QR that fails to generate and still prints; a legally required QR
+ * <p>The fiscal QR is encoded verbatim, as the browser does (D1/D2): the TicketBAI one (ETP-6598)
+ * from {@code tbaiUrl}, with {@code tbaiIdtbai} printed above it, or else the Verifactu one
+ * (ETP-4912) from {@code etvfacQRURL} — never both, see {@link #fiscalQr}. The TicketBAI columns
+ * have no AD field on the invoice tab, so the header is read with the same
+ * {@code _extraProperties} the browser sends. The browser drops a QR that fails to generate and still prints; a legally required QR
  * missing from the customer's copy is worse than no stored PDF, so here a QR failure fails the
  * render instead — the MCP then answers {@code no_pdf} as before.</p>
  */
@@ -64,6 +70,11 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
   static final String DOCUMENT = "sales-invoice";
   /** The line's per-product discount percentage ({@code buildInvoiceData} reads the same key). */
   static final String DISCOUNT_FIELD = "etgoDiscount";
+  /** {@code INVOICE_PDF_HEADER_EXTRA_PROPERTIES} of {@code useInvoicePdf.js} (ETP-6598). */
+  static final String HEADER_EXTRA_PROPERTIES = "tbaiUrl,tbaiIdtbai";
+  static final String TBAI_URL_FIELD = "tbaiUrl";
+  static final String TBAI_ID_FIELD = "tbaiIdtbai";
+  static final String VERIFACTU_URL_FIELD = "etvfacQRURL";
 
   @Override
   public String document() {
@@ -72,7 +83,8 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
 
   @Override
   public JSONObject build(String recordId) throws PrintableDataException {
-    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, "header", recordId);
+    JSONObject header = NeoPrintableReads.readRecord(DOCUMENT, "header", recordId,
+        Map.of(JsonConstants.ADDITIONAL_PROPERTIES_PARAMETER, HEADER_EXTRA_PROPERTIES));
     if (header == null) {
       throw new PrintableDataException("The invoice could not be read");
     }
@@ -158,7 +170,7 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
         : JSONObject.NULL);
     data.put("hasAnyDiscount", hasLineDiscount || etgoTotalDiscount > 0);
     data.put("hasTotalDiscount", etgoTotalDiscount > 0);
-    data.put("verifactuQrDataUrl", verifactuQr(value(header, "etvfacQRURL")));
+    putFiscalQr(data, header);
     return data;
   }
 
@@ -177,16 +189,62 @@ public class SalesInvoicePrintableData implements NeoPrintableDataBuilder {
     return disc > 0 ? lineNet / (1 - disc / 100) : lineNet;
   }
 
-  /** The Verifactu QR, or JSON null when the invoice carries no AEAT URL yet (D2). */
-  private static Object verifactuQr(Object url) throws Exception {
-    if (!isTruthy(url)) {
-      return JSONObject.NULL;
+  /**
+   * {@code selectInvoiceFiscalQr} of {@code useInvoicePdf.js}: the TicketBAI QR when the header
+   * carries a TicketBAI URL, else the Verifactu QR when it carries an AEAT URL, else none. TicketBAI
+   * wins when both are filled: the systems are mutually exclusive by territory and
+   * {@code EM_Tbai_Url} only exists once the invoice was sent to a Diputacion Foral. A choice by
+   * data presence, not by entity.
+   *
+   * @param header the invoice header
+   * @return {@code "ticketbai"}, {@code "verifactu"} or {@code null}
+   */
+  static String fiscalQr(JSONObject header) {
+    if (StringUtils.isNotBlank(stringValue(header, TBAI_URL_FIELD))) {
+      return "ticketbai";
     }
-    String dataUrl = NeoPrintableCommons.verifactuQrDataUrl(text(url));
+    if (StringUtils.isNotBlank(stringValue(header, VERIFACTU_URL_FIELD))) {
+      return "verifactu";
+    }
+    return null;
+  }
+
+  /**
+   * Puts {@code verifactuQrDataUrl}, {@code ticketbaiQrDataUrl} and {@code ticketbaiId}: at most
+   * one QR is filled, the others are JSON null (D2).
+   */
+  private static void putFiscalQr(JSONObject data, JSONObject header) throws Exception {
+    String mode = fiscalQr(header);
+    Object verifactu = JSONObject.NULL;
+    Object ticketbai = JSONObject.NULL;
+    Object ticketbaiId = JSONObject.NULL;
+    if ("ticketbai".equals(mode)) {
+      ticketbai = encode(stringValue(header, TBAI_URL_FIELD).trim());
+      String id = StringUtils.trimToNull(stringValue(header, TBAI_ID_FIELD));
+      if (ticketbai != JSONObject.NULL && id != null) {
+        ticketbaiId = id;
+      }
+    } else if ("verifactu".equals(mode)) {
+      verifactu = encode(text(value(header, VERIFACTU_URL_FIELD)));
+    }
+    data.put("verifactuQrDataUrl", verifactu);
+    data.put("ticketbaiQrDataUrl", ticketbai);
+    data.put("ticketbaiId", ticketbaiId);
+  }
+
+  /** The fiscal QR of a non-blank URL, or JSON null when nothing could be encoded. */
+  private static Object encode(String url) throws Exception {
+    String dataUrl = NeoPrintableCommons.fiscalQrDataUrl(url);
     if (dataUrl.isEmpty()) {
       return JSONObject.NULL;
     }
-    log.debug("Verifactu QR encoded for the server-side invoice printable");
+    log.debug("Fiscal QR encoded for the server-side invoice printable");
     return dataUrl;
+  }
+
+  /** A header value as a string, {@code null} when absent, JSON null or not a string. */
+  private static String stringValue(JSONObject header, String key) {
+    Object v = value(header, key);
+    return v instanceof String ? (String) v : null;
   }
 }

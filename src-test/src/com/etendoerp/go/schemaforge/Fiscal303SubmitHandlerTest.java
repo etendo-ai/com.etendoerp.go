@@ -135,6 +135,10 @@ public class Fiscal303SubmitHandlerTest {
   private static final String TRANSLATED_MESSAGE =
       "Formato incorrecto para Fecha declaración del concurso (DDMMYYYY)";
 
+  /** A validation run ("Validar sin presentar") — the presenter is required there too (DIR-04). */
+  private static final String TEST_MODE_BODY =
+      "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SA\"}";
+
   private Fiscal303BoxesHandler handler;
 
   /**
@@ -501,6 +505,40 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals("MISSING_PRESENTER", body.getString("errorCode"));
   }
 
+  /**
+   * DIR-04 (ETP-5716): a validation run ("Validar sin presentar") with a blank presenter name is
+   * refused before any AEAT service is built — it used to answer 200 and reach the AEAT.
+   */
+  @Test
+  public void testHandleSubmit_missingPresenterInTestModeReturns400Json() throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1",
+        "{\"testMode\":true,\"presenterNif\":\"B12345678\",\"presenterName\":\" \"}");
+    NeoServlet servlet = mock(NeoServlet.class);
+    Fiscal303BoxesHandler h = snapshotStubbed(servlet);
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      FiscalDecl decl = matchingDecl("client1", "org1");
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+
+      h.handle("submit", "POST", req, res);
+
+      assertTrue("no AEAT service may be built", serviceMock.constructed().isEmpty());
+    }
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    JSONObject body = new JSONObject(capturedBody.toString());
+    assertEquals("ERROR", body.getString("status"));
+    assertEquals("MISSING_PRESENTER", body.getString("errorCode"));
+  }
+
   @Test
   public void testHandleSubmit_noCertificateInProductionReturns409Json() throws Exception {
     StringWriter capturedBody = new StringWriter();
@@ -582,7 +620,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeHappyPath_doesNotMutateDeclaration() throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     NeoServlet servlet = mock(NeoServlet.class);
     Fiscal303BoxesHandler h = snapshotStubbed(servlet);
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -913,7 +951,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testMode_takesNoSnapshot() throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     int[] computeCalls = { 0 };
     Fiscal303BoxesHandler h = new Fiscal303BoxesHandler(mock(NeoServlet.class)) {
       @Override
@@ -987,6 +1025,117 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals("E0100803 - Razon social del Declarante", body.getJSONArray("errors").getString(0));
     verify(decl, never()).setDeclarationStatus(anyString());
     // ETP-4755: a failed production submission must not set submissionMethod either.
+    verify(decl, never()).setSubmissionMethod(anyString());
+  }
+
+  /**
+   * Runs a REAL (production) 303 submit whose filing call is {@code filing}, and returns the
+   * answer; the incident query is stubbed so a write to the incidents would be visible on
+   * {@code obDal}.
+   */
+  @SuppressWarnings("unchecked")
+  private JSONObject submitProductionWhere(FiscalDecl decl, OBDal obDal, HttpServletResponse res,
+      StringWriter capturedBody, java.util.function.Consumer<AEAT303SubmissionService> filing)
+      throws Exception {
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1",
+        "{\"testMode\":false,\"presenterNif\":\"B12345678\",\"presenterName\":\"ACME SA\"}");
+    Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class, (mockService, ctx) -> {
+              when(mockService.hasOrgCertificate(any())).thenReturn(true);
+              filing.accept(mockService);
+            })) {
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+      when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+      stubFileGeneration(obDal);
+      OBQuery<BaseOBObject> incQuery = mock(OBQuery.class);
+      when(obDal.createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT), anyString()))
+          .thenReturn(incQuery);
+
+      h.handle("submit", "POST", req, res);
+    }
+    return new JSONObject(capturedBody.toString());
+  }
+
+  /**
+   * ETP-5716: the REAL filing service answers with its own outage (EV0, its database connection
+   * unavailable). Not a rejection of the declaration: {@code AEAT_UNAVAILABLE} (the front end
+   * shows "AEAT unavailable, try again later" in amber), the declaration stays a draft and NO AEAT
+   * incident is written — the previous ones are left as they were.
+   */
+  @Test
+  public void testHandleSubmit_productionAeatServiceFailure_isUnavailableAndStoresNoIncident()
+      throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+    OBDal obDal = mock(OBDal.class);
+    AEAT303SubmissionResult outage = new AEAT303SubmissionResult();
+    outage.setStatus(AEAT303SubmissionResult.Status.ERROR);
+    outage.setTestMode(false);
+    outage.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.");
+
+    JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
+        service -> when(service.submitProduction(any())).thenReturn(outage));
+
+    assertEquals("ERROR", body.getString("status"));
+    assertFalse(body.getBoolean("testMode"));
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, body.getString("errorCode"));
+    verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+        anyString());
+    verify(decl, never()).setDeclarationStatus(anyString());
+    verify(decl, never()).setSubmissionMethod(anyString());
+  }
+
+  /**
+   * ETP-5716: the REAL filing could not connect (refused — it never reached the AEAT): {@code 502
+   * AEAT_UNAVAILABLE} instead of the red {@code SUBMISSION_FAILED}; draft, no incident written.
+   */
+  @Test
+  public void testHandleSubmit_productionConnectFailure_isUnavailableAndStoresNoIncident()
+      throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+    OBDal obDal = mock(OBDal.class);
+
+    JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
+        service -> when(service.submitProduction(any())).thenThrow(
+            new OBException("refused", new java.net.ConnectException("Connection refused"))));
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE, body.getString("errorCode"));
+    verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+        anyString());
+    verify(decl, never()).setDeclarationStatus(anyString());
+  }
+
+  /**
+   * ETP-5716 (review W1): the REAL filing was sent and the answer never came (read timeout): the
+   * AEAT may have it — {@code 502 AEAT_UNCONFIRMED}, draft, no incident written.
+   */
+  @Test
+  public void testHandleSubmit_productionReadTimeout_isUnconfirmedAndStoresNoIncident()
+      throws Exception {
+    StringWriter capturedBody = new StringWriter();
+    HttpServletResponse res = responseCapturing(capturedBody);
+    FiscalDecl decl = matchingDecl("client1", "org1");
+    OBDal obDal = mock(OBDal.class);
+
+    JSONObject body = submitProductionWhere(decl, obDal, res, capturedBody,
+        service -> when(service.submitProduction(any())).thenThrow(
+            new OBException("timeout", new java.net.SocketTimeoutException("Read timed out"))));
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED, body.getString("errorCode"));
+    verify(obDal, never()).createQuery(eq(FiscalDeclCrudHandler.ENTITY_FISCAL_DECL_INCIDENT),
+        anyString());
+    verify(decl, never()).setDeclarationStatus(anyString());
     verify(decl, never()).setSubmissionMethod(anyString());
   }
 
@@ -1265,7 +1414,7 @@ public class Fiscal303SubmitHandlerTest {
       throws Exception {
     StringWriter capturedBody = new StringWriter();
     HttpServletResponse res = responseCapturing(capturedBody);
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     NeoServlet servlet = mock(NeoServlet.class);
     Fiscal303BoxesHandler h = snapshotStubbed(servlet);
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -1445,7 +1594,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeSuccessWithPdf_attachesTestPrefixedJustificante()
       throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1486,7 +1635,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeSuccessWithPdf_neverMutatesOrSavesDeclaration()
       throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1527,7 +1676,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeSuccessWithNullPdf_neverAttempsToAttach() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1613,7 +1762,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_testModeAeatError_neverAttachesOrMutatesDeclaration()
       throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -1697,7 +1846,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeAeatError_persistsIncidents() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -1749,7 +1898,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeSuccess_clearsIncidentsWithNoInsert() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -1880,7 +2029,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeAeatErrorAndWarning_persistsBothSeverities() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -1937,7 +2086,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_successAfterMixedAttempt_clearsBothSeverities() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -2056,7 +2205,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testModeFullSuccessPath_commitsExactlyOnce() throws Exception {
     HttpServletResponse res = responseCapturing(new StringWriter());
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}");
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
     when(decl.getId()).thenReturn("decl-1");
@@ -2124,7 +2273,7 @@ public class Fiscal303SubmitHandlerTest {
     HttpServletResponse res = responseCapturing(new StringWriter());
     Map<String, String[]> extraParams = new HashMap<>();
     extraParams.put("IBAN", new String[]{"ES1234567890123456789012"});
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", extraParams);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, extraParams);
     when(req.getParameter("tipo")).thenReturn("U");
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -2153,6 +2302,184 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals("ES1234567890123456789012", RecordingTaxReportGenerator.lastInputParams.get("IBAN"));
   }
 
+  // ── box [112] 303FUEL_ADVANCE_PAYMENT (ETP-5716): 2026 design on, monthly 02-12, unsigned ───
+
+  /** Runs a test-mode submit with the given extra AEAT params; returns the captured body. */
+  @SuppressWarnings("unchecked")
+  private static String submitWithParams(String year, String period,
+      Map<String, String[]> extraParams, HttpServletResponse res, StringWriter body)
+      throws Exception {
+    HttpServletRequest req = requestFor(year, period, "decl-1", TEST_MODE_BODY, extraParams);
+    Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
+    FiscalDecl decl = matchingDecl("client1", "org1");
+
+    AEAT303SubmissionResult validationResult = new AEAT303SubmissionResult();
+    validationResult.setStatus(AEAT303SubmissionResult.Status.SUCCESS);
+    validationResult.setTestMode(true);
+
+    try (MockedStatic<OBContext> ctxMock = mockContext("client1", "org1");
+        MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedConstruction<AEAT303SubmissionService> serviceMock =
+            mockConstruction(AEAT303SubmissionService.class,
+                (mockService, ctx) -> when(
+                    mockService.submitValidation(anyString(), anyString(), anyString(), anyString()))
+                    .thenReturn(validationResult))) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      stubNoSiblingDeclarations(obDal);
+      when(obDal.get(FiscalDecl.class, "decl-1")).thenReturn(decl);
+      when(obDal.get(Organization.class, "org1")).thenReturn(mock(Organization.class));
+      stubFileGeneration(obDal, RecordingTaxReportGenerator.class);
+
+      h.handle("submit", "POST", req, res);
+    }
+    return body.toString();
+  }
+
+  @Test
+  public void testHandleSubmit_forwardsBox112NormalisedFrom2026() throws Exception {
+    RecordingTaxReportGenerator.lastInputParams = null;
+    StringWriter body = new StringWriter();
+    Map<String, String[]> extraParams = new HashMap<>();
+    extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"123,45"});
+
+    submitWithParams("2026", "02", extraParams, responseCapturing(body), body);
+
+    assertEquals("123.45", RecordingTaxReportGenerator.lastInputParams
+        .get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testHandleSubmit_negativeBox112Is400InvalidBoxInput() throws Exception {
+    RecordingTaxReportGenerator.lastInputParams = null;
+    StringWriter body = new StringWriter();
+    HttpServletResponse res = responseCapturing(body);
+    Map<String, String[]> extraParams = new HashMap<>();
+    extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"-1"});
+
+    String out = submitWithParams("2026", "02", extraParams, res, body);
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    assertEquals("INVALID_BOX_INPUT", new JSONObject(out).getString("errorCode"));
+    assertEquals(null, RecordingTaxReportGenerator.lastInputParams);
+  }
+
+  /** DR303e26v101 page 3 [112] Nota 2: a quarterly 303 cannot carry [112] — 400, no file. */
+  @Test
+  public void testHandleSubmit_box112InAQuarterIs400InvalidBoxInput() throws Exception {
+    RecordingTaxReportGenerator.lastInputParams = null;
+    StringWriter body = new StringWriter();
+    HttpServletResponse res = responseCapturing(body);
+    Map<String, String[]> extraParams = new HashMap<>();
+    extraParams.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, new String[]{"10"});
+
+    String out = submitWithParams("2026", "T1", extraParams, res, body);
+
+    verify(res).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    assertEquals("INVALID_BOX_INPUT", new JSONObject(out).getString("errorCode"));
+    assertEquals(null, RecordingTaxReportGenerator.lastInputParams);
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_dropsTheBoxBefore2026() {
+    Map<String, String> in = new HashMap<>();
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "50");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2025, "T2");
+    assertFalse(in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_blankIsDroppedAndAbsentIsUntouched() {
+    Map<String, String> in = new HashMap<>();
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "T2");
+    assertTrue(in.isEmpty());
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "  ");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "T2");
+    assertFalse(in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_roundsToCents() {
+    Map<String, String> in = new HashMap<>();
+    in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, " 10.005 ");
+    Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2027, "02");
+    assertEquals("10.01", in.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+  }
+
+  /**
+   * DR303e26v101 page 3 [112] Nota 2 ("Sólo para periodo 02 y siguientes") and page 1 position 130
+   * Nota 8 ("0 = Para los periodos 1T, 2T, 3T, 4T y 01"): a quarter or a monthly January cannot
+   * carry [112] — a zero is dropped, an amount is rejected.
+   */
+  @Test
+  public void testNormalizeFuelAdvancePayment_quartersAndJanuaryDropZeroAndRejectAnAmount() {
+    for (String period : new String[] { "01", "T1", "T2", "T3", "T4" }) {
+      for (String zero : new String[] { "0", "0,00", " " }) {
+        Map<String, String> in = new HashMap<>();
+        in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, zero);
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+        assertFalse(period + zero, in.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+      }
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123.45");
+      try {
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+        fail("expected a rejection for " + period);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("period 02"));
+      }
+    }
+  }
+
+  /**
+   * Only the canonical monthly codes "02".."12" carry [112]: any other code ("1", "1T", "2",
+   * "13", null) drops a zero and rejects an amount with INVALID_BOX_INPUT, so it never reaches
+   * classic (which would answer a 500).
+   */
+  @Test
+  public void testNormalizeFuelAdvancePayment_nonCanonicalPeriodsAreTreatedAsNoBox112() {
+    for (String period : new String[] { "1", "1T", "2", "13", "00", null }) {
+      Map<String, String> zero = new HashMap<>();
+      zero.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "0");
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(zero, 2026, period);
+      assertFalse(String.valueOf(period),
+          zero.containsKey(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "10");
+      try {
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+        fail("expected a rejection for " + period);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("period 02"));
+      }
+    }
+  }
+
+  /** A monthly declaration from February on keeps [112]. */
+  @Test
+  public void testNormalizeFuelAdvancePayment_monthlyFromFebruaryKeepsTheAmount() {
+    for (String period : new String[] { "02", "07", "12" }) {
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, "123,45");
+      Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, period);
+      assertEquals(period, "123.45", in.get(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT));
+    }
+  }
+
+  @Test
+  public void testNormalizeFuelAdvancePayment_rejectsNegativeAndNonNumeric() {
+    for (String bad : new String[] { "-0.01", "abc" }) {
+      Map<String, String> in = new HashMap<>();
+      in.put(Fiscal303SubmissionSupport.FUEL_ADVANCE_PAYMENT, bad);
+      try {
+        Fiscal303SubmissionSupport.normalizeFuelAdvancePayment(in, 2026, "02");
+        fail("expected a rejection for " + bad);
+      } catch (Fiscal303SubmissionSupport.InvalidBoxInputException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("[112]"));
+      }
+    }
+  }
+
   @SuppressWarnings("unchecked")
   @Test
   public void testHandleSubmit_omitsAeatParamsAbsentFromRequest() throws Exception {
@@ -2161,7 +2488,7 @@ public class Fiscal303SubmitHandlerTest {
     Map<String, String[]> extraParams = new HashMap<>();
     extraParams.put("IBAN", new String[]{"ES1234567890123456789012"});
     // BIC is deliberately absent from the request.
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", extraParams);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, extraParams);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -2203,7 +2530,7 @@ public class Fiscal303SubmitHandlerTest {
     extraParams.put("year", new String[]{"2026"});
     extraParams.put("tipo", new String[]{"U"});
     extraParams.put("id", new String[]{"decl-1"});
-    HttpServletRequest req = requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", extraParams);
+    HttpServletRequest req = requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, extraParams);
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
 
@@ -2241,7 +2568,7 @@ public class Fiscal303SubmitHandlerTest {
     RecordingTaxReportGenerator.lastInputParams = null;
     HttpServletResponse res = responseCapturing(new StringWriter());
     HttpServletRequest req =
-        requestFor("2026", "T2", "decl-1", "{\"testMode\":true}", Collections.emptyMap());
+        requestFor("2026", "T2", "decl-1", TEST_MODE_BODY, Collections.emptyMap());
     when(req.getParameter("tipo")).thenReturn("U");
     Fiscal303BoxesHandler h = snapshotStubbed(mock(NeoServlet.class));
     FiscalDecl decl = matchingDecl("client1", "org1");
@@ -2652,7 +2979,7 @@ public class Fiscal303SubmitHandlerTest {
   public void testHandleSubmit_unparseableAeatAnswer_isRecordedAndRethrown() throws Exception {
     SubmitRun run = new SubmitRun();
     try {
-      submit("{\"testMode\":true}", run, (service, ctx) -> when(service.submitValidation(anyString(),
+      submit(TEST_MODE_BODY, run, (service, ctx) -> when(service.submitValidation(anyString(),
           anyString(), anyString(), anyString())).thenThrow(
               new IllegalStateException("not a JSON object")));
       fail("no JSON answer is expected: the RuntimeException must leave handleSubmit");
@@ -2715,7 +3042,7 @@ public class Fiscal303SubmitHandlerTest {
     AEAT303SubmissionResult notLoaded = validatorResult(false);
     notLoaded.addError(MODEL_NOT_LOADED_ERROR);
 
-    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+    SubmitRun run = submit(TEST_MODE_BODY, new SubmitRun(), (service, ctx) ->
         when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
             .thenReturn(notLoaded));
 
@@ -2842,7 +3169,7 @@ public class Fiscal303SubmitHandlerTest {
     mixed.addError(MODEL_NOT_LOADED_ERROR);
     mixed.addError(OTHER_VALIDATOR_ERROR);
 
-    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+    SubmitRun run = submit(TEST_MODE_BODY, new SubmitRun(), (service, ctx) ->
         when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
             .thenReturn(mixed));
 
@@ -2901,7 +3228,7 @@ public class Fiscal303SubmitHandlerTest {
   @Test
   public void testHandleSubmit_testMode_validatesOnceAndLeavesAManualValidationRow()
       throws Exception {
-    SubmitRun run = submit("{\"testMode\":true}", new SubmitRun(), (service, ctx) ->
+    SubmitRun run = submit(TEST_MODE_BODY, new SubmitRun(), (service, ctx) ->
         when(service.submitValidation(anyString(), anyString(), anyString(), anyString()))
             .thenReturn(validatorResult(true)));
 
@@ -2971,7 +3298,10 @@ public class Fiscal303SubmitHandlerTest {
     });
 
     verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
-    assertEquals("SUBMISSION_FAILED", run.body.getString("errorCode"));
+    // ETP-5716 (review W1): a timeout that cannot be placed in the connect phase may have
+    // reached the AEAT — "not confirmed, check the Sede", never "retry".
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED,
+        run.body.getString("errorCode"));
     verify(run.decl, never()).setDeclarationStatus(anyString());
 
     List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
@@ -2980,6 +3310,89 @@ public class Fiscal303SubmitHandlerTest {
     assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
     assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
     assertFalse(rows.get(1).testMode());
+  }
+
+  /**
+   * ETP-5716 (review W1): a REAL filing whose answer never came (read timeout) is {@code 502
+   * AEAT_UNCONFIRMED} and leaves exactly one presentation row, {@code CONNECTION_FAILURE} — the
+   * attempt-log twin of {@link #testHandleSubmit_productionReadTimeout_isUnconfirmedAndStoresNoIncident}
+   * and of the 390's {@code testProductionReadTimeoutIsUnconfirmed}.
+   */
+  @Test
+  public void testHandleSubmit_productionReadTimeout_leavesOneConnectionFailureRow()
+      throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(validatorResult(true));
+      when(service.submitProduction(any())).thenThrow(
+          new OBException("timeout", new java.net.SocketTimeoutException("Read timed out")));
+    });
+
+    verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNCONFIRMED,
+        run.body.getString("errorCode"));
+    assertOneConnectionFailurePresentationRow(run);
+  }
+
+  /**
+   * ETP-5716: a REAL filing that could not connect is {@code 502 AEAT_UNAVAILABLE} and leaves
+   * exactly one presentation row, {@code CONNECTION_FAILURE} — the attempt-log twin of
+   * {@link #testHandleSubmit_productionConnectFailure_isUnavailableAndStoresNoIncident}.
+   */
+  @Test
+  public void testHandleSubmit_productionConnectFailure_leavesOneConnectionFailureRow()
+      throws Exception {
+    SubmitRun run = submit(PRODUCTION_REQUEST, new SubmitRun(), (service, ctx) -> {
+      when(service.hasOrgCertificate(any())).thenReturn(true);
+      when(service.submitValidation(eq("303"), anyString(), anyString(), anyString(),
+          anyString())).thenReturn(validatorResult(true));
+      when(service.submitProduction(any())).thenThrow(
+          new OBException("refused", new java.net.ConnectException("Connection refused")));
+    });
+
+    verify(run.response).setStatus(HttpServletResponse.SC_BAD_GATEWAY);
+    assertEquals(FiscalAeatSubmissionSupport.ERR_AEAT_UNAVAILABLE,
+        run.body.getString("errorCode"));
+    assertOneConnectionFailurePresentationRow(run);
+  }
+
+  /** Validation ACCEPTED, then one presentation row — the only CONNECTION_FAILURE; draft kept. */
+  private static void assertOneConnectionFailurePresentationRow(SubmitRun run) {
+    verify(run.decl, never()).setDeclarationStatus(anyString());
+    List<FiscalAeatValidationOutcome> rows = run.attemptRows(2);
+    assertEquals(Path.PRE_SUBMISSION_VALIDATION, rows.get(0).path());
+    assertEquals(Outcome.ACCEPTED, rows.get(0).outcome());
+    assertEquals(Path.DIRECT_SUBMISSION, rows.get(1).path());
+    assertEquals(Outcome.CONNECTION_FAILURE, rows.get(1).outcome());
+    assertFalse(rows.get(1).testMode());
+    assertEquals(1, rows.stream().filter(r -> r.outcome() == Outcome.CONNECTION_FAILURE).count());
+  }
+
+  /**
+   * DIR-04 (ETP-5716): each half of the presenter is required on its own — a missing, empty or
+   * whitespace-only NIF or name (the other half valid) is {@code 400 MISSING_PRESENTER} before
+   * the AEAT is called, in a validation run and in a real filing alike.
+   */
+  @Test
+  public void testHandleSubmit_eachBlankPresenterHalfIs400InBothModes() throws Exception {
+    String[][] presenters = {
+        { "", "ACME SA" }, { "   ", "ACME SA" }, { "\t", "ACME SA" },
+        { "B12345678", "" }, { "B12345678", "   " }, { "B12345678", "\t" } };
+    for (boolean testMode : new boolean[] { true, false }) {
+      for (String[] p : presenters) {
+        String body = new JSONObject().put("testMode", testMode)
+            .put("presenterNif", p[0]).put("presenterName", p[1]).toString();
+
+        SubmitRun run = submit(body, new SubmitRun(), (service, ctx) ->
+            when(service.hasOrgCertificate(any())).thenReturn(true));
+
+        String label = "testMode=" + testMode + " nif='" + p[0] + "' name='" + p[1] + "'";
+        verify(run.response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+        assertEquals(label, "MISSING_PRESENTER", run.body.getString("errorCode"));
+        run.assertTheAeatWasNeverCalled();
+      }
+    }
   }
 
   private static FiscalDecl matchingDecl(String clientId, String orgId) {

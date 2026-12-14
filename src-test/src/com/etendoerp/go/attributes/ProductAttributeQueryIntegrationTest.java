@@ -1,0 +1,537 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.attributes;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.hql.internal.ast.ASTQueryTranslatorFactory;
+import org.hibernate.hql.spi.QueryTranslator;
+import org.hibernate.query.Query;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.openbravo.base.provider.OBProvider;
+import org.openbravo.base.weld.test.WeldBaseTest;
+import org.openbravo.dal.core.DalUtil;
+import org.openbravo.dal.core.OBContext;
+import org.openbravo.dal.service.OBDal;
+import org.openbravo.dal.service.OBQuery;
+import org.openbravo.model.common.plm.Product;
+import org.openbravo.model.common.plm.ProductCategory;
+
+import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoListPage;
+import com.etendoerp.go.schemaforge.NeoExtensionChannel;
+import com.etendoerp.go.schemaforge.NeoReadPredicates;
+import com.etendoerp.go.schemaforge.data.SFEntity;
+
+/**
+ * ETP-5977 POC, H7 and H8: filtering and sorting Product by an attribute in plain HQL, with pagination. Creates a
+ * small isolated client A fixture so correctness tests do not depend on an external dataset. Also writes the exact SQL
+ * Hibernate emits to {@code build/poc/*.sql}; this fixture is for query correctness, not scale measurements.
+ *
+ * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
+ */
+public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
+
+  private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
+  private static final Path OUT = Path.of("build", "poc");
+  private static final int PAGE = 50;
+  private static final int MATCHING_PRODUCTS = PAGE * 4;
+
+  private final String marker = "ETP5977QUERY_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+  private String defNumber;
+  private String defText;
+  private String sampleProduct;
+  private String sampleCategory;
+  private final List<String> sampleDefinitions = new ArrayList<>();
+
+  @Before
+  public void setUpContext() {
+    asClientA();
+    sampleCategory = newCategory();
+    defText = newDefinition("t1", "T", 10);
+    sampleDefinitions.add(defText);
+    for (int i = 2; i <= 4; i++) {
+      sampleDefinitions.add(newDefinition("t" + i, "T", i * 10));
+    }
+    defNumber = newDefinition("n1", "N", 50);
+    sampleDefinitions.add(defNumber);
+    for (int i = 2; i <= 4; i++) {
+      sampleDefinitions.add(newDefinition("n" + i, "N", i * 10 + 40));
+    }
+    OBDal.getInstance().flush();
+
+    sampleProduct = newProduct("SAMPLE");
+    for (int i = 0; i < sampleDefinitions.size(); i++) {
+      String definition = sampleDefinitions.get(i);
+      if (i < 4) {
+        newValue(sampleProduct, definition, "sample-text-" + i, null);
+      } else {
+        newValue(sampleProduct, definition, null, BigDecimal.valueOf(i));
+      }
+    }
+
+    for (int i = 0; i < MATCHING_PRODUCTS; i++) {
+      String product = newProduct("MATCH_" + i);
+      newValue(product, defNumber, null, BigDecimal.valueOf(100 + (i % 11)));
+      newValue(product, defText, "t1-4" + String.format("%04d", i), null);
+    }
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    asClientA();
+  }
+
+  @After
+  public void cleanUpFixtures() {
+    try {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+      asClientA();
+      exec("delete from etgo_attr_record_value where etgo_attr_def_id in (select etgo_attr_def_id from etgo_attr_def where value like '"
+          + marker + "%')");
+      exec("delete from etgo_attr_def where value like '" + marker + "%'");
+      exec("delete from c_bpartner where value like '" + marker + "%'");
+      exec("delete from m_product where value like '" + marker + "%'");
+      exec("delete from m_product_category where value like '" + marker + "%'");
+    } finally {
+      OBDal.getInstance().rollbackAndClose();
+      leaveAdminMode();
+    }
+  }
+
+  // ---- H7 ----
+
+  @Test
+  public void numericRangeFilterReturnsTheExpectedRowsOnEveryPage() throws IOException {
+    String where = "as e where exists (select 1 from ETGO_Attr_Record_Value v where v.recordId = e.id and v.attributeDefinition.id = :d"
+        + " and v.numberValue between :a and :b) order by e.id";
+    BigDecimal a = new BigDecimal("100");
+    BigDecimal b = new BigDecimal("110");
+    long expected = nativeCount("select count(*) from etgo_attr_record_value where etgo_attr_def_id = '" + defNumber
+        + "' and value_number between 100 and 110");
+    assertTrue("the range must match something", expected > PAGE * 3);
+
+    for (int page = 0; page < 4; page++) {
+      OBQuery<Product> q = OBDal.getInstance().createQuery(Product.class, where);
+      q.setNamedParameter("d", defNumber);
+      q.setNamedParameter("a", a);
+      q.setNamedParameter("b", b);
+      q.setFirstResult(page * PAGE);
+      q.setMaxResult(PAGE);
+      List<String> actual = ids(q.list());
+      List<String> sql = nativeIds("select record_id from etgo_attr_record_value where etgo_attr_def_id = '" + defNumber
+          + "' and value_number between 100 and 110 order by record_id limit " + PAGE + " offset " + page * PAGE);
+      assertEquals("page " + page, sql, actual);
+    }
+
+    OBQuery<Product> counter = OBDal.getInstance().createQuery(Product.class, where.replace(" order by e.id", ""));
+    counter.setNamedParameter("d", defNumber);
+    counter.setNamedParameter("a", a);
+    counter.setNamedParameter("b", b);
+    assertEquals(expected, counter.count());
+    capture("h7-number-range", pageQuery(where, "d", defNumber, "a", a, "b", b));
+  }
+
+  @Test
+  public void textPrefixFilterReturnsTheExpectedRowsOnEveryPage() throws IOException {
+    String where = "as e where exists (select 1 from ETGO_Attr_Record_Value v where v.recordId = e.id and v.attributeDefinition.id = :d"
+        + " and v.textValue like :p) order by e.id";
+    long expected = nativeCount("select count(*) from etgo_attr_record_value where etgo_attr_def_id = '" + defText
+        + "' and value_text like 't1-4%'");
+    assertTrue(expected > PAGE * 3);
+    for (int page = 0; page < 4; page++) {
+      OBQuery<Product> q = OBDal.getInstance().createQuery(Product.class, where);
+      q.setNamedParameter("d", defText);
+      q.setNamedParameter("p", "t1-4%");
+      q.setFirstResult(page * PAGE);
+      q.setMaxResult(PAGE);
+      assertEquals("page " + page, nativeIds("select record_id from etgo_attr_record_value where etgo_attr_def_id = '"
+          + defText + "' and value_text like 't1-4%' order by record_id limit " + PAGE + " offset " + page * PAGE),
+          ids(q.list()));
+    }
+    OBQuery<Product> counter = OBDal.getInstance().createQuery(Product.class, where.replace(" order by e.id", ""));
+    counter.setNamedParameter("d", defText);
+    counter.setNamedParameter("p", "t1-4%");
+    assertEquals(expected, counter.count());
+    capture("h7-text-prefix", pageQuery(where, "d", defText, "p", "t1-4%"));
+  }
+
+  // ---- H8 ----
+
+  @Test
+  public void sortByAttributeWithLeftJoinWithWalksEveryProductExactlyOnce() throws IOException {
+    String hql = "select e from Product e left join ETGO_Attr_Record_Value v with v.recordId = e.id"
+        + " and v.attributeDefinition.id = :d"
+        + " where e.client.id = :c order by v.numberValue, e.id";
+    long total = nativeCount("select count(*) from m_product where ad_client_id = '" + CLIENT_A + "'");
+    Set<String> seen = new HashSet<>();
+    List<String> order = new ArrayList<>();
+    int pageSize = 5000;
+    for (int offset = 0; offset < total; offset += pageSize) {
+      List<Product> page = OBDal.getInstance().getSession().createQuery(hql, Product.class)
+          .setParameter("d", defNumber).setParameter("c", CLIENT_A)
+          .setFirstResult(offset).setMaxResults(pageSize).list();
+      for (Product p : page) {
+        assertTrue("duplicate " + p.getId(), seen.add(p.getId()));
+        order.add(p.getId());
+      }
+      OBDal.getInstance().getSession().clear();
+    }
+    assertEquals("every product exactly once", total, seen.size());
+
+    // Compare the walked order with the same ordering done in SQL: null values are last (PostgreSQL ASC default).
+    List<String> sql = nativeIds("select p.m_product_id from m_product p left join etgo_attr_record_value v"
+        + " on v.record_id = p.m_product_id and v.etgo_attr_def_id = '" + defNumber + "'"
+        + " where p.ad_client_id = '" + CLIENT_A + "' order by v.value_number, p.m_product_id");
+    assertEquals(sql, order);
+    Query<Product> sortQuery = OBDal.getInstance().getSession().createQuery(hql, Product.class)
+        .setParameter("d", defNumber).setParameter("c", CLIENT_A);
+    capture("h8-sort-number", sortQuery);
+    // Mitigation under test: sort the narrow id projection, then load the page's products by id.
+    capture("h8-sort-number-ids", OBDal.getInstance().getSession().createQuery(
+        "select e.id from Product e left join ETGO_Attr_Record_Value v with v.recordId = e.id"
+            + " and v.attributeDefinition.id = :d"
+            + " where e.client.id = :c order by v.numberValue, e.id", String.class)
+        .setParameter("d", defNumber).setParameter("c", CLIENT_A));
+  }
+
+  @Test
+  public void businessPartnerSupportsGenericValueCrudAndAttributeFilterSort() {
+    String definitionId = newDefinitionForSpec("contacts", "bp-text", "T");
+    String first = existingBusinessPartner(0);
+    String second = existingBusinessPartner(1);
+    assertTrue("client A needs two business partners in readable organizations", first != null && second != null);
+    newValue(first, definitionId, marker + "_A", null);
+    newValue(second, definitionId, marker + "_B", null);
+    OBDal.getInstance().flush();
+
+    com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue stored = OBDal.getInstance().getSession()
+        .createQuery("from ETGO_Attr_Record_Value v where v.recordId = :record and v.attributeDefinition.id = :definition",
+            com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class)
+        .setParameter("record", first).setParameter("definition", definitionId).uniqueResult();
+    assertEquals(marker + "_A", stored.getTextValue());
+    stored.setTextValue(marker + "_Z");
+    OBDal.getInstance().flush();
+
+    Map<String, String> params = Map.of("attrFilters", "[{\"definitionId\":\"" + definitionId
+        + "\",\"prefix\":\"" + marker + "_\"}]", "attrSortDef", definitionId);
+    AttributeListRequest request = AttributeListRequest.parse(params,
+        id -> new AttributeListRequest.Definition(id, false, false, false));
+    AttributeListHql hql = AttributeListHql.build(request, "BusinessPartner", null,
+        List.of(CLIENT_A), Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    Query<String> page = OBDal.getInstance().getSession()
+        .createQuery(hql.getIdsHql(), String.class);
+    for (Map.Entry<String, Object> bind : hql.getIdsBinds().entrySet()) {
+      page.setParameter(bind.getKey(), bind.getValue());
+    }
+    assertEquals(List.of(second, first), page.list());
+
+    OBDal.getInstance().remove(stored);
+    OBDal.getInstance().flush();
+    assertEquals(1L, nativeCount("select count(*) from etgo_attr_record_value where record_id = '" + second
+        + "' and etgo_attr_def_id = '" + definitionId + "'"));
+  }
+
+  // ---- H4 / H6 read queries (captured for the SQL timing) ----
+
+  @Test
+  public void valuesOfOneProductAndDefinitionsOfOneTableAreCaptured() throws IOException {
+    OBQuery<com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue> values = OBDal.getInstance().createQuery(
+        com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class,
+        "as v where v.recordId = :p order by v.attributeDefinition.sequenceNumber");
+    values.setNamedParameter("p", sampleProduct);
+    assertEquals(8, values.list().size());
+    capture("h4-values-of-product", values.createQuery(), false);
+
+    OBQuery<com.etendoerp.go.schemaforge.data.ETGOAttrDef> defs = OBDal.getInstance().createQuery(
+        com.etendoerp.go.schemaforge.data.ETGOAttrDef.class,
+        "as d where d.active = true and d.table.id = :t and d.searchKey like :m order by d.sequenceNumber");
+    defs.setNamedParameter("t", "208");
+    defs.setNamedParameter("m", marker + "%");
+    assertEquals(8, defs.list().size());
+    capture("h6-definitions-of-table", defs.createQuery(), false);
+  }
+
+  @Test
+  public void neoProductListPageFiltersSortsAndReturnsExactCount() {
+    Map<String, String> params = Map.of(
+        "attrFilterDef", defNumber,
+        "attrFilterMin", "100",
+        "attrFilterMax", "110",
+        "attrSortDef", defNumber,
+        "attrSortDir", "desc",
+        "_startRow", "0",
+        "_endRow", "9",
+        "_noCount", "false");
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder()
+        .specName("product")
+        .entityName(header.getName())
+        .sfEntity(header)
+        .adTab(header.getADTab())
+        .queryParams(params)
+        .build();
+
+    NeoListPage page = new CustomFieldsListContributor().listPage(context,
+        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+
+    List<String> expectedIds = nativeIds("select v.record_id from etgo_attr_record_value v"
+        + " where v.etgo_attr_def_id = '" + defNumber + "' and v.value_number between 100 and 110"
+        + " order by v.value_number desc, v.record_id asc limit 10");
+    assertEquals(expectedIds, page.getIds());
+    assertEquals(MATCHING_PRODUCTS, page.getTotalRows());
+  }
+
+  /** A date filter reached the DAL with a LocalDate bind and failed with a ClassCastException (QA BUG-1). */
+  @Test
+  public void neoListPageDateFilterMatchesTheWholeLocalDay() {
+    String defDate = newDefinition("d1", "D", 90);
+    String midnight = newProduct("DATE_MIDNIGHT");
+    String afternoon = newProduct("DATE_AFTERNOON");
+    String nextDay = newProduct("DATE_NEXT");
+    newDateValue(midnight, defDate, LocalDateTime.of(2026, 3, 1, 0, 0));
+    newDateValue(afternoon, defDate, LocalDateTime.of(2026, 3, 1, 15, 30));
+    newDateValue(nextDay, defDate, LocalDateTime.of(2026, 3, 2, 0, 0));
+    OBDal.getInstance().flush();
+
+    NeoListPage equals = dateListPage(Map.of("attrFilterDef", defDate, "attrFilterEq", "2026-03-01"));
+    assertEquals(Set.of(midnight, afternoon), new HashSet<>(equals.getIds()));
+    assertEquals(2, equals.getTotalRows());
+
+    NeoListPage range = dateListPage(Map.of("attrFilterDef", defDate, "attrFilterMin", "2026-03-01",
+        "attrFilterMax", "2026-03-01"));
+    assertEquals(Set.of(midnight, afternoon), new HashSet<>(range.getIds()));
+  }
+
+  private static NeoListPage dateListPage(Map<String, String> filter) {
+    Map<String, String> params = new HashMap<>(filter);
+    params.put("_startRow", "0");
+    params.put("_endRow", "9");
+    params.put("_noCount", "false");
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).queryParams(params).build();
+    return new CustomFieldsListContributor().listPage(context,
+        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+  }
+
+  private void newDateValue(String productId, String definitionId, LocalDateTime at) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue value = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class);
+    value.set("recordId", productId);
+    value.setAttributeDefinition(OBDal.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
+    value.setDateValue(Date.from(at.atZone(ZoneId.systemDefault()).toInstant()));
+    OBDal.getInstance().save(value);
+  }
+
+  // ---- helpers ----
+
+  private static Query<Product> pageQuery(String where, Object... nameValue) {
+    OBQuery<Product> q = OBDal.getInstance().createQuery(Product.class, where);
+    for (int i = 0; i < nameValue.length; i += 2) {
+      q.setNamedParameter((String) nameValue[i], nameValue[i + 1]);
+    }
+    return q.createQuery();
+  }
+
+  private String newCategory() {
+    ProductCategory category = OBProvider.getInstance().get(ProductCategory.class);
+    category.setSearchKey(marker + "_CATEGORY");
+    category.setName(marker + "_CATEGORY");
+    category.setPlannedMargin(BigDecimal.ZERO);
+    OBDal.getInstance().save(category);
+    return category.getId();
+  }
+
+  private String newDefinition(String code, String type, int sequence) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrDef definition = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
+    definition.setSearchKey(marker + "_" + code);
+    definition.setName(marker + "_" + code);
+    definition.setSpec(CustomFieldTargets.spec("product")); // the table (M_Product) is derived
+    definition.setDataType(type);
+    definition.setMandatory(false);
+    definition.setSequenceNumber(BigDecimal.valueOf(sequence));
+    OBDal.getInstance().save(definition);
+    return definition.getId();
+  }
+
+  private String newDefinitionForSpec(String specName, String code, String type) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrDef definition = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class);
+    definition.setSearchKey(marker + "_" + code);
+    definition.setName(marker + "_" + code);
+    definition.setSpec(CustomFieldTargets.spec(specName));
+    definition.setDataType(type);
+    definition.setMandatory(false);
+    OBDal.getInstance().save(definition);
+    return definition.getId();
+  }
+
+  /**
+   * An existing active business partner of client A in a readable organization. A copy cannot be inserted here:
+   * {@code C_BPartner.EM_Etgo_Identifier} comes from a transactional sequence that the test client does not have. The
+   * values written for it are removed by definition marker, and the partner itself is never modified.
+   */
+  private String existingBusinessPartner(int index) {
+    return OBDal.getInstance().getSession()
+        .createQuery("select bp.id from BusinessPartner bp where bp.client.id = :client and bp.active = true"
+            + " and bp.organization.id in (:orgs) order by bp.id", String.class)
+        .setParameter("client", CLIENT_A)
+        .setParameterList("orgs", Arrays.asList(OBContext.getOBContext().getReadableOrganizations()))
+        .setFirstResult(index).setMaxResults(1).uniqueResult();
+  }
+
+  private String newProduct(String suffix) {
+    Product base = OBDal.getInstance().getSession()
+        .createQuery("from Product p where p.client.id = :client and p.searchKey not like 'POC-%'"
+            + " and p.searchKey not like :marker", Product.class)
+        .setParameter("client", CLIENT_A).setParameter("marker", marker + "%").setMaxResults(1).uniqueResult();
+    if (base == null) {
+      throw new IllegalStateException("No base Product is available for client " + CLIENT_A);
+    }
+    Product product = (Product) DalUtil.copy(base, false);
+    product.setSearchKey(marker + "_" + suffix);
+    product.setName(marker + "_" + suffix);
+    product.setProductCategory(OBDal.getInstance().get(ProductCategory.class, sampleCategory));
+    OBDal.getInstance().save(product);
+    // The value handler resolves the record with a query, and the DAL session never auto-flushes (FlushMode.COMMIT).
+    OBDal.getInstance().flush();
+    return product.getId();
+  }
+
+  private void newValue(String productId, String definitionId, String text, BigDecimal number) {
+    com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue value = OBProvider.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue.class);
+    value.set("recordId", productId);
+    value.setAttributeDefinition(OBDal.getInstance()
+        .get(com.etendoerp.go.schemaforge.data.ETGOAttrDef.class, definitionId));
+    value.setTextValue(text);
+    value.setNumberValue(number);
+    OBDal.getInstance().save(value);
+  }
+
+  private static void asClientA() {
+    OBContext.setOBContext("100", "42D0EEB1C66F497A90DD526DC597E6F0", CLIENT_A,
+        "19404EAD144C49A0AF37D54377CF452D");
+    OBContext.setAdminMode(false);
+  }
+
+  private static void leaveAdminMode() {
+    while (OBContext.getOBContext() != null && OBContext.getOBContext().isInAdministratorMode()) {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  private void exec(String sql) {
+    OBDal.getInstance().getSession().createNativeQuery(sql).executeUpdate();
+    OBDal.getInstance().commitAndClose();
+  }
+
+  /**
+   * Writes {@code build/poc/<name>.sql}: the HQL, then the exact SQL Hibernate emits for it with every bound value
+   * inlined (the benchmark appends its own {@code limit}/{@code offset}), and {@code <name>.count.sql} with the same
+   * statement as an exact count.
+   */
+  private void capture(String name, Query<?> query) throws IOException {
+    capture(name, query, true);
+  }
+
+  private void capture(String name, Query<?> query, boolean withCount) throws IOException {
+    String hql = query.getQueryString();
+    Files.createDirectories(OUT);
+    Files.writeString(OUT.resolve(name + ".sql"), "-- HQL: " + hql + "\n" + toSql(hql, query) + "\n", StandardCharsets.UTF_8);
+    if (!withCount) {
+      return;
+    }
+    String countHql = "select count(e) " + hql.substring(hql.indexOf(" from ")).replaceAll("(?i) order by .*$", "");
+    Files.writeString(OUT.resolve(name + ".count.sql"), "-- HQL: " + countHql + "\n" + toSql(countHql, query) + "\n",
+        StandardCharsets.UTF_8);
+  }
+
+  private String toSql(String hql, Query<?> query) {
+    SessionFactoryImplementor sf = (SessionFactoryImplementor) OBDal.getInstance().getSession().getSessionFactory();
+    QueryTranslator qt = new ASTQueryTranslatorFactory().createQueryTranslator("poc", hql, Collections.emptyMap(), sf, null);
+    qt.compile(Collections.emptyMap(), false);
+    String sql = qt.getSQLString();
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile(":([A-Za-z_][A-Za-z0-9_]*)").matcher(hql);
+    List<String> names = new ArrayList<>();
+    while (m.find()) {
+      names.add(m.group(1));
+    }
+    StringBuilder out = new StringBuilder();
+    int from = 0;
+    for (String name : names) {
+      int q = sql.indexOf('?', from);
+      out.append(sql, from, q).append(literal(query.getParameterValue(name)));
+      from = q + 1;
+    }
+    return out.append(sql.substring(from)).toString();
+  }
+
+  private static String literal(Object v) {
+    if (v instanceof Collection) {
+      List<String> parts = new ArrayList<>();
+      for (Object o : (Collection<?>) v) {
+        parts.add(literal(o));
+      }
+      return String.join(", ", parts);
+    }
+    return v instanceof Number ? v.toString() : "'" + v.toString().replace("'", "''") + "'";
+  }
+
+  private static List<String> ids(List<Product> products) {
+    List<String> r = new ArrayList<>();
+    for (Product p : products) {
+      r.add(p.getId());
+    }
+    return r;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<String> nativeIds(String sql) {
+    return OBDal.getInstance().getSession().createNativeQuery(sql).list();
+  }
+
+  private static long nativeCount(String sql) {
+    return ((Number) OBDal.getInstance().getSession().createNativeQuery(sql).uniqueResult()).longValue();
+  }
+}

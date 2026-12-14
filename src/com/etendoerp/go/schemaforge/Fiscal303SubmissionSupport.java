@@ -16,10 +16,13 @@
  */
 package com.etendoerp.go.schemaforge;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import javax.servlet.http.HttpServletRequest;
@@ -82,6 +85,27 @@ class Fiscal303SubmissionSupport {
   private static final String ERR_SUBMISSION_FAILED = "SUBMISSION_FAILED";
   private static final String ERR_ALREADY_SUBMITTED = "ALREADY_SUBMITTED";
   private static final String ERR_INVALID_DECL_TYPE = "INVALID_DECL_TYPE";
+  private static final String ERR_INVALID_BOX_INPUT = "INVALID_BOX_INPUT";
+
+  /**
+   * Input key of box [112] "Pago a cuenta de entregas de gasolinas, gasóleos y biocarburantes"
+   * (classic {@code AEAT303Report2026.FUEL_ADVANCE_PAYMENT}; frontend {@code BOX_PARAM_MAP[112]}).
+   */
+  static final String FUEL_ADVANCE_PAYMENT = "303FUEL_ADVANCE_PAYMENT";
+  /** First design (exercise) year whose 303 has box [112] (DR303e26v101). */
+  static final int FUEL_ADVANCE_PAYMENT_FIRST_YEAR = 2026;
+  /** The canonical monthly period codes that can carry box [112]: {@code 02}-{@code 12}. */
+  private static final Pattern FUEL_ADVANCE_PAYMENT_PERIOD =
+      Pattern.compile("0[2-9]|1[0-2]");
+
+  /** A box input the request carries that the 303 cannot take (a clean 400, not a 500). */
+  static final class InvalidBoxInputException extends IllegalArgumentException {
+    private static final long serialVersionUID = 1L;
+
+    InvalidBoxInputException(String message) {
+      super(message);
+    }
+  }
   private static final String ERR_SNAPSHOT_FAILED = "SNAPSHOT_FAILED";
   /** Log marker for a filed declaration whose snapshot could not be stored (see applySubmittedSnapshot). */
   static final String SNAPSHOT_MISSING_MARKER = "ETGO_FISCAL_SNAPSHOT_MISSING";
@@ -166,11 +190,77 @@ class Fiscal303SubmissionSupport {
     // Box 65: percentage attributable to the State (always 100 for Modelo 303).
     inputParams.put("ToPublicTreasury", "100");
     mergeAeatRequestParams(inputParams, request);
+    normalizeFuelAdvancePayment(inputParams, year, period);
 
     OBTL_TaxReport_I report = (OBTL_TaxReport_I)
         Class.forName(className).getDeclaredConstructor().newInstance();
 
     return report.generateElectronicFile(orgId, reportId, acctId, yearId, periodIds, inputParams);
+  }
+
+  /**
+   * Whether a 303 period can carry box [112]: a monthly period 02-12 (DR303e26v101 page 3 [112]
+   * Nota 2). Only the canonical codes {@code "02".."12"}: a quarter, January and any non-canonical
+   * code ({@code "1"}, {@code "1T"}, {@code null}) cannot, so an amount there is a 400 here and
+   * never reaches classic.
+   *
+   * @param period the declared period ({@code "T1".."T4"} or {@code "01".."12"})
+   * @return {@code true} for {@code "02".."12"}
+   */
+  static boolean isFuelAdvancePaymentPeriod(String period) {
+    return period != null && FUEL_ADVANCE_PAYMENT_PERIOD.matcher(period).matches();
+  }
+
+  /**
+   * Box [112] ({@link #FUEL_ADVANCE_PAYMENT}) only exists from the 2026 design on: for an earlier
+   * exercise the input is dropped (classic's report of those years never reads it, so the screen
+   * and the file stay equal). From 2026 on it must be a non-negative amount (the box is unsigned
+   * in the record design; classic rejects a negative too), normalised to cents with a dot.
+   * <p>
+   * The record design makes the box available to MONTHLY declarations from period 02 on only
+   * (DR303e26v101 page 3 [112] Nota 2 "Sólo para periodo 02 y siguientes"; page 1 position 130
+   * Nota 8 "0 = Para los periodos 1T, 2T, 3T, 4T y 01"), so a quarter ({@code T1}-{@code T4}) or a
+   * monthly January ({@code "01"}) cannot carry it: a zero is dropped like a blank, and an amount
+   * is rejected rather than silently discarded (classic throws for it too).
+   *
+   * @param inputParams the classic input params; modified in place
+   * @param year        the exercise, which selects the 303 design (tax report {@code AEAT303_*_<year>})
+   * @param period      the declared period ({@code "T1".."T4"} or {@code "01".."12"})
+   * @throws InvalidBoxInputException when the amount is not a number, is negative, or is greater
+   *                                  than zero in a quarter or a monthly January
+   */
+  static void normalizeFuelAdvancePayment(Map<String, String> inputParams, int year,
+      String period) {
+    String raw = inputParams.get(FUEL_ADVANCE_PAYMENT);
+    if (raw == null) {
+      return;
+    }
+    if (year < FUEL_ADVANCE_PAYMENT_FIRST_YEAR || StringUtils.isBlank(raw)) {
+      inputParams.remove(FUEL_ADVANCE_PAYMENT);
+      return;
+    }
+    BigDecimal amount;
+    try {
+      amount = new BigDecimal(raw.trim().replace(',', '.'));
+    } catch (NumberFormatException e) {
+      throw new InvalidBoxInputException(
+          "Invalid amount for Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT + "): " + raw);
+    }
+    if (amount.signum() < 0) {
+      throw new InvalidBoxInputException(
+          "Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT + ") cannot be negative: " + raw);
+    }
+    BigDecimal cents = amount.setScale(2, RoundingMode.HALF_UP);
+    if (!isFuelAdvancePaymentPeriod(period)) {
+      if (cents.signum() > 0) {
+        throw new InvalidBoxInputException("Modelo 303 box [112] (" + FUEL_ADVANCE_PAYMENT
+            + ") is available only to monthly declarations from period 02: period " + period
+            + " cannot carry it: " + raw);
+      }
+      inputParams.remove(FUEL_ADVANCE_PAYMENT);
+      return;
+    }
+    inputParams.put(FUEL_ADVANCE_PAYMENT, cents.toPlainString());
   }
 
   /**
@@ -202,9 +292,10 @@ class Fiscal303SubmissionSupport {
    * implementation in {@code org.openbravo.module.aeat303.es.presentation.AEAT303SubmissionService}.
    *
    * <p>Request body (JSON): {@code { testMode, idi, nrc, presenterNif, presenterName }}.
-   * {@code presenterNif}/{@code presenterName} are mandatory for a production submission (AEAT
-   * Firma No Criptográfica requires them; the frontend should default them from the same org
-   * identification data already used for file generation) and ignored in test mode.</p>
+   * {@code presenterNif}/{@code presenterName} are mandatory (AEAT Firma No Criptográfica
+   * requires them; the frontend defaults them from the same org identification data already used
+   * for file generation) — in test mode too, where the request is refused with
+   * {@code MISSING_PRESENTER} like a production one (DIR-04, ETP-5716).</p>
    *
    * <p><b>Certificate resolution:</b> only the organization's stored certificate
    * ({@code ETSG_Certificate}, uploaded beforehand via {@code POST /neo/certificate}) is used —
@@ -246,6 +337,15 @@ class Fiscal303SubmissionSupport {
    * declaration, so the org/service construction between the two guard groups — and therefore the
    * split point itself — must stay exactly where it already was.</p>
    */
+  /**
+   * The {@code errorCode} of a rejected submission input: {@link #ERR_INVALID_BOX_INPUT} for an
+   * invalid box [112] ({@link #normalizeFuelAdvancePayment}), else {@link #ERR_INVALID_DECL_TYPE}
+   * (the declaration type, {@code resolveDeclType}).
+   */
+  static String invalidInputErrorCode(IllegalArgumentException e) {
+    return e instanceof InvalidBoxInputException ? ERR_INVALID_BOX_INPUT : ERR_INVALID_DECL_TYPE;
+  }
+
   void handleSubmit(String orgId, int year, String period, String tipo, String declId,
       HttpServletRequest request, HttpServletResponse response) throws Exception {
     if (StringUtils.isBlank(declId)) {
@@ -316,7 +416,7 @@ class Fiscal303SubmissionSupport {
       // instead of silently defaulting it to "N"; a clean 400 here, not the generic 500 below,
       // which is reserved for genuine generation failures.
       writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
-          owner.buildFailureJson(testMode, ERR_INVALID_DECL_TYPE, e.getMessage()));
+          owner.buildFailureJson(testMode, invalidInputErrorCode(e), e.getMessage()));
       return;
     } catch (Exception e) {
       AbstractFiscalHandler.log.error("Could not generate the 303 electronic file for submission (decl=" + declId
@@ -397,17 +497,22 @@ class Fiscal303SubmissionSupport {
           path, testMode, endpoint, call);
     } catch (OBException e) {
       AbstractFiscalHandler.log.error("AEAT 303 submission failed (decl=" + declId + ")", e);
+      // No answer from the filing service: never sent → "AEAT unavailable, retry"; sent but
+      // unanswered → "not confirmed, check the Sede". Draft, no incident (nothing was judged).
+      JSONObject failure = FiscalAeatSubmissionSupport.failedCallJson(testMode, e,
+          owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
+              NeoMessageTranslator.safeParseTranslation(e.getMessage())));
       writeJson(response, HttpServletResponse.SC_BAD_GATEWAY,
-          FiscalAeatSubmissionSupport.withPreValidation(
-              owner.buildFailureJson(testMode, ERR_SUBMISSION_FAILED,
-                  NeoMessageTranslator.safeParseTranslation(e.getMessage())), validation));
+          FiscalAeatSubmissionSupport.withPreValidation(failure, validation));
       return;
     }
 
-    if (FiscalAeatSubmissionSupport.isNotValidatedTestAnswer(testMode, result)) {
-      // The validator has not loaded this model/exercise yet: no verdict, no AEAT incident.
-      writeJson(response, HttpServletResponse.SC_OK,
-          FiscalAeatSubmissionSupport.notValidatedJson(result));
+    // The AEAT failed on its side (validator in test mode, filing service in a real filing): no
+    // verdict, so no AEAT incident and the declaration stays a draft.
+    JSONObject noVerdict =
+        FiscalAeatSubmissionSupport.noVerdictJson(testMode, result, validation);
+    if (noVerdict != null) {
+      writeJson(response, HttpServletResponse.SC_OK, noVerdict);
       return;
     }
     persistIncidentsBestEffort(decl, declId, result);
@@ -528,10 +633,12 @@ class Fiscal303SubmissionSupport {
       return true;
     }
 
-    if (!testMode && (StringUtils.isBlank(presenterNif) || StringUtils.isBlank(presenterName))) {
+    // DIR-04 (ETP-5716): required in test mode too — a validation run with a blank presenter
+    // was answered 200 while the SPA asks for both fields before enabling "Enviar a la AEAT".
+    if (StringUtils.isBlank(presenterNif) || StringUtils.isBlank(presenterName)) {
       writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
           owner.buildFailureJson(false, ERR_MISSING_PRESENTER,
-              "presenterNif and presenterName are required for a production submission"));
+              "presenterNif and presenterName are required"));
       return true;
     }
 

@@ -88,6 +88,11 @@ final class PaymentAccountMethodsLoader {
       methodCrit.addOrderBy(
           FinAccPaymentMethod.PROPERTY_PAYMENTMETHOD + "." + FIN_PaymentMethod.PROPERTY_NAME, true);
       for (FinAccPaymentMethod fapm : methodCrit.list()) {
+        // ETP-6247 (CP-54): the remittance return method is applied by the return process, never
+        // offered to a user - and being first by name it must not become an account's default.
+        if (RemittanceSepaProvisioning.isReturnMethod(fapm.getPaymentMethod())) {
+          continue;
+        }
         // getAccount() costs no round trip: every account reachable here was just loaded by the
         // caller's own query in this same session, so the proxy resolves from the first-level cache.
         byAccountId.computeIfAbsent(fapm.getAccount().getId(), id -> new ArrayList<>()).add(fapm);

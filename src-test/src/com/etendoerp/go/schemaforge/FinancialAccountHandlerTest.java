@@ -1190,6 +1190,8 @@ public class FinancialAccountHandlerTest {
     deleteSupport.when(() -> FinancialAccountDeleteSupport.hasBankFileExceptions(account)).thenReturn(false);
     deleteSupport.when(() -> FinancialAccountDeleteSupport.isDefaultBpartnerAccount(account)).thenReturn(false);
     deleteSupport.when(() -> FinancialAccountDeleteSupport.hasBankConnection(account)).thenReturn(false);
+    deleteSupport.when(() -> FinancialAccountDeleteSupport.remittanceDocumentNos(account))
+        .thenReturn(java.util.Collections.emptyList());
   }
 
   /**
@@ -1387,6 +1389,48 @@ public class FinancialAccountHandlerTest {
       assertEquals(409, response.getHttpStatus());
       assertTrue(errorMessage(response).contains(FinancialAccountDeleteSupport.REASON_BANK_CONNECTION));
       deleteSupport.verify(() -> FinancialAccountDeleteSupport.sweepOwnConfig(any()), never());
+    }
+  }
+
+  /** ETP-6247: remittances (any status) hold FK rem_remittance_account, so the 409 names how many
+   *  and which document numbers instead of letting the DB constraint surface as a 500. */
+  @Test
+  public void testDeleteAccountWithRemittancesReturns409NamingCountAndDocuments() throws Exception {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
+
+    try (MockedStatic<FinancialAccountDeleteSupport> deleteSupport =
+        mockStatic(FinancialAccountDeleteSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      stubNoBlockers(deleteSupport, account);
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.remittanceDocumentNos(account))
+          .thenReturn(java.util.Arrays.asList("R-1", "R-2", "R-3", "R-4", "R-5", "R-6", "R-7"));
+
+      NeoResponse response = handler.deleteAccount(ACC_ID);
+
+      assertEquals(409, response.getHttpStatus());
+      String message = errorMessage(response);
+      assertTrue(message, message.contains("7 related remittances (R-1, R-2, R-3, R-4, R-5 and 2 more)"));
+      deleteSupport.verify(() -> FinancialAccountDeleteSupport.sweepOwnConfig(any()), never());
+    }
+  }
+
+  @Test
+  public void testRemittanceReasonSingularAndNoneAndFailOpen() {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    try (MockedStatic<FinancialAccountDeleteSupport> deleteSupport =
+        mockStatic(FinancialAccountDeleteSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.remittanceDocumentNos(account))
+          .thenReturn(java.util.Collections.singletonList("R-9"));
+      assertEquals("This account has 1 related remittance (R-9).",
+          FinancialAccountDeleteSupport.remittanceReason(account));
+
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.remittanceDocumentNos(account))
+          .thenReturn(java.util.Collections.emptyList());
+      org.junit.Assert.assertNull(FinancialAccountDeleteSupport.remittanceReason(account));
+
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.remittanceDocumentNos(account))
+          .thenThrow(new IllegalStateException("REM entity missing"));
+      org.junit.Assert.assertNull(FinancialAccountDeleteSupport.remittanceReason(account));
     }
   }
 

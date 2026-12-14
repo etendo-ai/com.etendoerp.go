@@ -263,7 +263,7 @@ class NeoImageHelperValidationTest {
   void allowlistIsPngAndJpeg() {
     assertEquals(java.util.List.of("image/png", "image/jpeg"), NeoImageHelper.ALLOWED_MIME_TYPES);
     assertNotNull(NeoImageHelper.INVALID_UPLOAD_LINK_MESSAGE);
-    assertTrue(NeoImageHelper.INVALID_UPLOAD_LINK_MESSAGE.contains("etendo_request_image_upload"),
+    assertTrue(NeoImageHelper.INVALID_UPLOAD_LINK_MESSAGE.contains("etendo_request_upload"),
         "the 403 must tell the caller how to get a working link");
   }
 

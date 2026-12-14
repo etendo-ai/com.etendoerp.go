@@ -1798,9 +1798,9 @@ public class FinancialAccountsPageHandlerTest {
 
       handler.loadDeleteBlockersByAccount(CLIENT_ID, ORGS);
 
-      verify(ps, times(10)).setString(anyInt(), eq(CLIENT_ID));
-      verify(ps, times(10)).setArray(anyInt(), eq(orgArray));
-      // One array built and bound ten times, not ten equivalent arrays.
+      verify(ps, times(11)).setString(anyInt(), eq(CLIENT_ID));
+      verify(ps, times(11)).setArray(anyInt(), eq(orgArray));
+      // One array built and bound eleven times, not eleven equivalent arrays.
       verify(conn, times(1)).createArrayOf(eq("varchar"), any());
     }
   }

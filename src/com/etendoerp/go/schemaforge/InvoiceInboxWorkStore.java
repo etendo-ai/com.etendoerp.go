@@ -50,15 +50,43 @@ class InvoiceInboxWorkStore {
     private final String targetType;
     private final long attempts;
     private final String extractedData;
+    /** Set only when this pass is a reprocess: the stored (possibly edited) document, maybe {@code null}. */
+    private final Requeued requeued;
+
+    /** The part of a claimed row that only a reprocess pass reads. */
+    private static final class Requeued {
+      private final String currentData;
+
+      Requeued(String currentData) {
+        this.currentData = currentData;
+      }
+    }
 
     Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
         String extractedData) {
+      this(userId, clientId, orgId, targetType, attempts, extractedData, null);
+    }
+
+    private Claimed(String userId, String clientId, String orgId, String targetType, long attempts,
+        String extractedData, Requeued requeued) {
       this.userId = userId;
       this.clientId = clientId;
       this.orgId = orgId;
       this.targetType = targetType;
       this.attempts = attempts;
       this.extractedData = extractedData;
+      this.requeued = requeued;
+    }
+
+    /**
+     * A claim for a REPROCESS pass (ETP-6361): the row was requeued by the user.
+     *
+     * @param currentData the stored (possibly edited) document, {@code null} when there is none
+     */
+    static Claimed reprocessing(String userId, String clientId, String orgId, String targetType,
+        long attempts, String extractedData, String currentData) {
+      return new Claimed(userId, clientId, orgId, targetType, attempts, extractedData,
+          new Requeued(currentData));
     }
 
     String userId() {
@@ -85,6 +113,19 @@ class InvoiceInboxWorkStore {
     String extractedData() {
       return extractedData;
     }
+
+    /** The stored (possibly edited) document, {@code null} when there is none. Read for a reprocess. */
+    String currentData() {
+      return requeued == null ? null : requeued.currentData;
+    }
+
+    /**
+     * Whether this pass is a REPROCESS (ETP-6361): the row was requeued by the user, so the file is
+     * read again with a new OCR call and the user's edits are re-applied on top of the new reading.
+     */
+    boolean reprocess() {
+      return requeued != null;
+    }
   }
 
   /**
@@ -109,9 +150,14 @@ class InvoiceInboxWorkStore {
       return null;
     }
     Object[] row = (Object[]) session.createNativeQuery("SELECT createdby, ad_client_id, ad_org_id,"
-        + " target_type, processing_attempts, extracted_data FROM etgo_incoming_document"
+        + " target_type, processing_attempts, extracted_data, current_data, error_detail FROM"
+        + " etgo_incoming_document"
         + " WHERE etgo_incoming_document_id = :id").setParameter(P_ID, id).uniqueResult();
     OBDal.getInstance().commitAndClose();
+    if (InvoiceInboxReprocess.isMarker((String) row[7])) {
+      return Claimed.reprocessing((String) row[0], (String) row[1], (String) row[2],
+          (String) row[3], ((Number) row[4]).longValue(), (String) row[5], (String) row[6]);
+    }
     return new Claimed((String) row[0], (String) row[1], (String) row[2], (String) row[3],
         ((Number) row[4]).longValue(), (String) row[5]);
   }
@@ -155,7 +201,8 @@ class InvoiceInboxWorkStore {
   /** Ends the row in {@code ERROR} with a code, only while it is still {@code PROCESSING}. */
   void fail(String id, String errorCode) {
     OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document SET status ="
-        + " 'ERROR', error_code = :code, processing_lease = NULL, processed_at = now()"
+        + " 'ERROR', error_code = :code, error_detail = NULL, processing_lease = NULL,"
+        + " processed_at = now()"
         + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'")
         .setParameter("code", errorCode).setParameter(P_ID, id).executeUpdate();
     OBDal.getInstance().commitAndClose();
@@ -168,7 +215,8 @@ class InvoiceInboxWorkStore {
   void failOrRelease(String id, int maxAttempts) {
     Session session = OBDal.getInstance().getSession();
     int failed = session.createNativeQuery("UPDATE etgo_incoming_document SET status = 'ERROR',"
-        + " error_code = 'SERVICE_FAILURE', processing_lease = NULL, processed_at = now()"
+        + " error_code = 'SERVICE_FAILURE', error_detail = NULL, processing_lease = NULL,"
+        + " processed_at = now()"
         + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'"
         + " AND processing_attempts >= :max").setParameter(P_ID, id)
         .setParameter(P_MAX, maxAttempts).executeUpdate();
@@ -194,8 +242,8 @@ class InvoiceInboxWorkStore {
   /** Ends, as {@code SERVICE_FAILURE}, the rows that ran out of passes and have no live lease. */
   int failExhausted(int maxAttempts) {
     int count = OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document"
-        + " SET status = 'ERROR', error_code = 'SERVICE_FAILURE', processing_lease = NULL,"
-        + " processed_at = now() WHERE status = 'PROCESSING' AND processing_attempts >= :max AND "
+        + " SET status = 'ERROR', error_code = 'SERVICE_FAILURE', error_detail = NULL,"
+        + " processing_lease = NULL, processed_at = now() WHERE status = 'PROCESSING' AND processing_attempts >= :max AND "
         + UNLEASED).setParameter(P_MAX, maxAttempts).executeUpdate();
     OBDal.getInstance().commitAndClose();
     return count;
