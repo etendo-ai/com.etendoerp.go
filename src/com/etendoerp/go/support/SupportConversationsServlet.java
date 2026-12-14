@@ -63,6 +63,8 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *                                                              escalate the Jira ticket (flag-gated)
  *   POST /sws/support/diagnostics                            — Copilot native support: roadmap, open
  *                                                              issues, known errors and server log (flag-gated)
+ *   POST /sws/support/roadmap                                — Copilot native support: roadmap lookup of
+ *                                                              one topic (flag support-roadmap-tool)
  *
  * Conversations and messages are persisted through a {@link SupportConversationStore}
  * ({@link DalSupportConversationStore}: OBDal) against the AD-registered entities
@@ -240,6 +242,11 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/diagnostics".equals(pathInfo)) {
       SupportDiagnosticsEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    if ("/roadmap".equals(pathInfo)) {
+      SupportRoadmapEndpoint.handle(store, request, response, ctx);
       return;
     }
 
@@ -877,6 +884,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
           SupportFeatureFlags.unifiedSupportCopilot(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_COPILOT_NATIVE_SUPPORT,
           SupportFeatureFlags.copilotNativeSupport(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_ROADMAP_TOOL,
+          SupportFeatureFlags.supportRoadmapTool(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);

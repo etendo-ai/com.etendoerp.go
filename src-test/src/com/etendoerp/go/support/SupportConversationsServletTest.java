@@ -425,6 +425,29 @@ class SupportConversationsServletTest {
       org.codehaus.jettison.json.JSONObject out = new org.codehaus.jettison.json.JSONObject(capture.toString());
       assertEquals(true, out.getBoolean("unifiedSupportCopilot"));
       assertEquals(false, out.getBoolean("copilotNativeSupport"));
+      assertEquals(false, out.getBoolean("supportRoadmapTool"), "explicit false when off");
+    }
+
+    @Test
+    @DisplayName("Epic ETP-3504 (12-14): publishes supportRoadmapTool as the core resolves it")
+    void publishesRoadmapToolCapability() throws Exception {
+      StringWriter capture = new StringWriter();
+      HttpServletResponse response = mockResponse(capture);
+      HttpServletRequest request = authenticatedRequest("/capabilities", null);
+
+      try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+           MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+           MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+           MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+        mockObDal(dalMock);
+        flagsMock.when(() -> SupportFeatureFlags.unifiedSupportCopilot(any(), any())).thenReturn(true);
+        flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(true);
+        flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(true);
+
+        new SupportConversationsServlet().doGet(request, response);
+      }
+
+      assertEquals(true, new org.codehaus.jettison.json.JSONObject(capture.toString()).getBoolean("supportRoadmapTool"));
     }
   }
 
@@ -2128,6 +2151,7 @@ class SupportConversationsServletTest {
       final SessionHandler sessionHandler = mock(SessionHandler.class);
       /** What {@code OBDal.get(Copilot chat)} knows: stubbed per test. */
       boolean unifiedFlag = false;
+      boolean roadmapFlag = false;
       long contentLength = 0;
 
       Run() throws Exception {
@@ -2149,6 +2173,7 @@ class SupportConversationsServletTest {
           shMock.when(SessionHandler::getInstance).thenReturn(sessionHandler);
           flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(flagOn);
           flagsMock.when(() -> SupportFeatureFlags.unifiedSupportCopilot(any(), any())).thenReturn(unifiedFlag);
+          flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(roadmapFlag);
           OBDal obDal = mockObDal(dalMock);
           User authUser = mockUser(USER_ID);
           Client authClient = mock(Client.class);
@@ -2449,6 +2474,74 @@ class SupportConversationsServletTest {
       verify(run.response).setStatus(200);
       assertEquals("248", new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body)
           .getString("requestTypeId"));
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag off: suggestion and bug are unknown kinds (400, no ticket), as before")
+    void userKindsRefusedWithoutTheRoadmapFlag() throws Exception {
+      for (String kind : new String[] { "suggestion", "bug" }) {
+        Run run = new Run();
+        run.post("{\"reason\":\"Que admita ARS\",\"kind\":\"" + kind + "\"}");
+        verify(run.response).setStatus(400);
+        assertEquals("Field kind must be \"person\" or \"system_failure\"",
+            run.json().getJSONObject("error").getString("message"));
+      }
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty());
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag on: a suggestion opens a support-type ticket and takes the case, even with no error in the "
+        + "context, and without any ticket-on-escalation-only flag (that one only governs ValerIA)")
+    void suggestionOpensASupportTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+
+      run.post("{\"reason\":\"Que las cuentas financieras admitan ARS\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-77", run.json().getString("ticket"));
+      assertEquals(false, run.json().getBoolean("alreadyEscalated"));
+      org.codehaus.jettison.json.JSONObject created = new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body);
+      assertEquals("247", created.getString("requestTypeId"));
+      assertTrue(created.getJSONObject("requestFieldValues").getString("summary").startsWith("[Sugerencia de producto]"));
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag on: a bug the user reports opens a Bug-type ticket with no error in the context (system_failure "
+        + "would be refused here)")
+    void userReportedBugOpensABugTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+
+      run.post("{\"reason\":\"El asistente se contradice\",\"kind\":\"bug\"}");
+
+      verify(run.response).setStatus(200);
+      org.codehaus.jettison.json.JSONObject created = new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body);
+      assertEquals("248", created.getString("requestTypeId"));
+      assertTrue(created.getJSONObject("requestFieldValues").getString("summary")
+          .startsWith("[Fallo reportado por el usuario]"));
+
+      Run failure = new Run();
+      failure.roadmapFlag = true;
+      failure.post("{\"reason\":\"x\",\"kind\":\"system_failure\"}");
+      verify(failure.response).setStatus(400);
+      assertEquals("not_a_system_failure", failure.json().getString("error"));
+    }
+
+    @Test
+    @DisplayName("Roadmap tool flag on: the insisting user does not get a second ticket, the first one is answered alreadyEscalated")
+    void insistingUserGetsNoSecondTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase("EGS-5", true, "open");
+
+      run.post("{\"reason\":\"Que admita ARS\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals(true, run.json().getBoolean("alreadyEscalated"));
+      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty());
     }
 
     @Test
@@ -3157,6 +3250,7 @@ class SupportConversationsServletTest {
       final StringWriter capture = new StringWriter();
       HttpServletResponse response;
       boolean flagOn = true;
+      boolean roadmapFlag = false;
       String serverName = "app.etendo.ai";
 
       Run() throws Exception {
@@ -3171,6 +3265,7 @@ class SupportConversationsServletTest {
              MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
              MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
           flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(flagOn);
+          flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(roadmapFlag);
           OBDal obDal = mockObDal(dalMock);
           User authUser = mockUser(USER_ID);
           Client authClient = mock(Client.class);
@@ -3218,6 +3313,34 @@ class SupportConversationsServletTest {
       String issuesUrl = fake.to("/search/issues").get(0).decodedUrl();
       assertTrue(issuesUrl.contains("coste") && issuesUrl.contains("producto"), issuesUrl);
       assertFalse(run.capture.toString().contains(RID), "the request id never leaves");
+    }
+
+    @Test
+    @DisplayName("skipRoadmap with the roadmap-tool flag on: GitHub is not asked, the rest still works")
+    void skipRoadmapWithTheToolFlag() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+
+      run.post("{\"question\":\"Por qué falla el coste del producto\",\"skipRoadmap\":true,\"context\":{\"errors\":["
+          + "{\"message\":\"No standard cost defined\",\"path\":\"/sws/neo/product\",\"request_id\":\"" + RID + "\"}]}}");
+
+      verify(run.response).setStatus(200);
+      assertTrue(fake.to("/graphql").isEmpty() && fake.to("/search/issues").isEmpty());
+      assertEquals(0, run.json().getJSONArray("roadmap").length());
+      assertEquals(0, run.json().getJSONArray("issues").length());
+      assertEquals(1, run.json().getJSONArray("knownErrors").length());
+    }
+
+    @Test
+    @DisplayName("skipRoadmap without the roadmap-tool flag is ignored: the old behaviour cannot be switched by a body field")
+    void skipRoadmapIgnoredWithoutTheToolFlag() throws Exception {
+      Run run = new Run();
+
+      run.post("{\"question\":\"Por qué falla el coste del producto\",\"skipRoadmap\":true}");
+
+      verify(run.response).setStatus(200);
+      assertFalse(fake.to("/graphql").isEmpty());
+      assertEquals(1, run.json().getJSONArray("roadmap").length());
     }
 
     @Test
@@ -3292,6 +3415,147 @@ class SupportConversationsServletTest {
       Run bad = new Run();
       bad.post("not json");
       verify(bad.response).setStatus(400);
+    }
+  }
+  // -------------------------------------------------------------------------
+  // doPost — roadmap (check_roadmap tool, Epic ETP-3504 12-14, flag support-roadmap-tool)
+  // -------------------------------------------------------------------------
+  @Nested
+  @DisplayName("doPost — /roadmap (check_roadmap tool)")
+  class DoPostRoadmap {
+
+    private static final String PATH = "/roadmap";
+    private static final String BODY = "{\"topic\":\"cuentas financieras en todas las monedas (ARS)\"}";
+
+    private SupportDiagnosticsTest.FakeHttp fake;
+    private SupportDiagnostics.Http previousHttp;
+    private java.util.function.Supplier<SupportDiagnosticsConfig> previousConfig;
+
+    @BeforeEach
+    void installFakes() {
+      fake = new SupportDiagnosticsTest.FakeHttp();
+      previousHttp = SupportDiagnostics.http;
+      previousConfig = SupportDiagnostics.configSource;
+      SupportDiagnostics.http = fake;
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
+      SupportRoadmap.resetCache();
+      SupportDiagnostics.resetRateLimit();
+      fake.responder = c -> {
+        if (c.url.contains("/graphql")) {
+          return SupportDiagnosticsTest.ok("{\"data\":{\"organization\":{\"projectV2\":{\"items\":{\"pageInfo\":"
+              + "{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"content\":{\"title\":\"Multimoneda en cuentas "
+              + "bancarias\",\"body\":\"Cuentas en cualquier moneda\"},\"fieldValues\":{\"nodes\":[{\"name\":\"Planned\","
+              + "\"field\":{\"name\":\"Status\"}}]}}]}}}}}");
+        }
+        return SupportDiagnosticsTest.ok("{\"items\":[]}");
+      };
+    }
+
+    @AfterEach
+    void removeFakes() {
+      SupportDiagnostics.http = previousHttp;
+      SupportDiagnostics.configSource = previousConfig;
+      SupportRoadmap.resetCache();
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    private class Run {
+      final StringWriter capture = new StringWriter();
+      HttpServletResponse response;
+      boolean flagOn = true;
+
+      Run() throws Exception {
+        response = mockResponse(capture);
+      }
+
+      void post(String body) throws Exception {
+        HttpServletRequest request = authenticatedRequest(PATH, body);
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(flagOn);
+          OBDal obDal = mockObDal(dalMock);
+          User authUser = mockUser(USER_ID);
+          Client authClient = mock(Client.class);
+          Organization authOrg = mock(Organization.class);
+          when(obDal.get(User.class, USER_ID)).thenReturn(authUser);
+          when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
+          when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
+          new SupportConversationsServlet().doPost(request, response);
+        }
+      }
+
+      JSONObject json() throws Exception {
+        return new JSONObject(capture.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("Flag off: 404 as if the endpoint did not exist, and not a single outbound call")
+    void flagOff() throws Exception {
+      Run run = new Run();
+      run.flagOn = false;
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Flag on: 200 with the matching item, its status in plain language and the lookup status")
+    void flagOn() throws Exception {
+      Run run = new Run();
+
+      run.post(BODY);
+
+      verify(run.response).setStatus(200);
+      JSONObject out = run.json();
+      assertEquals("found", out.getString("status"));
+      assertEquals("Multimoneda en cuentas bancarias", out.getJSONArray("items").getJSONObject(0).getString("titulo"));
+      assertEquals("planificado", out.getJSONArray("items").getJSONObject(0).getString("estado"));
+    }
+
+    @Test
+    @DisplayName("Rate limit, the one of /diagnostics: the 11th call of the same user within a minute is a 429 and costs no call")
+    void rateLimited() throws Exception {
+      for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
+        Run ok = new Run();
+        ok.post(BODY);
+        verify(ok.response).setStatus(200);
+      }
+      int callsBefore = fake.calls.size();
+
+      Run limited = new Run();
+      limited.post(BODY);
+
+      verify(limited.response).setStatus(429);
+      verify(limited.response).setHeader(eq("Retry-After"), anyString());
+      assertEquals(callsBefore, fake.calls.size());
+    }
+
+    @Test
+    @DisplayName("Bad requests: no topic, a blank topic and a body that is not JSON are 400; a failing GitHub is still a 200 unavailable")
+    void badRequestsAndFailSoft() throws Exception {
+      Run none = new Run();
+      none.post("{}");
+      verify(none.response).setStatus(400);
+
+      Run blank = new Run();
+      blank.post("{\"topic\":\"   \"}");
+      verify(blank.response).setStatus(400);
+
+      Run bad = new Run();
+      bad.post("not json");
+      verify(bad.response).setStatus(400);
+      assertTrue(fake.calls.isEmpty());
+
+      fake.responder = c -> new SupportDiagnostics.Reply(500, "");
+      Run down = new Run();
+      down.post(BODY);
+      verify(down.response).setStatus(200);
+      assertEquals("unavailable", down.json().getString("status"));
     }
   }
 }

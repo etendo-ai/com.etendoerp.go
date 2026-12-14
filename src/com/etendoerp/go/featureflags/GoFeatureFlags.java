@@ -481,6 +481,22 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_DIRECT_ESCALATION = "support-direct-escalation";
   /**
+   * Epic ETP-3504 (12-14) — <b>roadmap tool and support tickets for ideas and reports</b> in the
+   * Copilot's native support: the AI BFF gets {@code check_roadmap} ({@code POST /sws/support/roadmap}: a
+   * complete GitHub Projects v2 roadmap lookup with the real status of each item), and a product idea or a
+   * failure the user reports reaches support as an EGS Jira ticket ({@code kind} {@code suggestion} /
+   * {@code bug} of the escalation) instead of only a usage-telemetry row. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}: with that one off this reads off too. Off (the default and
+   * every failure), the roadmap keeps being the short per-turn prefetch of {@code /diagnostics} and the
+   * escalation refuses the two new kinds.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code supportRoadmapTool} by {@code GET /sws/support/capabilities} (read by the AI BFF with the
+   * user's own credential). Locally {@code etendo.go.flags.support-roadmap-tool} /
+   * {@code ETGO_FLAG_SUPPORT_ROADMAP_TOOL}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_ROADMAP_TOOL = "support-roadmap-tool";
+  /**
    * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
    * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
    * reverses it (same amount, opposite sign). Positive polarity: {@code true} = suggestions on;

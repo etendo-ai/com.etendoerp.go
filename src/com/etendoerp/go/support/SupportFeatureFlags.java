@@ -36,6 +36,9 @@ public final class SupportFeatureFlags {
   /** JSON key of the native-support capability in {@code /sws/support/capabilities} (Epic ETP-3504, 11-30). */
   public static final String CAPABILITY_COPILOT_NATIVE_SUPPORT = "copilotNativeSupport";
 
+  /** JSON key of the roadmap-tool capability in {@code /sws/support/capabilities} (Epic ETP-3504, 12-14). */
+  public static final String CAPABILITY_SUPPORT_ROADMAP_TOOL = "supportRoadmapTool";
+
   private SupportFeatureFlags() {
   }
 
@@ -66,6 +69,19 @@ public final class SupportFeatureFlags {
   public static boolean copilotNativeSupport(String accountEmail, String clientId) {
     return unifiedSupportCopilot(accountEmail, clientId)
         && isEnabled(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT, accountEmail, clientId);
+  }
+
+  /**
+   * Whether the Copilot has the roadmap tool and opens support tickets for ideas and reports. It only
+   * counts on top of the native support: the unified, the native and this flag must all resolve to on.
+   *
+   * @param accountEmail the {@code ETGO_ACCOUNT} email; blank matches no per-account rule
+   * @param clientId the tenant; blank is omitted
+   * @return {@code true} only when native support and the roadmap-tool flag are both on
+   */
+  public static boolean supportRoadmapTool(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_ROADMAP_TOOL, accountEmail, clientId);
   }
 
   /**

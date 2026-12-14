@@ -1122,6 +1122,55 @@
       }
     },
     {
+      "id": "support-roadmap-tool",
+      "flagKey": "support-roadmap-tool",
+      "symbols": [
+        "FLAG_SUPPORT_ROADMAP_TOOL",
+        "ETGO_FLAG_SUPPORT_ROADMAP_TOOL",
+        "etendo.go.flags.support-roadmap-tool",
+        "supportRoadmapTool",
+        "CAPABILITY_SUPPORT_ROADMAP_TOOL",
+        "SupportRoadmap",
+        "SupportRoadmapEndpoint",
+        "KIND_SUGGESTION",
+        "KIND_BUG"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportRoadmap.java",
+        "src/com/etendoerp/go/support/SupportRoadmapMatcher.java",
+        "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportDiagnosticsEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportRoadmapTest.java",
+            "expected": true,
+            "note": "Topic matching (the 10-12 financial accounts / ARS case), plain-language statuses, generic project fields, paging past 100 items, related issues, not found and unavailable answers."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "The roadmap tool needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/roadmap (404 with the flag off, 429, 400, fail-soft), the supportRoadmapTool capability, skipRoadmap of /diagnostics, and the suggestion and bug kinds of the escalation (refused with the flag off)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "suggestion opens a support-type ticket and bug a Bug-type one, both tagged."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-ticket-on-escalation-only",
       "flagKey": "support-ticket-on-escalation-only",
       "symbols": [

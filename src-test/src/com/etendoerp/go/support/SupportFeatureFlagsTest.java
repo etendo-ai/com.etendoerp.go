@@ -83,4 +83,27 @@ class SupportFeatureFlagsTest {
       assertFalse(SupportFeatureFlags.copilotNativeSupport("a@b.c", "C1"), "unified on, native off");
     }
   }
+  @Test
+  @DisplayName("The roadmap tool needs native support (and so unified) on as well: the flag alone reads off, all three read on")
+  void roadmapToolRequiresNative() {
+    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "everything off is the default");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_SUPPORT_ROADMAP_TOOL),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "roadmap on, native off");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "roadmap and unified on, native off");
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertTrue(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "all three on");
+    }
+    try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_UNIFIED_SUPPORT_COPILOT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      flags.when(() -> GoFeatureFlags.isEnabled(eq(GoFeatureFlags.FLAG_COPILOT_NATIVE_SUPPORT),
+          any(FeatureFlagContext.class))).thenReturn(true);
+      assertFalse(SupportFeatureFlags.supportRoadmapTool("a@b.c", "C1"), "native on, roadmap off");
+    }
+  }
 }

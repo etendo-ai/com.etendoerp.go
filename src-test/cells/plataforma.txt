@@ -669,6 +669,7 @@ com.etendoerp.go.support.SupportIntegrationClientTest
 com.etendoerp.go.support.SupportJiraAttachmentsTest
 com.etendoerp.go.support.SupportJiraEscalationTest
 com.etendoerp.go.support.SupportJiraWebhookHandlerTest
+com.etendoerp.go.support.SupportRoadmapTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest
 com.etendoerp.go.supportaccess.SupportAccessServiceTest
 com.etendoerp.go.supportaccess.SupportHandoffServiceTest

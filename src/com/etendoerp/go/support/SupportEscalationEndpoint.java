@@ -44,7 +44,10 @@ import com.etendoerp.go.schemaforge.data.SupportConversation;
  * (Epic ETP-3504, fusion Copilot + ValerIA, phase F2). The core creates the Jira ticket itself and
  * escalates it, so the Copilot needs one call. Only with {@link SupportFeatureFlags#copilotNativeSupport}
  * on (else 404, as if the endpoint did not exist). Body: {@code {reason, kind?: "person" |
- * "system_failure", context?, findings?, attachments?}}.
+ * "system_failure" | "suggestion" | "bug", context?, findings?, attachments?}}. {@code suggestion} and
+ * {@code bug} (an idea or a failure the user asks to pass to the team) exist only with
+ * {@link SupportFeatureFlags#supportRoadmapTool}; they open a support-type and a bug-type ticket, and, unlike
+ * {@code system_failure}, need no error in the context.
  * <ul>
  * <li>{@code chatId}: the Copilot chat's id as the support case id (see
  * {@link SupportConversationsServlet#requestedConversationId}); the case is loaded or created for the
@@ -126,9 +129,13 @@ final class SupportEscalationEndpoint {
         return;
       }
       String kind = body.optString(FIELD_KIND, SupportJiraEscalation.KIND_PERSON).trim();
-      if (!isValidKind(kind)) {
+      // "suggestion" and "bug" (an idea or a failure the user asks to pass to the team) exist only with the
+      // roadmap-tool flag; without it they are as unknown as any other kind.
+      boolean userReports = SupportFeatureFlags.supportRoadmapTool(accountEmail, ctx.clientId);
+      if (!isValidKind(kind, userReports)) {
         SupportConversationsServlet.writeError(response, HttpServletResponse.SC_BAD_REQUEST,
-            "Field kind must be \"person\" or \"system_failure\"");
+            userReports ? "Field kind must be \"person\", \"system_failure\", \"suggestion\" or \"bug\""
+                : "Field kind must be \"person\" or \"system_failure\"");
         return;
       }
 
@@ -155,9 +162,11 @@ final class SupportEscalationEndpoint {
     }
   }
 
-  private static boolean isValidKind(String kind) {
+  private static boolean isValidKind(String kind, boolean userReports) {
     return SupportJiraEscalation.KIND_PERSON.equals(kind)
-        || SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind);
+        || SupportJiraEscalation.KIND_SYSTEM_FAILURE.equals(kind)
+        || (userReports && (SupportJiraEscalation.KIND_SUGGESTION.equals(kind)
+            || SupportJiraEscalation.KIND_BUG.equals(kind)));
   }
 
   /** Waits up to {@link SupportConversationsServlet#escalationLockWaitMs} for the lock; false if it was not got. */

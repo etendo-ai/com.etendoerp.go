@@ -117,7 +117,7 @@ final class SupportGithubInsights {
   };
   private static final String[] MASK_REPLACEMENTS = { "<email>", "<id>", "<enlace>", "<n>", "" };
 
-  private static final Set<String> STOPWORDS = new HashSet<>(Arrays.asList((
+  static final Set<String> STOPWORDS = new HashSet<>(Arrays.asList((
       "hola buenas buenos dias tardes noches gracias favor porfa ayuda ayudar consulta pregunta otra "
       + "como cómo cual cuál cuales cuando cuándo donde dónde porque porqué por para pero sino desde hasta "
       + "sobre entre este esta esto estos estas ese esa eso esos esas aquel aqui aquí alli allí acá aca "
@@ -146,7 +146,7 @@ final class SupportGithubInsights {
   }
 
   /** Without accents (kept in the case it has). */
-  private static String plain(String word) {
+  static String plain(String word) {
     return Normalizer.normalize(word, Normalizer.Form.NFD).replaceAll("\\p{Mn}", "");
   }
 
@@ -227,7 +227,7 @@ final class SupportGithubInsights {
     return phrase == null ? STATUS_UNKNOWN : phrase;
   }
 
-  private static Map<String, String> headers(SupportDiagnosticsConfig config) {
+  static Map<String, String> headers(SupportDiagnosticsConfig config) {
     Map<String, String> h = new LinkedHashMap<>();
     h.put("Authorization", "Bearer " + config.githubToken);
     h.put("Accept", "application/vnd.github+json");
@@ -287,7 +287,7 @@ final class SupportGithubInsights {
   }
 
   /** A string field; a missing or JSON-null one reads as "". */
-  private static String str(JSONObject o, String key) {
+  static String str(JSONObject o, String key) {
     Object v = o.opt(key);
     return v instanceof String ? (String) v : "";
   }
@@ -352,7 +352,7 @@ final class SupportGithubInsights {
     }
   }
 
-  private static JSONObject child(JSONObject o, String key) {
+  static JSONObject child(JSONObject o, String key) {
     return o == null ? null : o.optJSONObject(key);
   }
 

@@ -331,6 +331,49 @@ class SupportJiraEscalationTest {
   }
 
   @Test
+  @DisplayName("suggestion is a support request, bug a Bug request; both are tagged in the summary and the description")
+  void userIdeaAndUserReportAreTagged() throws Exception {
+    SupportJiraEscalation.Request idea = request();
+    idea.kind = SupportJiraEscalation.KIND_SUGGESTION;
+    idea.reason = "Que las cuentas financieras admitan ARS";
+    SupportJiraEscalation.escalate(idea);
+    JSONObject p = new JSONObject(jira.calls.get(0).body);
+    assertEquals("247", p.getString("requestTypeId"));
+    JSONObject f = p.getJSONObject("requestFieldValues");
+    assertEquals("[Sugerencia de producto] Que las cuentas financieras admitan ARS", f.getString("summary"));
+    assertTrue(f.getString("description").startsWith("[Sugerencia de producto] Que las cuentas"));
+
+    jira.calls.clear();
+    SupportJiraEscalation.Request bug = request();
+    bug.kind = SupportJiraEscalation.KIND_BUG;
+    bug.reason = "El asistente se contradice";
+    SupportJiraEscalation.escalate(bug);
+    p = new JSONObject(jira.calls.get(0).body);
+    assertEquals("248", p.getString("requestTypeId"));
+    assertEquals("[Fallo reportado por el usuario] El asistente se contradice",
+        p.getJSONObject("requestFieldValues").getString("summary"));
+  }
+
+  @Test
+  @DisplayName("The other kinds keep their summary and description untagged, and the summary of a tagged one still fits 255")
+  void untaggedKindsAndLongSummary() throws Exception {
+    SupportJiraEscalation.Request person = request();
+    SupportJiraEscalation.escalate(person);
+    assertEquals("", SupportJiraEscalation.kindTag(SupportJiraEscalation.KIND_PERSON));
+    assertEquals("", SupportJiraEscalation.kindTag(SupportJiraEscalation.KIND_SYSTEM_FAILURE));
+    assertEquals("No me deja emitir la factura",
+        new JSONObject(jira.calls.get(0).body).getJSONObject("requestFieldValues").getString("summary"));
+
+    jira.calls.clear();
+    SupportJiraEscalation.Request longIdea = request();
+    longIdea.kind = SupportJiraEscalation.KIND_SUGGESTION;
+    longIdea.reason = "x".repeat(400);
+    SupportJiraEscalation.escalate(longIdea);
+    assertTrue(new JSONObject(jira.calls.get(0).body).getJSONObject("requestFieldValues").getString("summary")
+        .length() <= SupportJiraEscalation.MAX_SUMMARY);
+  }
+
+  @Test
   @DisplayName("A ticket that continues a previous one is linked to it with Relates; the description says so")
   void previousTicketIsLinked() throws Exception {
     SupportJiraEscalation.Request r = request();

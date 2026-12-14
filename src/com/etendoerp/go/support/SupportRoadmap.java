@@ -1,0 +1,555 @@
+/*
+ * *************************************************************************
+ * The contents of this file are subject to the Etendo License
+ * (the "License"), you may not use this file except in compliance with
+ * the License.
+ * You may obtain a copy of the License at
+ * https://github.com/etendosoftware/etendo_core/blob/main/legal/Etendo_license.txt
+ * Software distributed under the License is distributed on an
+ * "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, either express or
+ * implied. See the License for the specific language governing rights
+ * and limitations under the License.
+ * All portions are Copyright (C) 2021-2026 FUTIT SERVICES, S.L
+ * All Rights Reserved.
+ * Contributor(s): Futit Services S.L.
+ * *************************************************************************
+ */
+
+package com.etendoerp.go.support;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Future;
+import java.util.regex.Pattern;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
+import org.codehaus.jettison.json.JSONObject;
+
+/**
+ * The roadmap lookup of the Copilot's {@code check_roadmap} tool ({@code POST /sws/support/roadmap}, Epic
+ * ETP-3504, 12-14; flag {@code support-roadmap-tool}). The model gives the feature in its own words and
+ * gets, for the items of the org's GitHub Projects v2 roadmap that match it: the title, the REAL status
+ * (every option of the project's Status field in plain language, {@link #statusPhrase}), a short
+ * description (the body of the issue or draft, cleaned), and the date / iteration / text / number / option
+ * fields the project has, read generically ({@link #fields}). It also gives the open issues of the product
+ * repo that look related (title and an extract). Unlike {@link SupportGithubInsights#roadmap}, which
+ * serves the per-turn prefetch of {@code /diagnostics} (first 100 items, status reduced to "available" or
+ * "being evaluated", never a date), this one pages through the whole project and does not hide the
+ * status; the product decision (12-14) is that a date the team put in the project may be told, as a plan
+ * that can change.
+ *
+ * <p>What still never leaves, as in the prefetch: the internal items ({@link SupportGithubInsights#ROADMAP_DENY_PATTERNS}),
+ * dropped / archived items, links, emails, ticket keys, {@code @mentions} (people), and fields that look
+ * personal, financial or internal planning ({@link #HIDDEN_FIELD_NAMES}). Never throws: every failure
+ * reads as {@code unavailable}.
+ */
+final class SupportRoadmap {
+
+  private static final Logger log = LogManager.getLogger(SupportRoadmap.class);
+
+  static final String STATUS_FOUND = "found";
+  static final String STATUS_ISSUES_ONLY = "issues_only";
+  static final String STATUS_NOT_FOUND = "not_found";
+  static final String STATUS_UNAVAILABLE = "unavailable";
+
+  /** Plain-language statuses; the labels are Spanish, the Copilot says them in the user's language. */
+  static final String ST_AVAILABLE = "disponible";
+  static final String ST_TESTING = "en pruebas";
+  static final String ST_DEVELOPMENT = "en desarrollo";
+  static final String ST_PLANNED = "planificado";
+  static final String ST_EVALUATING = "en evaluación";
+
+  static final int MAX_PAGES = 10;
+  static final int PAGE_SIZE = 100;
+  static final int MAX_ITEMS = 5;
+  static final int MAX_ISSUES = 3;
+  static final int MAX_DESCRIPTION = 400;
+  static final int MAX_EXTRACT = 200;
+  static final int MAX_FIELD_VALUE = 120;
+  static final int MAX_FIELDS = 6;
+  static final int MAX_TOPIC = 500;
+  /** Same as the roadmap of the prefetch: it changes a few times a week. */
+  static final long CACHE_TTL_MS = SupportGithubInsights.ROADMAP_TTL_MS;
+
+  /** The whole lookup (all the pages and the issue search); swappable for tests. */
+  static Duration budget = Duration.ofSeconds(8);
+
+  /** Status options (lower case) that read as hidden: the item never leaves. */
+  private static final List<String> HIDDEN = List.of("dropped", "archived", "dropped / archived", "cancelled",
+      "canceled", "descartado", "archivado");
+
+  /** Fields never sent: people, money and internal planning. Matched on the field name, lower case. */
+  static final Pattern HIDDEN_FIELD_NAMES = Pattern.compile(
+      "assign|owner|respons|lead|reporter|author|autor|dev|person|people|persona|team|equipo|cost|coste|price|precio"
+          + "|revenue|customer|cliente|budget|presupuesto|effort|esfuerzo|size|estimate|estimac|point|priority|prioridad"
+          + "|status|estado");
+
+  private static final Pattern STATUS_FIELD = Pattern.compile("(?i)^(status|estado)$");
+  private static final Pattern NOT_STARTED = Pattern.compile("\\b(not started|no iniciad[oa]|sin empezar|todo|to do|por hacer|"
+      + "triage|idea|ideas|proposed|propuest[oa]|new|nuevo|backlog|evaluating|evaluation|evaluacion|en evaluacion|"
+      + "research|investigacion|discovery|unknown|under review)\\b");
+  private static final Pattern TESTING = Pattern.compile("\\b(beta|testing|in test|qa|in review|validation|staging|"
+      + "en pruebas|prueba|pruebas|ready for release|pending release|release candidate)\\b");
+  private static final Pattern READY_TO_START = Pattern.compile("\\b(ready for|ready to|listo para|lista para)\\b");
+  private static final Pattern DONE = Pattern.compile("\\b(done|shipped|released|complete|completed|finished|live|available|"
+      + "hecho|terminado|terminada|listo|lista|disponible|entregado|entregada|lanzado|lanzada)\\b");
+  private static final Pattern DEVELOPMENT = Pattern.compile("\\b(in progress|progress|doing|in development|"
+      + "development|developing|en desarrollo|desarrollo|wip|en curso|working|implementing|building|started|"
+      + "iniciado|iniciada|empezado|in dev)\\b");
+  private static final Pattern PLANNED = Pattern.compile("\\b(planned|planning|planificado|planificada|plan|ready|next|"
+      + "siguiente|roadmap|committed|comprometido|scheduled|programado|programada|approved|aprobado|aprobada|"
+      + "upcoming|prioritized|priorizado|selected|seleccionado)\\b");
+
+  private SupportRoadmap() {
+  }
+
+  // --- statuses ---
+
+  /**
+   * Plain language of a project Status option. {@code null} when the item must not leave (dropped /
+   * archived). Any option this does not know, and an item without a Status, read as "being evaluated"
+   * (the product's own default); the order matters: "not started" before "started", "beta" and "ready for release" before "done", "ready for" before "ready".
+   *
+   * @param raw the option's name as the project has it; may be null
+   * @return one of the {@code ST_*} constants, or null for a hidden one
+   */
+  static String statusPhrase(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return ST_EVALUATING;
+    }
+    String s = SupportRoadmapMatcher.normalize(raw);
+    String lower = raw.trim().toLowerCase(Locale.ROOT);
+    if (HIDDEN.contains(lower) || HIDDEN.contains(s)) {
+      return null;
+    }
+    if (NOT_STARTED.matcher(s).find()) {
+      return ST_EVALUATING;
+    }
+    if (TESTING.matcher(s).find()) {
+      return ST_TESTING;
+    }
+    if (READY_TO_START.matcher(s).find()) {
+      return ST_PLANNED;
+    }
+    if (DONE.matcher(s).find()) {
+      return ST_AVAILABLE;
+    }
+    if (DEVELOPMENT.matcher(s).find()) {
+      return ST_DEVELOPMENT;
+    }
+    if (PLANNED.matcher(s).find()) {
+      return ST_PLANNED;
+    }
+    return ST_EVALUATING;
+  }
+
+  // --- the project items ---
+
+  /** One field value of a project item that is worth telling: {@code tipo} is fecha, iteracion, texto, numero or opcion. */
+  static final class Field {
+    final String name;
+    final String type;
+    final String value;
+
+    Field(String name, String type, String value) {
+      this.name = name;
+      this.type = type;
+      this.value = value;
+    }
+  }
+
+  /** A roadmap item, already trimmed: it holds nothing that must not leave. */
+  static final class Item {
+    String title = "";
+    String description = "";
+    String status = ST_EVALUATING;
+    final List<Field> fields = new ArrayList<>();
+  }
+
+  static final String QUERY = "query($owner:String!,$number:Int!,$after:String){organization(login:$owner)"
+      + "{projectV2(number:$number){items(first:" + PAGE_SIZE + ",after:$after){pageInfo{hasNextPage endCursor} nodes{"
+      + "content{... on Issue{title body} ... on PullRequest{title body} ... on DraftIssue{title body}} "
+      + "fieldValues(first:30){nodes{__typename "
+      + "... on ProjectV2ItemFieldSingleSelectValue{name field{... on ProjectV2FieldCommon{name}}} "
+      + "... on ProjectV2ItemFieldDateValue{date field{... on ProjectV2FieldCommon{name}}} "
+      + "... on ProjectV2ItemFieldIterationValue{title startDate duration field{... on ProjectV2FieldCommon{name}}} "
+      + "... on ProjectV2ItemFieldTextValue{text field{... on ProjectV2FieldCommon{name}}} "
+      + "... on ProjectV2ItemFieldNumberValue{number field{... on ProjectV2FieldCommon{name}}}"
+      + "}}}}}}}";
+
+  /** What one fetch of the project gave. */
+  static final class Fetch {
+    final List<Item> items = new ArrayList<>();
+    /** All the pages were read (up to {@link #MAX_PAGES}) and nothing failed. */
+    boolean complete;
+    /** The first call already failed: nothing is known. */
+    boolean failed;
+  }
+
+  private static final Object CACHE_LOCK = new Object();
+  private static String cachedFor;
+  private static long cachedAt;
+  private static List<Item> cachedItems;
+
+  /** Forgets the cached project (tests). */
+  static void resetCache() {
+    synchronized (CACHE_LOCK) {
+      cachedFor = null;
+      cachedAt = 0;
+      cachedItems = null;
+    }
+  }
+
+  /**
+   * Every item of the roadmap project, paging with the cursor until there is no next page, the page limit
+   * or the deadline. A complete read is cached for {@link #CACHE_TTL_MS}. Never throws.
+   */
+  static Fetch fetchProject(SupportDiagnosticsConfig config, long deadlineNanos) {
+    String key = config.roadmapOwner + "/" + config.roadmapNumber;
+    synchronized (CACHE_LOCK) {
+      if (cachedItems != null && key.equals(cachedFor) && System.currentTimeMillis() - cachedAt < CACHE_TTL_MS) {
+        Fetch hit = new Fetch();
+        hit.items.addAll(cachedItems);
+        hit.complete = true;
+        return hit;
+      }
+    }
+    Fetch fetch = new Fetch();
+    String cursor = null;
+    try {
+      for (int page = 0; page < MAX_PAGES; page++) {
+        if (System.nanoTime() >= deadlineNanos) {
+          log.warn("[GITHUB] roadmap lookup: out of time after {} page(s)", page);
+          fetch.failed = page == 0;
+          return fetch;
+        }
+        JSONObject items = readPage(config, cursor);
+        if (items == null) {
+          fetch.failed = page == 0;
+          return fetch;
+        }
+        JSONArray nodes = items.optJSONArray("nodes");
+        for (int i = 0; nodes != null && i < nodes.length(); i++) {
+          Item item = toItem(nodes.optJSONObject(i));
+          if (item != null) {
+            fetch.items.add(item);
+          }
+        }
+        JSONObject pageInfo = items.optJSONObject("pageInfo");
+        if (pageInfo == null || !pageInfo.optBoolean("hasNextPage", false)
+            || pageInfo.optString("endCursor", "").isEmpty()) {
+          fetch.complete = true;
+          break;
+        }
+        cursor = pageInfo.optString("endCursor");
+      }
+    } catch (JSONException | RuntimeException e) {
+      log.warn("[GITHUB] roadmap lookup failed: {}", e.toString());
+      fetch.failed = fetch.items.isEmpty();
+      fetch.complete = false;
+      return fetch;
+    }
+    if (fetch.complete && !fetch.items.isEmpty()) {
+      synchronized (CACHE_LOCK) {
+        cachedFor = key;
+        cachedAt = System.currentTimeMillis();
+        cachedItems = new ArrayList<>(fetch.items);
+      }
+    }
+    return fetch;
+  }
+
+  /** One page of the project's items ({@code {pageInfo, nodes}}), or null when GitHub did not answer with one. */
+  private static JSONObject readPage(SupportDiagnosticsConfig config, String cursor) throws JSONException {
+    JSONObject variables = new JSONObject().put("owner", config.roadmapOwner).put("number", config.roadmapNumber);
+    if (cursor != null) {
+      variables.put("after", cursor);
+    }
+    Map<String, String> h = SupportGithubInsights.headers(config);
+    h.put("Content-Type", "application/json");
+    SupportDiagnostics.Reply reply = SupportDiagnostics.http.exec("POST", SupportGithubInsights.API_BASE + "/graphql",
+        h, new JSONObject().put("query", QUERY).put("variables", variables).toString(), SupportDiagnostics.HTTP_TIMEOUT);
+    if (!reply.ok()) {
+      log.warn("[GITHUB] roadmap lookup -> HTTP {}", reply.status);
+      return null;
+    }
+    JSONObject payload = new JSONObject(reply.body);
+    JSONObject data = payload.optJSONObject("data");
+    JSONObject project = data == null ? null
+        : SupportGithubInsights.child(SupportGithubInsights.child(data, "organization"), "projectV2");
+    JSONObject items = SupportGithubInsights.child(project, "items");
+    if (items == null) {
+      log.warn("[GITHUB] roadmap lookup: no project {}/{} in the answer", config.roadmapOwner, config.roadmapNumber);
+    }
+    return items;
+  }
+
+  /** One node of the project as an {@link Item}, or null when it is empty, internal or hidden. */
+  static Item toItem(JSONObject node) {
+    if (node == null) {
+      return null;
+    }
+    JSONObject content = node.optJSONObject("content");
+    String title = content == null ? "" : SupportGithubInsights.str(content, "title").trim();
+    if (title.isEmpty() || SupportGithubInsights.internalRoadmap(title)) {
+      return null;
+    }
+    Item item = new Item();
+    String rawStatus = null;
+    JSONObject fv = node.optJSONObject("fieldValues");
+    JSONArray values = fv == null ? null : fv.optJSONArray("nodes");
+    for (int i = 0; values != null && i < values.length(); i++) {
+      JSONObject value = values.optJSONObject(i);
+      String fieldName = fieldName(value);
+      if (value == null || fieldName.isEmpty()) {
+        continue;
+      }
+      if (STATUS_FIELD.matcher(fieldName).matches()) {
+        rawStatus = SupportGithubInsights.str(value, "name").trim();
+      } else {
+        Field f = field(fieldName, value);
+        if (f != null && item.fields.size() < MAX_FIELDS) {
+          item.fields.add(f);
+        }
+      }
+    }
+    String status = statusPhrase(rawStatus);
+    if (status == null) {
+      return null;
+    }
+    item.status = status;
+    item.title = SupportGithubInsights.mask(title, SupportGithubInsights.MAX_TITLE);
+    item.description = describe(SupportGithubInsights.str(content, "body"), MAX_DESCRIPTION);
+    return item.title.isEmpty() ? null : item;
+  }
+
+  private static String fieldName(JSONObject value) {
+    JSONObject field = value == null ? null : value.optJSONObject("field");
+    return field == null ? "" : SupportGithubInsights.str(field, "name").trim();
+  }
+
+  /**
+   * One generic field value: a date, an iteration (title and, when it has a start, its dates), a text, a number or
+   * a single-select option. {@code null} for anything else, empty, or whose name is hidden
+   * ({@link #HIDDEN_FIELD_NAMES}).
+   */
+  static Field field(String name, JSONObject value) {
+    if (HIDDEN_FIELD_NAMES.matcher(name.toLowerCase(Locale.ROOT)).find()) {
+      return null;
+    }
+    String shown = SupportGithubInsights.mask(name, 60);
+    if (value.has("date") && !value.isNull("date")) {
+      return of(shown, "fecha", SupportGithubInsights.str(value, "date"));
+    }
+    if (value.has("startDate") || (value.has("duration") && value.has("title"))) {
+      return of(shown, "iteracion", iteration(value));
+    }
+    if (value.has("text") && !value.isNull("text")) {
+      return of(shown, "texto", SupportGithubInsights.mask(SupportGithubInsights.str(value, "text"), MAX_FIELD_VALUE));
+    }
+    if (value.has("number") && !value.isNull("number")) {
+      return of(shown, "numero", String.valueOf(value.opt("number")));
+    }
+    if (value.has("name") && !value.isNull("name")) {
+      return of(shown, "opcion", SupportGithubInsights.mask(SupportGithubInsights.str(value, "name"), MAX_FIELD_VALUE));
+    }
+    return null;
+  }
+
+  private static Field of(String name, String type, String value) {
+    return value == null || value.isBlank() ? null : new Field(name, type, value.trim());
+  }
+
+  /** {@code "Sprint 12 (2026-02-02 – 2026-02-15)"}; just the title when there is no start date. */
+  private static String iteration(JSONObject value) {
+    String title = SupportGithubInsights.mask(SupportGithubInsights.str(value, "title"), 60);
+    String start = SupportGithubInsights.str(value, "startDate");
+    if (start.isEmpty()) {
+      return title;
+    }
+    try {
+      LocalDate from = LocalDate.parse(start);
+      int days = value.optInt("duration", 0);
+      String range = days > 0 ? from + " – " + from.plusDays(days - 1L) : from.toString();
+      return (title.isEmpty() ? "" : title + " ") + "(" + range + ")";
+    } catch (DateTimeParseException e) {
+      return title;
+    }
+  }
+
+  // --- description and extract ---
+
+  private static final Pattern FENCED_CODE = Pattern.compile("(?s)```.*?```");
+  private static final Pattern IMAGE = Pattern.compile("!\\[[^\\]]*\\]\\([^)]*\\)");
+  private static final Pattern LINK = Pattern.compile("\\[([^\\]]*)\\]\\([^)]*\\)");
+  private static final Pattern HTML = Pattern.compile("(?s)<!--.*?-->|<[^>]+>");
+  private static final Pattern MARKDOWN_NOISE = Pattern.compile("(?m)^\\s{0,3}(#{1,6}|>|[-*+]\\s+\\[[ xX]\\]|[-*+]|\\d+[.)])\\s*");
+  private static final Pattern MENTION = Pattern.compile("(^|\\s)@[\\w-]+");
+  private static final Pattern ISSUE_REF = Pattern.compile("(^|\\s)[\\w./-]*#\\d+\\b");
+  private static final Pattern EMPHASIS = Pattern.compile("[*_`~]{1,3}");
+
+  /**
+   * An issue or draft body as a short plain description: no code, images, links, HTML, markdown marks,
+   * {@code @mentions} (people), issue references, emails or ticket keys, in one line of at most {@code limit}
+   * characters.
+   */
+  static String describe(String body, int limit) {
+    if (body == null || body.isBlank()) {
+      return "";
+    }
+    String t = FENCED_CODE.matcher(body).replaceAll(" ");
+    t = IMAGE.matcher(t).replaceAll(" ");
+    t = LINK.matcher(t).replaceAll("$1");
+    t = HTML.matcher(t).replaceAll(" ");
+    t = MARKDOWN_NOISE.matcher(t).replaceAll("");
+    t = MENTION.matcher(t).replaceAll("$1");
+    t = ISSUE_REF.matcher(t).replaceAll("$1");
+    t = EMPHASIS.matcher(t).replaceAll("");
+    return SupportGithubInsights.mask(t, limit);
+  }
+
+  // --- open issues ---
+
+  /**
+   * Open issues of the product repo that match the topic's terms and, scored again with the same matcher,
+   * really look related: {@code [{titulo, extracto?}]}. Empty when GitHub is off or on any failure.
+   */
+  static JSONArray relatedIssues(SupportRoadmapMatcher.Topic topic, SupportDiagnosticsConfig config) {
+    JSONArray out = new JSONArray();
+    if (!config.githubEnabled() || topic.searchTerms.isEmpty()) {
+      return out;
+    }
+    try {
+      String query = "repo:" + config.githubRepo + " is:issue is:open (" + String.join(" OR ", topic.searchTerms) + ")";
+      String url = SupportGithubInsights.API_BASE + "/search/issues?per_page=20&q="
+          + URLEncoder.encode(query, StandardCharsets.UTF_8);
+      SupportDiagnostics.Reply reply = SupportDiagnostics.http.exec("GET", url, SupportGithubInsights.headers(config),
+          null, SupportDiagnostics.HTTP_TIMEOUT);
+      if (!reply.ok()) {
+        log.warn("[GITHUB] roadmap issues search -> HTTP {}", reply.status);
+        return out;
+      }
+      JSONArray found = new JSONObject(reply.body).optJSONArray("items");
+      List<Object[]> ranked = new ArrayList<>();
+      for (int i = 0; found != null && i < found.length(); i++) {
+        JSONObject it = found.optJSONObject(i);
+        String title = it == null ? "" : SupportGithubInsights.mask(
+            SupportGithubInsights.cleanIssueTitle(SupportGithubInsights.str(it, "title")), SupportGithubInsights.MAX_TITLE);
+        String extract = it == null ? "" : describe(SupportGithubInsights.str(it, "body"), MAX_EXTRACT);
+        SupportRoadmapMatcher.Score score = SupportRoadmapMatcher.score(topic, title, extract);
+        if (!title.isEmpty() && score.isMatch()) {
+          ranked.add(new Object[] { score.value, title, extract });
+        }
+      }
+      ranked.sort(Comparator.comparingDouble((Object[] r) -> (Double) r[0]).reversed());
+      for (int i = 0; i < ranked.size() && out.length() < MAX_ISSUES; i++) {
+        JSONObject issue = new JSONObject().put("titulo", ranked.get(i)[1]);
+        if (!((String) ranked.get(i)[2]).isEmpty()) {
+          issue.put("extracto", ranked.get(i)[2]);
+        }
+        out.put(issue);
+      }
+      return out;
+    } catch (JSONException | RuntimeException e) {
+      log.warn("[GITHUB] roadmap issues search failed: {}", e.toString());
+      return new JSONArray();
+    }
+  }
+
+  // --- the lookup ---
+
+  /**
+   * Looks the topic up.
+   *
+   * @param topic the feature, in the model's own words
+   * @param config the GitHub settings
+   * @return {@code {status, items:[{titulo, estado, descripcion?, campos?:[{nombre, tipo, valor}]}],
+   *     issues:[{titulo, extracto?}]}}; {@code status} is found (roadmap items match), issues_only (only open
+   *     issues match), not_found (the whole project was read and nothing matches) or unavailable (GitHub is
+   *     off, failed, was too slow, or the project was only partly read and nothing matched). Never null.
+   */
+  static JSONObject lookup(String topic, SupportDiagnosticsConfig config) {
+    try {
+      if (!config.githubEnabled()) {
+        return result(STATUS_UNAVAILABLE, new JSONArray(), new JSONArray());
+      }
+      SupportRoadmapMatcher.Topic parsed = SupportRoadmapMatcher.parse(topic == null ? "" : topic);
+      if (parsed.units() == 0) {
+        return result(STATUS_NOT_FOUND, new JSONArray(), new JSONArray());
+      }
+      long deadline = System.nanoTime() + budget.toNanos();
+      Future<Fetch> project = SupportDiagnostics.submit(() -> fetchProject(config, deadline));
+      Future<JSONArray> issues = SupportDiagnostics.submit(() -> relatedIssues(parsed, config));
+      Fetch fetch = SupportDiagnostics.await(project, deadline, null, "roadmap");
+      JSONArray related = SupportDiagnostics.await(issues, deadline, new JSONArray(), "roadmap-issues");
+      if (fetch == null || fetch.failed) {
+        return result(STATUS_UNAVAILABLE, new JSONArray(), new JSONArray());
+      }
+      JSONArray items = rank(parsed, fetch.items);
+      if (items.length() > 0) {
+        return result(STATUS_FOUND, items, related);
+      }
+      if (!fetch.complete) {
+        return result(STATUS_UNAVAILABLE, items, related);
+      }
+      return result(related.length() > 0 ? STATUS_ISSUES_ONLY : STATUS_NOT_FOUND, items, related);
+    } catch (JSONException | RuntimeException e) {
+      log.warn("Roadmap lookup failed: {}", e.toString());
+      try {
+        return result(STATUS_UNAVAILABLE, new JSONArray(), new JSONArray());
+      } catch (JSONException ex) {
+        return new JSONObject();
+      }
+    }
+  }
+
+  /** The best {@link #MAX_ITEMS} items that match the topic, as JSON. */
+  static JSONArray rank(SupportRoadmapMatcher.Topic topic, List<Item> items) throws JSONException {
+    Map<Item, SupportRoadmapMatcher.Score> scores = new LinkedHashMap<>();
+    for (Item item : items) {
+      SupportRoadmapMatcher.Score score = SupportRoadmapMatcher.score(topic, item.title, item.description);
+      if (score.isMatch()) {
+        scores.put(item, score);
+      }
+    }
+    List<Item> best = new ArrayList<>(scores.keySet());
+    best.sort(Comparator.<Item>comparingDouble(i -> scores.get(i).value).reversed()
+        .thenComparingInt(i -> i.title.length()));
+    JSONArray out = new JSONArray();
+    for (int i = 0; i < best.size() && i < MAX_ITEMS; i++) {
+      out.put(toJson(best.get(i)));
+    }
+    return out;
+  }
+
+  private static JSONObject toJson(Item item) throws JSONException {
+    JSONObject o = new JSONObject().put("titulo", item.title).put("estado", item.status);
+    if (!item.description.isEmpty()) {
+      o.put("descripcion", item.description);
+    }
+    if (!item.fields.isEmpty()) {
+      JSONArray fields = new JSONArray();
+      for (Field f : item.fields) {
+        fields.put(new JSONObject().put("nombre", f.name).put("tipo", f.type).put("valor", f.value));
+      }
+      o.put("campos", fields);
+    }
+    return o;
+  }
+
+  private static JSONObject result(String status, JSONArray items, JSONArray issues) throws JSONException {
+    return new JSONObject().put("status", status).put("items", items).put("issues", issues);
+  }
+}

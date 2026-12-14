@@ -65,6 +65,10 @@ final class SupportJiraEscalation {
 
   static final String KIND_PERSON = "person";
   static final String KIND_SYSTEM_FAILURE = "system_failure";
+  /** A product idea the user asks to pass to the team (flag support-roadmap-tool): a support-type ticket. */
+  static final String KIND_SUGGESTION = "suggestion";
+  /** A failure the user reports ("reporta este fallo", flag support-roadmap-tool): a bug-type ticket, no error in the context needed. */
+  static final String KIND_BUG = "bug";
 
   static final String PROP_SERVICEDESK_ID = "support.jira.servicedesk.id";
   static final String PROP_REQUESTTYPE_SUPPORT = "support.jira.requesttype.support";
@@ -296,7 +300,7 @@ final class SupportJiraEscalation {
     }
 
     String requestTypeFor(String kind) {
-      return KIND_SYSTEM_FAILURE.equals(kind) ? bugRequestType : supportRequestType;
+      return KIND_SYSTEM_FAILURE.equals(kind) || KIND_BUG.equals(kind) ? bugRequestType : supportRequestType;
     }
   }
 
@@ -468,8 +472,12 @@ final class SupportJiraEscalation {
   /** {@code create_ticket}: POST servicedeskapi/request on behalf of the customer. */
   private static String createTicket(String base, Settings s, Request req, long deadline) {
     try {
-      String summary = sanitizeSummary(req.reason);
-      StringBuilder description = new StringBuilder();
+      String tag = kindTag(req.kind);
+      String summary = tag + sanitizeSummary(req.reason);
+      if (summary.length() > MAX_SUMMARY) {
+        summary = summary.substring(0, MAX_SUMMARY);
+      }
+      StringBuilder description = new StringBuilder(tag);
       if (req.previousKey != null && !req.previousKey.isEmpty()) {
         description.append("[Seguimiento de ").append(req.previousKey).append("] ");
       }
@@ -505,6 +513,14 @@ final class SupportJiraEscalation {
       log.warn("Jira create ticket: unusable answer or payload: {}", e.getMessage());
       return null;
     }
+  }
+
+  /** What a ticket of a user-sent idea or report starts with, so support tells it at a glance; empty for the other kinds. */
+  static String kindTag(String kind) {
+    if (KIND_SUGGESTION.equals(kind)) {
+      return "[Sugerencia de producto] ";
+    }
+    return KIND_BUG.equals(kind) ? "[Fallo reportado por el usuario] " : "";
   }
 
   /** {@code link_tickets}: "Relates" link between the new ticket and the one it continues. */
