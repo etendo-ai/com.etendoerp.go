@@ -119,7 +119,8 @@ public class MessageKeyedExceptionTest {
     MessageKeyedException refusal = new MessageKeyedException(KEY, Map.of("field", "Name"));
 
     assertEquals("Field Name", refusal.getMessage());
-    messageUtils.verify(() -> OBMessageUtils.parseTranslation("Field @field@", Map.of("field", "Name")));
+    messageUtils.verify(
+        () -> OBMessageUtils.parseTranslation("Field @field@", Map.of("field", "Name")));
     InOrder order = inOrder(session);
     order.verify(session).setHibernateFlushMode(FlushMode.MANUAL);
     order.verify(session).setHibernateFlushMode(FlushMode.AUTO);

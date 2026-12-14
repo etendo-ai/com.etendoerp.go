@@ -45,9 +45,9 @@ import org.openbravo.dal.service.OBDal;
  * {@link Error} behind its catalog fallback (ETP-6634).
  *
  * <p>The bug: a refusal worded inside a DAL event observer runs while Hibernate flushes. The
- * lookup took its connection with {@code OBDal.getConnection()}, which flushes first, and the nested
- * flush ran the same observer again, recursively, until the stack overflowed, sometimes inside the
- * JDBC driver, leaving the pooled connection unusable for the whole server.
+ * lookup took its connection with {@code OBDal.getConnection()}, which flushes first, and the
+ * nested flush ran the same observer again, recursively, until the stack overflowed, sometimes
+ * inside the JDBC driver, leaving the pooled connection unusable for the whole server.
  *
  * @covers com.etendoerp.go.schemaforge.NeoMessageText
  */
@@ -101,7 +101,8 @@ public class NeoMessageTextTest {
   public void anErrorWrappedInTheFailureIsRethrown() {
     StackOverflowError overflow = new StackOverflowError();
     // Weld hands an observer's Error back inside a RuntimeException.
-    when(dal.getConnection(anyBoolean())).thenThrow(new IllegalStateException("observer", overflow));
+    when(dal.getConnection(anyBoolean()))
+        .thenThrow(new IllegalStateException("observer", overflow));
     try {
       NeoMessageText.text(KEY, "es_ES");
       fail("the StackOverflowError must not be swallowed");
@@ -122,14 +123,17 @@ public class NeoMessageTextTest {
     RuntimeException first = new RuntimeException("first");
     RuntimeException second = new RuntimeException("second", first);
     first.initCause(second);
+    when(dal.getConnection(anyBoolean())).thenThrow(first);
 
-    NeoMessageText.rethrowIfError(first); // returns: no Error, and no endless loop
+    // No Error in the cycle: the walk ends and the text falls back to the key.
+    assertEquals(KEY, NeoMessageText.text(KEY, "es_ES"));
   }
 
   @Test
   public void anErrorDeepInTheChainIsTheOneRethrown() {
     OutOfMemoryError oom = new OutOfMemoryError("test");
-    RuntimeException failure = new RuntimeException("outer", new IllegalStateException("inner", oom));
+    RuntimeException failure =
+        new RuntimeException("outer", new IllegalStateException("inner", oom));
     try {
       NeoMessageText.rethrowIfError(failure);
       fail("the OutOfMemoryError must be rethrown");

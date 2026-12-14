@@ -62,11 +62,14 @@ public class MessageKeyedException extends OBException {
    * {@code OBMessageUtils.messageBD(messageKey)}, read with the session's flush mode set to
    * {@code MANUAL} and restored afterwards (ETP-6634).
    *
-   * <p>These exceptions are thrown from DAL event observers, that is, while Hibernate is flushing.
-   * {@code messageBD} queries {@code AD_MESSAGE} through the session, and a query under the default
-   * {@code AUTO} mode may flush first: a flush nested in the running one fires the same observer
-   * again. {@code MANUAL} keeps the read a plain read, with today's wording. Without a session on
-   * this thread nothing is flushing, so {@code messageBD} runs as before.
+   * <p>Defensive. These exceptions are thrown from DAL event observers, that is, while Hibernate is
+   * flushing, and {@code messageBD} queries {@code AD_MESSAGE} through the session. A DAL session
+   * starts in {@code FlushMode.COMMIT}, which does not auto-flush before a query, so today the read
+   * is already flush-free; {@code MANUAL} keeps it so even if a caller switched the session to
+   * {@code AUTO}, where a flush nested in the running one would fire the same observer again. The
+   * wording is unchanged. Without a session on this thread nothing is flushing, so
+   * {@code messageBD} runs as before. The ETP-6634 recursion itself came from
+   * {@code NeoMessageText} taking its connection with a flushing {@code OBDal.getConnection()}.
    *
    * @param messageKey the {@code AD_MESSAGE.VALUE}
    * @return the message text, as {@code messageBD} words it

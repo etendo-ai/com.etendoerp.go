@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
@@ -45,8 +46,8 @@ import org.junit.Test;
  *
  * <p><b>The bug this guards.</b> Observers ({@code @Observes EntityNewEvent / EntityUpdateEvent /
  * EntityDeleteEvent}) run while Hibernate is flushing. A flush started from there, directly with
- * {@code OBDal.flush()} or through {@code OBDal.getConnection()} (which flushes before returning the
- * connection), dirty-checks the same entity again and fires the same observer again. A refusal
+ * {@code OBDal.flush()} or through {@code OBDal.getConnection()} (which flushes before returning
+ * the connection), dirty-checks the same entity again and fires the same observer again. A refusal
  * worded through {@code OBDal.getConnection()} recursed this way until the thread ran out of
  * stack, sometimes inside the JDBC driver, and the broken pooled connection then failed every
  * request of the server until restart.
@@ -78,15 +79,25 @@ public class ObserverFlushGuardTest {
       "schemaforge/NeoMessageText.java", "schemaforge/MessageKeyedException.java",
       "schemaforge/NeoRefusalException.java", "schemaforge/NeoHints.java");
 
-  /** A comment or a string/char literal, matched in one left-to-right pass. */
-  private static final Pattern NOISE = Pattern.compile(
-      "/\\*.*?\\*/|//[^\\n]*|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])'", Pattern.DOTALL);
+  /**
+   * A comment, a text block, a string or a char literal, matched in one left-to-right pass. Every
+   * repetition is a single-character class or unrolled ({@code normal*+(?:escape normal*+)*+}), so
+   * the match does not recurse once per character: a long literal cannot overflow the stack.
+   */
+  private static final Pattern NOISE = Pattern.compile("/\\*.*?\\*/|//[^\\n]*+"
+      + "|\"\"\".*?(?<!\\\\)\"\"\""
+      + "|\"[^\"\\\\\\n]*+(?:\\\\.[^\"\\\\\\n]*+)*+\""
+      + "|'(?:\\\\.|[^'\\\\])'", Pattern.DOTALL);
+  /** Calls that flush the session before answering: no-argument forms only. */
   private static final Pattern FLUSHING_CALL = Pattern.compile(
-      "\\.(?:flush|getConnection)\\s*\\(\\s*\\)");
+      "\\.(?:flush|getConnection)\\s*\\(\\s*\\)|\\bnew\\s+DalConnectionProvider\\s*\\(\\s*\\)");
+  /** An observer parameter, also when other annotations (with arguments) sit beside it. */
   private static final Pattern OBSERVER_PARAMETER = Pattern.compile(
-      "@Observes\\s+(?:final\\s+)?Entity(?:New|Update|Delete)Event\\b");
+      "@Observes(?:\\s+@[\\w.]+(?:\\s*\\([^()]*+\\))?)*+\\s+(?:final\\s+)?"
+          + "Entity(?:New|Update|Delete)Event\\b");
+  /** A method header; parameters may hold one level of parentheses, as in {@code @Priority(1)}. */
   private static final Pattern METHOD_HEADER = Pattern.compile(
-      "(\\w+)\\s*\\(([^()]*)\\)\\s*(?:throws\\s+[\\w.,\\s]+)?\\{");
+      "(\\w+)\\s*\\(([^()]*+(?:\\([^()]*+\\)[^()]*+)*+)\\)\\s*(?:throws\\s+[\\w.,\\s]+)?\\{");
   private static final Pattern ABSTRACT_OBSERVER = Pattern.compile(
       "abstract\\s+class\\s+\\w+(?:<[^{]*?>)?\\s+extends\\s+EntityPersistenceEventObserver\\b");
   private static final Pattern CALL = Pattern.compile("\\b(\\w+)\\s*\\(");
@@ -112,8 +123,8 @@ public class ObserverFlushGuardTest {
     for (String builder : REFUSAL_BUILDERS) {
       Path file = sourceRoot().resolve(builder);
       assertTrue("refusal builder not found: " + file, Files.isRegularFile(file));
-      assertTrue(builder + " must not call flush() or getConnection(): observers reach it",
-          !FLUSHING_CALL.matcher(read(file)).find());
+      assertFalse(builder + " must not make a flushing call: observers reach it",
+          FLUSHING_CALL.matcher(read(file)).find());
     }
   }
 
@@ -151,6 +162,38 @@ public class ObserverFlushGuardTest {
   }
 
   @Test
+  public void anObserverWithAnnotatedParameterIsScanned() {
+    String source = "class C {\n"
+        + "  public void onDelete(@Observes @Priority(RUN_FIRST) EntityDeleteEvent event) {\n"
+        + "    ConnectionProvider cp = new DalConnectionProvider();\n  }\n}";
+
+    assertEquals(List.of("onDelete: new DalConnectionProvider()"),
+        observerViolations(scrub(source)));
+  }
+
+  @Test
+  public void aDalConnectionProviderWithoutFlushIsNotFlagged() {
+    String source = "class D {\n"
+        + "  public void onSave(@Observes EntityNewEvent event) {\n"
+        + "    ConnectionProvider cp = new DalConnectionProvider(false);\n  }\n}";
+
+    assertEquals(List.of(), observerViolations(scrub(source)));
+  }
+
+  @Test
+  public void longLiteralsAndTextBlocksAreScrubbedWithoutDeepRecursion() {
+    String longText = "x\\\"y".repeat(50_000);
+    String source = "class E {\n  String a = \"" + longText + "\";\n"
+        + "  String b = \"\"\"\n    OBDal.getInstance().flush();\n    \"\"\";\n"
+        + "  void f() { g(); }\n}";
+
+    String scrubbed = scrub(source);
+
+    assertFalse(scrubbed.contains("flush"));
+    assertTrue(scrubbed.contains("void f() { g(); }"));
+  }
+
+  @Test
   public void aConnectionTakenWithoutFlushIsNotFlagged() {
     String source = "class B {\n"
         + "  public void onDelete(@Observes EntityDeleteEvent event) {\n"
@@ -162,7 +205,7 @@ public class ObserverFlushGuardTest {
 
   // ── scanner ────────────────────────────────────────────────────────────
 
-  /** {@code method: call} for every flushing call reachable from an observer method of the class. */
+  /** {@code method: call} for each flushing call reachable from an observer method of the class. */
   static List<String> observerViolations(String source) {
     Map<String, List<String>> methods = methodBodies(source);
     List<String> violations = new ArrayList<>();
@@ -170,7 +213,7 @@ public class ObserverFlushGuardTest {
       for (String body : methods.get(method)) {
         Matcher call = FLUSHING_CALL.matcher(body);
         while (call.find()) {
-          violations.add(method + ": " + call.group().replaceAll("\\s", ""));
+          violations.add(method + ": " + call.group().replaceAll("\\s+", " "));
         }
       }
     }

@@ -86,7 +86,8 @@ public final class NeoMessageText {
 
   /**
    * The text of {@code key} in {@code language}, resolved in the order the class documents.
-   * Total: never throws.
+   * Total: never throws an exception; an {@link Error} met while reading {@code AD_MESSAGE} is
+   * rethrown (ETP-6634).
    *
    * @param key      the {@code AD_MESSAGE} value
    * @param language the AD language code, for example {@code es_ES}
@@ -248,8 +249,8 @@ public final class NeoMessageText {
 
   /**
    * Rethrows the first {@link Error} in the cause chain of {@code failure}, if any (ETP-6634).
-   * Weld hands an observer's {@code Error} back wrapped in a {@code RuntimeException}, so a catch of
-   * {@code Exception} would otherwise hide a {@code StackOverflowError} or an
+   * Weld hands an observer's {@code Error} back wrapped in a {@code RuntimeException}, so a catch
+   * of {@code Exception} would otherwise hide a {@code StackOverflowError} or an
    * {@code OutOfMemoryError}. The walk is bounded so a cyclic cause chain cannot loop.
    *
    * @param failure the caught exception
@@ -258,8 +259,8 @@ public final class NeoMessageText {
   static void rethrowIfError(Throwable failure) {
     Throwable cause = failure;
     for (int depth = 0; cause != null && depth < MAX_CAUSE_DEPTH; depth++) {
-      if (cause instanceof Error) {
-        throw (Error) cause;
+      if (cause instanceof Error error) {
+        throw error;
       }
       cause = cause.getCause();
     }
