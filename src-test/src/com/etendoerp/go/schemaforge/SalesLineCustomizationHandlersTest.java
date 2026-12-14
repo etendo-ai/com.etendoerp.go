@@ -96,12 +96,12 @@ import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
  * @covers com.etendoerp.go.schemaforge.PurchaseOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesOrderLineHandler
- * @covers com.etendoerp.go.schemaforge.SalesQuotationLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesOrderHeaderHandler
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceHeaderHandler
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesRectificativeLineLinkSupport
  * @covers com.etendoerp.go.schemaforge.SalesInvoiceShipmentLineResolver
+ * @covers com.etendoerp.go.schemaforge.SalesQuotationLineHandler
  */
 class SalesLineCustomizationHandlersTest {
 

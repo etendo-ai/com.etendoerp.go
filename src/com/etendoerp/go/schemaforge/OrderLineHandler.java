@@ -22,15 +22,17 @@ import java.math.RoundingMode;
 
 import javax.inject.Named;
 
-import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.common.order.Order;
 import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
+
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 
 /**
  * NeoHandler for order line entities (Sales Order, Purchase Order, Sales Quotation).
@@ -74,7 +76,7 @@ public class OrderLineHandler implements NeoHandler {
     }
 
     // For POST: apply gross-unit-price normalisation on tax-inclusive price lists.
-    if ("POST".equals(context.getHttpMethod())) {
+    if (METHOD_POST.equals(context.getHttpMethod())) {
       JSONObject body = context.getRequestBody();
       if (body != null && body.optDouble("grossUnitPrice", -1) > 0) {
         // parentId is injected by NeoCrudHandler from the request body before this hook runs.
@@ -104,6 +106,11 @@ public class OrderLineHandler implements NeoHandler {
    * and never throws.
    *
    * <p>follow-up: Derive parent values from the link-to-parent column when parentId is absent
+   *
+   * @param context
+   *     the write's context; only {@code POST} is acted on
+   * @param body
+   *     the filtered body, completed in place; may be {@code null}
    */
   @Override
   public void completeFilteredWrite(NeoContext context, JSONObject body) {
@@ -120,7 +127,7 @@ public class OrderLineHandler implements NeoHandler {
         return;
       }
       body.put(FIELD_ORDER_DATE, NeoDateFormat.toWireDate(order.getOrderDate()));
-    } catch (Exception e) {
+    } catch (JSONException | RuntimeException e) {
       log.warn("[OrderLineHandler] Could not inherit orderDate from order {}", orderId, e);
     }
   }
