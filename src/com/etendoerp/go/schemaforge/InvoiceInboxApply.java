@@ -127,6 +127,10 @@ final class InvoiceInboxApply {
   static final String CODE_UNKNOWN_CATEGORY = "unknown_category";
   static final String CODE_UNKNOWN_UOM = "unknown_uom";
   static final String CODE_UNKNOWN_TAX = "unknown_tax";
+  /** The vendor's region does not exist, is inactive or cannot be read (ETP-6361). */
+  static final String CODE_UNKNOWN_REGION = "unknown_region";
+  /** The vendor's region belongs to another country than the vendor's (ETP-6361). */
+  static final String CODE_REGION_COUNTRY_MISMATCH = "region_country_mismatch";
   static final String CODE_INVALID_CURRENCY = "invalid_currency";
   static final String CODE_INVALID_DISCOUNT = "invalid_discount";
 
@@ -169,7 +173,8 @@ final class InvoiceInboxApply {
 
   /** The keys the {@code newVendor.fields} patch accepts: the extracted vendor data. */
   private static final Set<String> VENDOR_FIELDS = Set.of(K_NAME, KEY_TAX_ID, "address",
-      "postalCode", "city", "countryName", "email", "phone");
+      "postalCode", "city", "countryName", "email", "phone", "buildingNumber", "buildingName",
+      "region");
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
       OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE, K_DISCOUNT,

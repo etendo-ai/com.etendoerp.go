@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+  <database name="FUNCTION ETGO_YEAR_IS_CLOSED">
+    <function name="ETGO_YEAR_IS_CLOSED" type="CHAR" volatility="STABLE">
+      <parameter name="p_c_year_id" type="VARCHAR" mode="in">
+        <default/>
+      </parameter>
+      <body><![CDATA[v_found NUMBER;
+BEGIN
+  -- ETP-5592. Whether the year-end close (Close Year, core CreateRegFactAcct) ran for the
+  -- fiscal year: core records each run in AD_Org_Closing and Undo Close Year
+  -- (DropRegFactAcct) deletes it, so that table is the source of truth. Closing entries in
+  -- Fact_Acct are not: a year with nothing to regularize gets none, and the opening entries
+  -- land in the next year. Stored computed column C_YEAR.EM_ETGO_IS_CLOSED.
+  --
+  -- TOTAL FUNCTION. Refresh_Mode = 'S' runs this inside the Close Year transaction, so any
+  -- exception raised here would roll the close back.
+
+  -- Edge case 1 - null target id: not closed.
+  IF p_c_year_id IS NULL THEN
+    RETURN 'N';
+  END IF;
+
+  -- Edge case 2 - several organizations closed (one row each): closed once any is. Zero rows
+  -- (never closed, undone, or the year deleted before the recompute): not closed.
+  SELECT COUNT(*) INTO v_found
+    FROM ad_org_closing oc
+   WHERE oc.c_year_id = p_c_year_id
+     AND oc.isactive = 'Y';
+
+  IF v_found > 0 THEN
+    RETURN 'Y';
+  END IF;
+  RETURN 'N';
+
+-- Belt and braces: an unforeseen runtime error must not block the close or its undo.
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN 'N';
+END ETGO_YEAR_IS_CLOSED
+]]></body>
+    </function>
+  </database>

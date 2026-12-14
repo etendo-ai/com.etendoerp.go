@@ -100,6 +100,11 @@ final class InvoiceDocumentAvailability {
       return "This invoice cannot be reactivated: it is in " + block.remittanceSummary()
           + ". " + block.remittanceHint();
     }
+    if (InvoiceReactivationGuard.REASON_VOIDED_PAYMENTS.equals(block.reason)) {
+      // ETP-6247 CP-61: the invoice links to voided or returned payments.
+      return "This invoice cannot be reactivated: it has voided or returned payments ("
+          + String.join(", ", block.voidedPayments) + ").";
+    }
     return "This invoice cannot be reactivated: it was accepted by " + block.fiscalSystem
         + " and is already rectified by "
         + block.rectificativaDocNos.stream().collect(Collectors.joining(", ")) + ".";

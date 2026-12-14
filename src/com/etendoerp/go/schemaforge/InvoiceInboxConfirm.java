@@ -61,7 +61,8 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  * createdProducts, alreadyConfirmed}}; refusals 403 {@code access_denied} / {@code org_not_allowed} /
  * {@code QUOTA_EXCEEDED}, 404 {@code not_found}, 409 {@code not_confirmable} / {@code stale_document},
  * 422 {@code not_valid} / {@code duplicate_invoice} / {@code missing_exchange_rate} /
- * {@code price_list_tax_included} / {@code vendor_address_missing} / {@code confirm_failed}.</p>
+ * {@code price_list_tax_included} / {@code vendor_address_missing} /
+ * {@code vendor_address_incomplete} / {@code confirm_failed}.</p>
  */
 final class InvoiceInboxConfirm {
 
@@ -71,6 +72,8 @@ final class InvoiceInboxConfirm {
   static final String CODE_PRICE_LIST_TAX_INCLUDED = "price_list_tax_included";
   static final String CODE_MISSING_EXCHANGE_RATE = "missing_exchange_rate";
   static final String CODE_VENDOR_ADDRESS_MISSING = "vendor_address_missing";
+  /** 422: a NEW vendor's address lacks fields the confirm requires; {@code error.fields} names them. */
+  static final String CODE_VENDOR_ADDRESS_INCOMPLETE = "vendor_address_incomplete";
   static final String CODE_CONFIRM_FAILED = "confirm_failed";
   /** The {@code ERROR_CODE} a row carries after a failed confirmation. */
   static final String CONFIRM_FAILED = "CONFIRM_FAILED";

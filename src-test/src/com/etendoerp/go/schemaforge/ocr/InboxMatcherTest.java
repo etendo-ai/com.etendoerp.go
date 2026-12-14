@@ -74,7 +74,7 @@ class InboxMatcherTest {
   void setUp() {
     lookups = new InboxFakeLookups();
     lookups.byTaxId.put(VENDOR_TAX_ID, List.of(new Party("V1", "Acme S.L.")));
-    lookups.products = List.of(List.of(new Candidate("P1", "Widget", "99")));
+    lookups.products = List.of(List.of(new Candidate("P1", "Widget", "99", "99", "fuzzy")));
     lookups.taxByRate.put("21", new TaxAnswer(true, new Tax("T21", "IVA 21%", new BigDecimal("21")),
         List.of()));
   }
