@@ -30,16 +30,18 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.test.base.OBBaseTest;
 
 /**
- * DB-backed proof of {@code ETGO_YEAR_PERIOD_STATUS}, the function behind the stored computed
- * column {@code C_Year.EM_Etgo_Period_Status} (ETP-5592). It runs synchronously inside the
- * period open/close transaction, so it must be total: any exception would roll that back.
+ * DB-backed proof of the functions behind the stored computed columns of {@code C_Year}
+ * (ETP-5592): {@code ETGO_YEAR_PERIOD_STATUS} ({@code EM_Etgo_Period_Status}) and
+ * {@code ETGO_YEAR_IS_CLOSED} ({@code EM_Etgo_Is_Closed}). They run synchronously inside the
+ * period open/close and Close Year transactions, so they must be total: any exception would
+ * roll those back.
  *
  * <p>Fixtures are inserted with native SQL (copying an existing row for the mandatory columns)
  * and rolled back in {@code @After}.
  *
- * @covers com.etendoerp.go.schemaforge.EtgoYearPeriodStatusFunctionIntegrationTest
+ * @covers com.etendoerp.go.schemaforge.EtgoYearStoredFunctionsIntegrationTest
  */
-public class EtgoYearPeriodStatusFunctionIntegrationTest extends OBBaseTest {
+public class EtgoYearStoredFunctionsIntegrationTest extends OBBaseTest {
 
   @After
   public void rollbackChanges() {
@@ -106,6 +108,21 @@ public class EtgoYearPeriodStatusFunctionIntegrationTest extends OBBaseTest {
     return year;
   }
 
+  private void addClosing(String yearId, String isActive) {
+    exec("INSERT INTO ad_org_closing (ad_org_closing_id, ad_client_id, ad_org_id, isactive,"
+        + " created, createdby, updated, updatedby, c_year_id) SELECT :id, ad_client_id, ad_org_id,"
+        + " :act, now(), createdby, now(), updatedby, :year FROM c_year LIMIT 1",
+        "id", newId(), "act", isActive, "year", yearId);
+  }
+
+  private String isClosed(String yearId) {
+    NativeQuery<?> q = yearId == null
+        ? OBDal.getInstance().getSession().createNativeQuery("SELECT etgo_year_is_closed(NULL)")
+        : OBDal.getInstance().getSession()
+            .createNativeQuery("SELECT etgo_year_is_closed(:id)").setParameter("id", yearId);
+    return String.valueOf(q.uniqueResult()); // CHAR(1) comes back as Character
+  }
+
   private void inAdminMode(Runnable body) {
     setTestUserContext();
     OBContext.setAdminMode(true);
@@ -161,6 +178,51 @@ public class EtgoYearPeriodStatusFunctionIntegrationTest extends OBBaseTest {
       addControl(newPeriod(year), "T0", "O");
       addControl(newPeriod(year), "T0", "C");
       assertEquals("M", status(year));
+    });
+  }
+
+  @Test
+  public void isClosedNullIdYieldsN() {
+    inAdminMode(() -> assertEquals("N", isClosed(null)));
+  }
+
+  @Test
+  public void isClosedUnknownYearYieldsN() {
+    inAdminMode(() -> assertEquals("N", isClosed(newId())));
+  }
+
+  @Test
+  public void isClosedYearWithoutClosingRowsYieldsN() {
+    inAdminMode(() -> assertEquals("N", isClosed(newYear())));
+  }
+
+  @Test
+  public void isClosedActiveClosingRowYieldsY() {
+    inAdminMode(() -> {
+      String year = newYear();
+      addClosing(year, "Y");
+      assertEquals("Y", isClosed(year));
+    });
+  }
+
+  @Test
+  public void isClosedOnlyInactiveClosingRowsYieldsN() {
+    inAdminMode(() -> {
+      String year = newYear();
+      addClosing(year, "N");
+      addClosing(year, "N");
+      assertEquals("N", isClosed(year));
+    });
+  }
+
+  @Test
+  public void isClosedSeveralClosingRowsYieldsY() {
+    inAdminMode(() -> {
+      String year = newYear();
+      addClosing(year, "N");
+      addClosing(year, "Y");
+      addClosing(year, "Y");
+      assertEquals("Y", isClosed(year));
     });
   }
 }
