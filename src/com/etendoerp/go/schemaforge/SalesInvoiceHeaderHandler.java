@@ -193,6 +193,16 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6413), as the window hides them.
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(Invoice.ENTITY_NAME,
+        InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES);
+  }
+
   /** The document-type lock, checked on a CRUD write only; {@code null} lets the request go on. */
   private NeoResponse validateDocTypeLockOnCrud(NeoContext context) {
     if (!NeoEndpointType.CRUD.equals(context.getEndpointType())) {
@@ -213,6 +223,12 @@ public class SalesInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler impl
         InvoicePostingGate.checkHeaderRequest(context, completedEditableHeaderFields());
     if (invoiceGuard != null) {
       return invoiceGuard;
+    }
+    // ETP-6413: no value for a dimension the accounting schema has deactivated, as the UI hides it.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.SALES_INVOICE_DOC_BASE_TYPES, null);
+    if (dimensionInactive != null) {
+      return dimensionInactive;
     }
     // ETP-6419: a write may only set a VERI*FACTU invoice type the SIF tab offers (never F3).
     return VerifactuInvTypeGuard.check(context);

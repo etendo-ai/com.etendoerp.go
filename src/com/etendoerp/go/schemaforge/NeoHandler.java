@@ -491,6 +491,25 @@ public interface NeoHandler {
   }
 
   /**
+   * Declares the DAL property names this customization withholds from {@code etendo_schema} for the
+   * caller right now (ETP-6413): fields the UI hides by configuration — an accounting dimension
+   * deactivated in the accounting schema — which the schema would otherwise advertise as editable.
+   *
+   * <p>Unlike the declarations above this one is evaluated per request: the answer depends on the
+   * caller's client and organization, never on the entity alone. The customization that declares a
+   * field here refuses a value for it on write with a 422 (see {@code InactiveDimensionFence}); the
+   * schema and the write path must say the same thing. Reads are not affected.</p>
+   *
+   * <p>Reader: {@code etendo_schema}, which leaves the names out of every view, as it does for a
+   * field the spec excludes.</p>
+   *
+   * @return the property names to withhold; empty by default
+   */
+  default Set<String> schemaWithheldFields() {
+    return Collections.emptySet();
+  }
+
+  /**
    * Fills create-body defaults that this customization can derive from the body alone, on the
    * channels whose mandatory-field pre-check runs <b>before</b> the pre-hook (ETP-5710).
    *
