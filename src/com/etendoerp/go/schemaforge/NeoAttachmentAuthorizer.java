@@ -289,7 +289,9 @@ public final class NeoAttachmentAuthorizer {
   /**
    * Whether the role reaches a proxied table through its proxy window (ETP-5540), at the tier
    * entity access would give: READ needs the window, WRITE needs it editable. A table outside
-   * {@link #PROXY_WINDOWS_BY_TABLE} runs no query.
+   * {@link #PROXY_WINDOWS_BY_TABLE} runs no query. When ETP-4802's {@code GoFeature} replaces the
+   * map, this becomes {@code GoFeatureAccess.hasAccess(GoFeature.forSupportTable(tableId), method)}:
+   * the parent check needs the feature access as much as {@link #checkWrite} does.
    */
   static boolean hasProxyWindowAccess(String tableId, Access access) {
     String method = access == Access.WRITE ? "POST" : "GET";

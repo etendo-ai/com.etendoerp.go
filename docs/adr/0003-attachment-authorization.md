@@ -118,7 +118,10 @@ Six call sites, one policy.
 > `TenantOwnership`) apply exactly as for any other table. Without this, ETP-4570 answered `404`
 > to Finance on every justificante list and upload: Finance reaches the fiscal models only
 > through Tax Report, and so holds no entity access to `ETGO_Fiscal_Decl`, while the proxy was
-> only honoured by the later write tier (ETP-5205).
+> only honoured by the later write tier (ETP-5205). When ETP-4802's `GoFeature` /
+> `GoFeatureAccess` replaces `PROXY_WINDOWS_BY_TABLE`, it must replace it in **both** places,
+> the parent check (`hasProxyWindowAccess`) and the write tier (`checkWrite`); replacing only the
+> second brings the 404 back.
 >
 > **Implementation status (ETP-5205, 2026-09-29):** a first slice of `NeoAttachmentAuthorizer`
 > exists and covers only the **window-access tier for WRITE** operations (upload, delete,
