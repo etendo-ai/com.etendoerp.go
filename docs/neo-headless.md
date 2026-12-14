@@ -2601,21 +2601,37 @@ is a warning, not an error.
 
 **Matching** (`InboxMatcher`, in `ocr/`, names no document type; the type's lookups are
 `PurchaseInvoiceOcrLookups`):
-- Vendor: by tax id first (`vendorsByTaxId`, with or without VAT prefix; one hit `linked`, several
-  `ambiguous`), then by name: `linked` only for a unique exact normalized name with no conflicting
-  tax id; a contains hit stays `ambiguous`; nothing is `new` (name read) or `none`. A name search (exact or
-  partial) classifies each candidate in three tiers (ETP-6051). **Certain**: the unique exact name, or the
-  tax id match, with no tax id conflict: `linked`. **Probable**: partial or repeated name matches where no tax
-  id conflicts (one side may lack it): `ambiguous`, ordered best first (exact name, then closest name length).
-  **Weak**: both tax ids present and different: listed after the others and never probable. Every candidate
-  carries an explicit boolean `probable` (`header.vendor.candidates[i].probable`): `true` only on the first one
-  and only when the best non-conflicting candidate is strictly better than the next (a tie leaves all of them
-  `false`); an `ambiguous` result from a tax id search, or from an exact name that contradicts the stored tax
-  id, has every candidate `false`. When every name hit is weak the result is `new` with no candidates. The key
-  is absent only on documents stored before it existed. The name search reads up to 100 rows and keeps 10
-  candidates.
-- Products per line: `OcrProductMatch.classify` as is (`AUTO_MATCHED` -> `linked`, `SUGGESTED` ->
-  `ambiguous`, `NONE` -> `new`).
+- Vendor (ETP-6361): by tax id first (`vendorsByTaxId`, with or without VAT prefix; one hit `linked` /
+  `matchedBy: taxId`, several `ambiguous` with every candidate `probable: false`), then by name. A unique
+  exact normalized name with no conflicting tax id is `linked` / `matchedBy: name`; a unique exact name whose
+  tax id is present on both sides and different stays `ambiguous` with that ONE candidate (nothing
+  preselected, confirm blocked until the reviewer chooses or creates the vendor). Everything else is
+  scored by WHOLE-NAME similarity (0-100, two decimals; contained text is never 100) between the printed
+  name and each active vendor of the tenant, both in the same normal form (`VendorNameNormalizer`, Java
+  and SQL twin: lower case, no accents, no punctuation, legal suffixes `SL SLU SA SAU LDA LTD INC GMBH SRL
+  SPA BV LLC` removed as whole words, never the first word). The score is the database's pg_trgm
+  `similarity()` (`OcrLookups.similarVendors`: floor 50, best first, ties by name then id, up to 3 kept). Without the
+  `pg_trgm` extension (checked once and cached) the search answers empty and `similarity()` is never issued,
+  so the processor's transaction is not aborted: the vendor then falls to `new` / `none`.
+  A partner whose tax id is present on both sides and different is excluded (a conflict never links). With
+  the best similarity `s`: `s < 70` keeps the existing flow (`new` when the document names the vendor,
+  else `none`; no candidates); `s >= 70` is `linked` / `matchedBy: similarity`, `id` the best, `similarity`
+  = `s` (number), `candidates` (up to 3) each with a numeric `similarity` and `probable: true` only on the
+  first. The backend does not encode any collapse: the SPA decides how to show the band (the candidate list
+  is shown EXPANDED for `70 <= similarity <= 80`, 80 included, and COLLAPSED above 80). A manual choice (`selectVendor` / `newVendor`) drops `similarity`; a reprocess re-matches
+  every vendor the matcher chose (also by similarity) and keeps the user's.
+- Products per line (ETP-6361, inbox only; the OCR review / MCP flows keep `OcrProductMatch`): the search
+  is asked for 10 candidates per line and re-ranked here by `text_similarity_percent` (the whole string,
+  not `similarity_percent`, which scores a contained text as 100): similarity descending, then name, then
+  id; below 50 dropped; 3 kept. A unique exact normalized name is `linked` / `matchedBy: exact`. The best
+  `>= 70` is `linked` / `matchedBy: suggested` (best preselected, `similarity` on the line and on every
+  candidate, numeric). The best in `[50, 70)` is `ambiguous` (candidates listed, `id` null, nothing
+  preselected, the line `similarity` is the best). No candidate `>= 50` is `new`. There is no link by
+  similarity alone any more (`matchedBy: similarity` is never produced for a product). With supplier
+  memory: a single history product is still `linked` / `matchedBy: history`, conflicting history with no
+  catalog candidate stays `ambiguous` with the history alternatives. An `ambiguous` product is
+  `line[i].product` in `validation.missing`, so the document is `ERROR` / `MISSING_FIELDS` and confirm is
+  refused until the reviewer chooses one (`selectProduct`) or declares it new.
 - Tax per line: `resolved` (vendor with address), `pending_vendor` (new vendor or no address; valid
   only when the line prints a rate), `no_tax_at_rate`, `unknown`.
 - Duplicate: linked vendor + document number against non-voided purchase invoices
@@ -2647,10 +2663,12 @@ document is untrusted data):
 ```json
 { "version": 1,
   "header": {
-    "vendor": { "state": "linked|ambiguous|new|none", "matchedBy": "taxId|name", "id": null,
-      "name": "...", "candidates": [{ "id": "", "name": "", "taxId": "", "probable": false }],
+    "vendor": { "state": "linked|ambiguous|new|none", "matchedBy": "taxId|name|similarity|manual", "id": null,
+      "name": "...", "similarity": 78.5,
+      "candidates": [{ "id": "", "name": "", "taxId": "", "similarity": 78.5, "probable": false }],
       "extracted": { "name": "", "taxId": "", "address": "", "postalCode": "", "city": "",
-        "country": "", "email": "", "phone": "" },
+        "country": "", "email": "", "phone": "", "countryName": "", "buildingNumber": "",
+        "buildingName": "", "region": "c_region id", "regionName": "" },
       "addressState": "PRESENT|MISSING|UNKNOWN", "locationId": null },
     "documentNo": "", "invoiceDate": "yyyy-MM-dd|null", "invoiceDateRaw": "",
     "totalAmount": 0.0, "totalSource": "printed|lines",
@@ -2662,8 +2680,9 @@ document is untrusted data):
       "taxId": "", "orgTaxId": "" } },
   "lines": [{ "index": 0, "description": "", "quantity": 1, "unitPrice": 10.0, "taxRate": 21,
     "taxLabel": "",
-    "product": { "state": "linked|ambiguous|new", "id": null, "matchedBy": "exact|similarity|suggested|manual",
-      "candidates": [{ "id": "", "name": "", "similarity": "92" }] },
+    "product": { "state": "linked|ambiguous|new", "id": null, "matchedBy": "exact|suggested|history|manual",
+      "similarity": 78.5,
+      "candidates": [{ "id": "", "name": "", "similarity": 78.5 }] },
     "tax": { "state": "resolved|pending_vendor|no_tax_at_rate|unknown", "id": null, "name": "",
       "rate": 21, "candidates": [] } }],
   "validation": { "valid": false, "missing": ["vendor", "invoiceDate", "amount", "lines",
@@ -2808,7 +2827,7 @@ key, non-object, missing `index`/`id`: 400 `invalid_request`; no `updated`: 400 
 | `addLine` | none | `{index: max+1, manual: true, description:"", quantity:1, unitPrice:0, product:none}` (`manual` = ETP-6051 marker of a line the user added: written only here, never accepted from a request, absent on OCR and legacy lines); `taxRate` = the previous (last) line's, else the vendor address' default tax and its rate; `pending_vendor` without address; over 100 lines: 422 `too_many_lines` |
 | `removeLine` | `index` | 422 `line_not_found` when absent |
 | `selectVendor` | `id` | must resolve through `OcrLookups.vendorById` (else 422 `unknown_vendor`); `vendor = linked, matchedBy manual`, address state/location read again, taxes rebuilt |
-| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`) | patch of `vendor.extracted`; `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
+| `newVendor` | `fields?` (`name, taxId, address, postalCode, city, countryName, email, phone`, and from ETP-6361 `buildingNumber`, `buildingName`, `region`) | patch of `vendor.extracted`. **`buildingNumber`** (max 16) and **`buildingName`** (max 35) are honored only while `structured-address-for-sepa` is ON for the account (OFF: ignored silently, not stored, no mark); longer: 422 `invalid_value`. **`address`** (max 60), **`city`** (max 60) and **`postalCode`** (max 10), the `C_Location` columns, are bounded with and without the flag: longer is the same 422 `invalid_value` `{field}` at apply, not a failure at confirm. **`region`** is a `c_region` id, honored with and without the flag: it must exist, be active and tenant-readable (else 422 `unknown_region` `{field: region}`) and belong to the country the vendor's `countryName` resolves to (ISO code, name/label as before, or the explicit marker `id:<c_country_id>` with the exact id of an ACTIVE country, e.g. `id:105`, which the SPA stores for a country whose label maps to no ISO code; a bare id such as `106` is NOT a country, and there is no prefix or fuzzy matching, so an unknown id or other text resolves to none), in the same patch or stored (else 422 `region_country_mismatch` `{field: region}`); `""` / `null` clears it (and `regionName`) with no failure. It is stored with its display name `regionName` (written at patch time), and a change of `countryName` drops a stored region. All of them are read back from `vendor.extracted`. `vendor = new`, `vendor = new`, `addressState UNKNOWN`, every line tax `pending_vendor`. Nothing is created: the contact is created on confirm (ETP-6051), which must apply the single-invoice OCR flow's seed |
 | `selectProduct` | `index`, `id` | `OcrLookups.productById` (else 422 `unknown_product`); `product = linked, matchedBy manual`. **ETP-6051, manual lines only** (`line.manual === true`, see *Manual line pricing*): it ALWAYS takes the price list price, overwriting the current `unitPrice` (typed, or the previous product's), as the purchase-invoice window does; with no usable list price the current `unitPrice` is left as is. An OCR/legacy line is never touched |
 | `newProduct` | `index`, `name?`, `categoryId?`, `uomId?` | `product = new` with `new = {name, categoryId, uomId, categorySource, uomSource}`: ONLY ids (and their sources) are stored, validated by `OcrLookups.productCategoryById` / `uomById` (422 `unknown_category` / `unknown_uom`); `null` clears (and drops the source). A field the operation does not mention keeps its stored value and source; naming the id already stored keeps its source (`ocr`/`default`) and changes nothing; naming another id stores it with `categorySource`/`uomSource = manual`. From a line that was not `new` (ambiguous, none, linked) the base is what the worker would have pre-filled for it (printed unit, defaults: see *New product pre-fill*), so an unmodified "create" takes that data. `review` and `apply` answers add `new.category` and `new.uom` (names) at read time from those ids, in the request language (`NeoTrl`, active and tenant-visible rows; no name when the id no longer resolves); the sources travel as stored. A name stored by an earlier version is ignored and replaced |
 | `setCurrency` | `currencyId` | the user picks the document currency (ETP-6051). The id must be an active currency of the system or of the row's tenant, else 422 `invalid_currency`; a DIFFERENT id must also be the organization currency or one the invoice's own selector offers (`CurrencyOptionsHandler.selectableCurrencies`: a conversion range to or from the organization currency), else the same 422. The id already stored skips that check (it may be a vendor default with no conversion; the live verdict decides whether `exchangeRate` stays a blocker). Stores `header.currencyId` and `currencySource = manual` (so a later vendor change keeps it), drops `currencyUnavailable` and the `currency_symbol_ambiguous` notice. A different id marks `ADJUSTED` (`InvoiceInboxAdjustedPolicy.currencyChanged`); the same id as stored changes nothing and does not mark, but still persists when it was not yet the user's choice (source not `manual`, or `currencyUnavailable` set), which clears the blocker without an adjustment. No custom rate is accepted and line prices are never re-priced |
@@ -2915,8 +2934,9 @@ one minimal unit per distinct tax). Cases carry optional `scale` per case and `t
 per line, and `docTaxAmount` on the expected tax rows of a line-based tax.
 
 **Product matching in the inbox.** Entities without OCR memory keep the ETP-6051 catalog
-policy. A single same-name or highest similarity match is linked, and a doubtful candidate is
-linked as `matchedBy: "suggested"` with alternatives retained for review.
+policy through `OcrProductMatch` (OCR review, MCP). The invoice inbox no longer uses it (ETP-6361):
+see *Matching* above (exact name, `suggested` from 70 %, `ambiguous` from 50 % to under 70 %, `new`
+below).
 
 **Optional OCR product memory (ETP-6364).** The line entity may reference a writable internal
 text column through `ETGO_SF_ENTITY.OCR_MEMORY_COLUMN_ID`. The configuration comes from
@@ -2930,9 +2950,9 @@ The inbox first looks for that text in active lines of completed or closed purch
 the linked supplier in the current client and readable organizations. The same text resolves
 automatically with `matchedBy: "history"` when it identifies one active product. Conflicting history
 allows the catalog policy to resolve a confident match, and otherwise the reviewer must choose.
-The opt-in catalog policy uses exact/normalized matches, whole-string similarity or a unique safe
-typo match. A partial name or an unresolved candidate appears as `ambiguous`. Standalone purchase
-invoice OCR keeps its existing catalog policy.
+When the history does not resolve a line, the inbox ranks the catalog by whole-string similarity as
+described in *Matching* (ETP-6361: no typo or 85 % rule, no link by similarity alone). Standalone
+purchase invoice OCR keeps its existing catalog policy.
 
 **`ADJUSTED`** is sticky (only ever set) and decided in ONE place, `InvoiceInboxAdjustedPolicy`. An
 operation marks when it changes what is stored (compared at the stored scale, `10` equals `10.0000`,
@@ -3162,7 +3182,8 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   NOT confirmable (409 `not_confirmable`), although it stays editable and discardable;
   the optional `updated` token (409 `stale_document`).
 - **Judged on the stored `CURRENT_DATA`** (never on what the browser showed): 422 `not_valid` + `error.missing`
-  (the row moves as the status policy says, like `mark-reviewed`); 422 `vendor_address_missing`; 422
+  (the row moves as the status policy says, like `mark-reviewed`); 422 `vendor_address_missing` (linked vendor, or flag OFF); 422
+  `vendor_address_incomplete` (new vendor, flag ON, `error.fields`, ETP-6361); 422
   `missing_exchange_rate`; 422 `price_list_tax_included` (message key `ETGO_InvoiceInboxPriceListTaxIncluded`:
   the price list that will price the invoice, the linked vendor's purchase list else the default purchase list,
   has `IsTaxIncluded = Y`; refused before anything is written and WITHOUT moving the row, since the fix is in the
@@ -3176,7 +3197,24 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   verdict gains `vendorAddress` and `exchangeRate` (status `ERROR` / `MISSING_FIELDS`, in the review answer
   and the list), so the panel tells it before the click. A new vendor needs an address the document prints
   (address, postal code, city or country); it is never invented, and a printed country that matches no
-  country is refused rather than guessed. A foreign-currency document needs a `C_Conversion_Rate` valid on the
+  country is refused rather than guessed. **With the `structured-address-for-sepa` flag ON** (ETP-6361) the
+  same rule the confirm enforces applies: street (`address`), `city` and country are required together
+  (a blank country is Spain; the building number is not required, a blank one becomes `s/n`). With the flag
+  OFF nothing changes at API level: the flat rule above (postal code + city alone is enough), the bare
+  `vendorAddress` code with no detail, and `vendor_address_missing` at confirm. With the flag ON, a gap of a
+  NEW vendor adds, next to `missing`, `validation.missingDetail.vendorAddress = {"structured": true,
+  "require": "all", "fields": [...]}` naming what is missing with the keys of `vendor.extracted` (`address`,
+  `city`, `countryName`; a printed country that matches none is `countryName`; a valid `id:<c_country_id>` marker counts as resolved). `missingDetail` is absent when
+  no code has a detail (flag OFF, or a linked vendor with a missing address), so a reader of `missing` alone is
+  unaffected. The same `missingDetail` travels in the `not_valid` refusal. `mark-reviewed` is gated by the
+  same address rule server-side (it answers `not_valid` with `vendorAddress` in `missing`). A confirm refused
+  for the structured gap is 422 `vendor_address_incomplete` with `error.fields` and `error.require` (`all`;
+  message key `ETGO_InvoiceInboxVendorAddressIncomplete`, no internal field names in the text); if the failure
+  still happens while creating the address (flag ON), the row records `detailCode`
+  `vendor_address_incomplete` with `detailParams {fields, require}` instead of the raw handler text.
+  Note: the stored `validation` of a row is frozen at processing time and computed with the uploader's
+  account, so with the flag ON a new vendor whose OCR printed only postal code + city is listed as
+  `ERROR` / `MISSING_FIELDS`; the review GET recomputes the verdict live in the reader's request. A foreign-currency document needs a `C_Conversion_Rate` valid on the
   invoice date.
 - **One transaction.** Everything is written flush-only BEFORE the completion and the completion is the SINGLE
   commit (the precedent of `CreateDraftInvoiceHandler.handleCreate`): the vendor and its address (new), the
@@ -4380,6 +4418,29 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     unconditionally, like the rest of the remittance schema.
 
 Flag, debt and retirement: `docs/feature-flags-and-tenant-upgrade.md` → `sepa-remittances`.
+
+### 4.6d Fiscal year status from its periods: `C_Year.EM_Etgo_Period_Status` (ETP-5592)
+
+The Calendar list (spec `fiscal-calendar`, entity `year`) shows and filters each year by the status
+of its periods. Stored computed column (`Computation_Mode = S`, `Refresh_Mode = S`, see
+`STORED-COMPUTED-COLUMNS.md`) `C_Year.EM_Etgo_Period_Status`, DAL/NEO property `etgoPeriodStatus`,
+function `ETGO_YEAR_PERIOD_STATUS`: the core `C_Period.Status` logic widened from one period to
+the year — the status shared by every `C_PeriodControl` row of the year's periods, `M` (Mixed)
+when they differ, `NULL` without periods. Reference: core list `F6A9745024274BD48686CAC8A063AA3E`
+(N/O/C/P/M, the same as `C_Period.Status`). Two dependencies: `C_PeriodControl` (resolver through
+`C_Period`, watched `PeriodStatus` and `C_Period_ID`) and `C_Period` (`NEW/OLD.c_year_id`, watched
+`C_Year_ID`, covers creating and deleting periods). Closing a period updates up to one row per
+document type, but the engine recomputes the year once per transaction. `M` only appears on
+tenants from before the current onboarding, which opens or leaves unopened whole years.
+
+**Year closed: `C_Year.EM_Etgo_Is_Closed` (ETP-5592).** Whether Close Year ran for the year, `Y`/`N`
+(YesNo), DAL/NEO property `etgoIsClosed`, function `ETGO_YEAR_IS_CLOSED`, also stored `S`/`S`. The
+source is `AD_Org_Closing`: core Close Year (`CreateRegFactAcct`) inserts one row per organization
+closed and Undo Close Year (`DropRegFactAcct`) deletes it. One dependency on that table
+(`NEW/OLD.c_year_id`, watched `C_Year_ID` and `IsActive`). The Calendar shows the "Año cerrado" tag
+and picks the kebab action (Cerrar Año / Deshacer Cierre de Año) from it. It replaced "the year has
+closing entries in `Fact_Acct`", which was wrong both ways: a closed year with nothing to regularize
+has none (16 such years on production, 2026-12-14), and the opening entries land in the next year.
 
 ### 4.7 Preview File Endpoint — retired for preview panels, pending removal (ETP-4315 Phase 9)
 
@@ -12700,7 +12761,7 @@ are deliberately kept so administrators can still reach the window in Etendo cla
 deliberately NOT applied in `SFListMenu`, whose tree must keep reporting the native AD menu as-is for
 its other consumers (`useRoleMenu`'s allowed-id filter, the Explorer's spec picker).
 
-Current contents (10 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
+Current contents (11 ids — `RoleAccessMatrix.UI_EXCLUDED_WINDOW_IDS` and its javadoc are the source
 of truth; keep this table in sync when the set changes):
 
 | Window id | Window | Why it is excluded |
@@ -12711,6 +12772,7 @@ of truth; keep this table in sync when the set changes):
 | `C327DE215AC945F69363905840118177` | Configuración TBAI | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `27A453FA86974745977672F1A8DCCEFF` | Configuración Verifactu | ETP-5116 — folded into "Fiscal Configuration" (representative: SII Configuration) |
 | `B5673F73F613496C8BEA22FB55E4E1E4` | End Year Close | ETP-5116 — an action inside Fiscal Calendar (window `117`), not its own page |
+| `E66E701CCBA14B8BA480CBDE37C50D7A` | Open/Close Period Control | ETP-5592 — the Calendar's Períodos tab; granted with the Calendar (representative: Fiscal Calendar `117`) |
 | `121` | Location | ETP-5116 — classic embedded address reference window |
 | `82922976BB524D1BAA3CF8462B9219FE` | Transaction Type | ETP-5116 — classic embedded reference window |
 | `C50A8AEE6F044825B5EF54FAAE76826F` | Return to Vendor | ETP-5116 — dead window, replaced by Return to Vendor Shipment (`273673D2ED914C399A6C51DB758BE0F9`) |
@@ -13802,6 +13864,17 @@ also derives its button process ("Corregir Factura") for Finance through `reconc
 installed (SII and Verifactu are not dependencies of this module) instead of failing the
 `AD_Window` foreign key; the grant lands on the first `update.database` after the module is
 installed.
+
+**The Calendar is gated by three windows (ETP-5592):** same shape as Monitor fiscal. The Calendar
+page (Fiscal Calendar, `117`) reads the `open-close-period-control` spec (Open/Close Period Control,
+`E66E701CCBA14B8BA480CBDE37C50D7A`) for its Períodos tab and the `end-year-close` spec (End Year
+Close, `B5673F73F613496C8BEA22FB55E4E1E4`) for its Contabilidad tab, so a role holding only the
+Calendar got 403 on both tabs (27 active roles in 16 prod clients, 2026-12-14). Both windows are now
+granted FULL to Financiero with `117` (Finance 39 grants, 79 in total, 47 distinct windows). Both
+stay out of the Roles overview (`UI_EXCLUDED_WINDOW_IDS`): the Calendar row stands for the three.
+Personal roles that inherit the Finance template get the grants from `TemplateRoleAccessStartup`'s
+sweep (template fingerprint change), with no data-fix; a role granted the Calendar by hand outside
+the templates still needs the two grants by hand.
 
 **Still open (ETP-4877, unchanged by ETP-4878):** the ~21 existing tenants still holding
 per-client duplicated role copies are untouched by this mechanism (a migration, not a runtime

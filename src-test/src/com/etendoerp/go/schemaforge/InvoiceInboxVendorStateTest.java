@@ -75,6 +75,17 @@ class InvoiceInboxVendorStateTest {
   }
 
   @Test
+  @DisplayName("ETP-6361: a vendor the matcher linked by similarity, with its candidates, is linked")
+  void aSimilarityLinkedVendorIsLinked() throws JSONException {
+    String stored = new JSONObject().put("header", new JSONObject().put("vendor", new JSONObject()
+        .put("state", "linked").put("matchedBy", "similarity").put("similarity", 78.5)
+        .put("candidates", new JSONArray().put(new JSONObject().put("id", "B0").put("similarity", 78.5))
+            .put(new JSONObject().put("id", "B1").put("similarity", 71))))).toString();
+
+    assertEquals("linked", InvoiceInboxVendorState.parseVendor(stored).state());
+  }
+
+  @Test
   @DisplayName("parseVendor answers none for a missing, unreadable or unknown document and for an ambiguous vendor with no candidate")
   void parseVendorFallsBackToNone() throws JSONException {
     InvoiceInboxVendorState.State none = new InvoiceInboxVendorState.State("none", 0);

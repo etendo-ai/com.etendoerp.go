@@ -114,10 +114,10 @@ class TemplateRoleWindowAccessTest {
   }
 
   @Test
-  void financeHasThirtySevenGrantsIncludingTheResolvedManualJournals() {
+  void financeHasThirtyNineGrantsIncludingTheResolvedManualJournals() {
     List<WindowGrant> finance = TemplateRoleWindowAccess.byRoleId()
         .get(SystemRoleTemplates.FINANCE_ROLE_ID);
-    assertEquals(37, finance.size(),
+    assertEquals(39, finance.size(),
         "Finance's ETP-4878 column has 25 non-dash rows once the 12 windowless rows and the 2 "
             + "ETP-5116 over-grants (Categoría del producto, Inventario físico) are excluded, plus "
             + "window 107 (Receipt-Invoice Link, ETP-5075), 2 ETP-5116 proxy grants (SII "
@@ -126,7 +126,8 @@ class TemplateRoleWindowAccessTest {
             + "pass (Informes financieros, Escaneo inteligente), and 1 more from a still-later "
             + "pass (Informes de inventario), minus Escaneo inteligente again (ETP-5830), plus "
             + "Invoice Inbox (ETP-6047), plus Remittance (ETP-6148), plus TBAI Facturas "
-            + "Enviadas and Monitor Verifactu (ETP-6479)");
+            + "Enviadas and Monitor Verifactu (ETP-6479), plus Open/Close Period Control and End "
+            + "Year Close (ETP-5592)");
 
     WindowGrant glJournalGrant = grantFor(finance, WINDOW_MANUAL_JOURNALS);
     assertNotNull(glJournalGrant,
@@ -405,8 +406,8 @@ class TemplateRoleWindowAccessTest {
     for (List<WindowGrant> grants : TemplateRoleWindowAccess.byRoleId().values()) {
       total += grants.size();
     }
-    assertEquals(77, total,
-        "12 (Sales) + 14 (Purchasing) + 37 (Finance) + 14 (Inventory) = 77 — from the original "
+    assertEquals(79, total,
+        "12 (Sales) + 14 (Purchasing) + 39 (Finance) + 14 (Inventory) = 77 — from the original "
             + "64: +2 for window 107 (Receipt-Invoice Link) added to Purchasing and Finance by "
             + "ETP-5075, then ETP-5116 removed 1 net grant (Sales -1 for dropping full(\"168\")) "
             + "and added 3 net to Finance (+2/-2 for the 144/168 over-grant removals and the 2 "
@@ -418,7 +419,24 @@ class TemplateRoleWindowAccessTest {
             + "then ETP-5830 removed Escaneo inteligente from all 4 roles (-4), reaching 72, then ETP-6047 "
             + "added Invoice Inbox to Purchasing and Finance (+2), reaching 74, then ETP-6148 added "
             + "the Remittance window to Finance only (+1), reaching 75, then ETP-6479 added TBAI "
-            + "Facturas Enviadas and Monitor Verifactu to Finance only (+2), reaching 77");
+            + "Facturas Enviadas and Monitor Verifactu to Finance only (+2), reaching 77, then ETP-5592 added Open/Close Period Control and End "
+            + "Year Close to Finance only (+2), reaching 79");
+  }
+
+  /**
+   * ETP-5592 — the Calendar page reads the specs of Open/Close Period Control and End Year Close
+   * for its Períodos and Contabilidad tabs, so Finance holds the three together at FULL.
+   */
+  @Test
+  void financeGrantsTheCalendarTrioTogetherAtTheSameLevel() {
+    List<WindowGrant> finance = TemplateRoleWindowAccess.byRoleId()
+        .get(SystemRoleTemplates.FINANCE_ROLE_ID);
+    for (String id : new String[] { "117", "E66E701CCBA14B8BA480CBDE37C50D7A",
+        "B5673F73F613496C8BEA22FB55E4E1E4" }) {
+      WindowGrant grant = grantFor(finance, id);
+      assertNotNull(grant, "ETP-5592: Financiero must be granted " + id);
+      assertFalse(grant.isReadOnly(), "ETP-5592: " + id + " must be FULL, like the Calendar");
+    }
   }
 
   /**
@@ -567,18 +585,19 @@ class TemplateRoleWindowAccessTest {
    * shared by Purchasing/Finance/Inventory but counted once) = 42. ETP-5830 removed Escaneo
    * inteligente from every role again = 41. ETP-6047 added the Invoice Inbox window (Purchasing and
    * Finance, counted once) = 42. ETP-6148 added Remittance = 43. ETP-6479 added TBAI Facturas
-   * Enviadas and Monitor Verifactu (Finance only) = 45.</p>
+   * Enviadas and Monitor Verifactu (Finance only) = 45. ETP-5592 added Open/Close Period Control
+   * and End Year Close (Finance only) = 47.</p>
    */
   @Test
-  void fortyFiveDistinctWindowIdsAreCoveredAcrossAllFourRoles() {
+  void fortySevenDistinctWindowIdsAreCoveredAcrossAllFourRoles() {
     Set<String> distinctWindowIds = new TreeSet<>();
     for (List<WindowGrant> grants : TemplateRoleWindowAccess.byRoleId().values()) {
       for (WindowGrant grant : grants) {
         distinctWindowIds.add(grant.getWindowId());
       }
     }
-    assertEquals(45, distinctWindowIds.size(),
-        "The matrix's 77 grants must resolve to exactly 45 distinct AD_Window_IDs once shared "
+    assertEquals(47, distinctWindowIds.size(),
+        "The matrix's 79 grants must resolve to exactly 47 distinct AD_Window_IDs once shared "
             + "windows (e.g. Contactos, Producto, Tarifa) are counted once — "
             + "34 from ETP-4878/ETP-5075 (window 107 added to both Purchasing and Finance), plus "
             + "2 ETP-5116 proxy windows (SII Monitor, Tax Report) and 3 more ETP-5116 direct "
