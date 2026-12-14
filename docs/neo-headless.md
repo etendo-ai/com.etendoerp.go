@@ -1177,7 +1177,7 @@ rethrew (`WHEN OTHERS … RAISE EXCEPTION '%', SQLERRM` loses the original `40P0
 | what failed | status | `error.code` | `error.message` |
 |---|---|---|---|
 | `RAISE_APPLICATION_ERROR` in a trigger/function (SQLState `P0001`) | `422` | `business_rule` | the rule's message, translated (`@20502@` → *"Cannot change business partner or price list if there are lines."*) |
-| an exception carrying an AD message key: `MessageKeyedException`, or an `OBException` chain whose message is `@Key@` tokens | `422` | `business_rule` | translated. A `MessageKeyedException` is worded **without any database read** (ETP-6587; reading `AD_MESSAGE` after the rollback was the HTML 500 site of ETP-6634): the `neo_hints` catalog text in the request language, else the text the exception carried when thrown, else the generic sentence. The thrown text was resolved in the `OBContext` language at throw time, which normally equals the request language but can differ after a Classic call switched it (ETP-6158): throw with `MessageKeyedException.withArgs` or add the key to the catalog to stay in the request language. `@Key@` chains are still translated as before |
+| an exception carrying an AD message key: `MessageKeyedException`, or an `OBException` chain whose message is `@Key@` tokens | `422` | `business_rule` | translated. A `MessageKeyedException` is worded **without any database read** (ETP-6587; reading `AD_MESSAGE` after the rollback was the HTML 500 site of ETP-6634, whose cause, a refusal worded with a flushing read inside a DAL observer, is fixed in §5.3.c): the `neo_hints` catalog text in the request language, else the text the exception carried when thrown, else the generic sentence. The thrown text was resolved in the `OBContext` language at throw time, which normally equals the request language but can differ after a Classic call switched it (ETP-6158): throw with `MessageKeyedException.withArgs` or add the key to the catalog to stay in the request language. `@Key@` chains are still translated as before |
 | unique violation (`23505`) | `409` | `duplicate_key` | the existing duplicate-key wording (unchanged): core's own translated sentence when core swallowed the failure (*"Ya existe … debe ser único."*), in the request language — decided by the code, not by matching the English *must be unique* (ETP-5953) — and `NeoErrorSanitizer.DUPLICATE_KEY_ERROR` when it was thrown |
 | not-null violation (`23502`), Hibernate `PropertyValueException` | `400` | `missing_required_value` | generic |
 | FK violation (`23503`) on a `DELETE` | `409` | `record_in_use` | translated constraint or `ForeignKeyViolation` AD message, generic if unavailable |
@@ -9018,6 +9018,9 @@ adds `messageKeys: [key]`. Only the six `ETGO_ExchangeRate*`/`ETGO_RateRefDate*`
 `ETGO_FinAcc*` country refusals (§4.12.1.9) use this; every other `AD_MESSAGE` of the module is
 still resolved by `OBMessageUtils.messageBD`.
 
+`NeoMessageText` is called from DAL event observers too, so it reads `AD_MESSAGE` without flushing
+(`getConnection(false)`); see §5.3.c for the rule every observer path follows (ETP-6634).
+
 ##### REST `/sws/neo/batch` is unaffected
 
 It shares `BatchService` and passes **no** preprocessor, so none of the MCP compensations above
@@ -11423,6 +11426,37 @@ sanitization, `NoRole`, `RoleFilterNegate`, the contact-only exclusion and its o
 ETP-5568. The original ETP-5188 rollout was verified live against `localhost:3100` (see
 `etendo_schema_forge`'s `docs/plans/2026-09-11-etp-5188-role-filter-open-questions.md`, "Live
 verification performed").*
+
+#### 5.3.c DAL event observers must not flush (ETP-6634)
+
+A DAL event observer (`@Observes EntityNewEvent / EntityUpdateEvent / EntityDeleteEvent`) runs
+*inside* Hibernate's flush. Nothing it calls may start another one: no `OBDal.flush()`, no
+`OBDal.getConnection()` without an argument, and no `new DalConnectionProvider()` (both flush before
+returning the connection). Take the session's connection with `OBDal.getInstance().getConnection(false)`.
+A nested flush dirty-checks the same entity, fires the same observer again, and a refusal refuses
+again.
+
+**The incident.** `NeoMessageText` read `AD_MESSAGE` through `getConnection()`, so a refusal worded
+with `MessageKeyedException.withArgs` from an update observer recursed until `StackOverflowError`.
+The error could strike inside the JDBC driver mid-exchange; the
+422 still looked clean, and the corrupted pooled connection then hung or failed later requests until
+Tomcat restarted.
+
+**What protects it now.**
+- The fix: `NeoMessageText` reads with `getConnection(false)`.
+- Its read never swallows an `Error`: one anywhere in the failure's cause chain (Weld wraps an
+  observer's `Error` in a `RuntimeException`) is rethrown, so the request fails as a visible 500
+  instead of a clean-looking refusal on a broken connection.
+- Defensive: the `MessageKeyedException(key)` / `(key, params)` constructors run
+  `OBMessageUtils.messageBD` with the session in `FlushMode.MANUAL`, restoring the previous mode in
+  `finally` (same wording). A DAL session starts in `FlushMode.COMMIT`, which does not auto-flush
+  before a query, so this only keeps the read flush-free if a caller switched the session to `AUTO`.
+- `ObserverFlushGuardTest` (source scan) fails the build when a method reachable from an observer
+  method of the same class — or any method of an abstract observer base — calls `flush()`,
+  `getConnection()` or `new DalConnectionProvider()`, and when the shared refusal builders
+  (`NeoMessageText`, `MessageKeyedException`, `NeoRefusalException`, `NeoHints`) make any of those
+  calls at all. Calls into other classes are not followed: a helper that observers start calling
+  joins that builder list.
 
 #### 5.3.1 Post-hook writes and the `updated` audit token (ETP-5255 / ETP-5262)
 
