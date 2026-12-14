@@ -1393,7 +1393,7 @@
         {
           "id": "server-export-attr-filters-unverified",
           "kind": "precondition",
-          "note": "ETP-6591: the CSV export goes through the list GET, so it carries the attribute filter and sort; the attribute page has no size cap of its own, so it returns as many rows as the export asks (importConfig.limit.maxRows, default 5000), like a list without attributes. The server-side XLSX export (NeoXlsxExportWriter) and the report drawer were not checked. Therefore an export from a list filtered by a custom field may contain rows the user filtered out, with nothing in the file saying so. Verify (and fix if needed) before custom fields are opened to external users (ETP-6592).",
+          "note": "ETP-6591: the CSV export goes through the list GET, so it carries the attribute filter and sort; the attribute page returns as many rows as the export asks (importConfig.limit.maxRows, default 5000) up to a ceiling of 10000 (the SPA's MAX_REPORT_ROWS), so a legitimate export is never truncated. The server-side XLSX export (NeoXlsxExportWriter) and the report drawer were not checked. Therefore an export from a list filtered by a custom field may contain rows the user filtered out, with nothing in the file saying so. Verify (and fix if needed) before custom fields are opened to external users (ETP-6592).",
           "refs": [
             "NeoXlsxExportWriter",
             "NeoCsvExportService#tryExport",

@@ -211,8 +211,8 @@ included, plus the read predicate), see "NEO contract".
   order is `attribute value [asc|desc] nulls last`, then the list's own `_sortBy` order, then the id; the count uses
   the same where (without the sort join, which never changes the number of rows: one value per record and
   definition). Every request value is a bind parameter (`attr*` names, never core's `alias_N` nor OBQuery's
-  `_dal_*`). The page has no size cap of its own: it reads as many rows as `_endRow` asks, like the normal list and
-  the export (`importConfig.limit.maxRows`, default 5000).
+  `_dal_*`). The page reads as many rows as `_endRow` asks, up to 10000 (the SPA's `MAX_REPORT_ROWS`), above the
+  export default (`importConfig.limit.maxRows`, 5000); the ceiling only bounds the id list spliced into the row read.
 - Attribute parameters together with a query-string `id` answer 400: a read by id carries no list read predicate
   (`NeoReadPredicates.forRestListGet`), so its count could otherwise probe the values of records the list hides.
 - Each `attrFilters` entry has one of two forms, never both (mixing them answers 400):

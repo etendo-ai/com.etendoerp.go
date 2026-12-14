@@ -42,6 +42,9 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  */
 public final class AttributeListQuery {
 
+  /** Above any legitimate export (SPA MAX_REPORT_ROWS); bounds the id list NeoCustomListPage splices into HQL. */
+  private static final int MAX_PAGE = 10000;
+
   private AttributeListQuery() {
   }
 
@@ -80,8 +83,7 @@ public final class AttributeListQuery {
         Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
 
     int start = parseInt(q.get("_startRow"), 0);
-    // No cap of its own: the page is as large as the list (or export) would read without attributes.
-    int size = Math.max(parseInt(q.get("_endRow"), 99) - start + 1, 1);
+    int size = Math.min(Math.max(parseInt(q.get("_endRow"), 99) - start + 1, 1), MAX_PAGE);
     List<String> page = list.idsPage(hql.getJoin(), hql.getPredicate(), hql.getIdsBinds(), hql.getLeadingOrder(),
         start, size);
 
