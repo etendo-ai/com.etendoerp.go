@@ -2533,10 +2533,12 @@ class SupportConversationsServletTest {
       org.codehaus.jettison.json.JSONObject created = new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body);
       assertEquals("247", created.getString("requestTypeId"));
       assertTrue(created.getJSONObject("requestFieldValues").getString("summary").startsWith("[Sugerencia de producto]"));
-      verify(run.created).setJiraTicketKey("EGS-77");
-      // An idea is a ticket, not a hand-off: the agent keeps answering this chat.
-      verify(run.created, never()).setHumanTakeover(true);
-      verify(run.created).setHumanTakeover(false);
+      // An idea is a ticket, not a hand-off: the case is not touched (no link, no takeover) and the ticket is
+      // not moved to "Work in progress" nor assigned, so nothing can read it as a person handling the chat.
+      verify(run.created, never()).setJiraTicketKey(anyString());
+      verify(run.created, never()).setHumanTakeover(anyBoolean());
+      assertTrue(jira.to("/transitions").isEmpty());
+      assertTrue(jira.to("/assignee").isEmpty());
     }
 
     @Test
@@ -2553,8 +2555,10 @@ class SupportConversationsServletTest {
       assertEquals("248", created.getString("requestTypeId"));
       assertTrue(created.getJSONObject("requestFieldValues").getString("summary")
           .startsWith("[Fallo reportado por el usuario]"));
-      verify(run.created).setJiraTicketKey("EGS-77");
-      verify(run.created, never()).setHumanTakeover(true);
+      verify(run.created, never()).setJiraTicketKey(anyString());
+      verify(run.created, never()).setHumanTakeover(anyBoolean());
+      assertTrue(jira.to("/transitions").isEmpty());
+      assertTrue(jira.to("/assignee").isEmpty());
 
       Run failure = new Run();
       failure.roadmapFlag = true;
@@ -2564,7 +2568,8 @@ class SupportConversationsServletTest {
     }
 
     @Test
-    @DisplayName("A suggestion on a case that already has a ticket but no takeover reuses the ticket and still does not hand over")
+    @DisplayName("A suggestion or a bug on a case that already has a ticket never reuses it: it gets its own new ticket and the case "
+        + "(ticket, takeover) is left alone")
     void suggestionOnACaseWithoutTakeoverStaysWithTheAgent() throws Exception {
       Run run = new Run();
       run.roadmapFlag = true;
@@ -2573,13 +2578,24 @@ class SupportConversationsServletTest {
       run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
 
       verify(run.response).setStatus(200);
-      assertEquals("EGS-5", run.json().getString("ticket"));
-      assertTrue(jira.to("/rest/servicedeskapi/request").isEmpty(), "the case's ticket is reused");
-      verify(run.existing, never()).setHumanTakeover(true);
+      assertEquals("EGS-77", run.json().getString("ticket"));
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "its own ticket");
+      verify(run.existing, never()).setJiraTicketKey(anyString());
+      verify(run.existing, never()).setHumanTakeover(anyBoolean());
+      assertTrue(jira.to("/issueLink").isEmpty(), "not linked to the case's ticket either");
+
+      Run bug = new Run();
+      bug.roadmapFlag = true;
+      bug.existing = openCase("EGS-5", false, "open");
+      bug.post("{\"reason\":\"Se contradice\",\"kind\":\"bug\"}");
+      verify(bug.response).setStatus(200);
+      assertEquals("EGS-77", bug.json().getString("ticket"));
+      assertEquals(2, jira.to("/rest/servicedeskapi/request").size(), "the bug is another ticket");
+      verify(bug.existing, never()).setJiraTicketKey(anyString());
     }
 
     @Test
-    @DisplayName("A real escalation to a person on a case whose ticket came from a suggestion reuses it and hands the chat over")
+    @DisplayName("A real escalation to a person on a case that has a ticket and no takeover reuses it and hands the chat over")
     void personEscalationAfterASuggestionHandsOver() throws Exception {
       Run run = new Run();
       run.roadmapFlag = true;
@@ -3538,6 +3554,8 @@ class SupportConversationsServletTest {
       final StringWriter capture = new StringWriter();
       HttpServletResponse response;
       boolean flagOn = true;
+      /** The BFF's shared secret header ({@link SupportBffAuth#HEADER}); null: the browser's own call, without it. */
+      String secret = "bff-secret";
 
       Run() throws Exception {
         response = mockResponse(capture);
@@ -3545,6 +3563,7 @@ class SupportConversationsServletTest {
 
       void post(String body) throws Exception {
         HttpServletRequest request = authenticatedRequest(PATH, body);
+        when(request.getHeader(SupportBffAuth.HEADER)).thenReturn(secret);
         try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
              MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
              MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
@@ -3575,6 +3594,33 @@ class SupportConversationsServletTest {
       run.post(BODY);
 
       verify(run.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Only the AI BFF may call it: without its shared secret (the browser's own call) or with a wrong one it is a 403 "
+        + "and not a single outbound call; with no secret configured in the core the endpoint does not exist (404)")
+    void onlyTheBffMayCall() throws Exception {
+      Run missing = new Run();
+      missing.secret = null;
+      missing.post(BODY);
+      verify(missing.response).setStatus(403);
+
+      Run wrong = new Run();
+      wrong.secret = "bff-secre";
+      wrong.post(BODY);
+      verify(wrong.response).setStatus(403);
+      Run longer = new Run();
+      longer.secret = "bff-secret-and-more";
+      longer.post(BODY);
+      verify(longer.response).setStatus(403);
+      assertTrue(fake.calls.isEmpty());
+
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsConfig.builder().githubToken("ghp_secret")
+          .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1).build();
+      Run unset = new Run();
+      unset.post(BODY);
+      verify(unset.response).setStatus(404);
       assertTrue(fake.calls.isEmpty());
     }
 
@@ -3673,6 +3719,8 @@ class SupportConversationsServletTest {
       final StringWriter capture = new StringWriter();
       HttpServletResponse response;
       boolean flagOn = true;
+      /** The BFF's shared secret header ({@link SupportBffAuth#HEADER}); null: the browser's own call, without it. */
+      String secret = "bff-secret";
 
       Run() throws Exception {
         response = mockResponse(capture);
@@ -3680,6 +3728,7 @@ class SupportConversationsServletTest {
 
       void post(String body) throws Exception {
         HttpServletRequest request = authenticatedRequest(PATH, body);
+        when(request.getHeader(SupportBffAuth.HEADER)).thenReturn(secret);
         try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
              MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
              MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
@@ -3710,6 +3759,33 @@ class SupportConversationsServletTest {
       run.post(BODY);
 
       verify(run.response).setStatus(404);
+      assertTrue(fake.calls.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Only the AI BFF may call it: without its shared secret (the browser's own call) or with a wrong one it is a 403 "
+        + "and not a single outbound call; with no secret configured in the core the endpoint does not exist (404)")
+    void onlyTheBffMayCall() throws Exception {
+      Run missing = new Run();
+      missing.secret = null;
+      missing.post(BODY);
+      verify(missing.response).setStatus(403);
+
+      Run wrong = new Run();
+      wrong.secret = "bff-secre";
+      wrong.post(BODY);
+      verify(wrong.response).setStatus(403);
+      Run longer = new Run();
+      longer.secret = "bff-secret-and-more";
+      longer.post(BODY);
+      verify(longer.response).setStatus(403);
+      assertTrue(fake.calls.isEmpty());
+
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsConfig.builder().githubToken("ghp_secret")
+          .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1).build();
+      Run unset = new Run();
+      unset.post(BODY);
+      verify(unset.response).setStatus(404);
       assertTrue(fake.calls.isEmpty());
     }
 

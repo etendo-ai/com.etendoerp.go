@@ -65,10 +65,10 @@ final class SupportCodeSearch {
   static final String SECRET_MASK = "<secreto>";
   private static final String FIELD_ITEMS = "items";
 
-  /** Files that hold secrets or keys: never sent, whatever matched in them. */
+  /** Files that hold secrets or keys, or sit anywhere under a directory that does (any segment of the path): never sent. */
   static final Pattern SECRET_PATH = Pattern.compile(
       "(?i)(^|/)(\\.env[^/]*|[^/]*\\.(pem|key|p12|pfx|jks|keystore|crt)|[^/]*secrets?[^/]*|[^/]*credentials?[^/]*"
-          + "|id_[rd]sa[^/]*|[^/]*\\.tfstate|[^/]*\\.tfvars|\\.npmrc|\\.netrc)$");
+          + "|id_[rd]sa[^/]*|[^/]*\\.tfstate|[^/]*\\.tfvars|\\.npmrc|\\.netrc|\\.ssh|\\.aws|\\.gnupg)(/|$)");
 
   /** Words of the query: identifiers and plain words only. */
   private static final Pattern WORD = Pattern.compile("[A-Za-z0-9_]{2,40}");

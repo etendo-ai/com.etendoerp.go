@@ -355,6 +355,28 @@ class SupportJiraEscalationTest {
   }
 
   @Test
+  @DisplayName("An idea or a failure report is not moved to Work in progress nor assigned (nothing may read it as a person handling the chat); "
+      + "the other kinds still are")
+  void userReportsAreNeitherTransitionedNorAssigned() {
+    for (String kind : new String[] { SupportJiraEscalation.KIND_SUGGESTION, SupportJiraEscalation.KIND_BUG }) {
+      jira.calls.clear();
+      SupportJiraEscalation.Request r = request();
+      r.kind = kind;
+      SupportJiraEscalation.escalate(r);
+      assertTrue(jira.to("/transitions").isEmpty(), kind);
+      assertTrue(jira.to("/assignee").isEmpty(), kind);
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), kind);
+    }
+    for (String kind : new String[] { SupportJiraEscalation.KIND_PERSON, SupportJiraEscalation.KIND_SYSTEM_FAILURE }) {
+      jira.calls.clear();
+      SupportJiraEscalation.Request r = request();
+      r.kind = kind;
+      SupportJiraEscalation.escalate(r);
+      assertEquals(1, jira.to("/transitions").size(), kind);
+    }
+  }
+
+  @Test
   @DisplayName("The other kinds keep their summary and description untagged, and the summary of a tagged one still fits 255")
   void untaggedKindsAndLongSummary() throws Exception {
     SupportJiraEscalation.Request person = request();

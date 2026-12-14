@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Future;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.logging.log4j.LogManager;
@@ -407,25 +408,58 @@ final class SupportRoadmap {
   private static final Pattern MENTION = Pattern.compile("(^|\\s)@[\\w-]+");
   private static final Pattern ISSUE_REF = Pattern.compile("(^|\\s)[\\w./-]*#\\d+\\b");
   private static final Pattern EMPHASIS = Pattern.compile("[*_`~]{1,3}");
+  /** An opened fence with no closing one: everything after it is code. */
+  private static final Pattern OPEN_FENCE = Pattern.compile("(?s)```.*$");
+  private static final Pattern INLINE_CODE = Pattern.compile("`[^`\\n]*`");
+  /** Markdown indented code (four spaces or a tab). */
+  private static final Pattern INDENTED_CODE = Pattern.compile("(?m)^(?: {4,}|\\t).*$");
+  private static final Pattern URL = Pattern.compile("https?://\\S+");
+  /** A path or an org/repo name: slash-joined words; dropped when it has a file extension, a dir like src/ or a - _ . in it. */
+  private static final Pattern SLASH_TOKEN = Pattern.compile(
+      "(?<![\\w/])(?:\\.{1,2}/|/)?[A-Za-z_][\\w.-]*(?:/[\\w.-]*[\\w-])+");
+  private static final Pattern PATH_HINT = Pattern.compile(
+      "(?i)(?:^|/)(?:src|src-test|lib|libs|modules|web|build|node_modules)/|\\.[a-z0-9]{1,6}(?:/|$)|[-_.]");
+  /** Files and Java/JS names: Foo.java, com.etendoerp.go.Foo, run(), doThing(x). */
+  private static final Pattern FILE_NAME = Pattern.compile(
+      "\\b[\\w-]+\\.(?:java|js|jsx|ts|tsx|mjs|json|xml|ya?ml|sql|py|md|html|css|gradle|properties|sh|txt|csv)\\b",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern PACKAGE_NAME = Pattern.compile("\\b[a-z][a-z0-9]*(?:\\.[A-Za-z_]\\w*){2,}\\b");
+  private static final Pattern CALL = Pattern.compile("\\b\\w+\\([^)\\n]{0,40}\\)");
+  private static final Pattern EMPTY_PARENS = Pattern.compile("\\(\\s*\\)");
+  /** Below this many characters what is left says nothing: the cleaned title alone is used. */
+  static final int MIN_DESCRIPTION = 25;
 
   /**
-   * An issue or draft body as a short plain description: no code, images, links, HTML, markdown marks,
-   * {@code @mentions} (people), issue references, emails or ticket keys, in one line of at most {@code limit}
-   * characters.
+   * An issue, pull request or draft body as a short plain description: no code (fenced, inline or indented),
+   * images, links, HTML, markdown marks, {@code @mentions} (people), issue references, emails, ticket keys,
+   * file paths, org/repo names or technical identifiers (Foo.java, FooBar(), snake_case), in one line of at
+   * most {@code limit} characters. Empty when what is left is too short to mean anything (the caller then
+   * falls back to the cleaned title alone).
    */
   static String describe(String body, int limit) {
     if (body == null || body.isBlank()) {
       return "";
     }
     String t = FENCED_CODE.matcher(body).replaceAll(" ");
+    t = OPEN_FENCE.matcher(t).replaceAll(" ");
+    t = INDENTED_CODE.matcher(t).replaceAll(" ");
+    t = INLINE_CODE.matcher(t).replaceAll(" ");
     t = IMAGE.matcher(t).replaceAll(" ");
     t = LINK.matcher(t).replaceAll("$1");
+    t = URL.matcher(t).replaceAll(" ");
     t = HTML.matcher(t).replaceAll(" ");
+    t = SLASH_TOKEN.matcher(t).replaceAll(m -> PATH_HINT.matcher(m.group()).find() ? " " : Matcher.quoteReplacement(m.group()));
+    t = FILE_NAME.matcher(t).replaceAll(" ");
+    t = PACKAGE_NAME.matcher(t).replaceAll(" ");
+    t = CALL.matcher(t).replaceAll(" ");
+    t = SupportGithubInsights.stripTechTokens(t);
+    t = EMPTY_PARENS.matcher(t).replaceAll(" ");
     t = MARKDOWN_NOISE.matcher(t).replaceAll("");
     t = MENTION.matcher(t).replaceAll("$1");
     t = ISSUE_REF.matcher(t).replaceAll("$1");
     t = EMPHASIS.matcher(t).replaceAll("");
-    return SupportGithubInsights.mask(t, limit);
+    String out = SupportGithubInsights.mask(t, limit);
+    return out.length() < MIN_DESCRIPTION ? "" : out;
   }
 
   // --- open issues and pull requests of the organization ---

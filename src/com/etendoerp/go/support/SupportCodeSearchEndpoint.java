@@ -32,7 +32,8 @@ import com.etendoerp.go.common.GoAccountResolver;
 /**
  * {@code POST /sws/support/code-search} — the lookup behind the Copilot's internal {@code search_code} tool
  * (Epic ETP-3504, 12-14). Only with {@link SupportFeatureFlags#supportCodeSearch} on (else 404, as if the
- * endpoint did not exist). Same authentication and per-user rate limit as {@code /roadmap}
+ * endpoint did not exist), and only for the AI BFF ({@link SupportBffAuth}: shared secret header; 404 when the secret is not
+ * configured, 403 when it is missing or wrong). Same authentication and per-user rate limit as {@code /roadmap}
  * ({@link SupportDiagnostics#allowCall}). Body: {@code {query}}. Answer: {@code 200 {status, results}}, see
  * {@link SupportCodeSearch#search}; a healthy call is always a 200 (a refusal or failure of GitHub reads
  * {@code status: "unavailable"}).
@@ -70,6 +71,10 @@ final class SupportCodeSearchEndpoint {
       if (!enabled(store, ctx)) {
         SupportConversationsServlet.writeError(response, HttpServletResponse.SC_NOT_FOUND,
             SupportConversationsServlet.MSG_UNKNOWN_ENDPOINT + "/code-search");
+        return;
+      }
+      // Only the AI BFF may call it (shared secret the browser never has), not any customer with the flag.
+      if (!SupportBffAuth.allow(request, response, SupportDiagnostics.configSource.get(), "/code-search")) {
         return;
       }
       if (!SupportDiagnostics.allowCall(ctx.userId)) {

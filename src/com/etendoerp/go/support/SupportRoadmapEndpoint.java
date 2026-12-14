@@ -32,7 +32,8 @@ import com.etendoerp.go.common.GoAccountResolver;
 /**
  * {@code POST /sws/support/roadmap} — the lookup behind the Copilot's {@code check_roadmap} tool (Epic
  * ETP-3504, 12-14). Only with {@link SupportFeatureFlags#supportRoadmapTool} on (else 404, as if the
- * endpoint did not exist). Same authentication and the same per-user rate limit as {@code /diagnostics}
+ * endpoint did not exist), and only for the AI BFF ({@link SupportBffAuth}: shared secret header; 404 when the secret is not
+ * configured, 403 when it is missing or wrong). Same authentication and the same per-user rate limit as {@code /diagnostics}
  * ({@link SupportDiagnostics#allowCall}). Body: {@code {topic}}: the feature the user asks about, in the
  * model's own words. Answer: {@code 200 {status, items, issues}}, see {@link SupportRoadmap#lookup}; a
  * healthy call is always a 200 (a failure of GitHub reads {@code status: "unavailable"}).
@@ -70,6 +71,10 @@ final class SupportRoadmapEndpoint {
       if (!enabled(store, ctx)) {
         SupportConversationsServlet.writeError(response, HttpServletResponse.SC_NOT_FOUND,
             SupportConversationsServlet.MSG_UNKNOWN_ENDPOINT + "/roadmap");
+        return;
+      }
+      // Only the AI BFF may call it (shared secret the browser never has), not any customer with the flag.
+      if (!SupportBffAuth.allow(request, response, SupportDiagnostics.configSource.get(), "/roadmap")) {
         return;
       }
       if (!SupportDiagnostics.allowCall(ctx.userId)) {

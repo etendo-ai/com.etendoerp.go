@@ -309,6 +309,35 @@ class SupportRoadmapTest {
     }
 
     @Test
+    @DisplayName("The description drops inline code, indented code, an unclosed fence, paths, org/repo names, file and class names and calls")
+    void descriptionDropsTechnicalText() {
+      String body = "Permite elegir cualquier moneda activa en las cuentas financieras de la empresa.\n"
+          + "Cambia `FinancialAccountCurrency.pick()` y el selector.\n"
+          + "    String[] CURRENCIES = {\"EUR\"};\n"
+          + "Ver etendo-ai/com.etendoerp.go y etendo-ai/etendo-ai y src/main/java/Foo.java y web/js/picker.js.\n"
+          + "Tocamos FooBarService.java, BankPicker() y load_accounts, com.etendoerp.go.support.Foo.\n"
+          + "Se mantiene la opción de cliente/proveedor y de ingresos/gastos.\n"
+          + "```java\nclass A {}";
+
+      String d = SupportRoadmap.describe(body, SupportRoadmap.MAX_DESCRIPTION);
+
+      assertTrue(d.contains("Permite elegir cualquier moneda activa"), d);
+      assertTrue(d.contains("cliente/proveedor"), "plain words around a slash stay: " + d);
+      for (String leak : new String[] { "FinancialAccountCurrency", "pick", "CURRENCIES", "etendo-ai", "com.etendoerp", "src/",
+          "Foo", "picker.js", "BankPicker", "load_accounts", "class A", "`", "()" }) {
+        assertFalse(d.contains(leak), leak + " in " + d);
+      }
+    }
+
+    @Test
+    @DisplayName("What is left of a body that is mostly code is too short to say anything: empty, so the cleaned title alone is used")
+    void mostlyCodeFallsBackToTheTitle() {
+      assertEquals("", SupportRoadmap.describe("Ver `Foo.bar()` en src/main/Foo.java", SupportRoadmap.MAX_DESCRIPTION));
+      assertEquals("", SupportRoadmap.describe("```\ncode\n```\nSee etendo-ai/etendo-ai#12", SupportRoadmap.MAX_DESCRIPTION));
+      assertEquals("", SupportRoadmap.describe(null, 10));
+    }
+
+    @Test
     @DisplayName("Negative: internal items (deny-list, [tag] titles), dropped items and items without a title are not read")
     void hiddenItems() throws Exception {
       assertNull(SupportRoadmap.toItem(new JSONObject(node("[MCP] Herramienta interna", "", single("Status", "Done")))));

@@ -146,10 +146,12 @@ class SupportCodeSearchTest {
   }
 
   @Test
-  @DisplayName("Files that look like secret stores (.env, keys, credentials, tfstate) are never returned, even when they match")
+  @DisplayName("Files that look like secret stores (.env, keys, credentials, tfstate), or sit under a directory that is one (any segment of the path), are never returned")
   void secretPathsAreDropped() throws Exception {
     answer(hit("etendo-ai/r", ".env.production", "API=1"), hit("etendo-ai/r", "deploy/server.pem", "x"),
         hit("etendo-ai/r", "config/credentials.json", "x"), hit("etendo-ai/r", "infra/terraform.tfstate", "x"),
+        hit("etendo-ai/r", "k8s/secrets/prod.yml", "x"), hit("etendo-ai/r", "ops/.ssh/config", "x"),
+        hit("etendo-ai/r", "deploy/Credentials/db.properties", "x"), hit("etendo-ai/r", ".aws/config", "x"),
         hit("etendo-ai/r", "src/Currency.java", "int a;"));
 
     JSONArray results = search("currency").getJSONArray("results");

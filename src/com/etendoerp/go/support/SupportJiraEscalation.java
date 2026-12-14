@@ -375,8 +375,12 @@ final class SupportJiraEscalation {
     if (req.internalNote != null && !req.internalNote.isBlank()) {
       postComment(base, key, markdownAdf(req.internalNote), true, deadline);
     }
-    transition(base, key, settings.transitionId, deadline);
-    assign(base, key, settings.assigneeAccountId, deadline);
+    // An idea or a failure report is only a ticket in the queue: no "work in progress" and no assignee, so
+    // nothing can read it as a person handling the chat (the takeover sync follows the assignee).
+    if (!isUserReport(req.kind)) {
+      transition(base, key, settings.transitionId, deadline);
+      assign(base, key, settings.assigneeAccountId, deadline);
+    }
     // Last, with what is left of the budget: the ticket is already escalated whatever happens here.
     uploadAttachments(base, key, req.attachments, deadline);
     return new Result(key, reporter);

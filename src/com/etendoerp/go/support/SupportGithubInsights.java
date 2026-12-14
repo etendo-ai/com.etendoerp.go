@@ -154,6 +154,11 @@ final class SupportGithubInsights {
     return title.stripLeading().startsWith("[") || ROADMAP_DENY.matcher(fold(title)).find();
   }
 
+  /** The technical identifiers (CamelCase, snake_case) of a text removed; whitespace is left as is. */
+  static String stripTechTokens(String text) {
+    return TECH_TOKEN.matcher(text).replaceAll("");
+  }
+
   /** Incident titles ("[Datadog] Falla X en DocumentPostingService") in plain user language. */
   static String cleanIssueTitle(String title) {
     String t = title;

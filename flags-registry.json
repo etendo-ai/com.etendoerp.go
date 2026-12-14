@@ -1133,12 +1133,14 @@
         "SupportRoadmap",
         "SupportRoadmapEndpoint",
         "KIND_SUGGESTION",
-        "KIND_BUG"
+        "KIND_BUG",
+        "SupportBffAuth"
       ],
       "paths": [
         "src/com/etendoerp/go/support/SupportRoadmap.java",
         "src/com/etendoerp/go/support/SupportRoadmapMatcher.java",
         "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportBffAuth.java",
         "src/com/etendoerp/go/support/SupportDiagnosticsEndpoint.java",
         "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
         "src/com/etendoerp/go/support/SupportJiraEscalation.java",
@@ -1146,6 +1148,11 @@
       ],
       "testSpecs": {
         "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportBffAuthTest.java",
+            "expected": true,
+            "note": "The shared secret that keeps the endpoint for the AI BFF: exact, constant-time match; none configured matches nothing."
+          },
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportRoadmapTest.java",
             "expected": true,
@@ -1270,16 +1277,23 @@
         "supportCodeSearch",
         "CAPABILITY_SUPPORT_CODE_SEARCH",
         "SupportCodeSearch",
-        "SupportCodeSearchEndpoint"
+        "SupportCodeSearchEndpoint",
+        "SupportBffAuth"
       ],
       "paths": [
         "src/com/etendoerp/go/support/SupportCodeSearch.java",
         "src/com/etendoerp/go/support/SupportCodeSearchEndpoint.java",
+        "src/com/etendoerp/go/support/SupportBffAuth.java",
         "src/com/etendoerp/go/support/SupportConversationsServlet.java",
         "src/com/etendoerp/go/support/SupportFeatureFlags.java"
       ],
       "testSpecs": {
         "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportBffAuthTest.java",
+            "expected": true,
+            "note": "The shared secret that keeps the endpoint for the AI BFF: exact, constant-time match; none configured matches nothing."
+          },
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportCodeSearchTest.java",
             "expected": true,
