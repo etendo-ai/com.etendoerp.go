@@ -4314,6 +4314,20 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
 
 Flag, debt and retirement: `docs/feature-flags-and-tenant-upgrade.md` → `sepa-remittances`.
 
+### 4.6d Fiscal year status from its periods: `C_Year.EM_Etgo_Period_Status` (ETP-5592)
+
+The Calendar list (spec `fiscal-calendar`, entity `year`) shows and filters each year by the status
+of its periods. Stored computed column (`Computation_Mode = S`, `Refresh_Mode = S`, see
+`STORED-COMPUTED-COLUMNS.md`) `C_Year.EM_Etgo_Period_Status`, DAL/NEO property `etgoPeriodStatus`,
+function `ETGO_YEAR_PERIOD_STATUS`: the core `C_Period.Status` logic widened from one period to
+the year — the status shared by every `C_PeriodControl` row of the year's periods, `M` (Mixed)
+when they differ, `NULL` without periods. Reference: core list `F6A9745024274BD48686CAC8A063AA3E`
+(N/O/C/P/M, the same as `C_Period.Status`). Two dependencies: `C_PeriodControl` (resolver through
+`C_Period`, watched `PeriodStatus` and `C_Period_ID`) and `C_Period` (`NEW/OLD.c_year_id`, watched
+`C_Year_ID`, covers creating and deleting periods). Closing a period updates up to one row per
+document type, but the engine recomputes the year once per transaction. `M` only appears on
+tenants from before the current onboarding, which opens or leaves unopened whole years.
+
 ### 4.7 Preview File Endpoint — retired for preview panels, pending removal (ETP-4315 Phase 9)
 
 **As of 2026-08-18, no window's preview panel uses this endpoint anymore** — every one of them was

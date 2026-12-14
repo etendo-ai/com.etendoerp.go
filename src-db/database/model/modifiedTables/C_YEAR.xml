@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+  <database name="MODIFIED TABLE C_YEAR">
+    <table name="C_YEAR" primaryKey="C_YEAR_KEY">
+      <column name="EM_ETGO_PERIOD_STATUS" primaryKey="false" required="false" type="VARCHAR" size="60" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
+    </table>
+  </database>
