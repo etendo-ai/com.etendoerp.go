@@ -4310,6 +4310,14 @@ three stored computed columns (`Computation_Mode = S`, `Refresh_Mode = S`, see
     is never refused. In Reactivate the `RPVOID` refusal (`ETGO_PaymentVoidNotReactivable`) still goes first.
     The SPA keeps offering Reactivar/Eliminar and shows this refusal; it is answered by the handler before
     Core/Classic runs, so `REM_PaymentInRemittance` is never reached and nothing is logged as ERROR. Same handler on REST, batch and MCP, so no divergence to declare in §4.12.9.
+    **Eliminar** also refuses (`InvoiceRemittance.paymentRemovalRefusal`, ETP-6658) a payment a remittance line
+    references through one of its schedule details (`REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID`, e.g. a
+    draft remittance that selected an installment before a manual payment took it), with the same 422, message
+    key and body as above (one builder, `inRemittanceResponse`: two text arguments, status fields). Removing
+    deletes those details, which `REM_REMLINE_FINPAYSCHDET` (no `ON DELETE`) and the trigger
+    `REM_FIN_PMT_ISINREMITTANCE_TRG` forbid; both used to surface as the generic `500 Payment removal failed`
+    with raw SQL, after the payment had been reactivated. The check runs first, before any reactivation or
+    delete, so the refusal changes nothing. Reactivar does not delete details and keeps `paymentRefusal` only.
   - **Payment Eliminar on a payment-out paid by bank transfer** (`ReactivatePaymentHandler.handleRemove`):
     a Compras payment keeps its `PSD2_PIS_PAYMENT` attempts, which reference the payment through the
     `psd2_pis_payment_fin_payment` foreign key (no cascade). Deleting the payment with one attached
@@ -13114,6 +13122,20 @@ own button-derived desired set — the end state is correct, it just isn't a str
 set and `reconcileStandaloneClassicProcessAccess` no longer exists, so a re-run is a strict no-op
 (see §8d.1).
 
+**Tax report error answers (ETP-6659).** `POST /sws/neo/tax-report` (and MCP `generate_tax_report`)
+validates the dates with `AbstractSqlReportHandler.validateDateRange`, after the `orgId` check and
+before anything is resolved or queried: 400 `dates_required` / `date_from_invalid` /
+`date_to_invalid` / `date_range_invalid` (strict `yyyy-MM-dd`). A query failure goes through
+`NeoErrorResponses.fromException`: a missing exchange rate (`@NoConversionRate@` raised by
+`C_CURRENCY_RATE`, SQLState `P0001`) is a 422 `business_rule` with the translated message, a class-22
+database error a 422 `invalid_value`, anything else a 500 `server_error` logged at ERROR with its
+stack. Declared behaviour changes: `dateFrom` after `dateTo` was an empty 200 and is now 400; the
+missing-dates answer is the actionable envelope instead of the plain message; a remaining 500 carries
+the sanitized exception text instead of `"Internal Server Error"`. SQL, currency conversion and the
+dynamic view are unchanged.
+follow-up: Decide the tax report behaviour when an exchange rate is missing.
+follow-up: Index multi-line Java stack traces of etendo-core in Datadog.
+
 **Tax Report dynamic view (ETP-6618, flag `dynamic-tax-report`).** `TaxReportHandler`
 (`@NeoExtension(spec = "tax-report", entity = "tax-report")` since ETP-6618; the row's
 `JAVA_QUALIFIER` `taxReportHandler` was cleared) asks `TaxReportFlag` once per request. **Off**, the
@@ -17875,20 +17897,32 @@ every channel, so no divergence to declare. Full user-facing description:
 fiscal-code validation*.
 
 **ETP-6419 — `VerifactuInvTypeGuard` refuses a sales-invoice write that sets a VERI\*FACTU type GO
-does not offer.** Called from the `@NeoExtension` sales-invoice/header handler
+does not offer for that invoice.** Called from the `@NeoExtension` sales-invoice/header handler
 (`SalesInvoiceHeaderHandler#handle`), so it covers every CRUD write channel the same way: REST single
-(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. When the body
-sets `etvfacInvType` to a code outside `InvoiceSifPreset.VF_OFFERED_INV_TYPES` (`F1`, `F2`, `R1`–`R5`;
-the single source of the allowed set, so in practice it refuses `F3`, which GO hides since ETP-5117),
-the request answers 422 and nothing is stored:
+(`POST`/`PUT`/`PATCH`), batch creates and MCP — no divergence to declare in §4.12.9. The offered set
+depends on the invoice's **document type** (`InvoiceSifPreset.vfOfferedInvTypes`, the single source,
+shared with the `sifDefaults` preview and mirrored by the SIF tab's dropdown): `F1`, `F2` on an
+ordinary type; `R1`–`R5` on a rectificative one (`RectificativeSupport.isRectificative`, the same
+criterion as the `isRectificative` flag the SPA reads). The document type is the `transactionDocument`
+the body sends when it sends one (create, or an update that changes it), otherwise — or when the
+sent id does not resolve — the stored invoice's. When it cannot be resolved — none sent on a create,
+an unknown id with no stored invoice to fall back on, SIF General's
+`em_etsg_isrectificative` column absent, a read error — the full set (`VF_OFFERED_INV_TYPES`: `F1`,
+`F2`, `R1`–`R5`) applies, so an unknown kind never blocks a write. `F3` (hidden since ETP-5117) is in
+neither set. A code outside the set answers 422 and nothing is stored:
 `{success:false, message, messageKeys:["ETGO_InvoiceVerifactuInvTypeNotOffered"],
-messageParams:{field, value, allowed:[...]}}`. The sent value is trimmed, a `{id}` reference object is
+messageParams:{field, value, allowed:[...]}}`, where `allowed` (and the English `message`) list the
+set for that invoice's document type. The sent value is trimmed, a `{id}` reference object is
 accepted, and the comparison is case-sensitive; a blank or `null` value is left alone. `POST` is
 always checked; `PUT`/`PATCH` are refused only when the value **differs** from the stored one, so a
-Classic draft that already holds `F3` stays editable and echoing it back passes. If the stored invoice
-cannot be read, the value counts as changed (refused). `F1`/`F2` on a rectificative invoice is still
-cleared by `SalesRectificativeFiscalDefaults`, unchanged. `purchase-invoice` does not expose the
-field, so it is unaffected.
+Classic draft that already holds `F3` stays editable and echoing it back passes — unless the same
+body also moves the invoice to another `transactionDocument`: then the echoed value is checked
+against the new type's set (echoing `R1` while switching a rectificative to an ordinary type is
+refused, since nothing would clear that `R1` afterwards). If the stored invoice
+cannot be read, the value counts as changed. Because the guard runs in the pre-hook, an `F1`/`F2` sent
+on a rectificative is now refused up front (QA CP-7) instead of answering 200 and being cleared after
+the save by `SalesRectificativeFiscalDefaults` (which still clears an `F*` the insert stamped by
+default). `purchase-invoice` does not expose the field, so it is unaffected.
 
 **ETP-6179 — the one-step invoice-creating actions take the SIF fields and reach the guard.**
 `createDraftInvoice` (sales order, sales quotation, goods shipment), `createPurchaseInvoice`

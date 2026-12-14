@@ -82,6 +82,8 @@ import com.etendoerp.psd2.bank.integration.data.PSD2FinaccLog;
 /**
  * Mockito-driven unit tests for {@link FinancialAccountHandler} (ETP-4239).
  *
+ * @covers com.etendoerp.go.schemaforge.FinancialAccountDeleteSupport
+ *
  * <p>The handler is a W-spec pre/post hook: on POST/PUT/PATCH it validates and
  * <b>mutates the request body</b> (normalized {@code type}, {@code iBAN} and
  * {@code country}, default {@code matchingAlgorithm}) and returns
@@ -1434,6 +1436,108 @@ public class FinancialAccountHandlerTest {
     }
   }
 
+  /** A FK violation like PostgreSQL's, nested in a batch exception the way Hibernate reports it. */
+  private static RuntimeException foreignKeyViolation() {
+    java.sql.SQLException fk = new java.sql.SQLException(
+        "update or delete on table \"fin_financial_account\" violates foreign key constraint", "23503");
+    java.sql.BatchUpdateException batch =
+        new java.sql.BatchUpdateException("Batch entry 0 was aborted", new int[0]);
+    batch.setNextException(fk);
+    return new RuntimeException("could not execute batch", batch);
+  }
+
+  /** Runs {@code deleteAccount} with no blockers and a {@code flush()} that throws. */
+  private NeoResponse deleteWithFlushFailure(RuntimeException failure) {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
+    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialAccountDeleteSupport> deleteSupport =
+            mockStatic(FinancialAccountDeleteSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      stubNoBlockers(deleteSupport, account);
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.sweepOwnConfig(account))
+          .thenAnswer(invocation -> null);
+      doThrow(failure).when(dal).flush();
+      return handler.deleteAccount(ACC_ID);
+    }
+  }
+
+  /** ETP-6660: a FK the checks do not name still answers 409 (generic) and rolls back, not 500. */
+  @Test
+  public void testDeleteAccountFkViolationOnFlushReturns409AndRollsBack() throws Exception {
+    NeoResponse response = deleteWithFlushFailure(foreignKeyViolation());
+
+    assertEquals(409, response.getHttpStatus());
+    assertEquals("Cannot delete this account. Other records still reference it.",
+        errorMessage(response));
+    assertEquals("record_in_use",
+        response.getBody().getJSONObject("error").getString("code"));
+    verify(handler, times(1)).doRollbackAndClose();
+  }
+
+  /** ETP-6660: through handle(), the FK violation is a 409, not the generic hook-error 500. */
+  @Test
+  public void testHandleDeleteFkViolationReturns409NotHookError() {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    doReturn(account).when(handler).loadAccount(ACC_ID);
+    try (MockedStatic<OBDal> obDalMock = mockStatic(OBDal.class);
+        MockedStatic<FinancialAccountDeleteSupport> deleteSupport =
+            mockStatic(FinancialAccountDeleteSupport.class, Mockito.CALLS_REAL_METHODS)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      stubNoBlockers(deleteSupport, account);
+      deleteSupport.when(() -> FinancialAccountDeleteSupport.sweepOwnConfig(account))
+          .thenAnswer(invocation -> null);
+      doThrow(foreignKeyViolation()).when(dal).flush();
+
+      NeoResponse response = handler.handle(contextFor("DELETE", null, ACC_ID));
+
+      assertEquals(409, response.getHttpStatus());
+      verify(handler, times(1)).doRollbackAndClose();
+    }
+  }
+
+  /** ETP-6660 guard: only a FK violation is turned into a 409; any other failure stays a 500. */
+  @Test
+  public void testDeleteAccountNonFkFailureOnFlushIsRethrown() {
+    java.sql.SQLException unique = new java.sql.SQLException("duplicate key", "23505");
+    RuntimeException[] failures = {new RuntimeException("wrapped", unique),
+        new IllegalStateException("boom")};
+    for (RuntimeException failure : failures) {
+      try {
+        deleteWithFlushFailure(failure);
+        org.junit.Assert.fail("a non-FK failure must not be swallowed");
+      } catch (RuntimeException e) {
+        assertSame(failure, e);
+      }
+    }
+    verify(handler, never()).doRollbackAndClose();
+  }
+
+  /** {@code remittanceDocumentNos} real body: sees inactive rows and non-readable orgs too. */
+  @Test
+  public void testRemittanceDocumentNosIgnoresActiveAndReadableOrgFilters() {
+    FIN_FinancialAccount account = mock(FIN_FinancialAccount.class);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDal.when(OBDal::getInstance).thenReturn(dal);
+      @SuppressWarnings("unchecked")
+      OBCriteria<org.openbravo.module.remittance.Remittance> criteria = mock(OBCriteria.class);
+      when(dal.createCriteria(org.openbravo.module.remittance.Remittance.class)).thenReturn(criteria);
+      org.openbravo.module.remittance.Remittance r =
+          mock(org.openbravo.module.remittance.Remittance.class);
+      when(r.getDocumentNo()).thenReturn("R-1");
+      when(criteria.list()).thenReturn(Arrays.asList(r));
+
+      assertEquals(Arrays.asList("R-1"), FinancialAccountDeleteSupport.remittanceDocumentNos(account));
+      verify(criteria).setFilterOnActive(false);
+      verify(criteria).setFilterOnReadableOrganization(false);
+      verify(criteria).setFilterOnReadableClients(false);
+      verify(criteria, times(2)).add(any());
+    }
+  }
+
   /** Multiple simultaneous blockers are all named in the same 409 message. */
   @Test
   public void testDeleteAccountWithMultipleBlockersListsAllReasonsIn409() throws Exception {
@@ -1499,6 +1603,11 @@ public class FinancialAccountHandlerTest {
       verify(dal).remove(pmRow);
       verify(dal).remove(matchRuleRow);
       verify(dal).remove(logRow);
+      for (OBCriteria<?> c : Arrays.asList(acctCriteria, pmCriteria, matchRuleCriteria, logCriteria)) {
+        verify(c).setFilterOnActive(false);
+        verify(c).setFilterOnReadableOrganization(false);
+        verify(c).setFilterOnReadableClients(false);
+      }
     }
   }
 
@@ -1551,7 +1660,11 @@ public class FinancialAccountHandlerTest {
 
       assertTrue("an inactive/closed reconciliation still blocks the hard delete",
           FinancialAccountDeleteSupport.hasAnyReconciliation(account));
-      verify(criteria, times(1)).add(any());
+      // FK match plus the account's client; every default filter is switched off.
+      verify(criteria, times(2)).add(any());
+      verify(criteria).setFilterOnActive(false);
+      verify(criteria).setFilterOnReadableOrganization(false);
+      verify(criteria).setFilterOnReadableClients(false);
       verify(criteria).setMaxResults(1);
     }
   }
@@ -1576,7 +1689,11 @@ public class FinancialAccountHandlerTest {
 
       assertTrue("a soft-disconnected bank connection still blocks the hard delete",
           FinancialAccountDeleteSupport.hasBankConnection(account));
-      verify(criteria, times(1)).add(any());
+      // FK match plus the account's client; every default filter is switched off.
+      verify(criteria, times(2)).add(any());
+      verify(criteria).setFilterOnActive(false);
+      verify(criteria).setFilterOnReadableOrganization(false);
+      verify(criteria).setFilterOnReadableClients(false);
       verify(criteria).setMaxResults(1);
     }
   }

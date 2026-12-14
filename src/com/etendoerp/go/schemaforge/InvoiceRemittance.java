@@ -70,7 +70,9 @@ import com.etendoerp.go.common.NeoCurrencyFormatConfig;
  *       turning the excess into credit;</li>
  *   <li>{@link #paymentRefusal} refuses to reactivate or remove any payment a remittance line
  *       references, at any status ({@value #MSG_PAYMENT_IN_REMITTANCE}): the remittance owns its
- *       lifecycle.</li>
+ *       lifecycle;</li>
+ *   <li>{@link #paymentRemovalRefusal} is what Eliminar asks: that same refusal, plus any payment
+ *       a remittance line references through one of its schedule details.</li>
  * </ul>
  * The invoice-level total is also stored on {@code C_Invoice.EM_ETGO_Remitted_Amt} (stored computed
  * column, function {@code ETGO_GET_REMITTED_AMT}).
@@ -243,6 +245,36 @@ public final class InvoiceRemittance {
   }
 
   /**
+   * The remittance whose line points at one of the schedule details of this payment's payment
+   * details ({@code REM_RemittanceLine.FIN_Payment_ScheduleDetail_ID}), whatever the remittance
+   * status. Unlike {@link #remittanceOf}, the payment need not have come from the remittance: a
+   * draft remittance can hold an installment that a manual payment then links.
+   *
+   * @param payment the payment, may be {@code null}
+   * @return the remittance, or {@code null} when no line references the payment's details (also
+   *         when the line found has no remittance)
+   */
+  public static Remittance remittanceReferencingDetailsOf(FIN_Payment payment) {
+    if (payment == null || payment.getId() == null) {
+      return null;
+    }
+    OBContext.setAdminMode(true);
+    try {
+      OBCriteria<RemittanceLine> criteria =
+          OBDal.getInstance().createCriteria(RemittanceLine.class);
+      criteria.createAlias(RemittanceLine.PROPERTY_PAYMENTSCHEDULEDETAIL, "psd");
+      criteria.createAlias("psd." + FIN_PaymentScheduleDetail.PROPERTY_PAYMENTDETAILS, "pd");
+      criteria.add(Restrictions.eq("pd." + FIN_PaymentDetail.PROPERTY_FINPAYMENT + ".id",
+          payment.getId()));
+      criteria.setMaxResults(1);
+      RemittanceLine line = (RemittanceLine) criteria.uniqueResult();
+      return line == null ? null : line.getRemittance();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
    * The remittance's status code ({@code REM_REMITTANCE.REMITTANCE_STATUS}: {@code PE}, {@code PR},
    * {@code SB}, {@code CT}, {@code PT}, {@code CP}, {@code PP}, {@code AN}).
    *
@@ -381,21 +413,66 @@ public final class InvoiceRemittance {
       if (remittance == null && !isRemitted(payment)) {
         return null;
       }
-      String documentNo = remittanceDocumentNo(remittance, payment);
-      String status = remittanceStatus(remittance);
-      String statusLabel = StringUtils.defaultString(remittanceStatusLabel(status));
-      // Never empty brackets in the text: a REM_SENT payment with no line has no remittance status,
-      // so the text shows the payment's own status instead (the body keeps no label then).
-      String shown = StringUtils.defaultIfBlank(statusLabel,
-          StringUtils.defaultString(payment.getStatus()));
-      NeoResponse response = NeoMessageText.error(SC_UNPROCESSABLE, MSG_PAYMENT_IN_REMITTANCE,
-          documentNo, shown);
-      putDetails(response, remittance, documentNo, null, null);
-      putStatus(response, status, statusLabel);
-      return response;
+      return inRemittanceResponse(remittance, payment);
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * Refuses to remove (Eliminar) a payment that a remittance still references, before anything is
+   * touched. Removing deletes the payment's schedule details, and
+   * {@code REM_REMLINE_FINPAYSCHDET} (no {@code ON DELETE}) makes that fail when a remittance line
+   * points at one; {@code REM_FIN_PMT_ISINREMITTANCE_TRG} forbids deleting a payment a line
+   * references by {@code FIN_Payment_ID}. Both used to surface as a generic 500 with raw SQL. This
+   * covers a payment created by a remittance in any status (collected, returned), and a draft
+   * remittance that selected an installment before a manual payment linked it.
+   *
+   * <p>It is {@link #paymentRefusal} plus the schedule-detail reference, and answers the same body
+   * (two text arguments, remittance status fields). Reactivar does not delete schedule details and
+   * keeps using {@link #paymentRefusal}.
+   *
+   * <p>Never throws: a {@code null} payment or id, or a line without remittance, answers
+   * {@code null}.
+   *
+   * <p>follow-up: Decide whether Eliminar may unlink a draft remittance line
+   *
+   * <p>follow-up: Investigate how one installment ends up in a remittance and a manual payment
+   *
+   * @param payment the payment the action is posted to, may be {@code null}
+   * @return a 422 {@value #MSG_PAYMENT_IN_REMITTANCE} refusal, or {@code null} to proceed
+   */
+  public static NeoResponse paymentRemovalRefusal(FIN_Payment payment) {
+    OBContext.setAdminMode(true);
+    try {
+      NeoResponse remitted = paymentRefusal(payment);
+      if (remitted != null) {
+        return remitted;
+      }
+      Remittance remittance = remittanceReferencingDetailsOf(payment);
+      return remittance == null ? null : inRemittanceResponse(remittance, payment);
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * The one builder of the {@value #MSG_PAYMENT_IN_REMITTANCE} refusal. Text arguments: the
+   * remittance document number and its status name; a payment with no remittance status (a
+   * {@value #STATUS_REMITTED} payment with no line) shows its own status there, so the text never
+   * has empty brackets. Must run in admin mode (it reads {@code REM_*}).
+   */
+  private static NeoResponse inRemittanceResponse(Remittance remittance, FIN_Payment payment) {
+    String documentNo = remittanceDocumentNo(remittance, payment);
+    String status = remittanceStatus(remittance);
+    String statusLabel = StringUtils.defaultString(remittanceStatusLabel(status));
+    String shown = StringUtils.defaultIfBlank(statusLabel,
+        StringUtils.defaultString(payment.getStatus()));
+    NeoResponse response = NeoMessageText.error(SC_UNPROCESSABLE, MSG_PAYMENT_IN_REMITTANCE,
+        documentNo, shown);
+    putDetails(response, remittance, documentNo, null, null);
+    putStatus(response, status, statusLabel);
+    return response;
   }
 
   /**

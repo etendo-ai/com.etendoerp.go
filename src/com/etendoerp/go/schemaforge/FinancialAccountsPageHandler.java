@@ -222,6 +222,7 @@ public class FinancialAccountsPageHandler implements NeoHandler {
    * this account either as its regular or its PO financial account (two separate FK columns on the
    * same table). Bind order: (clientId, orgs) repeated once per branch, in source order.
    */
+  // follow-up: Align the financial account list delete flags with the DELETE checks
   private static final String DELETE_BLOCKERS_BY_ACCOUNT_SQL =
       "SELECT ft.fin_financial_account_id, 'TRANSACTIONS' AS reason "
           + "  FROM fin_finacc_transaction ft "
