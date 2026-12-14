@@ -2639,6 +2639,8 @@ public class EtendoGoJwtServletTest {
     CheckoutRequestStore purchases = mock(CheckoutRequestStore.class);
     when(purchases.findForAccount(any(), any())).thenReturn(List.of(mock(CheckoutRequest.class)));
     servlet.checkoutRequestStore = purchases;
+    // ETP-6515 — none of those purchases was made with an access pass.
+    servlet.accessPasses = mock(com.etendoerp.go.accounts.AccessPasses.class);
 
     Account account = mockAccount();
     try (MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);

@@ -354,34 +354,26 @@ if [ "$RUN_STEP2" = "1" ]; then
   fi
 fi
 
-# 0. Conventions (ETP-5695): what CI's Git Police, Test Hygiene and Unit Test Classification
+# 0. Conventions (ETP-5695): what CI's Git conventions, Test Hygiene and Unit Test Classification
 # would reject, checked before the slow steps. CI keeps all three: hooks can be skipped, and only
-# Git Police sees the PR title. The branch check (lib/git-conventions.sh) blocks only a target
-# branch-merge-policy.yml rejects; an unusual name only warns, since Git Police's own rules are
-# not in this repo. The two test checks run when the push touches tests, build.gradle or them.
+# CI sees the PR title. The branch check (lib/git-conventions.sh) blocks a target main does not
+# accept and a name outside the convention, as the Git conventions job of PR Guards does (ETP-6619). The two test checks run when the push touches tests, build.gradle or them.
 . "$SCRIPT_DIR/lib/git-conventions.sh"
 PUSH_BRANCH="$(pushed_branch "$PUSH_REFS")"
 BRANCH_PROBLEM="$(branch_problem "$PUSH_BRANCH" "$TARGET_BRANCH")"
 CONVENTION_STEP="Branch name and target"
-case "$BRANCH_PROBLEM" in
-  error:*)
-    echo "==> [0/4] $CONVENTION_STEP... FAILED ❌ (${BRANCH_PROBLEM#error: })"
-    record_summary_row "$CONVENTION_STEP" "-" "FAILED" "${BRANCH_PROBLEM#error: }"
-    record_failure "$CONVENTION_STEP"
-    ;;
-  warning:*)
-    echo "==> [0/4] $CONVENTION_STEP... WARNING ⚠️  (${BRANCH_PROBLEM#warning: })"
-    record_summary_row "$CONVENTION_STEP" "-" "OK" "warning: ${BRANCH_PROBLEM#warning: }"
-    ;;
-  *)
-    echo "==> [0/4] $CONVENTION_STEP... SUCCESS ✅ (${PUSH_BRANCH:-?} → ${TARGET_BRANCH})"
-    record_summary_row "$CONVENTION_STEP" "-" "OK" "${PUSH_BRANCH:-?} → ${TARGET_BRANCH}"
-    ;;
-esac
+if [ -n "$BRANCH_PROBLEM" ]; then
+  echo "==> [0/4] $CONVENTION_STEP... FAILED ❌ ($BRANCH_PROBLEM)"
+  record_summary_row "$CONVENTION_STEP" "-" "FAILED" "$BRANCH_PROBLEM"
+  record_failure "$CONVENTION_STEP"
+else
+  echo "==> [0/4] $CONVENTION_STEP... SUCCESS ✅ (${PUSH_BRANCH:-?} → ${TARGET_BRANCH})"
+  record_summary_row "$CONVENTION_STEP" "-" "OK" "${PUSH_BRANCH:-?} → ${TARGET_BRANCH}"
+fi
 
 RUN_TEST_RULES=1
 if [ -n "${CHANGED_FILES:-}" ] && ! printf '%s\n' "$CHANGED_FILES" \
-    | grep -qE '^src-test/.*\.java$|^build\.gradle$|^scripts/check-(test-hygiene\.py|unit-test-classification\.sh)$'; then
+    | grep -qE '^src-test/.*\.java$|^src-test/cells/|^build\.gradle$|^scripts/check-(test-hygiene\.py|unit-test-classification\.sh|test-cells\.py)$'; then
   RUN_TEST_RULES=0
 fi
 # $1 label, $2 command: output indented on the console (warnings included), one summary row.
@@ -403,9 +395,13 @@ if [ "$RUN_TEST_RULES" = "1" ]; then
   if [ -n "$BASE_REF" ]; then
     run_convention_check "Test hygiene (@covers, naming)" "python3 scripts/check-test-hygiene.py --base \"$BASE_REF\" --head HEAD"
   fi
+  # CI's "Every test class has a cell" (pr-guards.yml, test-cells): a new test class missing from
+  # src-test/cells/*.txt otherwise fails ~15 minutes after the push, in GitHub. Under 2 s, no Etendo.
+  run_convention_check "Test cells (src-test/cells)" "python3 scripts/check-test-cells.py"
 else
   skip_step "0" "Unit/integration test split"
   skip_step "0" "Test hygiene (@covers, naming)"
+  skip_step "0" "Test cells (src-test/cells)"
 fi
 # The scripts' and hook libraries' own unit tests, the ones CI's unit-test-classification.yml runs:
 # seconds, so a change to scripts/ or .github/ runs them instead of goTestUnit and Sonar.

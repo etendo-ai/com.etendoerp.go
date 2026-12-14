@@ -73,4 +73,12 @@ public class McpUsageLoggerInsertSqlTest {
 
     assertEquals(insertedColumns(sql).size(), insertedValues(sql).size());
   }
+
+  /** ETP-6557: the copilot conversation is persisted, bound last (after payload). */
+  @Test
+  public void insertWritesTheConversationKeyLast() throws Exception {
+    List<String> columns = insertedColumns(insertSql());
+
+    assertEquals("conversation_key", columns.get(columns.size() - 1));
+  }
 }

@@ -38,6 +38,7 @@ import org.openbravo.base.exception.OBException;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
@@ -51,6 +52,9 @@ import com.etendoerp.psd2.bank.integration.utils.SaltEdgeAccountLinkHelper;
 final class FinancialAccountBankConnectionSupport {
 
   private static final Logger log = LogManager.getLogger(FinancialAccountBankConnectionSupport.class);
+
+  /** Catalog key (neo_hints) of the refusal for a bank account that is already linked (ETP-6517). */
+  static final String MSG_ACCOUNT_ALREADY_LINKED = "psd2BankAccountAlreadyLinked";
 
   private static final String KEY_DATA = "data";
   private static final String KEY_LOGO_URL = "logo_url";
@@ -469,6 +473,41 @@ final class FinancialAccountBankConnectionSupport {
       }
     }
     return null;
+  }
+
+  /**
+   * The organization whose Financial Accounts a bank account may collide with: the organization of
+   * the account being linked, or — in the create flow, where no account exists yet — the current
+   * organization, which is the one {@code createAccount} will give the new account.
+   *
+   * @param finAcc the account being linked, or {@code null} when it is about to be created
+   * @return the organization scoping the IBAN match
+   */
+  static Organization linkOrganization(FIN_FinancialAccount finAcc) {
+    return finAcc != null ? finAcc.getOrganization()
+        : OBContext.getOBContext().getCurrentOrganization();
+  }
+
+  /**
+   * ETP-6517: refuses to link a Salt Edge account that is already linked — same Salt Edge account id,
+   * or same IBAN on another active, bank-linked Financial Account of the same organization. Runs BEFORE anything
+   * is created or written, so a refusal leaves no account behind. A lookup failure is not answered
+   * here: the {@link OBException} propagates (fail closed) and the handler rolls back.
+   *
+   * @param saltEdgeAccountId the chosen Salt Edge account id
+   * @param node              the chosen account as Salt Edge returned it (source of the IBAN)
+   * @param finAcc            the account being linked, or {@code null} in the create flow
+   * @return a 400 naming the conflicting Financial Account, or {@code null} when the account is free
+   */
+  static NeoResponse refusalIfAlreadyLinked(String saltEdgeAccountId, JSONObject node,
+      FIN_FinancialAccount finAcc) {
+    String linkedName = SaltEdgeAccountLinkHelper.findLinkedFinancialAccountName(saltEdgeAccountId,
+        node, finAcc != null ? finAcc.getId() : null, linkOrganization(finAcc));
+    if (linkedName == null) {
+      return null;
+    }
+    return NeoMessageText.error(400, MSG_ACCOUNT_ALREADY_LINKED,
+        StringUtils.defaultIfBlank(linkedName, saltEdgeAccountId));
   }
 
   static String ibanOf(JSONObject node) {

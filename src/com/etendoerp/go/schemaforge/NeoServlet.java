@@ -25,6 +25,7 @@ import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.ui.Tab;
 
 import com.etendoerp.go.common.MalformedJsonException;
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.email.DocumentDownloadTokenService;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -213,6 +214,16 @@ public class NeoServlet extends HttpBaseServlet {
       return;
     }
 
+    // ETP-6278: the route of this request (neo_spec / neo_entity) for every log line it
+    // produces, the catch-all below included; restored on close, also when the dispatch throws.
+    try (NeoRequestLogContext.Scope routeScope = NeoRequestLogContext.route(pathInfo.specName,
+        pathInfo.entityName)) {
+      dispatchWithinRoute(pathInfo, method, request, response);
+    }
+  }
+
+  private void dispatchWithinRoute(NeoPathInfo pathInfo, String method, HttpServletRequest request,
+      HttpServletResponse response) throws IOException {
     AccountingKpiTelemetry.beginRestRequest(pathInfo.specName, pathInfo.entityName, method,
         pathInfo.actionName);
     try {
@@ -223,8 +234,9 @@ public class NeoServlet extends HttpBaseServlet {
         return null;
       });
     } catch (MalformedJsonException e) {
-      // A body or JSON parameter the client sent could not be parsed: its error, not ours.
-      sendError(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid JSON body: " + e.getMessage());
+      // A body or JSON parameter the client sent could not be parsed, or was larger than the cap
+      // (ETP-4558, stable code REQUEST_TOO_LARGE): its error, not ours.
+      NeoRequestBodyParser.sendInvalidBody(this, response, e);
     } catch (Exception e) {
       // ETP-5782: classified by what the exception is (a refused access is a 403, a trigger
       // refusal a 422, a lost connection a 503…), logged once, rolled back; anything unrecognised

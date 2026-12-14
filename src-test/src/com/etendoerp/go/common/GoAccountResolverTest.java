@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -78,7 +79,10 @@ class GoAccountResolverTest {
             .thenReturn(registeredEmail.toLowerCase().equals(requested) ? account : null);
         return query;
       });
-      return GoAccountResolver.findAccountByUsername(username);
+      Optional<Account> resolved = GoAccountResolver.findAccountByUsername(username);
+      dalMock.verify(OBDal::getReadOnlyInstance, atLeastOnce());
+      dalMock.verify(OBDal::getInstance, never());
+      return resolved;
     }
   }
 
@@ -86,7 +90,10 @@ class GoAccountResolverTest {
   @NullAndEmptySource
   @ValueSource(strings = { "   ", "\t" })
   void aBlankUsernameResolvesToNothing(String username) {
-    assertFalse(GoAccountResolver.findAccountByUsername(username).isPresent());
+    try (var dalMock = mockStatic(OBDal.class)) {
+      assertFalse(GoAccountResolver.findAccountByUsername(username).isPresent());
+      dalMock.verifyNoInteractions();
+    }
   }
 
   @Test
@@ -260,10 +267,11 @@ class GoAccountResolverTest {
     try (MockedStatic<OBContext> obContextStatic = mockStatic(OBContext.class);
         MockedStatic<OBDal> dalStatic = mockStatic(OBDal.class)) {
       obContextStatic.when(OBContext::getOBContext).thenReturn(ctx);
-      dalStatic.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
 
       assertEquals(expectedEmail, GoAccountResolver.currentAccountEmail(), scenario);
 
+      dalStatic.verify(OBDal::getReadOnlyInstance, never());
       obContextStatic.verify(() -> OBContext.setAdminMode(true));
       obContextStatic.verify(OBContext::restorePreviousMode);
     }

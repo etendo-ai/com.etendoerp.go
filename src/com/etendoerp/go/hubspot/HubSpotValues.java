@@ -75,17 +75,29 @@ final class HubSpotValues {
     }
   }
 
+  /**
+   * The deal's {@code etendo_plan} for a catalog plan key. The catalog sells one row per price, so
+   * a plan's yearly row has its own key ({@code pro-annual}, {@code core_yearly}); the deal records
+   * the plan FAMILY and carries the interval apart ({@code etendo_periodicidad}). The family is the
+   * key itself when HubSpot knows it, otherwise its leading segment before a {@code -} or {@code _}
+   * (GT-69: a yearly purchase used to reach the deal with no plan at all). Anything else is dropped
+   * with a warning: HubSpot refuses a value outside its enumeration.
+   */
   static String hubSpotPlan(String planKey, String accountId) {
-    String plan = StringUtils.trimToNull(planKey);
+    String plan = StringUtils.lowerCase(StringUtils.trimToNull(planKey), Locale.ROOT);
     if (plan == null) {
       return null;
     }
-    if (!HUBSPOT_PLANS.contains(plan)) {
-      log.warn("Plan '{}' paid by account {} is not a HubSpot plan; the deal goes without it",
-          plan, accountId);
-      return null;
+    if (HUBSPOT_PLANS.contains(plan)) {
+      return plan;
     }
-    return plan;
+    String family = StringUtils.substringBefore(plan.replace('_', '-'), "-");
+    if (HUBSPOT_PLANS.contains(family)) {
+      return family;
+    }
+    log.warn("Plan '{}' paid by account {} is not a HubSpot plan; the deal goes without it",
+        planKey, accountId);
+    return null;
   }
 
   /**

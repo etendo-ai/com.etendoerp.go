@@ -19,6 +19,7 @@ package com.etendoerp.go.common;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.util.List;
 
 import javax.servlet.FilterChain;
 import javax.servlet.FilterConfig;
@@ -41,6 +43,7 @@ import javax.servlet.ServletResponse;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.ThreadContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -50,6 +53,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+
+import com.etendoerp.go.payment.TestLogCapture;
 
 /**
  * Unit tests for {@link RequestTimingFilter}.
@@ -92,6 +97,77 @@ class RequestTimingFilterTest {
     verify(httpRequest, never()).getRequestURI();
     verify(httpResponse).setHeader(eq("X-Request-Id"), anyString());
     verifyNoMoreInteractions(httpResponse);
+  }
+
+  @Test
+  @DisplayName("isLlmBackedRequest: only the support-chat POSTs and the Copilot tool call wait on an LLM turn")
+  void isLlmBackedRequestMatchesOnlyTheChatPosts() {
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/conversations"));
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/conversations/"));
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/messages"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("GET", "/etendo/sws/support/conversations"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("GET",
+        "/etendo/sws/support/conversations/abc/messages"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/rating"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/close"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST",
+        "/etendo/sws/support/conversations/abc/escalate"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/support/jira-webhook"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/go/onboarding"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest(null, null));
+    // ETP-6554: the invoice OCR's Copilot tool call takes up to its 55 s timeout.
+    assertTrue(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/copilot/executeTool"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("GET", "/etendo/sws/copilot/executeTool"));
+    assertFalse(RequestTimingFilter.isLlmBackedRequest("POST", "/etendo/sws/copilot/file"));
+  }
+
+  @Test
+  @DisplayName("A slow LLM-backed chat request under the LLM threshold is not reported")
+  void llmRequestUnderTheLlmThresholdIsNotReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations/abc/messages");
+
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+    // getQueryString() is read only when the log line is built, so it stands for "not logged".
+    verify(httpRequest, never()).getQueryString();
+  }
+
+  @Test
+  @DisplayName("Non-LLM routes keep the general threshold, even when the LLM one is far higher")
+  void otherRoutesKeepTheGeneralThreshold() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+    verify(httpRequest).getQueryString();
+  }
+
+  @Test
+  @DisplayName("Support-chat GET and rating POST keep the general threshold")
+  void chatReadsAndRatingKeepTheGeneralThreshold() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("GET");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations");
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+    verify(httpRequest, times(1)).getQueryString();
+
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations/abc/rating");
+    new RequestTimingFilter(ALWAYS_SLOW, NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+    verify(httpRequest, times(2)).getQueryString();
+  }
+
+  @Test
+  @DisplayName("An LLM-backed request over the LLM threshold is still reported")
+  void llmRequestOverTheLlmThresholdIsReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/support/conversations");
+
+    new RequestTimingFilter(ALWAYS_SLOW, ALWAYS_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+    verify(httpRequest).getQueryString();
   }
 
   @Test
@@ -178,6 +254,85 @@ class RequestTimingFilterTest {
     verify(httpRequest, never()).getMethod();
   }
 
+  // --- onboarding has its own threshold ---------------------------------------------------------
+
+  private static final long DEFAULT_MS = 10_000L;
+  private static final long ONBOARDING_MS = 120_000L;
+  private static final long LLM_MS = 60_000L;
+
+  @Test
+  @DisplayName("POST /sws/go/onboarding is compared against the onboarding threshold")
+  void onboardingStreamUsesItsOwnThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(ONBOARDING_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding", "/etendo"));
+  }
+
+  @Test
+  @DisplayName("The onboarding route matches with a trailing slash and without a context path")
+  void onboardingStreamTrailingSlashMatches() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(ONBOARDING_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding/", "/etendo"));
+    assertEquals(ONBOARDING_MS, filter.thresholdMillisFor("post", "/sws/go/onboarding", null));
+  }
+
+  @Test
+  @DisplayName("Onboarding sub-paths, other methods and other endpoints keep the default threshold")
+  void everythingElseKeepsDefaultThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding/draft", "/etendo"));
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/go/onboarding/first-steps", "/etendo"));
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("GET", "/etendo/sws/go/onboarding", "/etendo"));
+    assertEquals(DEFAULT_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/neo/sales-order", "/etendo"));
+    assertEquals(DEFAULT_MS, filter.thresholdMillisFor(null, null, null));
+  }
+
+  @Test
+  @DisplayName("The support-chat turns keep the LLM threshold next to the onboarding one")
+  void supportChatKeepsLlmThreshold() {
+    RequestTimingFilter filter = new RequestTimingFilter();
+
+    assertEquals(LLM_MS,
+        filter.thresholdMillisFor("POST", "/etendo/sws/support/conversations", "/etendo"));
+    assertEquals(LLM_MS, filter.thresholdMillisFor("POST",
+        "/etendo/sws/support/conversations/abc/messages", "/etendo"));
+  }
+
+  @Test
+  @DisplayName("An onboarding run under its own threshold is not reported even if the default is exceeded")
+  void onboardingBelowOwnThresholdIsNotReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
+    when(httpRequest.getContextPath()).thenReturn("/etendo");
+    RequestTimingFilter filter = new RequestTimingFilter(ALWAYS_SLOW, ALWAYS_SLOW, NEVER_SLOW);
+
+    filter.doFilter(httpRequest, httpResponse, chain);
+
+    verify(chain, times(1)).doFilter(httpRequest, httpResponse);
+    verify(httpRequest, never()).getQueryString();
+  }
+
+  @Test
+  @DisplayName("An onboarding run over its own threshold is still reported")
+  void onboardingAboveOwnThresholdIsReported() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("POST");
+    when(httpRequest.getRequestURI()).thenReturn("/etendo/sws/go/onboarding");
+    when(httpRequest.getContextPath()).thenReturn("/etendo");
+    RequestTimingFilter filter = new RequestTimingFilter(NEVER_SLOW, NEVER_SLOW, ALWAYS_SLOW);
+
+    filter.doFilter(httpRequest, httpResponse, chain);
+
+    verify(httpRequest).getQueryString();
+  }
+
   // --- request id (ValerIA capa 2) ------------------------------------------------------------
 
   @AfterEach
@@ -231,5 +386,87 @@ class RequestTimingFilterTest {
     new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
 
     assertEquals("outer-request-id", ThreadContext.get("rid"));
+  }
+
+  // --- slow-request detail (ETP-6560) ---------------------------------------------------------
+
+  private static final String DETAIL_KEY = RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE;
+
+  /** Runs one slow request through the filter and returns the ERROR lines it logged. */
+  private List<String> slowLines(Object detail, String method, String uri)
+      throws Exception {
+    when(httpRequest.getMethod()).thenReturn(method);
+    when(httpRequest.getRequestURI()).thenReturn(uri);
+    when(httpRequest.getAttribute(DETAIL_KEY)).thenReturn(detail);
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.ERROR);
+    try {
+      new RequestTimingFilter(ALWAYS_SLOW).doFilter(httpRequest, httpResponse, chain);
+      return capture.messagesAt(Level.ERROR);
+    } finally {
+      capture.detach();
+    }
+  }
+
+  @Test
+  @DisplayName("A servlet detail is appended in brackets to the one slow line")
+  void slowRequestWithDetailAppendsItToTheLine() throws Exception {
+    List<String> lines = slowLines(
+        "mcp method=tools/call tool=etendo_list spec=sales-order", "POST", "/sws/mcp");
+
+    assertEquals(1, lines.size());
+    assertTrue(lines.get(0).contains(
+        "POST /sws/mcp [mcp method=tools/call tool=etendo_list spec=sales-order] took"),
+        lines.get(0));
+  }
+
+  @Test
+  @DisplayName("Without a detail the slow line is exactly the historical message")
+  void slowRequestWithoutDetailKeepsTheExactMessage() throws Exception {
+    List<String> lines = slowLines(null, "POST", "/sws/go/onboarding");
+
+    assertEquals(1, lines.size());
+    assertTrue(lines.get(0).matches(
+        "^Slow Etendo GO request: POST /sws/go/onboarding took \\d+ ms \\(threshold -1 ms\\)$"),
+        lines.get(0));
+  }
+
+  @Test
+  @DisplayName("A blank or non-String detail is ignored")
+  void blankOrNonStringDetailIsIgnored() throws Exception {
+    for (Object ignored : new Object[] {"   ", "", 42}) {
+      List<String> lines = slowLines(ignored, "POST", "/sws/mcp");
+      assertEquals(1, lines.size());
+      assertTrue(!lines.get(0).contains("["), lines.get(0));
+    }
+  }
+
+  @Test
+  @DisplayName("An overlong detail is cut at 200 chars with a visible marker, no line breaks")
+  void overlongDetailIsTruncatedAndControlCharsRemoved() throws Exception {
+    StringBuilder big = new StringBuilder("mcp method=x\nforged");
+    while (big.length() < 500) {
+      big.append('a');
+    }
+
+    List<String> lines = slowLines(big.toString(), "POST", "/sws/mcp");
+
+    String line = lines.get(0);
+    String bracket = line.substring(line.indexOf('[') + 1, line.indexOf(']'));
+    assertEquals(RequestTimingFilter.MAX_DETAIL_LENGTH, bracket.length());
+    assertTrue(bracket.endsWith("..."), bracket);
+    assertTrue(!line.contains("\n"), line);
+  }
+
+  @Test
+  @DisplayName("A fast request logs nothing and never reads the detail")
+  void fastRequestNeverReadsTheDetail() throws Exception {
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.ERROR);
+    try {
+      new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+      assertTrue(capture.messagesAt(Level.ERROR).isEmpty());
+    } finally {
+      capture.detach();
+    }
+    verify(httpRequest, never()).getAttribute(DETAIL_KEY);
   }
 }

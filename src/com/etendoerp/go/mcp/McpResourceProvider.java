@@ -240,13 +240,14 @@ public class McpResourceProvider {
   }
 
   /**
-   * The {@code windowName} of a window spec resource: the AD window name, unless the customization
-   * of the spec's header entity names the window otherwise (ETP-6365, as {@code etendo_discover}).
+   * The {@code windowName} of a window spec resource: the AD window name, unless the spec names its
+   * window otherwise (ETP-6365 customization, ETP-6609 {@code window} section; as
+   * {@code etendo_discover}).
    */
   private static String resourceWindowName(SFSpec spec, Window window) {
-    String customized = McpToolTitles.customizedWindowName(McpDiscoverTool.primaryEntity(
+    String declared = McpToolTitles.declaredWindowName(spec, McpDiscoverTool.primaryEntity(
         McpToolRouterSupport.listVisibleEntities(spec.getId())));
-    return customized != null ? customized : window.getName();
+    return declared != null ? declared : window.getName();
   }
 
   /**

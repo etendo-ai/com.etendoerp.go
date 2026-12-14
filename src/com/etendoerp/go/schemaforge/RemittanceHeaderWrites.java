@@ -59,9 +59,16 @@ final class RemittanceHeaderWrites {
     if (!create && !update && !delete) {
       return null;
     }
+    // ETP-6516: the account and the type are chosen by the caller, never defaulted. First on a
+    // create, before anything is provisioned and before the generic mandatory-defaults pass
+    // (REST) can pick the first combo option.
+    NeoResponse refusal = create ? requireChosenAccountAndType(context) : null;
+    if (refusal != null) {
+      return refusal;
+    }
     // On a create there is no stored record to check: the account is set up first, before
     // anything is loaded.
-    NeoResponse refusal = create ? provisionNamedAccount(handler, context.getRequestBody()) : null;
+    refusal = create ? provisionNamedAccount(handler, context.getRequestBody()) : null;
     if (refusal != null) {
       return refusal;
     }
@@ -78,6 +85,36 @@ final class RemittanceHeaderWrites {
       return null;
     }
     return validateBody(handler, body, stored, create, update);
+  }
+
+  /**
+   * ETP-6516 — a CREATE must name its account and its type: 422
+   * {@code ETGO_RemittanceAccountRequired} / {@code ETGO_RemittanceTypeRequired} when one is
+   * missing (account first). Without this the generic mandatory-defaults pass would silently pick
+   * the first combo option, an account this window never validated. "Missing" is judged on what
+   * the CALLER sent: on the channels that fill defaults before the pre-hook (MCP create, batch)
+   * the hook context carries the caller's own key set
+   * ({@link NeoContext#ATTR_CLIENT_PROVIDED_FIELDS}); on REST the body is the request itself. A
+   * blank or JSON null value counts as missing. Updates are never refused here.
+   */
+  private static NeoResponse requireChosenAccountAndType(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (!chosen(context, body, RemittanceHeaderHandler.FIELD_ACCOUNT)) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_ACCOUNT_REQUIRED);
+    }
+    if (!chosen(context, body, RemittanceHeaderHandler.FIELD_TYPE)) {
+      return NeoMessageText.error(SC_UNPROCESSABLE, RemittanceHeaderHandler.MSG_TYPE_REQUIRED);
+    }
+    return null;
+  }
+
+  private static boolean chosen(NeoContext context, JSONObject body, String field) {
+    Object provided = context.getAttribute(NeoContext.ATTR_CLIENT_PROVIDED_FIELDS);
+    if (provided instanceof java.util.Collection
+        && !((java.util.Collection<?>) provided).contains(field)) {
+      return false;
+    }
+    return body != null && RemittanceHeaderHandler.idOf(body.opt(field)) != null;
   }
 
   /** The processed-remittance 422 when {@code stored} is processed, else {@code null}. */

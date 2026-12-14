@@ -337,6 +337,27 @@ public class Fiscal390FileValidationSupportTest {
     verify(service).withDefaultTimeouts();
   }
 
+  /**
+   * ETP-5716 live QA: the validator answers with its own outage (EV0, its database connection
+   * unavailable, no PDF). The file is downloaded as "not validated", no AEAT incident is stored
+   * (the previous ones stay) and the attempt row says not_validated — never "rejected".
+   */
+  @Test
+  public void theValidatorOutageIsNotValidatedAndStoresNoIncident() throws Exception {
+    AEAT303SubmissionResult down = answer(false);
+    down.addError("EV0 - Error al obtener la respuesta de la impresión OSGI.Mensaje del error:"
+        + " Conexión a jdbc/Conexion_Oracle no disponible.Error al generar el PDF");
+    validatorAnswers(down);
+
+    JSONObject json = generateValidated();
+
+    assertFileIsInTheAnswer(json);
+    assertEquals("not_validated", json.getJSONObject("validation").getString("outcome"));
+    verify(declHandler, never()).replaceAeatIncidentsNoCommit(any(), any(), any());
+    verify(attachManager, never()).upload(any(), anyString(), anyString(), anyString(), any());
+    assertEquals(Outcome.NOT_VALIDATED, recordedAttempt().outcome());
+  }
+
   @Test
   public void anyOtherFailureIsNotValidatedAndLeavesTheIncidentsUntouched() throws Exception {
     validatorFails(new OBException("Unexpected AEAT answer"));

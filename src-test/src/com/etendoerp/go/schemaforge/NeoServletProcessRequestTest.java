@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -37,10 +38,12 @@ import java.io.StringWriter;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.ThreadContext;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +55,7 @@ import org.openbravo.model.ad.system.Language;
 
 import com.etendoerp.go.common.BoundedJsonParser;
 import com.etendoerp.go.common.MalformedJsonException;
+import com.etendoerp.go.common.NeoRequestLogContext;
 import com.etendoerp.go.oauth2.PublicApiKeyAttribution;
 import com.etendoerp.go.schemaforge.telemetry.AccountingKpiTelemetry;
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
@@ -104,7 +108,7 @@ class NeoServletProcessRequestTest {
   void tearDown() {
     ClassicMessageRemap.setTextsForTest(null);
     NeoLanguage.restoreRequestCode(null);
-    pseudoSpecs.close();
+    pseudoSpecs.closeOnDemand();
     builtIns.close();
     routers.close();
     authenticators.close();
@@ -293,6 +297,34 @@ class NeoServletProcessRequestTest {
     verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     assertTrue(body.toString().contains("Invalid JSON body"), body.toString());
     assertFalse(body.toString().contains(SECRET), body.toString());
+  }
+
+  /**
+   * ETP-4558, at the servlet boundary: an oversized {@code POST /sws/neo/batch} goes through the real
+   * servlet, the real pseudo-spec dispatch, {@link BatchService} and the capped body reader — only
+   * authentication and path parsing are stubbed — and is answered with a structured 400 that names
+   * the limit, echoes nothing and names no class. No operation runs, so nothing is persisted.
+   */
+  @Test
+  void anOversizedPostIsAStructured400ThatLeaksNothing() throws Exception {
+    pseudoSpecs.close();
+    NeoServlet realDispatch = new NeoServlet();
+    when(routers.constructed().get(1).parseRequestPath(any(), any()))
+        .thenReturn(new NeoServlet.NeoPathInfo("batch", null, null));
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getContentLengthLong())
+        .thenReturn(NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L);
+
+    realDispatch.doPost(request, response);
+
+    verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
+    verify(request, never()).getInputStream();
+    JSONObject error = new JSONObject(body.toString()).getJSONObject("error");
+    assertEquals(NeoRequestBodyParser.CODE_REQUEST_TOO_LARGE, error.getString("code"));
+    assertEquals("Request body too large (limit 16 MB)", error.getString("message"));
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, error.getInt("status"));
+    assertFalse(body.toString().contains("Exception"), body.toString());
+    assertFalse(body.toString().contains("com.etendoerp"), body.toString());
   }
 
   @Test
@@ -625,5 +657,66 @@ class NeoServletProcessRequestTest {
 
     verify(second, never()).setHeader(eq("Content-Language"), any());
     assertEquals(null, NeoLanguage.requestCode());
+  }
+
+  private static String routeSpec() {
+    return ThreadContext.get(NeoRequestLogContext.NEO_SPEC);
+  }
+
+  private static String routeEntity() {
+    return ThreadContext.get(NeoRequestLogContext.NEO_ENTITY);
+  }
+
+  @Test
+  void theRouteIsInTheLogContextWhileDispatchingAndGoneAfterwards() throws Exception {
+    AtomicReference<String> spec = new AtomicReference<>();
+    AtomicReference<String> entity = new AtomicReference<>();
+    doAnswer(inv -> {
+      spec.set(routeSpec());
+      entity.set(routeEntity());
+      return null;
+    }).when(routers.constructed().get(0)).handleSpecRequest(any(), anyString(), any(), any());
+
+    servlet.doPost(mock(HttpServletRequest.class), response);
+
+    assertEquals("spec", spec.get());
+    assertEquals("entity", entity.get());
+    assertNull(routeSpec());
+    assertNull(routeEntity());
+  }
+
+  @Test
+  void aBatchRouteHasTheSpecAndNoEntity() throws Exception {
+    when(routers.constructed().get(0).parseRequestPath(any(), any()))
+        .thenReturn(new NeoServlet.NeoPathInfo("batch", null, null));
+    AtomicReference<String> spec = new AtomicReference<>();
+    AtomicReference<String> entity = new AtomicReference<>("unset");
+    doAnswer(inv -> {
+      spec.set(routeSpec());
+      entity.set(routeEntity());
+      return null;
+    }).when(routers.constructed().get(0)).handleSpecRequest(any(), anyString(), any(), any());
+
+    servlet.doPost(mock(HttpServletRequest.class), response);
+
+    assertEquals("batch", spec.get());
+    assertNull(entity.get());
+  }
+
+  @Test
+  void theRouteThatWasOnTheThreadIsRestoredAfterADispatchThatThrows() throws Exception {
+    routedCallThrows(new IllegalStateException("boom"));
+    ThreadContext.put(
+        NeoRequestLogContext.NEO_SPEC, "outer");
+
+    try {
+      servlet.doPost(mock(HttpServletRequest.class), response);
+      // the route that was on the thread before the call is restored, not wiped
+      assertEquals("outer", routeSpec());
+      assertNull(routeEntity());
+    } finally {
+      ThreadContext.remove(
+          NeoRequestLogContext.NEO_SPEC);
+    }
   }
 }

@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+  <database name="MODIFIED TABLE FACT_ACCT">
+    <table name="FACT_ACCT" primaryKey="FACT_ACCT_KEY">
+      <index name="EM_ETGO_FACT_ACCOUNT_DATE_IDX" unique="false">
+        <index-column name="ACCOUNT_ID"/>
+        <index-column name="DATEACCT"/>
+      </index>
+      <index name="EM_ETGO_FACT_SCHEMA_DATE_IDX" unique="false">
+        <index-column name="C_ACCTSCHEMA_ID"/>
+        <index-column name="DATEACCT"/>
+      </index>
+    </table>
+  </database>

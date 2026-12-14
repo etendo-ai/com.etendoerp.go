@@ -21,6 +21,10 @@
         <default><![CDATA[0]]></default>
         <onCreateDefault/>
       </column>
+      <column name="EM_ETGO_SII_PENDING_RECORDS" primaryKey="false" required="false" type="CHAR" size="1" autoIncrement="false">
+        <default/>
+        <onCreateDefault/>
+      </column>
       <index name="EM_ETGO_INVOICE_SOTRX_TOTAL" unique="false">
         <index-column name="ISSOTRX"/>
         <index-column name="GRANDTOTAL"/>

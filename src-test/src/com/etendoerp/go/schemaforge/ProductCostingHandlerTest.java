@@ -78,6 +78,8 @@ import org.openbravo.model.materialmgmt.cost.Costing;
  * </ul>
  *
  * <p>Pure Mockito — no DAL, no database.
+ *
+ * @covers com.etendoerp.go.schemaforge.ProductCostingHandler
  */
 public class ProductCostingHandlerTest {
 
@@ -119,11 +121,12 @@ public class ProductCostingHandlerTest {
     return obContext;
   }
 
-  /** The minimal acceptable create body: a product and a cost. */
+  /** The minimal acceptable create body: a product, a cost and a start date. */
   private static JSONObject validBody() throws Exception {
     JSONObject body = new JSONObject();
     body.put("product", PRODUCT_ID);
     body.put("cost", "12.50");
+    body.put("startingDate", "2026-01-01");
     return body;
   }
 
@@ -186,6 +189,7 @@ public class ProductCostingHandlerTest {
     assertEquals("A cost line must belong to a product.", ProductCostingHandler.ERR_NO_PRODUCT);
     assertEquals("The cost is required.", ProductCostingHandler.ERR_COST_REQUIRED);
     assertEquals("The cost cannot be negative.", ProductCostingHandler.ERR_COST_NEGATIVE);
+    assertEquals("The start date is required.", ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
     assertEquals("The expiry date must be later than the start date.",
         ProductCostingHandler.ERR_INVALID_RANGE);
     assertEquals("This cost was calculated by the system and cannot be modified or deleted.",
@@ -210,6 +214,7 @@ public class ProductCostingHandlerTest {
     JSONObject body = new JSONObject();
     body.put("parentId", PRODUCT_ID);
     body.put("cost", "1");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body)));
   }
@@ -218,6 +223,7 @@ public class ProductCostingHandlerTest {
   public void testCreateResolvesTheProductFromParentIdInTheQueryString() throws Exception {
     JSONObject body = new JSONObject();
     body.put("cost", "1");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body, params("parentId", PRODUCT_ID))));
   }
@@ -228,6 +234,7 @@ public class ProductCostingHandlerTest {
     body.put("product", "   ");
     body.put("parentId", PRODUCT_ID);
     body.put("cost", "1");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body)));
   }
@@ -503,6 +510,7 @@ public class ProductCostingHandlerTest {
     JSONObject body = new JSONObject();
     body.put("product", PRODUCT_ID);
     body.put("cost", "0");
+    body.put("startingDate", "2026-01-01");
 
     assertNull(handler.handle(postCtx(body)));
   }
@@ -534,9 +542,41 @@ public class ProductCostingHandlerTest {
     assertNull(handler.handle(postCtx(body)));
   }
 
-  /** An omitted start date leaves the range half-open; the defaulted 31-12-9999 expiry is fine. */
+  /**
+   * A cost line with no start date would be stored but never applied: the engine resolves a cost
+   * with {@code startingDate <= date}, which a NULL never satisfies. Create refuses it, as the
+   * public API documents ({@code cost} and {@code starting_date} are required on create).
+   */
   @Test
-  public void testCreateAcceptsALineWithNoStartDate() throws Exception {
+  public void testCreateRefusesALineWithNoStartDate() throws Exception {
+    JSONObject body = validBody();
+    body.remove("startingDate");
+
+    assertRefusal(handler.handle(postCtx(body)), 400,
+        ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
+  }
+
+  @Test
+  public void testCreateRefusesANullStartDate() throws Exception {
+    JSONObject body = validBody();
+    body.put("startingDate", JSONObject.NULL);
+
+    assertRefusal(handler.handle(postCtx(body)), 400,
+        ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
+  }
+
+  @Test
+  public void testCreateRefusesABlankStartDate() throws Exception {
+    JSONObject body = validBody();
+    body.put("startingDate", "   ");
+
+    assertRefusal(handler.handle(postCtx(body)), 400,
+        ProductCostingHandler.ERR_STARTING_DATE_REQUIRED);
+  }
+
+  /** With a start date, the defaulted 31-12-9999 expiry leaves the range valid. */
+  @Test
+  public void testCreateAcceptsALineWithAStartDateAndNoExpiry() throws Exception {
     JSONObject body = validBody();
 
     assertNull(handler.handle(postCtx(body)));
@@ -1333,5 +1373,204 @@ public class ProductCostingHandlerTest {
     assertNull(handler.handle(ctx));
 
     assertFalse(queryParams.containsKey("_sortBy"));
+  }
+
+  // ── updating a manual row (re-validation) ──────────────────────────────────
+
+  private static Costing manualRow(Date startingDate, Date endingDate) {
+    Costing costing = costingRow(Boolean.TRUE);
+    when(costing.getStartingDate()).thenReturn(startingDate);
+    when(costing.getEndingDate()).thenReturn(endingDate);
+    return costing;
+  }
+
+  private NeoResponse patchManual(JSONObject body, Costing stored) {
+    return guard("PATCH", COSTING_ID, body, stored);
+  }
+
+  @Test
+  public void testUpdateRefusesAnEmptyCost() throws Exception {
+    JSONObject body = new JSONObject().put("cost", "");
+
+    assertRefusal(patchManual(body, manualRow(null, null)), 400,
+        ProductCostingHandler.ERR_COST_REQUIRED);
+  }
+
+  @Test
+  public void testUpdateRefusesANullCost() throws Exception {
+    JSONObject body = new JSONObject().put("cost", JSONObject.NULL);
+
+    assertRefusal(patchManual(body, manualRow(null, null)), 400,
+        ProductCostingHandler.ERR_COST_REQUIRED);
+  }
+
+  @Test
+  public void testUpdateRefusesANegativeCost() throws Exception {
+    JSONObject body = new JSONObject().put("cost", "-1");
+
+    assertRefusal(patchManual(body, manualRow(null, null)), 400,
+        ProductCostingHandler.ERR_COST_NEGATIVE);
+  }
+
+  /** A PATCH without a cost is not a cost edit: the cost is not checked. */
+  @Test
+  public void testUpdateWithoutCostIsNotCostChecked() throws Exception {
+    JSONObject body = new JSONObject().put("endingDate", "2027-01-01");
+
+    assertNull(patchManual(body, manualRow(dateOf(2026, 1, 1), dateOf(2026, 12, 31))));
+  }
+
+  @Test
+  public void testPutAlsoRevalidatesTheCost() throws Exception {
+    JSONObject body = new JSONObject().put("cost", "-5");
+
+    assertRefusal(guard("PUT", COSTING_ID, body, manualRow(null, null)), 400,
+        ProductCostingHandler.ERR_COST_NEGATIVE);
+  }
+
+  /** The body names only the expiry: the start comes from the stored row. */
+  @Test
+  public void testUpdateRefusesAnExpiryBeforeTheStoredStartDate() throws Exception {
+    JSONObject body = new JSONObject().put("endingDate", "2026-02-01");
+
+    assertRefusal(patchManual(body, manualRow(dateOf(2026, 3, 1), dateOf(2026, 12, 31))), 400,
+        ProductCostingHandler.ERR_INVALID_RANGE);
+  }
+
+  /** The body names only the start: the expiry comes from the stored row. */
+  @Test
+  public void testUpdateRefusesAStartAfterTheStoredExpiryDate() throws Exception {
+    JSONObject body = new JSONObject().put("startingDate", "2027-01-01");
+
+    assertRefusal(patchManual(body, manualRow(dateOf(2026, 3, 1), dateOf(2026, 12, 31))), 400,
+        ProductCostingHandler.ERR_INVALID_RANGE);
+  }
+
+  @Test
+  public void testUpdateAcceptsAValidRangeChange() throws Exception {
+    JSONObject body = new JSONObject().put("endingDate", "2026-06-01");
+
+    assertNull(patchManual(body, manualRow(dateOf(2026, 3, 1), dateOf(2026, 12, 31))));
+    assertEquals("2026-06-01", body.getString("endingDate"));
+  }
+
+  @Test
+  public void testUpdateReplacesAnEmptyExpiryWithTheOpenEndedDate() throws Exception {
+    JSONObject body = new JSONObject().put("endingDate", "");
+
+    assertNull(patchManual(body, manualRow(dateOf(2026, 3, 1), dateOf(2026, 12, 31))));
+    assertEquals("9999-12-31", body.getString("endingDate"));
+  }
+
+  @Test
+  public void testUpdateReplacesANullExpiryWithTheOpenEndedDate() throws Exception {
+    JSONObject body = new JSONObject().put("endingDate", JSONObject.NULL);
+
+    assertNull(patchManual(body, manualRow(dateOf(2026, 3, 1), dateOf(2026, 12, 31))));
+    assertEquals("9999-12-31", body.getString("endingDate"));
+  }
+
+  // ── closing the ranges after an update ─────────────────────────────────────
+
+  private static NeoContext updateCtx(String method) {
+    return crudCtx(method, new JSONObject(), COSTING_ID, null, null);
+  }
+
+  @Test
+  public void testAfterPatchClosesThePreviousRangeAroundTheUpdatedRow() {
+    Date newStart = dateOf(2026, 6, 1);
+    Costing updated = createdRow(newStart, dateOf(9999, 12, 31));
+    Costing previous = neighbourRow(dateOf(2026, 1, 1), dateOf(9999, 12, 31));
+
+    try (NeighbourMocks mocks = new NeighbourMocks(updated, previous, null)) {
+      assertNull(handler.afterHandle(updateCtx("PATCH")));
+
+      verify(previous).setEndingDate(newStart);
+      verify(mocks.dal).save(previous);
+      verify(mocks.dal).flush();
+    }
+  }
+
+  @Test
+  public void testAfterPutClosesThePreviousRangeAroundTheUpdatedRow() {
+    Date newStart = dateOf(2026, 6, 1);
+    Costing updated = createdRow(newStart, dateOf(9999, 12, 31));
+    Costing previous = neighbourRow(dateOf(2026, 1, 1), dateOf(9999, 12, 31));
+
+    try (NeighbourMocks mocks = new NeighbourMocks(updated, previous, null)) {
+      assertNull(handler.afterHandle(updateCtx("PUT")));
+
+      verify(previous).setEndingDate(newStart);
+      verify(mocks.dal).save(previous);
+    }
+  }
+
+  @Test
+  public void testAfterPatchWithoutARecordIdDoesNothing() {
+    try (NeighbourMocks mocks = new NeighbourMocks(null, null, null)) {
+      assertNull(handler.afterHandle(crudCtx("PATCH", new JSONObject(), null, null, null)));
+
+      verify(mocks.dal, never()).get(any(Class.class), any());
+    }
+  }
+
+  @Test
+  public void testAfterDeleteDoesNotTidyRanges() {
+    try (NeighbourMocks mocks = new NeighbourMocks(null, null, null)) {
+      assertNull(handler.afterHandle(updateCtx("DELETE")));
+
+      verify(mocks.dal, never()).get(any(Class.class), any());
+      verify(mocks.dal, never()).save(any());
+    }
+  }
+
+  // ── binding ────────────────────────────────────────────────────────────────
+
+  @Test
+  public void testIsBoundByNeoExtensionAndNotByNamed() {
+    NeoExtension binding = ProductCostingHandler.class.getAnnotation(NeoExtension.class);
+
+    assertNotNull(binding);
+    assertEquals("product", binding.spec());
+    assertEquals("costing", binding.entity());
+    assertNull(ProductCostingHandler.class.getAnnotation(javax.inject.Named.class));
+  }
+
+  // ── fail closed on the update, fail open on the lookup ─────────────────────
+
+  /** A validation step that blows up must refuse the update, not let it through unchecked. */
+  @Test
+  public void testUpdateFailsClosedWhenItsPreparationThrows() throws Exception {
+    JSONObject body = new JSONObject().put("endingDate", "");
+
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class);
+        MockedStatic<com.etendoerp.go.schemaforge.util.NeoDateFormat> dateMock =
+            Mockito.mockStatic(com.etendoerp.go.schemaforge.util.NeoDateFormat.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      // Built first: manualRow stubs its own mock, which must not happen inside another when().
+      Costing manual = manualRow(null, null);
+      when(dal.get(Costing.class, COSTING_ID)).thenReturn(manual);
+      dateMock.when(() -> com.etendoerp.go.schemaforge.util.NeoDateFormat.toWireDate(any()))
+          .thenThrow(new IllegalStateException("boom"));
+
+      assertRefusal(handler.handle(crudCtx("PATCH", body, COSTING_ID, null, null)), 500,
+          ProductCostingHandler.ERR_PREPARE_FAILED);
+    }
+  }
+
+  /** The read-only manual/engine lookup still fails open when the DAL throws. */
+  @Test
+  public void testUpdateLookupStillFailsOpenWhenTheDalThrows() throws Exception {
+    try (MockedStatic<OBContext> obContextMock = Mockito.mockStatic(OBContext.class);
+        MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      OBDal dal = mock(OBDal.class);
+      obDalMock.when(OBDal::getInstance).thenReturn(dal);
+      when(dal.get(Costing.class, COSTING_ID)).thenThrow(new RuntimeException("boom"));
+
+      assertNull(handler.handle(crudCtx("PATCH", new JSONObject().put("cost", "5"), COSTING_ID,
+          null, null)));
+    }
   }
 }

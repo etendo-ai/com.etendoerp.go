@@ -67,8 +67,7 @@ class NeoProcessReportEndpoint {
       NeoResponse result = NeoProcessService.executeProcess(adProcess, requestBody);
       servlet.writeResponse(response, result);
     } catch (MalformedJsonException e) {
-      servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST,
-          "Invalid JSON body: " + e.getMessage());
+      NeoRequestBodyParser.sendInvalidBody(servlet, response, e);
     } catch (Exception e) {
       log.error("Error executing process spec '{}': {}", spec.getName(), e.getMessage(), e);
       servlet.sendError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,

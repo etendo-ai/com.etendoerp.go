@@ -98,6 +98,11 @@ public class TenantEnvironmentLifecycleServiceSubscriptionRowTest {
   private final TenantPlanService tenantPlanService = mock(TenantPlanService.class);
   private final TenantEnvironmentLifecycleService service =
       new TenantEnvironmentLifecycleService(tenantPlanService, new SubscriptionService());
+  private final EnvironmentAccessGrants accessGrants = mock(EnvironmentAccessGrants.class);
+
+  {
+    service.accessGrants = accessGrants;
+  }
 
   /**
    * The production path of an outcome resolved through the tenant rather than a row match (the
@@ -611,6 +616,36 @@ public class TenantEnvironmentLifecycleServiceSubscriptionRowTest {
     assertEquals(EnvironmentAccessPolicy.SubscriptionStatus.PAST_DUE,
         snapshot.getSubscriptionStatus());
     assertEquals(ANCHOR, snapshot.getRenewalDueAt());
+  }
+
+  @Test
+  public void anExtendedAccessReopensACanceledRowUntilItEnds() {
+    // ETP-6515 — the grant is read beside the row, never written to it.
+    Instant grantedUntil = EVENT_AT.plusSeconds(86_400L);
+    when(accessGrants.findGrantedUntil(CLIENT_ID)).thenReturn(grantedUntil);
+    Fixture fixture = new Fixture().withClosedRow("canceled", ENDED_AT);
+
+    TenantEnvironmentLifecycleService.EnvironmentSnapshot snapshot =
+        fixture.run(() -> service.resolve(CLIENT_ID));
+
+    assertEquals(grantedUntil, snapshot.getAccessGrantedUntil());
+    assertEquals(EnvironmentAccessPolicy.Decision.ALLOWED,
+        fixture.run(() -> service.evaluateAccess(CLIENT_ID, true, EVENT_AT)));
+    assertEquals(EnvironmentAccessPolicy.Decision.SUBSCRIPTION_REQUIRED,
+        fixture.run(() -> service.evaluateAccess(CLIENT_ID, true, grantedUntil)));
+  }
+
+  @Test
+  public void anExtendedAccessReopensAnExpiredTenantWithoutARow() {
+    // ETP-6515 — a tenant that predates the subscription rows (R37 not run) is unblocked too.
+    when(tenantPlanService.resolvePlanWithoutSubscription(CLIENT_ID))
+        .thenReturn(TenantPlanService.PLAN_PRODUCTIVE);
+    when(accessGrants.findGrantedUntil(CLIENT_ID)).thenReturn(EVENT_AT.plusSeconds(60L));
+    Fixture fixture = new Fixture()
+        .withPreference(TenantEnvironmentLifecycleService.SUBSCRIPTION_STATUS_ATTRIBUTE, "EXPIRED");
+
+    assertEquals(EnvironmentAccessPolicy.Decision.ALLOWED,
+        fixture.run(() -> service.evaluateAccess(CLIENT_ID, true, EVENT_AT)));
   }
 
   // ===================== a canceled (closed) row =====================

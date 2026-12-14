@@ -30,6 +30,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.ui.Tab;
 
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.NeoServlet.NeoPathInfo;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -111,6 +112,9 @@ class NeoCalloutEndpoint {
         stripReadOnlyOnCreateFields(sfEntity, tab, calloutResult);
       }
       return calloutResult;
+    } catch (MalformedJsonException e) {
+      // ETP-4558: an oversized body is the client's error (400), not a callout failure (500).
+      return NeoRequestBodyParser.invalidBodyResponse(e);
     } catch (Exception e) {
       log.error("Error handling callout for {}/{}: {}",
           pathInfo.specName, pathInfo.entityName, e.getMessage(), e);

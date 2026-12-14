@@ -59,10 +59,12 @@ final class McpBatchJobTools {
     boolean onlyReturnIds = args.optBoolean(BatchService.PARAM_ONLY_RETURN_IDS, false);
     boolean skipCallouts = args.optBoolean(BatchService.PARAM_SKIP_REDUNDANT_CALLOUTS, false);
     BatchService batchService = BatchService.forBatchOnly();
+    // ETP-6557: the worker thread has no request; the caller travels with the job.
+    NeoWriteChannel.Caller caller = NeoWriteChannel.currentCaller();
     return McpToolRouter.wrapAsTextContent(BatchJobService.getInstance()
         .submit(BatchJobService.Owner.current(), operations, "mcp",
             rowOps -> runMcpBatchRow(batchService, rowOps, onlyReturnIds, skipCallouts,
-                preprocessor)));
+                preprocessor, caller)));
   }
 
   /**
@@ -73,15 +75,18 @@ final class McpBatchJobTools {
    * @param onlyReturnIds whether the writes skip decorating the record they echo back
    * @param skipCallouts  whether redundant callouts may be skipped
    * @param preprocessor  the MCP body transform applied to every operation
+   * @param caller        the MCP caller that submitted the job (ETP-6557)
    * @return the batch envelope of the row
    * @throws JSONException on an unexpected serialisation failure
    */
   private static JSONObject runMcpBatchRow(BatchService batchService, JSONArray rowOps,
       boolean onlyReturnIds, boolean skipCallouts,
-      BatchService.OperationPreprocessor preprocessor) throws JSONException {
+      BatchService.OperationPreprocessor preprocessor, NeoWriteChannel.Caller caller)
+      throws JSONException {
     OBContext.setAdminMode();
     // ETP-5791: the row runs on a job worker thread, outside McpServlet; label its writes as MCP.
     String previousChannel = NeoWriteChannel.enter(NeoWriteChannel.MCP);
+    NeoWriteChannel.Caller previousCaller = NeoWriteChannel.enterCaller(caller);
     try {
       JSONObject result = batchService.executeBatch(rowOps, preprocessor, onlyReturnIds,
           skipCallouts);
@@ -92,6 +97,7 @@ final class McpBatchJobTools {
       return result;
     } finally {
       NeoWriteChannel.restore(previousChannel);
+      NeoWriteChannel.restoreCaller(previousCaller);
       OBContext.restorePreviousMode();
     }
   }

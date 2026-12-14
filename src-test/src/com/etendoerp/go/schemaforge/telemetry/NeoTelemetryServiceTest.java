@@ -350,6 +350,21 @@ class NeoTelemetryServiceTest {
   }
 
   @Test
+  void theRemittanceSchemeKeepsOnlyCoreB2bOrSct() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    for (Object scheme : new Object[] { "CORE", "B2B", "SCT" }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertEquals(scheme, sink.last().getProperties().get("scheme"));
+    }
+    for (Object scheme : new Object[] { "core", "ES12 3456", "x", 1 }) {
+      service.emit(NeoTelemetryEvents.BACKEND_REMITTANCE_FILE_GENERATED, mapOf("scheme", scheme));
+      assertFalse(sink.last().getProperties().containsKey("scheme"), "must drop " + scheme);
+    }
+  }
+
+  @Test
   void theRemittanceDirectionCountAndRegenerationFlagRejectAnythingElse() {
     RecordingSink sink = new RecordingSink();
     NeoTelemetryService service = service(sink, 0L);
@@ -524,6 +539,43 @@ class NeoTelemetryServiceTest {
   }
 
   @Test
+  void emitKeepsTheProcessingTimesOfTheInboxConfirmedEventWithinTheirBounds() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    service.emit(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED,
+        mapOf("account_id", "CLIENT-1", "adjusted", false, "extraction_seconds", 12.3,
+            "review_seconds", 30.1, "processing_seconds", 42.4));
+
+    assertEquals(mapOf("account_id", "CLIENT-1", "adjusted", false, "extraction_seconds", 12.3,
+        "review_seconds", 30.1, "processing_seconds", 42.4), sink.last().getProperties());
+
+    service.emit(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED,
+        mapOf("extraction_seconds", 0, "review_seconds", 86400, "processing_seconds", 86400.0));
+    assertEquals(0, sink.last().getProperties().get("extraction_seconds"));
+    assertEquals(86400, sink.last().getProperties().get("review_seconds"));
+    assertEquals(86400.0, sink.last().getProperties().get("processing_seconds"));
+  }
+
+  @Test
+  void emitDropsAProcessingTimeOutOfBoundsOrNotANumber() {
+    RecordingSink sink = new RecordingSink();
+    NeoTelemetryService service = service(sink, 0L);
+
+    for (String key : new String[] { "extraction_seconds", "review_seconds", "processing_seconds" }) {
+      for (Object invalid : new Object[] { -0.1, -1, 86400.1, 90000, Double.NaN,
+          Double.POSITIVE_INFINITY, "12.3", true }) {
+        service.emit(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED,
+            mapOf(key, invalid, "adjusted", true));
+
+        assertFalse(sink.last().getProperties().containsKey(key), key + " must drop " + invalid);
+        assertEquals(true, sink.last().getProperties().get("adjusted"),
+            "the rest of the event survives");
+      }
+    }
+  }
+
+  @Test
   void emitDropsANonBooleanAdjustedFlag() {
     RecordingSink sink = new RecordingSink();
     NeoTelemetryService service = service(sink, 0L);
@@ -554,6 +606,8 @@ class NeoTelemetryServiceTest {
     assertEquals("success", emitted.get("status"));
     assertEquals(125L, emitted.get("durationMs"));
     assertEquals(201, emitted.get("httpStatus"));
+    // ETP-6557: the write channel of the thread; an unmarked single write is REST.
+    assertEquals("rest", emitted.get("channel"));
     assertFalse(emitted.containsKey("recordId"));
   }
 

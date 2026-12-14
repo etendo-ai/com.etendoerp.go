@@ -106,6 +106,31 @@ public final class UsageEventTypes {
   /** ETP-6209 — a document PDF was downloaded through the customer portal. */
   public static final String PORTAL_DOCUMENT_DOWNLOADED = "portal.document.downloaded";
 
+  /**
+   * ETP-6557 — one business write (create, update, delete or action) on any channel, UI included,
+   * recorded by the backend once the write answered ({@code com.etendoerp.go.schemaforge
+   * .NeoWriteUsage}). {@code source} is the write channel ({@code rest}, {@code mcp},
+   * {@code rest_batch}, {@code mcp_batch}), {@code target} the {@code spec/entity} and
+   * {@code properties} carry {@code recordId}, plus {@code clientName} and {@code conversationKey}
+   * when an MCP client named them.
+   */
+  public static final String NEO_WRITE_COMPLETED = "neo.write.completed";
+
+  /**
+   * ETP-6557 — an asynchronous batch job ({@code ETGO_BATCH_JOB}) reached a final state.
+   * {@code source} is the job channel, {@code outcome} the final state lower-cased and
+   * {@code properties} the row counters ({@code totalRows}, {@code processedRows},
+   * {@code committedRows}, {@code failedRows}). Kept because the job rows are purged after 24 h.
+   */
+  public static final String BATCH_JOB_FINISHED = "batch.job.finished";
+
+  /**
+   * ETP-6557 — the user rated an assistant reply of the agent chat with a thumb up or down.
+   * {@code outcome} is {@code up}/{@code down}, {@code sessionKey} the conversation and
+   * {@code properties.messageId} the rated message; the optional comment stays with the message.
+   */
+  public static final String AI_AGENT_FEEDBACK = "ai.agent.feedback";
+
   /** Every accepted event type. Keep in sync with the constants above. */
   private static final Set<String> KNOWN = Set.of(
       AI_AGENT_MESSAGE,
@@ -118,7 +143,10 @@ public final class UsageEventTypes {
       PORTAL_LINK_SENT,
       PORTAL_LINK_OPENED,
       PORTAL_LINK_RENEWED,
-      PORTAL_DOCUMENT_DOWNLOADED);
+      PORTAL_DOCUMENT_DOWNLOADED,
+      NEO_WRITE_COMPLETED,
+      BATCH_JOB_FINISHED,
+      AI_AGENT_FEEDBACK);
 
   /**
    * ETP-6057 — the types only the backend itself may record. The UI ingest endpoint
@@ -138,7 +166,12 @@ public final class UsageEventTypes {
       PORTAL_LINK_SENT,
       PORTAL_LINK_OPENED,
       PORTAL_LINK_RENEWED,
-      PORTAL_DOCUMENT_DOWNLOADED);
+      PORTAL_DOCUMENT_DOWNLOADED,
+      // ETP-6557: the agentic usage KPIs read these as facts (the share of writes made by agents,
+      // batch outcomes, chat satisfaction); only the server observes them.
+      NEO_WRITE_COMPLETED,
+      BATCH_JOB_FINISHED,
+      AI_AGENT_FEEDBACK);
 
   private UsageEventTypes() {
   }

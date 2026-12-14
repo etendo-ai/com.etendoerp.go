@@ -17,13 +17,16 @@
 
 package com.etendoerp.go.schemaforge;
 
+import java.util.Collections;
 import java.util.Date;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -50,6 +53,15 @@ import org.openbravo.module.sii.utils.SIIUtils;
  * SII. Turning the check on while the {@code sii-import-dua} flag is off is refused with
  * {@link SiiImportDuaFlag#featureDisabled()}. Called explicitly by
  * {@link PurchaseInvoiceHeaderHandler}, so it holds on REST single, batch and MCP alike.
+ *
+ * <p>SII invoice type F5 (QA CP-21b, {@link #applyImportInvoiceType} and
+ * {@link #alignInvoiceTypeBeforeCompletion}): on a draft whose organization files SII, an import
+ * with the check on and a type other than F5 / LC is written as F5 — the backend form of the SIF
+ * tab's {@code importDuaInvoiceTypeToSet} (SPA {@code importDua.js}), which the MCP and API paths
+ * never ran, so they completed with the generic F1 (or none) and SII refused it. LC stays a valid
+ * explicit choice. Turning the stored check off on such a draft writes F1 back
+ * ({@link #revertTypeOnUncheck}) unless the caller sends a type itself — the backend form of the
+ * SPA's {@code importDuaUncheckPatch} — so an unchecked invoice is no longer read as an import.
  */
 final class PurchaseInvoiceImportDua {
 
@@ -64,6 +76,12 @@ final class PurchaseInvoiceImportDua {
   static final String FIELD_INVOICE_DATE = Invoice.PROPERTY_INVOICEDATE;
 
   static final String MSG_DUA_REQUIRED = "ETGO_PurchaseInvoiceImportDuaRequired";
+
+  /** The SII invoice type an import with DUA gets when it has another one (the SIF tab's). */
+  static final String DEFAULT_IMPORT_TYPE = "F5";
+
+  /** The SII invoice type an unchecked import goes back to (SPA {@code IMPORT_DUA_UNCHECK_TYPE}). */
+  static final String UNCHECK_TYPE = "F1";
 
   private static final Logger log = LogManager.getLogger(PurchaseInvoiceImportDua.class);
 
@@ -127,6 +145,141 @@ final class PurchaseInvoiceImportDua {
     return state.missesDua() && orgFilesSii(orgIdOf(body, stored), accountingDateOf(body, stored))
         ? NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_DUA_REQUIRED)
         : null;
+  }
+
+  /**
+   * Sets the SII invoice type of a header create / update to F5 when, once the write is applied,
+   * the invoice is an import with the check on, its type is not F5 / LC, it is a draft not sent to
+   * SII, and its organization files SII for it. The MCP / API counterpart of the SIF tab writing
+   * F5 as a pending edit (QA CP-21b). Never throws: the write goes on unchanged on any failure.
+   *
+   * @param context the header request
+   */
+  static void applyImportInvoiceType(NeoContext context) {
+    if (context == null || !NeoEndpointType.CRUD.equals(context.getEndpointType())) {
+      return;
+    }
+    String method = context.getHttpMethod();
+    boolean create = "POST".equals(method);
+    if (!create && !"PUT".equals(method) && !"PATCH".equals(method)) {
+      return;
+    }
+    JSONObject body = PurchaseInvoiceTaxExtension.dataNode(context.getRequestBody());
+    if (body == null) {
+      return;
+    }
+    Invoice stored = create ? null : readInvoice(context.getRecordId());
+    if (!create && (stored == null || PurchaseInvoiceTaxExtension.isLocked(stored))) {
+      return;
+    }
+    if (!create) {
+      revertTypeOnUncheck(context, body, stored);
+    }
+    if (!SiiImportDuaFlag.isEnabled()) {
+      return;
+    }
+    boolean check = HeaderState.flag(body, FIELD_IMPORT_DUA, stored != null && storedCheck(stored));
+    if (!check || isImportKey(HeaderState.typeOf(body, stored))
+        || !orgFilesSii(orgIdOf(body, stored), accountingDateOf(body, stored))) {
+      return;
+    }
+    try {
+      body.put(FIELD_SII_TYPE, DEFAULT_IMPORT_TYPE);
+    } catch (JSONException e) {
+      log.debug("[ETP-6284] Could not set the import SII invoice type: {}", e.getMessage());
+    }
+  }
+
+  /**
+   * The update counterpart of the SPA's {@code importDuaUncheckPatch}: an update that turns the
+   * stored check off on an unlocked draft (the caller checked before) whose SII type is F5 / LC,
+   * without naming a type itself, also writes F1 when the organization files SII for the invoice —
+   * otherwise {@link #isImportDua} would still read the invoice as an import and it would go to SII
+   * as F5. A type the caller sent in the same request wins. The write is declared on the context
+   * ({@link NeoContext#markServerWritten}), so MCP {@code etendo_update} reports it as
+   * {@code adjustedFields}. Not gated by the feature flag: turning the check off is always allowed.
+   * Never throws.
+   *
+   * @param context the header update
+   * @param body the update body (its data node)
+   * @param stored the invoice before the update, an unlocked draft
+   */
+  static void revertTypeOnUncheck(NeoContext context, JSONObject body, Invoice stored) {
+    if (!body.has(FIELD_IMPORT_DUA) || isYes(body.opt(FIELD_IMPORT_DUA)) || !storedCheck(stored)
+        || callerSentType(context, body)) {
+      return;
+    }
+    String previous = stored.getAeatsiiClaveTipoFc();
+    if (!isImportKey(previous)
+        || !orgFilesSii(orgIdOf(body, stored), accountingDateOf(body, stored))) {
+      return;
+    }
+    try {
+      body.put(FIELD_SII_TYPE, UNCHECK_TYPE);
+      context.markServerWritten(FIELD_SII_TYPE, previous);
+    } catch (JSONException e) {
+      log.debug("[ETP-6284] Could not set the SII invoice type of an unchecked import: {}",
+          e.getMessage());
+    }
+  }
+
+  /**
+   * Whether the caller named the SII invoice type in this request. On MCP the body may already
+   * carry keys the callout re-fire added, so the caller's own values
+   * ({@link NeoContext#ATTR_CLIENT_SENT_VALUES}) decide when present; on REST the body is what the
+   * caller sent.
+   */
+  private static boolean callerSentType(NeoContext context, JSONObject body) {
+    Object sent = context.getAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES);
+    if (sent instanceof JSONObject) {
+      return ((JSONObject) sent).has(FIELD_SII_TYPE);
+    }
+    return body.has(FIELD_SII_TYPE);
+  }
+
+  /**
+   * Before completing ({@code documentAction} CO), writes F5 on a stored draft that is an import
+   * with the check on, has another SII invoice type and whose organization files SII for it: an
+   * invoice saved before {@link #applyImportInvoiceType} existed, or completed right after a write
+   * that did not touch the header, still completes as the SPA would complete it (its SIF tab sets
+   * F5 on every open draft). Never throws.
+   *
+   * @param context the header request
+   */
+  static void alignInvoiceTypeBeforeCompletion(NeoContext context) {
+    if (context == null || !InvoiceCalloutHelper.isInvoiceCompleteAction(context)
+        || !SiiImportDuaFlag.isEnabled()) {
+      return;
+    }
+    try {
+      Invoice stored = readInvoice(context.getRecordId());
+      if (stored == null || PurchaseInvoiceTaxExtension.isLocked(stored) || !storedCheck(stored)
+          || isImportKey(stored.getAeatsiiClaveTipoFc()) || !orgFilesSii(stored)) {
+        return;
+      }
+      stored.setAeatsiiClaveTipoFc(DEFAULT_IMPORT_TYPE);
+      OBDal.getInstance().flush();
+    } catch (RuntimeException e) {
+      log.warn("[ETP-6284] Could not set F5 on import invoice {} before completion: {}",
+          context.getRecordId(), e.getMessage());
+    }
+  }
+
+  /**
+   * The header fields this rule decides on create: the SII invoice type of an import with the
+   * check on whose type is F5 / LC — the create callout's generic F1 is not a superseded default
+   * the agent should send back.
+   */
+  static Set<String> governedCreateFields(NeoContext context) {
+    try {
+      JSONObject body = context == null ? null
+          : PurchaseInvoiceTaxExtension.dataNode(context.getRequestBody());
+      return body != null && HeaderState.flag(body, FIELD_IMPORT_DUA, false)
+          && isImportKey(body.opt(FIELD_SII_TYPE)) ? Set.of(FIELD_SII_TYPE)
+          : Collections.emptySet();
+    } catch (RuntimeException e) {
+      return Collections.emptySet();
+    }
   }
 
   /**

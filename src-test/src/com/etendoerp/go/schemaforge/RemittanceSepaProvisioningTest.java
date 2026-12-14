@@ -1188,4 +1188,17 @@ class RemittanceSepaProvisioningTest {
     return queries.stream().filter(q -> q.entity == entity).findFirst()
         .orElseThrow(() -> new AssertionError("no query on " + entity.getSimpleName()));
   }
+
+  /** CP-54: the remittance return method is recognised by its flag only, and null-safely. */
+  @Test
+  void isReturnMethodReadsTheFlag() {
+    FIN_PaymentMethod returned = Mockito.mock(FIN_PaymentMethod.class);
+    Mockito.when(returned.isEtarIsreturn()).thenReturn(true);
+    FIN_PaymentMethod plain = Mockito.mock(FIN_PaymentMethod.class);
+    Mockito.when(plain.isEtarIsreturn()).thenReturn(false);
+
+    org.junit.jupiter.api.Assertions.assertTrue(RemittanceSepaProvisioning.isReturnMethod(returned));
+    org.junit.jupiter.api.Assertions.assertFalse(RemittanceSepaProvisioning.isReturnMethod(plain));
+    org.junit.jupiter.api.Assertions.assertFalse(RemittanceSepaProvisioning.isReturnMethod(null));
+  }
 }

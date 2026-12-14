@@ -337,19 +337,21 @@ public final class NeoPrintableCommons {
   }
 
   /**
-   * {@code computeDocumentQrDataUrl({qr_mode:'verifactu', verifactu_qr_url})}: the AEAT URL encoded
+   * {@code computeDocumentQrDataUrl({qr_mode, <mode>_qr_url})} for a fiscal QR mode ({@code verifactu},
+   * or {@code ticketbai} since ETP-6598 — both encode their stored URL at the same geometry): the URL encoded
    * verbatim (D1 — not even trimmed), level M, as a PNG data URL of {@value #VERIFACTU_QR_PX}px laid
    * out the way node {@code qrcode} lays it out with {@code {width: 400, margin: 1}}: the symbol plus a
    * one-module quiet zone stretched over the whole width (a fractional module size, each pixel taking
    * the module under it), so the printed symbol is the browser's size. The spec's quiet zone is CSS
    * padding in the template (D5).
    *
-   * @param url the stored {@code EM_Etvfac_Qr_Url}; blank yields {@code ''} (no QR block, D2)
+   * @param url the stored {@code EM_Etvfac_Qr_Url} or {@code EM_Tbai_Url}; blank yields {@code ''}
+   *            (no QR block, D2)
    * @return the data URL, or {@code ''}
    * @throws WriterException when the text cannot be encoded
    * @throws IOException     when the PNG cannot be written
    */
-  static String verifactuQrDataUrl(String url) throws WriterException, IOException {
+  static String fiscalQrDataUrl(String url) throws WriterException, IOException {
     if (StringUtils.isBlank(url)) {
       return "";
     }

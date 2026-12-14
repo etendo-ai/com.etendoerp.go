@@ -355,7 +355,11 @@ public class TrialBalanceReportHandler extends AbstractSqlReportHandler {
             + "  SUM(b.activity_credit) AS activity_credit, SUM(b.closing_balance) AS closing_balance "
             + "FROM base b "
             + "JOIN acct_anc a ON a.leaf_id = b.account_id "
+            // Scoped to the schema's account element so the join probes only this chart, not every
+            // tenant's c_elementvalue rows (ETP-6147). One AC element per schema, as acct_tree assumes.
             + "JOIN c_elementvalue ev ON ev.c_elementvalue_id = a.anc_id "
+            + "  AND ev.c_element_id = (SELECT ase.c_element_id FROM c_acctschema_element ase "
+            + "    WHERE ase.c_acctschema_id = :acctSchemaId AND ase.elementtype = 'AC' LIMIT 1) "
             + "WHERE ev.elementlevel = :accountLevel "
             + "GROUP BY ev.value, ev.c_elementvalue_id, ev.name, b.bpartner_id, b.bpname, b.product_id, "
             + "  b.productname, b.project_id, b.projectname, b.costcenter_id, b.costcentername "

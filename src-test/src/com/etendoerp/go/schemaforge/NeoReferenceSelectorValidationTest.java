@@ -36,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -1066,6 +1067,49 @@ public class NeoReferenceSelectorValidationTest {
       assertEquals(ADDRESS, refused.fieldName());
       assertTrue(refused.isVerified());
     }
+  }
+
+  /**
+   * ETP-6284: a verified refusal of a field the entity serves itself names the first values its
+   * selector offers ({@code {id, label}}), so the caller does not retry from the wider generic list.
+   */
+  @Test
+  public void testARefusalOfACustomizedSelectorListsItsOptions() throws Exception {
+    offers(Boolean.TRUE);
+    JSONArray items = new JSONArray()
+        .put(new JSONObject().put("id", "tax-imp").put("label", "Importaciones 21%"))
+        .put(new JSONObject().put("label", "no id, skipped"));
+    try (MockedStatic<NeoCustomizedSelectorCheck> custom = customization(
+        NeoCustomizedSelectorCheck.Answer.NOT_OFFERED)) {
+      custom.when(() -> NeoCustomizedSelectorCheck.query(any(), eq(ADDRESS), any(),
+          eq(NeoReferenceSelectorValidation.REFUSAL_OPTIONS_LIMIT), any()))
+          .thenReturn(NeoResponse.ok(new JSONObject().put("items", items)));
+
+      NeoReferenceSelectorValidation.RefusedReference refused = check(
+          new JSONObject().put(ADDRESS, ADDRESS_ID));
+      NeoResponse response = NeoInvalidReferenceResponse.build(refused);
+
+      assertEquals(1, refused.options().length());
+      assertEquals("tax-imp", refused.options().getJSONObject(0).getString("id"));
+      assertEquals("Importaciones 21%", refused.options().getJSONObject(0).getString("label"));
+      assertEquals("tax-imp", response.getBody()
+          .getJSONArray(NeoInvalidReferenceResponse.KEY_OPTIONS).getJSONObject(0).getString("id"));
+      assertTrue(response.getBody().getString("hint").contains("'options'"));
+    }
+  }
+
+  /** A field no customization serves keeps the refusal as it was: no options. */
+  @Test
+  public void testARefusalOfAGenericSelectorCarriesNoOptions() throws Exception {
+    notOffered(ADDRESS);
+
+    NeoReferenceSelectorValidation.RefusedReference refused = check(
+        new JSONObject().put(ADDRESS, ADDRESS_ID));
+
+    assertTrue(refused.isVerified());
+    assertNull(refused.options());
+    assertFalse(NeoInvalidReferenceResponse.build(refused).getBody()
+        .has(NeoInvalidReferenceResponse.KEY_OPTIONS));
   }
 
   /** A customization that cannot answer refuses the write unverified: still fail closed. */

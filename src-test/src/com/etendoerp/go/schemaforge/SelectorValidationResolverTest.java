@@ -38,7 +38,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
+import org.openbravo.base.model.Property;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.model.ad.datamodel.Column;
 import org.openbravo.model.ad.domain.Validation;
@@ -535,6 +537,113 @@ class SelectorValidationResolverTest {
           + " AND ((upper(COALESCE(cast(e.name as string), '')) LIKE :searchLoose AND lower(COALESCE(cast(e.name as string), '')) LIKE :search))", where);
       assertFalse(hasTopLevelOr(where.substring("as e where ".length())),
           "An OR outside parentheses would let rows skip the search: " + where);
+    }
+  }
+
+  @Nested
+  @DisplayName("resolveValidationFilter — Yes/No rule variables are bound as Boolean (ETP-6541)")
+  class BooleanParameterBinding {
+
+    private SelectorQueryBuilder.HqlWithParams resolve(String code, String entityName,
+        Map<String, String> contextParams, boolean knownEntity) {
+      Validation validation = mock(Validation.class);
+      when(validation.getValidationCode()).thenReturn(code);
+      Column column = mock(Column.class);
+      when(column.getValidation()).thenReturn(validation);
+
+      Property flag = mock(Property.class);
+      when(flag.getName()).thenReturn("salesPriceList");
+      when(flag.isPrimitive()).thenReturn(true);
+      when(flag.isBoolean()).thenReturn(true);
+      Property text = mock(Property.class);
+      when(text.getName()).thenReturn("name");
+      when(text.isPrimitive()).thenReturn(true);
+      when(text.isBoolean()).thenReturn(false);
+      Entity entity = mock(Entity.class);
+      when(entity.getTableName()).thenReturn("M_PriceList");
+      when(entity.getPropertyByColumnName("issopricelist")).thenReturn(flag);
+      when(entity.getPropertyByColumnName("name")).thenReturn(text);
+      when(entity.getProperty("salesPriceList", false)).thenReturn(flag);
+      when(entity.getProperty("name", false)).thenReturn(text);
+      ModelProvider modelProvider = mock(ModelProvider.class);
+      when(modelProvider.getEntity(entityName)).thenReturn(knownEntity ? entity : null);
+
+      try (MockedStatic<ModelProvider> mp = mockStatic(ModelProvider.class);
+          MockedStatic<OBContext> ctx = mockStatic(OBContext.class)) {
+        mp.when(ModelProvider::getInstance).thenReturn(modelProvider);
+        ctx.when(OBContext::getOBContext).thenReturn(mock(OBContext.class, RETURNS_DEEP_STUBS));
+        return SelectorValidationResolver.resolveValidationFilter(column, entityName, contextParams);
+      }
+    }
+
+    private SelectorQueryBuilder.HqlWithParams resolve(String code, Map<String, String> ctx) {
+      return resolve(code, "PricingPriceList", ctx, true);
+    }
+
+    @Test
+    @DisplayName("Y is bound as Boolean.TRUE against a boolean property")
+    void yesIsBoundAsTrue() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("M_PriceList.issopricelist = @isSOTrx@",
+          Collections.singletonMap("isSOTrx", "Y"));
+
+      assertEquals("(e.salesPriceList = :valParam0)", r.getHql());
+      assertEquals(Boolean.TRUE, r.getParams().get("valParam0"));
+    }
+
+    @Test
+    @DisplayName("N is bound as Boolean.FALSE against a boolean property")
+    void noIsBoundAsFalse() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("M_PriceList.issopricelist = @isSOTrx@",
+          Collections.singletonMap("isSOTrx", "N"));
+
+      assertEquals(Boolean.FALSE, r.getParams().get("valParam0"));
+    }
+
+    @Test
+    @DisplayName("the quoted form '@isSOTrx@' is coerced too")
+    void quotedFormIsCoerced() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("M_PriceList.issopricelist = '@isSOTrx@'",
+          Collections.singletonMap("isSOTrx", "Y"));
+
+      assertEquals(Boolean.TRUE, r.getParams().get("valParam0"));
+    }
+
+    @Test
+    @DisplayName("a non-boolean property keeps the String value")
+    void nonBooleanPropertyKeepsString() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("M_PriceList.name = @isSOTrx@",
+          Collections.singletonMap("isSOTrx", "Y"));
+
+      assertEquals("Y", r.getParams().get("valParam0"));
+    }
+
+    @Test
+    @DisplayName("a value that is not Y/N stays a bound String, never inlined")
+    void otherValueStaysBoundString() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("M_PriceList.issopricelist = @isSOTrx@",
+          Collections.singletonMap("isSOTrx", "X"));
+
+      assertEquals("X", r.getParams().get("valParam0"));
+      assertTrue(r.getHql().contains(":valParam0"));
+      assertFalse(r.getHql().contains("'X'"));
+    }
+
+    @Test
+    @DisplayName("a parameter compared with a literal is not coerced")
+    void literalComparisonStaysString() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("'@IsSOTrx@'='N'",
+          Collections.singletonMap("IsSOTrx", "N"));
+
+      assertEquals("N", r.getParams().get("valParam0"));
+    }
+
+    @Test
+    @DisplayName("an unknown target entity leaves the parameters untouched and does not throw")
+    void unknownEntityIsNoOp() {
+      SelectorQueryBuilder.HqlWithParams r = resolve("M_PriceList.issopricelist = @isSOTrx@",
+          "Unknown", Collections.singletonMap("isSOTrx", "Y"), false);
+
+      assertEquals("Y", r.getParams().get("valParam0"));
     }
   }
 

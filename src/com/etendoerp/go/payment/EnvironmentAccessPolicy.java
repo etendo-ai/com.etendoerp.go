@@ -89,14 +89,21 @@ public final class EnvironmentAccessPolicy {
     private final Instant renewalDueAt;
     private final boolean associatedWithProductive;
     private final Instant trialEndsAt;
+    private final Instant accessGrantedUntil;
 
     private Environment(EnvironmentType type, Instant trialStartedAt, Instant renewalDueAt,
         boolean associatedWithProductive, Instant trialEndsAt) {
+      this(type, trialStartedAt, renewalDueAt, associatedWithProductive, trialEndsAt, null);
+    }
+
+    private Environment(EnvironmentType type, Instant trialStartedAt, Instant renewalDueAt,
+        boolean associatedWithProductive, Instant trialEndsAt, Instant accessGrantedUntil) {
       this.type = type;
       this.trialStartedAt = trialStartedAt;
       this.renewalDueAt = renewalDueAt;
       this.associatedWithProductive = associatedWithProductive;
       this.trialEndsAt = trialEndsAt;
+      this.accessGrantedUntil = accessGrantedUntil;
     }
 
     /**
@@ -167,7 +174,21 @@ public final class EnvironmentAccessPolicy {
      * @return a productive environment
      */
     public static Environment productive(Instant renewalDueAt) {
-      return new Environment(EnvironmentType.PRODUCTIVE, null, renewalDueAt, false, null);
+      return productive(renewalDueAt, null);
+    }
+
+    /**
+     * ETP-6515 — creates a productive environment that may hold an extended access
+     * ({@code ETGO_ENV_ACCESS_GRANT}): while it lasts the environment is allowed whatever its
+     * subscription says, so an internal environment that does not pay is not blocked.
+     *
+     * @param renewalDueAt instant when the subscription renewal is due
+     * @param accessGrantedUntil instant the extended access ends; null when it has none
+     * @return a productive environment
+     */
+    public static Environment productive(Instant renewalDueAt, Instant accessGrantedUntil) {
+      return new Environment(EnvironmentType.PRODUCTIVE, null, renewalDueAt, false, null,
+          accessGrantedUntil);
     }
 
     public EnvironmentType getType() {
@@ -189,6 +210,11 @@ public final class EnvironmentAccessPolicy {
     /** @return the edited trial end, or null when the standard trial applies */
     public Instant getTrialEndsAt() {
       return trialEndsAt;
+    }
+
+    /** @return the instant the extended access ends, or null when there is none */
+    public Instant getAccessGrantedUntil() {
+      return accessGrantedUntil;
     }
   }
 
@@ -295,10 +321,21 @@ public final class EnvironmentAccessPolicy {
         || subscriptionStatus == SubscriptionStatus.LEGACY_ENTITLEMENT) {
       return Decision.ALLOWED;
     }
+    if (isWithinAccessGrant(environment, now)) {
+      return Decision.ALLOWED;
+    }
     if (isWithinGrace(subscriptionStatus, environment, now, configuration)) {
       return Decision.ALLOWED;
     }
     return Decision.SUBSCRIPTION_REQUIRED;
+  }
+
+  /**
+   * ETP-6515 — whether an extended access still covers the environment. It only ever allows:
+   * a lapsed grant leaves the decision to the subscription, exactly as if there had been none.
+   */
+  private static boolean isWithinAccessGrant(Environment environment, Instant now) {
+    return environment.accessGrantedUntil != null && now.isBefore(environment.accessGrantedUntil);
   }
 
   private static boolean isWithinGrace(SubscriptionStatus subscriptionStatus,

@@ -60,6 +60,87 @@ public final class NeoAccessHelper {
   }
 
   /**
+   * True when the current role may run a report over {@code orgId} and, with it, the whole
+   * organization subtree the report SQL expands that id to (ETP-6631). Mirrors
+   * {@code assertReportOrgAccess} in schema_forge_core {@code report-auth.js}, which guards the
+   * report-server's SQL reports:
+   * <ul>
+   *   <li>the role has org {@code 0} in its access: any organization of the client passes
+   *       ({@code "0"} included); an id unknown to the client is denied;</li>
+   *   <li>otherwise a real organization must be one of the role's own organizations or a
+   *       descendant of one. An <em>ancestor</em> is denied on purpose: the report
+   *       expands the id to its whole subtree, so a parent would expose sibling organizations the
+   *       role cannot read;</li>
+   *   <li>otherwise {@code "0"} (and an empty id), which the report reads as "every
+   *       organization", passes only when the role's organizations and their descendants cover
+   *       every organization of the client, inactive ones included.</li>
+   * </ul>
+   * Fails closed: no context, role or client, or a blank/null id answers {@code false}. A
+   * database error propagates, so the caller does not run the report either.
+   *
+   * <p>Use this for a request-supplied organization that a report expands to a subtree.
+   *
+   * @param orgId the organization id taken from the request
+   * @return {@code true} only when the role may report over that organization
+   */
+  public static boolean canReportOnOrg(String orgId) {
+    OBContext context = OBContext.getOBContext();
+    if (orgId == null || orgId.isEmpty() || context == null || context.getRole() == null
+        || context.getCurrentClient() == null) {
+      return false;
+    }
+    String roleId = context.getRole().getId();
+    String clientId = context.getCurrentClient().getId();
+    boolean everyOrg = "0".equals(orgId);
+    if (existsRow(ROLE_HAS_ALL_ORGS_SQL, PARAM_ROLE, roleId)) {
+      return everyOrg || existsRow(ORG_IN_CLIENT_SQL, PARAM_CLIENT, clientId, PARAM_ORG, orgId);
+    }
+    if (everyOrg) {
+      return !existsRow(ORG_OUTSIDE_ROLE_ORGS_SQL, PARAM_ROLE, roleId, PARAM_CLIENT, clientId);
+    }
+    return existsRow(ORG_UNDER_ROLE_ORGS_SQL, PARAM_ROLE, roleId, PARAM_CLIENT, clientId,
+        PARAM_ORG, orgId);
+  }
+
+  /** Runs a one-row existence probe with {@code name, value, name, value...} bound parameters. */
+  private static boolean existsRow(String sql, String... nameValuePairs) {
+    var query = OBDal.getInstance().getSession().createNativeQuery(sql);
+    for (int i = 0; i < nameValuePairs.length; i += 2) {
+      query.setParameter(nameValuePairs[i], nameValuePairs[i + 1]);
+    }
+    query.setMaxResults(1);
+    return !query.list().isEmpty();
+  }
+
+  private static final String PARAM_ROLE = "roleId";
+  private static final String PARAM_CLIENT = "clientId";
+  private static final String PARAM_ORG = "orgId";
+
+  /** The role has org {@code 0} ("*") in its access: it reads every organization of its client. */
+  private static final String ROLE_HAS_ALL_ORGS_SQL =
+      "SELECT 1 FROM ad_role_orgaccess WHERE ad_role_id = :roleId AND isactive = 'Y'"
+          + " AND ad_org_id = '0'";
+
+  /** The organization exists in the client (an unknown id would answer an empty report). */
+  private static final String ORG_IN_CLIENT_SQL =
+      "SELECT 1 FROM ad_org WHERE ad_client_id = :clientId AND ad_org_id = :orgId";
+
+  /** The organization is one of the role's own organizations or a descendant of one. */
+  private static final String ORG_UNDER_ROLE_ORGS_SQL =
+      "SELECT 1 FROM ad_role_orgaccess ra WHERE ra.ad_role_id = :roleId AND ra.isactive = 'Y'"
+          + " AND ad_isorgincluded(:orgId, ra.ad_org_id, :clientId) <> -1";
+
+  /**
+   * Some organization of the client is outside every role organization's subtree (inactive ones
+   * included: the report SQL reads their postings too).
+   */
+  private static final String ORG_OUTSIDE_ROLE_ORGS_SQL =
+      "SELECT 1 FROM ad_org o WHERE o.ad_client_id = :clientId AND o.ad_org_id <> '0'"
+          + " AND NOT EXISTS (SELECT 1 FROM ad_role_orgaccess ra WHERE ra.ad_role_id = :roleId"
+          + " AND ra.isactive = 'Y' AND ad_isorgincluded(o.ad_org_id, ra.ad_org_id, :clientId)"
+          + " <> -1)";
+
+  /**
    * Checks whether the current role has (read) access to the given AD window.
    *
    * <p>Equivalent to {@link #hasWindowAccess(String, String)} with a {@code GET} method —

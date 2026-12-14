@@ -340,7 +340,7 @@ public class NeoFieldFilter {
       //   GET:  propToApiMap (propName → qualifier) for renameToApiKeys()
       // A property-path field (ETP-6148) has no column: its qualifier is its API key, and it is
       // collected apart, never into the column maps or the writable set.
-      String qualifier = sfField.getJavaQualifier();
+      String qualifier = apiKeyOf(sfField);
       String propertyPath = propertyPathOf(sfField);
       Property prop = propertyPath == null
           ? resolveProperty(sfField, dalEntity, dalEntityName)
@@ -371,6 +371,20 @@ public class NeoFieldFilter {
         }
       }
     }
+  }
+
+  /**
+   * The field's API key as the push stored it in {@code ETGO_SF_FIELD.JAVA_QUALIFIER}: the name the
+   * client sends and receives. That column shares its accessor with the legacy handler binding of
+   * {@code ETGO_SF_ENTITY}, which the extension guardrail counts per file; this is the one reading
+   * of it as an API key, shared with the declared-constraint rules (ETP-4558), so a field's key is
+   * never read as a customization binding.
+   *
+   * @param sfField the field row
+   * @return the stored API key, possibly {@code null}
+   */
+  public static String apiKeyOf(SFField sfField) {
+    return sfField.getJavaQualifier();
   }
 
   /** Adds an included property-path field to {@code pathBuilder}, under its API key. */

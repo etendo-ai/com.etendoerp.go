@@ -39,6 +39,7 @@ import org.apache.logging.log4j.Logger;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.NeoWriteChannel;
 
 /**
  * Backend observability facade for NEO authoritative events and timings.
@@ -140,6 +141,13 @@ public class NeoTelemetryService {
   private static final String PROP_AI_RECOMMENDATION_ACCEPTED = "ai_recommendation_accepted";
   private static final String PROP_ADJUSTED = "adjusted";
   /**
+   * ETP-6615: seconds a confirmed invoice inbox document took, split in the machine's reading, the
+   * person's review and their sum. Doubles of one decimal, bounded to one day.
+   */
+  private static final String PROP_EXTRACTION_SECONDS = "extraction_seconds";
+  private static final String PROP_REVIEW_SECONDS = "review_seconds";
+  private static final String PROP_PROCESSING_SECONDS = "processing_seconds";
+  /**
    * Customer portal KPI property keys (ETP-6209, {@code PortalKpiTelemetry}). Shape only:
    * {@code third_party} is a keyed HMAC pseudonym of the customer (never its id or name), the rest
    * are fixed vocabularies — the document type, the link's origin, the email piece.
@@ -166,6 +174,8 @@ public class NeoTelemetryService {
   private static final String PROP_DIRECTION = "direction";
   private static final String PROP_INVOICE_COUNT = "invoice_count";
   private static final String PROP_IS_REGENERATION = "is_regeneration";
+  /** ETP-6247 — SEPA scheme of the downloaded file: CORE or B2B (collection), SCT (payment). */
+  private static final String PROP_SCHEME = "scheme";
   /**
    * ETP-6365 — the Currency Conversion KPI events ({@code CurrencyConversionKpiTelemetry}).
    * {@code currency} is an ISO code (three upper-case letters or digits, {@link #CURRENCY_PATTERN});
@@ -250,11 +260,15 @@ public class NeoTelemetryService {
       PROP_DIRECTION,
       PROP_INVOICE_COUNT,
       PROP_IS_REGENERATION,
+      PROP_SCHEME,
       PROP_ROLE_GROUPS,
       PROP_CURRENCY,
       PROP_INVOICE_TYPE,
       PROP_CURRENCY_ORIGIN,
       PROP_ADJUSTED,
+      PROP_EXTRACTION_SECONDS,
+      PROP_REVIEW_SECONDS,
+      PROP_PROCESSING_SECONDS,
       PROP_THIRD_PARTY,
       PROP_ENTRY_DOC_TYPE,
       PROP_ORIGIN,
@@ -271,6 +285,8 @@ public class NeoTelemetryService {
       PROP_LOCATION,
       "category",
       "channel",
+      // ETP-6557: the agent chat conversation an MCP call of the Etendo copilot belongs to.
+      "conversationKey",
       "count",
       PROP_CORRECT_COUNT,
       PROP_CRITICAL,
@@ -478,6 +494,8 @@ public class NeoTelemetryService {
     properties.put("operation", operationFor(context.getHttpMethod()));
     properties.put("status", statusFor(response, error));
     properties.put(PROP_DURATION_MS, durationMillis(startedAt, nanoClock.getAsLong()));
+    // ETP-6557: rest, mcp, rest_batch or mcp_batch — which caller family made the write.
+    properties.put("channel", NeoWriteChannel.current());
     if (response != null) {
       properties.put(PROP_HTTP_STATUS, response.getHttpStatus());
     }
@@ -527,6 +545,7 @@ public class NeoTelemetryService {
     vocabularies.put(PROP_PURPOSE, new HashSet<>(Arrays.asList("preview", "download")));
     vocabularies.put(PROP_REFERENCE, new HashSet<>(Arrays.asList("learnMore", "startFree")));
     vocabularies.put(PROP_LOCATION, new HashSet<>(Arrays.asList("header", "mobile", "rail")));
+    vocabularies.put(PROP_SCHEME, new HashSet<>(Arrays.asList("CORE", "B2B", "SCT")));
     vocabularies.put(PROP_INVOICE_TYPE, new HashSet<>(Arrays.asList("sales", "purchase")));
     vocabularies.put(PROP_CURRENCY_ORIGIN, new HashSet<>(Arrays.asList("manual", "auto")));
     // doc_type and origin predate these and other events may use them: left as plain strings.
@@ -654,6 +673,10 @@ public class NeoTelemetryService {
     // ETP-6247: distinct invoices of one remittance.
     bounds.put(PROP_INVOICE_COUNT, new NumericBounds(0, 1000000));
     bounds.put(PROP_HTTP_STATUS, new NumericBounds(100, 599));
+    // ETP-6615: seconds of one invoice inbox document; a day is far beyond any real value.
+    bounds.put(PROP_EXTRACTION_SECONDS, new NumericBounds(0, 86400));
+    bounds.put(PROP_REVIEW_SECONDS, new NumericBounds(0, 86400));
+    bounds.put(PROP_PROCESSING_SECONDS, new NumericBounds(0, 86400));
     bounds.put("position", new NumericBounds(0, 1000000));
     bounds.put(PROP_REQ_BYTES, new NumericBounds(0, 1000000000));
     bounds.put(PROP_RESP_BYTES, new NumericBounds(0, 1000000000));

@@ -317,6 +317,41 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   @Test
+  @DisplayName("the supplier of the invoice is persisted on the row when the vendor is matched (ETP-6361)")
+  void aMatchedSupplierIsPersistedOnTheRow() throws Exception {
+    BusinessPartner supplier = mock(BusinessPartner.class);
+    when(invoice.getBusinessPartner()).thenReturn(supplier);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(row).setBusinessPartner(supplier);
+  }
+
+  @Test
+  @DisplayName("the supplier CREATED by the confirmation is persisted on the row, so the supplier filter finds it (ETP-6361)")
+  void aCreatedSupplierIsPersistedOnTheRow() throws Exception {
+    when(invoice.getBusinessPartner()).thenReturn(createdSupplier);
+
+    InvoiceInboxConfirmWork.Done done = run(document(NEW_VENDOR, EXISTING_LINE));
+
+    assertTrue(done.createdVendor);
+    InOrder order = inOrder(row);
+    order.verify(row).setInvoice(invoice);
+    order.verify(row).setBusinessPartner(createdSupplier);
+    order.verify(row).setStatus("CONFIRMED");
+  }
+
+  @Test
+  @DisplayName("an invoice that reports no supplier never blanks the one the row already had")
+  void aMissingSupplierLeavesTheRowAsItWas() throws Exception {
+    when(invoice.getBusinessPartner()).thenReturn(null);
+
+    run(document(LINKED, EXISTING_LINE));
+
+    verify(row, never()).setBusinessPartner(any());
+  }
+
+  @Test
   @DisplayName("everything is written before the completion: file attached, row linked CONFIRMED, then completed once")
   void theOrderOfTheUnit() throws Exception {
     run(document(LINKED, EXISTING_LINE));
@@ -362,6 +397,36 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   // ------------------------------------------------------------------ master data
+
+  private static final String VENDOR_WITH_REGION = "{state:'new',extracted:{name:'Acme',taxId:'B1',"
+      + "address:'Calle 1',city:'Madrid',countryName:'Spain',region:'R_MD',regionName:'Madrid'}}";
+
+  @Test
+  @DisplayName("ETP-6361: the typed countryName and a region of that country are seeded on the address")
+  void theCheckedRegionIsSeeded() throws Exception {
+    when(lookups.regionById("R_MD")).thenReturn(
+        Optional.of(new OcrLookups.RegionRef("R_MD", "Madrid", "C_ES")));
+
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+
+    JSONObject body = opAt(0, 1).getJSONObject("body");
+    assertEquals("C_ES", body.getString("country"));
+    assertEquals("R_MD", body.getString("region"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: a stale region (gone, or of another country) is left out so the confirm cannot fail on it")
+  void aStaleRegionIsLeftOut() throws Exception {
+    when(lookups.regionById("R_MD")).thenReturn(
+        Optional.of(new OcrLookups.RegionRef("R_MD", "Madrid", "C_FR")));
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+    assertFalse(opAt(0, 1).getJSONObject("body").has("region"), "another country");
+
+    batches.clear();
+    when(lookups.regionById("R_MD")).thenReturn(Optional.empty());
+    run(document(VENDOR_WITH_REGION, EXISTING_LINE));
+    assertFalse(opAt(0, 1).getJSONObject("body").has("region"), "gone");
+  }
 
   @Test
   @DisplayName("a new vendor and a new product: the vendor and its address, then the product, in one batch; the invoice uses the created ids")
@@ -479,6 +544,23 @@ class InvoiceInboxConfirmWorkTest {
   }
 
   @Test
+  @DisplayName("ETP-6361: flag ON, a new vendor without a street is a vendor_address_incomplete failure with its fields, nothing created")
+  void aNewVendorWithoutAStreetUnderTheStructuredFlag() throws Exception {
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(true);
+
+      InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+          () -> run(document("{state:'new',extracted:{name:'Acme',city:'Madrid',postalCode:'28001'}}",
+              EXISTING_LINE)));
+
+      assertEquals("vendor_address_incomplete", stop.detail().code());
+      assertEquals(java.util.List.of("address"), stop.detail().params().get("fields"));
+    }
+    assertTrue(batches.isEmpty());
+  }
+
+  @Test
   @DisplayName("a linked vendor of another client, or without an address now, is vendor_address_missing")
   void aLinkedVendorThatCannotBeUsed() throws Exception {
     tenant.when(() -> TenantOwnership.loadOwnedByClient(eq(BusinessPartner.class), anyString()))
@@ -550,6 +632,31 @@ class InvoiceInboxConfirmWorkTest {
       assertEquals(c[2], stop.detail().params().get("step"));
       assertEquals("Name is required", stop.detail().params().get("reason"));
       assertNull(stop.refusal());
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: the address handler's required-field refusal is vendor_address_incomplete only under the structured flag")
+  void addressHandlerRefusalMappingFollowsTheFlag() throws Exception {
+    for (boolean structured : new boolean[] { true, false }) {
+      try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+          mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+        address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(structured);
+        batches.clear();
+        batchFailures.clear();
+        batchFailures.add(failureOf("loc", "Missing required field(s): streetName", null));
+
+        InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+            () -> run(document(NEW_VENDOR, EXISTING_LINE)));
+
+        if (structured) {
+          assertEquals("vendor_address_incomplete", stop.detail().code());
+          assertEquals(java.util.List.of("address"), stop.detail().params().get("fields"));
+        } else {
+          assertEquals("step_failed", stop.detail().code());
+          assertEquals("Missing required field(s): streetName", stop.detail().params().get("reason"));
+        }
+      }
     }
   }
 
@@ -739,6 +846,38 @@ class InvoiceInboxConfirmWorkTest {
     assertEquals("refused", stop.detail().code());
     assertEquals("Period is closed", stop.detail().params().get("message"));
     scope.verify(NeoBatchScope::runAfterCommitActions, never());
+  }
+
+  @Test
+  @DisplayName("a completion refusal that names AD message keys (closed period) stores them as the identity (ETP-6361)")
+  void aRefusalOfTheCompletionCarriesItsMessageKeys() throws Exception {
+    completion.when(() -> InvoiceCompletionService.completeInvoiceOrThrow(anyString(), any()))
+        .thenThrow(new InvoiceCompletionService.CompletionRefusal(
+            "The Period does not exist or it is not opened", java.util.List.of("PeriodNotAvailable")));
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(LINKED, EXISTING_LINE)));
+
+    assertEquals("refused", stop.detail().code());
+    assertEquals("The Period does not exist or it is not opened", stop.detail().params().get("message"));
+    assertEquals(java.util.List.of("PeriodNotAvailable"), stop.detail().params().get("messageKeys"));
+  }
+
+  @Test
+  @DisplayName("a refused creation step that names AD message keys stores them next to its reason (ETP-6361)")
+  void aRefusedStepCarriesItsMessageKeys() throws Exception {
+    JSONObject nested = new JSONObject().put("message", "The Period does not exist or it is not opened")
+        .put("messageKeys", new JSONArray("[\"PeriodNotAvailable\"]"));
+    batchFailures.add(new JSONObject().put("committed", false)
+        .put("failedAt", new JSONObject().put("id", "inv"))
+        .put("error", new JSONObject().put("message", "Batch failed")
+            .put("detail", new JSONObject().put("error", nested))));
+
+    InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+        () -> run(document(LINKED, EXISTING_LINE)));
+
+    assertEquals("step_failed", stop.detail().code());
+    assertEquals(java.util.List.of("PeriodNotAvailable"), stop.detail().params().get("messageKeys"));
   }
 
   @Test

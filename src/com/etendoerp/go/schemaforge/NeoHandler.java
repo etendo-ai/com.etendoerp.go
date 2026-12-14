@@ -120,6 +120,26 @@ public interface NeoHandler {
   }
 
   /**
+   * Takes over the ordering and paging of a REST list {@code GET} that core's query builder cannot
+   * express (ETP-5977 POC).
+   *
+   * <p>Core sorts only by an entity property or {@code fn(property)}; it cannot order by a value in a
+   * child table. A customization that supports such an ordering reads the page itself and returns the
+   * ids in order (with an exact total when the request asked for one); {@code NeoCrudHandler} then
+   * loads those rows through core, keeping the field filtering and identifiers of the normal list, and
+   * returns them in that order. The customization must apply the same tenant filters and
+   * {@link #readPredicates} as the default list, and must validate every request value it uses: it
+   * runs only for requests that name it (return {@code null} for any other).</p>
+   *
+   * @param context the list read context
+   * @return the page, or {@code null} to let the default list path run
+   * @throws IllegalArgumentException when a request value it owns is invalid (answered as HTTP 400)
+   */
+  default NeoListPage listPage(NeoContext context) {
+    return null;
+  }
+
+  /**
    * Declares list-filter keys that must be evaluated on another property of the same entity
    * (ETP-5705).
    *
@@ -467,6 +487,25 @@ public interface NeoHandler {
    * @return the property names left empty on create; empty by default
    */
   default Set<String> createUnsetFields() {
+    return Collections.emptySet();
+  }
+
+  /**
+   * Declares the DAL property names this customization withholds from {@code etendo_schema} for the
+   * caller right now (ETP-6413): fields the UI hides by configuration — an accounting dimension
+   * deactivated in the accounting schema — which the schema would otherwise advertise as editable.
+   *
+   * <p>Unlike the declarations above this one is evaluated per request: the answer depends on the
+   * caller's client and organization, never on the entity alone. The customization that declares a
+   * field here refuses a value for it on write with a 422 (see {@code InactiveDimensionFence}); the
+   * schema and the write path must say the same thing. Reads are not affected.</p>
+   *
+   * <p>Reader: {@code etendo_schema}, which leaves the names out of every view, as it does for a
+   * field the spec excludes.</p>
+   *
+   * @return the property names to withhold; empty by default
+   */
+  default Set<String> schemaWithheldFields() {
     return Collections.emptySet();
   }
 

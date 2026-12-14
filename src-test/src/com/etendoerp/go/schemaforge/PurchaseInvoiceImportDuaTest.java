@@ -25,9 +25,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Date;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.After;
@@ -47,6 +50,8 @@ import org.openbravo.module.sii.utils.SIIUtils;
  * check — DUA and DUA date required unless Multiple DUA, only for an organization that files SII
  * for the invoice (independent of the SII invoice type) — and the flag gate on turning the check
  * on. By default the organization files SII (adopted before the invoice's accounting date).
+ * Also the SII invoice type F5 an import with the check on gets on the MCP / API paths (QA
+ * CP-21b): on a header write, before completion, and its governed-field declaration.
  *
  * @covers com.etendoerp.go.schemaforge.PurchaseInvoiceImportDua
  */
@@ -451,5 +456,249 @@ public class PurchaseInvoiceImportDuaTest {
     JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
 
     assertNull(PurchaseInvoiceImportDua.checkHeaderWrite(crud("PATCH", INVOICE_ID, body)));
+  }
+
+  // ── QA CP-21b: an import of an SII organization is written as F5 ─────────────────────────
+
+  private void storedImportDraft(String type) {
+    when(stored.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(true);
+    when(stored.getAeatsiiClaveTipoFc()).thenReturn(type);
+    when(stored.getDocumentStatus()).thenReturn("DR");
+    when(stored.isProcessed()).thenReturn(false);
+    when(stored.isAeatsiiIssent()).thenReturn(false);
+  }
+
+  private static NeoContext complete(String recordId) throws Exception {
+    return NeoContext.builder().specName("purchase-invoice").entityName("header")
+        .httpMethod("POST").endpointType(NeoEndpointType.ACTION)
+        .fieldName("documentAction").recordId(recordId)
+        .requestBody(new JSONObject().put("docAction", "CO")).build();
+  }
+
+  @Test
+  public void aCreateWithTheCheckOnAndNoTypeGetsF5() throws Exception {
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, true)
+        .put(PurchaseInvoiceImportDua.FIELD_DUA, "26ES00281234567890")
+        .put(PurchaseInvoiceImportDua.FIELD_DUA_DATE, "2026-11-01");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("POST", null, body));
+
+    assertEquals("F5", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void aCreateWithTheCheckOnAndTheCalloutF1GetsF5() throws Exception {
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, true)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F1");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("POST", null, body));
+
+    assertEquals("F5", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void anExplicitLcIsKept() throws Exception {
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, true)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "LC");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("POST", null, body));
+
+    assertEquals("LC", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void aNonSiiOrgKeepsItsType() throws Exception {
+    when(siiConfig.isAcogidaAlSII()).thenReturn(false);
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, true);
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("POST", null, body));
+
+    assertFalse(body.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingWithF1IsNotTurnedBackIntoF5() throws Exception {
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F1");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, body));
+
+    assertEquals("F1", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingAnF5DraftAloneWritesF1AndDeclaresIt() throws Exception {
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+    NeoContext context = crud("PATCH", INVOICE_ID, body);
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(context);
+
+    assertEquals("F1", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+    Map<?, ?> written = (Map<?, ?>) context.getAttribute(NeoContext.ATTR_SERVER_WRITTEN_FIELDS);
+    assertEquals("F5", written.get(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingAnLcDraftWritesF1() throws Exception {
+    storedImportDraft("LC");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, "N");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PUT", INVOICE_ID, body));
+
+    assertEquals("F1", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingWithTheFlagOffStillWritesF1() throws Exception {
+    flag.when(SiiImportDuaFlag::isEnabled).thenReturn(false);
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, body));
+
+    assertEquals("F1", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingWithAnExplicitTypeKeepsTheCallersType() throws Exception {
+    storedImportDraft("F5");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "LC");
+    NeoContext context = crud("PATCH", INVOICE_ID, body);
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(context);
+
+    assertEquals("LC", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+    assertNull(context.getAttribute(NeoContext.ATTR_SERVER_WRITTEN_FIELDS));
+  }
+
+  @Test
+  public void uncheckingOnMcpLooksAtTheCallersOwnKeys() throws Exception {
+    storedImportDraft("F5");
+    // The callout re-fire may have put a type in the body; the caller sent only the check.
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F5");
+    NeoContext context = crud("PUT", INVOICE_ID, body);
+    context.setAttribute(NeoContext.ATTR_CLIENT_SENT_VALUES,
+        new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false));
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(context);
+
+    assertEquals("F1", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingKeepsTheTypeOutsideSiiLockedOrNotStoredOn() throws Exception {
+    // Organization that does not file SII.
+    storedImportDraft("F5");
+    when(siiConfig.isAcogidaAlSII()).thenReturn(false);
+    JSONObject noSii = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, noSii));
+    assertFalse(noSii.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+
+    // Invoice date before the SII adoption date.
+    when(siiConfig.isAcogidaAlSII()).thenReturn(true);
+    when(siiConfig.getFechaAcogidaSII()).thenReturn(new Date(Long.MAX_VALUE / 2));
+    JSONObject beforeAdoption = new JSONObject()
+        .put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, beforeAdoption));
+    assertFalse(beforeAdoption.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+    when(siiConfig.getFechaAcogidaSII()).thenReturn(new Date(0L));
+
+    // Already sent to SII.
+    when(stored.isAeatsiiIssent()).thenReturn(true);
+    JSONObject sent = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, sent));
+    assertFalse(sent.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+    when(stored.isAeatsiiIssent()).thenReturn(false);
+
+    // A legacy F5 whose stored check is off: sending false is not turning it off.
+    when(stored.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(false);
+    JSONObject legacy = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, legacy));
+    assertFalse(legacy.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void uncheckingAnF1DraftLeavesTheType() throws Exception {
+    storedImportDraft("F1");
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, false);
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, body));
+
+    assertFalse(body.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void anUpdateOfAStoredImportDraftOnF1GetsF5() throws Exception {
+    storedImportDraft("F1");
+    JSONObject body = new JSONObject().put("description", "x");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, body));
+
+    assertEquals("F5", body.getString(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void anUpdateOfACompletedInvoiceIsLeftAlone() throws Exception {
+    storedImportDraft("F1");
+    when(stored.getDocumentStatus()).thenReturn("CO");
+    JSONObject body = new JSONObject().put("description", "x");
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("PATCH", INVOICE_ID, body));
+
+    assertFalse(body.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void withTheFlagOffTheTypeIsLeftAlone() throws Exception {
+    flag.when(SiiImportDuaFlag::isEnabled).thenReturn(false);
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, true);
+
+    PurchaseInvoiceImportDua.applyImportInvoiceType(crud("POST", null, body));
+
+    assertFalse(body.has(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+  }
+
+  @Test
+  public void completingAStoredImportDraftOnF1WritesF5First() throws Exception {
+    storedImportDraft("F1");
+
+    PurchaseInvoiceImportDua.alignInvoiceTypeBeforeCompletion(complete(INVOICE_ID));
+
+    verify(stored).setAeatsiiClaveTipoFc("F5");
+    verify(dal).flush();
+  }
+
+  @Test
+  public void completingAStoredLcImportKeepsLc() throws Exception {
+    storedImportDraft("LC");
+
+    PurchaseInvoiceImportDua.alignInvoiceTypeBeforeCompletion(complete(INVOICE_ID));
+
+    verify(stored, never()).setAeatsiiClaveTipoFc(any());
+  }
+
+  @Test
+  public void completingAnInvoiceWithoutTheCheckKeepsItsType() throws Exception {
+    storedImportDraft("F1");
+    when(stored.get(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA)).thenReturn(false);
+
+    PurchaseInvoiceImportDua.alignInvoiceTypeBeforeCompletion(complete(INVOICE_ID));
+
+    verify(stored, never()).setAeatsiiClaveTipoFc(any());
+  }
+
+  @Test
+  public void anImportTypeSentWithTheCheckOnIsGovernedOnCreate() throws Exception {
+    JSONObject body = new JSONObject().put(PurchaseInvoiceImportDua.FIELD_IMPORT_DUA, true)
+        .put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F5");
+
+    assertTrue(PurchaseInvoiceImportDua.governedCreateFields(crud("POST", null, body))
+        .contains(PurchaseInvoiceImportDua.FIELD_SII_TYPE));
+    assertTrue(PurchaseInvoiceImportDua.governedCreateFields(crud("POST", null,
+        new JSONObject().put(PurchaseInvoiceImportDua.FIELD_SII_TYPE, "F5"))).isEmpty());
   }
 }

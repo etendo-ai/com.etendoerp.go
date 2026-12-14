@@ -92,6 +92,8 @@ abstract class EtendoGoJwtServletTestSupport {
     // The real switch reads AD_Preference. The paid-upgrade specs below were written for the
     // subscription model, so it is ON unless a spec says otherwise.
     servlet.subscriptionModelSwitch = switchThatIs(true);
+    // ETP-6515 — the real passes read ETGO_ENV_ACCESS_GRANT; no spec here holds a pass.
+    servlet.accessPasses = mock(com.etendoerp.go.accounts.AccessPasses.class);
   }
 
   static SubscriptionModelSwitch switchThatIs(boolean on) {

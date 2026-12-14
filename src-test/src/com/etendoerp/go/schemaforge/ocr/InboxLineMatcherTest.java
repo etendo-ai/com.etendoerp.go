@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
@@ -33,13 +34,15 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Candidate;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Tax;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
 
 /**
  * The product and the tax of every line of an inbox document. The product follows the application's
- * review ({@code OcrProductMatch}): linked only on an exact name or a single top similarity of 90 %
- * or more, never on a lookalike. The tax waits for the vendor's address and is asked once per rate.
+ * review: linked as exact on a unique same name, chosen (suggested) from 70 % of whole-string
+ * similarity, ambiguous from 50 % to under 70 %, new below (ETP-6361); never linked by similarity
+ * alone. The tax waits for the vendor's address and is asked once per rate.
  *
  * @covers com.etendoerp.go.schemaforge.ocr.InboxLineMatcher
  */
@@ -135,63 +138,189 @@ class InboxLineMatcherTest {
     assertEquals("new", lines.getJSONObject(1).getJSONObject(PRODUCT).getString(STATE));
   }
 
-  // ---------------------------------------------------------------- products
-
-  @Test
-  @DisplayName("ETP-6051: a lookalike that shares only a code is never linked as a match, only suggested (Mosquetón vs Arnés ... QA5289)")
-  void aLookalikeIsOnlySuggested() throws Exception {
-    JSONObject product = product("Mosquetón HMS QA5289", new Candidate("P9", HARNESS, "72"));
-
-    assertEquals("linked", product.getString(STATE));
-    assertEquals("suggested", product.getString("matchedBy"), "chosen for the user, not matched");
-    assertEquals("P9", product.getString("id"));
-    assertEquals("P9", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
-    assertEquals("72", product.getJSONArray("candidates").getJSONObject(0).getString("similarity"));
+  /**
+   * A candidate as the search reports it: the score ({@code similarity_percent}, here always 100 to show
+   * it is NOT what the inbox reads) and the whole-string similarity ({@code text_similarity_percent}).
+   */
+  private static Candidate cand(String id, String name, String textSimilarity) {
+    return new Candidate(id, name, "100", textSimilarity, "fuzzy");
   }
 
   @Test
-  @DisplayName("ETP-5654: 95 % and 92 %: the single top, above 90 %, is linked by similarity")
-  void aSingleTopAboveTheThresholdIsLinked() throws Exception {
-    JSONObject product = product("Servicio web", new Candidate("P1", "Servicios web", "95"),
-        new Candidate("P2", "Servicio webs pro", "92"));
+  void aUniqueSupplierMemoryWinsOverTheCatalog() throws Exception {
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("P-MEM", "Catalog A", 1))));
+    lookups.products = List.of(List.of(cand("P-CAT", "Vendor description", "100")));
 
+    JSONObject product = matcher.review(items("Vendor description"), "SUPPLIER", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+
+    assertEquals("SUPPLIER", lookups.historyVendor);
     assertEquals("linked", product.getString(STATE));
-    assertEquals("P1", product.getString("id"));
-    assertEquals("Servicios web", product.getString("name"));
-    assertEquals("similarity", product.getString("matchedBy"));
+    assertEquals("P-MEM", product.getString("id"));
+    assertEquals("history", product.getString("matchedBy"));
+  }
+
+  @Test
+  void conflictingHistoryWithNoCertainCatalogResultRequiresAChoice() throws Exception {
+    lookups.history = Optional.of(List.of(List.of(
+        new HistoryProduct("P1", "Catalog A", 2), new HistoryProduct("P2", "Catalog B", 1))));
+
+    JSONObject product = matcher.review(items("Vendor description"), "SUPPLIER", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
     assertEquals(2, product.getJSONArray("candidates").length());
   }
 
   @Test
-  @DisplayName("ETP-6051: two candidates tied at 93 % are only suggested: the first is chosen, both stay listed")
-  void aTieIsOnlySuggested() throws Exception {
-    JSONObject product = product("Servicio web", new Candidate("P1", "Servicios web", "93"),
-        new Candidate("P2", "Servicio webs", "93"));
+  @DisplayName("ETP-6361: with the supplier memory on, a 60 % catalog candidate is ambiguous too: listed, nothing chosen")
+  void aDoubtfulCandidateWithMemoryOnIsAmbiguous() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+
+    JSONObject product = product("Meter", cand("P1", "Cubic Meter", "60"));
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+    assertEquals(1, product.getJSONArray("candidates").length());
+  }
+
+  @Test
+  @DisplayName("ETP-6361: with the memory on there is no auto link by similarity or typo: 88 % is only suggested")
+  void memoryOnHasNoSimilarityOrTypoLink() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+
+    JSONObject similarity = product("Bolsa de pellets",
+        new Candidate("P1", "Bolsa especial de pellets", "96", "88", "fuzzy"),
+        new Candidate("P2", "Pellets industriales", "95", "73", "fuzzy"));
+    assertEquals("suggested", similarity.getString("matchedBy"));
+
+    JSONObject typo = product("Tornilo M8", cand("P3", "Tornillo M8", "62"),
+        cand("P4", "Tornillo M9", "62"));
+    assertEquals("ambiguous", typo.getString(STATE), "62 % is a doubtful candidate, not a typo link");
+    assertTrue(typo.isNull("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6361: with the memory on, the one candidate the search marks equal is linked as exact")
+  void memoryOnLinksTheOneCandidateTheSearchMarksEqual() throws Exception {
+    lookups.history = Optional.of(List.of(List.of()));
+
+    JSONObject product = product("IVA 18% (+4%)",
+        new Candidate("P1", "IVA 18%", "100", "80", "exact"), cand("P2", "IVA 18% otro", "75"));
+
+    assertEquals("exact", product.getString("matchedBy"));
+    assertEquals("P1", product.getString("id"));
+  }
+
+  // ---------------------------------------------------------------- products (ETP-6361)
+
+  @Test
+  @DisplayName("the products are asked for ten candidates per line, more than the three that are kept")
+  void tenCandidatesAreAsked() throws Exception {
+    product("Servicio web");
+
+    assertEquals(List.of(10), lookups.productLimits);
+  }
+
+  @Test
+  @DisplayName("the similarity read is the whole-string one: a contained text scoring 100 in the search is only as good as its text similarity")
+  void theWholeStringSimilarityIsRead() throws Exception {
+    JSONObject product = product("Mesa de Oficina",
+        new Candidate("P1", "Mesa de Oficina Grande Roble", "100", "48.5", "fuzzy"));
+
+    assertEquals("new", product.getString(STATE), "48.5 % is under the floor even though the score is 100");
+    assertEquals(0, product.getJSONArray("candidates").length());
+  }
+
+  @Test
+  @DisplayName("the candidates are re-ranked by whole-string similarity, not in the order the search gave, and three are kept")
+  void candidatesAreReRankedAndCapped() throws Exception {
+    JSONObject product = product("Mesa",
+        cand("P1", "Mesa grande", "52"), cand("P2", "Mesa pequena", "71"), cand("P3", "Mesa alta", "90"),
+        cand("P4", "Mesa baja", "65"), cand("P5", "Mesa", "49.99"));
+
+    JSONArray candidates = product.getJSONArray("candidates");
+    assertEquals(3, candidates.length());
+    assertEquals("P3", candidates.getJSONObject(0).getString("id"));
+    assertEquals("P2", candidates.getJSONObject(1).getString("id"));
+    assertEquals("P4", candidates.getJSONObject(2).getString("id"));
+    assertEquals(90.0, candidates.getJSONObject(0).getDouble("similarity"), 0.0);
+  }
+
+  @Test
+  @DisplayName("the best from 70 % is linked as suggested with its similarity on the line and on every candidate")
+  void fromSeventyTheBestIsSuggested() throws Exception {
+    JSONObject product = product("Servicio web", cand("P1", "Servicios web", "93.75"),
+        cand("P2", "Servicio webs pro", "70"));
 
     assertEquals("linked", product.getString(STATE));
     assertEquals("suggested", product.getString("matchedBy"));
     assertEquals("P1", product.getString("id"));
     assertEquals("Servicios web", product.getString("name"));
+    assertEquals(93.75, product.getDouble("similarity"), 0.0);
     assertEquals(2, product.getJSONArray("candidates").length());
+    assertEquals(70.0, product.getJSONArray("candidates").getJSONObject(1).getDouble("similarity"), 0.0);
   }
 
   @Test
-  @DisplayName("the threshold is 90 %: 90 is a match by similarity, 89.9 only a suggestion")
-  void theThresholdIsNinety() throws Exception {
-    JSONObject atNinety = product("Servicio web", new Candidate("P1", "Servicios web", "90"));
-    JSONObject belowNinety = product("Servicio web", new Candidate("P1", "Servicios web", "89.9"));
+  @DisplayName("there is no link by similarity any more: even a single 99 % candidate is only suggested")
+  void noAutoLinkBySimilarity() throws Exception {
+    JSONObject product = product("Servicio web", cand("P1", "Servicios web", "99"));
 
-    assertEquals("linked", atNinety.getString(STATE));
-    assertEquals("similarity", atNinety.getString("matchedBy"));
-    assertEquals("linked", belowNinety.getString(STATE));
-    assertEquals("suggested", belowNinety.getString("matchedBy"));
+    assertEquals("suggested", product.getString("matchedBy"));
+  }
+
+  @Test
+  @DisplayName("band edges: 70 is suggested, 69.99 is ambiguous; 50 is ambiguous, 49.99 is new")
+  void theBandEdges() throws Exception {
+    assertEquals("linked", product("Servicio web", cand("P1", "Servicios", "70")).getString(STATE));
+    JSONObject ambiguous = product("Servicio web", cand("P1", "Servicios", "69.99"));
+    assertEquals("ambiguous", ambiguous.getString(STATE));
+    assertEquals("ambiguous", product("Servicio web", cand("P1", "Servicios", "50")).getString(STATE));
+    assertEquals("new", product("Servicio web", cand("P1", "Servicios", "49.99")).getString(STATE));
+  }
+
+  @Test
+  @DisplayName("an ambiguous product lists the candidates, chooses none and carries the best similarity")
+  void ambiguousListsAndChoosesNone() throws Exception {
+    JSONObject product = product("Servicio web", cand("P1", "Servicios web", "63"),
+        cand("P2", "Servicio webs pro", "55"));
+
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+    assertFalse(product.has("matchedBy"));
+    assertEquals(63.0, product.getDouble("similarity"), 0.0);
+    assertEquals(2, product.getJSONArray("candidates").length());
+    assertFalse(product.has("new"), "an ambiguous product gets no new block");
+  }
+
+  @Test
+  @DisplayName("a lookalike that shares only a code is suggested only when its whole-string similarity reaches 70 %")
+  void aLookalikeIsOnlySuggested() throws Exception {
+    JSONObject product = product("Mosquetón HMS QA5289", cand("P9", HARNESS, "72"));
+
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("suggested", product.getString("matchedBy"), "chosen for the user, not matched");
+    assertEquals("P9", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ties are deterministic: the same similarity is ordered by name (case-insensitive) then id")
+  void aTieIsOrderedByName() throws Exception {
+    JSONObject product = product("Servicio web", cand("P1", "Servicios web", "93"),
+        cand("P2", "servicio webs", "93"), cand("P0", "Servicio web pro", "93"));
+
+    assertEquals("suggested", product.getString("matchedBy"));
+    assertEquals("P0", product.getString("id"));
+    assertEquals("P2", product.getJSONArray("candidates").getJSONObject(1).getString("id"));
+    assertEquals("P1", product.getJSONArray("candidates").getJSONObject(2).getString("id"));
   }
 
   @Test
   @DisplayName("an exact name, accents and case aside, is linked as exact whatever its similarity")
   void anExactNameIsLinkedAsExact() throws Exception {
-    JSONObject product = product("ARNES escalada QA5289 talla M",
-        new Candidate("P9", HARNESS, "60"));
+    JSONObject product = product("ARNES escalada QA5289 talla M", cand("P9", HARNESS, "60"));
 
     assertEquals("linked", product.getString(STATE));
     assertEquals("exact", product.getString("matchedBy"));
@@ -199,10 +328,10 @@ class InboxLineMatcherTest {
   }
 
   @Test
-  @DisplayName("ETP-6051: two exact names are only suggested: the first listed is chosen, the other stays a candidate")
+  @DisplayName("two exact names are only suggested: the first by name is chosen, the other stays a candidate")
   void twoExactNamesAreOnlySuggested() throws Exception {
-    JSONObject product = product(HARNESS, new Candidate("P8", "Arnes escalada QA5289 talla M", "99"),
-        new Candidate("P9", HARNESS, "99"));
+    JSONObject product = product(HARNESS, cand("P8", "Arnes escalada QA5289 talla M", "99"),
+        cand("P9", HARNESS, "99"));
 
     assertEquals("linked", product.getString(STATE));
     assertEquals("suggested", product.getString("matchedBy"));
@@ -211,14 +340,14 @@ class InboxLineMatcherTest {
   }
 
   @Test
-  @DisplayName("ETP-6051: the chosen suggestion is the first candidate with an id, in the order the search gave")
-  void theSuggestionIsTheFirstCandidateWithAnId() throws Exception {
-    JSONObject product = product("Servicio web", new Candidate(null, "Sin id", "80"),
-        new Candidate("P2", "Servicio webs", "70"), new Candidate("P3", "Servicios", "60"));
+  @DisplayName("a candidate without a whole-string similarity, or without an id, is never listed")
+  void candidatesWithoutSimilarityOrIdAreDropped() throws Exception {
+    JSONObject product = product("Servicio web", new Candidate("P1", "Servicios web", "100"),
+        new Candidate("P2", "Servicios web", "100", "not a number", "fuzzy"),
+        cand(null, "Sin id", "99"));
 
-    assertEquals("linked", product.getString(STATE));
-    assertEquals("suggested", product.getString("matchedBy"));
-    assertEquals("P2", product.getString("id"));
+    assertEquals("new", product.getString(STATE));
+    assertEquals(0, product.getJSONArray("candidates").length());
   }
 
   @Test
@@ -229,8 +358,7 @@ class InboxLineMatcherTest {
     assertTrue(none.isNull("id"));
     assertEquals(0, none.getJSONArray("candidates").length());
 
-    assertEquals("new", product("Brand new thing", new Candidate(null, "ghost", "99"))
-        .getString(STATE));
+    assertEquals("new", product("Brand new thing", cand(null, "ghost", "99")).getString(STATE));
   }
 
   // ---------------------------------------------------------------- the unit and the new-product defaults (ETP-6051)
@@ -306,7 +434,7 @@ class InboxLineMatcherTest {
   void aLinkedProductHasNoNewBlock() throws Exception {
     lookups.unitsByPrinted.put("kg", new OcrLookups.Party("U-KG", "Kilogramo"));
     lookups.defaultCategory = java.util.Optional.of(new OcrLookups.Party("C-DEF", "General"));
-    lookups.products = List.of(List.of(new Candidate("P1", "Widget", "99")));
+    lookups.products = List.of(List.of(cand("P1", "Widget", "99")));
 
     JSONObject line = matcher.review(itemsWithUnit("Widget", "kg"), LOCATION, DATE)
         .getJSONObject(0);
@@ -321,8 +449,8 @@ class InboxLineMatcherTest {
   @DisplayName("a suggested product never gets a new block")
   void aSuggestedProductHasNoNewBlock() throws Exception {
     lookups.defaultCategory = java.util.Optional.of(new OcrLookups.Party("C-DEF", "General"));
-    lookups.products = List.of(List.of(new Candidate("P1", "Widget", "99"),
-        new Candidate("P2", "Widget", "99")));
+    lookups.products = List.of(List.of(cand("P1", "Widget", "99"),
+        cand("P2", "Widget", "99")));
 
     JSONObject product = matcher.review(itemsWithUnit("Widget", "kg"), LOCATION, DATE)
         .getJSONObject(0).getJSONObject(PRODUCT);

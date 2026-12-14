@@ -363,6 +363,9 @@ public final class PaymentMethodSelectorSupport {
     boolean isReceipt = direction == PaymentMethodDirection.PAY_IN;
     criteria.add(Restrictions.eq(PaymentRegistrationService.paymentMethodAllowProperty(isReceipt),
         true));
+    // ETP-6247 (CP-54): the remittance return method is applied by the return process, never
+    // picked by a user. Existing records keep showing their method: only the option list changes.
+    criteria.add(Restrictions.eq(FIN_PaymentMethod.PROPERTY_ETARISRETURN, false));
     if (StringUtils.isNotBlank(search)) {
       criteria.add(Restrictions.ilike(FIN_PaymentMethod.PROPERTY_NAME, search, MatchMode.ANYWHERE));
     }

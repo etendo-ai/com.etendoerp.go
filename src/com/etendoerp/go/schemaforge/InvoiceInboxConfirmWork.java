@@ -40,12 +40,15 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.apache.commons.lang3.StringUtils;
+import org.openbravo.base.model.Property;
+import org.openbravo.model.common.invoice.InvoiceLine;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.Utility;
@@ -56,6 +59,7 @@ import org.openbravo.service.db.DalConnectionProvider;
 
 import com.etendoerp.go.schemaforge.data.IncomingDocument;
 import com.etendoerp.go.schemaforge.handlers.ContactTypeRules;
+import com.etendoerp.go.schemaforge.ocr.InvoiceInboxTotals;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 
 /**
@@ -93,6 +97,7 @@ final class InvoiceInboxConfirmWork {
   private static final String K_BUSINESS_PARTNER = "businessPartner";
   private static final String K_ERROR = "error";
   private static final String K_MESSAGE = "message";
+  private static final String K_MESSAGE_KEYS = "messageKeys";
 
   /**
    * A failure of the unit: a reason to record (an identifier with its parameters, plus its English
@@ -253,11 +258,24 @@ final class InvoiceInboxConfirmWork {
       return;
     }
     JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
+    List<InvoiceInboxConfirmSeeds.CountryRow> countries = InvoiceInboxLiveChecks.countries();
     String countryId = InvoiceInboxConfirmSeeds.countryId(
-        extracted == null ? "" : extracted.optString(InvoiceInboxConfirmSeeds.K_COUNTRY, ""),
-        InvoiceInboxLiveChecks.countries());
-    if (!S_NEW.equals(vendor.optString(K_STATE, ""))
-        || !InvoiceInboxConfirmSeeds.hasUsableAddress(extracted) || countryId == null) {
+        InvoiceInboxConfirmSeeds.printedCountry(extracted), countries);
+    if (!S_NEW.equals(vendor.optString(K_STATE, ""))) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    // The same rule the review told (ETP-6361): an identifier with the fields, never the raw
+    // "Missing required field(s): streetName" of the address handler.
+    InvoiceInboxAddressGap gap = InvoiceInboxAddressGap.of(extracted,
+        InvoiceInboxApplyVendorAddress.structuredEnabled(), () -> countries);
+    if (gap != null) {
+      // flag off: the refusal as before the flag; flag on: the identifier with the fields
+      if (gap.structured()) {
+        throw new Stop(gap.failure());
+      }
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    if (countryId == null) {
       throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
     }
     boolean categoryType = ContactTypeRules.isEnabled();
@@ -270,9 +288,25 @@ final class InvoiceInboxConfirmWork {
     ops.put(op(OP_VENDOR, SPEC_CONTACTS, K_BUSINESS_PARTNER, null, withOrganization(
         InvoiceInboxConfirmSeeds.vendorBody(extracted, categoryType, category))));
     ops.put(op(OP_ADDRESS, SPEC_CONTACTS, "locationAddress", OP_VENDOR,
-        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId)
+        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId,
+            checkedRegion(extracted, countryId))
             .put(K_BUSINESS_PARTNER, BatchService.REF_PREFIX + OP_VENDOR)));
     createdVendor = true;
+  }
+
+  /**
+   * The region of the address to create (ETP-6361): the stored one only while it still exists, is
+   * usable and belongs to the address' country; a stale or foreign one is left out rather than
+   * failing the confirm or storing an inconsistent address.
+   */
+  private String checkedRegion(JSONObject extracted, String countryId) {
+    String regionId = extracted == null ? "" : extracted.optString(InvoiceInboxConfirmSeeds.K_REGION,
+        "");
+    if (StringUtils.isBlank(regionId)) {
+      return null;
+    }
+    return lookups.regionById(regionId).filter(region -> countryId.equals(region.countryId()))
+        .map(OcrLookups.RegionRef::id).orElse(null);
   }
 
   private void planProducts(JSONArray ops) throws JSONException {
@@ -319,7 +353,30 @@ final class InvoiceInboxConfirmWork {
           resolvedTax(line));
       ops.put(op(OP_LINE + i, SPEC_INVOICE, "Lines", OP_INVOICE, body));
     }
-    return runOps(ops).get(OP_INVOICE);
+    Map<String, String> created = runOps(ops);
+    JSONArray extraction = InvoiceInboxSourceText.originalLines(row.getExtractedData());
+    if (extraction != null && extraction.length() > 0) {
+      PurchaseInvoiceProductHistory.memoryColumn()
+          .ifPresent(column -> saveOcrMemory(column, created, extraction));
+    }
+    return created.get(OP_INVOICE);
+  }
+
+  private void saveOcrMemory(Property column, Map<String, String> created, JSONArray extraction) {
+    for (int i = 0; i < lines.length(); i++) {
+      String value = InvoiceInboxSourceText.forLine(extraction, lines.optJSONObject(i),
+          column.getFieldLength());
+      if (value == null) {
+        continue;
+      }
+      String lineId = created.get(OP_LINE + i);
+      InvoiceLine invoiceLine = lineId == null ? null
+          : OBDal.getInstance().get(InvoiceLine.class, lineId);
+      if (invoiceLine == null) {
+        throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.COMPLETION_ERROR));
+      }
+      invoiceLine.set(column.getName(), value);
+    }
   }
 
   private JSONObject headerBody() throws JSONException {
@@ -377,6 +434,7 @@ final class InvoiceInboxConfirmWork {
       invoice.setDescription(head + note);
     }
     OBDal.getInstance().save(invoice);
+    applyGlobalDiscount(invoice);
     InvoiceInboxConfirmVerify.verify(invoice, header, lines);
     InvoiceInboxConfirmAttachment.attach(rowId, invoiceId);
     link(invoice);
@@ -386,13 +444,38 @@ final class InvoiceInboxConfirmWork {
     complete(invoiceId);
   }
 
+  /**
+   * The document-level discount (ETP-6361), as completing a purchase invoice with a total discount
+   * does: the percent goes to {@code etgoTotalDiscount} and {@link TotalDiscountService#recalculate}
+   * creates the negative discount line of each tax group (HALF_UP per group). Done before the
+   * verification, so the totals the engine now holds are the ones the model computes with the same
+   * discount. A document without a usable discount does nothing; the service never throws (it logs),
+   * so a failure to create the lines shows up as a totals divergence in the verification.
+   */
+  private void applyGlobalDiscount(Invoice invoice) {
+    BigDecimal percent = InvoiceInboxTotals.headerDiscount(header);
+    if (percent == null || percent.signum() <= 0 || !InvoiceInboxTotals.isValidGlobalDiscount(percent)) {
+      return;
+    }
+    invoice.setEtgoTotalDiscount(percent);
+    OBDal.getInstance().save(invoice);
+    OBDal.getInstance().flush();
+    WeldUtils.getInstanceFromStaticBeanManager(TotalDiscountService.class)
+        .recalculate(invoice.getId(), true);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().getSession().refresh(invoice);
+  }
+
   /** The completion: its business refusals are translated and safe to show; infrastructure ones are not. */
   private static void complete(String invoiceId) {
     try {
       InvoiceCompletionService.completeInvoiceOrThrow(invoiceId, OBContext.getOBContext());
     } catch (OBException e) {
       // The message is built by the completion (already translated): it cannot be an identifier.
-      throw new Stop(InvoiceInboxFailureDetail.ofRefusal(e.getMessage()));
+      // Its message keys (a closed period names PeriodNotAvailable) travel as the stable identity.
+      List<String> keys = e instanceof InvoiceCompletionService.CompletionRefusal
+          ? ((InvoiceCompletionService.CompletionRefusal) e).messageKeys() : List.of();
+      throw new Stop(InvoiceInboxFailureDetail.ofRefusal(e.getMessage(), keys));
     } catch (IllegalStateException e) {
       log.warn("Inbox confirm: the completion failed: {}", e.getMessage());
       throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.COMPLETION_ERROR));
@@ -405,9 +488,18 @@ final class InvoiceInboxConfirmWork {
    * what was created); nothing rewrites the column afterwards: {@code syncFrom} only runs for rows
    * still being processed or edited. {@code TOTAL_MISMATCH} is left as it was (it records that the
    * document diverged, and nothing reads it for a confirmed row).
+   *
+   * <p>The supplier of the invoice (the matched one or the one created by this confirmation) is
+   * persisted on the row too: {@code syncFrom} only sets {@code C_BPARTNER_ID} for a {@code linked}
+   * vendor, so a vendor created at confirm time left it empty and the list's supplier filter
+   * ({@code businessPartner equals <id>}) lost every confirmed row of that supplier.</p>
    */
   private void link(Invoice invoice) throws JSONException {
     row.setInvoice(invoice);
+    BusinessPartner supplier = invoice.getBusinessPartner();
+    if (supplier != null) {
+      row.setBusinessPartner(supplier);
+    }
     JSONObject stored = new JSONObject(row.getCurrentData());
     JSONObject storedHeader = stored.getJSONObject(K_HEADER);
     for (String field : new String[] { InvoiceInboxPaymentTerms.PAYMENT_TERMS,
@@ -510,7 +602,7 @@ final class InvoiceInboxConfirmWork {
       refused[r] = refusedStatus;
       return InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.STEP_REFUSED_STATUS, refused);
     }
-    Object[] params = new Object[step.size() * 2 + 4];
+    Object[] params = new Object[step.size() * 2 + 6];
     int i = 0;
     for (Map.Entry<String, Object> entry : step.entrySet()) {
       params[i++] = entry.getKey();
@@ -520,12 +612,27 @@ final class InvoiceInboxConfirmWork {
       return InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.SEARCH_KEY_EXISTS,
           java.util.Arrays.copyOf(params, i));
     }
+    List<String> missing = missingOf(result);
+    // Only under the structured rule: with the flag off the failure stays the generic step_failed
+    // with the handler's own text, exactly as before ETP-6361.
+    if (InvoiceInboxFailureDetail.STEP_VENDOR_ADDRESS.equals(
+        step.get(InvoiceInboxFailureDetail.P_STEP))
+        && InvoiceInboxApplyVendorAddress.structuredEnabled()) {
+      List<String> required = missing.isEmpty() ? InvoiceInboxAddressGap.requiredIn(reason)
+          : missing;
+      if (!required.isEmpty()) {
+        // the address handler refused required fields: report them as the review names them
+        return InvoiceInboxAddressGap.incomplete(required);
+      }
+    }
     params[i++] = InvoiceInboxFailureDetail.P_REASON;
     params[i++] = reason;
     params[i++] = InvoiceInboxFailureDetail.P_MISSING;
-    List<String> missing = missingOf(result);
     // an empty list stays out of the params, exactly as the former null did
-    params[i] = missing.isEmpty() ? null : missing;
+    params[i++] = missing.isEmpty() ? null : missing;
+    params[i++] = InvoiceInboxFailureDetail.P_MESSAGE_KEYS;
+    List<String> keys = messageKeysOf(result);
+    params[i] = keys.isEmpty() ? null : keys;
     return InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.STEP_FAILED, params);
   }
 
@@ -553,6 +660,24 @@ final class InvoiceInboxConfirmWork {
       names.add(fields.optString(i));
     }
     return names;
+  }
+
+  /**
+   * The AD message keys the failed operation named ({@code error.detail.error.messageKeys}, else
+   * {@code error.detail.messageKeys}, else the batch's own {@code error.messageKeys}); empty when none.
+   */
+  static List<String> messageKeysOf(JSONObject failure) {
+    JSONObject error = failure.optJSONObject(K_ERROR);
+    JSONObject detail = error == null ? null : error.optJSONObject(KEY_DETAIL);
+    JSONObject nested = detail == null ? null : detail.optJSONObject(K_ERROR);
+    JSONArray keys = nested == null ? null : nested.optJSONArray(K_MESSAGE_KEYS);
+    if (keys == null && detail != null) {
+      keys = detail.optJSONArray(K_MESSAGE_KEYS);
+    }
+    if (keys == null && error != null) {
+      keys = error.optJSONArray(K_MESSAGE_KEYS);
+    }
+    return InvoiceInboxFailureDetail.messageKeysOf(keys);
   }
 
   /** The reason a batch failure carries: the detail of the operation, else the batch's own. */

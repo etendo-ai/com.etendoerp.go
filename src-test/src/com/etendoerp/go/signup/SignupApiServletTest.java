@@ -53,6 +53,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openbravo.dal.core.OBContext;
 
+import com.etendoerp.go.accounts.AccessGrantAdmin;
 import com.etendoerp.go.accounts.AccountGroupService;
 import com.etendoerp.go.accounts.DemoExpiryService;
 import com.etendoerp.go.rest.AccountRegistrationService;
@@ -72,6 +73,9 @@ import com.etendoerp.go.rest.SignupAccountService.RetryOutcome;
  * @covers com.etendoerp.go.signup.SignupApiServlet
  * @covers com.etendoerp.go.signup.SignupOptions
  * @covers com.etendoerp.go.signup.SignupAdminRequests
+ *
+ * <p>ETP-6515: the extended access calls, on {@link #adminServlet} with a mocked
+ * {@link AccessGrantAdmin}.
  */
 class SignupApiServletTest {
 
@@ -85,6 +89,8 @@ class SignupApiServletTest {
   private final AccountGroupService groups = mock(AccountGroupService.class);
   private final SignupApiServlet adminServlet =
       new SignupApiServlet(registration, signups, demoExpiry, groups);
+  private final AccessGrantAdmin accessGrants = mock(AccessGrantAdmin.class);
+  private static final String CLIENT_ID = "FEDCBA9876543210FEDCBA9876543210";
 
   private final HttpServletRequest request = mock(HttpServletRequest.class);
   private final HttpServletResponse response = mock(HttpServletResponse.class);
@@ -96,6 +102,7 @@ class SignupApiServletTest {
 
   @BeforeEach
   void setUp() throws Exception {
+    adminServlet.accessGrants = accessGrants;
     System.setProperty(SignupApiKeys.PROPERTY, "web:" + SignupApiKeysTest.hashOf(KEY));
     obContext = mockStatic(OBContext.class);
     when(response.getWriter()).thenReturn(new PrintWriter(body));
@@ -187,7 +194,8 @@ class SignupApiServletTest {
 
   @Test
   void theWrongMethodIsRefused() throws Exception {
-    call("GET", "/accounts", "");
+    // ETP-6515: GET /accounts is the lookup by email now, so PUT is the method /accounts refuses.
+    call("PUT", "/accounts", "");
 
     assertEquals(405, status);
     assertEquals("METHOD_NOT_ALLOWED", error().getString("code"));
@@ -639,5 +647,183 @@ class SignupApiServletTest {
     admin("DELETE", "/groups", "");
     assertEquals(405, status);
     verifyNoInteractions(groups);
+  }
+
+  // ===================== ETP-6515 — extended access =====================
+
+  private static AccessGrantAdmin.GrantView grantUntil(String day) {
+    return new AccessGrantAdmin.GrantView("G1", CLIENT_ID, LocalDate.parse(day));
+  }
+
+  private void resetBody() throws Exception {
+    body.getBuffer().setLength(0);
+    when(response.getWriter()).thenReturn(new PrintWriter(body));
+  }
+
+  @Test
+  void anAccountIsFoundByItsEmail() throws Exception {
+    when(request.getParameter("email")).thenReturn(" qa@etendo.ai ");
+    when(accessGrants.findAccountId("qa@etendo.ai")).thenReturn(ACCOUNT_ID);
+
+    admin("GET", "/accounts", "");
+
+    assertEquals(200, status);
+    assertEquals(ACCOUNT_ID, json().getString("accountId"));
+  }
+
+  @Test
+  void findingAnAccountNeedsAnEmailAndAnswersNotFoundForAnUnknownOne() throws Exception {
+    admin("GET", "/accounts", "");
+    assertEquals(400, status);
+    assertEquals("REQUIRED_FIELD", error().getString("code"));
+
+    resetBody();
+    when(request.getParameter("email")).thenReturn("nobody@etendo.ai");
+    admin("GET", "/accounts", "");
+    assertEquals(404, status);
+    assertEquals("ACCOUNT_NOT_FOUND", error().getString("code"));
+  }
+
+  @Test
+  void theEnvironmentsListTheirAccessTheirExtendedAccessAndThePendingPass() throws Exception {
+    List<AccessGrantAdmin.EnvironmentView> environments = List.of(
+        new AccessGrantAdmin.EnvironmentView(CLIENT_ID, "QA Prod", "productive", "legacy",
+            "EXPIRED", "ALLOWED", grantUntil("2026-12-31"), null),
+        new AccessGrantAdmin.EnvironmentView("DEMO", "QA Demo", "demo", null, "NONE",
+            "DEMO_TRIAL_EXPIRED", null, java.time.LocalDate.parse("2026-12-20")));
+    when(accessGrants.environments(ACCOUNT_ID)).thenReturn(environments);
+    when(accessGrants.pendingPass(ACCOUNT_ID)).thenReturn(null);
+
+    admin("GET", "/accounts/" + ACCOUNT_ID + "/environments", "");
+
+    assertEquals(200, status);
+    JSONObject environment = json().getJSONArray("environments").getJSONObject(0);
+    assertEquals("legacy", environment.getString("origin"));
+    assertEquals("ALLOWED", environment.getString("accessState"));
+    assertEquals("2026-12-31", environment.getJSONObject("accessGrant").getString("grantedUntil"));
+    assertTrue(environment.isNull("demoExpiresAt"));
+    JSONObject demo = json().getJSONArray("environments").getJSONObject(1);
+    assertEquals("demo", demo.getString("type"));
+    assertTrue(demo.isNull("origin"));
+    assertTrue(demo.isNull("accessGrant"));
+    assertEquals("2026-12-20", demo.getString("demoExpiresAt"));
+    assertTrue(json().isNull("accessPass"));
+  }
+
+  @Test
+  void theEnvironmentsOfAnUnknownAccountAreNotFound() throws Exception {
+    when(accessGrants.environments(ACCOUNT_ID)).thenReturn(null);
+
+    admin("GET", "/accounts/" + ACCOUNT_ID + "/environments", "");
+
+    assertEquals(404, status);
+    assertEquals("ACCOUNT_NOT_FOUND", error().getString("code"));
+  }
+
+  @Test
+  void anAccessIsExtendedUntilTheDateGiven() throws Exception {
+    AccessGrantAdmin.Result granted = new AccessGrantAdmin.Result(AccessGrantAdmin.Outcome.OK,
+        null, grantUntil("2026-12-31"), true);
+    when(accessGrants.putGrant(ACCOUNT_ID, CLIENT_ID, LocalDate.parse("2026-12-31")))
+        .thenReturn(granted);
+
+    admin("PUT", "/accounts/" + ACCOUNT_ID + "/access-grants/" + CLIENT_ID.toLowerCase(),
+        "{\"grantedUntil\":\"2026-12-31\"}");
+
+    assertEquals(200, status);
+    assertEquals(CLIENT_ID, json().getString("clientId"));
+    assertTrue(json().getBoolean("changed"));
+  }
+
+  @Test
+  void anExtensionWithoutABodyGetsTheDefaultDuration() throws Exception {
+    AccessGrantAdmin.Result granted = new AccessGrantAdmin.Result(AccessGrantAdmin.Outcome.OK,
+        null, grantUntil("2026-12-31"), true);
+    when(accessGrants.putGrant(eq(ACCOUNT_ID), eq(CLIENT_ID), isNull())).thenReturn(granted);
+
+    admin("PUT", "/accounts/" + ACCOUNT_ID + "/access-grants/" + CLIENT_ID, "");
+
+    assertEquals(200, status);
+  }
+
+  @Test
+  void aMalformedDateIsRefusedBeforeAnythingIsWritten() throws Exception {
+    admin("PUT", "/accounts/" + ACCOUNT_ID + "/access-grants/" + CLIENT_ID,
+        "{\"grantedUntil\":\"31/12/2026\"}");
+
+    assertEquals(400, status);
+    assertEquals("INVALID_DATE", error().getString("code"));
+    assertEquals("grantedUntil", error().getString("field"));
+    verifyNoInteractions(accessGrants);
+  }
+
+  @Test
+  void eachBrokenRuleHasItsOwnStatusAndCode() throws Exception {
+    Object[][] cases = {
+        { "ETGO_AccessGrantDomainNotAllowed", 403, "DOMAIN_NOT_ALLOWED" },
+        { "ETGO_AccessGrantEmailNotVerified", 409, "EMAIL_NOT_VERIFIED" },
+        { "ETGO_AccessGrantNotOwnedProductive", 409, "NOT_OWNED_PRODUCTIVE" },
+        { "ETGO_AccessGrantPastDate", 400, "INVALID_DATE" },
+        { "ETGO_AccessGrantDuplicate", 409, "GRANT_ALREADY_ACTIVE" },
+        { "ETGO_AccessGrantDuplicatePass", 409, "PASS_ALREADY_PENDING" } };
+    for (Object[] refusal : cases) {
+      SignupException e = SignupApiServlet.grantRefusal((String) refusal[0]);
+      assertEquals(refusal[1], e.status(), (String) refusal[0]);
+      assertEquals(refusal[2], e.code(), (String) refusal[0]);
+    }
+  }
+
+  @Test
+  void aRefusedExtensionAnswersTheRule() throws Exception {
+    when(accessGrants.putGrant(anyString(), anyString(), any()))
+        .thenReturn(AccessGrantAdmin.Result.refusedFor("ETGO_AccessGrantDomainNotAllowed"));
+
+    admin("PUT", "/accounts/" + ACCOUNT_ID + "/access-grants/" + CLIENT_ID, "{}");
+
+    assertEquals(403, status);
+    assertEquals("DOMAIN_NOT_ALLOWED", error().getString("code"));
+  }
+
+  @Test
+  void revokingAnExtendedAccessIsIdempotent() throws Exception {
+    AccessGrantAdmin.Result unchanged = new AccessGrantAdmin.Result(AccessGrantAdmin.Outcome.OK,
+        null, null, false);
+    when(accessGrants.revokeGrant(ACCOUNT_ID, CLIENT_ID)).thenReturn(unchanged);
+
+    admin("DELETE", "/accounts/" + ACCOUNT_ID + "/access-grants/" + CLIENT_ID, "");
+
+    assertEquals(200, status);
+    assertFalse(json().getBoolean("changed"));
+    assertTrue(json().isNull("accessGrant"));
+  }
+
+  @Test
+  void thePassIsGrantedAndRevokedOnTheAccount() throws Exception {
+    AccessGrantAdmin.Result pass = new AccessGrantAdmin.Result(AccessGrantAdmin.Outcome.OK, null,
+        new AccessGrantAdmin.GrantView("P1", null, LocalDate.parse("2026-12-31")), true);
+    when(accessGrants.putPass(eq(ACCOUNT_ID), isNull())).thenReturn(pass);
+    admin("PUT", "/accounts/" + ACCOUNT_ID + "/access-pass", "");
+    assertEquals(200, status);
+    assertTrue(json().isNull("clientId"));
+    assertEquals("2026-12-31", json().getJSONObject("accessGrant").getString("grantedUntil"));
+
+    resetBody();
+    AccessGrantAdmin.Result notFound = new AccessGrantAdmin.Result(
+        AccessGrantAdmin.Outcome.ACCOUNT_NOT_FOUND, null, null, false);
+    when(accessGrants.revokePass(ACCOUNT_ID)).thenReturn(notFound);
+    admin("DELETE", "/accounts/" + ACCOUNT_ID + "/access-pass", "");
+    assertEquals(404, status);
+    assertEquals("ACCOUNT_NOT_FOUND", error().getString("code"));
+  }
+
+  @Test
+  void theExtendedAccessPathsRefuseOtherMethods() throws Exception {
+    admin("POST", "/accounts/" + ACCOUNT_ID + "/environments", "");
+    assertEquals(405, status);
+    admin("POST", "/accounts/" + ACCOUNT_ID + "/access-pass", "");
+    assertEquals(405, status);
+    admin("GET", "/accounts/" + ACCOUNT_ID + "/access-grants/" + CLIENT_ID, "");
+    assertEquals(405, status);
+    verifyNoInteractions(accessGrants);
   }
 }

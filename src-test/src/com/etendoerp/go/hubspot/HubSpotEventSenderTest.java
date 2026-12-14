@@ -1349,6 +1349,70 @@ class HubSpotEventSenderTest {
     assertEquals(1, formCalls.size(), "a retry keeps the consent for the next attempt");
   }
 
+  // Marketing's request (Dec 2026): the landing campaign as utm_*_entrada and the checkbox as an
+  // explicit si/no field, sent only while the form takes them.
+
+  @Test
+  void theSignUpCarriesTheLandingCampaignAndTheCheckboxAsFields() throws Exception {
+    formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, new JSONObject()
+        .put("pageUri", "https://app.etendo.ai/onboarding?utm_source=test_interno&utm_medium=qa"
+            + "&utm_campaign=qa%20pedido&utm_content=qa_01&utm_term=x&gclid=abc&utm_source=dup")
+        .put("marketingConsent", true).toString(), 0), NOW);
+    formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, new JSONObject()
+        .put("pageUri", "https://app.etendo.ai/?utm_source=google&utm_medium=")
+        .put("marketingConsent", false).toString(), 0), NOW);
+
+    JSONObject first = fieldsByName(formCalls.get(0).body());
+    assertEquals("test_interno", first.getString("utm_source_entrada"));
+    assertEquals("qa", first.getString("utm_medium_entrada"));
+    assertEquals("qa pedido", first.getString("utm_campaign_entrada"));
+    assertEquals("qa_01", first.getString("utm_content_entrada"));
+    assertFalse(first.has("utm_term_entrada"));
+    assertEquals("si", first.getString("etendo_consentimiento_marketing"));
+    JSONObject second = fieldsByName(formCalls.get(1).body());
+    assertEquals("google", second.getString("utm_source_entrada"));
+    assertFalse(second.has("utm_medium_entrada"), "an empty parameter is not sent");
+    assertFalse(second.has("utm_campaign_entrada"));
+    assertEquals("no", second.getString("etendo_consentimiento_marketing"));
+  }
+
+  @Test
+  void aSignUpWithoutARecordedCheckboxSaysNo() throws Exception {
+    formSender.send(signUp(HubSpotOutboxStore.SIGNUP_FORM, null, 0), NOW);
+
+    JSONObject fields = fieldsByName(formCalls.get(0).body());
+    assertEquals("no", fields.getString("etendo_consentimiento_marketing"));
+    assertFalse(fields.has("utm_source_entrada"));
+  }
+
+  @Test
+  void aFormWithoutTheMarketingFieldsStillGetsTheSignUpWithItsConsent() throws Exception {
+    formAnswers.add(new Response(400, "{\"errors\":[{\"errorType\":\"FIELD_NOT_IN_FORM\"}]}"));
+
+    Outcome outcome = consentSender(MARKETING_SUBSCRIPTION).send(signUp(
+        HubSpotOutboxStore.SIGNUP_FORM, new JSONObject(consented(true))
+            .put("pageUri", "https://app.etendo.ai/?utm_source=google").toString(), 0), NOW);
+
+    assertEquals(Outcome.Kind.SENT, outcome.kind());
+    assertEquals(2, formCalls.size());
+    assertTrue(fieldsByName(formCalls.get(0).body()).has("utm_source_entrada"));
+    JSONObject retried = fieldsByName(formCalls.get(1).body());
+    assertFalse(retried.has("utm_source_entrada"));
+    assertFalse(retried.has("etendo_consentimiento_marketing"));
+    assertEquals("ana@empresa.es", retried.getString("email"));
+    assertTrue(formCalls.get(1).body().has("legalConsentOptions"));
+  }
+
+  @Test
+  void campaignParametersSurviveMalformedAddresses() {
+    assertTrue(HubSpotSignupFormSender.campaignParameters(null).isEmpty());
+    assertTrue(HubSpotSignupFormSender.campaignParameters("https://app.etendo.ai/").isEmpty());
+    assertEquals("a b", HubSpotSignupFormSender.campaignParameters(
+        "https://x/?utm_source=a+b#frag").get("utm_source"));
+    assertNull(HubSpotSignupFormSender.campaignParameters("https://x/?utm_source=%zz")
+        .get("utm_source"));
+  }
+
   @Test
   void aSubscriptionTypeIsANumber() {
     assertEquals(Long.valueOf(MARKETING_SUBSCRIPTION),

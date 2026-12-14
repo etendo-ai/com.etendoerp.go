@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -86,6 +87,26 @@ final class McpUsageTelemetry {
 
   /** Response/request header carrying the MCP session id (Streamable HTTP transport). */
   static final String HEADER_SESSION_ID = "Mcp-Session-Id";
+
+  /**
+   * ETP-6557 — request header the Etendo copilot (ai-bff) sends on every MCP request of a chat
+   * turn: the agent chat conversation ({@code ETCOP_CONVERSATION.EXTERNAL_ID}) the call belongs
+   * to. Stored in {@code ETGO_MCP_USAGE.CONVERSATION_KEY}.
+   */
+  static final String HEADER_CONVERSATION = "X-Etendo-Conversation";
+
+  /**
+   * The only shape of conversation key that is kept: it is caller-supplied, so anything else (a
+   * prompt pasted by mistake, an oversized value, control characters) is dropped, never stored.
+   */
+  private static final Pattern CONVERSATION_KEY = Pattern.compile("^[A-Za-z0-9_-]{1,60}$");
+
+  /**
+   * The conversation key of the request on this thread (ETP-6557). Cleared by
+   * {@link McpServlet#doPost} in a {@code finally}, for the same pooled-thread reason as
+   * {@link #CURRENT_SESSION}.
+   */
+  private static final ThreadLocal<String> CURRENT_CONVERSATION = new ThreadLocal<>();
 
   /** How many concurrent MCP sessions keep their handshake details. Oldest are evicted first. */
   private static final int MAX_TRACKED_SESSIONS = 1_000;
@@ -290,6 +311,36 @@ final class McpUsageTelemetry {
     return CURRENT_CLIENT.get();
   }
 
+  /**
+   * The conversation key a request header carries, when it has the accepted shape.
+   *
+   * @param raw the {@value #HEADER_CONVERSATION} header, possibly null
+   * @return the trimmed key when it matches {@code [A-Za-z0-9_-]{1,60}}, else null
+   */
+  static String conversationKeyFrom(String raw) {
+    String trimmed = StringUtils.trimToNull(raw);
+    return trimmed != null && CONVERSATION_KEY.matcher(trimmed).matches() ? trimmed : null;
+  }
+
+  /** Bind the conversation key for the duration of this request; null binds none. */
+  static void setCurrentConversationKey(String conversationKey) {
+    if (conversationKey == null) {
+      CURRENT_CONVERSATION.remove();
+    } else {
+      CURRENT_CONVERSATION.set(conversationKey);
+    }
+  }
+
+  /** Unbind the conversation key. Must run in a {@code finally} — the thread is pooled. */
+  static void clearCurrentConversationKey() {
+    CURRENT_CONVERSATION.remove();
+  }
+
+  /** @return the conversation key of the request on this thread, or null when there is none */
+  static String currentConversationKey() {
+    return CURRENT_CONVERSATION.get();
+  }
+
   /** Bind the session key for the duration of this request. */
   static void setCurrentSessionKey(String sessionKey) {
     CURRENT_SESSION.set(sessionKey);
@@ -456,6 +507,14 @@ final class McpUsageTelemetry {
         return "action";
       case "etendo_action_batch":
         return "action_batch";
+      // ETP-6568: the consolidated tools get their own buckets; the old upload names keep theirs
+      // below, so history stays comparable (see docs/mcp-usage-telemetry.md).
+      case McpConstants.TOOL_NEO_REPORT:
+        return "report";
+      case McpConstants.TOOL_NEO_REQUEST_UPLOAD:
+        return "upload";
+      case McpConstants.TOOL_NEO_GET_UPLOAD:
+        return "upload_status";
       case McpConstants.TOOL_NEO_REQUEST_ATTACHMENT_UPLOAD:
         return "attachment_upload";
       case McpConstants.TOOL_NEO_LIST_ATTACHMENTS:

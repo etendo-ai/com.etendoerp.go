@@ -67,6 +67,11 @@ final class RemittanceFileLineCheck {
   static final String MSG_NO_LOCALITY_COUNTRY = "ETGO_RemittanceFileLineNoLocalityCountry";
   static final String MSG_NO_STRUCTURED_ADDRESS = "ETGO_RemittanceFileLineNoStructuredAddress";
   static final String MSG_AMOUNT_INVALID = "ETGO_RemittanceFileLineAmountInvalid";
+  /**
+   * ETP-6516: the line's detail received a payment after the line was added, but the invoice due
+   * still has a free part: «Actualizar línea» re-links the line to it ({@link RemittanceLineRefresh}).
+   */
+  static final String MSG_DUE_SETTLED = "ETGO_RemittanceFileLineDueSettled";
 
   /** {@code SEPAUtil#getBusinessPartnerAddressError} answers these two codes. */
   private static final String SEPA_NO_LOCALITY_COUNTRY = "OBSEPA_BP_NOLOCALITYCOUNTRY";
@@ -138,16 +143,42 @@ final class RemittanceFileLineCheck {
     return InvoiceRemittance.payableAmount(due);
   }
 
+  /**
+   * ETP-6516: the free amount of the due when the line's own detail already has a payment (a
+   * payment registered on the invoice after the line was added splits the due's detail: the paid
+   * part keeps the line, the rest is free), {@code null} when that is not the case. A non-null
+   * answer means the line can be re-linked to the free part ({@link RemittanceLineRefresh}); with
+   * nothing free left the line can only be removed.
+   *
+   * @param psd the line's schedule detail, may be {@code null}
+   * @return the free amount of the due, or {@code null} when the detail is free or nothing is left
+   */
+  static BigDecimal settledDueFreeAmount(FIN_PaymentScheduleDetail psd) {
+    FIN_PaymentSchedule due = psd != null ? psd.getInvoicePaymentSchedule() : null;
+    if (due == null || psd.getPaymentDetails() == null) {
+      return null;
+    }
+    BigDecimal free = InvoiceRemittance.payableAmount(due);
+    return free.signum() != 0 ? free : null;
+  }
+
   private static void checkAmount(RemittanceLine line, FIN_PaymentScheduleDetail psd, LineRef ref,
       RemittanceFileProblems problems) throws JSONException {
     BigDecimal amount = line.getAmount();
     BigDecimal outstanding = freeAmount(psd);
     boolean positive = amount != null && amount.signum() > 0;
     boolean withinDue = outstanding == null || RemittanceLineAmount.isValid(amount, outstanding);
-    if (!positive || !withinDue) {
-      problems.lineItself(ref, MSG_AMOUNT_INVALID, ref.businessPartnerName, ref.documentNo,
-          outstanding != null ? outstanding.toPlainString() : "-");
+    if (positive && withinDue) {
+      return;
     }
+    BigDecimal settledFree = settledDueFreeAmount(psd);
+    if (settledFree != null) {
+      problems.lineItself(ref, MSG_DUE_SETTLED, ref.businessPartnerName, ref.documentNo,
+          settledFree.toPlainString());
+      return;
+    }
+    problems.lineItself(ref, MSG_AMOUNT_INVALID, ref.businessPartnerName, ref.documentNo,
+        outstanding != null ? outstanding.toPlainString() : "-");
   }
 
   private static void checkBankAccount(BusinessPartner partner, BankAccount bankAccount,

@@ -329,4 +329,90 @@ class NeoRequestBodyParserTest {
           () -> NeoRequestBodyParser.parseJsonObject(body));
     }
   }
+
+  /** ETP-4558: a JSON body over the limit is refused with a fixed, non-sensitive message. */
+  @Nested
+  @DisplayName("readRequestBody size limit")
+  class BodySizeLimit {
+
+    private javax.servlet.http.HttpServletRequest request(byte[] body, long declaredLength)
+        throws java.io.IOException {
+      javax.servlet.http.HttpServletRequest request =
+          org.mockito.Mockito.mock(javax.servlet.http.HttpServletRequest.class);
+      org.mockito.Mockito.when(request.getContentLengthLong()).thenReturn(declaredLength);
+      java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(body);
+      org.mockito.Mockito.when(request.getInputStream())
+          .thenReturn(new javax.servlet.ServletInputStream() {
+            @Override
+            public int read() {
+              return in.read();
+            }
+
+            @Override
+            public boolean isFinished() {
+              return in.available() == 0;
+            }
+
+            @Override
+            public boolean isReady() {
+              return true;
+            }
+
+            @Override
+            public void setReadListener(javax.servlet.ReadListener listener) {
+              // Blocking reads only: no listener is ever registered in these tests.
+            }
+          });
+      return request;
+    }
+
+    @Test
+    @DisplayName("refuses by the declared length")
+    void refusedByDeclaredLength() throws Exception {
+      MalformedJsonException e = assertThrows(NeoRequestBodyParser.BodyTooLargeException.class,
+          () -> NeoRequestBodyParser.readRequestBody(
+              request(new byte[0], NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1L)));
+      assertEquals("Request body too large (limit 16 MB)", e.getMessage());
+    }
+
+    /**
+     * The cap is sized for the one JSON caller that carries a file (the bank-statement import,
+     * {@code contentBase64}): the largest file the platform accepts, base64-encoded, still fits.
+     */
+    @Test
+    @DisplayName("fits the largest accepted file encoded as base64")
+    void fitsTheLargestAcceptedFileAsBase64() {
+      long largestFile = NeoAttachmentPolicy.MAX_SIZE_MB * 1024L * 1024L;
+      long base64 = 4 * ((largestFile + 2) / 3);
+      assertTrue(base64 < NeoRequestBodyParser.MAX_JSON_BODY_BYTES);
+    }
+
+    @Test
+    @DisplayName("an oversized body answers a structured 400 that names only the limit")
+    void oversizedBodyAnswersAStructured400() throws Exception {
+      NeoResponse response = NeoRequestBodyParser.invalidBodyResponse(
+          new NeoRequestBodyParser.BodyTooLargeException());
+      assertEquals(400, response.getHttpStatus());
+      org.codehaus.jettison.json.JSONObject error = response.getBody().getJSONObject("error");
+      assertEquals("REQUEST_TOO_LARGE", error.getString("code"));
+      assertEquals("Request body too large (limit 16 MB)", error.getString("message"));
+      assertEquals(400, error.getInt("status"));
+    }
+
+    @Test
+    @DisplayName("refuses while reading when no length was declared")
+    void refusedWhileReading() throws Exception {
+      byte[] big = new byte[NeoRequestBodyParser.MAX_JSON_BODY_BYTES + 1];
+      MalformedJsonException e = assertThrows(NeoRequestBodyParser.BodyTooLargeException.class,
+          () -> NeoRequestBodyParser.readRequestBody(request(big, -1)));
+      assertFalse(e.getMessage().contains("Exception"));
+    }
+
+    @Test
+    @DisplayName("reads a normal body whole")
+    void readsANormalBody() throws Exception {
+      assertEquals("{\"a\":1}", NeoRequestBodyParser.readRequestBody(request(
+          "{\"a\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7)));
+    }
+  }
 }

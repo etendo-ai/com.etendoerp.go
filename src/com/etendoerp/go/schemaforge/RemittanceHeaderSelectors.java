@@ -201,8 +201,17 @@ final class RemittanceHeaderSelectors {
       item.put("direction", collection ? DIRECTION_COLLECTION : DIRECTION_PAYMENT);
       items.put(item);
     }
-    return page.response(items, count.uniqueResult());
+    NeoResponse response = page.response(items, count.uniqueResult());
+    // ETP-6516: the user chooses the type. Tells the SPA's dependent selector to auto-select an
+    // option only when the account offers exactly one (generic, opt-in by this response key).
+    response.getBody().put(AUTO_SELECT_KEY, AUTO_SELECT_SINGLE);
+    return response;
   }
+
+  /** Response key read by the SPA's dependent selector (EntityForm {@code DependentSelect}). */
+  static final String AUTO_SELECT_KEY = "autoSelect";
+  /** Auto-select an option only when the selector offers exactly one. */
+  static final String AUTO_SELECT_SINGLE = "single";
 
   /** {@code direction} of a type whose payment method allows pay-in. */
   static final String DIRECTION_COLLECTION = "collection";

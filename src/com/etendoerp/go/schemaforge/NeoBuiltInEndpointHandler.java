@@ -16,6 +16,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.common.BoundedJsonParser;
+import com.etendoerp.go.common.MalformedJsonException;
 import com.etendoerp.go.schemaforge.NeoAttachmentAuthorizer.Access;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 import com.etendoerp.go.schemaforge.email.TransactionalEmailService;
@@ -117,6 +118,18 @@ class NeoBuiltInEndpointHandler {
     // spec falls through to the regular spec router.
     if (InvoiceInboxUploadEndpoint.serves(pathInfo.specName, pathInfo.entityName, method)) {
       servlet.writeResponse(response, InvoiceInboxUploadEndpoint.handle(request));
+      return true;
+    }
+    // ETP-6361: reprocess of inbox documents. Same delegation as the upload: the flag, the access
+    // check and the work live in InvoiceInboxReprocess.
+    if (InvoiceInboxReprocess.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxReprocess.handle(request));
+      return true;
+    }
+    // ETP-6615: review time of inbox documents. Same delegation again: the flag, the access check
+    // and the work live in InvoiceInboxReviewTime.
+    if (InvoiceInboxReviewTime.serves(pathInfo.specName, pathInfo.entityName, method)) {
+      servlet.writeResponse(response, InvoiceInboxReviewTime.handle(request));
       return true;
     }
     AbstractFiscalHandler fiscalHandler = fiscalHandlerFor(pathInfo.specName);
@@ -233,7 +246,7 @@ class NeoBuiltInEndpointHandler {
         NeoFiscalModelsCatalogService.saveActiveModels(NeoRequestBodyParser.readRequestBody(request));
         OBDal.getInstance().flush();
         servlet.writeResponse(response, null);
-      } catch (IllegalArgumentException e) {
+      } catch (IllegalArgumentException | MalformedJsonException e) {
         servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
       }
       return;
@@ -267,7 +280,7 @@ class NeoBuiltInEndpointHandler {
       try {
         NeoFiltersService.savePreset(pathInfo.entityName, pathInfo.recordId,
             NeoRequestBodyParser.readRequestBody(request));
-      } catch (IllegalArgumentException e) {
+      } catch (IllegalArgumentException | MalformedJsonException e) {
         servlet.sendError(response, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
         return;
       }

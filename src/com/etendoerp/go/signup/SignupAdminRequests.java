@@ -23,8 +23,10 @@ import java.util.regex.Pattern;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.accounts.AccessGrantAdmin;
 import com.etendoerp.go.accounts.AccountGroupService;
 import com.etendoerp.go.rest.OnboardingFieldLimits;
 
@@ -39,6 +41,8 @@ final class SignupAdminRequests {
   static final String FIELD_KEY = "key";
   static final String FIELD_NAME = "name";
   static final String FIELD_DESCRIPTION = "description";
+
+  static final String FIELD_GRANTED_UNTIL = "grantedUntil";
 
   static final String CODE_INVALID_DATE = "INVALID_DATE";
   static final String CODE_INVALID_GROUP_KEY = "INVALID_GROUP_KEY";
@@ -55,6 +59,34 @@ final class SignupAdminRequests {
 
   /** A group to create. */
   record NewGroup(String key, String name, String description) {
+  }
+
+  /**
+   * ETP-6515 — the body of {@code PUT /accounts/{id}/access-grants/{clientId}} and
+   * {@code PUT /accounts/{id}/access-pass}: {@code { "grantedUntil": "YYYY-MM-DD" }}, optional.
+   *
+   * @param body the request body, empty when none was sent
+   * @return the last day of access, or null for the default duration
+   * @throws SignupException {@code INVALID_DATE}
+   */
+  static LocalDate parseGrantedUntil(JSONObject body) throws SignupException {
+    Object value = body.opt(FIELD_GRANTED_UNTIL);
+    if (value == null || JSONObject.NULL.equals(value)) {
+      return null;
+    }
+    return parseDate(String.valueOf(value).trim(), FIELD_GRANTED_UNTIL);
+  }
+
+  private static LocalDate parseDate(String text, String field) throws SignupException {
+    if (ISO_DATE.matcher(text).matches()) {
+      try {
+        return LocalDate.parse(text);
+      } catch (DateTimeParseException e) {
+        // answered below, like a malformed date
+      }
+    }
+    throw SignupRequest.badRequest(CODE_INVALID_DATE, field,
+        field + " must be a calendar date, YYYY-MM-DD");
   }
 
   /**
@@ -131,5 +163,21 @@ final class SignupAdminRequests {
   private static SignupException invalidDate() {
     return SignupRequest.badRequest(CODE_INVALID_DATE, FIELD_DEMO_EXPIRES_AT,
         "demoExpiresAt must be a calendar date, YYYY-MM-DD");
+  }
+
+  /**
+   * ETP-6515 — a grant or a pass as the signup API answers it.
+   *
+   * @param grant the grant, may be null
+   * @return {@code {grantedUntil}}, or {@code JSONObject.NULL} when there is none
+   * @throws JSONException never in practice
+   */
+  static Object grantJson(AccessGrantAdmin.GrantView grant) throws JSONException {
+    if (grant == null) {
+      return JSONObject.NULL;
+    }
+    return new JSONObject()
+        .put(FIELD_GRANTED_UNTIL, grant.grantedUntil() == null ? JSONObject.NULL
+            : grant.grantedUntil().toString());
   }
 }

@@ -69,6 +69,7 @@ a `fields` array is a projection list, whose entries are field names too. The er
 | `Triage_Issue` | VARCHAR(200) | feedback only: URL of the public GitHub pre-ticket the bot opened |
 | `Triage_Task` | VARCHAR(60) | feedback only: key of the private Jira task the bot opened (`ETP-…`); `NULL` when it opened none |
 | `Triaged` | TIMESTAMP | feedback only: when the bot processed the row, assignee or not; `NULL` = pending |
+| `Conversation_Key` | VARCHAR(60) | Etendo copilot only (ETP-6557): the agent chat conversation (`ETCOP_CONVERSATION.EXTERNAL_ID`) the call belongs to, from the `X-Etendo-Conversation` request header; `NULL` for every other client |
 
 The five `Triage*` columns are written only by the external triage bot, through the
 `McpFeedbackTriage` webhook — see [Triage bot (ETP-5952)](#triage-bot-etp-5952).
@@ -76,8 +77,21 @@ The five `Triage*` columns are written only by the external triage bot, through 
 `Tool_Name` holds the `neo_*` tool names on rows written before the ETP-5602 deploy and the
 `etendo_*` names after it; a query over both periods must match both prefixes.
 
-Indexes: `etgo_mcp_usage_cli_created (ad_client_id, created)` and `etgo_mcp_usage_session
-(session_key)`.
+**`Verb` of the report and upload tools (ETP-6568).** The nine `generate_<report>` tools and the five upload
+tools became `etendo_report`, `etendo_request_upload` and `etendo_get_upload`. The old names still run, so a
+period holds both. A dashboard that stays comparable across the change reads:
+
+| What | Before | After |
+|---|---|---|
+| Reports | `Verb = report` (`Tool_Name` `generate_*`) | `Verb = report` (`Tool_Name = etendo_report`): the same bucket, no change to the query |
+| Upload requests | `attachment_upload` + `document_extraction_upload` + the three image tools, which had no verb of their own and fell in `process` | `upload` (`Tool_Name = etendo_request_upload`; it is not split by purpose, because the verb is derived from the tool name alone). Sum `upload` + `attachment_upload` + `document_extraction_upload` for the whole period; the image calls before the change sit under `process` with `Tool_Name` `etendo_request_image_upload` / `etendo_upload_image` / `etendo_get_image_upload` |
+| Image ticket lookups | `Tool_Name = etendo_get_image_upload` (verb `process`) | `upload_status` (`Tool_Name = etendo_get_upload`) |
+
+A call that still uses an old name keeps the verb it always had, which is also how to see how much traffic
+has not moved to the new tools yet.
+
+Indexes: `etgo_mcp_usage_cli_created (ad_client_id, created)`, `etgo_mcp_usage_session
+(session_key)` and `etgo_mcp_usage_conversation (conversation_key)`.
 
 **`AD_Client_ID` / `AD_Org_ID` are the tenant the call ran under, not the token's (ETP-5594).** An
 MCP token commonly carries the wildcard client and org `0`. The client is resolved from the role by
@@ -124,6 +138,32 @@ to change until something does.
 Harness traffic is **not** separated (D30) — no `source` column. `client_name` already identifies
 the caller. There is **no retention policy** (D33): no purge, no aggregation. Revisit after a month
 of real traffic.
+
+### The Etendo copilot (ETP-6557)
+
+The in-app chat (`schema_forge/tools/ai-bff`) is an MCP client like any other, and names itself
+`clientInfo = {name: "etendo-copilot", version: <ai-bff version>}`, so `client_name =
+'etendo-copilot'` tells copilot traffic apart from external agents. On every MCP request of a chat
+turn it also sends `X-Etendo-Conversation: <conversation id>` (the id it receives as
+`x-opencode-session`, equal to `ETCOP_CONVERSATION.EXTERNAL_ID`); page-help requests with no
+conversation omit it.
+
+`McpServlet.doPost` reads the header through `McpUsageTelemetry.conversationKeyFrom`: trimmed, and
+kept only when it matches `[A-Za-z0-9_-]{1,60}` — the value is caller-supplied, so anything else is
+dropped (stored as `NULL`), never refused. It is bound for the request in a `ThreadLocal` (cleared in
+the same `finally` as the session key) and written to `Conversation_Key`, so one copilot turn joins
+its MCP calls:
+
+```sql
+SELECT conversation_key, count(*) AS calls, count(*) FILTER (WHERE outcome = 'error') AS errors
+FROM etgo_mcp_usage
+WHERE client_name = 'etendo-copilot' AND created > now() - interval '7 days'
+GROUP BY conversation_key;
+```
+
+The same client name and conversation key are bound for the call's writes
+(`NeoWriteChannel.enterCaller`) and land in the `neo.write.completed` usage event — see
+`neo-headless.md`, "Usage events".
 
 ## The session key
 
@@ -227,6 +267,50 @@ that reads them (`UPDATE … RETURNING`), so no row can be marked without having
 
 The `payload` column stays a JSON **string** in the output — it is only populated on `feedback` rows.
 Read those with `jq -r 'select(.row_type=="feedback") | .payload | fromjson'`.
+
+## Which clients use the MCP (ETP-6583)
+
+Two sources answer "who connects to us", and they answer different questions.
+
+**What the agent says it is: `Client_Name` / `Client_Version` on every row.** Self-reported in the
+MCP handshake (`clientInfo`), so it names the product (the Claude or ChatGPT connector, an IDE,
+`etendo-copilot`) but can be spoofed. Per tenant and month:
+
+```sql
+SELECT c.name AS tenant, u.client_name, date_trunc('month', u.created) AS month,
+       count(*) AS calls, count(DISTINCT u.session_key) AS sessions
+FROM etgo_mcp_usage u JOIN ad_client c ON c.ad_client_id = u.ad_client_id
+WHERE u.row_type = 'tool_call'
+GROUP BY 1, 2, 3 ORDER BY 3 DESC, 4 DESC;
+```
+
+**Where the authorization was sent: dynamically registered OAuth clients.** Every MCP client that
+signs in through `POST /oauth2/register` leaves a row in `ETGO_OAUTH2_CLIENT` (created by `0`, no
+secret) with its `client_name`, its `redirect_uris` (`https://claude.ai/api/mcp/auth_callback`,
+`https://chatgpt.com/…`, a loopback for desktop and CLI tools) and, once a user consents, that
+user. The redirect host is the trustworthy half: the authorization code only reaches it.
+
+```sql
+SELECT substring(cl.redirect_uris from '"(https?://[^/:"]+)') AS redirect_origin,
+       cl.name AS client_name, u.username, cl.isactive,
+       cl.created AS registered, max(t.created) AS last_token
+FROM etgo_oauth2_client cl
+LEFT JOIN ad_user u ON u.ad_user_id = cl.ad_user_id AND cl.ad_user_id <> '0'
+LEFT JOIN etgo_oauth2_token t ON t.etgo_oauth2_client_id = cl.etgo_oauth2_client_id
+WHERE cl.createdby = '0' AND COALESCE(cl.client_secret_hash, '') = ''
+GROUP BY 1, 2, 3, 4, 5 ORDER BY last_token DESC NULLS LAST;
+```
+
+**Unused registrations are deactivated, never deleted** (`oauth2/DcrClientJanitor`), so this history
+stays queryable. The sweep runs from `/oauth2/register` itself, at most once an hour per JVM, inside
+a savepoint that cannot fail the registration. It sets `ISACTIVE = 'N'` on a dynamically registered
+client older than 7 days that has no token created in the last 90 days and no access token still
+usable (not revoked, and no expiry or a future one). Every refresh inserts a token row, so an active
+client is never swept; a non-expiring token keeps its client alive. A user whose client was swept
+signs in again. Registration also validates its input: `client_name` is cleaned of control and
+invisible characters and limited to 100 characters (`invalid_client_metadata`), and at most 10
+`redirect_uris` of up to 2048 characters without a fragment are accepted (`invalid_redirect_uri`).
+Rate limiting of `/oauth2/register` is left to the edge (an AWS WAF rate rule), not to the servlet.
 
 ## Code map
 
@@ -349,15 +433,13 @@ unidentified flooder is the case the limit exists for.
 
 ### Getting agents to use it
 
-- The **tool description** says plainly that reporting friction is wanted, costs nothing, and is
-  never held against the agent — including failures it worked around itself.
-- **Error envelopes carry the invitation** under a `feedback` key, on the two generic builders in
-  `McpToolResponses`.
-
-> Deviation from the brief, deliberate: the invitation is a **sibling of `seeAlso`, not a reuse of
-> it**. `seeAlso` is single-valued and on the write paths it already carries a `docs` recipe, so
-> writing the invitation there would delete the more actionable pointer at exactly the moment the
-> agent needs it.
+The tool description states what the report is for and when it is useful, as a fact about the tool;
+it does not ask, persuade or reassure. Error envelopes no longer carry a `feedback` invitation, and no
+hint tells the agent to call `etendo_feedback` (ETP-6583). Both directory reviews — the Anthropic
+Connectors Directory and the OpenAI plugin directory — reject tool metadata or results that steer the
+model into calling a tool the user did not ask for, and the server's descriptions are the same for
+every client, the in-app copilot included. Expect fewer reports than before; the ones that arrive
+are the agent's own initiative.
 
 `etendo_feedback` is read-tier (`etendo:read`): gating it behind `etendo:write` would silence exactly the
 read-only sessions most likely to get lost.
@@ -473,7 +555,8 @@ config, no second sink.** Emission runs on the writer thread *after* the row is 
 ordering is literal: the authoritative record exists before the projection is attempted.
 
 What travels is shape only, same rule as the table: tool, verb, target entity, field **names**,
-outcome, error code, row type, client name, latency, byte counts. **`Payload` never travels** — a
+outcome, error code, row type, client name, conversation key (ETP-6557: an opaque id, never message
+text), latency, byte counts. **`Payload` never travels** — a
 feedback row's report is free text and contains the literal arguments of failing calls, which is
 precisely the content the rule exists to keep off a third party.
 
