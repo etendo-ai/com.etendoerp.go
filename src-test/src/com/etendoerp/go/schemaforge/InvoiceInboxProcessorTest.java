@@ -295,6 +295,82 @@ class InvoiceInboxProcessorTest {
     assertCleanFinish();
   }
 
+  // ---------------------------------------------------------------- the extraction clock (ETP-6615)
+
+  @Test
+  @DisplayName("a readable invoice stops the extraction clock after the DAL write is flushed and before it commits")
+  void persistStopsTheClockBetweenTheFlushAndTheCommit() throws Exception {
+    processor.runOne(ID);
+
+    InOrder order = inOrder(dal, store);
+    order.verify(dal).save(row);
+    order.verify(dal).flush();
+    order.verify(store).closeExtraction(ID);
+    order.verify(dal).commitAndClose();
+    verify(store, times(1)).closeExtraction(ID);
+  }
+
+  @Test
+  @DisplayName("a reprocess stops the clock the same way: save, flush, closeExtraction, commit")
+  void persistReprocessedStopsTheClockBetweenTheFlushAndTheCommit() throws Exception {
+    readableOrganizations();
+    Claimed claim = reprocessClaim();
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+
+    processor.runOne(ID);
+
+    InOrder order = inOrder(dal, store);
+    order.verify(dal).save(row);
+    order.verify(dal).flush();
+    order.verify(store).closeExtraction(ID);
+    order.verify(dal).commitAndClose();
+    verify(store, times(1)).closeExtraction(ID);
+  }
+
+  @Test
+  @DisplayName("a row ended meanwhile (lockIfProcessing false) does not stop the clock: first write or reprocess")
+  void aRowEndedMeanwhileDoesNotStopTheClock() throws Exception {
+    when(store.lockIfProcessing(ID)).thenReturn(false);
+
+    processor.runOne(ID);
+
+    readableOrganizations();
+    Claimed claim = reprocessClaim();
+    when(store.claim(ID, InvoiceInboxProcessor.LEASE_MINUTES, MAX_ATTEMPTS)).thenReturn(claim);
+    processor.runOne(ID);
+
+    verify(store, never()).closeExtraction(anyString());
+    verify(dal, never()).flush();
+    verify(dal, never()).save(any());
+  }
+
+  @Test
+  @DisplayName("an exit through the store (UNREADABLE) is the store's: the worker never calls closeExtraction")
+  void theStoreEndsTheClockItselfOnItsOwnExits() throws Exception {
+    when(client.extract(any(File.class), any(OcrDocType.class)))
+        .thenReturn(new JSONObject().put("error", "could not read the file"));
+
+    processor.runOne(ID);
+
+    verify(store).fail(ID, UNREADABLE);
+    verify(store, never()).closeExtraction(anyString());
+  }
+
+  @Test
+  @DisplayName("a document that ends in ERROR through the final write (foreign receiver) stops the clock there too")
+  void aFinalWriteThatEndsInErrorStopsTheClock() throws Exception {
+    when(client.extract(any(File.class), any(OcrDocType.class))).thenReturn(
+        new JSONObject().put("answer", answerWith("X9999999A")));
+
+    processor.runOne(ID);
+
+    InOrder order = inOrder(dal, store);
+    order.verify(dal).flush();
+    order.verify(store).closeExtraction(ID);
+    order.verify(dal).commitAndClose();
+    verify(store, never()).fail(anyString(), anyString());
+  }
+
   // ---------------------------------------------------------------- reprocess (ETP-6361)
 
   /** A reprocess claim: the previous reading, and the stored document with the user's edit of the number. */

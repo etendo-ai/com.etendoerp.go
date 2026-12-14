@@ -26,14 +26,15 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 
 /**
- * Test helper: captures what a class logs, to assert a secret never reaches the log (ETP-5715).
+ * Test helper (not a test class): captures what a class logs, to assert a secret never reaches the
+ * log (ETP-5715). Public so tests of other packages reuse it instead of copying it (ETP-6278).
  */
-final class LogCapture extends AbstractAppender implements AutoCloseable {
+public final class LogCapture extends AbstractAppender implements AutoCloseable {
 
   private final Logger logger;
   private final List<LogEvent> events = new ArrayList<>();
 
-  LogCapture(Class<?> source) {
+  public LogCapture(Class<?> source) {
     super("capture-" + source.getSimpleName(), null, null, true, Property.EMPTY_ARRAY);
     logger = (Logger) LogManager.getLogger(source);
     start();
@@ -45,12 +46,12 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
     events.add(event.toImmutable());
   }
 
-  List<LogEvent> events() {
+  public List<LogEvent> events() {
     return events;
   }
 
   /** Everything logged, message and stack included, as one string. */
-  String everything() {
+  public String everything() {
     StringBuilder all = new StringBuilder();
     for (LogEvent event : events) {
       all.append(event.getMessage().getFormattedMessage());
@@ -62,7 +63,7 @@ final class LogCapture extends AbstractAppender implements AutoCloseable {
     return all.toString();
   }
 
-  boolean anyThrown() {
+  public boolean anyThrown() {
     return events.stream().anyMatch(e -> e.getThrown() != null);
   }
 
