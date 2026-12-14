@@ -18,7 +18,9 @@
 package com.etendoerp.go.schemaforge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -57,6 +59,8 @@ import org.openbravo.service.json.DataToJsonConverter;
 import org.openbravo.service.json.JsonConstants;
 import org.openbravo.service.json.JsonToDataConverter;
 import org.openbravo.service.json.JsonUtils;
+
+import com.etendoerp.go.mcp.LogCapture;
 
 /**
  * Unit tests for NEO's write service: it persists like core's — committing a single write, leaving
@@ -405,6 +409,80 @@ class NeoBatchJsonDataServiceTest {
       assertEquals(NeoBatchJsonDataService.MSG_RECORD_REMOVED_ON_SAVE,
           classification.getJSONArray("messageKeys").getString(0));
       verify(dal, never()).commitAndClose();
+    }
+  }
+
+  private Map<String, String> paramsWithTabAndWindow() {
+    Map<String, String> params = params();
+    params.put(JsonConstants.TAB_PARAMETER, "186");
+    params.put(JsonConstants.WINDOW_ID, "143");
+    return params;
+  }
+
+  @Test
+  @DisplayName("a failed update logs the entity, tab, window and record it was writing")
+  void failedUpdateLogsItsWriteContext() throws Exception {
+    when(fromJson.toBaseOBObject(any())).thenThrow(new NullPointerException("boom"));
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+
+      service.update(paramsWithTabAndWindow(), "{\"data\":{\"id\":\"A\"}}");
+
+      String message = capture.events().get(0).getMessage().getFormattedMessage();
+      assertTrue(message.startsWith("Write failed: 500 server_error"), message);
+      assertTrue(message.contains("operation=PUT entity=Order tab=186 window=143 record=A"),
+          message);
+    }
+  }
+
+  @Test
+  @DisplayName("a failed delete logs the entity, tab, window and record it was removing")
+  void failedDeleteLogsItsWriteContext() throws Exception {
+    doThrow(new NullPointerException("boom")).when(dal).remove(bob);
+    try (MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+
+      service.remove(paramsWithTabAndWindow());
+
+      String message = capture.events().get(0).getMessage().getFormattedMessage();
+      assertTrue(message.contains("operation=DELETE entity=Order tab=186 window=143 record=A"),
+          message);
+    }
+  }
+
+  @Test
+  @DisplayName("giving up on a dirty session does not put the request body in the exception")
+  void flushGiveUpMessageCarriesNoRequestContent() throws Exception {
+    when(dal.isSessionDirty()).thenReturn(true);
+    try (MockedStatic<OBContext> ctx = mockStatic(OBContext.class);
+        MockedStatic<OBDal> obdal = mockStatic(OBDal.class);
+        MockedStatic<OBProvider> prov = mockStatic(OBProvider.class);
+        MockedStatic<JsonUtils> json = mockStatic(JsonUtils.class);
+        LogCapture capture = new LogCapture(NeoErrorResponses.class)) {
+      obdal.when(OBDal::getInstance).thenReturn(dal);
+      prov.when(OBProvider::getInstance).thenReturn(provider);
+      json.when(() -> JsonUtils.convertExceptionToJson(any())).thenReturn(CORE_FAILURE);
+      json.when(() -> JsonUtils.getAdditionalProperties(any()))
+          .thenReturn(Collections.emptyList());
+
+      service.update(params(), "{\"data\":{\"id\":\"A\",\"taxID\":\"B12345678\"}}");
+
+      Throwable thrown = capture.events().get(0).getThrown();
+      assertNotNull(thrown);
+      assertTrue(thrown.getMessage().contains("Infinite loop in flushing"));
+      assertFalse(capture.everything().contains("B12345678"));
+      assertFalse(thrown.getMessage().contains("taxID"));
     }
   }
 }

@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.sql.SQLException;
+import java.text.ParseException;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -59,6 +60,10 @@ import com.etendoerp.go.schemaforge.util.NeoMessageTranslator;
  *   <li>Hibernate: {@link TransientObjectException} (a reference to a row that does not exist) →
  *       {@code unknown_reference} 400; {@link PropertyValueException} → {@code
  *       missing_required_value} 400;</li>
+ *   <li>{@code stale_record} 409 — an {@link OBStaleObjectException};</li>
+ *   <li>{@code invalid_value} 422 — a {@link ParseException} anywhere in the chain: a value the
+ *       caller sent could not be parsed, e.g. an {@code updated} token core cannot read
+ *       (ETP-6278);</li>
  *   <li>an exception that carries an AD message key — a {@link MessageKeyedException}, or an
  *       {@link OBException} whose message holds {@code @Key@} tokens and that wraps no foreign
  *       cause → {@code business_rule} 422;</li>
@@ -191,6 +196,12 @@ public final class NeoErrorClassifier {
     }
     if (chain.stream().anyMatch(OBStaleObjectException.class::isInstance)) {
       return of(HttpServletResponse.SC_CONFLICT, CODE_STALE_RECORD, "@OBJSON_StaleDate@");
+    }
+    if (chain.stream().anyMatch(ParseException.class::isInstance)) {
+      // ETP-6278: a value the caller sent could not be parsed (core's JsonToDataConverter wraps the
+      // ParseException of an unparseable `updated` in a plain OBException). The input is wrong,
+      // not the server.
+      return of(STATUS_UNPROCESSABLE, CODE_INVALID_VALUE, null);
     }
     Classification keyed = classifyMessageKeyed(chain);
     return keyed != null ? keyed : serverError(t);

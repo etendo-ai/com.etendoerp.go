@@ -273,8 +273,10 @@ public final class NeoTelemetryEvents {
   /**
    * ETP-6051 — an invoice inbox document was confirmed into a completed purchase invoice, once, on
    * the first transition only (an idempotent or failed confirm sends nothing). Properties
-   * {@code adjusted} (the KPI flag the document carried, never changed by the confirm) and
-   * {@code account_id}. Never a record identifier.
+   * {@code adjusted} (the KPI flag the document carried, never changed by the confirm),
+   * {@code account_id} and, ETP-6615, {@code extraction_seconds} / {@code review_seconds} /
+   * {@code processing_seconds} (Doubles of one decimal, 0-86400, all three or none: absent when the
+   * document was not measured). Never a record identifier.
    */
   public static final String BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED =
       "backend_invoice_inbox_document_confirmed";

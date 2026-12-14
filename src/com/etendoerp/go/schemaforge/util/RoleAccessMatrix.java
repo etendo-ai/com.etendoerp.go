@@ -151,6 +151,9 @@ public final class RoleAccessMatrix {
    * <ul>
    *   <li>"End Year Close" ({@code B5673F73F613496C8BEA22FB55E4E1E4}) — an action inside the
    *   Fiscal Calendar window ({@code AD_Window_ID = 117}), not independently reachable.</li>
+   *   <li>"Open/Close Period Control" ({@code E66E701CCBA14B8BA480CBDE37C50D7A}, ETP-5592) — the
+   *   Calendar's Períodos tab. The templates grant it with the Calendar (as End Year Close, the
+   *   Contabilidad tab), and the Calendar row stands for the three.</li>
    *   <li>"Location" ({@code 121}) and "Transaction Type"
    *   ({@code 82922976BB524D1BAA3CF8462B9219FE}) — classic embedded reference windows, never
    *   their own page.</li>
@@ -170,6 +173,7 @@ public final class RoleAccessMatrix {
       "C327DE215AC945F69363905840118177",
       "27A453FA86974745977672F1A8DCCEFF",
       "B5673F73F613496C8BEA22FB55E4E1E4",
+      "E66E701CCBA14B8BA480CBDE37C50D7A",
       "121",
       "82922976BB524D1BAA3CF8462B9219FE",
       "C50A8AEE6F044825B5EF54FAAE76826F",

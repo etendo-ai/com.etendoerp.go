@@ -20,6 +20,8 @@ package com.etendoerp.go.mcp;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -95,6 +97,7 @@ import com.etendoerp.go.schemaforge.selector.policy.NeoSelectorPolicy;
  * @covers com.etendoerp.go.schemaforge.SalesQuotationLineHandler
  * @covers com.etendoerp.go.schemaforge.SalesOrderLineHandler
  * @covers com.etendoerp.go.schemaforge.FinancialAccountHandler
+ * @covers com.etendoerp.go.mcp.McpSchemaCreateView
  */
 @DisplayName("ETP-5368 / ETP-5535 — server-resolved fields in view:\"create\" and etendo_create")
 class McpSchemaServerResolvedFieldsTest {
@@ -629,6 +632,131 @@ class McpSchemaServerResolvedFieldsTest {
   private static int statementEnd(String body, int from) {
     int end = body.indexOf(';', from);
     return end < 0 ? body.length() : end;
+  }
+
+  // ── fields the customization withholds for the caller (inactive accounting dimension) ─────
+
+  /** A customization that withholds project and cost center, as the sales handlers do. */
+  private static final NeoHandler WITHHOLDS_DIMENSIONS = new NeoHandler() {
+    @Override
+    public NeoResponse handle(NeoContext context) {
+      return null;
+    }
+
+    @Override
+    public Set<String> schemaWithheldFields() {
+      return Set.of("project", "costcenter");
+    }
+  };
+
+  /** Rows: case, how the dispatcher is stubbed, the expected names. */
+  static Stream<Arguments> withheldCustomizations() {
+    Consumer<MockedStatic<NeoExtensionDispatcher>> throwing = dispatcher -> dispatcher
+        .when(() -> NeoExtensionDispatcher.resolveOnly(any()))
+        .thenThrow(new IllegalStateException("CDI not ready"));
+    Consumer<MockedStatic<NeoExtensionDispatcher>> declaring = dispatcher -> dispatcher
+        .when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(WITHHOLDS_DIMENSIONS);
+    return Stream.of(
+        Arguments.of("the resolution throws", throwing, Set.of()),
+        Arguments.of("the customization withholds fields", declaring,
+            Set.of("project", "costcenter")));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("withheldCustomizations")
+  @DisplayName("schemaWithheld answers the customization's declaration, empty when unreadable")
+  void schemaWithheldAnswersTheCustomizationsDeclaration(String scenario,
+      Consumer<MockedStatic<NeoExtensionDispatcher>> stubDispatcher, Set<String> expected) {
+    SFEntity sfEntity = quotationLineEntity();
+
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher =
+        mockStatic(NeoExtensionDispatcher.class)) {
+      stubDispatcher.accept(dispatcher);
+
+      assertEquals(expected, assertDoesNotThrow(
+          () -> McpServerResolvedFields.schemaWithheld(sfEntity), scenario), scenario);
+    }
+  }
+
+  @Test
+  @DisplayName("schemaWithheld of a null entity is empty, and a NeoHandler withholds nothing by default")
+  void schemaWithheldIsEmptyByDefault() {
+    assertTrue(McpServerResolvedFields.schemaWithheld(null).isEmpty());
+    assertTrue(DECLARES_NULL.schemaWithheldFields().isEmpty());
+  }
+
+  /** Rows: case, the names to withhold, the names that must remain (order kept). */
+  static Stream<Arguments> withholdCases() {
+    return Stream.of(
+        Arguments.of("both dimensions", Set.of("project", "costcenter"), List.of("description")),
+        Arguments.of("one dimension", Set.of("costcenter"), List.of("description", "project")),
+        Arguments.of("a name that is not in the schema", Set.of("nope"),
+            List.of("description", "project", "costcenter")));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("withholdCases")
+  @DisplayName("withholdFields leaves the withheld names out of the schema field array")
+  void withholdFieldsRemovesTheNamedFields(String scenario, Set<String> withheld,
+      List<String> expected) throws Exception {
+    JSONArray fields = new JSONArray();
+    fields.put(field("description", false));
+    fields.put(field("project", false));
+    fields.put(field("costcenter", false));
+
+    JSONArray kept = McpServerResolvedFields.withholdFields(fields, withheld);
+
+    List<String> names = new ArrayList<>();
+    for (int i = 0; i < kept.length(); i++) {
+      names.add(kept.getJSONObject(i).getString("name"));
+    }
+    assertEquals(expected, names, scenario);
+  }
+
+  @Test
+  @DisplayName("withholdFields has nothing to remove for an empty, null or absent declaration")
+  void withholdFieldsLeavesTheArrayAloneWhenNothingIsWithheld() throws Exception {
+    JSONArray fields = new JSONArray().put(field("project", false));
+
+    assertSame(fields, McpServerResolvedFields.withholdFields(fields, Set.of()));
+    assertSame(fields, McpServerResolvedFields.withholdFields(fields, null));
+    assertNull(McpServerResolvedFields.withholdFields(null, Set.of("project")));
+  }
+
+  /** The repro of the QA finding: a withheld field is not just hidden, it is unknown to fields:[...]. */
+  @Test
+  @DisplayName("a withheld field requested through fields:[...] is reported unknown")
+  void aWithheldFieldRequestedByNameIsUnknown() throws Exception {
+    JSONArray fields = new JSONArray();
+    fields.put(field("description", false));
+    fields.put(field("project", false));
+
+    JSONArray kept = McpServerResolvedFields.withholdFields(fields, Set.of("project"));
+    JSONArray unknown = McpSchemaCreateView.unknownFields(kept, Set.of("project", "description"));
+
+    assertEquals(1, unknown.length());
+    assertEquals("project", unknown.getString(0));
+  }
+
+  /**
+   * Withholding is applied to the full array, before any view branch, so header and lines agree in
+   * every view; that method needs a live DAL, so the call site is pinned structurally.
+   */
+  @Test
+  @DisplayName("handleSchema withholds the declared fields before it builds any view")
+  void handleSchemaWithholdsBeforeAnyView() {
+    String body = McpSourceScanner.methodBody(McpSourceScanner.read(ROUTER), "handleSchema");
+
+    Matcher withhold = Pattern.compile(
+        "fieldsArray\\s*=\\s*McpServerResolvedFields\\s*\\.\\s*withholdFields\\s*\\(\\s*fieldsArray"
+            + "\\s*,\\s*McpServerResolvedFields\\s*\\.\\s*schemaWithheld\\s*\\(\\s*sfEntity\\s*\\)")
+        .matcher(body);
+    assertTrue(withhold.find(), "handleSchema must withhold McpServerResolvedFields.schemaWithheld "
+        + "from fieldsArray");
+    assertTrue(body.indexOf("buildResponse(", withhold.end()) > 0,
+        "the withholding must precede the create view");
+    assertTrue(body.indexOf("unknownFields(", withhold.end()) > 0,
+        "the withholding must precede the fields:[...] whitelist");
   }
 
   private static JSONObject field(String name, boolean userRequired) throws Exception {

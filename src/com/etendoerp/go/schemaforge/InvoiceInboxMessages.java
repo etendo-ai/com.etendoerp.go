@@ -66,12 +66,15 @@ final class InvoiceInboxMessages {
   static final String UNKNOWN_CATEGORY = "ETGO_InvoiceInboxUnknownCategory";
   static final String UNKNOWN_UOM = "ETGO_InvoiceInboxUnknownUom";
   static final String UNKNOWN_TAX = "ETGO_InvoiceInboxUnknownTax";
+  static final String UNKNOWN_REGION = "ETGO_InvoiceInboxUnknownRegion";
+  static final String REGION_COUNTRY_MISMATCH = "ETGO_InvoiceInboxRegionCountryMismatch";
   static final String INVALID_CURRENCY = "ETGO_InvoiceInboxInvalidCurrency";
   static final String NOT_VALID = "ETGO_InvoiceInboxNotValid";
   static final String NOT_CONFIRMABLE = "ETGO_InvoiceInboxNotConfirmable";
   static final String DUPLICATE_INVOICE = "ETGO_InvoiceInboxDuplicateInvoice";
   static final String MISSING_EXCHANGE_RATE = "ETGO_InvoiceInboxMissingExchangeRate";
   static final String VENDOR_ADDRESS_MISSING = "ETGO_InvoiceInboxVendorAddressMissing";
+  static final String VENDOR_ADDRESS_INCOMPLETE = "ETGO_InvoiceInboxVendorAddressIncomplete";
   static final String CONFIRM_FAILED = "ETGO_InvoiceInboxConfirmFailed";
   static final String CONFIRM_ATTACH_FAILED = "ETGO_InvoiceInboxConfirmAttachFailed";
   static final String CONFIRM_TOTAL_MISMATCH = "ETGO_InvoiceInboxConfirmTotalMismatch";
@@ -91,6 +94,7 @@ final class InvoiceInboxMessages {
   static final String INVALID_DISCOUNT = "ETGO_InvoiceInboxInvalidDiscount";
   static final String REPROCESS_INVALID_REQUEST = "ETGO_InvoiceInboxReprocessInvalidRequest";
   static final String REPROCESS_TOO_MANY = "ETGO_InvoiceInboxReprocessTooMany";
+  static final String REVIEW_TIME_INVALID_REQUEST = "ETGO_InvoiceInboxReviewTimeInvalidRequest";
 
   private static final Map<String, String> DEFAULTS = Map.ofEntries(
       Map.entry(DISABLED, "The invoice inbox is not enabled for this user."),
@@ -132,6 +136,8 @@ final class InvoiceInboxMessages {
       Map.entry(UNKNOWN_CATEGORY, "The product category does not exist or cannot be used."),
       Map.entry(UNKNOWN_UOM, "The unit of measure does not exist or cannot be used."),
       Map.entry(UNKNOWN_TAX, "The tax does not exist or cannot be used on this document."),
+      Map.entry(UNKNOWN_REGION, "The region does not exist or cannot be used."),
+      Map.entry(REGION_COUNTRY_MISMATCH, "The region does not belong to the country of the vendor."),
       Map.entry(INVALID_CURRENCY, "The currency does not exist or cannot be used on this "
           + "document: choose one of the currencies registered for the organization."),
       Map.entry(NOT_VALID, "The document is not complete: @missing@."),
@@ -144,6 +150,8 @@ final class InvoiceInboxMessages {
           + "the invoice date. Add it and confirm again."),
       Map.entry(VENDOR_ADDRESS_MISSING, "The vendor has no usable address. Choose a vendor that "
           + "has one, or add the address to the vendor, and confirm again."),
+      Map.entry(VENDOR_ADDRESS_INCOMPLETE, "The address of the new vendor is incomplete. Fill in the "
+          + "missing address fields of the vendor and confirm again."),
       Map.entry(CONFIRM_FAILED, "The invoice could not be created: @reason@"),
       Map.entry(CONFIRM_ATTACH_FAILED, "The original file could not be attached to the invoice."),
       Map.entry(CONFIRM_TOTAL_MISMATCH, "Internal totals divergence: the invoice total (@invoice@) "
@@ -177,7 +185,10 @@ final class InvoiceInboxMessages {
       Map.entry(REPROCESS_INVALID_REQUEST, "The request must carry between 1 and @max@ document "
           + "ids in the ids list."),
       Map.entry(REPROCESS_TOO_MANY, "At most @max@ documents can be reprocessed at once; @count@ "
-          + "were sent. Nothing was reprocessed."));
+          + "were sent. Nothing was reprocessed."),
+      Map.entry(REVIEW_TIME_INVALID_REQUEST, "The request must carry between 1 and @max@ entries, "
+          + "each with a document id, a non-negative number of milliseconds and a source of panel "
+          + "or upload."));
 
   private InvoiceInboxMessages() {
   }

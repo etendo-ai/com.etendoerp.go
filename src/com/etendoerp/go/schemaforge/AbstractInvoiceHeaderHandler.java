@@ -38,6 +38,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.base.model.ModelProvider;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.erpCommon.utility.OBCurrencyUtils;
 import org.openbravo.model.common.businesspartner.Location;
 import org.openbravo.model.common.enterprise.DocumentType;
@@ -705,6 +706,29 @@ public abstract class AbstractInvoiceHeaderHandler {
     return InvoiceCompletionService.completeInvoice(context.getRecordId(), context.getObContext());
   }
 
+  /**
+   * The completion refusals that must answer before any pre-completion write (total discount, rectification codes),
+   * which a pre-hook refusal would not roll back: a line without an amount (ETP-5710), then, on a completion request,
+   * the generic record-process guards (ETP-6693, custom fields: mandatory ones filled before completing). The
+   * completion replaces the DocAction procedure, so NeoProcessService's call site never sees it.
+   *
+   * @param context the current NeoContext
+   * @return the 422 refusal, or {@code null} to let the request go on
+   */
+  protected static NeoResponse refuseCompletionBeforeWrites(NeoContext context) {
+    NeoResponse unpricedLines = InvoiceCompletionLineGuard.refuseIfLinesHaveNoAmount(context);
+    if (unpricedLines != null) {
+      return unpricedLines;
+    }
+    if (!InvoiceCalloutHelper.isInvoiceCompleteAction(context)) {
+      return null;
+    }
+    // The tab the record is processed through: the entity's AD tab, else the request's.
+    Tab entityTab = context.getSfEntity() != null ? context.getSfEntity().getADTab() : null;
+    return NeoRecordProcessGuards.beforeDocAction(entityTab != null ? entityTab : context.getAdTab(),
+        context.getRecordId(), DOC_ACTION_COMPLETE_GUARDED);
+  }
+
   // ---------------------------------------------------------------------------
   // Pre-completion invoice line quantity validation — REMOVED (ETP-5381)
   // ---------------------------------------------------------------------------
@@ -742,6 +766,9 @@ public abstract class AbstractInvoiceHeaderHandler {
 
   // Package-private: also used by InvoiceCalloutHelper (S1448 extraction)
   static final String FIELD_DOCUMENT_ACTION_INV = "documentAction";
+
+  /** The DocAction value of an invoice completion, as the record-process guards are told it (ETP-6693). */
+  private static final String DOC_ACTION_COMPLETE_GUARDED = "CO";
 
   // ---------------------------------------------------------------------------
   // Currency / exchange-rate hooks (ETP-4029)

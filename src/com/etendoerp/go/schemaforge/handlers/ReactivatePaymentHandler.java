@@ -315,11 +315,12 @@ public class ReactivatePaymentHandler implements NeoHandler {
    * {@link #requireOwnedPayment} (ETP-5558); then ETP-6247's 422
    * {@value #MSG_PAYMENT_VOID_NOT_REACTIVABLE} for a voided payment ({@code RPVOID}, e.g. one a
    * remittance return undid), on which Classic offers no action at all and the payment window shows
-   * no Reactivar; then ETP-6247's 422 {@code ETGO_PaymentInRemittance} when the payment belongs to
-   * a confirmed remittance ({@code REM_SENT}). Classic REM owns that payment until the remittance
-   * is collected, reactivated or returned; reactivating it here would leave the remittance pointing
-   * at a payment that no longer matches it. See {@link InvoiceRemittance#paymentRefusal}. Every
-   * action channel (REST and MCP) reaches this through the same handler, so none diverges.
+   * no Reactivar; then ETP-6247's 422 {@code ETGO_PaymentInRemittance} when a remittance line
+   * references the payment, at any status (remitted, collected, returned). Classic REM owns that
+   * payment; reactivating it here would leave the remittance pointing at a payment that no longer
+   * matches it, and Classic would refuse it anyway with an English text and a double ERROR log;
+   * answering here keeps Classic from being called. See {@link InvoiceRemittance#paymentRefusal}.
+   * Every action channel (REST and MCP) reaches this through the same handler, so none diverges.
    */
   private static NeoResponse reactivationRefusal(NeoContext context) {
     OBContext.setAdminMode(true);
@@ -544,8 +545,15 @@ public class ReactivatePaymentHandler implements NeoHandler {
    * session itself, but nothing after this method touches any entity loaded before it, so that
    * is harmless now.
    *
+   * <p><b>ETP-6658 — remittance references:</b> the first guard after the 404 is {@link
+   * InvoiceRemittance#paymentRemovalRefusal}, which also answers the 422 when a remittance line
+   * references the payment or one of its schedule details ({@code REM_REMLINE_FINPAYSCHDET},
+   * {@code REM_FIN_PMT_ISINREMITTANCE_TRG}); it used to fail on flush with a 500 showing raw SQL,
+   * after the payment had already been reactivated.
+   *
    * @param context the current NEO request context
-   * @return a 200 on success, a 404 if the payment does not exist, a 422 for an agent when the UI
+   * @return a 200 on success, a 404 if the payment does not exist, a 422 when the payment is in a
+   *     remittance (remitted, or referenced by a remittance line), a 422 for an agent when the UI
    *     would not offer Eliminar (see {@link #agentRemovalRefusal}), a 400 if the payment is
    *     tied to a processed Payment Proposal, or a 500 error on unexpected failure
    */
@@ -556,7 +564,7 @@ public class ReactivatePaymentHandler implements NeoHandler {
       if (payment == null) {
         return NeoResponse.error(404, MSG_PAYMENT_NOT_FOUND + context.getRecordId());
       }
-      NeoResponse inRemittance = InvoiceRemittance.paymentRefusal(payment);
+      NeoResponse inRemittance = InvoiceRemittance.paymentRemovalRefusal(payment);
       if (inRemittance != null) {
         return inRemittance;
       }
@@ -611,6 +619,7 @@ public class ReactivatePaymentHandler implements NeoHandler {
       PaymentRemovalUtil.remove(payment);
 
       return NeoResponse.ok(new JSONObject().put("success", true));
+      // follow-up: Sanitize the generic 500 of payment removal
     } catch (Exception e) {
       log.error("Error removing payment for record {}", context.getRecordId(), e);
       return NeoResponse.error(500, "Payment removal failed: " + e.getMessage());

@@ -137,7 +137,7 @@ public class TaxReportHandler implements NeoHandler {
    *
    * <p>Every entry below is a key {@link #parseParams} actually reads, with the fallback it
    * applies. The two dates are the only mandatory ones — {@link #executeReport} rejects the call
-   * without them — and the enums are the values the SQL genuinely branches on. Declaring the
+   * without them, or with dates that are not {@code yyyy-MM-dd} or are inverted, with a 400 — and the enums are the values the SQL genuinely branches on. Declaring the
    * closed sets matters more here than anywhere: {@code dateType} is compared with
    * {@code "acct".equals(…)}, so any unrecognised value silently means "invoice date" and quietly
    * changes which period the figures belong to.</p>
@@ -258,12 +258,16 @@ public class TaxReportHandler implements NeoHandler {
         return orgError;
       }
 
+      // ETP-6659: missing, malformed (not yyyy-MM-dd) or inverted dates are a 400 before anything
+      // is resolved or queried, like every other SQL report. After the org check on purpose.
+      NeoResponse dateError = AbstractSqlReportHandler.validateDateRange(body);
+      if (dateError != null) {
+        return dateError;
+      }
+
       // ETP-6618: evaluated once, at request entry. Off, nothing below differs from before.
       boolean dynamic = dynamicViewEnabled();
       ReportParams p = parseParams(body, dynamic);
-      if (p.dateFrom.isEmpty() || p.dateTo.isEmpty()) {
-        return NeoResponse.error(400, "dateFrom and dateTo are required");
-      }
       if (dynamic) {
         // An unknown groupBy / sort / sortDirection is refused with the accepted values, so an
         // agent can correct it, instead of silently answering the default.
@@ -304,8 +308,9 @@ public class TaxReportHandler implements NeoHandler {
       return NeoResponse.ok(wrapper);
 
     } catch (Exception e) {
-      log.error("Error executing tax report", e);
-      return NeoResponse.error(500, "Internal Server Error");
+      // ETP-6659: the failure is classified, so a missing exchange rate answers 422 business_rule,
+      // which the caller can fix. An unrecognised failure stays a 500 logged at ERROR with its stack.
+      return NeoErrorResponses.fromException(e, context.getHttpMethod(), "Tax report", null);
     }
   }
 
@@ -407,6 +412,8 @@ public class TaxReportHandler implements NeoHandler {
   // The conversion date is the report's own date column — accounting date by default —
   // which is what Classic uses too, NOT dateinvoiced.
   //
+  // follow-up: Decide the tax report behaviour when an exchange rate is missing
+  // (today a missing rate fails the side with a 422 business_rule, ETP-6659).
   // Two behaviours of C_CURRENCY_CONVERT_RATE this relies on:
   //   - source == target returns the amount untouched (invoices already in the target
   //     currency keep their exact value, no rounding), and

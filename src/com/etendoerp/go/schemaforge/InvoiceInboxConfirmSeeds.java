@@ -45,8 +45,9 @@ import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
  * printed country is Spain (the aliases {@code España} / {@code Spain}); a printed one is matched to
  * the country list by ISO code, name or translated name, accents and case ignored, and when nothing
  * matches there is no country: <b>never a guess</b>, because a wrong country nobody sees is worse
- * than none. The region is never seeded. A vendor whose document prints none of address, postal code,
- * city or country has no usable address and none is invented.</p>
+ * than none. The region (a {@code C_Region} id the person chose, ETP-6361) is seeded when set and,
+ * checked by the caller against the country, never otherwise. A vendor whose document prints none of
+ * address, postal code, city or country has no usable address and none is invented.</p>
  */
 final class InvoiceInboxConfirmSeeds {
 
@@ -54,6 +55,14 @@ final class InvoiceInboxConfirmSeeds {
   static final String K_POSTAL_CODE = "postalCode";
   static final String K_CITY = "city";
   static final String K_COUNTRY = "country";
+  /** The country the person typed in the review (by name); wins over the one the reader printed. */
+  static final String K_COUNTRY_NAME = "countryName";
+  static final String K_BUILDING_NUMBER = "buildingNumber";
+  static final String K_BUILDING_NAME = "buildingName";
+  /** The {@code C_Region} id chosen for the address (ETP-6361). */
+  static final String K_REGION = "region";
+  /** The region's display name, stored with {@link #K_REGION} so the picker shows it after a reload. */
+  static final String K_REGION_NAME = "regionName";
   static final String K_EMAIL = "email";
   static final String K_PHONE = "phone";
 
@@ -112,12 +121,26 @@ final class InvoiceInboxConfirmSeeds {
     return StringUtils.isNotBlank(text(extracted, K_ADDRESS))
         || StringUtils.isNotBlank(text(extracted, K_POSTAL_CODE))
         || StringUtils.isNotBlank(text(extracted, K_CITY))
-        || StringUtils.isNotBlank(text(extracted, K_COUNTRY));
+        || StringUtils.isNotBlank(printedCountry(extracted));
+  }
+
+  /**
+   * The country of the vendor as text: the one typed in the review ({@code countryName}) else the
+   * one the reader printed ({@code country}); blank when neither.
+   *
+   * @param extracted the {@code vendor.extracted} block, may be {@code null}
+   * @return the country text, trimmed
+   */
+  static String printedCountry(JSONObject extracted) {
+    String typed = text(extracted, K_COUNTRY_NAME);
+    return typed.isEmpty() ? text(extracted, K_COUNTRY) : typed;
   }
 
   /**
    * The country id of the address: Spain when the document prints none, the matching one when it
-   * prints one, {@code null} when it prints one that matches nothing.
+   * prints one (by ISO code, by name or label, or by the explicit marker {@code id:<c_country_id>} with the
+   * exact id of an active country, which the SPA stores for a country whose label maps to no ISO code; a
+   * bare id is not matched), {@code null} when it prints one that matches nothing.
    *
    * @param printed   the country as printed, may be blank
    * @param countries the countries to match against
@@ -133,12 +156,40 @@ final class InvoiceInboxConfirmSeeds {
       // (the popup's DEFAULT_COUNTRY_LABEL_ALIASES): a local DB can list Spain as "Spain" in es_ES.
       return firstByNames(countries, DEFAULT_COUNTRY_ALIASES);
     }
+    String marked = idMarked(printed);
+    if (marked != null) {
+      for (CountryRow row : countries) {
+        if (marked.equals(row.id)) {
+          return row.id;
+        }
+      }
+      return null;
+    }
     for (CountryRow row : countries) {
       if (wanted.equalsIgnoreCase(row.isoCode) || wanted.equals(fold(row.name))) {
         return row.id;
       }
     }
     return null;
+  }
+
+  /**
+   * The explicit id marker of a country: {@code id:<c_country_id>} (the SPA stores it for a country
+   * whose label maps to no ISO code).
+   */
+  static final String COUNTRY_ID_MARKER = "id:";
+
+  /**
+   * The id inside a {@code id:<c_country_id>} marker: the value is trimmed, the prefix is exactly
+   * {@code id:} (case-sensitive) and what follows is taken as it is, so {@code ID:100} or {@code id: 100}
+   * are no marker. {@code null} when the value is not a marker. A bare number such as {@code 106} is NOT
+   * an id: the core ids are numeric and an OCR-read number must never become a country.
+   */
+  private static String idMarked(String printed) {
+    String trimmed = StringUtils.trimToEmpty(printed);
+    // the marker, an ISO code and a name can never clash: an ISO code has no colon, a name never starts with "id:"
+    return trimmed.startsWith(COUNTRY_ID_MARKER) ? trimmed.substring(COUNTRY_ID_MARKER.length())
+        : null;
   }
 
   private static String firstByNames(List<CountryRow> countries, List<String> aliases) {
@@ -163,11 +214,14 @@ final class InvoiceInboxConfirmSeeds {
    * current account, that validation does not run, so the original {@code addressLine1}-only body
    * is still valid and the street/number split below is skipped on purpose, not just unneeded:
    * sending those extra fields to an account whose handler does not expect them would be wrong.
-   * When the flag is on, the OCR extraction only ever prints one combined free-text line for the
-   * vendor address, so it is split into street and number the way a person reading the invoice
-   * would; a blank {@code buildingNumber} is left for {@link
-   * StructuredAddressComposer#effectiveBuildingNumber}'s own {@code "s/n"} fallback rather than
-   * invented here.
+   * When the flag is on and the person gave an explicit {@code buildingNumber} in the review
+   * (ETP-6361), the address line is the street as it is and the number is used directly; an explicit
+   * {@code buildingName} is always sent as it is. Otherwise (the OCR only ever prints one combined
+   * free-text line, also when only a building name was typed) it is split into street and number the way a person reading the invoice would; a blank
+   * {@code buildingNumber} is left for {@link StructuredAddressComposer#effectiveBuildingNumber}'s
+   * own {@code "s/n"} fallback rather than invented here.</p>
+   *
+   * <p>This form seeds no region; see {@link #addressBody(JSONObject, String, String)}.</p>
    *
    * @param extracted the {@code vendor.extracted} block
    * @param countryId the resolved country (see {@link #countryId})
@@ -175,15 +229,36 @@ final class InvoiceInboxConfirmSeeds {
    * @throws JSONException when the object cannot be built
    */
   static JSONObject addressBody(JSONObject extracted, String countryId) throws JSONException {
+    return addressBody(extracted, countryId, null);
+  }
+
+  /**
+   * As {@link #addressBody(JSONObject, String)}, with the checked region ({@code null} for none).
+   * The {@code region} goes with and without the structured-address flag; the caller has checked
+   * that it exists and belongs to the country.
+   *
+   * @param extracted the {@code vendor.extracted} block
+   * @param countryId the resolved country (see {@link #countryId})
+   * @param regionId  the checked region id, {@code null} for none
+   * @return the body
+   * @throws JSONException when the object cannot be built
+   */
+  static JSONObject addressBody(JSONObject extracted, String countryId, String regionId)
+      throws JSONException {
     JSONObject body = new JSONObject().put(K_COUNTRY, countryId);
     String addressLine = text(extracted, K_ADDRESS);
     putIfPresent(body, "addressLine1", addressLine);
     putIfPresent(body, K_POSTAL_CODE, text(extracted, K_POSTAL_CODE));
     putIfPresent(body, "cityName", text(extracted, K_CITY));
+    putIfPresent(body, K_REGION, regionId);
     if (StructuredAddressComposer.isEnabled(GoAccountResolver.currentAccountEmail())) {
-      String[] streetAndNumber = splitStreetAndNumber(addressLine);
+      String number = text(extracted, K_BUILDING_NUMBER);
+      String buildingName = text(extracted, K_BUILDING_NAME);
+      String[] streetAndNumber = number.isEmpty() ? splitStreetAndNumber(addressLine)
+          : new String[] {addressLine, number};
       putIfPresent(body, "streetName", streetAndNumber[0]);
-      putIfPresent(body, "buildingNumber", streetAndNumber[1]);
+      putIfPresent(body, K_BUILDING_NUMBER, streetAndNumber[1]);
+      putIfPresent(body, K_BUILDING_NAME, buildingName);
     }
     return body;
   }
