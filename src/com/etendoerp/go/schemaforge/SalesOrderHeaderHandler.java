@@ -239,6 +239,17 @@ public class SalesOrderHeaderHandler extends AbstractOrderHeaderHandler {
     return unavailable;
   }
 
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6413), as the window hides them.
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(Order.ENTITY_NAME,
+        InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     // ETP-6365: the header's own selectors — payment method, and the currency currencyOptions lists
@@ -250,6 +261,12 @@ public class SalesOrderHeaderHandler extends AbstractOrderHeaderHandler {
     NeoResponse dimensionsLocked = ProcessedOrderDimensionFence.checkHeader(context);
     if (dimensionsLocked != null) {
       return dimensionsLocked;
+    }
+    // ETP-6413: no value for a dimension the accounting schema has deactivated, as the UI hides it.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.SALES_ORDER_DOC_BASE_TYPES, null);
+    if (dimensionInactive != null) {
+      return dimensionInactive;
     }
     // ETP-5704: Reactivate is refused when the order has linked shipments or invoices — the rule
     // the SPA already applies by hiding the action, now enforced for every channel.

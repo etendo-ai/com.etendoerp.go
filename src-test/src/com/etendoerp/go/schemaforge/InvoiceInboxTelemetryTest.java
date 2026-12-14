@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
+import java.math.BigDecimal;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -89,6 +90,99 @@ class InvoiceInboxTelemetryTest {
     assertEquals(Map.of("adjusted", false), withoutAccount);
   }
 
+  private static InvoiceInboxTiming.Times times(String extraction, String review, String processing) {
+    return new InvoiceInboxTiming.Times(new BigDecimal(extraction), new BigDecimal(review),
+        new BigDecimal(processing));
+  }
+
+  @Test
+  @DisplayName("the three times are Doubles rounded HALF_UP to one decimal, next to adjusted and the account")
+  void theTimesAreRoundedToOneDecimal() {
+    Map<String, Object> properties = InvoiceInboxTelemetry.properties(true, "CLIENT-1",
+        times("12.34", "30.05", "42.39"));
+
+    assertEquals(Map.of("account_id", "CLIENT-1", "adjusted", true, "extraction_seconds", 12.3,
+        "review_seconds", 30.1, "processing_seconds", 42.4), properties);
+    for (String key : new String[] { "extraction_seconds", "review_seconds", "processing_seconds" }) {
+      assertTrue(properties.get(key) instanceof Double, key + " is a Double");
+    }
+    assertEquals(0.1, InvoiceInboxTelemetry.properties(false, null, times("0.05", "0.05", "0.05"))
+        .get("review_seconds"));
+    assertEquals(0.0, InvoiceInboxTelemetry.properties(false, null, times("0.04", "0.04", "0.04"))
+        .get("review_seconds"));
+  }
+
+  @Test
+  @DisplayName("an event without measures (NONE or null) carries no time keys at all, never zeros")
+  void noMeasuresNoKeys() {
+    assertEquals(Map.of("account_id", "CLIENT-1", "adjusted", false),
+        InvoiceInboxTelemetry.properties(false, "CLIENT-1", InvoiceInboxTiming.Times.NONE));
+    assertEquals(Map.of("adjusted", false),
+        InvoiceInboxTelemetry.properties(false, null, (InvoiceInboxTiming.Times) null));
+  }
+
+  @Test
+  @DisplayName("all three or none: a partial set omits every time, the extraction alone is never sent")
+  void aPartialSetIsOmittedWhole() {
+    BigDecimal one = BigDecimal.ONE;
+    InvoiceInboxTiming.Times[] partial = {
+        new InvoiceInboxTiming.Times(one, one, null),
+        new InvoiceInboxTiming.Times(one, null, one),
+        new InvoiceInboxTiming.Times(null, one, one),
+        new InvoiceInboxTiming.Times(one, null, null) };
+
+    for (InvoiceInboxTiming.Times times : partial) {
+      assertEquals(Map.of("adjusted", true),
+          InvoiceInboxTelemetry.properties(true, null, times));
+    }
+  }
+
+  @Test
+  @DisplayName("each value must be within 0-86400 seconds; one out of range omits all three")
+  void anOutOfRangeValueOmitsAllThree() {
+    String[][] outOfRange = {
+        { "-0.1", "10", "10" }, { "10", "-1", "10" }, { "10", "10", "-0.001" },
+        { "86400.1", "10", "10" }, { "10", "86401", "10" }, { "10", "10", "999999" },
+        { "1e30", "1", "1" } };
+
+    for (String[] values : outOfRange) {
+      Map<String, Object> properties = InvoiceInboxTelemetry.properties(true, "CLIENT-1",
+          times(values[0], values[1], values[2]));
+
+      assertEquals(Map.of("account_id", "CLIENT-1", "adjusted", true), properties,
+          String.join(",", values));
+    }
+  }
+
+  @Test
+  @DisplayName("0 and 86400 are inside the range: the boundaries are sent")
+  void theBoundariesAreInside() {
+    Map<String, Object> low = InvoiceInboxTelemetry.properties(false, null, times("0", "0", "0"));
+    Map<String, Object> high = InvoiceInboxTelemetry.properties(false, null,
+        times("86400", "86400", "86400"));
+
+    assertEquals(0.0, low.get("processing_seconds"));
+    assertEquals(86400.0, high.get("processing_seconds"));
+    assertEquals(4, low.size(), "adjusted plus the three times");
+    assertEquals(4, high.size());
+  }
+
+  @Test
+  @DisplayName("documentConfirmed sends the measured times with the event, still once")
+  @SuppressWarnings("unchecked")
+  void theEventCarriesTheTimes() {
+    NeoTelemetryService service = mock(NeoTelemetryService.class);
+    InvoiceInboxTelemetry.setTelemetryService(service);
+
+    InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1", times("10", "20.04", "30.04"));
+
+    ArgumentCaptor<Map<String, ?>> properties = ArgumentCaptor.forClass(Map.class);
+    verify(service, timeout(5000)).emit(eq(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED),
+        properties.capture(), eq("CLIENT-1"));
+    assertEquals(Map.of("account_id", "CLIENT-1", "adjusted", false, "extraction_seconds", 10.0,
+        "review_seconds", 20.0, "processing_seconds", 30.0), properties.getValue());
+  }
+
   @Test
   @DisplayName("documentConfirmed emits the confirmed event once with adjusted and the tenant")
   @SuppressWarnings("unchecked")
@@ -96,7 +190,7 @@ class InvoiceInboxTelemetryTest {
     NeoTelemetryService service = mock(NeoTelemetryService.class);
     InvoiceInboxTelemetry.setTelemetryService(service);
 
-    InvoiceInboxTelemetry.documentConfirmed(true, "CLIENT-1");
+    InvoiceInboxTelemetry.documentConfirmed(true, "CLIENT-1", InvoiceInboxTiming.Times.NONE);
 
     ArgumentCaptor<Map<String, ?>> properties = ArgumentCaptor.forClass(Map.class);
     verify(service, timeout(5000)).emit(eq(NeoTelemetryEvents.BACKEND_INVOICE_INBOX_DOCUMENT_CONFIRMED),
@@ -132,7 +226,7 @@ class InvoiceInboxTelemetryTest {
     }).when(service).emit(any(), any(Map.class), any());
     InvoiceInboxTelemetry.setTelemetryService(service);
 
-    InvoiceInboxTelemetry.documentConfirmed(true, "CLIENT-1");
+    InvoiceInboxTelemetry.documentConfirmed(true, "CLIENT-1", InvoiceInboxTiming.Times.NONE);
 
     assertTrue(emitted.await(5, TimeUnit.SECONDS));
     assertSame(Thread.currentThread(), captureThread.get());
@@ -152,8 +246,8 @@ class InvoiceInboxTelemetryTest {
     }).when(service).emit(any(), any(Map.class), any());
     InvoiceInboxTelemetry.setTelemetryService(service);
 
-    InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1");
-    InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1");
+    InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1", InvoiceInboxTiming.Times.NONE);
+    InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1", InvoiceInboxTiming.Times.NONE);
 
     assertTrue(first.await(5, TimeUnit.SECONDS), "the sender survived the failure");
   }
@@ -173,7 +267,7 @@ class InvoiceInboxTelemetryTest {
       java.util.concurrent.atomic.AtomicReference<NeoTelemetryService> holder =
           (java.util.concurrent.atomic.AtomicReference<NeoTelemetryService>) field.get(null);
 
-      InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1");
+      InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1", InvoiceInboxTiming.Times.NONE);
 
       // poll the holder (bounded): the executor's idle check is approximate, so idle != built
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -182,7 +276,7 @@ class InvoiceInboxTelemetryTest {
       }
       NeoTelemetryService built = holder.get();
       org.junit.jupiter.api.Assertions.assertNotNull(built, "the runtime service was built");
-      InvoiceInboxTelemetry.documentConfirmed(true, null);
+      InvoiceInboxTelemetry.documentConfirmed(true, null, InvoiceInboxTiming.Times.NONE);
       awaitSenderIdle();
       assertSame(built, holder.get(), "it is built once, the second event reuses it");
     } finally {
@@ -209,7 +303,7 @@ class InvoiceInboxTelemetryTest {
       // one event blocks the single sender, the next 1000 fill the queue, the rest is dropped
       org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> {
         for (int i = 0; i < 1100; i++) {
-          InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1");
+          InvoiceInboxTelemetry.documentConfirmed(false, "CLIENT-1", InvoiceInboxTiming.Times.NONE);
         }
       });
     } finally {

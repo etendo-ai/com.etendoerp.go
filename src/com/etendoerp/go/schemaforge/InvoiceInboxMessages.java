@@ -94,6 +94,7 @@ final class InvoiceInboxMessages {
   static final String INVALID_DISCOUNT = "ETGO_InvoiceInboxInvalidDiscount";
   static final String REPROCESS_INVALID_REQUEST = "ETGO_InvoiceInboxReprocessInvalidRequest";
   static final String REPROCESS_TOO_MANY = "ETGO_InvoiceInboxReprocessTooMany";
+  static final String REVIEW_TIME_INVALID_REQUEST = "ETGO_InvoiceInboxReviewTimeInvalidRequest";
 
   private static final Map<String, String> DEFAULTS = Map.ofEntries(
       Map.entry(DISABLED, "The invoice inbox is not enabled for this user."),
@@ -184,7 +185,10 @@ final class InvoiceInboxMessages {
       Map.entry(REPROCESS_INVALID_REQUEST, "The request must carry between 1 and @max@ document "
           + "ids in the ids list."),
       Map.entry(REPROCESS_TOO_MANY, "At most @max@ documents can be reprocessed at once; @count@ "
-          + "were sent. Nothing was reprocessed."));
+          + "were sent. Nothing was reprocessed."),
+      Map.entry(REVIEW_TIME_INVALID_REQUEST, "The request must carry between 1 and @max@ entries, "
+          + "each with a document id, a non-negative number of milliseconds and a source of panel "
+          + "or upload."));
 
   private InvoiceInboxMessages() {
   }
