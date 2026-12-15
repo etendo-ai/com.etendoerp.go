@@ -130,6 +130,12 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
    */
   private final Fiscal349GenerateSupport generateSupport = new Fiscal349GenerateSupport();
 
+  /**
+   * Converts the "Facturas origen" bases to euros the way the classic operator totals do — see
+   * {@link Fiscal349EuroConverter}. Package-private and non-final so tests can replace it.
+   */
+  Fiscal349EuroConverter euroConverter = new Fiscal349EuroConverter();
+
   Fiscal349BoxesHandler(NeoServlet servlet) {
     super(servlet);
     this.snapshotSupport = new Fiscal349SnapshotSupport();
@@ -663,14 +669,16 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
    * purchase) is split by {@code getTaxBaseAmountPerBusinessPartner} into BOTH operator rows, so
    * it must back both origins too. It therefore produces one row per key, each carrying only the
    * base of that key's tax lines (the per-key base from the same HQL the DAO uses: halved for a
-   * purchase line with a non-zero tax amount, in the invoice currency).
+   * purchase line with a non-zero tax amount, then converted to euros like the DAO does — see
+   * {@link Fiscal349EuroConverter}).
    * A single-key invoice produces exactly one row too, but (ETP-5725) its base is now that same
    * live per-key HQL sum — not the invoice's cached {@code summedLineAmount}, which could disagree
    * in sign with it for a rectificativa invoice.
    *
-   * <p>The rows are origin evidence, not a reconciliation: their bases are NOT guaranteed to add
-   * up to the operator's base (the operator's base is a per-business-partner aggregate across
-   * every invoice of that partner, not per-invoice; no row here is currency-converted).
+   * <p>Every base is in euros, converted per invoice with the same rule as the operator totals
+   * ({@link Fiscal349EuroConverter}), so an operator's rows add up to its base up to per-row
+   * rounding (the DAO converts per partner/key/currency/accounting-date group without a document
+   * rate, and each row is rounded to cents here).
    *
    * <p>Every row of a mixed invoice keeps {@code id} = invoice id; {@code (id, key)} is the
    * unique pair, and the frontend keys rows on it.
@@ -689,10 +697,10 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
   }
 
   /**
-   * Appends the "Facturas origen" row(s) of one invoice: a single row with the invoice-level
-   * {@code summedLineAmount} when it resolves to at most one key, or one row per key with that
-   * key's per-key HQL base when it is mixed — see {@link #collectInvoices} for why those bases are
-   * not a reconciliation of the operator's base.
+   * Appends the "Facturas origen" row(s) of one invoice: one row per resolved key with that key's
+   * per-key HQL base in euros, or a single row with the invoice-level {@code summedLineAmount}
+   * (converted to euros) when no key resolves — see {@link #collectInvoices} for how those bases
+   * add up to the operator's base, up to per-row rounding.
    */
   private void appendInvoiceRows(JSONArray arr, Invoice inv, String type, SimpleDateFormat sdf,
       Map<String, Map<String, BigDecimal>> invoiceKeyBases) throws Exception {
@@ -722,12 +730,16 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
    *          {@code getTaxBaseAmountPerBusinessPartner}'s HQL), or {@code null} only when no
    *          live base could be resolved for this invoice at all — then falls back to the
    *          invoice's cached {@code summedLineAmount} (ETP-5725: this fallback is no longer
-   *          used for the ordinary single-key case, only the "no resolvable key" one)
+   *          used for the ordinary single-key case, only the "no resolvable key" one), converted
+   *          to euros here because that column is in the invoice currency; {@code keyBase} is
+   *          already in euros
    */
   JSONObject buildInvoiceRow(Invoice inv, String type, SimpleDateFormat sdf, String key,
       BigDecimal keyBase) throws Exception {
     BusinessPartner bp   = inv.getBusinessPartner();
-    BigDecimal      raw  = keyBase != null ? keyBase : inv.getSummedLineAmount();
+    BigDecimal      raw  = keyBase != null
+        ? keyBase
+        : euroConverter.toEuros(inv.getSummedLineAmount(), inv);
     // ETP-5597 (CP-20): the sign is kept. A credit note's lines are negative and the operator
     // rows (getTaxBaseAmountPerBusinessPartner) and the AEAT file add them up signed, so the
     // old abs() showed a rectifying invoice as if it added to the base it actually reduces.
@@ -764,8 +776,13 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
    * <p>ETP-5597: this used to keep a single key per invoice (the one with most tax lines), so an
    * invoice mixing goods and services backed only one of its two operator rows and the other
    * showed "—" in Origen. Keys come back in ascending order ({@code order by}), so the per-invoice
-   * map is deterministic. Amounts are in the invoice currency (no EUR conversion — the same as
-   * the summed line amount a single-key row shows).
+   * map is deterministic.
+   *
+   * <p>Amounts are in euros: the HQL sums per (invoice, key) in the invoice currency — never
+   * across invoices, which may use different currencies — and each sum is then converted with
+   * {@link Fiscal349EuroConverter}, the same rule (document rate, else {@code C_CURRENCY_CONVERT}
+   * at the accounting date) the DAO applies to the operator totals. Purchases are halved before
+   * the conversion, as in the DAO.
    *
    * @return invoice id -&gt; (key -&gt; base), keys in ascending order; never null.
    */
@@ -796,6 +813,10 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
         .setParameterList("taxRates", taxRates)
         .list();
 
+    Map<String, Invoice> invoicesById = new HashMap<>();
+    for (Invoice inv : invoices) {
+      invoicesById.put(inv.getId(), inv);
+    }
     Map<String, Map<String, BigDecimal>> basesByInvoice = new HashMap<>();
     for (Object[] row : rows) {
       String     invId = (String) row[0];
@@ -803,8 +824,9 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
       if (key == null) {
         continue;
       }
+      BigDecimal base = euroConverter.toEuros(toBigDecimal(row[2]), invoicesById.get(invId));
       basesByInvoice.computeIfAbsent(invId, k -> new LinkedHashMap<>())
-          .merge(key, toBigDecimal(row[2]), BigDecimal::add);
+          .merge(key, base, BigDecimal::add);
     }
     return basesByInvoice;
   }

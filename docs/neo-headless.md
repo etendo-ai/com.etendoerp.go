@@ -2534,7 +2534,8 @@ with an `ERROR_CODE`. It never writes `ADJUSTED`, never creates a `C_Invoice` an
 the feature flag (the upload that created the row already passed it).
 
 **The `PROCESSING` row is the queue.** The upload hands the accepted ids to an in-memory executor
-(2 daemon threads per node, queue of 200; a full queue is only logged). `InvoiceInboxSweeperStartup`
+(2 daemon threads per node by default, configurable, see **Worker settings** below; queue of 200; a full
+queue is only logged). `InvoiceInboxSweeperStartup`
 is the safety net: at startup and every 2 minutes it re-submits the rows older than a minute with
 no live lease and passes left, and ends as `ERROR/SERVICE_FAILURE` those that used 3 passes.
 Multi-node safe: the claim is
@@ -2542,17 +2543,22 @@ Multi-node safe: the claim is
 WHERE status = 'PROCESSING' AND (processing_lease IS NULL OR processing_lease < now())
 AND processing_attempts < 3` (database clock; 1 row updated = this node owns the pass).
 
-**The extraction clock (ETP-6615).** The row measures how long it was in `PROCESSING`, with the
-database clock (wall time: it includes queue time and worker or OCR outages, and a row whose values
-exceed 0-86400 s keeps them but its confirmed event is sent without the three properties, see
-`docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current pass, `NULL` outside `PROCESSING`) and
-`EXTRACTION_SECONDS` (sum of all passes, reprocesses included). `InvoiceInboxIntake.ingest` starts it
-(`extraction_started = now()` just before the commit; the new row also gets `extraction_seconds = 0`,
-`review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it, keeping the sum. It stops, in the
-very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at every exit of
-`PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease` (the release branch is NOT an
-exit: the row stays `PROCESSING`), `failExhausted`, and the final writes `persist` /
-`persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the commit). A
+**The extraction clock (ETP-6615).** The ticket's definition: extraction time is measured from the moment the
+PDF is uploaded until the document leaves `PROCESSING` (to pending review or to error). The row measures it with the
+database clock (wall time: it INCLUDES the wait in the queue behind other documents and the waits between
+passes, and a row whose values exceed 0-86400 s keeps them but its confirmed event is sent without the three
+properties, see `docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current run, `NULL`
+outside `PROCESSING`) and `EXTRACTION_SECONDS` (sum of all runs, reprocesses included).
+`InvoiceInboxIntake.ingest` starts it (`extraction_started = now()` just before the commit; the new row also gets
+`extraction_seconds = 0`, `review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it at the reprocess
+request, keeping the sum (a reprocess adds its run to the total). The worker's claim (`WorkStore.claim`) does NOT
+touch it. It stops, in the very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at
+every exit of `PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease`, `failExhausted`, and the
+final writes `persist` / `persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the
+commit). A release for a later pass (`WorkStore.releaseForRetry`, and the release branch of `failOrRelease`) is NOT
+an exit: the row stays `PROCESSING`, the clock keeps running and the wait for the retry or for the sweeper counts.
+The queue wait is not exposed separately in the KPI; it is visible only in the `inbox-timing` log (`queue_ms`, see
+**Timing log**). A
 row created before the columns keeps `NULL` for ever ("not measured", see Confirm). All four columns
 are written with native SQL that never sets `UPDATED`, so none of it can make the open panel's token
 stale; consequently **any DAL writer of an inbox row must take `FOR UPDATE` BEFORE loading it**
@@ -2587,10 +2593,59 @@ compared against `EXTRACTED_TAXID`) when it is not, which is the common case of 
 not exist yet. No usable tax id (under 5 characters) or no document number: no check. Best-effort:
 two documents processed at the same time can miss each other.
 
-**Retries.** `OcrUnavailableException.isRetryable()`: 5xx, 408, 429, timeout and connection failure
-are retryable, any other 4xx is not. Up to 3 OCR attempts per pass (waits 0, 15, 45 s); then
-`ERROR/SERVICE_FAILURE`. An answer with no data is `ERROR/UNREADABLE` (not retried). The MCP tool
-does not retry and ignores that flag.
+**Retries (ETP-6615: one OCR call per pass, no thread ever sleeps).** `OcrUnavailableException.isRetryable()`:
+5xx, 408, 429, timeout and connection failure are retryable, any other 4xx is not. A pass makes at most ONE
+OCR call (none when the extraction is already stored). When it fails in a retryable way and the row has passes
+left (`processing_attempts < 3`), the pass ends by `WorkStore.releaseForRetry` (lease cleared, row still
+`PROCESSING`, stored extraction, attempts and reprocess marker untouched, extraction clock left running) and the
+next pass is made runnable again:
+
+- a HANG (`OcrTimeoutException`: the request or the whole budget timed out; a connect timeout is not one) is
+  retried IMMEDIATELY on the same thread (`runOne` claims again, so the attempt counter and lease rules apply):
+  a hung call tells nothing about the next one and already cost a whole budget;
+- a 429, 5xx, 408 or I/O failure is retried after 15 s (after the 1st pass) or 45 s (after the 2nd), through a
+  daemon scheduler that only hands the id back to the pool: no pool thread waits. The delay is in memory
+  (`retryPending`; this node's sweep skips those ids); if the node dies, the sweeper makes the row runnable
+  again, possibly sooner than the backoff. The retried id goes to the back of the pool queue.
+
+Bound: at most `MAX_ATTEMPTS` (3) OCR calls per document and per reprocess (the pass counter is reset by a
+reprocess), whatever mix of failures. A failure on the 3rd pass, or a non-retryable one, ends the row as
+`ERROR/SERVICE_FAILURE` at once. Before this change a pass made up to 3 calls (sleeping 0, 15, 45 s on the
+pool thread) and 3 passes were allowed: the worst case was 9 calls; a document whose OCR kept failing made 3 and
+ended `SERVICE_FAILURE`, which is unchanged. An answer with no data is `ERROR/UNREADABLE` (not retried). The
+MCP tool does not retry and ignores that flag. When Java gives up on a hung call the copilot service may keep
+working on it (and paying the model): that cost is not controlled from here.
+
+**Worker settings (ETP-6615).** Read once, when the worker is created (first upload or sweep after the JVM
+starts): a Tomcat restart applies a change. Resolved as a JVM system property, else `Openbravo.properties`,
+else the environment variable; a value that is not a whole number in range is ignored with a WARN and the
+default applies.
+
+| Property (`Openbravo.properties`) | Env var | Default | Range |
+|---|---|---|---|
+| `etendo.go.invoiceinbox.workers` | `ETGO_INVOICEINBOX_WORKERS` | 4 | 1-16 |
+| `etendo.go.invoiceinbox.ocr.budgetSeconds` | `ETGO_INVOICEINBOX_OCR_BUDGET_SECONDS` | 90 | 20-300 |
+
+The budget is the time ONE OCR call (the `attachFile` upload plus the tool run) may take; the MCP OCR tool
+keeps its own 90 s. More workers raise provider rate-limit pressure, DB connections and memory (a file, up to
+10 MB, is held per worker).
+
+**Timing log (ETP-6615).** Each pass that claimed a row ends with ONE INFO line, no names or amounts:
+`inbox-timing doc=<id> pass=<n> queue_ms=<m> ocr_ms=<m> attempts=<k> match_ms=<m> persist_ms=<m>
+result=<PENDING_REVIEW|ERROR|released|skipped>`. `queue_ms` is the wait for this pass (first pass: since the
+row's `created`, or since the reprocess request; later passes: since this node made the row runnable, `-1`
+when unknown); `ocr_ms` the time in the OCR call; `attempts` the OCR calls of the pass (0 or 1); `match_ms` the
+matcher (a reprocess builds it twice: both); `persist_ms` the final write; `released` = the row was released for a
+retry or for the sweeper, `skipped` = the row was no longer `PROCESSING`. Pure observability.
+
+**Processing stage in the list (ETP-6615).** Every record of the list (`GET /sws/neo/invoice-inbox/header`, REST
+and MCP) whose `status` is `PROCESSING` carries `processingStage`: `reading` when a worker holds the row (its
+lease has not expired on the database clock) or `queued` when nobody does (not claimed yet, released for a
+retry, or its worker died and the lease ran out). Other rows have no key. Added by
+`InvoiceInboxHeaderHandler.afterHandle` (`InvoiceInboxStage`, one native read for the page's `PROCESSING` rows,
+none when it has none; declared in `responseEnrichedFields`). It is a per-request display hint, not a column:
+it depends on `now()`, so it is neither stored, filterable nor sortable. No schema or AD change; `UPDATED` (the
+edit gate's token) is untouched.
 
 | Situation | `STATUS` | `ERROR_CODE` |
 |---|---|---|
@@ -3176,8 +3231,84 @@ split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`
 failure never touches its neighbours. Hidden from MCP like the other actions of the inbox (§4.12.9).
 
 - **200** `{id, status:"CONFIRMED", invoice:{id, documentNo, identifier}, adjusted, createdVendor,
-  createdProducts, alreadyConfirmed, totalMismatch}`. A document that is already `CONFIRMED` answers 200 with its
-  invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent).
+  createdProducts, alreadyConfirmed, totalMismatch, matching}`. A document that is already `CONFIRMED` answers 200 with its
+  invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent). `matching` (ETP-6520) is
+  ALWAYS present on a success, also on `alreadyConfirmed` and on the degraded shape below: one entry per
+  matchable invoice line, ordered by line number,
+  `{lineNo, product:{id,name}, invoicedQty, links:[{kind:"receipt"|"order", documentNo, lineNo, qty}], unlinkedQty}`
+  (JSON numbers; a line with no links has `links: []` and `unlinkedQty = invoicedQty`; a line linked to a receipt AND
+  to its order line has one entry of each kind; an empty invoice answers `[]`; only lines the engine can match are
+  listed: stocked items (`ProductType = I`), not charges, not the total-discount line, whoever linked them). It is read from the PERSISTED rows (`C_InvoiceLine`, `M_MatchInv`, `M_MatchPO`,
+  `PurchaseInvoiceMatchingReport`), never from the engine's plan, so a replay answers the same; if the read itself
+  fails after the commit the answer carries `matching: []` (logged) instead of failing the confirmation.
+
+**Purchase invoice auto-matching (ETP-6520).** Behind the per-account flag `purchase-invoice-auto-matching`
+(`PurchaseInvoiceAutoMatchingFlag`, off by default, see `feature-flags-and-tenant-upgrade.md`): while it is off for the
+account the hook does nothing and the Inbox answer carries `matching: []` (also on `alreadyConfirmed`). Before a
+PURCHASE invoice is completed, every eligible line is
+linked to the vendor receipt lines (`M_InOutLine`) and order lines (`C_OrderLine`) that still have quantity to
+invoice. It is a `ProcessInvoiceHook.preProcess` (`InvoiceCompletionMatchingHook`, acts only for `strDocAction = CO`,
+`!isSalesTransaction()` and a target document type of base type `API`: never a return, a rectificative or a credit memo `APC`) that delegates to
+`PurchaseInvoiceMatchingService`; the rules are pure logic in `PurchaseInvoiceMatchingPlanner`, the line split
+arithmetic in `InvoiceLineSplitSupport`. So it runs for EVERY completion that goes through `ProcessInvoiceUtil`:
+the Invoice Inbox confirm, REST, batch, MCP and the classic window.
+- **It writes only `C_InvoiceLine.M_InOutLine_ID` and `C_OrderLine_ID`** (a receipt line's own order line when it
+  has one), plus the extra lines of a split. `C_INVOICE_POST` then creates `M_MatchInv` / `M_MatchPO` and moves the
+  invoiced quantities; the engine never inserts a match row. A line that already has either link is never touched
+  (the idempotency guard), and counts against the same receipt / order line for the other lines of the invoice.
+- **Eligible lines**: active, a stocked item (`ProductType = I`) with its unit, quantity > 0, no charge, not the
+  total-discount product, no link yet.
+- **Candidates**: `CO` receipts and orders of the invoice's vendor, same product, unit and invoice currency (a
+  receipt is compared through its order line, else through its own `etgoCurrency`), purchase side, not return, not
+  logistic, in the client of the invoice and in an organization that is in the natural tree of the invoice's
+  organization AND readable by the role. The organization filter is in the SQL on purpose: the work runs in
+  admin mode, where the DAL filters nothing.
+- **Pending** is the effective pending: `min(receipt pending, order-line pending)` for a receipt line with an order
+  line (receipt: `abs(MovementQty) - sum(M_MatchInv.Qty)` over non-draft invoices; order line: `QtyOrdered -
+  QtyInvoiced`), the line's own otherwise, each reduced by a ledger shared by all lines of the invoice. Drafts of
+  other documents do NOT reserve quantity: the first to confirm wins. This is deliberately not
+  `NeoInvoiceSupport.computePendingQtyPerLineOrThrow` (it reserves per order line and ignores completed order-only
+  invoices).
+- **Allocation**, per line in line order: an exact-quantity receipt candidate (several: the one priced like the
+  line, else the oldest); otherwise receipts oldest first, splitting the line; ORDER lines only when no receipt
+  candidate has pending; what no candidate can take stays an unlinked line; no candidate at all writes nothing.
+  Candidate order is deterministic: `movementdate` (orders: `dateordered`), `created`, `documentno`, line, id.
+- **Lines that are never split** (declared limit): a line is NOT splittable when a tax that rounds per line
+  (`C_Tax.DocTaxAmount = 'L'`: its own tax, the member taxes of a summary tax or any `C_InvoiceLineTax` row it
+  already holds) applies to it, because each piece rounds its tax on its own and `c_invoicetax` / `grandtotal`
+  would drift by a cent from the total the inbox verified (measured: about one split in four at 21 %, always 0.01;
+  `DocTaxAmount = 'D'` is unaffected), or when it has rows in `C_InvoiceLine_AcctDimension` or `C_InvoiceLine_Offer`,
+  which a copy would not follow. Such a line is matched whole or not at all: an exact match (same rule as any line),
+  else the FIRST candidate in age order whose pending takes the whole quantity, even when it is younger than an older
+  candidate with less pending (a 60-unit line with receipts of 30 and 100 links to the 100). If none can, the line
+  stays unlinked and nothing is written for it.
+- **BOM parents** (declared limit): purchase lines that are BOM parents with exploded children
+  (`C_InvoiceLine.BOM_Parent_ID`) are not specially handled (rare on purchase invoices): each line is matched on its own
+  product like any other.
+- **Split**: segment 1 stays on the original line (it keeps its identity), every other segment (and the unlinked
+  remainder) is a DAL copy of it (`DalUtil.copy`) with the Inbox OCR memory column cleared (the original keeps it,
+  so the product ranking gets no extra votes); net, taxable and gross amounts and the order / operative
+  quantity are shared by quantity with cumulative rounding (piece i = round(total * cumQty_i / Q) minus the
+  rounded running share, never negative for a positive total), the last piece closing to the exact total. A
+  copy takes the next free line number right after the original (`L+1`, `L+2`, ...); when there is no gap the whole
+  invoice is renumbered in steps of 10.
+- **Locks**: the candidate `m_inoutline` rows, then the `c_orderline` rows, ascending ids, `FOR NO KEY UPDATE`
+  (`DocumentLineImport.lockInOutLines` / `lockOrderLines`), under a bounded wait (`SET LOCAL lock_timeout = 5s`
+  for the lock phase only: it is transaction-scoped, reverted by the savepoint rollback and restored to its previous
+  value once the locks are taken), and the pending is read again after the lock. A deadlock, serialization failure
+  or lock timeout (SQLSTATE `55P03`) while taking the locks is retried once inside a savepoint (the retry is only
+  safe where nothing has been written yet); a second failure ends in the normal failure path below instead of
+  waiting forever.
+- **Failure**: an unexpected failure propagates and the completion fails as a whole (Inbox: the row goes to
+  `CONFIRM_FAILED`, retryable). `InvoiceCompletionService` now calls `NeoErrorResponses.rollbackUnlessBatchOwned()`
+  on EVERY non-success answer, because the core process does not roll back when another hook (or the BP currency
+  check that follows all hooks) refuses after our write. The classic window keeps that residual risk. **That
+  rollback is NOT behind the `purchase-invoice-auto-matching` flag**: it applies to EVERY invoice completion
+  (sales included) on REST, MCP and the Inbox; a batch keeps owning its transaction (`rollbackUnlessBatchOwned` is a
+  no-op there). See the declared divergence in §4.12.9. Declared
+  limits: the standard completion does not cap over-matching across invoices (core, unchanged), so a concurrent
+  standard completion on the same receipt line is not refused; invoice lines created through CRUD with links
+  already set bypass the engine by design (their quantity is counted in the ledger).
 - **Guards**, in order: the `invoice-inbox` flag (403 `feature_disabled`), window access (403
   `access_denied`) and writable organization (403 `org_not_allowed`), both BEFORE admin mode; the row,
   `SELECT ... FOR UPDATE` and judged again after the lock (404 `not_found`); status in `PENDING_REVIEW` or
@@ -8128,6 +8259,32 @@ this fix.
 ---
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
+
+> **Purchase auto-matching: every channel runs the engine, only the Inbox returns the per-line result (ETP-6520).**
+> Completing a purchase invoice links its lines to vendor receipt / order lines in a
+> `ProcessInvoiceHook.preProcess` (`InvoiceCompletionMatchingHook`), so REST (single and batch), MCP and the classic
+> window all get the same links and the same `M_MatchInv` / `M_MatchPO` rows. The per-line `matching` answer
+> (links and unlinked quantity) exists ONLY in the Invoice Inbox `confirm` answer; the REST header
+> `documentAction`, the create-and-complete actions and MCP answer exactly what they answered before, so an agent
+> that completes a purchase invoice is not told which lines were linked (the links are readable afterwards
+> on the invoice lines). Declared limits: the standard completion (core) does not cap over-matching
+> across invoices, so the engine does not cap it either beyond its own locks, and a concurrent standard completion
+> on the same receipt line is not refused; the classic window keeps the residual risk that a refusal by another hook
+> after the engine's write does not roll back (NEO rolls back on any non-success, in
+> `InvoiceCompletionService`); invoice lines created through CRUD
+> with the links already set bypass the engine.
+>
+> **Not behind the flag: a refused completion is now rolled back (ETP-6520).** `InvoiceCompletionService` calls
+> `NeoErrorResponses.rollbackUnlessBatchOwned()` on every non-200 answer, for EVERY invoice completion (sales
+> included) on REST, MCP and the Inbox, whether or not `purchase-invoice-auto-matching` is on; a batch keeps owning
+> its transaction (no-op there). What changed: core `ProcessInvoiceUtil` returns WITHOUT rollback when a
+> `preProcess` hook refuses, on the BP currency check and on a hook exception, and the NEO request layer
+> (`DalRequestFilter`) commits an error response. Before ETP-6520, whatever the request had written before the
+> refusal (the total-discount line, the SII `claveTipo` / `tipoRectif` corrections of `RectificationFiscalCodeGuard`,
+> the Verifactu native UPDATE, `documentAction = 'CO'`) was committed; now it is discarded and the invoice stays as
+> it was. **Unverified:** no runtime check that nothing relies on those writes surviving; the Verifactu
+> `GenerateRF` / `AccountingAdjuster` `preProcess` writes were not inspected; the MCP route is not confirmed to
+> share the DAL filter.
 
 > **Declared divergence: the MCP `steps` form (ETP-6567).** `etendo_batch` with `steps` exists only on the
 > MCP, only behind the per-account flag `mcp-batch-steps`, and is **not atomic** (each step commits by itself);
@@ -15699,6 +15856,19 @@ followed) — and never a `taxableAmount` the caller sent. A patch that changes 
 net and is left alone. The impact was low:
 `C_INVOICELINE_TRG2` passes `TaxBaseAmt` to `C_INVOICELINETAX_INSERT` only as the alternate tax
 base, and the invoice's taxes and totals come from `LineNetAmt`.
+
+##### A child create without `parentId` (ETP-6704)
+
+Child-tab defaults that read the header (`@DateOrdered@`, `@C_BPartner_ID@`,
+`@C_BPartner_Location_ID@`, the next line number...) come from `NeoParentValuesLoader`, which needs
+the parent record id. A create that named its parent only through the link-to-parent property (an
+order line with `salesOrder` and no `parentId`) used to load no header at all, so every
+header-inherited column reached the INSERT empty and `C_OrderLine.DateOrdered` failed on its NOT NULL
+constraint. `NeoMandatoryDefaultsService.injectMandatoryDefaults` now derives the parent id itself
+when the caller sends none: on a child tab (tab level > 0) it reads the body's value for the column
+flagged as link to parent (a plain id or a `{"id": ...}` reference). The rule is structural, so it
+covers every child entity and every channel that injects defaults (REST single, `/batch` and the MCP
+create). An explicit `parentId` still wins over the body's link, and a header tab is never touched.
 
 ##### Where a caller's value is replaced
 
