@@ -204,17 +204,14 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/rest/EnvironmentDetailsTest.java",
-            "expected": true
+            "path": "src-test/src/com/etendoerp/go/rest/EnvironmentDetailsTest.java"
           },
           {
             "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletTest.java",
-            "expected": true,
             "note": "Shared spec; covers the ?details=true branch of GET /environments."
           },
           {
             "path": "src-test/src/com/etendoerp/go/rest/CompanyInvitationServiceTest.java",
-            "expected": true,
             "note": "Shared spec; covers the invitation-origin fields."
           }
         ],
@@ -892,7 +889,7 @@
     },
     {
       "id": "onboarding-tenant-pool",
-      "flagKey": "onboarding-tenant-pool"
+      "contribution": true
     },
     {
       "id": "sii-import-dua",

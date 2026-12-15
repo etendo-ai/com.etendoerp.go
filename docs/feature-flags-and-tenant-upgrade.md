@@ -180,7 +180,6 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 |------|----------|---------------------|---------|
 | `bp-portal-link` | `etendo.go.flags.bp-portal-link` | `ETGO_FLAG_BP_PORTAL_LINK` | absent ⇒ **`false`** |
 | `environment-access-enforcement-off` | `etendo.go.flags.environment-access-enforcement-off` | `ETGO_FLAG_ENVIRONMENT_ACCESS_ENFORCEMENT_OFF` | absent ⇒ **`false`** = enforcing (an OFF switch — see its section below) |
-| `onboarding-tenant-pool` | `etendo.go.flags.onboarding-tenant-pool` | `ETGO_FLAG_ONBOARDING_TENANT_POOL` | absent ⇒ **`false`** |
 | `batch-callout-skip-disabled` | `etendo.go.flags.batch-callout-skip-disabled` | `ETGO_FLAG_BATCH_CALLOUT_SKIP_DISABLED` | absent ⇒ **`false`** (opt-in skip honoured) |
 | `contact-category-type` | `etendo.go.flags.contact-category-type` | `ETGO_FLAG_CONTACT_CATEGORY_TYPE` | absent ⇒ **`false`** (pre-ETP-5791 contact behaviour); per account on a hosted arm only — see its section below |
 | `billing-reconciliation-schedule` | `etendo.go.flags.billing-reconciliation-schedule` | `ETGO_FLAG_BILLING_RECONCILIATION_SCHEDULE` | absent ⇒ **`false`** (no schedule is planted) |
@@ -581,15 +580,17 @@ grace off; details and the possible fix in `open-and-notable-topics.md` §4.17.
   latest) fills it. A row with no `stripe_subscription_id` (payment-mode checkout) is skipped with
   an INFO and stays periodless. See `open-and-notable-topics.md` §3.7 and §5.5.
 
-### `onboarding-tenant-pool` (ETP-5389) — backend-only, off by default
+### `onboarding-tenant-pool` — retired (ETP-6731)
 
-Switches onboarding between the classic from-scratch path (off) and claiming a pre-provisioned
-tenant from `ETGO_TENANT_POOL` (on). Evaluated through `TenantPoolConfig.isEnabled(accountEmail)`
-at two points: the onboarding claim (with the signup's account, so the hosted control plane can target
-it per account) and every run of the "Tenant Pool Filler" background process (account-less). Off, the
-claim never touches the pool and the filler run does nothing — onboarding is byte-for-byte the
-classic path. The pool size and the other knobs are plain runtime properties, not flags. Full
-reference: [`onboarding-flow.md`](onboarding-flow.md), "Tenant pool".
+The ETP-5389 flag that switched onboarding between the classic from-scratch path and claiming a
+pre-provisioned tenant from `ETGO_TENANT_POOL` is gone: the pool is permanent. It served everyone in
+Production from 2026-10-14 until its removal. `GoFeatureFlags.FLAG_ONBOARDING_TENANT_POOL`,
+`TenantPoolConfig.isEnabled` and the flag-off branches of the onboarding claim and of the "Tenant
+Pool Filler" process were removed. A signup the pool cannot serve still takes the classic path; an
+instance that must keep no READY tenants sets `etendo.go.onboarding.pool.size` /
+`ETGO_ONBOARDING_POOL_SIZE` to 0. A leftover `etendo.go.flags.onboarding-tenant-pool` /
+`ETGO_FLAG_ONBOARDING_TENANT_POOL` setting, or a Datadog / ConfigCat key of that name, is no longer
+read and can be deleted. Full reference: [`onboarding-flow.md`](onboarding-flow.md), "Tenant pool".
 
 ### `batch-callout-skip-disabled` (ETP-5676) — backend-only kill switch, inverted
 
