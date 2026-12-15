@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -98,6 +99,7 @@ public class FinancialAccountHandler implements NeoHandler {
   private static final Logger log = LogManager.getLogger(FinancialAccountHandler.class);
 
   static final String SPEC = "financial-account";
+
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
   private static final String METHOD_PUT = "PUT";
@@ -287,6 +289,18 @@ public class FinancialAccountHandler implements NeoHandler {
     return Set.of(FIELD_COUNTRY);
   }
 
+  /**
+   * {@inheritDoc} ETP-6665: the account currency is accepted when a document header would accept it
+   * ({@link CurrencyOptionsHandler#offersHeaderCurrency}: organization currency or a currency with
+   * a conversion range against it) rather than through the generic {@code Currency} selector and
+   * its EUR/USD/GBP allowlist.
+   */
+  @Override
+  public Optional<Boolean> offersReference(String propertyName, String candidateId,
+      Map<String, String> mergedRecord) {
+    return CurrencyOptionsHandler.offersHeaderCurrency(propertyName, candidateId, mergedRecord);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     if (!SPEC.equals(context.getSpecName())) {
@@ -295,6 +309,14 @@ public class FinancialAccountHandler implements NeoHandler {
     NeoResponse accountAction = accountAction(context);
     if (accountAction != null) {
       return accountAction;
+    }
+    if (ENTITY_ACCOUNT.equals(context.getEntityName())) {
+      // ETP-6665: the account serves the same currency selector as a document header
+      // (organization currency + ranged currencies) instead of the generic EUR/USD/GBP-only one.
+      NeoResponse currency = HeaderCurrencySelector.handleIfCurrencySelector(context);
+      if (currency != null) {
+        return currency;
+      }
     }
     if (!NeoEndpointTypes.isCrud(context)) {
       // Button actions, callouts, display logic and selectors are not account writes: let the
@@ -897,7 +919,8 @@ public class FinancialAccountHandler implements NeoHandler {
     // validateBodyCountry already proved a non-cleared body id resolves (and wrote back the trimmed
     // id); a cleared one is JSON null here. The repeated loadCountry is a session-cache hit.
     Country effectiveCountry = bodyHasCountry
-        ? loadCountryOrNull(FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY))
+        ? FinancialAccountCountrySupport.countryOrNull(
+            FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY), this::loadCountry)
         : FinancialAccountCountrySupport.storedCountry(stored);
     if (effectiveCountry == null) {
       // Update only: the country was explicitly cleared, or left untouched on a legacy row that
@@ -946,10 +969,6 @@ public class FinancialAccountHandler implements NeoHandler {
     }
     body.put(FIELD_COUNTRY, countryId);
     return null;
-  }
-
-  private Country loadCountryOrNull(String countryId) {
-    return StringUtils.isBlank(countryId) ? null : loadCountry(countryId);
   }
 
   // ---------------------------------------------------------------------------

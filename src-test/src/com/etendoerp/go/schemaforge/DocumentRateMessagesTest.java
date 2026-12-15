@@ -82,7 +82,7 @@ public class DocumentRateMessagesTest {
     when(conn.prepareStatement(contains("ad_message_trl"))).thenReturn(trl);
     when(conn.prepareStatement(startsWith("SELECT msgtext FROM ad_message "))).thenReturn(base);
     OBDal dal = mock(OBDal.class);
-    when(dal.getConnection()).thenReturn(conn);
+    when(dal.getConnection(false)).thenReturn(conn);
     OBContext context = mock(OBContext.class);
     Language lang = null;
     if (language != null) {

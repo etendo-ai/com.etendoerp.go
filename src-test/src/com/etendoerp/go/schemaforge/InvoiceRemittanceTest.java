@@ -54,6 +54,7 @@ import org.openbravo.model.financialmgmt.payment.FIN_PaymentSchedule;
 import org.openbravo.model.financialmgmt.payment.FIN_PaymentScheduleDetail;
 import org.openbravo.module.remittance.Remittance;
 import org.openbravo.module.remittance.RemittanceLine;
+import org.openbravo.module.remittance.utility.RemittanceStatusUtil;
 
 import com.etendoerp.go.common.NeoCurrencyFormatConfig;
 
@@ -145,6 +146,13 @@ class InvoiceRemittanceTest {
     RemittanceLine line = mock(RemittanceLine.class);
     when(line.getRemittance()).thenReturn(remittance);
     when(lineCriteria.uniqueResult()).thenReturn(line);
+    return remittance;
+  }
+
+  /** Like {@link #remittanceLine(String, String)}, the remittance also carrying {@code status}. */
+  private Remittance remittanceLine(String id, String documentNo, String status) {
+    Remittance remittance = remittanceLine(id, documentNo);
+    when(remittance.get(RemittanceStatusUtil.PROPERTY_REMITTANCE_STATUS)).thenReturn(status);
     return remittance;
   }
 
@@ -503,13 +511,39 @@ class InvoiceRemittanceTest {
 
   // ─── paymentRefusal ────────────────────────────────────────────────────────
 
+  /** A payment registered by hand has no remittance line: never refused, whatever its status. */
   @Test
-  void paymentRefusalLetsANonRemittedPaymentThrough() {
+  void paymentRefusalLetsAManualPaymentThrough() {
+    when(lineCriteria.uniqueResult()).thenReturn(null);
+
     assertNull(InvoiceRemittance.paymentRefusal(null));
-    for (String status : List.of("RPAP", "RPR", "PPM", "RDNC", "REM_CANCEL")) {
+    for (String status : List.of("RPAP", "RPR", "PPM", "RDNC", "PWNC", "RPVOID", "REM_CANCEL")) {
       assertNull(InvoiceRemittance.paymentRefusal(payment("P1", status)), status);
     }
-    verify(dal, never()).createCriteria(RemittanceLine.class);
+  }
+
+  /** ETP-6247 CP-61: Classic refuses a payment with a remittance line at ANY status. */
+  @Test
+  void paymentRefusalRefusesACollectedOrReturnedPaymentOfARemittance() throws Exception {
+    for (String[] c : new String[][] { { "RDNC", "CT" }, { "RDNC", "CP" }, { "RPR", "PT" },
+        { "PWNC", "PP" }, { "RPVOID", "CP" }, { "REM_SENT", "SB" } }) {
+      remittanceLine("REM-1", "1000056", c[1]);
+
+      NeoResponse response = InvoiceRemittance.paymentRefusal(payment("P1", c[0]));
+
+      assertNotNull(response, c[0]);
+      assertEquals(422, response.getHttpStatus());
+      JSONObject error = error(response);
+      assertEquals(InvoiceRemittance.MSG_PAYMENT_IN_REMITTANCE,
+          error.getJSONArray("messageKeys").getString(0));
+      assertEquals("REM-1", error.getString(InvoiceRemittance.KEY_REMITTANCE_ID));
+      assertEquals("1000056", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+      assertEquals(c[1], error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+      String label = InvoiceRemittance.remittanceStatusLabel(c[1]);
+      assertEquals(label, error.getString(InvoiceRemittance.KEY_REMITTANCE_STATUS_LABEL));
+      assertTrue(error.getString("message").contains("1000056"), error.getString("message"));
+      assertTrue(error.getString("message").contains(label), error.getString("message"));
+    }
   }
 
   @Test
@@ -537,6 +571,44 @@ class InvoiceRemittanceTest {
 
     assertTrue(error.isNull(InvoiceRemittance.KEY_REMITTANCE_ID));
     assertEquals("PAY-R1", error.getString(InvoiceRemittance.KEY_REMITTANCE_DOCUMENT_NO));
+  }
+
+  /** A REM_SENT payment with no line has no remittance status: no empty brackets, no label key. */
+  @Test
+  void paymentRefusalWithoutARemittanceStatusShowsThePaymentStatusAndNoLabel() throws Exception {
+    when(lineCriteria.uniqueResult()).thenReturn(null);
+
+    JSONObject error = error(InvoiceRemittance.paymentRefusal(payment("R1", REM_SENT)));
+
+    assertFalse(error.getString("message").contains("()"), error.getString("message"));
+    assertTrue(error.getString("message").contains(REM_SENT), error.getString("message"));
+    assertFalse(error.has(InvoiceRemittance.KEY_REMITTANCE_STATUS));
+    assertFalse(error.has(InvoiceRemittance.KEY_REMITTANCE_STATUS_LABEL));
+  }
+
+  /**
+   * The remittance fields are read in admin mode, so a role with only derived read access on
+   * REM_Remittance gets the 422, not an OBSecurityException turned into a 500 (restored on exit).
+   */
+  @Test
+  void paymentRefusalReadsTheRemittanceInAdminModeAndRestoresIt() {
+    remittanceLine("REM-1", "1000056", "CP");
+
+    assertNotNull(InvoiceRemittance.paymentRefusal(payment("P1", "RDNC")));
+
+    contextStatic.verify(() -> OBContext.setAdminMode(true), org.mockito.Mockito.atLeastOnce());
+    contextStatic.verify(OBContext::restorePreviousMode, org.mockito.Mockito.atLeastOnce());
+  }
+
+  /** Admin mode is restored on the pass-through path too. */
+  @Test
+  void paymentRefusalRestoresAdminModeWhenItLetsThePaymentThrough() {
+    when(lineCriteria.uniqueResult()).thenReturn(null);
+
+    assertNull(InvoiceRemittance.paymentRefusal(payment("P1", "RPR")));
+
+    contextStatic.verify(() -> OBContext.setAdminMode(true), org.mockito.Mockito.atLeastOnce());
+    contextStatic.verify(OBContext::restorePreviousMode, org.mockito.Mockito.atLeastOnce());
   }
 
   // ─── paymentRemovalRefusal ─────────────────────────────────────────────────
