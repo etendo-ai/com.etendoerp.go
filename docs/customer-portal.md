@@ -32,7 +32,7 @@ dropped in a follow-up once production is confirmed empty.
 | Recipients | `RECIPIENTS_TO`, `RECIPIENTS_CC`, `EMAIL_LANGUAGE` of the send — a renewal goes back to these, minus any that is no longer the customer's own address (§4) |
 | Lifecycle | Minted **pending** (`SENT_AT` null) while the email is built; confirmed by `EmailContract#onDelivered` only on a `SENT` outcome (`SENT_AT`, `EXPIRES_AT = SENT_AT + TTL`, `ETGO_EMAIL_SEND_LOG_ID`). A pending row is invalid forever |
 | Chain | `LINK_ORIGIN` = `SEND`, `RENEWAL`, `DECISION` (minted by a confirmed quotation decision, §6b) or `SHARED` (asked for from the contact, §6c); `PARENT_LINK_ID` (the expired link a renewal replaced) and `ROOT_LINK_ID` (the original send — the KPI unit). Loose references, no DB foreign key, on purpose |
-| Usage | `FIRST_USED`, `LAST_USED` |
+| Usage | `FIRST_USED`, `LAST_USED`, stamped on every valid validation, as System (§2). A stamp that fails is logged and discarded; the link still answers valid |
 
 Each link lives **48 hours** from its send (`etendo.go.portal.link.ttlMinutes`,
 `ETGO_PORTAL_LINK_TTL_MINUTES`). A new send never touches older rows. Which emails mint a link, and
@@ -49,6 +49,16 @@ answers the same 401 as an unknown token at once and cannot be renewed.
 All under the portal's own servlet, isolated from NEO (never reachable through `NeoServlet` or the
 CRUD engine), reachable with no Etendo session. Every response is `no-store`, except
 `GET /public-logo/{reference}` (below).
+
+**Reachable with no session — but a request may still bring one (ETP-6732).** A browser that also
+holds an Etendo session sends its cookie, and `DalRequestFilter` installs that session's context
+(possibly another tenant's role) for the portal request. `OBContext.setAdminMode(true)` does not
+neutralise it: the `true` keeps the client/organization write check, which rejects a row of the
+link's tenant and marks the whole request for rollback. So every DAL write made from a portal
+request runs as System (`SystemContext`): the usage stamp, the deactivation of a renewal whose
+email did not leave, and the portal link a confirmed decision mints. The tenant still comes only
+from the validated row. Writes in native SQL (portal sessions, KPI stamps, decision rows) do not
+go through that check.
 
 | Endpoint | Answers |
 |---|---|
