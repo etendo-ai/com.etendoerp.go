@@ -1425,6 +1425,16 @@
             "GoAccountResolver#currentAccountEmail",
             "ETP-6584"
           ]
+        },
+        {
+          "id": "custom-fields-version-check-race",
+          "kind": "open",
+          "note": "ETP-6584 (W4, decided by Román on 2026-12-15, accepted for V1): two concurrent custom-only PATCHes carrying the same _customFieldsVersion (the same composite ETag) both pass and the last one wins. CustomFieldValuesPayload compares the version and AttributeRecordValues.write then writes, with no lock between check and write (check-then-write). It mirrors the existing stale check on the record's `updated`, which has the same window. Fix: lock the header row (or the value rows) before comparing, e.g. SELECT ... FOR UPDATE on the record inside the write transaction.",
+          "refs": [
+            "CustomFieldValuesPayload (version check)",
+            "CustomFieldsWriteContributor#afterWrite",
+            "ETP-6584"
+          ]
         }
       ]
     }
