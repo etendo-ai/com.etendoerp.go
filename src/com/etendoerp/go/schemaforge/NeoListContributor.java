@@ -51,4 +51,16 @@ public interface NeoListContributor {
   default NeoResponse enrichList(NeoContext context, NeoResponse response) {
     return response;
   }
+
+  /**
+   * Enriches the response of a REST read by id ({@code GET /<spec>/<entity>/<id>}) after every hook ran
+   * (ETP-6584). Like {@link #enrichList}, it must decline cheaply for a request it does not handle.
+   *
+   * @param context  the REST read-by-id context
+   * @param response the response so far; may be {@code null}
+   * @return the response to send: the same one (possibly mutated), a replacement, or an error
+   */
+  default NeoResponse enrichRead(NeoContext context, NeoResponse response) {
+    return response;
+  }
 }

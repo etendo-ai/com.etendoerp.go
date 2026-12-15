@@ -54,4 +54,18 @@ public final class NeoListContributors {
     }
     return current;
   }
+
+  /** The read-by-id response after every contributor enriched it, in discovery order (ETP-6584). */
+  static NeoResponse enrichRead(NeoContext context, NeoResponse response) {
+    return enrichRead(WeldUtils.getInstances(NeoListContributor.class), context, response);
+  }
+
+  static NeoResponse enrichRead(Iterable<NeoListContributor> contributors, NeoContext context,
+      NeoResponse response) {
+    NeoResponse current = response;
+    for (NeoListContributor contributor : contributors) {
+      current = contributor.enrichRead(context, current);
+    }
+    return current;
+  }
 }
