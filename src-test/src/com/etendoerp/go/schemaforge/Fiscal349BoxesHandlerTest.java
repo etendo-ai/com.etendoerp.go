@@ -39,6 +39,10 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -75,6 +79,7 @@ import org.openbravo.dal.service.OBQuery;
 import org.openbravo.model.ad.access.User;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchema;
@@ -95,6 +100,7 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  *
  * @covers com.etendoerp.go.schemaforge.Fiscal349GenerateSupport
  * @covers com.etendoerp.go.schemaforge.Fiscal349BoxesHandler
+ * @covers com.etendoerp.go.schemaforge.Fiscal349EuroConverter
  */
 public class Fiscal349BoxesHandlerTest {
 
@@ -113,6 +119,10 @@ public class Fiscal349BoxesHandlerTest {
   public void setUp() {
     servlet = mock(NeoServlet.class);
     handler = new Fiscal349BoxesHandler(servlet);
+    // Identity conversion by default: every invoice in this file is treated as already in euros
+    // unless a test stubs a conversion. The real converter is covered by its own tests below.
+    handler.euroConverter = mock(Fiscal349EuroConverter.class);
+    when(handler.euroConverter.toEuros(any(), any())).thenAnswer(i -> i.getArgument(0));
     accessMock = mockStatic(NeoAccessHelper.class);
     accessMock.when(() -> NeoAccessHelper.hasWindowAccess(
         eq(RoleAccessMatrix.TAX_MODELS_PROXY_WINDOW_ID), anyString())).thenReturn(true);
@@ -852,6 +862,22 @@ public class Fiscal349BoxesHandlerTest {
     assertEquals("S", r.getString("key"));
   }
 
+  /**
+   * The cached summed line amount (used only when no per-key base resolves) is in the invoice
+   * currency, so it goes through the euro conversion before rounding, like any other row base.
+   */
+  @Test
+  public void testBuildInvoiceRowFallbackAmountConvertedToEuros() throws Exception {
+    Invoice inv = invoice("inv-usd-5", "INV-5", "100.12");
+    when(handler.euroConverter.toEuros(new BigDecimal("100.12"), inv))
+        .thenReturn(new BigDecimal("91.459620"));
+
+    JSONObject r = handler.buildInvoiceRow(inv, "Venta", new SimpleDateFormat("yyyy-MM-dd"),
+        null, null);
+
+    assertEquals("91.46", r.getString("base"));
+  }
+
   // ── collectInvoices (pure logic) ──────────────────────────────────
 
   @Test
@@ -1443,6 +1469,288 @@ public class Fiscal349BoxesHandlerTest {
       assertEquals(2, result.size());
       assertEquals(Collections.singletonMap("S", new BigDecimal("2")), result.get("inv-1"));
       assertEquals(Collections.singletonMap("A", new BigDecimal("1")), result.get("inv-2"));
+    }
+  }
+
+  private static Invoice invoiceWithId(String id) {
+    Invoice inv = mock(Invoice.class);
+    when(inv.getId()).thenReturn(id);
+    return inv;
+  }
+
+  /**
+   * A foreign-currency invoice's per-key base is converted to euros per invoice, with the same
+   * rule the operator totals use, so its row adds up to the operator's base.
+   */
+  @Test
+  public void testResolveInvoiceKeyBasesConvertsForeignCurrencyBaseToEuros() {
+    Invoice usd = invoiceWithId("inv-usd");
+    Invoice eur = invoiceWithId("inv-eur");
+    when(handler.euroConverter.toEuros(new BigDecimal("100.12"), usd))
+        .thenReturn(new BigDecimal("91.459620"));
+    Object[] usdRow = { "inv-usd", "E", new BigDecimal("100.12") };
+    Object[] eurRow = { "inv-eur", "E", new BigDecimal("50.00") };
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      when(mockInvoiceKeysQuery(dalMock).list()).thenReturn(Arrays.asList(usdRow, eurRow));
+
+      Map<String, Map<String, BigDecimal>> result = handler.resolveInvoiceKeyBases(
+          new LinkedHashSet<>(Arrays.asList(usd, eur)),
+          Collections.singletonList(mock(TaxRate.class)), "tr1", false);
+
+      assertEquals(new BigDecimal("91.459620"), result.get("inv-usd").get("E"));
+      assertEquals(new BigDecimal("50.00"), result.get("inv-eur").get("E"));
+    }
+  }
+
+  /**
+   * A foreign-currency rectificativa keeps its negative sign through the conversion, and its row
+   * shows the signed euro base.
+   */
+  @Test
+  public void testResolveInvoiceKeyBasesForeignNegativeBaseKeepsSign() throws Exception {
+    Invoice usd = invoiceWithId("inv-usd-rect");
+    when(usd.getDocumentNo()).thenReturn("RECT-1");
+    when(handler.euroConverter.toEuros(new BigDecimal("-100.12"), usd))
+        .thenReturn(new BigDecimal("-91.459620"));
+    Object[] row = { "inv-usd-rect", "S", new BigDecimal("-100.12") };
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      when(mockInvoiceKeysQuery(dalMock).list()).thenReturn(Collections.singletonList(row));
+
+      Map<String, Map<String, BigDecimal>> bases = handler.resolveInvoiceKeyBases(
+          new LinkedHashSet<>(Collections.singletonList(usd)),
+          Collections.singletonList(mock(TaxRate.class)), "tr1", false);
+      JSONArray arr = handler.collectInvoices(Collections.<Invoice>emptySet(),
+          new LinkedHashSet<>(Collections.singletonList(usd)), bases);
+
+      assertEquals(new BigDecimal("-91.459620"), bases.get("inv-usd-rect").get("S"));
+      assertEquals("-91.46", arr.getJSONObject(0).getString("base"));
+    }
+  }
+
+  /**
+   * Purchases: the DAO halves a line with a non-zero tax amount in the HQL and converts the
+   * halved sum, so the converter must receive the already-halved base (50.06), never the full one.
+   */
+  @Test
+  public void testResolveInvoiceKeyBasesConvertsHalvedPurchaseBase() {
+    Invoice usd = invoiceWithId("inv-usd-purch");
+    when(handler.euroConverter.toEuros(new BigDecimal("50.06"), usd))
+        .thenReturn(new BigDecimal("45.729810"));
+    Object[] row = { "inv-usd-purch", "A", new BigDecimal("50.06") };
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      when(mockInvoiceKeysQuery(dalMock).list()).thenReturn(Collections.singletonList(row));
+
+      Map<String, Map<String, BigDecimal>> result = handler.resolveInvoiceKeyBases(
+          new LinkedHashSet<>(Collections.singletonList(usd)),
+          Collections.singletonList(mock(TaxRate.class)), "tr1", true);
+
+      assertEquals(new BigDecimal("45.729810"), result.get("inv-usd-purch").get("A"));
+      verify(handler.euroConverter).toEuros(new BigDecimal("50.06"), usd);
+    }
+  }
+
+  /**
+   * A foreign-currency invoice mixing goods (E) and services (S) yields two "Facturas origen"
+   * rows: each key's base is converted to euros on its own, and both rows carry the invoice id.
+   */
+  @Test
+  public void testResolveInvoiceKeyBasesForeignMixedKeyInvoiceConvertsEachKeySeparately()
+      throws Exception {
+    Invoice usd = invoiceWithId("inv-usd-mixed");
+    when(usd.getDocumentNo()).thenReturn("F-USD-1");
+    when(handler.euroConverter.toEuros(new BigDecimal("600.00"), usd))
+        .thenReturn(new BigDecimal("548.077200"));
+    when(handler.euroConverter.toEuros(new BigDecimal("400.00"), usd))
+        .thenReturn(new BigDecimal("365.384800"));
+    Object[] rowE = { "inv-usd-mixed", "E", new BigDecimal("600.00") };
+    Object[] rowS = { "inv-usd-mixed", "S", new BigDecimal("400.00") };
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      when(mockInvoiceKeysQuery(dalMock).list()).thenReturn(Arrays.asList(rowE, rowS));
+
+      Map<String, Map<String, BigDecimal>> bases = handler.resolveInvoiceKeyBases(
+          new LinkedHashSet<>(Collections.singletonList(usd)),
+          Collections.singletonList(mock(TaxRate.class)), "tr1", false);
+      JSONArray arr = handler.collectInvoices(Collections.<Invoice>emptySet(),
+          new LinkedHashSet<>(Collections.singletonList(usd)), bases);
+
+      assertEquals(2, arr.length());
+      JSONObject goods = arr.getJSONObject(0);
+      assertEquals("inv-usd-mixed", goods.getString("id"));
+      assertEquals("E", goods.getString("key"));
+      assertEquals("548.08", goods.getString("base"));
+      JSONObject services = arr.getJSONObject(1);
+      assertEquals("inv-usd-mixed", services.getString("id"));
+      assertEquals("S", services.getString("key"));
+      assertEquals("365.38", services.getString("base"));
+      verify(handler.euroConverter).toEuros(new BigDecimal("600.00"), usd);
+      verify(handler.euroConverter).toEuros(new BigDecimal("400.00"), usd);
+    }
+  }
+
+  // ── Fiscal349EuroConverter (mirrors AEAT3492010ReportDao's conversion) ──
+
+  private static Invoice invoiceInCurrency(String id, String currencyId, Date accountingDate) {
+    Invoice inv = invoiceWithId(id);
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    when(inv.getCurrency()).thenReturn(currency);
+    when(inv.getAccountingDate()).thenReturn(accountingDate);
+    return inv;
+  }
+
+  /** Installs OBDal's session query for the document conversion rate and returns that query. */
+  @SuppressWarnings("unchecked")
+  private static Query<BigDecimal> mockDocRateQuery(OBDal obDal, List<BigDecimal> rates) {
+    Session session = mock(Session.class);
+    when(obDal.getSession()).thenReturn(session);
+    Query<BigDecimal> query = mock(Query.class);
+    when(session.createQuery(anyString(), eq(BigDecimal.class))).thenReturn(query);
+    when(query.setParameter(anyString(), any())).thenReturn(query);
+    when(query.setMaxResults(1)).thenReturn(query);
+    when(query.list()).thenReturn(rates);
+    return query;
+  }
+
+  @Test
+  public void testEuroConverterEuroInvoiceReturnsAmountUnchanged() {
+    // No OBDal/OBContext static mock: touching the database would throw.
+    Invoice eur = invoiceInCurrency("inv-eur", Fiscal349EuroConverter.EURO_ID, null);
+
+    assertEquals(new BigDecimal("100.12"),
+        new Fiscal349EuroConverter().toEuros(new BigDecimal("100.12"), eur));
+    assertNull(new Fiscal349EuroConverter().toEuros(null, eur));
+  }
+
+  /** Document rate present: {@code rate * amount}, unrounded, sign kept — the DAO's ccrd branch. */
+  @Test
+  public void testEuroConverterUsesDocumentRateWhenPresent() throws Exception {
+    Invoice usd = invoiceInCurrency("inv-usd", "100", day("2025-11-20"));
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      Query<BigDecimal> query =
+          mockDocRateQuery(obDal, Collections.singletonList(new BigDecimal("0.9135")));
+
+      Fiscal349EuroConverter converter = new Fiscal349EuroConverter();
+      assertEquals(new BigDecimal("91.459620"),
+          converter.toEuros(new BigDecimal("100.12"), usd));
+      assertEquals(new BigDecimal("-91.459620"),
+          converter.toEuros(new BigDecimal("-100.12"), usd));
+      verify(query, org.mockito.Mockito.times(2)).setParameter("euroId", "102");
+      verify(obDal, org.mockito.Mockito.never()).getConnection();
+    }
+  }
+
+  /**
+   * No document rate: {@code C_CURRENCY_CONVERT(amount, invoiceCurrency, EUR, accountingDate,
+   * NULL, currentClient)}, the DAO's own call — org left to its default.
+   */
+  @Test
+  public void testEuroConverterFallsBackToCurrencyConvertAtAccountingDate() throws Exception {
+    Date acctDate = day("2025-11-20");
+    Invoice usd = invoiceInCurrency("inv-usd", "100", acctDate);
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      mockDocRateQuery(obDal, Collections.<BigDecimal>emptyList());
+      OBContext ctx = mock(OBContext.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(ctx);
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn("client-1");
+      when(ctx.getCurrentClient()).thenReturn(client);
+      Connection connection = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(connection);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      String[] sql = new String[1];
+      when(connection.prepareStatement(anyString())).thenAnswer(i -> {
+        sql[0] = i.getArgument(0);
+        return ps;
+      });
+      ResultSet rs = mock(ResultSet.class);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true);
+      when(rs.getBigDecimal(1)).thenReturn(new BigDecimal("91.46"));
+
+      assertEquals(new BigDecimal("91.46"),
+          new Fiscal349EuroConverter().toEuros(new BigDecimal("100.12"), usd));
+
+      assertEquals("SELECT C_CURRENCY_CONVERT(?, ?, ?, ?, NULL, ?) FROM DUAL", sql[0]);
+      verify(ps).setBigDecimal(1, new BigDecimal("100.12"));
+      verify(ps).setString(2, "100");
+      verify(ps).setString(3, "102");
+      verify(ps).setTimestamp(4, new java.sql.Timestamp(acctDate.getTime()));
+      verify(ps).setString(5, "client-1");
+    }
+  }
+
+  /**
+   * {@code C_CURRENCY_CONVERT} returning SQL NULL yields ZERO, as the classic DAO starts from
+   * ZERO — never {@code null} and never the unconverted amount.
+   */
+  @Test
+  public void testEuroConverterCurrencyConvertReturningNullYieldsZero() throws Exception {
+    Invoice usd = invoiceInCurrency("inv-usd", "100", day("2025-11-20"));
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      mockDocRateQuery(obDal, Collections.<BigDecimal>emptyList());
+      OBContext ctx = mock(OBContext.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(ctx);
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn("client-1");
+      when(ctx.getCurrentClient()).thenReturn(client);
+      Connection connection = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(connection);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(connection.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet rs = mock(ResultSet.class);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true);
+      when(rs.getBigDecimal(1)).thenReturn(null);
+
+      assertEquals(BigDecimal.ZERO,
+          new Fiscal349EuroConverter().toEuros(new BigDecimal("100.12"), usd));
+      verify(rs).getBigDecimal(1);
+    }
+  }
+
+  /** A missing rate fails the same way as the classic DAO: the database error, wrapped. */
+  @Test
+  public void testEuroConverterMissingRateThrowsLikeClassicDao() throws Exception {
+    Invoice usd = invoiceInCurrency("inv-usd", "100", day("2025-11-20"));
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      mockDocRateQuery(obDal, Collections.<BigDecimal>emptyList());
+      OBContext ctx = mock(OBContext.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(ctx);
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn("client-1");
+      when(ctx.getCurrentClient()).thenReturn(client);
+      Connection connection = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(connection);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(connection.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenThrow(new SQLException("@NoConversionRate@"));
+
+      try {
+        new Fiscal349EuroConverter().toEuros(new BigDecimal("100.12"), usd);
+        fail("expected IllegalStateException");
+      } catch (IllegalStateException e) {
+        assertTrue(e.getCause() instanceof SQLException);
+      }
     }
   }
 

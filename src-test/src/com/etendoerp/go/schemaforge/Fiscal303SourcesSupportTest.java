@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
@@ -30,16 +31,22 @@ import java.math.BigDecimal;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.hibernate.ScrollableResults;
 import org.hibernate.Session;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.base.exception.OBException;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
@@ -48,22 +55,43 @@ import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.aeat303.es.api.CashVATOperationType;
 import org.openbravo.module.aeat303.es.report.v2014.AEAT303Report2014Dao;
+import org.openbravo.module.aeat303.es.util.AEAT303CalculationsHelper;
+import org.openbravo.module.aeat303.es.util.AEAT303_Utility;
 
 /**
  * Unit tests for {@link Fiscal303SourcesSupport}: the ETP-5338 {@code accountingDate} field, and
  * the ETP-5456 row-per-declaration-side grouping (replacing the discarded halving approach — see
  * the class javadoc on {@link Fiscal303SourcesSupport} for the full history), the sign-preserving
- * accumulation rule, and the {@code accrued}/{@code deductible} {@code type} label.
+ * accumulation rule, the {@code accrued}/{@code deductible} {@code type} label, and the conversion
+ * of every row amount to euros with the same helper the casillas use.
  *
  * <p>{@code buildNewInvoiceRow} is {@code private}, so it is exercised indirectly through
  * {@link Fiscal303SourcesSupport#collectSources}, its only caller — the package-private (not
  * private) entry point already reached directly by {@code owner}, mirroring the existing
  * {@code handler.sourcesSupport.finalizeInvoiceRow(row)} pattern in
  * {@link Fiscal303BoxesHandlerTest}. No visibility change was needed.</p>
+ *
+ * @covers com.etendoerp.go.schemaforge.Fiscal303SourcesSupport
  */
 public class Fiscal303SourcesSupportTest {
 
+  private static final String EURO_ID = AEAT303CalculationsHelper.EURO_ID;
+  private static final String USD_ID = "100";
+
   private Fiscal303BoxesHandler handler;
+
+  /**
+   * Stubbed results of {@code AEAT303_Utility.getConvertedAmtforInvoice}, keyed by
+   * {@code invoiceId|amount}. Any call not listed here runs the real helper, which returns the
+   * amount unchanged for an invoice already in euros.
+   */
+  private final Map<String, BigDecimal> eurConversions = new HashMap<>();
+
+  /**
+   * Invoice ids for which {@code AEAT303_Utility.getConvertedAmtforInvoice} throws the
+   * {@link OBException} the classic helper raises when no conversion rate is found.
+   */
+  private final Set<String> missingRateInvoices = new HashSet<>();
 
   @Before
   public void setUp() {
@@ -515,6 +543,157 @@ public class Fiscal303SourcesSupportTest {
     assertEquals(new BigDecimal("14.70"), row.get("vat"));
   }
 
+  /**
+   * A foreign-currency (USD) sales invoice: the row must show the amounts converted to euros by
+   * the same helper the casillas use, not the raw C_INVOICETAX amounts in the invoice currency
+   * (100.12 USD at 21% must read 91.46 / 19.21, not 100.12 / 21.03).
+   */
+  @Test
+  public void testCollectSources_foreignCurrencyInvoice_rowAmountsConvertedToEuros() {
+    Invoice inv = buildInvoice("inv-usd-1", "F-2026-0400", date(2026, 3, 18), date(2026, 3, 18));
+    setCurrency(inv, USD_ID);
+    InvoiceTax it = buildInvoiceTax(inv, "100.12", "21.03");
+    stubConversion(inv, "100.12", "91.459620");
+    stubConversion(inv, "21.03", "19.210905");
+
+    List<Map<String, Object>> rows = runCollectSources(it, "rate-usd", 7, 9);
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals(new BigDecimal("91.46"), row.get("base"));
+    assertEquals(new BigDecimal("19.21"), row.get("vat"));
+    assertEquals(new BigDecimal("110.67"), row.get("total"));
+  }
+
+  /**
+   * An invoice already in euros goes through the real conversion helper and comes back
+   * unchanged.
+   */
+  @Test
+  public void testCollectSources_euroInvoice_amountsUnchangedByConversion() {
+    Invoice inv = buildInvoice("inv-eur-1", "F-2026-0401", date(2026, 3, 19), date(2026, 3, 19));
+    InvoiceTax it = buildInvoiceTax(inv, "100.12", "21.03");
+
+    List<Map<String, Object>> rows = runCollectSources(it, "rate-eur", 7, 9);
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals(new BigDecimal("100.12"), row.get("base"));
+    assertEquals(new BigDecimal("21.03"), row.get("vat"));
+    assertEquals(new BigDecimal("121.15"), row.get("total"));
+  }
+
+  /**
+   * A foreign-currency corrective line with a negative base: the base is converted with its own
+   * sign, the tax magnitude is converted from its absolute value, and the converted tax is then
+   * re-signed to match the base.
+   */
+  @Test
+  public void testCollectSources_foreignCurrencyNegativeBase_convertedAndKeepsSign() {
+    Invoice inv = buildInvoice("inv-usd-rect-1", "RECT-2000004", date(2026, 3, 20),
+        date(2026, 3, 20));
+    setCurrency(inv, USD_ID);
+    InvoiceTax it = buildInvoiceTax(inv, "-100.12", "-21.03");
+    stubConversion(inv, "-100.12", "-91.459620");
+    stubConversion(inv, "21.03", "19.210905");
+
+    List<Map<String, Object>> rows = runCollectSources(it, "rate-usd-rect", 7, 9);
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals("14,15", row.get(Fiscal303BoxesHandler.BOXES));
+    assertEquals(new BigDecimal("-91.46"), row.get("base"));
+    assertEquals(new BigDecimal("-19.21"), row.get("vat"));
+    assertEquals(new BigDecimal("-110.67"), row.get("total"));
+  }
+
+  /**
+   * Two lines of one USD invoice at different rates (21% on boxes 7/9, 10% on boxes 4/6) land in
+   * different box pairs, so they produce one row per pair, each with its own line converted to
+   * euros.
+   */
+  @Test
+  public void testCollectSources_foreignCurrencyLinesAtDifferentRates_oneConvertedRowPerBoxPair() {
+    Invoice inv = buildInvoice("inv-usd-2rates", "F-2026-0402", date(2026, 3, 21),
+        date(2026, 3, 21));
+    setCurrency(inv, USD_ID);
+    InvoiceTax general = buildInvoiceTax(inv, "100.12", "21.03");
+    InvoiceTax reduced = buildInvoiceTax(inv, "50.00", "5.00");
+    stubConversion(inv, "100.12", "91.459620");
+    stubConversion(inv, "21.03", "19.210905");
+    stubConversion(inv, "50.00", "45.675000");
+    stubConversion(inv, "5.00", "4.567500");
+
+    List<Map<String, Object>> rows = runCollectSources(
+        java.util.Arrays.asList(general, reduced),
+        java.util.Arrays.asList("rate-usd-21", "rate-usd-10"),
+        java.util.Arrays.asList(java.util.Arrays.asList(7, 9), java.util.Arrays.asList(4, 6)));
+
+    assertEquals(2, rows.size());
+    Map<String, Object> generalRow = rows.get(0);
+    assertEquals("inv-usd-2rates", generalRow.get("id"));
+    assertEquals("7,9", generalRow.get(Fiscal303BoxesHandler.BOXES));
+    assertEquals(new BigDecimal("91.46"), generalRow.get("base"));
+    assertEquals(new BigDecimal("19.21"), generalRow.get("vat"));
+    assertEquals(new BigDecimal("110.67"), generalRow.get("total"));
+
+    Map<String, Object> reducedRow = rows.get(1);
+    assertEquals("inv-usd-2rates", reducedRow.get("id"));
+    assertEquals("4,6", reducedRow.get(Fiscal303BoxesHandler.BOXES));
+    assertEquals(new BigDecimal("45.68"), reducedRow.get("base"));
+    assertEquals(new BigDecimal("4.57"), reducedRow.get("vat"));
+    assertEquals(new BigDecimal("50.25"), reducedRow.get("total"));
+  }
+
+  /**
+   * Two lines of one USD invoice at the SAME rate merge into one row whose converted amounts are
+   * accumulated at full precision and rounded once: 45.724810 + 45.724810 = 91.449620 → 91.45
+   * (rounding each line first would give 45.72 + 45.72 = 91.44), and 9.602210 + 9.602210 =
+   * 19.204420 → 19.20.
+   */
+  @Test
+  public void testCollectSources_foreignCurrencyLinesAtSameRate_accumulateFullPrecisionRoundOnce() {
+    Invoice inv = buildInvoice("inv-usd-samerate", "F-2026-0403", date(2026, 3, 22),
+        date(2026, 3, 22));
+    setCurrency(inv, USD_ID);
+    InvoiceTax first = buildInvoiceTax(inv, "50.00", "10.50");
+    InvoiceTax second = buildInvoiceTax(inv, "50.00", "10.50");
+    stubConversion(inv, "50.00", "45.724810");
+    stubConversion(inv, "10.50", "9.602210");
+
+    List<Map<String, Object>> rows = runCollectSources(
+        java.util.Arrays.asList(first, second),
+        java.util.Arrays.asList("rate-usd-21", "rate-usd-21"),
+        java.util.Arrays.asList(java.util.Arrays.asList(7, 9), java.util.Arrays.asList(7, 9)));
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals("7,9", row.get(Fiscal303BoxesHandler.BOXES));
+    assertEquals(new BigDecimal("91.45"), row.get("base"));
+    assertEquals(new BigDecimal("19.20"), row.get("vat"));
+    assertEquals(new BigDecimal("110.65"), row.get("total"));
+  }
+
+  /**
+   * When the classic conversion helper finds no rate it throws {@link OBException}; the error
+   * must reach the caller, not be swallowed into a zero or an unconverted row.
+   */
+  @Test
+  public void testCollectSources_missingConversionRate_propagatesOBException() {
+    Invoice inv = buildInvoice("inv-usd-norate", "F-2026-0404", date(2026, 3, 23),
+        date(2026, 3, 23));
+    setCurrency(inv, USD_ID);
+    InvoiceTax it = buildInvoiceTax(inv, "100.12", "21.03");
+    missingRateInvoices.add("inv-usd-norate");
+
+    try {
+      runCollectSources(it, "rate-usd-norate", 7, 9);
+      fail("expected OBException for a missing conversion rate");
+    } catch (OBException e) {
+      assertEquals("No conversion rate for invoice inv-usd-norate", e.getMessage());
+    }
+  }
+
   // ── helpers ───────────────────────────────────────────────────────────────
 
   @SuppressWarnings("unchecked")
@@ -533,7 +712,21 @@ public class Fiscal303SourcesSupportTest {
   @SuppressWarnings("unchecked")
   private List<Map<String, Object>> runCollectSources(List<InvoiceTax> items, List<String> rateIds,
       List<List<Integer>> boxesPerLine) {
-    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<AEAT303_Utility> utilMock = mockStatic(AEAT303_Utility.class, invocation -> {
+          if (!"getConvertedAmtforInvoice".equals(invocation.getMethod().getName())) {
+            return invocation.callRealMethod();
+          }
+          BigDecimal amount = invocation.getArgument(0);
+          Invoice inv = invocation.getArgument(1);
+          assertEquals(EURO_ID, invocation.getArgument(2));
+          if (missingRateInvoices.contains(inv.getId())) {
+            throw new OBException("No conversion rate for invoice " + inv.getId());
+          }
+          BigDecimal converted = eurConversions.get(inv.getId() + "|" + amount.toPlainString());
+          return converted != null ? converted : invocation.callRealMethod();
+        })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
       Session session = mock(Session.class);
@@ -579,7 +772,18 @@ public class Fiscal303SourcesSupportTest {
     when(docType.getDocumentCategory()).thenReturn("ARI");
     when(inv.getDocumentType()).thenReturn(docType);
     when(inv.getBusinessPartner()).thenReturn(null);
+    setCurrency(inv, EURO_ID);
     return inv;
+  }
+
+  private static void setCurrency(Invoice inv, String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    when(inv.getCurrency()).thenReturn(currency);
+  }
+
+  private void stubConversion(Invoice inv, String amount, String euros) {
+    eurConversions.put(inv.getId() + "|" + amount, new BigDecimal(euros));
   }
 
   /**
