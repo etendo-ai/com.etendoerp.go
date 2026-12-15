@@ -707,6 +707,13 @@ class Fiscal303BoxesHandler extends AbstractFiscalHandler {
    * #computeSummaryBoxes} must sum rounded casillas to match the file. Rounding matters for
    * foreign-currency invoices, whose converted amounts ({@code AcctServer.applyRate}) carry many
    * decimals. A contribution that rounds to zero leaves the box untouched, like an exact zero.
+   *
+   * <p>Known one-cent divergences from the classic file: for the 0.26% recargo de equivalencia
+   * rate, classic adds the UNROUNDED amount to the total ({@code
+   * AEAT303ReportFromOctober2024#getLineByPercentageEc}); and classic merges the old 7%/8% rates
+   * into the 10% line ({@code AEAT303Report2014.java:446-460}, {@code oldtaxes}) and rounds that
+   * line once, while GO rounds each percentage separately, so a period with 7%/8% rates may differ
+   * by one cent.
    */
   private void addToBox(Map<Integer, BigDecimal> b, int box, BigDecimal val) {
     if (val == null) return;

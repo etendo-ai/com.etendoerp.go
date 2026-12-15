@@ -697,10 +697,10 @@ class Fiscal349BoxesHandler extends AbstractFiscalHandler {
   }
 
   /**
-   * Appends the "Facturas origen" row(s) of one invoice: a single row with the invoice-level
-   * {@code summedLineAmount} when it resolves to at most one key, or one row per key with that
-   * key's per-key HQL base when it is mixed — see {@link #collectInvoices} for why those bases are
-   * not a reconciliation of the operator's base.
+   * Appends the "Facturas origen" row(s) of one invoice: one row per resolved key with that key's
+   * per-key HQL base in euros, or a single row with the invoice-level {@code summedLineAmount}
+   * (converted to euros) when no key resolves — see {@link #collectInvoices} for how those bases
+   * add up to the operator's base, up to per-row rounding.
    */
   private void appendInvoiceRows(JSONArray arr, Invoice inv, String type, SimpleDateFormat sdf,
       Map<String, Map<String, BigDecimal>> invoiceKeyBases) throws Exception {
