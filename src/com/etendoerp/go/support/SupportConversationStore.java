@@ -190,4 +190,17 @@ interface SupportConversationStore {
 
   /** Commits the current transaction and starts a new one. */
   void commitAndStart();
+
+  /**
+   * Commits and releases the session: the end of a unit of work that runs OUTSIDE a request (a background job
+   * has no request-scoped session to keep going). Stores without such a session just commit.
+   */
+  default void commitAndClose() {
+    commitAndStart();
+  }
+
+  /** Discards the pending changes and releases the session (background jobs); no-op by default. */
+  default void rollbackAndClose() {
+    // nothing to discard
+  }
 }

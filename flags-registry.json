@@ -1246,12 +1246,14 @@
         "etendo.go.flags.support-jira-create-verify",
         "supportJiraCreateVerify",
         "createVerify",
-        "recoverByReference"
+        "recoverByReference",
+        "SupportEscalationJob"
       ],
       "paths": [
         "src/com/etendoerp/go/support/SupportFeatureFlags.java",
         "src/com/etendoerp/go/support/SupportJiraEscalation.java",
-        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java"
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationJob.java"
       ],
       "testSpecs": {
         "unit": [
@@ -1263,7 +1265,7 @@
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
             "expected": true,
-            "note": "Recovered ticket is a 200 (hand-off and suggestion), unrecovered a 503 with no takeover, the same idea or report within minutes returns its ticket, flag off never dedupes."
+            "note": "Accepted at once (202 pending, no Jira call on the request), background job: ticket + system message with the key per kind, timeout then found by reference (no duplicate), retry looks before creating, all attempts fail: one failure message and a late retry, repeat returns the same request id, Jira not configured is still a 503, flag off is synchronous and never dedupes."
           },
           {
             "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",

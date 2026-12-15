@@ -199,12 +199,13 @@ final class SupportEscalationEndpoint {
       return;
     }
 
-    // Flag support-jira-create-verify: the same idea or report of this chat a few minutes ago is not opened twice.
-    String recentKey = createVerify ? recentReport(chatId, kind, reason) : null;
-    if (recentKey != null) {
-      log.info("Support case {}: {} repeated, ticket {} returned instead of opening another", chatId, kind, recentKey);
-      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
-          escalationResult(recentKey, false));
+    // Flag support-jira-create-verify: the same escalation of this chat a few minutes ago is not started twice.
+    String rememberedId = createVerify ? SupportEscalationJob.rememberedRequest(chatId, kind, reason) : null;
+    if (rememberedId != null) {
+      log.info("Support case {}: {} repeated, request {} answered again instead of starting another", chatId, kind,
+          rememberedId);
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_ACCEPTED,
+          pendingResult(rememberedId));
       return;
     }
 
@@ -228,6 +229,20 @@ final class SupportEscalationEndpoint {
         appContext);
     req.attachments = files;
     req.createVerify = createVerify;
+    if (createVerify) {
+      // Accepted at once; the ticket is made in the background and the chat is told its key when it exists.
+      if (!SupportJiraEscalation.isConfigured()) {
+        SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+            new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_TICKET_UNAVAILABLE));
+        return;
+      }
+      SupportEscalationJob job = new SupportEscalationJob(store, ctx, chatId, reason, kind, req, files);
+      job.start();
+      log.info("Support case {} escalation ({}) accepted, request {}", chatId, kind, job.requestId);
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_ACCEPTED,
+          pendingResult(job.requestId));
+      return;
+    }
     // Right after the ticket exists, before comments, transition, assignment and files: the case holds
     // the key and it is COMMITTED. Jira's webhooks about our own comments arrive within moments and look
     // the case up by key; until then they would find nothing and be dropped.
@@ -260,9 +275,6 @@ final class SupportEscalationEndpoint {
       store.commitAndStart();
     }
     log.info("Support case {} escalated ({}): ticket {}", chatId, kind, result.ticketKey);
-    if (createVerify && SupportJiraEscalation.isUserReport(kind)) {
-      rememberReport(chatId, kind, reason, result.ticketKey);
-    }
     SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
         escalationResult(result.ticketKey, false));
   }
@@ -294,7 +306,7 @@ final class SupportEscalationEndpoint {
   }
 
   /** Links the case to the ticket unless the early link (on creation) already did; commits nothing. */
-  private SupportConversation completeLink(SupportConversation current, boolean linkedEarly,
+  SupportConversation completeLink(SupportConversation current, boolean linkedEarly,
       SupportJiraEscalation.Result result, String chatId, String reason) {
     if (linkedEarly) {
       // Already linked and committed; only what the escalation learned afterwards is left.
@@ -340,7 +352,7 @@ final class SupportEscalationEndpoint {
    *
    * @return the case (the new one when it had to be created)
    */
-  private SupportConversation linkCaseToTicket(SupportConversation existing, String chatId,
+  SupportConversation linkCaseToTicket(SupportConversation existing, String chatId,
       String reason, String ticketKey, String reporterAccountId, Date now) {
     SupportConversation conv = existing;
     if (conv == null) {
@@ -359,52 +371,15 @@ final class SupportEscalationEndpoint {
     return conv;
   }
 
-  // --- recent reports (flag support-jira-create-verify) ---
-
-  /** How long an idea or report of a chat is remembered, to answer a repeat with the same ticket. */
-  static final long RECENT_REPORT_WINDOW_MS = 5 * 60_000L;
-  private static final int MAX_RECENT_REPORTS = 500;
-  /** Time source of the window; swappable so tests can move time. */
-  static java.util.function.LongSupplier recentClock = System::currentTimeMillis;
-  private static final java.util.Map<String, Object[]> RECENT_REPORTS = new java.util.LinkedHashMap<>();
-
-  private static String reportKey(String chatId, String kind, String reason) {
-    return chatId + "|" + kind + "|" + reason.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
-  }
-
-  /** The ticket this chat opened for the same kind and reason within the window, or null. */
-  static String recentReport(String chatId, String kind, String reason) {
-    if (!SupportJiraEscalation.isUserReport(kind)) {
-      return null;
-    }
-    synchronized (RECENT_REPORTS) {
-      Object[] hit = RECENT_REPORTS.get(reportKey(chatId, kind, reason));
-      return hit != null && (Long) hit[1] > recentClock.getAsLong() ? (String) hit[0] : null;
-    }
-  }
-
-  static void rememberReport(String chatId, String kind, String reason, String ticketKey) {
-    long now = recentClock.getAsLong();
-    synchronized (RECENT_REPORTS) {
-      RECENT_REPORTS.values().removeIf(v -> (Long) v[1] <= now);
-      while (RECENT_REPORTS.size() >= MAX_RECENT_REPORTS) {
-        RECENT_REPORTS.remove(RECENT_REPORTS.keySet().iterator().next());
-      }
-      RECENT_REPORTS.put(reportKey(chatId, kind, reason), new Object[] { ticketKey, now + RECENT_REPORT_WINDOW_MS });
-    }
-  }
-
-  /** For tests. */
-  static void resetRecentReports() {
-    synchronized (RECENT_REPORTS) {
-      RECENT_REPORTS.clear();
-    }
-  }
-
   private static boolean isEscalatedToPerson(SupportConversation conv) {
     return conv != null && conv.getJiraTicketKey() != null && !conv.getJiraTicketKey().isEmpty()
         && Boolean.TRUE.equals(conv.isHumanTakeover())
         && SupportConversationsServlet.STATUS_OPEN.equals(conv.getStatus());
+  }
+
+  /** {@code 202}: accepted, the ticket is being made (flag support-jira-create-verify). */
+  private static JSONObject pendingResult(String requestId) throws JSONException {
+    return new JSONObject().put("status", "pending").put("requestId", requestId);
   }
 
   private static JSONObject escalationResult(String ticket, boolean already) throws JSONException {
@@ -443,6 +418,15 @@ final class SupportEscalationEndpoint {
     req.internalNote = SupportJiraEscalation.buildInternalNote(reason, appContext,
         SupportJiraEscalation.Settings.fromRuntime().datadogUrl);
     return req;
+  }
+
+  /** A case for the chat that is not handed to a person: no ticket key, no takeover (it only holds the system's messages). */
+  SupportConversation newReportConversation(String chatId, String reason, Date now) {
+    SupportConversation conv = newEscalationConversation(chatId, reason, now);
+    conv.setHumanTakeover(false);
+    // Saved now: the message that follows refers to it.
+    store.saveConversation(conv);
+    return conv;
   }
 
   /** The support case of a Copilot chat, created like a new conversation is, without the ADK. */

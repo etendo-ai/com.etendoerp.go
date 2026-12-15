@@ -351,6 +351,13 @@ final class SupportJiraEscalation {
      * is reported (Jira may have created it anyway).
      */
     boolean createVerify;
+    /**
+     * The unique reference this request's ticket carries in its description (set on the first create when
+     * {@link #createVerify}); kept so a later attempt of the same request finds the ticket an earlier one made.
+     */
+    String reference;
+    /** A retry (flag support-jira-create-verify): look the ticket up by {@link #reference} before creating another. */
+    boolean recoverFirst;
     /** The files the user attached in the chat, already validated ({@link SupportJiraAttachments#select}); uploaded last. */
     List<SupportJiraAttachments.FileToUpload> attachments = new ArrayList<>();
     /**
@@ -519,7 +526,17 @@ final class SupportJiraEscalation {
           description.append("\n- ").append(f);
         }
       }
-      String reference = req.createVerify ? REFERENCE_PREFIX + UUID.randomUUID().toString().replace("-", "") : null;
+      if (req.createVerify && req.reference == null) {
+        req.reference = REFERENCE_PREFIX + UUID.randomUUID().toString().replace("-", "");
+      }
+      String reference = req.createVerify ? req.reference : null;
+      if (reference != null && req.recoverFirst) {
+        // A retry: an earlier attempt may have created the ticket after all (its answer was lost).
+        String earlier = recoverByReference(base, reference, deadline);
+        if (earlier != null) {
+          return earlier;
+        }
+      }
       if (reference != null) {
         description.append("\n\nRef: ").append(reference);
       }
