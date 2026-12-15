@@ -24,6 +24,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -240,6 +241,8 @@ public class PortalLinkService {
   /** Renewal refused: no recipient of the link is the customer's email or a contact person's. */
   static final String ERROR_RECIPIENT_NOT_CONTACT = "RECIPIENT_NOT_CONTACT";
   private static final Duration ONE_DAY = Duration.ofDays(1);
+  /** The System role, whose context already bypasses DAL's client/organization write check. */
+  private static final String SYSTEM_ROLE_ID = "0";
   /** {@link SystemContext} operation names, used only in its error logs. */
   private static final String STAMP_USED_OPERATION = "the portal link usage stamp";
   private static final String DEACTIVATE_RENEWALS_OPERATION =
@@ -460,7 +463,7 @@ public class PortalLinkService {
   /**
    * Stamps {@code FIRST_USED} / {@code LAST_USED} of a link that has just validated.
    *
-   * <p><b>Written as System</b> ({@link SystemContext}), never as whatever context the request
+   * <p><b>Written as System</b> ({@link #writeAsSystem}), never as whatever context the request
    * arrived with. A portal request normally has none, but a browser that also holds an Etendo
    * session sends its cookie, and {@code DalRequestFilter} then installs that session's context:
    * a role of another tenant, or of the same tenant without access to this table. Admin mode alone
@@ -479,11 +482,12 @@ public class PortalLinkService {
     SessionHandler handler = SessionHandler.getInstance();
     boolean markedForRollback = handler.getDoRollback();
     try {
-      SystemContext.run(STAMP_USED_OPERATION, () -> {
+      writeAsSystem(STAMP_USED_OPERATION, () -> {
         BaseOBObject row = PortalLinkDal.findById(linkId);
         if (row != null) {
           PortalLinkDal.touchUsed(row, Date.from(clock.instant()));
         }
+        return null;
       });
     } catch (RuntimeException e) {
       log.error("Could not stamp portal link {} as used", linkId, e);
@@ -666,8 +670,10 @@ public class PortalLinkService {
     }
     // The email did not leave: its pending row must not count against the cool-down. Written as
     // System, like the usage stamp (see stampUsed): this runs back in the request's own context.
-    SystemContext.run(DEACTIVATE_RENEWALS_OPERATION,
-        () -> PortalLinkDal.deactivatePendingRenewalsOf(expired.getId()));
+    writeAsSystem(DEACTIVATE_RENEWALS_OPERATION, () -> {
+      PortalLinkDal.deactivatePendingRenewalsOf(expired.getId());
+      return null;
+    });
     if (TransactionalEmailService.STATUS_DUPLICATE.equals(status)
         || TransactionalEmailService.STATUS_THROTTLED.equals(status)) {
       PortalUsageEvents.renewalRefused(expired, status);
@@ -699,6 +705,28 @@ public class PortalLinkService {
     } finally {
       OBContext.restorePreviousMode();
     }
+  }
+
+  /**
+   * Runs a DAL write of a portal request as System — the one rule for every such write (ETP-6732,
+   * see {@link #stampUsed}). When the current context already bypasses the client/organization
+   * write check (no context, the shared admin context of a session-less request, or the System
+   * role) the write runs as it is, sparing the build of a System context; only a request that
+   * carries a real session's context is switched, through {@link SystemContext}.
+   *
+   * @param operation a short description of the write, used only in error logs
+   * @param write the write
+   * @param <T> its result type
+   * @return whatever the write returned
+   */
+  static <T> T writeAsSystem(String operation, Supplier<T> write) {
+    return bypassesWriteCheck(OBContext.getOBContext()) ? write.get()
+        : SystemContext.call(operation, write);
+  }
+
+  private static boolean bypassesWriteCheck(OBContext context) {
+    return context == null || context.isAdminContext()
+        || (context.getRole() != null && SYSTEM_ROLE_ID.equals(context.getRole().getId()));
   }
 
   /**

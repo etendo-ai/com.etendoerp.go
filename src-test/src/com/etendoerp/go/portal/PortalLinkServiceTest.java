@@ -23,6 +23,7 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -59,6 +60,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.SequenceIdData;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
@@ -186,8 +188,10 @@ public class PortalLinkServiceTest {
     AtomicReference<String> current = trackContext(requestContext);
     BaseOBObject row = present(sentLink(NOW.plus(Duration.ofHours(1)), true));
     List<String> stampedAs = new ArrayList<>();
-    dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW)))
-        .thenAnswer(inv -> stampedAs.add(current.get()));
+    dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW))).thenAnswer(inv -> {
+      stampedAs.add(current.get());
+      return null;
+    });
 
     PortalLinkService.Validation validation = service().validate(TOKEN);
 
@@ -198,6 +202,45 @@ public class PortalLinkServiceTest {
   }
 
   /**
+   * A context that already bypasses the client/organization write check — none at all, the shared
+   * admin context of a session-less request, or the System role — is not switched: the stamp runs
+   * as it is, and no System context is built for it.
+   */
+  @Test
+  public void validateStampsInPlaceWhenTheContextAlreadyBypassesTheWriteCheck() {
+    OBContext adminContext = mock(OBContext.class);
+    when(adminContext.isAdminContext()).thenReturn(true);
+    Role systemRole = mock(Role.class);
+    when(systemRole.getId()).thenReturn(SYSTEM_ID);
+    OBContext systemRoleContext = mock(OBContext.class);
+    when(systemRoleContext.getRole()).thenReturn(systemRole);
+    BaseOBObject row = present(sentLink(NOW.plus(Duration.ofHours(1)), true));
+    AtomicInteger stamps = new AtomicInteger();
+    dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW))).thenAnswer(inv -> {
+      stamps.incrementAndGet();
+      return null;
+    });
+    // Columns: label, the request's context.
+    Object[][] cases = {
+        { "no context", null },
+        { "admin context", adminContext },
+        { "System role", systemRoleContext },
+    };
+    for (Object[] c : cases) {
+      obContext.when(OBContext::getOBContext).thenReturn((OBContext) c[1]);
+      obContext.clearInvocations();
+      stamps.set(0);
+
+      PortalLinkService.Validation validation = service().validate(TOKEN);
+
+      assertEquals((String) c[0], PortalLinkService.State.VALID, validation.getState());
+      assertEquals((String) c[0], 1, stamps.get());
+      obContext.verify(() -> OBContext.setOBContext(anyString(), anyString(), anyString(),
+          anyString()), never());
+    }
+  }
+
+  /**
    * A stamp that still fails is bookkeeping: the link stays valid, the failed write is discarded
    * (a dirty row would fail again at the request's next commit), and a rollback mark the failure
    * raised is taken back, so the rest of the request is not silently rolled back.
@@ -205,20 +248,27 @@ public class PortalLinkServiceTest {
   @Test
   public void aFailedStampStillAnswersValidAndLeavesTheRequestCommittable() {
     BaseOBObject row = present(sentLink(NOW.plus(Duration.ofHours(1)), true));
+    List<String> steps = new ArrayList<>();
+    doAnswer(inv -> steps.add("mark " + inv.getArgument(0))).when(sessionHandler)
+        .setDoRollback(anyBoolean());
+    doAnswer(inv -> steps.add("rollback")).when(obDal).rollbackAndClose();
     dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW))).thenAnswer(inv -> {
       // What DAL's write check does before it throws.
       sessionHandler.setDoRollback(true);
       throw new IllegalStateException("not writable");
     });
+    // The mark the request already had before the stamp: it is put back as it was, whichever.
+    for (boolean before : new boolean[] { false, true }) {
+      when(sessionHandler.getDoRollback()).thenReturn(before);
+      steps.clear();
 
-    PortalLinkService.Validation validation = service().validate(TOKEN);
+      PortalLinkService.Validation validation = service().validate(TOKEN);
 
-    assertEquals(PortalLinkService.State.VALID, validation.getState());
-    assertTrue(validation.getSession().isPresent());
-    InOrder order = inOrder(sessionHandler, obDal);
-    order.verify(sessionHandler).setDoRollback(true);
-    order.verify(obDal).rollbackAndClose();
-    order.verify(sessionHandler).setDoRollback(false);
+      assertEquals(PortalLinkService.State.VALID, validation.getState());
+      assertTrue(validation.getSession().isPresent());
+      assertEquals("marked before: " + before,
+          Arrays.asList("mark true", "rollback", "mark " + before), steps);
+    }
   }
 
   @Test

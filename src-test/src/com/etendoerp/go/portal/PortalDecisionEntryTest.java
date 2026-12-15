@@ -25,6 +25,7 @@ import static org.junit.Assert.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -215,14 +216,23 @@ public class PortalDecisionEntryTest {
     OBContext requestContext = mock(OBContext.class);
     AtomicReference<String> current = trackContext(requestContext);
     List<String> writtenAs = new ArrayList<>();
-    dal.when(() -> PortalLinkDal.insertPending(any()))
-        .thenAnswer(inv -> writtenAs.add(current.get()));
-    dal.when(() -> PortalLinkDal.confirm(any(), any(), any(), any()))
-        .thenAnswer(inv -> writtenAs.add(current.get()));
+    dal.when(() -> PortalLinkDal.insertPending(any())).thenAnswer(inv -> {
+      writtenAs.add(current.get());
+      return null;
+    });
+    dal.when(() -> PortalLinkDal.confirm(any(), any(), any(), any())).thenAnswer(inv -> {
+      writtenAs.add(current.get());
+      return null;
+    });
+    // The commit too: it flushes the row, so it must not run back in the request's context.
+    doAnswer(inv -> {
+      writtenAs.add(current.get());
+      return null;
+    }).when(sessionHandler).commitAndStart();
 
     String token = entry().mint(DECISION_LINK_ID, QUOTATION_ID);
 
-    assertEquals(Arrays.asList(AS_SYSTEM, AS_SYSTEM), writtenAs);
+    assertEquals(Arrays.asList(AS_SYSTEM, AS_SYSTEM, AS_SYSTEM), writtenAs);
     assertEquals(AS_REQUEST, current.get());
 
     PortalLinkDal.NewLink inserted = lastInsertedLink();
@@ -293,6 +303,8 @@ public class PortalDecisionEntryTest {
 
   @Test
   public void aFailedMintRollsBackAndAnswersNull() {
+    // A request carrying a session's context, so the write goes through the System switch.
+    trackContext(mock(OBContext.class));
     dal.when(() -> PortalLinkDal.insertPending(any()))
         .thenThrow(new IllegalStateException("could not flush"));
 
