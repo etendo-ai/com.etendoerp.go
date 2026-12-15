@@ -295,7 +295,15 @@ included, plus the read predicate), see "NEO contract".
   | `ETGO_CustomFieldMandatoryMissing` | completing a record whose active mandatory fields have no value; the first missing id in `error.field` (ETP-6693, completion guard) |
 
   A row of another client stays a 404 `Record not found`, never a business rule, so it does not reveal the row.
-- The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). MCP/API exposure comes with ETP-6584.
+- The `attribute-definition` spec is hidden from MCP (`SHOWINMCP = N`). The public API (ETP-6584) never calls it:
+  it reads definitions from the record's own window (`attrValues=true`, below), so access follows the resource.
+- **The code (`value`) of a definition** matches `^[A-Za-z0-9_]{1,60}$` on create (422 `business_rule`,
+  `ETGO_CustomFieldCodeInvalid`) and **never changes after creation**, with or without values (422 `business_rule`,
+  `ETGO_CustomFieldCodeLocked`): the public API keys values by it. Enforced by `AttributeDefinitionEventHandler` on
+  every write path. An existing code is never re-validated, only frozen. Settings generates `CF_<SLUG>_<base36>`
+  codes, which match.
+- Date filters (`D`) also accept `greaterOrEqual` and `lessOrEqual` (inclusive calendar days), which back the public
+  API's `gte` / `lte` (ETP-6584).
 
 ### One record's custom fields (ETP-6588)
 
@@ -342,6 +350,52 @@ organization, active, and inside the window's header-tab where clause. The recor
 
 `definitions` are the active definitions of the record's window only: a sales order and a purchase order share
 `C_Order` but not their fields. `_attributes` holds the active values of those definitions; `{}` when there are none.
+
+### Record and values in one write, and the `attrValues` payload (ETP-6584)
+
+Built for the public API (`/api/v1`, its gateway translates definition codes to ids and back), generic for any
+caller of the header entity of an allowed window:
+
+**Read** — `attrValues=true` on a list (also an empty page: `_startRow=0&_endRow=0`), on a read by id
+(`GET /<spec>/<entity>/<id>`), and on a write (the echoed record):
+
+- `response.customFields = { "spec": "<spec>", "definitions": [...] }` with **every** definition of the window the
+  session can read, active or not: `id`, `value` (the code), `name`, `dataType`, `mandatory`, `active`,
+  `sequenceNumber`, and `options` (`value`, `label`, active options) for a list.
+- On each row `_customFields` (`{"<definitionId>": value}`, active values of active definitions: a number as a JSON
+  number, a date as `yyyy-MM-dd`, text and list option keys as strings) and `_customFieldsVersion`.
+- `_customFieldsVersion` is an opaque digest of the window's active definition ids and the id and `updated` of each of
+  the record's active values (`CustomFieldValuesPayload#version`): it changes when a value is created, changed or
+  deleted and when a definition is activated or deactivated, never otherwise. The public API puts it in the ETag.
+- It never refuses, unlike `attrGrid`: with the flag off, on another entity or window, or on an error response it adds
+  nothing (no `customFields` member). Its access is the record's window: the role needs no access to the Settings
+  window. It is served by `CustomFieldsListContributor` (`enrichList` / `enrichRead`) and on writes by the contributor
+  below. It is not one of the attribute list parameters, so it is never refused on a read by id.
+
+**Write** — a REST `POST` / `PUT` / `PATCH` of that header entity (single, or a create inside `POST /sws/neo/batch`)
+may carry next to the record's fields:
+
+```json
+{ "name": "...", "updated": "<as read>",
+  "_customFields": { "<definitionId>": "text | number | yyyy-MM-dd | option key", "<definitionId>": null },
+  "_customFieldsVersion": "<as read>" }
+```
+
+- `CustomFieldsWriteContributor` (`NeoWriteContributor`, `neo-headless.md` §5.3.9) removes both members before the
+  record write. After the record write succeeds it compares `_customFieldsVersion` with the record's current one
+  (a difference answers 409 `stale_record`, the record write's own conflict) and writes `_customFields` with
+  `AttributeRecordValues.write`: the merge, types, lock rule and mandatory rules of "One record's custom fields"
+  below, with the same refusals and `error.field`. A refusal rolls the record write back too: nothing is half written.
+- The version is compared after the record write on purpose: the record write already refused a missing or
+  unreadable record with 404 and a stale `updated` with 409, so a stale version never reveals another tenant's record.
+- A write that changes only custom fields sends `updated` and `_customFields`; the record's `updated` does **not**
+  change (no column changed), only `_customFieldsVersion` does.
+- Refused before anything is written: the flag off (403 `feature_disabled`), another entity or a window outside the
+  allowlist (422 `custom_fields_window_not_allowed`), `_customFields` that is not an object (400
+  `custom_fields_invalid_request`). The members are never dropped in silence.
+- A `POST` without `_customFields` is not gated by mandatory fields (a record may exist without them, as in the app);
+  a `POST` with them runs the mandatory check of the record write.
+- Not on MCP `etendo_create` / `etendo_update` (declared divergence, `neo-headless.md` §4.12.9).
 
 **When a record's custom fields lock** is declared per window, next to the window itself in the allowlist
 (`CustomFieldTargets`, `CustomFieldLock`), not inferred from whatever columns the table has (decision 2026-12-10):

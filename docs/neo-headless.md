@@ -8146,6 +8146,14 @@ this fix.
 > cap (16 MB) applies to both endpoints; an oversized MCP body is a JSON-RPC `-32600`.
 > Reference: [`neo-declarative-validation.md`](neo-declarative-validation.md).
 
+> **Custom field values in a record write: REST only (ETP-6584).** A REST `POST` / `PUT` / `PATCH` of the header
+> entity of a window that accepts custom fields, and each create of `POST /sws/neo/batch`, accept the body members
+> `_customFields` and `_customFieldsVersion` (`NeoWriteContributor`, §5.3.9) and write the record and its values in
+> one transaction. MCP `etendo_create` / `etendo_update` write through their own pipeline, which never reaches the
+> contributor: they do not accept those members (the `attribute-definition` spec is hidden from MCP, so custom fields
+> are not offered there at all). The same rules apply on both REST paths because both call
+> `AttributeRecordValues.write`.
+
 > **Accounting status: REST returns it, MCP does not (ETP-5684).** For a role without
 > `showAccountingFields`, every MCP tool result drops `posted`, `etblkpAccountingstatus` and
 > `etblkpBulkposting` (`McpResponseSanitizer`), and `etendo_schema` does not list those columns.
@@ -12377,6 +12385,50 @@ runner, or be added to that list.
 
 **The one implementation today:** `CustomFieldsCompletionGuard` — see `docs/product-attributes.md` → "Completion
 guard" for its windows, the button each `PROCESSED` window completes with, and its limits.
+
+#### 5.3.9 Rows written together with a record — `NeoWriteContributor` (ETP-6584)
+
+Some features write rows of their own **together with** the record a REST write creates or updates, on every window
+they declare (custom fields: the values of the record, keyed by definition id). They are not one entity's
+customization and shared code must not name their entities, so `NeoWriteContributor` (`com.etendoerp.go.schemaforge`)
+is the generic, CDI-discovered extension point for that, built like `NeoListContributor` and `NeoRecordProcessGuard`.
+Shared code reaches the contributors only through the runner `NeoWriteContributors`.
+
+**Where it runs.** Around the whole write (preflight and customization pipeline included): in
+`NeoCrudHandler.dispatchCrudRequestInternal` for a single REST `POST` / `PUT` / `PATCH`, and in
+`BatchService.createRecord` for each create of `POST /sws/neo/batch`. A `GET`, a `DELETE` and a write without a body
+pass straight through. MCP `etendo_create` / `etendo_update` write through their own pipeline and do not reach it
+(declared in §4.12.9).
+
+**The contract.**
+
+| Method | Called | Answer |
+|---|---|---|
+| `NeoWriteContribution claim(NeoContext)` | first, for every record write; must be cheap | `null` declines. Otherwise it removes the body members it owns (the record write never sees them) and returns what it will do |
+| `boolean needsTransaction()` | after the claims | `true` when the contribution writes rows: the runner then owns the transaction |
+| `NeoResponse beforeWrite(NeoContext)` | before anything is written | a refusal answers instead of the write; `null` goes on |
+| `NeoResponse afterWrite(NeoContext, String recordId)` | after a successful record write, in its transaction | a refusal rolls the record back too; `null` goes on |
+| `NeoResponse enrich(NeoContext, NeoResponse)` | after every `afterWrite`, before the commit | the response to send |
+
+**Who ends the transaction.** When a contribution needs it and no batch owns the transaction, the runner claims it
+the way a batch does (`BatchService.beginCallerOwnedTransaction`): the record write defers its commit to it, and so
+does `NeoQuotaWriteGate`, which sees a caller-owned transaction and neither commits nor rolls back. A failed record
+write, a refusal of `afterWrite` or an exception rolls everything back; otherwise the runner commits once, and a
+failing commit is classified like any write failure (`NeoErrorResponses.fromException`). Inside a batch the runner
+never ends the transaction: a refusal fails the operation and the batch rolls back the set. A customization that
+commits on its own (an Etendo process) escapes it, exactly as it escapes a batch.
+
+**Rules for an implementation.** Live in the feature package, be `@Dependent`, implement the interface. Recognize the
+request by **structure** (body members you own, query parameters), never by naming a spec or a table. Refuse a body
+member you own on a write you cannot serve instead of leaving it to the record write, which would drop or reject it
+with a message about an unknown field.
+
+**The one implementation today:** `CustomFieldsWriteContributor` (`com.etendoerp.go.attributes`), see
+[`product-attributes.md`](product-attributes.md), "Record and values in one write".
+
+The read side of the same feature uses `NeoListContributor#enrichRead`, added with it: a REST read by id
+(`GET /<spec>/<entity>/<id>`) goes through `enrichRead` of every list contributor, as a list goes through
+`enrichList` (`NeoServletSupport`).
 
 ## 6. Parent-Child Tab Filtering
 
