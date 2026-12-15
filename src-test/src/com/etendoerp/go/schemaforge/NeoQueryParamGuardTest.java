@@ -184,4 +184,67 @@ public class NeoQueryParamGuardTest {
     assertEquals(SORT_BY, NeoQueryParamGuard.findRefusedParameter(params));
     assertTrue(NeoQueryParamGuard.isAcceptable("q", "upper(name)"));
   }
+
+  // ─── edge cases ──────────────────────────────────────────────────────────────
+
+  @Test
+  public void aNonStringOperatorIsJudgedByTheRestOfTheClause() {
+    assertEquals(CRITERIA, refused(CRITERIA, "[{\"operator\":5}]"));
+    assertEquals(CRITERIA, refused(CRITERIA,
+        "[{\"operator\":[\"exists\"],\"existsQuery\":\"x\",\"fieldName\":\"a\"}]"));
+    assertEquals(CRITERIA, refused(CRITERIA, "[{\"operator\":{\"k\":1}}]"));
+  }
+
+  @Test
+  public void aCompositeWhoseCriteriaIsNotAnArrayIsRefused() {
+    assertEquals(CRITERIA, refused(CRITERIA, "{\"operator\":\"and\",\"criteria\":\"x\"}"));
+    assertEquals(CRITERIA, refused(CRITERIA, "{\"operator\":\"or\",\"criteria\":{\"a\":1}}"));
+    assertEquals(CRITERIA, refused(CRITERIA, "[{\"operator\":\"not\",\"criteria\":1}]"));
+  }
+
+  @Test
+  public void aNamedLeafWithAScalarCriteriaKeyIsNotAComposite() {
+    assertNull(refused(CRITERIA,
+        "[{\"fieldName\":\"name\",\"operator\":\"equals\",\"criteria\":\"x\"}]"));
+  }
+
+  @Test
+  public void sortAcceptsPrefixAndSuffixTogetherAndIgnoresBlankTokens() {
+    assertNull(refused(SORT_BY, "-name desc"));
+    assertNull(refused(SORT_BY, "name,"));
+    assertNull(refused(SORT_BY, ",name"));
+    assertNull(refused(SORT_BY, "name,, amount desc"));
+  }
+
+  @Test
+  public void sortRefusesExtraSpacingAndFurtherWords() {
+    assertEquals(SORT_BY, refused(SORT_BY, "name  desc"));
+    assertEquals(SORT_BY, refused(SORT_BY, "name descx"));
+    assertEquals(SORT_BY, refused(SORT_BY, "name desc nulls"));
+    assertEquals(SORT_BY, refused(SORT_BY, "name,fn(amount)"));
+  }
+
+  @Test
+  public void orderByIsJudgedLikeSortBy() {
+    for (String ok : new String[] { "name", "-name", "name desc", "NAME ASC", "a.b,-c",
+        "lines.product$_identifier" }) {
+      assertNull(ok, refused("_orderBy", ok));
+    }
+    assertEquals("_orderBy", refused("_orderBy", "fn(name)"));
+    assertEquals("_orderBy", refused("_orderBy", "name asc, fn(amount)"));
+  }
+
+  @Test
+  public void summaryAcceptsCountOnAPathKey() {
+    assertNull(refused(SUMMARY, "{\"lines.product.name\":\"count\"}"));
+    assertNull(refused(SUMMARY, "{\"product$_identifier\":\"count\"}"));
+    assertNull(refused(SUMMARY, "{}"));
+  }
+
+  @Test
+  public void summaryRefusesANonObjectOrAFunctionThatIsNotAString() {
+    assertEquals(SUMMARY, refused(SUMMARY, "[\"sum\"]"));
+    assertEquals(SUMMARY, refused(SUMMARY, "{\"amount\":[\"sum\"]}"));
+    assertEquals(SUMMARY, refused(SUMMARY, "{\"amount\":\"COUNT\"}"));
+  }
 }
