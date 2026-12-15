@@ -100,6 +100,7 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  *
  * @covers com.etendoerp.go.schemaforge.Fiscal349GenerateSupport
  * @covers com.etendoerp.go.schemaforge.Fiscal349BoxesHandler
+ * @covers com.etendoerp.go.schemaforge.Fiscal349EuroConverter
  */
 public class Fiscal349BoxesHandlerTest {
 
@@ -1551,6 +1552,45 @@ public class Fiscal349BoxesHandlerTest {
     }
   }
 
+  /**
+   * A foreign-currency invoice mixing goods (E) and services (S) yields two "Facturas origen"
+   * rows: each key's base is converted to euros on its own, and both rows carry the invoice id.
+   */
+  @Test
+  public void testResolveInvoiceKeyBasesForeignMixedKeyInvoiceConvertsEachKeySeparately()
+      throws Exception {
+    Invoice usd = invoiceWithId("inv-usd-mixed");
+    when(usd.getDocumentNo()).thenReturn("F-USD-1");
+    when(handler.euroConverter.toEuros(new BigDecimal("600.00"), usd))
+        .thenReturn(new BigDecimal("548.077200"));
+    when(handler.euroConverter.toEuros(new BigDecimal("400.00"), usd))
+        .thenReturn(new BigDecimal("365.384800"));
+    Object[] rowE = { "inv-usd-mixed", "E", new BigDecimal("600.00") };
+    Object[] rowS = { "inv-usd-mixed", "S", new BigDecimal("400.00") };
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+      when(mockInvoiceKeysQuery(dalMock).list()).thenReturn(Arrays.asList(rowE, rowS));
+
+      Map<String, Map<String, BigDecimal>> bases = handler.resolveInvoiceKeyBases(
+          new LinkedHashSet<>(Collections.singletonList(usd)),
+          Collections.singletonList(mock(TaxRate.class)), "tr1", false);
+      JSONArray arr = handler.collectInvoices(Collections.<Invoice>emptySet(),
+          new LinkedHashSet<>(Collections.singletonList(usd)), bases);
+
+      assertEquals(2, arr.length());
+      JSONObject goods = arr.getJSONObject(0);
+      assertEquals("inv-usd-mixed", goods.getString("id"));
+      assertEquals("E", goods.getString("key"));
+      assertEquals("548.08", goods.getString("base"));
+      JSONObject services = arr.getJSONObject(1);
+      assertEquals("inv-usd-mixed", services.getString("id"));
+      assertEquals("S", services.getString("key"));
+      assertEquals("365.38", services.getString("base"));
+      verify(handler.euroConverter).toEuros(new BigDecimal("600.00"), usd);
+      verify(handler.euroConverter).toEuros(new BigDecimal("400.00"), usd);
+    }
+  }
+
   // ── Fiscal349EuroConverter (mirrors AEAT3492010ReportDao's conversion) ──
 
   private static Invoice invoiceInCurrency(String id, String currencyId, Date accountingDate) {
@@ -1648,6 +1688,39 @@ public class Fiscal349BoxesHandlerTest {
       verify(ps).setString(3, "102");
       verify(ps).setTimestamp(4, new java.sql.Timestamp(acctDate.getTime()));
       verify(ps).setString(5, "client-1");
+    }
+  }
+
+  /**
+   * {@code C_CURRENCY_CONVERT} returning SQL NULL yields ZERO, as the classic DAO starts from
+   * ZERO — never {@code null} and never the unconverted amount.
+   */
+  @Test
+  public void testEuroConverterCurrencyConvertReturningNullYieldsZero() throws Exception {
+    Invoice usd = invoiceInCurrency("inv-usd", "100", day("2025-11-20"));
+
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class)) {
+      OBDal obDal = mock(OBDal.class);
+      dalMock.when(OBDal::getInstance).thenReturn(obDal);
+      mockDocRateQuery(obDal, Collections.<BigDecimal>emptyList());
+      OBContext ctx = mock(OBContext.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(ctx);
+      Client client = mock(Client.class);
+      when(client.getId()).thenReturn("client-1");
+      when(ctx.getCurrentClient()).thenReturn(client);
+      Connection connection = mock(Connection.class);
+      when(obDal.getConnection()).thenReturn(connection);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      when(connection.prepareStatement(anyString())).thenReturn(ps);
+      ResultSet rs = mock(ResultSet.class);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.next()).thenReturn(true);
+      when(rs.getBigDecimal(1)).thenReturn(null);
+
+      assertEquals(BigDecimal.ZERO,
+          new Fiscal349EuroConverter().toEuros(new BigDecimal("100.12"), usd));
+      verify(rs).getBigDecimal(1);
     }
   }
 
