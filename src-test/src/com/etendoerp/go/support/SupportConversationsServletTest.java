@@ -2179,6 +2179,8 @@ class SupportConversationsServletTest {
       final SupportMessage message = mock(SupportMessage.class);
       /** Runs after the request, still inside the static mocks (the background job). */
       Runnable drain = () -> { };
+      /** When the chat's newest assistant reply was saved (null: none). */
+      java.util.Date replyTime;
       List<String> transcript = List.of("Cliente: hola", "Asistente: dime");
       String email = "ana@cliente.test";
       String path = PATH;
@@ -2222,6 +2224,7 @@ class SupportConversationsServletTest {
           stubProvider(providerMock, created, message);
           sicMock.when(() -> SupportIntegrationClient.getUserEmail(any(), anyString())).thenReturn(email);
           trMock.when(() -> SupportCopilotTranscript.read(anyString(), anyString())).thenReturn(transcript);
+          trMock.when(() -> SupportCopilotTranscript.lastAssistantTime(anyString())).thenReturn(replyTime);
           new SupportConversationsServlet().doPost(request, response);
           drain.run();
         }
@@ -2612,6 +2615,7 @@ class SupportConversationsServletTest {
     private SupportEscalationJob.Dispatcher previousDispatcher;
     private java.util.function.LongConsumer previousSleeper;
     private java.util.function.LongSupplier previousJobClock;
+    private long previousWait;
 
     @BeforeEach
     void backgroundJobsUnderTestControl() {
@@ -2620,6 +2624,8 @@ class SupportConversationsServletTest {
       previousSleeper = SupportEscalationJob.sleeper;
       previousJobClock = SupportEscalationJob.clock;
       SupportEscalationJob.sleeper = ms -> { };
+      previousWait = SupportEscalationJob.TURN_WAIT_MS;
+      SupportEscalationJob.TURN_WAIT_MS = 0; // the tests that wait for the turn set it
       SupportJiraEscalation.sleeper = ms -> { };
       // Mockito's static mocks are thread-local: the job runs on the test's thread, inside Run.post, once the reply is out.
       SupportEscalationJob.dispatcher = new SupportEscalationJob.Dispatcher() {
@@ -2642,6 +2648,7 @@ class SupportConversationsServletTest {
       SupportEscalationJob.dispatcher = previousDispatcher;
       SupportEscalationJob.sleeper = previousSleeper;
       SupportEscalationJob.clock = previousJobClock;
+      SupportEscalationJob.TURN_WAIT_MS = previousWait;
       SupportEscalationJob.reset();
     }
 
@@ -2683,13 +2690,14 @@ class SupportConversationsServletTest {
       verify(run.message).setSender("system");
       verify(run.message).setConversation(run.created);
       // The new case is saved BEFORE the message that refers to it (real run: transient-instance error otherwise).
-      org.mockito.InOrder order = org.mockito.Mockito.inOrder(run.dal);
-      order.verify(run.dal).save(run.created);
-      order.verify(run.dal).save(run.message);
-      verify(run.created).setHumanTakeover(false);
+      List<Object> saved = new java.util.ArrayList<>();
+      org.mockito.Mockito.mockingDetails(run.dal).getInvocations().stream()
+          .filter(i -> i.getMethod().getName().equals("save")).forEach(i -> saved.add(i.getArguments()[0]));
+      assertTrue(saved.indexOf(run.created) >= 0 && saved.indexOf(run.created) < saved.indexOf(run.message));
+      verify(run.created, org.mockito.Mockito.atLeastOnce()).setHumanTakeover(false);
       verify(run.created, never()).setHumanTakeover(true);
       verify(run.created, never()).setJiraTicketKey(anyString());
-      verify(run.created).setUnread(true);
+      verify(run.created, org.mockito.Mockito.atLeastOnce()).setUnread(true);
       assertTrue(jira.to("/transitions").isEmpty() && jira.to("/assignee").isEmpty());
     }
 
@@ -2763,6 +2771,64 @@ class SupportConversationsServletTest {
       runLateRetry();
       verify(run.message, org.mockito.Mockito.times(1)).setText(SupportEscalationJob.MSG_FAILED);
       assertEquals(null, SupportEscalationJob.rememberedRequest(CHAT_ID, "suggestion", "Que el agente pueda consultar el roadmap"));
+    }
+
+    @Test
+    @DisplayName("Flag on: the notice waits until the turn that asked for the escalation has saved its reply, then is stamped AFTER it "
+        + "(never above the agent's answer); if the reply was saved later than the ticket, the stamp is reply + 1 ms")
+    void noticeSortsAfterTheReplyOfItsTurn() throws Exception {
+      SupportEscalationJob.TURN_WAIT_MS = 60_000L;
+      Run run = verified(); // no reply saved yet
+      postAndRunJobs(run, IDEA, false);
+      verify(run.response).setStatus(202);
+      verify(run.message, never()).setText(anyString());
+      assertEquals(List.of(SupportEscalationJob.TURN_POLL_MS), laterDelays, "waits and polls again");
+      assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "the ticket itself is not delayed");
+
+      // The turn ends: its reply is saved a little after the ticket was made (and after "now": a skewed or slow clock).
+      java.util.Date reply = new java.util.Date(System.currentTimeMillis() + 10 * 60_000L);
+      Run later = new Run();
+      later.flagOn = false;
+      later.replyTime = reply;
+      later.drain = () -> {
+        while (!queuedLater.isEmpty()) {
+          queuedLater.remove(0).run();
+        }
+      };
+      later.post(IDEA);
+      verify(later.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+      org.mockito.ArgumentCaptor<java.util.Date> stamp = org.mockito.ArgumentCaptor.forClass(java.util.Date.class);
+      verify(later.message).setMessageDate(stamp.capture());
+      assertEquals(reply.getTime() + 1, stamp.getValue().getTime(), "one millisecond after the reply");
+    }
+
+    @Test
+    @DisplayName("Flag on: when the reply is already saved the notice is posted at once, stamped now (not before the reply); "
+        + "a chat that never saves a reply gets its notice after the wait, not never")
+    void noticeWhenTheReplyIsSavedOrNeverComes() throws Exception {
+      SupportEscalationJob.TURN_WAIT_MS = 60_000L;
+      Run saved = verified();
+      saved.replyTime = new java.util.Date(System.currentTimeMillis() + 1_000L); // saved right after the request
+      postAndRunJobs(saved, IDEA, false);
+      verify(saved.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+      assertTrue(laterDelays.isEmpty());
+
+      // Never saved: after TURN_WAIT_MS of polls the notice goes out anyway.
+      queued.clear();
+      Run never = verified();
+      postAndRunJobs(never, "{\"reason\":\"otra idea distinta\",\"kind\":\"suggestion\"}", false);
+      verify(never.message, never()).setText(anyString());
+      SupportEscalationJob.TURN_WAIT_MS = SupportEscalationJob.TURN_POLL_MS * 2;
+      Run carrier = new Run();
+      carrier.flagOn = false;
+      carrier.drain = () -> {
+        int guard = 0;
+        while (!queuedLater.isEmpty() && guard++ < 50) {
+          queuedLater.remove(0).run();
+        }
+      };
+      carrier.post(IDEA);
+      verify(carrier.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
     }
 
     /** Runs the scheduled late retry inside the static mocks (a harmless refused request carries it). */

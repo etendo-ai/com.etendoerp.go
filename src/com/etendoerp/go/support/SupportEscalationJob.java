@@ -72,6 +72,13 @@ final class SupportEscalationJob {
 
   /** Wait before each attempt (the first one is immediate). */
   static long[] ATTEMPT_BACKOFF_MS = { 0, 5_000, 20_000 };
+  /**
+   * The notice is posted once the turn that asked for the escalation has saved its assistant reply, so it sorts after
+   * it (a turn's messages are saved when the turn ends, usually after a quick ticket is made). Polled this often, for
+   * at most this long; a chat that saves nothing (no Copilot chat) gets its notice after the wait.
+   */
+  static long TURN_WAIT_MS = 60_000L;
+  static long TURN_POLL_MS = 2_000L;
   /** One more attempt this long after the last one failed. */
   static long LATE_RETRY_MS = 5 * 60_000L;
   /** How long a request is remembered, to answer a repeat with the same request id. */
@@ -126,6 +133,8 @@ final class SupportEscalationJob {
   private final List<SupportJiraAttachments.FileToUpload> files;
   final String requestId;
   private boolean failureReported;
+  /** When the escalation was accepted: a reply saved from then on belongs to the turn that asked for it. */
+  private final long requestedAt = clock.getAsLong();
   private boolean linkedEarly;
   /** The case as the early link left it (used only when it cannot be read again). */
   private SupportConversation linkedCase;
@@ -270,12 +279,14 @@ final class SupportEscalationJob {
     if (conv == null) {
       conv = endpoint.newReportConversation(chatId, reason, now);
     }
-    appendSystemMessage(conv, noticeFor(result.ticketKey), now);
     if (SupportEscalationEndpoint.storeFilesInEtendo(conv, ctx, files) > 0) {
       log.info("Support escalation {}: {} file(s) kept in Etendo", requestId, files.size());
     }
+    store.saveConversation(conv);
     store.commitAndClose();
     log.info("Support case {} escalated ({}): ticket {} (request {})", chatId, kind, result.ticketKey, requestId);
+    // After the commit: the notice has its own, later, unit of work.
+    postNotice(noticeFor(result.ticketKey), 0);
   }
 
   private String noticeFor(String ticketKey) {
@@ -300,13 +311,51 @@ final class SupportEscalationJob {
       if (conv == null) {
         conv = new SupportEscalationEndpoint(store, null, null, ctx).newReportConversation(chatId, reason, now);
       }
-      appendSystemMessage(conv, MSG_FAILED, now);
+      store.saveConversation(conv);
       store.commitAndClose();
     } catch (RuntimeException e) {
       log.warn("Support escalation {}: the failure message could not be stored: {}", requestId, e.toString());
       safeRollback();
+      return;
     } finally {
       store.restoreTenantContext(previous);
+    }
+    postNotice(MSG_FAILED, 0);
+  }
+
+  /**
+   * Posts a notice to the chat once the turn that asked for the escalation has saved its reply (polling, bounded by
+   * {@link #TURN_WAIT_MS}), stamped after that reply, so in every view that orders by time (the chat after a reload,
+   * the case, the backoffice panel) it reads after the agent's answer. Best effort: a failure is logged.
+   */
+  private void postNotice(String text, long waitedMs) {
+    OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
+    boolean waiting = false;
+    try {
+      Date reply = store.lastCopilotReplyTime(chatId);
+      boolean saved = reply != null && reply.getTime() >= requestedAt;
+      if (!saved && waitedMs < TURN_WAIT_MS) {
+        waiting = true;
+        store.rollbackAndClose();
+      } else {
+        Date now = new Date();
+        Date stamp = saved && reply.getTime() >= now.getTime() ? new Date(reply.getTime() + 1) : now;
+        SupportConversation conv = store.findConversation(chatId);
+        if (conv == null) {
+          // Not expected (the case was committed before): keep the notice anyway, on a case that holds only it.
+          conv = new SupportEscalationEndpoint(store, null, null, ctx).newReportConversation(chatId, reason, now);
+        }
+        appendSystemMessage(conv, text, stamp);
+        store.commitAndClose();
+      }
+    } catch (RuntimeException e) {
+      log.warn("Support escalation {}: the notice could not be stored: {}", requestId, e.toString());
+      safeRollback();
+    } finally {
+      store.restoreTenantContext(previous);
+    }
+    if (waiting) {
+      dispatcher.later("support-escalation-notice", TURN_POLL_MS, () -> postNotice(text, waitedMs + TURN_POLL_MS));
     }
   }
 

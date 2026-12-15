@@ -192,6 +192,11 @@ class DalSupportConversationStore implements SupportConversationStore {
   }
 
   @Override
+  public java.util.Date lastCopilotReplyTime(String chatId) {
+    return SupportCopilotTranscript.lastAssistantTime(chatId);
+  }
+
+  @Override
   public void commitAndClose() {
     OBDal.getInstance().commitAndClose();
   }

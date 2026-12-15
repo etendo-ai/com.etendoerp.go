@@ -199,6 +199,14 @@ interface SupportConversationStore {
     commitAndStart();
   }
 
+  /**
+   * When the Copilot chat with this id last saved an assistant reply, or null when unknown. A turn's messages are
+   * saved when the turn ends, so this tells whether the turn that asked for an escalation is already stored.
+   */
+  default java.util.Date lastCopilotReplyTime(String chatId) {
+    return null;
+  }
+
   /** Discards the pending changes and releases the session (background jobs); no-op by default. */
   default void rollbackAndClose() {
     // nothing to discard
