@@ -359,30 +359,30 @@ class SupportRegexRewritesTest {
     for (String text : textCorpus()) {
       String old = OLD_SLASH_TOKEN.matcher(text).replaceAll(
           m -> PATH_HINT.matcher(m.group()).find() ? " " : Matcher.quoteReplacement(m.group()));
-      assertEquals(old, SupportRoadmap.dropPaths(text), text);
+      assertEquals(old, SupportTechnicalTokens.dropPaths(text), text);
     }
-    assertEquals("see   now", SupportRoadmap.dropPaths("see /usr/lib/x now"));
-    assertEquals("an org/repo? no", SupportRoadmap.dropPaths("an org/repo? no"));
+    assertEquals("see   now", SupportTechnicalTokens.dropPaths("see /usr/lib/x now"));
+    assertEquals("an org/repo? no", SupportTechnicalTokens.dropPaths("an org/repo? no"));
   }
 
   @Test
   @DisplayName("roadmap descriptions: file names are dropped as the regex did, on random text")
   void dropFileNamesMatchesTheOldRegex() {
     for (String text : textCorpus()) {
-      assertEquals(OLD_FILE_NAME.matcher(text).replaceAll(" "), SupportRoadmap.dropFileNames(text), text);
+      assertEquals(OLD_FILE_NAME.matcher(text).replaceAll(" "), SupportTechnicalTokens.dropFileNames(text), text);
     }
-    assertEquals("open   now", SupportRoadmap.dropFileNames("open Foo.java now"));
-    assertEquals("a. ", SupportRoadmap.dropFileNames("a.xyz.json"));
+    assertEquals("open   now", SupportTechnicalTokens.dropFileNames("open Foo.java now"));
+    assertEquals("a. ", SupportTechnicalTokens.dropFileNames("a.xyz.json"));
   }
 
   @Test
   @DisplayName("roadmap descriptions: java package and class names are dropped as the regex did, on random text")
   void dropPackageNamesMatchesTheOldRegex() {
     for (String text : textCorpus()) {
-      assertEquals(OLD_PACKAGE_NAME.matcher(text).replaceAll(" "), SupportRoadmap.dropPackageNames(text), text);
+      assertEquals(OLD_PACKAGE_NAME.matcher(text).replaceAll(" "), SupportTechnicalTokens.dropPackageNames(text), text);
     }
-    assertEquals("uses   here", SupportRoadmap.dropPackageNames("uses com.etendoerp.go.Foo here"));
-    assertEquals("a.b is kept", SupportRoadmap.dropPackageNames("a.b is kept"));
+    assertEquals("uses   here", SupportTechnicalTokens.dropPackageNames("uses com.etendoerp.go.Foo here"));
+    assertEquals("a.b is kept", SupportTechnicalTokens.dropPackageNames("a.b is kept"));
   }
 
   @Test
@@ -413,9 +413,9 @@ class SupportRegexRewritesTest {
         "/".repeat(100_000), ".".repeat(100_000), "a/.".repeat(40_000)
     };
     for (String body : bodies) {
-      assertTimeoutPreemptively(FAST, () -> SupportRoadmap.dropPaths(body));
-      assertTimeoutPreemptively(FAST, () -> SupportRoadmap.dropFileNames(body));
-      assertTimeoutPreemptively(FAST, () -> SupportRoadmap.dropPackageNames(body));
+      assertTimeoutPreemptively(FAST, () -> SupportTechnicalTokens.dropPaths(body));
+      assertTimeoutPreemptively(FAST, () -> SupportTechnicalTokens.dropFileNames(body));
+      assertTimeoutPreemptively(FAST, () -> SupportTechnicalTokens.dropPackageNames(body));
     }
   }
 

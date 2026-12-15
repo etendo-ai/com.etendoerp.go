@@ -191,15 +191,7 @@ final class SupportCodeSearch {
     int copied = 0;
     int from = 0;
     while (true) {
-      int best = -1;
-      for (int i = 0; i < matchers.length; i++) {
-        if (nextStart[i] < from) {
-          nextStart[i] = matchers[i].find(from) ? matchers[i].start() : Integer.MAX_VALUE;
-        }
-        if (nextStart[i] != Integer.MAX_VALUE && (best < 0 || nextStart[i] < nextStart[best])) {
-          best = i;
-        }
-      }
+      int best = leftmost(matchers, nextStart, from);
       if (best < 0) {
         return out.append(text, copied, text.length()).toString();
       }
@@ -208,6 +200,23 @@ final class SupportCodeSearch {
       copied = m.end();
       from = m.end();
     }
+  }
+
+  /**
+   * The index of the matcher whose next match (from {@code from} on) starts first, or -1 when none has one. The start
+   * of each matcher's current match is kept in {@code nextStart} and looked for again only once it is behind {@code from}.
+   */
+  private static int leftmost(Matcher[] matchers, int[] nextStart, int from) {
+    int best = -1;
+    for (int i = 0; i < matchers.length; i++) {
+      if (nextStart[i] < from) {
+        nextStart[i] = matchers[i].find(from) ? matchers[i].start() : Integer.MAX_VALUE;
+      }
+      if (nextStart[i] != Integer.MAX_VALUE && (best < 0 || nextStart[i] < nextStart[best])) {
+        best = i;
+      }
+    }
+    return best;
   }
 
   /** The plain words of the query, at most {@link #MAX_WORDS}, without duplicates. */
