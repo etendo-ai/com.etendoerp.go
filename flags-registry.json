@@ -1393,9 +1393,10 @@
         {
           "id": "server-export-attr-filters-unverified",
           "kind": "precondition",
-          "note": "ETP-6591: the CSV export goes through the list GET, so it carries the attribute filter and sort; the attribute page returns as many rows as the export asks (importConfig.limit.maxRows, default 5000) up to a ceiling of 10000 (the SPA's MAX_REPORT_ROWS), so a legitimate export is never truncated. The server-side XLSX export (NeoXlsxExportWriter) and the report drawer were not checked. Therefore an export from a list filtered by a custom field may contain rows the user filtered out, with nothing in the file saying so. Verify (and fix if needed) before custom fields are opened to external users (ETP-6592).",
+          "note": "ETP-6591: the file export of the list (export=csv|xlsx, the list toolbar's Export) streams the list GET response (NeoCsvExportService#tryExport, NeoXlsxExportWriter), so it carries the attribute filter and sort; the attribute page returns as many rows as the export asks (importConfig.limit.maxRows, default 5000) up to a ceiling of 10000 (the SPA's MAX_REPORT_ROWS). Sentinel verified live on 2026-12-14 that both formats honour attrFilters and attrSortDef. What remains is the SPA list print (ReportDrawer, PDF/Excel/CSV through jsreport): by its code, fetchAllRecords requests /<entity>?_sortBy=... with no criteria and no attribute parameter, ListView hands it no custom-field column and falls back to the window's default sort when the list is sorted by a custom field. Therefore a print from a list filtered by a custom field contains the rows the user filtered out, with nothing on the page saying so (the print ignores every list filter the same way, which predates custom fields). Not verified live. Decide and fix before custom fields are opened to external users (ETP-6592): make the print send the list query (buildListQuery), or record the unfiltered print as accepted.",
           "refs": [
-            "NeoXlsxExportWriter",
+            "ReportDrawer#fetchAllRecords (schema_forge, tools/app-shell)",
+            "ListView — ReportDrawer props",
             "NeoCsvExportService#tryExport",
             "ETP-6591"
           ]
