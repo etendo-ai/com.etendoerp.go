@@ -23,8 +23,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
@@ -46,8 +48,11 @@ import com.etendoerp.go.common.BoundedJsonParser;
  *
  * <p>It is its own client, not the copilot module's, for one reason: that one waits without a
  * timeout, and an MCP call that waits forever on a paid external model holds a server thread. Here the
- * whole exchange has one time budget ({@value #BUDGET_SECONDS} seconds by default); running past it is
- * {@link OcrUnavailableException}, the same as the service being down.</p>
+ * whole exchange has one time budget ({@value #BUDGET_SECONDS} seconds by default; the invoice inbox
+ * worker configures it, {@code etendo.go.invoiceinbox.ocr.budgetSeconds}); running past it is
+ * {@link OcrTimeoutException} (an {@link OcrUnavailableException}, as the service being down is).
+ * Java stops waiting at the budget, but the service on the other side may keep working on the call and
+ * paying the model for it: that cost is not controlled from here.</p>
  */
 public final class CopilotOcrServiceClient implements OcrServiceClient {
 
@@ -72,8 +77,17 @@ public final class CopilotOcrServiceClient implements OcrServiceClient {
 
   /** The service named by the instance's {@code copilot.host} / {@code copilot.port}. */
   public CopilotOcrServiceClient() {
-    this(baseUrlOf(OBPropertiesProvider.getInstance().getOpenbravoProperties()),
-        Duration.ofSeconds(BUDGET_SECONDS));
+    this(Duration.ofSeconds(BUDGET_SECONDS));
+  }
+
+  /**
+   * The service named by the instance's {@code copilot.host} / {@code copilot.port}, with an explicit
+   * time budget for the whole exchange.
+   *
+   * @param budget the time the whole exchange may take
+   */
+  public CopilotOcrServiceClient(Duration budget) {
+    this(baseUrlOf(OBPropertiesProvider.getInstance().getOpenbravoProperties()), budget);
   }
 
   /**
@@ -111,6 +125,9 @@ public final class CopilotOcrServiceClient implements OcrServiceClient {
       throw new OcrUnavailableException("The extraction service did not answer.", e,
           e.isServerSide());
     } catch (IOException | JSONException | RuntimeException e) {
+      if (isTimeout(e)) {
+        throw new OcrTimeoutException("The extraction service did not answer.", e);
+      }
       throw new OcrUnavailableException("The extraction service did not answer.", e);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -118,10 +135,18 @@ public final class CopilotOcrServiceClient implements OcrServiceClient {
     }
   }
 
+  /**
+   * Whether the call ran out of time (a request or the whole budget): the service accepted the
+   * connection and never answered. A connect timeout is not one: the service is not there.
+   */
+  private static boolean isTimeout(Exception e) {
+    return e instanceof HttpTimeoutException && !(e instanceof HttpConnectTimeoutException);
+  }
+
   private static Duration remaining(long deadline) throws IOException {
     long nanos = deadline - System.nanoTime();
     if (nanos <= 0) {
-      throw new IOException("The extraction time budget is spent.");
+      throw new HttpTimeoutException("The extraction time budget is spent.");
     }
     return Duration.ofNanos(nanos);
   }
