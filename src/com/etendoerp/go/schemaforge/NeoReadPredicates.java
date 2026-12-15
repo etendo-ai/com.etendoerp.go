@@ -23,7 +23,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import javax.servlet.http.HttpServletResponse;
+
 import org.apache.commons.lang3.StringUtils;
+import org.openbravo.service.json.DefaultJsonDataService;
 
 /**
  * Resolves the {@link NeoHandler#readPredicates} an entity's customization declares, as one HQL
@@ -115,6 +118,31 @@ public final class NeoReadPredicates {
     NeoListPage customized = customization == null ? null : customization.listPage(context);
     return customized != null ? customized : NeoListContributors.listPage(context,
         resolve(context, NeoExtensionChannel.REST_SINGLE));
+  }
+
+  /**
+   * The body of a REST {@code GET}: core's fetch, or the page a list customization took over
+   * ({@link #resolveListPage}).
+   *
+   * @param context     the REST read context
+   * @param jsonService core's data service
+   * @param params      the DAL params of the read
+   * @return core's response JSON, as a string
+   * @throws NeoRefusalException when the list page refuses its parameters: the keyed, translated refusal it threw
+   *     (ETP-6591), or a plain 400 with the message of an {@link IllegalArgumentException}
+   * @throws Exception when core's fetch fails
+   */
+  static String fetchRead(NeoContext context, DefaultJsonDataService jsonService, Map<String, String> params)
+      throws Exception {
+    NeoListPage customPage;
+    try {
+      customPage = resolveListPage(context);
+    } catch (IllegalArgumentException e) {
+      // a plain IAE has no catalog key: getMessageKey() is null here
+      throw new NeoRefusalException(NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage()), null);
+    }
+    return customPage == null ? jsonService.fetch(params)
+        : NeoCustomListPage.fetch(jsonService, params, customPage);
   }
 
   /**
