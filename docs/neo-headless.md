@@ -8156,6 +8156,12 @@ this fix.
 > hides the value itself. Stripping it from REST would make posted documents editable in the UI.
 > Posting and un-posting are refused on both channels alike (§ access control, 4b).
 
+> **A refused list parameter: same rule, two envelopes (ETP-6712).** REST refuses a `criteria`,
+> `_sortBy`, `_orderBy` or `_summary` that core would read as query text with HTTP `400`
+> `query_parameter_refused` (§7, *List parameters core reads as query text*). MCP `etendo_list`
+> applies the same sort rule to `orderBy` and answers its `422 validation_error` on `orderBy`, as
+> every MCP argument refusal does. MCP has no `criteria` or `_summary` argument; batch reads nothing.
+
 > **Product Movements sorted by the visible Type label is REST only (ETP-5908).** The REST list
 > of `product/transactions` honours `typeLabelOrder` (§5.3.4.a) when `_sortBy` starts with
 > `etgoDocKind`; MCP `etendo_list` never goes through `handleDefault`, ignores the parameter, and
@@ -12644,6 +12650,35 @@ every action of every entity, before the customization and before the AD button:
 - **REST changes, by accepted exception:** only an action on another tenant's (or an unreadable
   organization's) record, or one whose ownership lookup fails, now answers 404 instead of running. Every action on the caller's own
   records is unchanged, and the SPA only ever sends ids it read through NEO.
+
+### List parameters core reads as query text (ETP-6712)
+
+Core's `AdvancedQueryBuilder` reads four list parameters partly as HQL text, not as data. NEO
+refuses those forms before any route runs, on every REST request (`NeoServlet#dispatch`, every value
+of a repeated parameter), and again on the map `NeoCrudHandler#buildDalParams` hands to core, for
+callers that reach it without an HTTP request. The rules are about the parameter's shape only;
+they name no spec, entity or field. `NeoQueryParamGuard` holds them:
+
+| Parameter | Accepted | Refused |
+|---|---|---|
+| `criteria` | the grid clauses: a leaf names its `fieldName`; `and` / `or` / `not` composites (with or without `_constructor`) nest further clauses, at any depth | a clause with `operator: "exists"` (any case) or an `existsQuery` key, at any depth; a leaf with no `fieldName`; the text `__;__` anywhere (core splits on it without regard to quoting); text that does not parse |
+| `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` or followed by one space and `asc`/`desc` | anything else: brackets, functions, operators, extra words |
+| `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` | any other function, a key that is not a property path, a value that is not a string |
+
+**The answer** is `400` with `error.code: "query_parameter_refused"` and
+`error.messageKeys: ["ETGO_QueryParamRefused"]` (catalog key in `neo_hints_{en,es}.properties`, no
+`AD_MESSAGE` row); the message names the parameter and never echoes its value. The parameters the
+server builds itself (the default sort of `NeoTabDefaultSort`, the tab where clause, the read
+predicates) are added after the check and are not subject to it. The ETP-5568 silent strip of
+`whereAndFilterClause`, `_where` and `_neoWhere` is unchanged.
+
+**MCP.** `etendo_list` sends no `criteria` or `_summary`, but its `orderBy` becomes `_sortBy`:
+`McpToolRouter#handleList` applies the same sort rule (`NeoQueryParamGuard#isPlainSortExpression`)
+before the read provider and the query, answering the MCP `422 validation_error` on `orderBy`
+(§4.12.9). The public API gateway already allow-lists its own parameters and is unaffected.
+
+The root fix in core (an allow-list in `AdvancedQueryBuilder`) is ETP-6748; this gate stays as
+defence in depth.
 
 ### Client-supplied JSON (ETP-5475)
 

@@ -133,6 +133,19 @@ final class McpRequestRefusals {
   }
 
   /**
+   * An {@code orderBy} that is not a list of plain field names (ETP-6712): brackets, functions or
+   * extra words. Core would put part of it in the query text as is. The value is not echoed.
+   *
+   * @return the exception to throw
+   */
+  static McpRoutingException sortExpressionNotPlain() {
+    return McpRoutingException.unprocessable(
+        "orderBy accepts only field names, comma-separated, each optionally prefixed with '-' or "
+            + "followed by ' asc' / ' desc'. Nothing was read.",
+        "orderBy", List.of(), "Sort by plain field names, or drop orderBy.");
+  }
+
+  /**
    * {@code allParents:true} sent together with {@code parentId} (ETP-5852).
    *
    * @return the exception to throw
