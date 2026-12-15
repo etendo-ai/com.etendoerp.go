@@ -318,16 +318,20 @@ class NeoCrudHandler {
 
   private NeoResponse dispatchCrudRequestInternal(SFEntity entity, NeoContext neoContext,
       HttpServletRequest request, HttpServletResponse response) {
-    // ETP-5785: before ANY customization — its handle() may persist on its own — and once per
-    // write. handleDefault does not repeat it. See NeoWritePreflight.
-    NeoResponse refusal = NeoWritePreflight.refusalFor(neoContext);
-    if (refusal != null) {
-      return refusal;
-    }
-    // ETP-5693: always through the hook pipeline, so an @NeoExtension on an entity without a
-    // Java_Qualifier runs on REST too (ETP-5415 removed this early return from batch/MCP only).
-    // handleWithDefaultStep falls back to handleDefault when nothing resolves.
-    return servlet.handleWithHooks(entity.getJavaQualifier(), neoContext, request, response);
+    // ETP-6584: the generic write contributors (custom field values) wrap the whole write, so
+    // their rows and the record commit or roll back together; a GET passes straight through.
+    return NeoWriteContributors.run(neoContext, () -> {
+      // ETP-5785: before ANY customization — its handle() may persist on its own — and once per
+      // write. handleDefault does not repeat it. See NeoWritePreflight.
+      NeoResponse refusal = NeoWritePreflight.refusalFor(neoContext);
+      if (refusal != null) {
+        return refusal;
+      }
+      // ETP-5693: always through the hook pipeline, so an @NeoExtension on an entity without a
+      // Java_Qualifier runs on REST too (ETP-5415 removed this early return from batch/MCP only).
+      // handleWithDefaultStep falls back to handleDefault when nothing resolves.
+      return servlet.handleWithHooks(entity.getJavaQualifier(), neoContext, request, response);
+    });
   }
 
   /**

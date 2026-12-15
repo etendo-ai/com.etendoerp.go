@@ -472,6 +472,16 @@ public final class NeoErrorResponses {
    * @param translated core's already-translated conflict message, kept as {@code message} so a
    *                   human reading the response still gets Etendo's own wording
    */
+  /**
+   * ETP-6584: the same 409 {@code stale_record}, for a write that a contributor ({@link NeoWriteContributor}) found
+   * stale on its own version of the record (custom field values), with the record write's own message.
+   *
+   * @return the 409 response
+   */
+  public static NeoResponse staleRecordConflict() {
+    return staleRecord(NeoCrudHandler.STALE_RECORD_MESSAGE);
+  }
+
   static NeoResponse staleRecord(String translated) {
     try {
       JSONObject errorObj = new JSONObject();
