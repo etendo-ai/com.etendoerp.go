@@ -569,6 +569,7 @@ public class PurchaseInvoiceMatchingIntegrationTest extends WeldBaseTest {
     assertEquals(60, first.getInt("invoicedQty"));
     assertEquals(0, first.getInt("unlinkedQty"));
     assertEquals("receipt", first.getJSONArray("links").getJSONObject(0).getString("kind"));
+    assertFalse(first.getJSONArray("links").getJSONObject(0).optString("documentId").isEmpty());
     assertEquals(11, report.getJSONObject(1).getInt("lineNo"));
     assertEquals(40, report.getJSONObject(1).getInt("invoicedQty"));
 

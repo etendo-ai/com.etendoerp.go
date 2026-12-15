@@ -3180,8 +3180,8 @@ failure never touches its neighbours. Hidden from MCP like the other actions of 
   invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent). `matching` (ETP-6520) is
   ALWAYS present on a success, also on `alreadyConfirmed` and on the degraded shape below: one entry per
   matchable invoice line, ordered by line number,
-  `{lineNo, product:{id,name}, invoicedQty, links:[{kind:"receipt"|"order", documentNo, lineNo, qty}], unlinkedQty}`
-  (JSON numbers; a line with no links has `links: []` and `unlinkedQty = invoicedQty`; a line linked to a receipt AND
+  `{lineNo, product:{id,name}, invoicedQty, links:[{kind:"receipt"|"order", documentId, documentNo, lineNo, qty}], unlinkedQty}`
+  (`documentId` is the header id: `M_InOut` for `receipt`, `C_Order` for `order`, so the SPA can open `/goods-receipt/<id>` and `/purchase-order/<id>`; JSON numbers; a line with no links has `links: []` and `unlinkedQty = invoicedQty`; a line linked to a receipt AND
   to its order line has one entry of each kind; an empty invoice answers `[]`; only lines the engine can match are
   listed: stocked items (`ProductType = I`), not charges, not the total-discount line, whoever linked them). It is read from the PERSISTED rows (`C_InvoiceLine`, `M_MatchInv`, `M_MatchPO`,
   `PurchaseInvoiceMatchingReport`), never from the engine's plan, so a replay answers the same; if the read itself
