@@ -628,7 +628,10 @@ class Fiscal303BoxesHandler extends AbstractFiscalHandler {
         rateToBoxes, InvoiceType.ALL);
   }
 
-  // resultado_final — standard company (100 % Estado, no pending credits, no complementary)
+  // resultado_final — standard company (100 % Estado, no pending credits, no complementary).
+  // Every box summed here is already rounded to cents by addToBox, so 27/45 are sums of rounded
+  // casillas and 46 = 27 - 45, exactly as the classic file computes them
+  // (AEAT303Report2014#getLineByPercentage / #generatePurchaseLines); round() only fixes the scale.
   private void computeSummaryBoxes(Map<Integer, BigDecimal> b) {
     // ETP-5393 Bug F — box 26 (cuota, Modificaciones bases y cuotas del recargo de equivalencia)
     // added: box 15 (mod. régimen general) and 24 (RE 5.20%) were already summed into box 27
@@ -696,9 +699,20 @@ class Fiscal303BoxesHandler extends AbstractFiscalHandler {
 
   // ── Utility ──────────────────────────────────────────────────────
 
+  /**
+   * Adds one casilla amount (one {@code calculateAmountsMap} result) to {@code box}, rounded to
+   * cents (HALF_UP) first. This mirrors the classic file: every amount line is written through
+   * {@code NumericAmount303} ({@code AEAT303_Utility.splitAmount}, scale 2 HALF_UP) and the totals
+   * 27/45 add {@code NumericAmount303.getAmount()} — the ROUNDED line — so {@link
+   * #computeSummaryBoxes} must sum rounded casillas to match the file. Rounding matters for
+   * foreign-currency invoices, whose converted amounts ({@code AcctServer.applyRate}) carry many
+   * decimals. A contribution that rounds to zero leaves the box untouched, like an exact zero.
+   */
   private void addToBox(Map<Integer, BigDecimal> b, int box, BigDecimal val) {
-    if (val == null || val.compareTo(BigDecimal.ZERO) == 0) return;
-    b.merge(box, val, BigDecimal::add);
+    if (val == null) return;
+    BigDecimal rounded = round(val);
+    if (rounded.signum() == 0) return;
+    b.merge(box, rounded, BigDecimal::add);
   }
 
   private BigDecimal sumBoxes(Map<Integer, BigDecimal> b, int[] boxes) {

@@ -1565,6 +1565,77 @@ public class Fiscal303BoxesHandlerTest {
     assertBd("202.00", result.boxes.get(27));
   }
 
+  /**
+   * Amounts converted from a foreign currency arrive from {@code calculateAmountsMap} with many
+   * decimals. Every casilla must come out rounded to cents (scale 2, HALF_UP), as the classic
+   * engine writes it into the AEAT file ({@code NumericAmount303}), and so must the totals.
+   */
+  @Test
+  public void testComputeBoxes_longDecimalConvertedAmount_boxesRoundedToCents() {
+    Organization org = mock(Organization.class);
+    TaxReport taxReport = mock(TaxReport.class);
+    when(taxReport.getId()).thenReturn("test-report-id");
+    List<Period> periods = Collections.emptyList();
+    AEAT303CalculationsHelper helper = mock(AEAT303CalculationsHelper.class);
+    AEAT303Report2014Dao dao303 = mock(AEAT303Report2014Dao.class);
+    when(dao303.getTaxReportParameter(any(TaxReport.class), anyString(), anyString()))
+        .thenReturn(null);
+
+    TaxReportParameter param = mock(TaxReportParameter.class);
+    TaxRate rate = mock(TaxRate.class);
+    when(rate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_SALES"), eq("VAT_SALES_GENERAL")))
+        .thenReturn(param);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(), eq(param)))
+        .thenReturn(Collections.singletonList(rate));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_NORMAL)))
+        .thenReturn(amounts("166.45884717271880", "34.96074266921970"));
+
+    ComputeResult result = handler.computeBoxes(org, taxReport, periods, helper, dao303);
+
+    assertEquals(new BigDecimal("166.46"), result.boxes.get(7));
+    assertEquals(new BigDecimal("34.96"), result.boxes.get(9));
+    assertEquals(new BigDecimal("34.96"), result.boxes.get(27));
+    assertEquals(new BigDecimal("34.96"), result.boxes.get(46));
+  }
+
+  /**
+   * Box 27 is the sum of the ROUNDED cuota casillas, exactly as the classic file computes it
+   * ({@code AEAT303Report2014#getLineByPercentage} adds {@code NumericAmount303.getAmount()} of
+   * each line to the total) — not the rounding of the unrounded sum. With box 9 = 10.005 and
+   * box 15 = 10.005, each casilla is 10.01 and box 27 must be 20.02, not round(20.010) = 20.01.
+   */
+  @Test
+  public void testComputeBoxes_totalIsSumOfRoundedCasillas_matchesClassicFile() {
+    Organization org = mock(Organization.class);
+    TaxReport taxReport = mock(TaxReport.class);
+    when(taxReport.getId()).thenReturn("test-report-id");
+    List<Period> periods = Collections.emptyList();
+    AEAT303CalculationsHelper helper = mock(AEAT303CalculationsHelper.class);
+    AEAT303Report2014Dao dao303 = mock(AEAT303Report2014Dao.class);
+    when(dao303.getTaxReportParameter(any(TaxReport.class), anyString(), anyString()))
+        .thenReturn(null);
+
+    TaxReportParameter param = mock(TaxReportParameter.class);
+    TaxRate rate = mock(TaxRate.class);
+    when(rate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_SALES"), eq("VAT_SALES_GENERAL")))
+        .thenReturn(param);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(), eq(param)))
+        .thenReturn(Collections.singletonList(rate));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_NORMAL)))
+        .thenReturn(amounts("47.645", "10.005"));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_MEMO_AND_CORRECTIVE)))
+        .thenReturn(amounts("47.645", "10.005"));
+
+    ComputeResult result = handler.computeBoxes(org, taxReport, periods, helper, dao303);
+
+    assertEquals(new BigDecimal("10.01"), result.boxes.get(9));
+    assertEquals(new BigDecimal("10.01"), result.boxes.get(15));
+    assertEquals(new BigDecimal("20.02"), result.boxes.get(27));
+    assertEquals(new BigDecimal("20.02"), result.boxes.get(46));
+  }
+
   // ── computePreOct2024EcDominantRate — regression: dominant-rate selection must also use
   // ONLY_NORMAL, matching classic AEAT303Report2023#manage005062Percent (total0/05/062Percent-
   // TaxBaseAmount there are themselves computed from calculateAmountsMap(..., ONLY_NORMAL) in
