@@ -39,9 +39,12 @@ com.etendoerp.go.schemaforge.InvoiceInboxLinePricingTest
 com.etendoerp.go.schemaforge.InvoiceInboxLiveChecksTest
 com.etendoerp.go.schemaforge.InvoiceInboxMarkReviewedTest
 com.etendoerp.go.schemaforge.InvoiceInboxMessagesTest
+com.etendoerp.go.schemaforge.InvoiceInboxPassTimingTest
 com.etendoerp.go.schemaforge.InvoiceInboxProcessorTest
 com.etendoerp.go.schemaforge.InvoiceInboxReviewTest
 com.etendoerp.go.schemaforge.InvoiceInboxReviewTimeTest
+com.etendoerp.go.schemaforge.InvoiceInboxSettingsTest
+com.etendoerp.go.schemaforge.InvoiceInboxStageTest
 com.etendoerp.go.schemaforge.InvoiceInboxStatusPolicyTest
 com.etendoerp.go.schemaforge.InvoiceInboxSummaryTest
 com.etendoerp.go.schemaforge.InvoiceInboxTelemetryTest

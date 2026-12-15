@@ -495,13 +495,15 @@ Optional query params (all but `export` are optional):
 |-------|---------|
 | `export=csv` \| `export=xlsx` | Opt into file streaming, and pick the format. Case-insensitive. |
 | `ids=a,b,c` | Keep only rows whose `id` is in the set. The client sends the already-filtered ids so a server-side export honors the on-screen (client-side) filters without re-implementing them. |
-| `columns=key:Label:type\|key2:Label2` | Ordered column spec. `key` may be a dotted path into nested values (e.g. `txns.0.documentNo`). `type=date` reformats an ISO date to `dd-MM-yyyy`. Omitted → every key of the first row is used. |
+| `columns=key:Label:type\|key2:Label2` | Ordered column spec. `key` may be a dotted path into nested values (e.g. `txns.0.documentNo`). `type=date` reformats an ISO date to `dd-MM-yyyy`; `type=amount\|decimal\|price\|quantity` makes a plain number a number cell (ETP-6719, see below). Omitted → every key of the first row is used. |
 | `filename=Name` | Download filename. The extension always follows the **format**, not the request: `filename=contacts-export.csv` with `export=xlsx` streams `contacts-export.xlsx`. The client deliberately sends one name for both formats, since the format is chosen at click time. |
 | `valueMaps={"col":{"raw":"Label"}}` | Per-column value translation, applied after the value is read and formatted. Lets a caller export an AD-coded column as the word a human reads — and re-types on an import round trip — instead of its stored code (`etgoIsperson` `false` → `Empresa`, `oBTIKTaxIDKey` `6` → `Otro documento probatorio`). A value with no entry is written unchanged; a **blank cell is never translated** (empty means "this row says nothing about the field", which is how the import reads it back); malformed JSON degrades to raw codes rather than failing the export. |
 
+**Locale and number cells (ETP-6719).** The CSV follows the request's raw `Accept-Language` (the UI locale the frontend sends on every call): Spanish (`es_*`) writes `;` between columns and `,` as the decimal, anything else `,` and `.`; the file starts with the UTF-8 BOM. A cell in an `amount`/`decimal`/`price`/`quantity` column whose value is a plain number (`-?\d+(\.\d+)?`, after `BigDecimal.toPlainString`) is written unquoted and **not** formula-neutralized, so `-57,27` stays a number; the type alone never skips the neutralization (`NeoExportTable.isNumberCell`), since it comes from the query string.
+
 **xlsx specifics (ETP-4997).** `export=xlsx` is served by `NeoXlsxExportWriter` (`SXSSFWorkbook`, sliding row window, so a 5000-row export never materializes in the JVM). Three properties a caller can rely on, and a maintainer must not break:
 
-- **Every cell is a string cell.** Measured against the reader the import uses: a text cell round-trips byte-exactly (`08018` keeps its leading zero, `1.234,56` its separators, a date the exact `dd-MM-yyyy` the CSV writes), while a typed cell does not — written as a number, `08018` comes back as `8018`, unrecoverably. The export exists to feed a re-import, so typed cells would trade that guarantee for nicer sorting in Excel.
+- **Every cell is a string cell, except a plain number in a numeric column** (ETP-6719: a number cell with the locale-agnostic format `#,##0.00##`, one shared style; the import reads it back as its digits). Measured against the reader the import uses: a text cell round-trips byte-exactly (`08018` keeps its leading zero, `1.234,56` its separators, a date the exact `dd-MM-yyyy` the CSV writes), while a typed cell does not — written as a number, `08018` comes back as `8018`, unrecoverably. The export exists to feed a re-import, so typed cells would trade that guarantee for nicer sorting in Excel.
 - **The CSV formula-injection apostrophe is NOT applied.** A workbook string cell is inert — a formula is a different cell type — so `=SUM(A1)` stored as a string is just text, and the prefix would be a literal character in the user's spreadsheet. Escaping is per-format and stays with each writer.
 - **Both formats share one cell projection** (`NeoExportTable`: column spec, dotted paths, `type=date` reformatting, `valueMaps`, the `ids` filter). Two writers resolving cells independently would be two chances to disagree, and a disagreement surfaces as a re-import that maps a column differently depending on which format the user picked.
 
@@ -2534,7 +2536,8 @@ with an `ERROR_CODE`. It never writes `ADJUSTED`, never creates a `C_Invoice` an
 the feature flag (the upload that created the row already passed it).
 
 **The `PROCESSING` row is the queue.** The upload hands the accepted ids to an in-memory executor
-(2 daemon threads per node, queue of 200; a full queue is only logged). `InvoiceInboxSweeperStartup`
+(2 daemon threads per node by default, configurable, see **Worker settings** below; queue of 200; a full
+queue is only logged). `InvoiceInboxSweeperStartup`
 is the safety net: at startup and every 2 minutes it re-submits the rows older than a minute with
 no live lease and passes left, and ends as `ERROR/SERVICE_FAILURE` those that used 3 passes.
 Multi-node safe: the claim is
@@ -2542,17 +2545,22 @@ Multi-node safe: the claim is
 WHERE status = 'PROCESSING' AND (processing_lease IS NULL OR processing_lease < now())
 AND processing_attempts < 3` (database clock; 1 row updated = this node owns the pass).
 
-**The extraction clock (ETP-6615).** The row measures how long it was in `PROCESSING`, with the
-database clock (wall time: it includes queue time and worker or OCR outages, and a row whose values
-exceed 0-86400 s keeps them but its confirmed event is sent without the three properties, see
-`docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current pass, `NULL` outside `PROCESSING`) and
-`EXTRACTION_SECONDS` (sum of all passes, reprocesses included). `InvoiceInboxIntake.ingest` starts it
-(`extraction_started = now()` just before the commit; the new row also gets `extraction_seconds = 0`,
-`review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it, keeping the sum. It stops, in the
-very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at every exit of
-`PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease` (the release branch is NOT an
-exit: the row stays `PROCESSING`), `failExhausted`, and the final writes `persist` /
-`persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the commit). A
+**The extraction clock (ETP-6615).** The ticket's definition: extraction time is measured from the moment the
+PDF is uploaded until the document leaves `PROCESSING` (to pending review or to error). The row measures it with the
+database clock (wall time: it INCLUDES the wait in the queue behind other documents and the waits between
+passes, and a row whose values exceed 0-86400 s keeps them but its confirmed event is sent without the three
+properties, see `docs/backend-observability.md`), in `EXTRACTION_STARTED` (start of the current run, `NULL`
+outside `PROCESSING`) and `EXTRACTION_SECONDS` (sum of all runs, reprocesses included).
+`InvoiceInboxIntake.ingest` starts it (`extraction_started = now()` just before the commit; the new row also gets
+`extraction_seconds = 0`, `review_seconds = 0`) and `InvoiceInboxReprocess.claim` restarts it at the reprocess
+request, keeping the sum (a reprocess adds its run to the total). The worker's claim (`WorkStore.claim`) does NOT
+touch it. It stops, in the very statement or transaction of the exit (`InvoiceInboxTiming.STOP_EXTRACTION`), at
+every exit of `PROCESSING`: `WorkStore.fail`, the final-ERROR branch of `failOrRelease`, `failExhausted`, and the
+final writes `persist` / `persistReprocessed` through `WorkStore.closeExtraction` (after the DAL flush, before the
+commit). A release for a later pass (`WorkStore.releaseForRetry`, and the release branch of `failOrRelease`) is NOT
+an exit: the row stays `PROCESSING`, the clock keeps running and the wait for the retry or for the sweeper counts.
+The queue wait is not exposed separately in the KPI; it is visible only in the `inbox-timing` log (`queue_ms`, see
+**Timing log**). A
 row created before the columns keeps `NULL` for ever ("not measured", see Confirm). All four columns
 are written with native SQL that never sets `UPDATED`, so none of it can make the open panel's token
 stale; consequently **any DAL writer of an inbox row must take `FOR UPDATE` BEFORE loading it**
@@ -2587,10 +2595,59 @@ compared against `EXTRACTED_TAXID`) when it is not, which is the common case of 
 not exist yet. No usable tax id (under 5 characters) or no document number: no check. Best-effort:
 two documents processed at the same time can miss each other.
 
-**Retries.** `OcrUnavailableException.isRetryable()`: 5xx, 408, 429, timeout and connection failure
-are retryable, any other 4xx is not. Up to 3 OCR attempts per pass (waits 0, 15, 45 s); then
-`ERROR/SERVICE_FAILURE`. An answer with no data is `ERROR/UNREADABLE` (not retried). The MCP tool
-does not retry and ignores that flag.
+**Retries (ETP-6615: one OCR call per pass, no thread ever sleeps).** `OcrUnavailableException.isRetryable()`:
+5xx, 408, 429, timeout and connection failure are retryable, any other 4xx is not. A pass makes at most ONE
+OCR call (none when the extraction is already stored). When it fails in a retryable way and the row has passes
+left (`processing_attempts < 3`), the pass ends by `WorkStore.releaseForRetry` (lease cleared, row still
+`PROCESSING`, stored extraction, attempts and reprocess marker untouched, extraction clock left running) and the
+next pass is made runnable again:
+
+- a HANG (`OcrTimeoutException`: the request or the whole budget timed out; a connect timeout is not one) is
+  retried IMMEDIATELY on the same thread (`runOne` claims again, so the attempt counter and lease rules apply):
+  a hung call tells nothing about the next one and already cost a whole budget;
+- a 429, 5xx, 408 or I/O failure is retried after 15 s (after the 1st pass) or 45 s (after the 2nd), through a
+  daemon scheduler that only hands the id back to the pool: no pool thread waits. The delay is in memory
+  (`retryPending`; this node's sweep skips those ids); if the node dies, the sweeper makes the row runnable
+  again, possibly sooner than the backoff. The retried id goes to the back of the pool queue.
+
+Bound: at most `MAX_ATTEMPTS` (3) OCR calls per document and per reprocess (the pass counter is reset by a
+reprocess), whatever mix of failures. A failure on the 3rd pass, or a non-retryable one, ends the row as
+`ERROR/SERVICE_FAILURE` at once. Before this change a pass made up to 3 calls (sleeping 0, 15, 45 s on the
+pool thread) and 3 passes were allowed: the worst case was 9 calls; a document whose OCR kept failing made 3 and
+ended `SERVICE_FAILURE`, which is unchanged. An answer with no data is `ERROR/UNREADABLE` (not retried). The
+MCP tool does not retry and ignores that flag. When Java gives up on a hung call the copilot service may keep
+working on it (and paying the model): that cost is not controlled from here.
+
+**Worker settings (ETP-6615).** Read once, when the worker is created (first upload or sweep after the JVM
+starts): a Tomcat restart applies a change. Resolved as a JVM system property, else `Openbravo.properties`,
+else the environment variable; a value that is not a whole number in range is ignored with a WARN and the
+default applies.
+
+| Property (`Openbravo.properties`) | Env var | Default | Range |
+|---|---|---|---|
+| `etendo.go.invoiceinbox.workers` | `ETGO_INVOICEINBOX_WORKERS` | 4 | 1-16 |
+| `etendo.go.invoiceinbox.ocr.budgetSeconds` | `ETGO_INVOICEINBOX_OCR_BUDGET_SECONDS` | 90 | 20-300 |
+
+The budget is the time ONE OCR call (the `attachFile` upload plus the tool run) may take; the MCP OCR tool
+keeps its own 90 s. More workers raise provider rate-limit pressure, DB connections and memory (a file, up to
+10 MB, is held per worker).
+
+**Timing log (ETP-6615).** Each pass that claimed a row ends with ONE INFO line, no names or amounts:
+`inbox-timing doc=<id> pass=<n> queue_ms=<m> ocr_ms=<m> attempts=<k> match_ms=<m> persist_ms=<m>
+result=<PENDING_REVIEW|ERROR|released|skipped>`. `queue_ms` is the wait for this pass (first pass: since the
+row's `created`, or since the reprocess request; later passes: since this node made the row runnable, `-1`
+when unknown); `ocr_ms` the time in the OCR call; `attempts` the OCR calls of the pass (0 or 1); `match_ms` the
+matcher (a reprocess builds it twice: both); `persist_ms` the final write; `released` = the row was released for a
+retry or for the sweeper, `skipped` = the row was no longer `PROCESSING`. Pure observability.
+
+**Processing stage in the list (ETP-6615).** Every record of the list (`GET /sws/neo/invoice-inbox/header`, REST
+and MCP) whose `status` is `PROCESSING` carries `processingStage`: `reading` when a worker holds the row (its
+lease has not expired on the database clock) or `queued` when nobody does (not claimed yet, released for a
+retry, or its worker died and the lease ran out). Other rows have no key. Added by
+`InvoiceInboxHeaderHandler.afterHandle` (`InvoiceInboxStage`, one native read for the page's `PROCESSING` rows,
+none when it has none; declared in `responseEnrichedFields`). It is a per-request display hint, not a column:
+it depends on `now()`, so it is neither stored, filterable nor sortable. No schema or AD change; `UPDATED` (the
+edit gate's token) is untouched.
 
 | Situation | `STATUS` | `ERROR_CODE` |
 |---|---|---|
@@ -11803,6 +11860,7 @@ A list response carries one page, so a total drawn next to it covers the loaded 
   - `_startRow/_endRow`: page window, capped at 200 values per page; one extra row is read to compute `hasMore`.
   - `criteria`: same format as the list; passes through `isCriteriaWithinLimits`. An old client that sends none gets the unfiltered values as before.
   - `_distinct`, `_distinctSearch`, `_sortBy`, `_orderBy` and `id` are stripped before core builds the query (`_distinct` would flip core into FK sub-entity mode, sort adds joins, `id` makes core read one record). Because `id` turns the request into a read by id for `NeoReadPredicates.forRestListGet`, `buildDistinctFilterParams` resolves the `REST_SINGLE` read predicate explicitly in that case: sending `&id=` never widens the values offered. Results are ordered ascending and exclude null values.
+- **A page in the list's own order, narrowed further (ETP-6591).** `remember` keeps the list's `_sortBy` apart (in its own context attribute), so the aggregate's set never carries it; `NeoListAggregateQuery.sortedOf(context)` returns the query over the same params plus that `_sortBy`. Its `idsPage(extraJoin, extraPredicate, extraParams, leadingOrder, first, max)` reads one page of ids as `core's joins + extraJoin + core's where AND (extraPredicate) order by leadingOrder, <core's _sortBy order, which always ends in the id>`, and `count(extraPredicate, extraParams)` the total over the same where without the extra join (the caller guarantees the join never multiplies rows). Both run with `FlushMode.MANUAL`. The fragments are server-side constants on `e`; request values go in `extraParams`, whose names must not start with core's `alias_` nor be OBQuery's `_dal_*` names (either would overwrite a core value). Implementer: the custom-field list filter/sort (`AttributeListQuery`, see `product-attributes.md`), which adds attribute `exists` clauses and a left join on the sorted value row.
 - **Channels.** REST single and REST batch only. MCP lists never go through `handleDefault`, so `of(context)` is `null` there and their responses do not grow.
 - **Constants only.** `select` and `groupBy` are concatenated into the HQL: pass server-side constants, never request-derived text. Query timeout uses the `grid` profile.
 - The helper names no entity; each customization owns its own select (payments: `PaymentListSummary`).
@@ -15800,6 +15858,19 @@ followed) — and never a `taxableAmount` the caller sent. A patch that changes 
 net and is left alone. The impact was low:
 `C_INVOICELINE_TRG2` passes `TaxBaseAmt` to `C_INVOICELINETAX_INSERT` only as the alternate tax
 base, and the invoice's taxes and totals come from `LineNetAmt`.
+
+##### A child create without `parentId` (ETP-6704)
+
+Child-tab defaults that read the header (`@DateOrdered@`, `@C_BPartner_ID@`,
+`@C_BPartner_Location_ID@`, the next line number...) come from `NeoParentValuesLoader`, which needs
+the parent record id. A create that named its parent only through the link-to-parent property (an
+order line with `salesOrder` and no `parentId`) used to load no header at all, so every
+header-inherited column reached the INSERT empty and `C_OrderLine.DateOrdered` failed on its NOT NULL
+constraint. `NeoMandatoryDefaultsService.injectMandatoryDefaults` now derives the parent id itself
+when the caller sends none: on a child tab (tab level > 0) it reads the body's value for the column
+flagged as link to parent (a plain id or a `{"id": ...}` reference). The rule is structural, so it
+covers every child entity and every channel that injects defaults (REST single, `/batch` and the MCP
+create). An explicit `parentId` still wins over the body's link, and a header tab is never touched.
 
 ##### Where a caller's value is replaced
 

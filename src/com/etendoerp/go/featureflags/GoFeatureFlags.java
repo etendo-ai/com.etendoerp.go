@@ -149,16 +149,6 @@ public final class GoFeatureFlags {
   public static final String FLAG_BP_PORTAL_LINK = "bp-portal-link";
 
   /**
-   * ETP-5389 — pre-provisioned tenant pool for onboarding. On, {@code POST /sws/go/onboarding}
-   * claims a READY tenant from {@code ETGO_TENANT_POOL} (when the request is the supported
-   * EUR/ES/es_ES combination) and the pool filler process keeps the pool topped up; off, both the
-   * claim and the filler are inert and onboarding is the classic from-scratch path. Environment
-   * level and backend-only: the browser never reads it. Its only caller is
-   * {@code TenantPoolConfig}.
-   */
-  public static final String FLAG_ONBOARDING_TENANT_POOL = "onboarding-tenant-pool";
-
-  /**
    * ETP-5047 — the kill switch of commercial environment-access enforcement: the HTTP 402 that
    * NEO (every scheme), the {@code NEO_DATA} surfaces (favorites, fiscal test mode, report
    * selectors, OAuth2 API keys), MCP, the {@code /sws/go} tenant-session endpoints and the legacy
