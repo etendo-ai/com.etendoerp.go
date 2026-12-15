@@ -16,7 +16,6 @@
  */
 package com.etendoerp.go.schemaforge;
 
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
@@ -28,9 +27,6 @@ import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.sql.Connection;
-import java.time.LocalDate;
-import java.time.ZoneId;
-import java.util.Date;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -40,8 +36,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -53,12 +47,8 @@ import org.openbravo.model.common.order.OrderLine;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.model.pricing.pricelist.PriceList;
 
-import com.etendoerp.go.schemaforge.util.NeoDateFormat;
-
 /**
  * Unit tests for {@link OrderLineHandler}.
- *
- * @covers com.etendoerp.go.schemaforge.OrderLineHandler
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -294,116 +284,6 @@ class OrderLineHandlerTest {
 
       handler.afterCallout(ctx);
       taxRateHelperMock.verify(() -> LineCalloutTaxRateHelper.augmentTaxRate(ctx));
-    }
-  }
-
-  @Nested
-  @DisplayName("completeFilteredWrite")
-  class CompleteFilteredWrite {
-    private static final String ORDER_ID = "ORDER1";
-    private final Date headerDate = Date.from(
-        LocalDate.of(2026, 8, 3).atStartOfDay(ZoneId.systemDefault()).toInstant());
-    private final String expectedDate = NeoDateFormat.toWireDate(headerDate);
-
-    private NeoContext ctx(String method) {
-      return NeoContext.builder().specName("sales-order").entityName("lines")
-          .httpMethod(method).endpointType(NeoEndpointType.CRUD).build();
-    }
-
-    private void headerWith(Date date) {
-      Order order = mock(Order.class);
-      when(order.getOrderDate()).thenReturn(date);
-      when(obDal.get(Order.class, ORDER_ID)).thenReturn(order);
-    }
-
-    @Test
-    void postWithSalesOrderAndNoOrderDateInheritsHeaderDate() throws Exception {
-      headerWith(headerDate);
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID);
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals("2026-08-03", body.getString("orderDate"));
-      assertEquals(expectedDate, body.getString("orderDate"));
-    }
-
-    @Test
-    void postWithOnlyParentIdInheritsHeaderDate() throws Exception {
-      headerWith(headerDate);
-      JSONObject body = new JSONObject().put("parentId", ORDER_ID);
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals(expectedDate, body.getString("orderDate"));
-    }
-
-    @Test
-    void postWithEmptyOrderDateInheritsHeaderDate() throws Exception {
-      headerWith(headerDate);
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID).put("orderDate", "");
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals(expectedDate, body.getString("orderDate"));
-    }
-
-    @Test
-    void postWithJsonNullOrderDateInheritsHeaderDate() throws Exception {
-      headerWith(headerDate);
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID)
-          .put("orderDate", JSONObject.NULL);
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals(expectedDate, body.getString("orderDate"));
-    }
-
-    @Test
-    void postWithExplicitOrderDateKeepsIt() throws Exception {
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID).put("orderDate", "2026-01-15");
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals("2026-01-15", body.getString("orderDate"));
-      verify(obDal, never()).get(any(Class.class), any(String.class));
-    }
-
-    @Test
-    void postWithoutOrderReferenceLeavesBodyUntouched() throws Exception {
-      JSONObject body = new JSONObject().put("orderedQuantity", 1);
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals("{\"orderedQuantity\":1}", body.toString());
-    }
-
-    @Test
-    void postWithUnknownOrderLeavesBodyUntouched() throws Exception {
-      when(obDal.get(Order.class, ORDER_ID)).thenReturn(null);
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID);
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals(false, body.has("orderDate"));
-    }
-
-    @Test
-    void postWithHeaderWithoutDateLeavesBodyUntouched() throws Exception {
-      headerWith(null);
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID);
-      handler.completeFilteredWrite(ctx("POST"), body);
-      assertEquals(false, body.has("orderDate"));
-    }
-
-    @Test
-    void lookupFailureIsSwallowed() throws Exception {
-      when(obDal.get(Order.class, ORDER_ID)).thenThrow(new RuntimeException("boom"));
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID);
-      assertDoesNotThrow(() -> handler.completeFilteredWrite(ctx("POST"), body));
-      assertEquals(false, body.has("orderDate"));
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"PATCH", "PUT"})
-    void updateDoesNotTouchOrderDate(String method) throws Exception {
-      headerWith(headerDate);
-      NeoContext update = NeoContext.builder().specName("sales-order").entityName("lines")
-          .httpMethod(method).recordId("LINE1").endpointType(NeoEndpointType.CRUD).build();
-      JSONObject body = new JSONObject().put("salesOrder", ORDER_ID).put("orderedQuantity", 2);
-      handler.completeFilteredWrite(update, body);
-      assertEquals(false, body.has("orderDate"));
-      verify(obDal, never()).get(any(Class.class), any(String.class));
-    }
-
-    @Test
-    void nullBodyIsIgnored() {
-      assertDoesNotThrow(() -> handler.completeFilteredWrite(ctx("POST"), null));
     }
   }
 }

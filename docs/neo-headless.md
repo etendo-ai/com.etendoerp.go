@@ -15590,22 +15590,18 @@ net and is left alone. The impact was low:
 `C_INVOICELINE_TRG2` passes `TaxBaseAmt` to `C_INVOICELINETAX_INSERT` only as the alternate tax
 base, and the invoice's taxes and totals come from `LineNetAmt`.
 
-##### The order date of a new line (ETP-6704)
+##### A child create without `parentId` (ETP-6704)
 
-`C_OrderLine.DateOrdered` is NOT NULL and its only default is `@DateOrdered@`, a header value that
-`NeoMandatoryDefaultsService` resolves only when the body carries a `parentId`. A create that names
-its order through `salesOrder` alone, or that sends `orderDate` empty or `null`, therefore reached
-the INSERT with a null date and failed on the NOT NULL constraint. `OrderLineHandler`
-(sales-order, purchase-order and sales-quotation lines, through `OrderLineCustomization`) now
-overrides `completeFilteredWrite`: on a `POST` (REST single and `/batch`, whose creates always carry
-`POST`) whose body has no usable `orderDate` (absent, `null`, blank or `"null"`), it loads the order
-named by `salesOrder` (or `parentId`) and writes the header's date, formatted with
-`NeoDateFormat.toWireDate`. A date the caller sent is kept as sent, a `PUT`/`PATCH` is never touched
-(the method that selects `executeUpdate`), and a lookup failure is logged and leaves the body as it
-was, so the existing error path answers.
-
-The MCP write verbs do not call `completeFilteredWrite`, so this does not cover them:
-follow-up: MCP etendo_create of an order line without parentId does not inherit the order date
+Child-tab defaults that read the header (`@DateOrdered@`, `@C_BPartner_ID@`,
+`@C_BPartner_Location_ID@`, the next line number...) come from `NeoParentValuesLoader`, which needs
+the parent record id. A create that named its parent only through the link-to-parent property (an
+order line with `salesOrder` and no `parentId`) used to load no header at all, so every
+header-inherited column reached the INSERT empty and `C_OrderLine.DateOrdered` failed on its NOT NULL
+constraint. `NeoMandatoryDefaultsService.injectMandatoryDefaults` now derives the parent id itself
+when the caller sends none: on a child tab (tab level > 0) it reads the body's value for the column
+flagged as link to parent (a plain id or a `{"id": ...}` reference). The rule is structural, so it
+covers every child entity and every channel that injects defaults (REST single, `/batch` and the MCP
+create). An explicit `parentId` still wins over the body's link, and a header tab is never touched.
 
 ##### Where a caller's value is replaced
 
