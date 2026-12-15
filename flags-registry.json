@@ -1366,6 +1366,46 @@
             "docs/product-attributes.md — 'Data model and limitations'",
             "ProductAttributeValueRulesIntegrationTest#aDirectSqlDeleteDoesNotCascadeThroughPolymorphicRecordId"
           ]
+        },
+        {
+          "id": "attr-filters-not-in-distinct",
+          "kind": "precondition",
+          "note": "ETP-6591 (decision D2, Román 2026-12-14): the attribute list page combines with criteria and _sortBy, but a _distinct value fetch never applies the attribute parameters: on REST, NeoCrudHandler#handleDistinctFetch answers before CustomFieldsFlag#refusalForListParameters, so they are silently ignored, and only other callers get 400 custom_fields_with_list_criteria. The SPA leaves attrFilters out of the column-filter dropdown queries. Therefore, with a custom-field filter active, the options of every other column's dropdown come from the list without that filter: the user can pick a value that yields an empty list. Fix before custom fields are opened to external users (ETP-6592): apply the attribute exists clauses on the _distinct path too, then drop the SPA's stripping.",
+          "refs": [
+            "AttributeListRequest#refusal",
+            "NeoCrudHandler#handleDistinctFetch",
+            "ETP-6591"
+          ]
+        },
+        {
+          "id": "attr-filters-not-in-aggregates",
+          "kind": "precondition",
+          "note": "ETP-6591 (decision D3, Román 2026-12-14): NeoListAggregateQuery rebuilds the filtered set from the remembered DAL params, which carry no attribute filter, and _summary with attribute parameters stays refused. Therefore a statusBar / listKpiCards total or a grid summary shown next to a list filtered by a custom field covers the list WITHOUT that filter, silently, and a _summary request answers 400. Components (one trigger, one decision: aggregates must see the attribute filter): (1) NeoListAggregateQuery#groupBy, (2) the _summary refusal. Promote a component to its own item if it is scheduled alone. Fix before custom fields are opened to external users (ETP-6592); first list which opted-in windows show totals.",
+          "refs": [
+            "NeoListAggregateQuery",
+            "AttributeListRequest#refusal",
+            "ETP-6591"
+          ]
+        },
+        {
+          "id": "server-export-attr-filters-unverified",
+          "kind": "precondition",
+          "note": "ETP-6591: the file export of the list (export=csv|xlsx, the list toolbar's Export) streams the list GET response (NeoCsvExportService#tryExport, NeoXlsxExportWriter), so it carries the attribute filter and sort; the attribute page returns as many rows as the export asks (importConfig.limit.maxRows, default 5000) up to a ceiling of 10000 (the SPA's MAX_REPORT_ROWS). Sentinel verified live on 2026-12-14 that both formats honour attrFilters and attrSortDef. What remains is the SPA list print (ReportDrawer, PDF/Excel/CSV through jsreport): by its code, fetchAllRecords requests /<entity>?_sortBy=... with no criteria and no attribute parameter, ListView hands it no custom-field column and falls back to the window's default sort when the list is sorted by a custom field. Therefore a print from a list filtered by a custom field contains the rows the user filtered out, with nothing on the page saying so (the print ignores every list filter the same way, which predates custom fields). Not verified live. Decide and fix before custom fields are opened to external users (ETP-6592): make the print send the list query (buildListQuery), or record the unfiltered print as accepted.",
+          "refs": [
+            "ReportDrawer#fetchAllRecords (schema_forge, tools/app-shell)",
+            "ListView — ReportDrawer props",
+            "NeoCsvExportService#tryExport",
+            "ETP-6591"
+          ]
+        },
+        {
+          "id": "list-attribute-sorts-by-key",
+          "kind": "precondition",
+          "note": "ETP-6591 (decision S1, Román 2026-12-14): AttributeListHql sorts a list attribute by textValue, which holds the option KEY (option.value), while the grid shows the option LABEL. Therefore, when keys differ from labels, sorting a list custom-field column gives an order that looks random to the user. Fix before custom fields are opened to external users (ETP-6592): sort by the option label (join the enum option row) or by the option's sequence.",
+          "refs": [
+            "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
+            "ETP-6591"
+          ]
         }
       ]
     }
