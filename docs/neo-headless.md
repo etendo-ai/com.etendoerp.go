@@ -8146,12 +8146,15 @@ this fix.
 > cap (16 MB) applies to both endpoints; an oversized MCP body is a JSON-RPC `-32600`.
 > Reference: [`neo-declarative-validation.md`](neo-declarative-validation.md).
 
-> **Custom field values in a record write: REST only (ETP-6584).** A REST `POST` / `PUT` / `PATCH` of the header
-> entity of a window that accepts custom fields, and each create of `POST /sws/neo/batch`, accept the body members
-> `_customFields` and `_customFieldsVersion` (`NeoWriteContributor`, §5.3.9) and write the record and its values in
-> one transaction. MCP `etendo_create` / `etendo_update` write through their own pipeline, which never reaches the
-> contributor: they do not accept those members (the `attribute-definition` spec is hidden from MCP, so custom fields
-> are not offered there at all). The same rules apply on both REST paths because both call
+> **Custom field values in a record write: REST, and MCP only through `etendo_batch` (ETP-6584).** A REST `POST` /
+> `PUT` / `PATCH` of the header entity of a window that accepts custom fields, and each create of
+> `POST /sws/neo/batch`, accept the body members `_customFields` and `_customFieldsVersion` (`NeoWriteContributor`,
+> §5.3.9) and write the record and its values in one transaction. MCP `etendo_batch` (on since ETP-5415) delegates
+> each create to `BatchService.createRecord`, so it runs the contributor too and **accepts** the members on a
+> create. MCP `etendo_create` / `etendo_update` write through their own pipeline, which never reaches the
+> contributor, so they do not. Nothing on MCP offers custom fields (the `attribute-definition` spec is hidden from
+> MCP and no tool describes the members), so only an agent that already knows the definition ids can use the
+> `etendo_batch` path. The same rules apply wherever the members are accepted, because every path calls
 > `AttributeRecordValues.write`.
 
 > **Accounting status: REST returns it, MCP does not (ETP-5684).** For a role without
@@ -12397,8 +12400,8 @@ Shared code reaches the contributors only through the runner `NeoWriteContributo
 **Where it runs.** Around the whole write (preflight and customization pipeline included): in
 `NeoCrudHandler.dispatchCrudRequestInternal` for a single REST `POST` / `PUT` / `PATCH`, and in
 `BatchService.createRecord` for each create of `POST /sws/neo/batch`. A `GET`, a `DELETE` and a write without a body
-pass straight through. MCP `etendo_create` / `etendo_update` write through their own pipeline and do not reach it
-(declared in §4.12.9).
+pass straight through. MCP `etendo_batch` reaches it through `BatchService.createRecord`; MCP `etendo_create` /
+`etendo_update` write through their own pipeline and do not (declared in §4.12.9).
 
 **The contract.**
 
@@ -12414,9 +12417,20 @@ pass straight through. MCP `etendo_create` / `etendo_update` write through their
 the way a batch does (`BatchService.beginCallerOwnedTransaction`): the record write defers its commit to it, and so
 does `NeoQuotaWriteGate`, which sees a caller-owned transaction and neither commits nor rolls back. A failed record
 write, a refusal of `afterWrite` or an exception rolls everything back; otherwise the runner commits once, and a
-failing commit is classified like any write failure (`NeoErrorResponses.fromException`). Inside a batch the runner
+failing commit is classified like any write failure (`NeoErrorResponses.fromException`). While the runner owns the
+transaction, core's classification skips its rollback and translates on the session a DB error aborted, so a
+trigger's AD message would read as the generic fallback: the runner rolls a refusal back first and then translates
+it again (`NeoErrorResponses.retranslateBatchFailure`, as `BatchService` does after its rollback, ETP-5782), so the
+same refusal reads the same with or without custom fields. `NeoBatchScope.runAfterCommit` actions of the write are
+queued (`NeoBatchScope.deferAfterCommit`, which does not make the write a batch: its channel and rules stay those of
+a single write) and run only after the commit; a write that a contribution rolls back runs none of them. Inside a batch the runner
 never ends the transaction: a refusal fails the operation and the batch rolls back the set. A customization that
 commits on its own (an Etendo process) escapes it, exactly as it escapes a batch.
+
+**Discovery.** `NeoContributorDiscovery.instances` is the one CDI lookup of `NeoListContributors` and
+`NeoWriteContributors`: none without a servlet context and without a bean manager set by a Weld test base (a plain
+unit test of a caller), where `WeldUtils.getStaticInstanceBeanManager()` would fail. Production always has a
+servlet context; `WeldBaseTest` suites keep finding the beans.
 
 **Rules for an implementation.** Live in the feature package, be `@Dependent`, implement the interface. Recognize the
 request by **structure** (body members you own, query parameters), never by naming a spec or a table. Refuse a body

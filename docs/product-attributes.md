@@ -356,7 +356,7 @@ organization, active, and inside the window's header-tab where clause. The recor
 Built for the public API (`/api/v1`, its gateway translates definition codes to ids and back), generic for any
 caller of the header entity of an allowed window:
 
-**Read** — `attrValues=true` on a list (also an empty page: `_startRow=0&_endRow=0`), on a read by id
+**Read** — `attrValues=true` on a list (also an empty page: `_startRow=0&_endRow=-1`, which reads no row; `_endRow` is inclusive, so `_endRow=0` reads one), on a read by id
 (`GET /<spec>/<entity>/<id>`), and on a write (the echoed record):
 
 - `response.customFields = { "spec": "<spec>", "definitions": [...] }` with **every** definition of the window the
@@ -395,7 +395,8 @@ may carry next to the record's fields:
   `custom_fields_invalid_request`). The members are never dropped in silence.
 - A `POST` without `_customFields` is not gated by mandatory fields (a record may exist without them, as in the app);
   a `POST` with them runs the mandatory check of the record write.
-- Not on MCP `etendo_create` / `etendo_update` (declared divergence, `neo-headless.md` §4.12.9).
+- Not on MCP `etendo_create` / `etendo_update`; MCP `etendo_batch` creates do accept them, since they run through
+  `BatchService.createRecord` (declared divergence, `neo-headless.md` §4.12.9).
 
 **When a record's custom fields lock** is declared per window, next to the window itself in the allowlist
 (`CustomFieldTargets`, `CustomFieldLock`), not inferred from whatever columns the table has (decision 2026-12-10):
