@@ -19,16 +19,19 @@ package com.etendoerp.go.schemaforge;
 import static com.etendoerp.go.schemaforge.BankConnectionHandlerTestSupport.ACCOUNT_ID;
 import static com.etendoerp.go.schemaforge.BankConnectionHandlerTestSupport.PARAM_ACCOUNT_ID;
 import static com.etendoerp.go.schemaforge.BankConnectionHandlerTestSupport.account;
+import static com.etendoerp.go.schemaforge.BankConnectionHandlerTestSupport.connected;
 import static com.etendoerp.go.schemaforge.BankConnectionHandlerTestSupport.postContext;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -43,13 +46,16 @@ import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.erpCommon.utility.OBMessageUtils;
+import org.openbravo.model.common.geography.Country;
 import org.openbravo.model.financialmgmt.payment.FIN_FinancialAccount;
 
 import com.etendoerp.go.schemaforge.util.NeoLanguage;
+import com.etendoerp.psd2.bank.integration.data.FinaccConnection;
 import com.etendoerp.psd2.bank.integration.utils.AccountTransactionsSync;
 import com.etendoerp.psd2.bank.integration.utils.AccountTransactionsSync.SyncResult;
 import com.etendoerp.psd2.bank.integration.utils.BankIntegrationConstants;
 import com.etendoerp.psd2.bank.integration.utils.ConnectionRefresher.Outcome;
+import com.etendoerp.psd2.bank.integration.utils.SaltEdgeAccountLinkHelper;
 
 /**
  * The {@code sync} action of {@link FinancialAccountBankConnectionHandler} with the
@@ -70,9 +76,13 @@ import com.etendoerp.psd2.bank.integration.utils.ConnectionRefresher.Outcome;
  * the real English catalog ones. The sibling classes of the handler cover the routing and the
  * other actions; this one is split off by behavior (the routing class is at its size limit).
  *
+ * <p>The last section covers the guard of the sync: an account with no live bank connection is
+ * refused before any call to the bank, with the state's code and a message that names it.
+ *
  * @covers com.etendoerp.go.schemaforge.FinancialAccountBankConnectionHandler
  * @covers com.etendoerp.go.schemaforge.BankSyncResultStore
  * @covers com.etendoerp.go.schemaforge.BankSyncAnswerComposer
+ * @covers com.etendoerp.go.schemaforge.BankConnectionState
  */
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class FinancialAccountBankConnectionHandlerSyncRefreshTest {
@@ -132,7 +142,8 @@ public class FinancialAccountBankConnectionHandlerSyncRefreshTest {
         MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
         MockedStatic<Psd2SyncRefreshFlag> gate = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<OBMessageUtils> msgs = mockStatic(OBMessageUtils.class);
-        MockedStatic<AccountTransactionsSync> sync = mockStatic(AccountTransactionsSync.class)) {
+        MockedStatic<AccountTransactionsSync> sync = mockStatic(AccountTransactionsSync.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> link = connected(finAcc)) {
       BankConnectionHandlerTestSupport.stubObContext(obContext);
       lang.when(NeoLanguage::currentCode).thenReturn(LANG);
       gate.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(flag);
@@ -456,5 +467,187 @@ public class FinancialAccountBankConnectionHandlerSyncRefreshTest {
     assertEquals("IN_PROGRESS", run.data.getString(KEY_STATUS));
     assertFalse(run.data.has("refreshOutcome"));
     assertNull(BankSyncResultStore.last(ACCOUNT_ID));
+  }
+
+  // ------------------------------------------------------------------ an account with no live connection
+
+  /** What a sync of an account left: its answer and whether the module was asked to fetch. */
+  private static final class Guarded {
+    private JSONObject data;
+    private boolean fetched;
+  }
+
+  /**
+   * Runs the sync action on {@code finAcc} as it stands (no connection stubbing), counting the
+   * calls to the PSD2 fetch.
+   */
+  private Guarded syncOf(FIN_FinancialAccount finAcc, boolean flag) throws Exception {
+    doReturn(finAcc).when(handler).loadAccount(ACCOUNT_ID);
+    Guarded guarded = new Guarded();
+    try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
+        MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
+        MockedStatic<Psd2SyncRefreshFlag> gate = mockStatic(Psd2SyncRefreshFlag.class);
+        MockedStatic<AccountTransactionsSync> sync = mockStatic(AccountTransactionsSync.class)) {
+      BankConnectionHandlerTestSupport.stubObContext(obContext);
+      lang.when(NeoLanguage::currentCode).thenReturn(LANG);
+      gate.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(flag);
+      sync.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(any(), any(),
+          anyBoolean())).thenAnswer(inv -> {
+            guarded.fetched = true;
+            return new SyncResult(BankIntegrationConstants.SUCCESS, false);
+          });
+      sync.when(() -> AccountTransactionsSync.fetchAccountTransactionsWithResult(any(), any()))
+          .thenAnswer(inv -> {
+            guarded.fetched = true;
+            return new SyncResult(BankIntegrationConstants.SUCCESS, false);
+          });
+
+      NeoResponse response = handler.handle(postContext("sync",
+          new JSONObject().put(PARAM_ACCOUNT_ID, ACCOUNT_ID)));
+
+      assertEquals(200, response.getHttpStatus());
+      guarded.data = response.getBody().getJSONObject("response").getJSONObject("data");
+    }
+    return guarded;
+  }
+
+  /** A named account in Spain (the only country the bank connection is offered in). */
+  private FIN_FinancialAccount namedAccount(String type, String status, String saltEdgeId) {
+    return namedAccountIn(type, status, saltEdgeId, "ES");
+  }
+
+  /** A named account whose country has the given ISO code; {@code null} means no country. */
+  private FIN_FinancialAccount namedAccountIn(String type, String status, String saltEdgeId,
+      String iso) {
+    FIN_FinancialAccount finAcc = account(ACCOUNT_ID);
+    if (iso != null) {
+      Country country = mock(Country.class);
+      when(country.getISOCountryCode()).thenReturn(iso);
+      when(finAcc.getCountry()).thenReturn(country);
+    }
+    when(finAcc.getName()).thenReturn("Main");
+    when(finAcc.getType()).thenReturn(type);
+    when(finAcc.getPSD2ConnectionStatus()).thenReturn(status);
+    when(finAcc.getPSD2SaltEdgeAccountID()).thenReturn(saltEdgeId);
+    return finAcc;
+  }
+
+  private void assertRefused(FIN_FinancialAccount finAcc, String code, String messageKey)
+      throws Exception {
+    for (boolean flag : new boolean[] {true, false}) {
+      BankSyncResultStore.clear();
+
+      Guarded guarded = syncOf(finAcc, flag);
+
+      assertFalse("flag " + flag + ": the bank must not be asked", guarded.fetched);
+      assertEquals(code, "ERROR", guarded.data.getString(KEY_STATUS));
+      assertEquals(code, guarded.data.getString(KEY_CODE));
+      assertEquals(text(messageKey, "Main"), guarded.data.getString(KEY_MESSAGE));
+      assertTrue(guarded.data.getString(KEY_MESSAGE).contains("Main"));
+      assertTrue(guarded.data.has("lastSyncDate"));
+      BankSyncResultStore.Result stored = BankSyncResultStore.last(ACCOUNT_ID);
+      assertEquals("ERROR", stored.getStatus());
+      assertEquals(code, stored.getCode());
+      assertEquals(guarded.data.getString(KEY_MESSAGE), stored.getMessage());
+    }
+  }
+
+  /** A never-connected account is refused with BANK_NOT_CONNECTED and nothing is fetched. */
+  @Test
+  public void aNeverConnectedAccountIsRefusedWithoutFetching() throws Exception {
+    assertRefused(namedAccount("B", null, null), "BANK_NOT_CONNECTED", "psd2BankMsgNotConnected");
+  }
+
+  /** A disconnected account that keeps its Salt Edge id is refused as reconnectable. */
+  @Test
+  public void aDisconnectedAccountIsRefusedAsReconnectableWithoutFetching() throws Exception {
+    assertRefused(namedAccount("B", "DC", "SE-1"), "BANK_DISCONNECTED_RECONNECTABLE",
+        "psd2BankMsgDisconnectedReconnectable");
+  }
+
+  /** A cash account has no bank connection: refused as not applicable, nothing fetched. */
+  @Test
+  public void aCashAccountIsRefusedAsNotApplicableWithoutFetching() throws Exception {
+    assertRefused(namedAccount("C", null, null), "BANK_NOT_APPLICABLE_CASH",
+        "psd2BankMsgNotApplicableCash");
+  }
+
+  /** An account outside Spain, with no bank link, is refused with the country code, no fetch. */
+  @Test
+  public void anAccountOutsideSpainIsRefusedAsNotAvailableForItsCountryWithoutFetching()
+      throws Exception {
+    assertRefused(namedAccountIn("B", null, null, "US"), "BANK_CONNECTION_NOT_AVAILABLE_COUNTRY",
+        "psd2BankMsgNotAvailableCountry");
+  }
+
+  /** An account with no country at all gets the same refusal. */
+  @Test
+  public void anAccountWithoutACountryIsRefusedAsNotAvailableForItsCountry() throws Exception {
+    assertRefused(namedAccountIn("B", null, null, null), "BANK_CONNECTION_NOT_AVAILABLE_COUNTRY",
+        "psd2BankMsgNotAvailableCountry");
+  }
+
+  /** A reconnectable account outside Spain is refused as reconnectable, not for its country. */
+  @Test
+  public void aReconnectableAccountOutsideSpainKeepsTheReconnectableRefusal() throws Exception {
+    assertRefused(namedAccountIn("B", "DC", "SE-1", "US"), "BANK_DISCONNECTED_RECONNECTABLE",
+        "psd2BankMsgDisconnectedReconnectable");
+  }
+
+  /** The refused sync is stored as the account's last result, so syncStatus says the same. */
+  @Test
+  public void aRefusedSyncRecordsTheCodeSoSyncStatusSaysTheSame() throws Exception {
+    syncOf(namedAccount("B", null, null), true);
+
+    JSONObject lastResult = FinancialAccountBankConnectionHandler.lastResultJson(ACCOUNT_ID, null);
+    assertEquals("ERROR", lastResult.getString(KEY_STATUS));
+    assertEquals("BANK_NOT_CONNECTED", lastResult.getString(KEY_CODE));
+  }
+
+  /** A connected account whose connection is stale is not refused: the fetch runs as before. */
+  @Test
+  public void aStaleConnectionIsNotRefusedAndTheFetchRuns() throws Exception {
+    FIN_FinancialAccount finAcc = namedAccount("B", "CO", "SE-1");
+    FinaccConnection connection = mock(FinaccConnection.class);
+    try (MockedStatic<SaltEdgeAccountLinkHelper> link = mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      link.when(() -> SaltEdgeAccountLinkHelper.getActiveConnectionForFinAcc(finAcc))
+          .thenReturn(connection);
+      link.when(() -> SaltEdgeAccountLinkHelper.isConnectionStale(connection)).thenReturn(true);
+
+      Guarded guarded = syncOf(finAcc, true);
+
+      assertTrue(guarded.fetched);
+      assertEquals("OK", guarded.data.getString(KEY_STATUS));
+    }
+  }
+
+  /**
+   * A connected account with no active connection record is UNVERIFIED, which never blocks: the
+   * fetch runs as before.
+   */
+  @Test
+  public void anUnverifiedConnectionIsNotRefusedAndTheFetchRuns() throws Exception {
+    FIN_FinancialAccount finAcc = namedAccount("B", "CO", "SE-1");
+    try (MockedStatic<SaltEdgeAccountLinkHelper> link = mockStatic(SaltEdgeAccountLinkHelper.class)) {
+      link.when(() -> SaltEdgeAccountLinkHelper.getActiveConnectionForFinAcc(finAcc))
+          .thenReturn(null);
+      assertSame(BankConnectionState.UNVERIFIED, BankConnectionState.of(finAcc));
+
+      Guarded guarded = syncOf(finAcc, false);
+
+      assertTrue(guarded.fetched);
+      assertFalse(KEY_CODE + " must not be a guard code: " + guarded.data,
+          "BANK_CONNECTION_UNVERIFIED".equals(guarded.data.optString(KEY_CODE)));
+    }
+  }
+
+  /** A healthy connected account is fetched, flag on or off. */
+  @Test
+  public void aHealthyConnectedAccountIsFetched() throws Exception {
+    FIN_FinancialAccount finAcc = namedAccount("B", "CO", "SE-1");
+    try (MockedStatic<SaltEdgeAccountLinkHelper> link = connected(finAcc)) {
+      assertTrue(syncOf(finAcc, true).fetched);
+      assertTrue(syncOf(finAcc, false).fetched);
+    }
   }
 }

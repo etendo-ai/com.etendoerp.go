@@ -36,6 +36,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.openbravo.base.weld.WeldUtils;
+import org.openbravo.service.json.DefaultJsonDataService;
 
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.util.NeoExtensionIndex;
@@ -537,6 +539,76 @@ class NeoReadPredicatesTest {
       assertNull(NeoReadPredicates.resolveListPage(byId));
 
       contributors.verifyNoInteractions();
+    }
+  }
+
+  // ---- fetchRead ----
+
+  /** Its static initialiser asks Weld for a singleton that only exists in a running Etendo. */
+  private static DefaultJsonDataService jsonService() {
+    try (MockedStatic<WeldUtils> weld = mockStatic(WeldUtils.class)) {
+      return mock(DefaultJsonDataService.class);
+    }
+  }
+
+  private static NeoHandler listPageThrowing(RuntimeException failure) {
+    NeoHandler customization = mock(NeoHandler.class);
+    when(customization.listPage(any())).thenThrow(failure);
+    return customization;
+  }
+
+  @Test
+  @DisplayName("fetchRead — A keyed refusal of the list page passes through unchanged")
+  void fetchReadRefusalPassesThroughUnchanged() {
+    NeoRefusalException refusal = new NeoRefusalException(
+        NeoResponse.error(422, "bad page"), "ETGO_BadPage");
+    NeoContext context = context(QUALIFIER);
+    NeoHandler throwing = listPageThrowing(refusal);
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(throwing);
+
+      NeoRefusalException thrown = assertThrows(NeoRefusalException.class,
+          () -> NeoReadPredicates.fetchRead(context, jsonService(), Map.of()));
+
+      assertSame(refusal, thrown);
+      assertEquals(422, thrown.getResponse().getHttpStatus());
+      assertEquals("ETGO_BadPage", thrown.getMessageKey());
+    }
+  }
+
+  @Test
+  @DisplayName("fetchRead — A plain IllegalArgumentException becomes an unkeyed 400 refusal")
+  void fetchReadIllegalArgumentBecomesUnkeyed400() throws Exception {
+    NeoContext context = context(QUALIFIER);
+    NeoHandler throwing = listPageThrowing(new IllegalArgumentException("bad filter"));
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(throwing);
+
+      NeoRefusalException thrown = assertThrows(NeoRefusalException.class,
+          () -> NeoReadPredicates.fetchRead(context, jsonService(), Map.of()));
+
+      assertEquals(400, thrown.getResponse().getHttpStatus());
+      assertNull(thrown.getMessageKey());
+      assertEquals("bad filter",
+          thrown.getResponse().getBody().getJSONObject("error").getString("message"));
+    }
+  }
+
+  @Test
+  @DisplayName("fetchRead — With no custom page core's fetch result is returned as is")
+  void fetchReadWithoutCustomPageReturnsCoreFetch() throws Exception {
+    NeoHandler customization = mock(NeoHandler.class);
+    when(customization.listPage(any())).thenReturn(null);
+    DefaultJsonDataService jsonService = jsonService();
+    Map<String, String> params = Map.of("_startRow", "0");
+    when(jsonService.fetch(params)).thenReturn("{\"response\":{}}");
+    NeoContext context = context(QUALIFIER);
+    try (MockedStatic<NeoExtensionDispatcher> dispatcher = mockStatic(NeoExtensionDispatcher.class);
+        MockedStatic<NeoListContributors> contributors = mockStatic(NeoListContributors.class)) {
+      dispatcher.when(() -> NeoExtensionDispatcher.resolveOnly(any())).thenReturn(customization);
+      contributors.when(() -> NeoListContributors.listPage(any(), any())).thenReturn(null);
+
+      assertEquals("{\"response\":{}}", NeoReadPredicates.fetchRead(context, jsonService, params));
     }
   }
 }

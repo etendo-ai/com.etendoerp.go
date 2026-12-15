@@ -21,9 +21,10 @@ import java.util.Map;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * Restricts every {@code Currency} TableDir selector (e.g. the financial account creation form's
- * currency picker) to the currencies the simplified UI supports: Euro, US Dollar and Pound
- * Sterling.
+ * Restricts every {@code Currency} TableDir selector that has no picker of its own to the
+ * currencies the simplified UI supports: Euro, US Dollar and Pound Sterling. The document headers
+ * (ETP-6365) and the financial account (ETP-6665) serve their own currency selector and are not
+ * limited by it.
  *
  * <p>{@code C_Currency_ID} columns are plain TableDir references with no OBUISEL selector and no
  * reference search key, so neither the dictionary {@code HQLWhereClause} hook nor

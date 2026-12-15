@@ -609,17 +609,13 @@ class NeoCrudHandler {
       DefaultJsonDataService jsonService, Map<String, String> params) throws Exception {
     String result;
     switch (context.getHttpMethod()) {
-      case "GET": {
-        NeoListPage customPage;
+      case "GET":
         try {
-          customPage = NeoReadPredicates.resolveListPage(context);
-        } catch (IllegalArgumentException e) {
-          return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+          result = NeoReadPredicates.fetchRead(context, jsonService, params);
+        } catch (NeoRefusalException e) {
+          return e.getResponse();
         }
-        result = customPage == null ? jsonService.fetch(params)
-            : NeoCustomListPage.fetch(jsonService, params, customPage);
         break;
-      }
       case "POST": {
         NeoResponse earlyError = validatePostRequest(context);
         if (earlyError != null) {

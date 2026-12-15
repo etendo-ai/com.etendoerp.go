@@ -53,6 +53,14 @@ final class BankSyncAnswerComposer {
   static final String CODE_REFRESH_COOLDOWN = "BANK_REFRESH_COOLDOWN";
   static final String CODE_RECONNECT_REQUIRED = "BANK_RECONNECT_REQUIRED";
   static final String CODE_REFRESH_FAILED = "BANK_REFRESH_FAILED";
+  /** The account is a cash account: it has no bank connection to sync. */
+  static final String CODE_NOT_APPLICABLE_CASH = "BANK_NOT_APPLICABLE_CASH";
+  /** The account was never connected to a bank. */
+  static final String CODE_NOT_CONNECTED = "BANK_NOT_CONNECTED";
+  /** The account was never connected and its country is not one the bank service is contracted for. */
+  static final String CODE_CONNECTION_NOT_AVAILABLE_COUNTRY = "BANK_CONNECTION_NOT_AVAILABLE_COUNTRY";
+  /** The account was connected and then disconnected, but its bank link survives: it can be reconnected. */
+  static final String CODE_DISCONNECTED_RECONNECTABLE = "BANK_DISCONNECTED_RECONNECTABLE";
 
   private BankSyncAnswerComposer() {
   }
@@ -121,6 +129,24 @@ final class BankSyncAnswerComposer {
     } else {
       putAnswer(data, FinancialAccountBankConnectionHandler.wireSyncStatus(status), null, messages.toString().trim());
     }
+  }
+
+  /**
+   * The answer of a sync that was refused because the account has no live bank connection to sync
+   * (never connected, disconnected but reconnectable, or a cash account): {@code status ERROR},
+   * the state's stable {@code code} and a translated message that names the account and the menu
+   * option that fixes it. The message is written for a person (the SPA shows it as it is).
+   *
+   * @param data     the answer being built
+   * @param state    the account's state, one that {@link BankConnectionState#blocksSync()}
+   * @param finAcc   the account
+   * @param language the request language
+   * @throws JSONException when the answer cannot be built
+   */
+  static void composeNotConnected(JSONObject data, BankConnectionState state,
+      FIN_FinancialAccount finAcc, String language) throws JSONException {
+    putAnswer(data, FinancialAccountBankConnectionHandler.SYNC_STATUS_ERROR, state.getCode(),
+        state.message(finAcc.getName(), language));
   }
 
   /**

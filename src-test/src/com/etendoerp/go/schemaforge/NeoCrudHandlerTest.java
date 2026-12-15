@@ -1075,6 +1075,9 @@ class NeoCrudHandlerTest {
         batch.when(BatchService::currentJsonService).thenReturn(json);
         filters.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any())).thenReturn(filter);
         filters.when(() -> NeoFieldFilter.forEntity(any(), anyString())).thenReturn(filter);
+        // The GET fetch goes through NeoReadPredicates.fetchRead (ETP-6591): keep it real so the
+        // static mock of the predicates does not swallow core's fetch.
+        preds.when(() -> NeoReadPredicates.fetchRead(any(), any(), any())).thenCallRealMethod();
 
         handler.handleDefault(buildContext(method, recordId, tab(), null, null, query));
       }
