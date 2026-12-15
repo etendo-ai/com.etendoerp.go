@@ -5954,7 +5954,16 @@ payments by hand through the route BUG-1 corrupted data with (FR-1 of the ETP-55
   (405 `method_not_allowed`) before the handler runs, whatever `MCP_CONFIG` says. A code-level
   exclusion answers the generic "its customization keeps it for people only" before `MCP_CONFIG` is
   consulted, so an action that is also hidden by the row (the PIS actions on the invoice headers)
-  never shows the row's `reason`. They are never
+  never shows the row's `reason`. A handler may refine that text with
+  `NeoHandler#agentExcludedReason(String action)` (default `null`, ETP-6641): when it returns a
+  non-null text for an excluded action, `McpDeclaredActions.refuseUnlessRunnable` uses it as the
+  405 reason instead of the generic sentence, and falls back to the generic one on `null`. It is
+  structural: the shared code knows nothing of any entity, each customization words its own
+  refusal. Both invoice headers use it for `PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS` (the
+  PIS actions), with `PaymentActionHandlerSupport.AGENT_EXCLUDED_REASON`: *"bank transfers are
+  started and authorized by a person in Etendo, never by an agent; to record the payment without
+  the bank, register a manual payment with registerPayment, or call bankConnectionGuide on the
+  financial account to tell the user what to do"*. They are never
   advertised (neither as a declared action nor as a button). The check runs over every name of the
   call, aliases included. Both invoice headers return the five PIS actions and the
   `psd2GenerateBankPayment` button (`PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS`); the
@@ -6320,12 +6329,12 @@ Expected on the GOClient vendor location `4380CC6D925841E99BB516C78E7717CF`: 21 
 21%*, 10 → *Adquisiciones IVA 10%*, 0 → *Adquisiciones interiores exentas (art 22)*, 4 → *Adquisiciones IVA 4%*. `NO_MATCH` is the generic answer when no purchase tax can be
 determined for the requested rate.
 
-##### 4.12.1.8 Bank connection — declared actions on `financial-account/account` (ETP-5804, ETP-6154)
+##### 4.12.1.8 Bank connection — declared actions on `financial-account/account` (ETP-5804, ETP-6154, ETP-6641)
 
-Four declared actions, `id` = the financial account, no parameters. Each one is handed to the SPA's
+Five declared actions, `id` = the financial account, no parameters. Four are handed to the SPA's
 own `financial-account-bank-connection` endpoint with the body the SPA sends, through
 `FinancialAccountBankConnectionEndpoint`, so `FinancialAccountBankConnectionHandler` does the work
-on both channels:
+on both channels; `bankConnectionGuide` (ETP-6641) is answered by `FinancialAccountBankConnectionActions` itself:
 
 | Action | Kind | Endpoint call | Section |
 |---|---|---|---|
@@ -6333,11 +6342,12 @@ on both channels:
 | `deleteBankConnection` | write | `POST ?action=disconnect`, `permanentDeletion: true` | below |
 | `syncBank` | write | `POST ?action=sync` | *Synchronizing* below |
 | `bankSyncStatus` | read | `POST ?action=syncStatus` for this one account | *Synchronizing* below |
+| `bankConnectionGuide` | read | none (answered in `FinancialAccountBankConnectionActions`) | *Connection guide* below |
 
-**Role gate (ETP-6154), on all four.** `FinancialAccountBankConnectionActions.hasEndpointAccess`
+**Role gate (ETP-6154), on all five.** `FinancialAccountBankConnectionActions.hasEndpointAccess`
 runs the check the SPA's own request passes in `NeoRequestRouter`:
 `NeoAccessHelper.hasReportSpecAccess` on the `financial-account-bank-connection` spec, as a `POST`
-for the three writes and as a `GET` for `bankSyncStatus`. A refusal answers **403** `Access denied
+for the three writes and as a `GET` for the two reads (`bankSyncStatus`, `bankConnectionGuide`). A refusal answers **403** `Access denied
 to spec for current role`. It fails closed when the spec cannot be resolved. The check is needed
 because the MCP router authorizes `etendo_action` as a read of `financial-account`, while these
 actions call the endpoint directly, past the router. Before ETP-6154 a role with read-only access
@@ -6377,6 +6387,72 @@ that is still linked to Salt Edge remains blocked from deletion.
 **Connecting and reconnecting stay hidden** (`pSD2GetConsent`, `psd2ReconnectFa`, ...,
 `MCP_CONFIG.actions.hidden`, §4.12.6): they need the account holder to authenticate at the bank
 (SCA), which an agent cannot do. The `reason` of `MCP_CONFIG` names the two actions.
+
+**Connection guide (ETP-6641).** An agent cannot connect, reconnect or re-authorize an account, so
+instead of a refusal with no way forward it gets the state of the account and the steps the user
+must follow. `BankConnectionState` (in `schemaforge/`, total, never throws) classifies a
+`FIN_FinancialAccount` into one of seven states, each with a stable code:
+
+| State | `code` | When |
+|---|---|---|
+| `CASH` | `BANK_NOT_APPLICABLE_CASH` | cash account |
+| `NOT_CONNECTED` | `BANK_NOT_CONNECTED` | Bank or Card account never linked to a bank (no Salt Edge id), whose country is Spain |
+| `CONNECTION_NOT_AVAILABLE_COUNTRY` | `BANK_CONNECTION_NOT_AVAILABLE_COUNTRY` | same, but the country is not Spain or is empty (ISO `ES`; the rule of `SALT_EDGE_COUNTRY_ISO` in the SPA's `saltEdgeEligibility.js`, which hides **Conectar banco** there). Blocks sync. Step: if the account is in Spain, Editar cuenta > País = España and save, then ⋮ > "Conectar banco". `DISCONNECTED_RECONNECTABLE` applies to any country |
+| `DISCONNECTED_RECONNECTABLE` | `BANK_DISCONNECTED_RECONNECTABLE` | not connected but still holding its Salt Edge account id (the soft-disconnect predicate also used by `PaymentRegistrationService` and `FinancialAccountsPageHandler`) |
+| `REAUTHORIZE_REQUIRED` | `BANK_REAUTHORIZE_REQUIRED` | connected, with an active connection that is stale: the last failed fetch is newer than the last success (`SaltEdgeAccountLinkHelper.isConnectionStale`). It does **not** check consent expiry: the PSD2 module turns an expired consent into `DISCONNECTED_RECONNECTABLE` (`handleExpiredConsent`). Its next step is the row menu **Reconectar** (`StaleReconnectMenuItem`); the **Re-autorizar** button of Editar cuenta > Conexión bancaria is the consent-expiry notice, a different case |
+| `UNVERIFIED` | `BANK_CONNECTION_UNVERIFIED` | the account says connected (`CO`) but has no active connection row, or any read failed (`getActiveConnectionForFinAcc` swallows its errors, so both are the same case). Nothing is claimed and sync is **not** refused. Message *"No se pudo comprobar la conexión bancaria de la cuenta financiera {0}."*; step *"Revisa su estado en Tesorería > Cuentas, abriendo Editar cuenta > Conexión bancaria. Si el problema sigue, contacta con soporte."* |
+| `CONNECTED` | `BANK_CONNECTED` | live connection |
+
+`bankConnectionGuide` (read, `id` = the account, same role gate as `bankSyncStatus`, answered to a
+`POST`) returns, for any account type:
+
+```json
+{"response": {"data": {
+  "state": "NOT_CONNECTED",
+  "code": "BANK_NOT_CONNECTED",
+  "accountName": "Cuenta de Banco",
+  "message": "...",
+  "windowUrl": "https://<host>/financial-account",
+  "docsTopic": "bank connection",
+  "agentCanConnect": false,
+  "bankPaymentByAgent": false,
+  "nextStep": "..."
+}}}
+```
+
+`message` and `nextStep` are translated (`neo_hints_{es,en}.properties`, `{0}` = account name) and
+name the menu option (**Conectar banco** / **Reconectar**). `windowUrl` is built with
+`PublicUrlResolver.resolveConfiguredAppBaseUrl()` plus the `financial-account` path, the same
+calls `McpRecordUrls.buildWindowUrl` makes. `agentCanConnect` and `bankPaymentByAgent` are always
+`false`. The contract description tells the agent to call it before explaining how to connect,
+reconnect, sync or pay by bank, to relay its message and never to invent steps. The full user steps
+live in the agent guide `agentic/finance/bank-connection.md` of the `etendo-docs` repo (topic
+`bank connection` of the `docs` tool).
+
+**`syncBank` on an account that is not connected.** `handleSync` calls the state check before
+`AccountTransactionsSync`, so no request goes to the bank. For `CASH`, `NOT_CONNECTED`, `CONNECTION_NOT_AVAILABLE_COUNTRY` and
+`DISCONNECTED_RECONNECTABLE` the answer is `status: ERROR` with the codes `BANK_NOT_APPLICABLE_CASH`,
+`BANK_NOT_CONNECTED`, `BANK_CONNECTION_NOT_AVAILABLE_COUNTRY` and `BANK_DISCONNECTED_RECONNECTABLE` (constants in `BankSyncAnswerComposer`),
+a translated message with the account name and the menu option, and it is stored with
+`BankSyncResultStore` like any other outcome. `CONNECTED`, `REAUTHORIZE_REQUIRED` and `UNVERIFIED` go on to the
+fetch (`BankConnectionState#blocksSync` is true only for the other four (`CASH`, `NOT_CONNECTED`, `CONNECTION_NOT_AVAILABLE_COUNTRY`, `DISCONNECTED_RECONNECTABLE`); a stale connection may still sync and `BANK_RECONNECT_REQUIRED` remains the refresh-first
+refusal). The guard sits in the **shared endpoint**, so the SPA and the MCP get the same
+`status`, `code` and `message`: it is not a channel divergence (§4.12.9). The SPA never offers
+sync on such an account, so it only reaches the guard through a stale tab. Previously the answer
+was *"...financial account %s. Connect the account first."* with an unresolved `%s`
+(`OBMessageUtils.getI18NMessage` substitutes only `%0..%n`; fixed in the PSD2 messages too).
+
+The **MCP-only** part is in `FinancialAccountBankConnectionActions.sync` (`mcpOrigin`): when the
+answer carries one of the four blocking codes (the country code included), a `guide` object is added,
+`{state, windowUrl, docsTopic, agentCanConnect: false, nextStep}`. The SPA answer has no `guide`.
+
+**Envelope.** Every answer of these actions is HTTP 200 and, through the MCP,
+`{"response": {"data": {...}}, "success": true}`, also for a business refusal; the result is in
+`response.data.status` and `response.data.code`. Agents read those, not `success`.
+
+**Why the PIS actions name `bankConnectionGuide`.** See `agentExcludedReason(String)` in §4.12.6
+(*Excluded from agents, in code*): the invoice headers return a reason for the PIS actions that
+names `registerPayment` and `bankConnectionGuide`.
 
 **Synchronizing (ETP-6154).** A bank sync imports the account's new movements from Salt Edge as
 bank statement lines. It is the same per-account fetch as Classic's *Get Bank Statement* button
