@@ -8881,7 +8881,7 @@ The parent of a create, per channel: REST single takes body `parentId` (the SPA)
 }
 ```
 
-Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. Plain ids are returned (rows written before record identification carry no type/number). `aeatsiiFacturaId` is kept for compatibility; TBAI and Verifactu are unchanged. Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
+Why: an invoice sent with DUA is registered as several SII records (one F1 plus one F5 per DUA), each with its own request/response XML, and the single most-recent id hid all but the last one's files — Classic already lists them all. Plain ids are returned (rows written before record identification carry no type/number). `aeatsiiFacturaId` is kept for compatibility (Verifactu and TBAI got the same treatment in ETP-6727, see below). Fail-safe: a missing table (module not installed), no rows or any error leaves the key absent. **Not behind any flag** — it applies to every SII invoice, sales and purchase; the SPA merges the files of all the records into one table.
 
 **The record of each row — `aeatsiiFacturaRecords`.** Alongside the ids, `enrich` stamps one object per active `aeatsii_facturas` row, oldest first: `id` (the row id, which is the `c_file.ad_record_id` of the `…_EnvioNNN.xml` / `…_RespuestaNNN.xml` attached to it), `recordType`, `recordNumber`, `status` (the `estado` code) and `errorMessage` (the AEAT `motivo`); missing values are empty strings.
 
@@ -8893,6 +8893,27 @@ Why: an invoice sent with DUA is registered as several SII records (one F1 plus 
 ```
 
 Each row is one send attempt of one record, so the SIF tab joins every SII attachment to its row by the attachment's record id and shows on it the type and state of the attempt that produced it — **Tipo** (the invoice type only; `recordNumber` is returned but not displayed) and **Estado** (status badge, with `errorMessage` under the response file only); an older rejected attempt keeps reading "Incorrecto" next to the later accepted one. The generic attachments endpoint is untouched: the join happens in the SPA, from this invoice-specific key. Queried apart from `aeatsiiFacturaIds` on purpose: on an SII module that predates record identification `record_type` does not exist, that query fails and only this key is absent. Not behind any flag.
+
+##### Every Verifactu / TicketBAI send — `invoiceVerifactuIds`, `tbaiSyncInvoiceIds` (ETP-6727)
+
+Verifactu and TBAI write one sub-record row per send too — `etvfac_c_invoice_verifactu` (an alta, a later anulación, a subsanación, a pre-send validation failure) and `tbai_syncinvoice` (a rejected send and its retry) — and the single most-recent id showed only the last send's files (an invoice voided after its alta listed only the anulación's AEAT response). `enrich` now also stamps, with the same queries and fail-safe as SII: `invoiceVerifactuIds` / `tbaiSyncInvoiceIds` (every active id, oldest first) and the facts of each send. `invoiceVerifactuId` / `tbaiSyncInvoiceId` are kept for compatibility.
+
+```json
+"invoiceVerifactuRecords": [
+  { "id": "7F…", "operationType": "AL", "status": "IN", "errorCode": "", "errorMessage": "Seleccione una causa de exención…", "subsanation": false, "created": "2026-12-15T07:06:27.739Z" },
+  { "id": "64…", "operationType": "AL", "status": "AC", "errorCode": "", "errorMessage": "", "subsanation": false, "created": "…" },
+  { "id": "E2…", "operationType": "BA", "status": "AC", "errorCode": "", "errorMessage": "", "subsanation": false, "created": "…" }
+],
+"tbaiSyncInvoiceRecords": [
+  { "id": "D2…", "status": "Rechazado", "statusCode": "01", "errorMessage": "1 - Certificado remitente incorrecto…", "created": "…" },
+  { "id": "D6…", "status": "Recibido", "statusCode": "00", "errorMessage": "9 - AVISO: Posible error de encadenamiento", "created": "…" }
+]
+```
+
+- **Verifactu**: `operationType` is `type_operation` (AD list *Tipo de Operación*: `AL` alta, `BA` baja/anulación), `status` is `registration_status` (*Lista de Estados de Factura*: AC, AE, ER, IN, PE), `errorCode` / `errorMessage` are `code_error` / `error_reason`, `subsanation` is `issubsanation = 'Y'`. Each row carries the AEAT response XML (`VFACTU_<n>_Response.xml`); a row that never reached the AEAT (pre-send validation failure) carries none. The request XML (`VFACTU_<n>_RF_<invoiceId>.xml`, `GenerateRF#saveInvoiceXML`) is attached to `C_Invoice`, with nothing that links it to its row, so it is listed only in the invoice's generic Attachments tab.
+- **TBAI**: the row carries ONE file, the signed TicketBAI XML sent (`TBAI_<n>_Factura N° <doc>`, no extension); the Diputación's answer is not stored as a file. `status` / `statusCode` are `estado` (Recibido, Rechazado, Error) / `descripcion` (00, 01) and `errorMessage` joins the row's `tbai_valcode` results as `"<codigo> - <descripcion>"`, one per line — warnings (`AVISO: …`) on an accepted send included. Nothing TBAI-related is attached to `C_Invoice`.
+
+Each facts key is queried apart from its id list, and the `tbai_valcode` messages apart from the TBAI rows: a module lacking a column loses only that key (or only the messages), never the attachment list. Missing strings are empty; `created` (ISO-8601 instant) is omitted when null. Not behind any flag; both header handlers (sales and purchase) stamp them. The SIF tab joins every attachment to its send by record id, like SII.
 
 ##### Per-record SII state — `aeatsiiRecords` (ETP-6284, CP-42/CP-43)
 
