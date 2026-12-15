@@ -325,7 +325,7 @@ public class AttributeRecordValuesIntegrationTest extends WeldBaseTest {
 
     assertEquals(String.valueOf(response.getBody()), 200, response.getHttpStatus());
     assertEquals(1L, count("select count(*) from etgo_attr_record_value where record_id = '" + category
-        + "' and etgo_attr_def_id = '" + definition + "' and text_value = 'only-values'"));
+        + "' and etgo_attr_def_id = '" + definition + "' and value_text = 'only-values'"));
     assertEquals("a PATCH that changes no column does not bump updated", updatedBefore,
         text("select to_char(updated, 'YYYY-MM-DD HH24:MI:SS.US') from m_product_category"
             + " where m_product_category_id = '" + category + "'"));
@@ -347,7 +347,7 @@ public class AttributeRecordValuesIntegrationTest extends WeldBaseTest {
     String created = text("select m_product_category_id from m_product_category where value = '" + searchKey + "'");
     assertNotNull("the batch created the record", created);
     assertEquals(1L, count("select count(*) from etgo_attr_record_value where record_id = '" + created
-        + "' and etgo_attr_def_id = '" + definition + "' and text_value = 'batch-value'"));
+        + "' and etgo_attr_def_id = '" + definition + "' and value_text = 'batch-value'"));
   }
 
   /** {@code etendo_create} writes through its own pipeline, which never reaches the write contributors. */
@@ -356,11 +356,18 @@ public class AttributeRecordValuesIntegrationTest extends WeldBaseTest {
     String definition = newDefinition("CAT_DEF", "T", CATEGORY_SPEC);
     commit();
 
-    JSONObject result = withCustomFieldsOn(() -> McpToolRouterTestAccess.handleCreate(CATEGORY_SPEC,
-        new JSONObject().put("entity", CATEGORY_ENTITY).put("fields", categoryBody(marker + "_MCP")
-            .put(CUSTOM_FIELDS, new JSONObject().put(definition, "mcp-value")))));
+    String searchKey = marker + "_MCP";
+    // Only fields the MCP contract of productCategory accepts (plannedMargin is not one of them).
+    JSONObject fields = new JSONObject().put("searchKey", searchKey).put("name", searchKey).put("default", false)
+        .put(CUSTOM_FIELDS, new JSONObject().put(definition, "mcp-value"));
 
-    assertNotNull(result);
+    JSONObject result = withCustomFieldsOn(() -> McpToolRouterTestAccess.handleCreate(CATEGORY_SPEC,
+        new JSONObject().put("entity", CATEGORY_ENTITY).put("fields", fields)));
+
+    assertFalse(result.toString(), result.optBoolean("isError", false));
+    asClientA();
+    assertEquals("the record itself is created", 1L,
+        count("select count(*) from m_product_category where value = '" + searchKey + "'"));
     assertEquals(result.toString(), 0L,
         count("select count(*) from etgo_attr_record_value where etgo_attr_def_id = '" + definition + "'"));
   }
