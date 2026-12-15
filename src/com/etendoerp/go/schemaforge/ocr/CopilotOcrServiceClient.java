@@ -69,6 +69,7 @@ public final class CopilotOcrServiceClient implements OcrServiceClient {
   private static final int HTTP_OK_MIN = 200;
   private static final int HTTP_OK_MAX = 299;
   private static final String KEY_ANSWER = "answer";
+  private static final String NO_ANSWER_MESSAGE = "The extraction service did not answer.";
 
   private final String baseUrl;
   private final Duration budget;
@@ -122,13 +123,13 @@ public final class CopilotOcrServiceClient implements OcrServiceClient {
       String path = upload(pdf, remaining(deadline));
       return runTool(path, type, remaining(deadline));
     } catch (HttpStatusException e) {
-      throw new OcrUnavailableException("The extraction service did not answer.", e,
+      throw new OcrUnavailableException(NO_ANSWER_MESSAGE, e,
           e.isServerSide());
     } catch (IOException | JSONException | RuntimeException e) {
       if (isTimeout(e)) {
-        throw new OcrTimeoutException("The extraction service did not answer.", e);
+        throw new OcrTimeoutException(NO_ANSWER_MESSAGE, e);
       }
-      throw new OcrUnavailableException("The extraction service did not answer.", e);
+      throw new OcrUnavailableException(NO_ANSWER_MESSAGE, e);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new OcrUnavailableException("The extraction was interrupted.", e);
