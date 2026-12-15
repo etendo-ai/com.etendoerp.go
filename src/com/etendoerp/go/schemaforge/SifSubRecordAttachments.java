@@ -92,9 +92,22 @@ final class SifSubRecordAttachments {
   private static final String KEY_ERROR_MESSAGE = "errorMessage";
   private static final String KEY_CREATED = "created";
 
+  private static final String MSG_COULD_NOT_RESOLVE = "Could not resolve {} for invoice {}: {}";
+  private static final String SQL_SELECT = "SELECT ";
+  private static final String SQL_WHERE_ACTIVE_OLDEST_FIRST =
+      " WHERE c_invoice_id = ? AND isactive = 'Y' ORDER BY created ASC";
+
   /** Maps the current row of a result set to its JSON object. */
   @FunctionalInterface
   interface RowMapper {
+    /**
+     * Maps the row the result set is positioned on.
+     *
+     * @param rs the result set, already positioned on a row
+     * @return the JSON object for that row
+     * @throws SQLException  if a column cannot be read
+     * @throws JSONException if the object cannot be built
+     */
     JSONObject map(ResultSet rs) throws SQLException, JSONException;
   }
 
@@ -165,7 +178,7 @@ final class SifSubRecordAttachments {
         rec.put(FIELD_AEATSII_RECORDS, records);
       }
     } catch (Exception | LinkageError e) {
-      log.debug("Could not resolve {} for invoice {}: {}", FIELD_AEATSII_RECORDS, invoiceId,
+      log.debug(MSG_COULD_NOT_RESOLVE, FIELD_AEATSII_RECORDS, invoiceId,
           e.getMessage());
     }
   }
@@ -193,7 +206,7 @@ final class SifSubRecordAttachments {
       json.put("motivo", StringUtils.defaultString(row.getReason()));
       json.put("comunicacion", StringUtils.defaultString(row.getCommunication()));
       if (row.getCreated() != null) {
-        json.put("created", DateTimeFormatter.ISO_INSTANT.format(row.getCreated().toInstant()));
+        json.put(KEY_CREATED, DateTimeFormatter.ISO_INSTANT.format(row.getCreated().toInstant()));
       }
       json.put("accepted", SIIRecordStatus.isAccepted(row.getStatus()));
       json.put("pending", pending.contains(key));
@@ -238,9 +251,9 @@ final class SifSubRecordAttachments {
    * apart from the id list, so a module lacking one of these columns loses only this key.
    */
   private static void injectVerifactuRowRecords(JSONObject rec, String invoiceId) {
-    String sql = "SELECT " + PK_VERIFACTU + ", type_operation, registration_status, code_error,"
+    String sql = SQL_SELECT + PK_VERIFACTU + ", type_operation, registration_status, code_error,"
         + " error_reason, issubsanation, created FROM " + TABLE_VERIFACTU
-        + " WHERE c_invoice_id = ? AND isactive = 'Y' ORDER BY created ASC";
+        + SQL_WHERE_ACTIVE_OLDEST_FIRST;
     JSONArray rows = queryRows(sql, invoiceId, FIELD_INVOICE_VERIFACTU_RECORDS, rs -> {
       JSONObject row = new JSONObject();
       row.put(KEY_ID, rs.getString(1));
@@ -266,8 +279,8 @@ final class SifSubRecordAttachments {
    * still returned, with empty messages.
    */
   private static void injectTbaiRowRecords(JSONObject rec, String invoiceId) {
-    String sql = "SELECT " + PK_TBAI + ", estado, descripcion, created FROM " + TABLE_TBAI
-        + " WHERE c_invoice_id = ? AND isactive = 'Y' ORDER BY created ASC";
+    String sql = SQL_SELECT + PK_TBAI + ", estado, descripcion, created FROM " + TABLE_TBAI
+        + SQL_WHERE_ACTIVE_OLDEST_FIRST;
     JSONArray rows = queryRows(sql, invoiceId, FIELD_TBAI_SYNC_INVOICE_RECORDS, rs -> {
       JSONObject row = new JSONObject();
       row.put(KEY_ID, rs.getString(1));
@@ -291,7 +304,7 @@ final class SifSubRecordAttachments {
       }
       rec.put(FIELD_TBAI_SYNC_INVOICE_RECORDS, rows);
     } catch (JSONException e) {
-      log.debug("Could not resolve {} for invoice {}: {}", FIELD_TBAI_SYNC_INVOICE_RECORDS,
+      log.debug(MSG_COULD_NOT_RESOLVE, FIELD_TBAI_SYNC_INVOICE_RECORDS,
           invoiceId, e.getMessage());
     }
   }
@@ -362,7 +375,7 @@ final class SifSubRecordAttachments {
         }
       }
     } catch (Exception e) {
-      log.debug("Could not resolve {} for invoice {}: {}", what, invoiceId, e.getMessage());
+      log.debug(MSG_COULD_NOT_RESOLVE, what, invoiceId, e.getMessage());
       return new JSONArray();
     }
     return rows;
@@ -377,7 +390,7 @@ final class SifSubRecordAttachments {
   @SuppressWarnings("java:S2077")
   private static void injectLatestId(JSONObject rec, String jsonKey, String tableName,
       String pkColumn, String invoiceId) {
-    String sql = "SELECT " + pkColumn + " FROM " + tableName
+    String sql = SQL_SELECT + pkColumn + " FROM " + tableName
         + " WHERE c_invoice_id = ? AND isactive = 'Y' ORDER BY created DESC LIMIT 1";
     try {
       Connection conn = OBDal.getReadOnlyInstance().getConnection();
@@ -403,8 +416,8 @@ final class SifSubRecordAttachments {
   @SuppressWarnings("java:S2077")
   private static void injectAllIds(JSONObject rec, String jsonKey, String tableName,
       String pkColumn, String invoiceId) {
-    String sql = "SELECT " + pkColumn + " FROM " + tableName
-        + " WHERE c_invoice_id = ? AND isactive = 'Y' ORDER BY created ASC";
+    String sql = SQL_SELECT + pkColumn + " FROM " + tableName
+        + SQL_WHERE_ACTIVE_OLDEST_FIRST;
     try {
       Connection conn = OBDal.getReadOnlyInstance().getConnection();
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
