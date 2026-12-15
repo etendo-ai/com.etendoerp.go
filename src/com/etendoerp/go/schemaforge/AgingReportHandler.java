@@ -21,16 +21,15 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.LinkedHashMap;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-
-import javax.inject.Named;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -58,14 +57,14 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * Reuses all existing Etendo business logic for aging bucket calculations.
  *
  * URL patterns:
- *   GET  /sws/neo/aging-report           → describe parameters
- *   POST /sws/neo/aging-report           → execute and return JSON rows
+ *   GET  /sws/neo/aging-receivable        → describe parameters
+ *   POST /sws/neo/aging-receivable        → execute and return JSON rows
  *
  * The POST body parameters are declared once in {@link #reportParameters()} and rendered from
  * there by the GET descriptor and by the MCP {@code generate_*} tool schema. This comment used to
  * list them a third time and had drifted from all of them.
  */
-@Named("agingReportHandler")
+@NeoExtension(spec = "aging-receivable", entity = "aging-receivable")
 public class AgingReportHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(AgingReportHandler.class);
@@ -90,6 +89,9 @@ public class AgingReportHandler implements NeoHandler {
   private static final String ORG_ACCESS_DENIED_MESSAGE =
       "The role has no access to the requested organization";
   private static final String PARAM_SHOW_DETAILS = "showDetails";
+  private static final String PARAM_OVERDUE_ONLY  = "overdueOnly";
+  private static final String PARAM_VISIBLE_IDS = "visibleContactIds";
+  private static final String PARAM_EXPANDED_IDS = "expandedContactIds";
   private static final String PARAM_GL_ID        = "glId";
   private static final String COL_CURRENT        = "current";
   private static final String COL_DAYS30         = "days30";
@@ -100,6 +102,8 @@ public class AgingReportHandler implements NeoHandler {
   private static final String COL_TOTAL          = "total";
   private static final String COL_CREDITS        = "credits";
   private static final String COL_NET            = "net";
+  private static final String[] OVERDUE_COLUMNS =
+      { COL_DAYS30, COL_DAYS60, COL_DAYS90, COL_DAYS120, COL_DAYS150PLUS };
 
   /**
    * Fallback monetary precision (decimal places) used only when the resolved accounting-schema
@@ -245,7 +249,10 @@ public class AgingReportHandler implements NeoHandler {
             "Accounting schema (C_AcctSchema) id whose currency the amounts are shown in. "
                 + "Default: the organization's first accounting schema."),
         NeoReportParam.optional(PARAM_SHOW_DETAILS, NeoReportParam.TYPE_BOOLEAN,
-            "Include the per-document detail rows under each partner (default: false).")));
+            "Include the per-document detail rows under each partner (default: false)."),
+        NeoReportParam.optional(PARAM_OVERDUE_ONLY, NeoReportParam.TYPE_BOOLEAN,
+            "Include only overdue balances and documents. Total is the sum of the overdue "
+                + "buckets, and net is that total minus unapplied credits (default: false).")));
   }
 
   @Override
@@ -388,15 +395,18 @@ public class AgingReportHandler implements NeoHandler {
   // -------------------------------------------------------------------------
 
   private NeoResponse executeReport(NeoContext context) {
+    JSONObject body = context.getRequestBody();
+    if (body == null) {
+      return NeoResponse.error(400, "Request body is required");
+    }
+    if ((body.has(PARAM_VISIBLE_IDS) && body.optJSONArray(PARAM_VISIBLE_IDS) == null)
+        || (body.has(PARAM_EXPANDED_IDS) && body.optJSONArray(PARAM_EXPANDED_IDS) == null)) {
+      return NeoResponse.error(400, "Contact selections must be arrays");
+    }
     try {
-      JSONObject body = context.getRequestBody();
-      if (body == null) {
-        return NeoResponse.error(400, "Request body is required");
-      }
-
       String recOrPay    = resolveRecOrPay(body.optString(PARAM_REC_OR_PAY, null));
       String dateStr     = body.optString(PARAM_CURRENT_DATE, "");
-      boolean showDetails = body.optBoolean(PARAM_SHOW_DETAILS, false);
+      boolean overdueOnly = body.optBoolean(PARAM_OVERDUE_ONLY, false);
 
       List<String> paidStatus = FIN_Utility.getListPaymentConfirmed();
       if (paidStatus == null) {
@@ -449,35 +459,52 @@ public class AgingReportHandler implements NeoHandler {
 
       int precision = resolvePrecision(acct.currency);
       JSONArray rows = buildSummaryRows(data, buckets.activeBuckets, precision);
-
-      if (showDetails && acct.currency != null) {
-        attachDetails(ctx, buckets, bPartnerId, orgs, recOrPay, acct.currency, rows, precision);
+      rows = selectSummaryRows(rows, overdueOnly, body.optJSONArray(PARAM_VISIBLE_IDS));
+      JSONArray expanded = body.optJSONArray(PARAM_EXPANDED_IDS);
+      Set<String> expandedIds = contactIds(expanded);
+      boolean showDetails = expanded == null
+          ? body.optBoolean(PARAM_SHOW_DETAILS, false)
+          : hasExpandedContact(rows, expandedIds);
+      if (showDetails && rows.length() > 0) {
+        Map<String, JSONArray> docsByContact = loadDetails(ctx, buckets, bPartnerId, orgs, recOrPay,
+            acct.currency, precision);
+        attachSelectedDetails(rows, docsByContact, overdueOnly, expanded == null ? null : expandedIds);
       }
-
-      JSONObject responseData = new JSONObject();
-      responseData.put("data", rows);
-      responseData.put("count", rows.length());
-      responseData.put("meta", buildMeta(recOrPay, ctx.currentDate, buckets, showDetails));
-      if (context.isMcpOrigin()) {
-        // ETP-5852 (M-36): an agent had to add the partner rows up itself and guess what each
-        // column meant. MCP only: the SPA computes its own footer.
-        responseData.put("totals", sumColumns(rows));
-        responseData.getJSONObject("meta").put("columns", describeColumns(buckets));
-        // ETP-5852 (M-153): when the documents are listed, each says when it falls due.
-        AgingDueDates.attach(rows);
-        responseData.getJSONObject("meta").getJSONObject("columns").put("docs[].dueDates",
-            "per document, its open installments {dueDate, outstanding} oldest first; "
-                + "outstanding is in the document's own currency (only with showDetails)");
-      }
-
-      JSONObject wrapper = new JSONObject();
-      wrapper.put("response", responseData);
-      return NeoResponse.ok(wrapper);
+      JSONObject meta = buildMeta(recOrPay, ctx.currentDate, buckets, showDetails);
+      return reportResponse(rows, meta, buckets, body, overdueOnly, context.isMcpOrigin());
 
     } catch (Exception e) {
       log.error("Error executing aging report", e);
       return NeoResponse.error(500, "Internal Server Error");
     }
+  }
+
+  private static NeoResponse reportResponse(JSONArray rows, JSONObject meta, BucketConfig buckets,
+      JSONObject body, boolean overdueOnly, boolean mcpOrigin) throws JSONException {
+    JSONObject response = new JSONObject();
+    response.put("data", rows);
+    response.put("count", rows.length());
+    response.put("meta", meta);
+    if (body.has(PARAM_OVERDUE_ONLY)) {
+      meta.put(PARAM_OVERDUE_ONLY, overdueOnly);
+    }
+    boolean hasContactSelection = body.has(PARAM_VISIBLE_IDS);
+    if (hasContactSelection) {
+      meta.put("hasContactSelection", true);
+    }
+    if (mcpOrigin) {
+      // ETP-5852 (M-36): MCP only. The SPA and the exports compute their own totals.
+      response.put("totals", sumColumns(rows));
+      JSONObject columns = describeColumns(buckets, overdueOnly);
+      meta.put("columns", columns);
+      // The installments still use their own document currency, like the full report.
+      AgingDueDates.attach(rows, overdueOnly ? meta.getString(PARAM_CURRENT_DATE) : null);
+      columns.put("docs[].dueDates", "per document, its open "
+          + (overdueOnly ? "overdue installments" : "installments")
+          + " {dueDate, outstanding} oldest first; outstanding is in the document's own "
+          + "currency (only with showDetails)");
+    }
+    return NeoResponse.ok(new JSONObject().put("response", response));
   }
 
   // -------------------------------------------------------------------------
@@ -681,8 +708,12 @@ public class AgingReportHandler implements NeoHandler {
    * by at most one cent per bucket. Recomputing {@code total}/{@code net} from the rounded buckets
    * instead would fix that arithmetic identity but would silently disagree with what
    * {@code AgingDao} itself computed as the true total — not a trade worth making for a cent-level
-   * cosmetic gain. The DAO call and the bucket/aging computations themselves are unchanged; only
-   * the values written into the JSON are rounded.
+   * cosmetic gain. In normal (OFF) mode {@code total}/{@code net} therefore keep AgingDao's own
+   * values. The DAO call and the bucket/aging computations themselves are unchanged; only the
+   * values written into the JSON are rounded.
+   * <p>
+   * In overdue-only mode there is no DAO total, so the sum of the rounded overdue buckets is the
+   * only source (which is why that path makes the opposite choice).
    */
   private static JSONArray buildSummaryRows(FieldProvider[] data, int activeBuckets, int precision)
       throws Exception {
@@ -714,6 +745,74 @@ public class AgingReportHandler implements NeoHandler {
     return rows;
   }
 
+  /**
+   * Projects the overdue balances and honors the screen's visible contact order for exports.
+   * The supplied IDs can only select from the authorized rows already returned by AgingDao.
+   */
+  static JSONArray selectSummaryRows(JSONArray rows, boolean overdueOnly, JSONArray visibleIds)
+      throws JSONException {
+    JSONArray selected = overdueOnly ? overdueSummaryRows(rows) : rows;
+    if (visibleIds == null) {
+      return selected;
+    }
+    Map<String, JSONObject> byContact = new LinkedHashMap<>();
+    for (int i = 0; i < selected.length(); i++) {
+      JSONObject row = selected.getJSONObject(i);
+      byContact.put(row.getString(PARAM_BP_ID), row);
+    }
+    JSONArray ordered = new JSONArray();
+    for (String id : contactIds(visibleIds)) {
+      JSONObject row = byContact.get(id);
+      if (row != null) {
+        ordered.put(row);
+      }
+    }
+    return ordered;
+  }
+
+  private static JSONArray overdueSummaryRows(JSONArray rows) throws JSONException {
+    JSONArray overdue = new JSONArray();
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject row = rows.getJSONObject(i);
+      BigDecimal total = overdueAmount(row);
+      if (total.signum() > 0) {
+        row.put(COL_CURRENT, BigDecimal.ZERO);
+        row.put(COL_TOTAL, total);
+        row.put(COL_NET, total.subtract(toBigDecimal(row.optString(COL_CREDITS, "0"))));
+        overdue.put(row);
+      }
+    }
+    return overdue;
+  }
+
+  private static BigDecimal overdueAmount(JSONObject row) {
+    BigDecimal total = BigDecimal.ZERO;
+    for (String column : OVERDUE_COLUMNS) {
+      total = total.add(toBigDecimal(row.optString(column, "0")));
+    }
+    return total;
+  }
+
+  private static Set<String> contactIds(JSONArray ids) {
+    Set<String> ordered = new LinkedHashSet<>();
+    for (int i = 0; ids != null && i < ids.length(); i++) {
+      if (ids.opt(i) instanceof String id) {
+        ordered.add(id);
+      }
+    }
+    return ordered;
+  }
+
+  private static boolean hasExpandedContact(JSONArray rows, Set<String> expandedIds)
+      throws JSONException {
+    for (int i = 0; i < rows.length(); i++) {
+      if (expandedIds.contains(rows.getJSONObject(i).getString(PARAM_BP_ID))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** The amount columns of a summary row, in display order. */
   private static final String[] AMOUNT_COLUMNS =
       { COL_CURRENT, COL_DAYS30, COL_DAYS60, COL_DAYS90, COL_DAYS120, COL_DAYS150PLUS, COL_TOTAL,
@@ -738,11 +837,14 @@ public class AgingReportHandler implements NeoHandler {
    * open amount's due date against currentDate (core's AgingDao); credits are the partner's
    * payments not yet applied to any document, and net is total minus credits.
    */
-  private static JSONObject describeColumns(BucketConfig buckets) throws JSONException {
+  private static JSONObject describeColumns(BucketConfig buckets, boolean overdueOnly)
+      throws JSONException {
     String[] limits = { buckets.col1Raw, buckets.col2Raw, buckets.col3Raw, buckets.col4Raw };
     String[] keys = { COL_DAYS30, COL_DAYS60, COL_DAYS90, COL_DAYS120 };
     JSONObject columns = new JSONObject();
-    columns.put(COL_CURRENT, "open amount not yet due on currentDate");
+    if (!overdueOnly) {
+      columns.put(COL_CURRENT, "open amount not yet due on currentDate");
+    }
     int from = 1;
     String last = "0";
     for (int i = 0; i < buckets.activeBuckets; i++) {
@@ -752,9 +854,11 @@ public class AgingReportHandler implements NeoHandler {
     }
     columns.put(COL_DAYS150PLUS, "open amount more than " + last + " days overdue (the last "
         + "bucket, whatever its key says)");
-    columns.put(COL_TOTAL, "all open amounts of the partner (current + every bucket)");
+    columns.put(COL_TOTAL, overdueOnly ? "sum of the partner's overdue buckets"
+        : "all open amounts of the partner (current + every bucket)");
     columns.put(COL_CREDITS, "the partner's payments not yet applied to any document");
-    columns.put(COL_NET, "total - credits: what is really owed");
+    columns.put(COL_NET, overdueOnly ? "overdue total minus credits (can be negative)"
+        : "total - credits: what is really owed");
     return columns;
   }
 
@@ -792,9 +896,9 @@ public class AgingReportHandler implements NeoHandler {
     return doc;
   }
 
-  private static void attachDetails(QueryContext ctx, BucketConfig buckets,
-      String bPartnerId, Set<String> orgs, String recOrPay, Currency currency, JSONArray rows,
-      int precision) throws Exception {
+  private static Map<String, JSONArray> loadDetails(QueryContext ctx, BucketConfig buckets,
+      String bPartnerId, Set<String> orgs, String recOrPay, Currency currency, int precision)
+      throws Exception {
 
     FieldProvider[] detailData = ctx.dao.getOpenReceivablesAgingScheduleDetails(
         ctx.conn, ctx.currentDate, new SimpleDateFormat(DATE_FORMAT), currency,
@@ -802,13 +906,31 @@ public class AgingReportHandler implements NeoHandler {
         bPartnerId, false, true
     );
 
-    Map<String, JSONArray> docsByBp = groupDetailByBp(detailData, buckets.activeBuckets, precision);
+    return groupDetailByBp(detailData, buckets.activeBuckets, precision);
+  }
 
+  static void attachSelectedDetails(JSONArray rows, Map<String, JSONArray> docsByBp,
+      boolean overdueOnly, Set<String> expandedIds) throws JSONException {
     for (int i = 0; i < rows.length(); i++) {
       JSONObject row = rows.getJSONObject(i);
       String bpId = row.optString(PARAM_BP_ID, "");
-      row.put("docs", docsByBp.getOrDefault(bpId, new JSONArray()));
+      if (expandedIds == null || expandedIds.contains(bpId)) {
+        JSONArray docs = docsByBp.getOrDefault(bpId, new JSONArray());
+        row.put("docs", overdueOnly ? overdueDocuments(docs) : docs);
+      }
     }
+  }
+
+  private static JSONArray overdueDocuments(JSONArray docs) throws JSONException {
+    JSONArray overdue = new JSONArray();
+    for (int i = 0; i < docs.length(); i++) {
+      JSONObject doc = docs.getJSONObject(i);
+      if (overdueAmount(doc).signum() != 0) {
+        doc.put(COL_CURRENT, BigDecimal.ZERO);
+        overdue.put(doc);
+      }
+    }
+    return overdue;
   }
 
   private static Map<String, JSONArray> groupDetailByBp(FieldProvider[] detailData, int activeBuckets,
