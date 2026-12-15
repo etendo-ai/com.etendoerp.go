@@ -81,8 +81,10 @@ public final class AttributeListRequest {
       OP_I_EQUALS, OP_I_NOT_EQUAL, OP_IS_NULL, OP_IS_NOT_NULL);
   private static final List<String> NUMBER_OPERATORS = List.of(OP_EQUALS, OP_NOT_EQUAL, OP_GREATER_THAN,
       OP_GREATER_OR_EQUAL, OP_LESS_THAN, OP_LESS_OR_EQUAL, OP_BETWEEN, OP_IS_NULL, OP_IS_NOT_NULL);
-  private static final List<String> DATE_OPERATORS = List.of(OP_EQUALS, OP_LESS_THAN, OP_GREATER_THAN, OP_BETWEEN,
-      OP_IS_NULL, OP_IS_NOT_NULL);
+  // ETP-6584: greaterOrEqual / lessOrEqual back the public API's gte / lte on a date custom field; the HQL already
+  // served them for the legacy min / max form (inclusive calendar days).
+  private static final List<String> DATE_OPERATORS = List.of(OP_EQUALS, OP_LESS_THAN, OP_LESS_OR_EQUAL,
+      OP_GREATER_THAN, OP_GREATER_OR_EQUAL, OP_BETWEEN, OP_IS_NULL, OP_IS_NOT_NULL);
   private static final List<String> LIST_OPERATORS = List.of(OP_EQUALS, OP_NOT_EQUAL, OP_IS_NULL, OP_IS_NOT_NULL);
 
   /** {@code error.code} of an attribute list parameter sent without the one it depends on. */
