@@ -4016,6 +4016,7 @@ class SupportConversationsServletTest {
       SupportDiagnostics.http = fake;
       SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
       SupportDiagnostics.resetRateLimit();
+      SupportCodeSearch.reset();
       fake.responder = c -> SupportDiagnosticsTest.ok("{\"items\":[{\"path\":\"src/FinancialAccountService.java\","
           + "\"repository\":{\"full_name\":\"etendo-ai/com.etendoerp.go\"},\"text_matches\":[{\"fragment\":"
           + "\"String[] CURRENCIES = {\\\"EUR\\\", \\\"USD\\\", \\\"GBP\\\"};\"}]}]}");
@@ -4026,6 +4027,7 @@ class SupportConversationsServletTest {
       SupportDiagnostics.http = previousHttp;
       SupportDiagnostics.configSource = previousConfig;
       SupportDiagnostics.resetRateLimit();
+      SupportCodeSearch.reset();
     }
 
     private class Run {
@@ -4114,6 +4116,25 @@ class SupportConversationsServletTest {
       assertEquals("found", out.getString("status"));
       assertEquals("src/FinancialAccountService.java", out.getJSONArray("results").getJSONObject(0).getString("path"));
       assertTrue(fake.to("/search/code").get(0).decodedUrl().contains("org:etendo-ai"));
+    }
+
+    @Test
+    @DisplayName("Structured input: {terms, area} is searched (Spanish terms folded to English) and 200 found; empty terms are a 400; query still works")
+    void structuredTerms() throws Exception {
+      Run run = new Run();
+      run.post("{\"terms\":[\"factura\",\"numero\",\"secuencia\"],\"area\":\"invoice\"}");
+      verify(run.response).setStatus(200);
+      assertEquals("found", run.json().getString("status"));
+      assertTrue(fake.to("/search/code").get(0).decodedUrl().contains("q=invoice documentno sequence org:etendo-ai"),
+          fake.to("/search/code").get(0).decodedUrl());
+
+      Run empty = new Run();
+      empty.post("{\"terms\":[],\"area\":\"invoice\"}");
+      verify(empty.response).setStatus(400);
+
+      Run old = new Run();
+      old.post(BODY);
+      verify(old.response).setStatus(200);
     }
 
     @Test

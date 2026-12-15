@@ -19,9 +19,15 @@ package com.etendoerp.go.support;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -135,38 +141,151 @@ final class SupportCodeSearch {
     return out;
   }
 
+  // --- seams and state (tests replace the clock and reset the state) ---
+
+  /** Milliseconds, for the cache and the GitHub rate window. */
+  static LongSupplier clock = System::currentTimeMillis;
+
+  /** A search answered in the last {@link #CACHE_TTL_MS} is served again: code search is limited to 10 calls a minute. */
+  static final long CACHE_TTL_MS = 10 * 60 * 1000L;
+  static final int CACHE_MAX = 200;
+  /** GitHub allows 10 code searches a minute per token; one is kept spare. */
+  static final int GITHUB_PER_WINDOW = 9;
+  static final long GITHUB_WINDOW_MS = 60_000L;
+  /** After a 429 (or a 403 that says rate limit) no search is made for this long. */
+  static final long BACKOFF_MS = 60_000L;
+  /** Files asked from GitHub per search: far more than five, to re-rank them here. */
+  static final int PER_PAGE = 100;
+  /** A best candidate that holds this share of the terms is good enough: no further search. */
+  static final double GOOD_COVERAGE = 0.7;
+
+  private static final Map<String, Object[]> CACHE = new LinkedHashMap<>(16, 0.75f, true) {
+    @Override
+    protected boolean removeEldestEntry(Map.Entry<String, Object[]> eldest) {
+      return size() > CACHE_MAX;
+    }
+  };
+  private static final Deque<Long> GITHUB_CALLS = new ArrayDeque<>();
+  private static long blockedUntil;
+
+  /** Empties the cache and the rate window (tests). */
+  static synchronized void reset() {
+    CACHE.clear();
+    GITHUB_CALLS.clear();
+    blockedUntil = 0;
+  }
+
+  /** Takes one GitHub call from the window; false when it is spent or GitHub asked us to wait. */
+  private static synchronized boolean acquire() {
+    long now = clock.getAsLong();
+    if (now < blockedUntil) {
+      return false;
+    }
+    while (!GITHUB_CALLS.isEmpty() && now - GITHUB_CALLS.peekFirst() >= GITHUB_WINDOW_MS) {
+      GITHUB_CALLS.pollFirst();
+    }
+    if (GITHUB_CALLS.size() >= GITHUB_PER_WINDOW) {
+      return false;
+    }
+    GITHUB_CALLS.addLast(now);
+    return true;
+  }
+
+  private static synchronized void backOff() {
+    blockedUntil = clock.getAsLong() + BACKOFF_MS;
+  }
+
+  private static synchronized JSONObject cached(String key) {
+    Object[] hit = CACHE.get(key);
+    if (hit == null) {
+      return null;
+    }
+    if (clock.getAsLong() - (Long) hit[0] > CACHE_TTL_MS) {
+      CACHE.remove(key);
+      return null;
+    }
+    try {
+      return new JSONObject(hit[1].toString());
+    } catch (JSONException e) {
+      return null;
+    }
+  }
+
+  private static synchronized void remember(String key, JSONObject value) {
+    CACHE.put(key, new Object[] { clock.getAsLong(), value.toString() });
+  }
+
   /**
-   * Searches the code of the organization.
+   * Searches the code of the organization with the old free-text query.
    *
    * @param query what to look for, in plain words (identifiers, values, terms)
    * @param config the GitHub settings
-   * @return {@code {status, results:[{repo, path, fragmento}]}}; {@code status} is found, not_found (nothing
-   *     matches, or the query has no usable word) or unavailable (GitHub is off, refused the token
-   *     (401 / 403 / 422) or failed). Never null.
+   * @return see {@link #search(List, String, String, SupportDiagnosticsConfig)}
    */
   static JSONObject search(String query, SupportDiagnosticsConfig config) {
+    return search(null, null, query, config);
+  }
+
+  /**
+   * Searches the code of the organization: up to three GitHub searches (all the terms; then the heaviest three;
+   * then the heaviest two), stopped as soon as the best file holds most of the terms, their files merged and
+   * re-ranked here ({@link SupportCodeRanker}); the best {@link #MAX_RESULTS} come back, each with a short
+   * fragment around its best match. Results are cached for ten minutes; the GitHub calls are held to the
+   * token's rate limit, and on a rate limit what was gathered so far is returned.
+   *
+   * @param terms two to four technical terms (English; Spanish product words are folded), may be null
+   * @param area a hint of the area ({@code invoice, payment, bank, product, tax, accounting}), may be null
+   * @param query the old free-text query, may be null (used when there are no terms, or added to them)
+   * @param config the GitHub settings
+   * @return {@code {status, results:[{repo, path, fragmento}]}}; {@code status} is found, not_found (nothing
+   *     matches, or there is no usable word) or unavailable (GitHub is off, refused the token (401 / 403 /
+   *     422), is rate limited with nothing gathered, or failed). Never null.
+   */
+  static JSONObject search(List<String> terms, String area, String query, SupportDiagnosticsConfig config) {
     try {
       if (!config.githubEnabled()) {
         return result(STATUS_UNAVAILABLE, new JSONArray());
       }
-      List<String> words = words(query);
-      if (words.isEmpty()) {
+      List<SupportCodeTerms.Term> parsed = SupportCodeTerms.parse(terms, query);
+      if (parsed.isEmpty()) {
         return result(STATUS_NOT_FOUND, new JSONArray());
       }
-      String q = String.join(" ", words) + " org:" + config.roadmapOwner;
-      String url = SupportGithubInsights.API_BASE + "/search/code?per_page=" + MAX_RESULTS + "&q="
-          + URLEncoder.encode(q, StandardCharsets.UTF_8);
-      Map<String, String> headers = SupportGithubInsights.headers(config);
-      // The text-match media type adds the matching fragments of each file.
-      headers.put("Accept", "application/vnd.github.text-match+json");
-      SupportDiagnostics.Reply reply = SupportDiagnostics.http.exec("GET", url, headers, null,
-          SupportDiagnostics.HTTP_TIMEOUT);
-      if (!reply.ok()) {
-        warnRefused(reply.status);
-        return result(STATUS_UNAVAILABLE, new JSONArray());
+      String key = cacheKey(parsed, area);
+      JSONObject hit = cached(key);
+      if (hit != null) {
+        return hit;
       }
-      JSONArray results = trim(new JSONObject(reply.body).optJSONArray(FIELD_ITEMS));
-      return result(results.length() > 0 ? STATUS_FOUND : STATUS_NOT_FOUND, results);
+      List<SupportCodeRanker.Candidate> gathered = new ArrayList<>();
+      List<SupportCodeRanker.Candidate> ranked = new ArrayList<>();
+      int searches = 0;
+      for (String q : plan(parsed)) {
+        if (searches > 1 && !ranked.isEmpty() && SupportCodeRanker.coverage(ranked.get(0), parsed) >= GOOD_COVERAGE) {
+          break;
+        }
+        if (!acquire()) {
+          if (searches == 0) {
+            return result(STATUS_UNAVAILABLE, new JSONArray());
+          }
+          break;
+        }
+        searches++;
+        SupportDiagnostics.Reply reply = githubSearch(q, config);
+        if (!reply.ok()) {
+          warnRefused(reply.status);
+          if (reply.status == 429 || reply.status == 403 && reply.body.toLowerCase(Locale.ROOT).contains("rate limit")) {
+            backOff();
+          }
+          if (gathered.isEmpty()) {
+            return result(STATUS_UNAVAILABLE, new JSONArray());
+          }
+          break;
+        }
+        collect(new JSONObject(reply.body).optJSONArray(FIELD_ITEMS), gathered);
+        ranked = SupportCodeRanker.rank(gathered, parsed, area);
+      }
+      JSONObject out = result(ranked.isEmpty() ? STATUS_NOT_FOUND : STATUS_FOUND, present(ranked, parsed));
+      remember(key, out);
+      return out;
     } catch (JSONException | RuntimeException e) {
       log.warn("[GITHUB] code search failed: {}", e.toString());
       try {
@@ -177,19 +296,47 @@ final class SupportCodeSearch {
     }
   }
 
-  private static void warnRefused(int status) {
-    if (status == 401 || status == 403 || status == 422) {
-      log.warn("[GITHUB] code search -> HTTP {}: the token ({}) may lack contents:read, or the search was refused",
-          status, SupportDiagnosticsConfig.ENV_GITHUB_TOKEN);
-    } else {
-      log.warn("[GITHUB] code search -> HTTP {}", status);
+  private static String cacheKey(List<SupportCodeTerms.Term> terms, String area) {
+    List<String> names = new ArrayList<>();
+    for (SupportCodeTerms.Term t : terms) {
+      names.add(t.primary);
     }
+    Collections.sort(names);
+    return (area == null ? "" : area.toLowerCase(Locale.ROOT)) + "|" + String.join(" ", names);
   }
 
-  /** The files of GitHub's answer as {@code [{repo, path, fragmento}]}: no secret paths, masked fragments. */
-  static JSONArray trim(JSONArray items) throws JSONException {
-    JSONArray out = new JSONArray();
-    for (int i = 0; items != null && i < items.length() && out.length() < MAX_RESULTS; i++) {
+  /** The GitHub queries, in order: every term, the heaviest three, the heaviest two (each only when it differs). */
+  static List<String> plan(List<SupportCodeTerms.Term> terms) {
+    List<String> all = new ArrayList<>();
+    for (SupportCodeTerms.Term t : terms) {
+      all.add(t.primary);
+    }
+    List<String> out = new ArrayList<>();
+    out.add(String.join(" ", all));
+    for (int n = 3; n >= 2; n--) {
+      if (all.size() > n) {
+        String q = String.join(" ", SupportCodeTerms.heaviest(terms, n));
+        if (!out.contains(q)) {
+          out.add(q);
+        }
+      }
+    }
+    return out;
+  }
+
+  private static SupportDiagnostics.Reply githubSearch(String words, SupportDiagnosticsConfig config) {
+    String q = words + " org:" + config.roadmapOwner;
+    String url = SupportGithubInsights.API_BASE + "/search/code?per_page=" + PER_PAGE + "&q="
+        + URLEncoder.encode(q, StandardCharsets.UTF_8);
+    Map<String, String> headers = SupportGithubInsights.headers(config);
+    // The text-match media type adds the matching fragments of each file.
+    headers.put("Accept", "application/vnd.github.text-match+json");
+    return SupportDiagnostics.http.exec("GET", url, headers, null, SupportDiagnostics.HTTP_TIMEOUT);
+  }
+
+  /** The files of one GitHub answer, without secret paths, appended in GitHub's order. */
+  private static void collect(JSONArray items, List<SupportCodeRanker.Candidate> into) {
+    for (int i = 0; items != null && i < items.length(); i++) {
       JSONObject it = items.optJSONObject(i);
       if (it == null) {
         continue;
@@ -200,10 +347,31 @@ final class SupportCodeSearch {
       }
       JSONObject repository = it.optJSONObject("repository");
       String repo = repository == null ? "" : SupportGithubInsights.str(repository, "full_name");
+      List<String> fragments = new ArrayList<>();
+      JSONArray matches = it.optJSONArray("text_matches");
+      for (int j = 0; matches != null && j < matches.length(); j++) {
+        JSONObject m = matches.optJSONObject(j);
+        String raw = m == null ? "" : SupportGithubInsights.str(m, "fragment");
+        if (!raw.isBlank()) {
+          // Masked BEFORE any cut, so a credential is never left half visible.
+          fragments.add(maskSecrets(raw));
+        }
+      }
+      into.add(new SupportCodeRanker.Candidate(repo, path, fragments, into.size()));
+    }
+  }
+
+  /** The best {@link #MAX_RESULTS} candidates as {@code [{repo, path, fragmento}]}, fragments masked. */
+  private static JSONArray present(List<SupportCodeRanker.Candidate> ranked, List<SupportCodeTerms.Term> terms)
+      throws JSONException {
+    JSONArray out = new JSONArray();
+    for (int i = 0; i < ranked.size() && out.length() < MAX_RESULTS; i++) {
+      SupportCodeRanker.Candidate c = ranked.get(i);
       JSONObject entry = new JSONObject()
-          .put("repo", repo)
-          .put("path", path.length() > MAX_PATH ? path.substring(0, MAX_PATH) : path);
-      String fragment = fragment(it.optJSONArray("text_matches"));
+          .put("repo", c.repo)
+          .put("path", c.path.length() > MAX_PATH ? c.path.substring(0, MAX_PATH) : c.path);
+      String fragment = SupportGithubInsights.mask(
+          SupportCodeRanker.bestFragment(c, terms, MAX_FRAGMENT + 80), MAX_FRAGMENT);
       if (!fragment.isEmpty()) {
         entry.put("fragmento", fragment);
       }
@@ -212,16 +380,13 @@ final class SupportCodeSearch {
     return out;
   }
 
-  /** The first non-empty fragment of the text matches, with credentials, links and emails masked, in one line. */
-  private static String fragment(JSONArray matches) {
-    for (int i = 0; matches != null && i < matches.length(); i++) {
-      JSONObject m = matches.optJSONObject(i);
-      String raw = m == null ? "" : SupportGithubInsights.str(m, "fragment");
-      if (!raw.isBlank()) {
-        return SupportGithubInsights.mask(maskSecrets(raw), MAX_FRAGMENT);
-      }
+  private static void warnRefused(int status) {
+    if (status == 401 || status == 403 || status == 422) {
+      log.warn("[GITHUB] code search -> HTTP {}: the token ({}) may lack contents:read, or the search was refused",
+          status, SupportDiagnosticsConfig.ENV_GITHUB_TOKEN);
+    } else {
+      log.warn("[GITHUB] code search -> HTTP {}", status);
     }
-    return "";
   }
 
   private static JSONObject result(String status, JSONArray results) throws JSONException {
