@@ -12073,6 +12073,11 @@ core's `TriggerHandler` (`ConversionRateTriggerBypass`):
 client's rows **and** the System (`0`) ones (`ConversionRateWrites.writableRate`): a downloaded row
 of either answers 409 `ETGO_ConvRateSyncedLocked`; any other System row answers 404 like an unknown
 id or another tenant's row. Only the tenant's own non-downloaded rows are ever written.
+**A rate of an automatic currency is locked whatever its synced flag says** (ETP-6365): a row, in
+either direction, between the organization currency and a currency of `autoCurrencyIds` (the other
+end of an active `SMFCR_RULE`) answers the same 409 `ETGO_ConvRateSyncedLocked` on update and
+delete (`ConversionRateWrites.checkEditable`). A request whose organization has no currency, or a
+row of a pair without it, is judged on the synced flag alone.
 A delete of a System row never reaches the customization's `handle`: the shared CRUD target guard
 (`NeoActionRecordGuard.deleteRefusalFor`, used by `NeoWritePreflight` for REST single and batch and
 by MCP `etendo_delete`) refuses it first, because the tenant cannot write it. The guard then asks
@@ -12100,7 +12105,7 @@ for `InvalidRate`, `validFromDate` for `InvalidValidFrom`/`FutureStart`/`Overlap
 | `ETGO_ConvRateUseActions` | 405 | a generic create or update reached the customization (only if the flags were opened again) |
 | `ETGO_ConvRateFutureStart` | 400 | start later than the server's current minute — "La fecha y hora de inicio no puede ser posterior al momento actual." |
 | `ETGO_ConvRateOverlap` | 409 | the new range falls inside a closed range, or does not start after the start of the range in force — "Ya existe una tasa de conversión para EUR → CHF en las fechas indicadas (01/11/2026 09:00 – 18/11/2026 14:29). Elija una fecha de inicio a partir del 18/11/2026 14:31. Las horas están en la zona horaria del servidor (UTC)." `{2}`–`{3}` is the colliding range (`dd/MM/yyyy HH:mm` in every language; an open end reads "sin fecha de fin" / "no end date", key `ETGO_ConvRateNoEndDate`); `{4}` is the **earliest valid start** (QA pass 3; it used to be the bound itself, which the create refuses again): one minute after the start of the pair's open range, or, with none, the first minute after the latest end of the colliding ranges (`ConversionRateRules.suggestedStart`) — the text says "a partir del" / "on or after"; `{5}` is the server's zone id, the zone of `{2}`–`{4}` (QA CP-13: the text alone read as the viewer's time). The same instants travel structured in `error.details` (and `errorDetails` of `previewManualRate`): `{conflictFrom, conflictTo (null when open), conflictOpen, suggestedFrom, timeZone}`, server wall clock `yyyy-MM-dd'T'HH:mm:ss` — the SPA words the message itself from them, in the browser's zone. Also the translation of core's 20504 (the ranges are read again after the rollback to fill the dates) |
-| `ETGO_ConvRateSyncedLocked` | 409 | update/delete of a downloaded row — the tenant's own or a System (`0`) one, where the downloader writes (also the translation of `SMFCR_CannotDeleteSyncedRate`) |
+| `ETGO_ConvRateSyncedLocked` | 409 | update/delete of a downloaded row — the tenant's own or a System (`0`) one, where the downloader writes, or of any row of an automatic currency, synced or not (also the translation of `SMFCR_CannotDeleteSyncedRate`) |
 | `ETGO_ConvRateNoOrgCurrency` | 422 | the organization has no currency |
 
 **State — one virtual column** on `C_Conversion_Rate`, listed, filtered and sorted like any other
