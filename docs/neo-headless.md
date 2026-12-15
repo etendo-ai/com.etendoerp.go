@@ -3231,8 +3231,84 @@ split in `...Claim`, `...Checks`, `...Work`, `...Lines`, `...Seeds`, `...Verify`
 failure never touches its neighbours. Hidden from MCP like the other actions of the inbox (§4.12.9).
 
 - **200** `{id, status:"CONFIRMED", invoice:{id, documentNo, identifier}, adjusted, createdVendor,
-  createdProducts, alreadyConfirmed, totalMismatch}`. A document that is already `CONFIRMED` answers 200 with its
-  invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent).
+  createdProducts, alreadyConfirmed, totalMismatch, matching}`. A document that is already `CONFIRMED` answers 200 with its
+  invoice and `alreadyConfirmed:true`, writes nothing and emits nothing (idempotent). `matching` (ETP-6520) is
+  ALWAYS present on a success, also on `alreadyConfirmed` and on the degraded shape below: one entry per
+  matchable invoice line, ordered by line number,
+  `{lineNo, product:{id,name}, invoicedQty, links:[{kind:"receipt"|"order", documentNo, lineNo, qty}], unlinkedQty}`
+  (JSON numbers; a line with no links has `links: []` and `unlinkedQty = invoicedQty`; a line linked to a receipt AND
+  to its order line has one entry of each kind; an empty invoice answers `[]`; only lines the engine can match are
+  listed: stocked items (`ProductType = I`), not charges, not the total-discount line, whoever linked them). It is read from the PERSISTED rows (`C_InvoiceLine`, `M_MatchInv`, `M_MatchPO`,
+  `PurchaseInvoiceMatchingReport`), never from the engine's plan, so a replay answers the same; if the read itself
+  fails after the commit the answer carries `matching: []` (logged) instead of failing the confirmation.
+
+**Purchase invoice auto-matching (ETP-6520).** Behind the per-account flag `purchase-invoice-auto-matching`
+(`PurchaseInvoiceAutoMatchingFlag`, off by default, see `feature-flags-and-tenant-upgrade.md`): while it is off for the
+account the hook does nothing and the Inbox answer carries `matching: []` (also on `alreadyConfirmed`). Before a
+PURCHASE invoice is completed, every eligible line is
+linked to the vendor receipt lines (`M_InOutLine`) and order lines (`C_OrderLine`) that still have quantity to
+invoice. It is a `ProcessInvoiceHook.preProcess` (`InvoiceCompletionMatchingHook`, acts only for `strDocAction = CO`,
+`!isSalesTransaction()` and a target document type of base type `API`: never a return, a rectificative or a credit memo `APC`) that delegates to
+`PurchaseInvoiceMatchingService`; the rules are pure logic in `PurchaseInvoiceMatchingPlanner`, the line split
+arithmetic in `InvoiceLineSplitSupport`. So it runs for EVERY completion that goes through `ProcessInvoiceUtil`:
+the Invoice Inbox confirm, REST, batch, MCP and the classic window.
+- **It writes only `C_InvoiceLine.M_InOutLine_ID` and `C_OrderLine_ID`** (a receipt line's own order line when it
+  has one), plus the extra lines of a split. `C_INVOICE_POST` then creates `M_MatchInv` / `M_MatchPO` and moves the
+  invoiced quantities; the engine never inserts a match row. A line that already has either link is never touched
+  (the idempotency guard), and counts against the same receipt / order line for the other lines of the invoice.
+- **Eligible lines**: active, a stocked item (`ProductType = I`) with its unit, quantity > 0, no charge, not the
+  total-discount product, no link yet.
+- **Candidates**: `CO` receipts and orders of the invoice's vendor, same product, unit and invoice currency (a
+  receipt is compared through its order line, else through its own `etgoCurrency`), purchase side, not return, not
+  logistic, in the client of the invoice and in an organization that is in the natural tree of the invoice's
+  organization AND readable by the role. The organization filter is in the SQL on purpose: the work runs in
+  admin mode, where the DAL filters nothing.
+- **Pending** is the effective pending: `min(receipt pending, order-line pending)` for a receipt line with an order
+  line (receipt: `abs(MovementQty) - sum(M_MatchInv.Qty)` over non-draft invoices; order line: `QtyOrdered -
+  QtyInvoiced`), the line's own otherwise, each reduced by a ledger shared by all lines of the invoice. Drafts of
+  other documents do NOT reserve quantity: the first to confirm wins. This is deliberately not
+  `NeoInvoiceSupport.computePendingQtyPerLineOrThrow` (it reserves per order line and ignores completed order-only
+  invoices).
+- **Allocation**, per line in line order: an exact-quantity receipt candidate (several: the one priced like the
+  line, else the oldest); otherwise receipts oldest first, splitting the line; ORDER lines only when no receipt
+  candidate has pending; what no candidate can take stays an unlinked line; no candidate at all writes nothing.
+  Candidate order is deterministic: `movementdate` (orders: `dateordered`), `created`, `documentno`, line, id.
+- **Lines that are never split** (declared limit): a line is NOT splittable when a tax that rounds per line
+  (`C_Tax.DocTaxAmount = 'L'`: its own tax, the member taxes of a summary tax or any `C_InvoiceLineTax` row it
+  already holds) applies to it, because each piece rounds its tax on its own and `c_invoicetax` / `grandtotal`
+  would drift by a cent from the total the inbox verified (measured: about one split in four at 21 %, always 0.01;
+  `DocTaxAmount = 'D'` is unaffected), or when it has rows in `C_InvoiceLine_AcctDimension` or `C_InvoiceLine_Offer`,
+  which a copy would not follow. Such a line is matched whole or not at all: an exact match (same rule as any line),
+  else the FIRST candidate in age order whose pending takes the whole quantity, even when it is younger than an older
+  candidate with less pending (a 60-unit line with receipts of 30 and 100 links to the 100). If none can, the line
+  stays unlinked and nothing is written for it.
+- **BOM parents** (declared limit): purchase lines that are BOM parents with exploded children
+  (`C_InvoiceLine.BOM_Parent_ID`) are not specially handled (rare on purchase invoices): each line is matched on its own
+  product like any other.
+- **Split**: segment 1 stays on the original line (it keeps its identity), every other segment (and the unlinked
+  remainder) is a DAL copy of it (`DalUtil.copy`) with the Inbox OCR memory column cleared (the original keeps it,
+  so the product ranking gets no extra votes); net, taxable and gross amounts and the order / operative
+  quantity are shared by quantity with cumulative rounding (piece i = round(total * cumQty_i / Q) minus the
+  rounded running share, never negative for a positive total), the last piece closing to the exact total. A
+  copy takes the next free line number right after the original (`L+1`, `L+2`, ...); when there is no gap the whole
+  invoice is renumbered in steps of 10.
+- **Locks**: the candidate `m_inoutline` rows, then the `c_orderline` rows, ascending ids, `FOR NO KEY UPDATE`
+  (`DocumentLineImport.lockInOutLines` / `lockOrderLines`), under a bounded wait (`SET LOCAL lock_timeout = 5s`
+  for the lock phase only: it is transaction-scoped, reverted by the savepoint rollback and restored to its previous
+  value once the locks are taken), and the pending is read again after the lock. A deadlock, serialization failure
+  or lock timeout (SQLSTATE `55P03`) while taking the locks is retried once inside a savepoint (the retry is only
+  safe where nothing has been written yet); a second failure ends in the normal failure path below instead of
+  waiting forever.
+- **Failure**: an unexpected failure propagates and the completion fails as a whole (Inbox: the row goes to
+  `CONFIRM_FAILED`, retryable). `InvoiceCompletionService` now calls `NeoErrorResponses.rollbackUnlessBatchOwned()`
+  on EVERY non-success answer, because the core process does not roll back when another hook (or the BP currency
+  check that follows all hooks) refuses after our write. The classic window keeps that residual risk. **That
+  rollback is NOT behind the `purchase-invoice-auto-matching` flag**: it applies to EVERY invoice completion
+  (sales included) on REST, MCP and the Inbox; a batch keeps owning its transaction (`rollbackUnlessBatchOwned` is a
+  no-op there). See the declared divergence in §4.12.9. Declared
+  limits: the standard completion does not cap over-matching across invoices (core, unchanged), so a concurrent
+  standard completion on the same receipt line is not refused; invoice lines created through CRUD with links
+  already set bypass the engine by design (their quantity is counted in the ledger).
 - **Guards**, in order: the `invoice-inbox` flag (403 `feature_disabled`), window access (403
   `access_denied`) and writable organization (403 `org_not_allowed`), both BEFORE admin mode; the row,
   `SELECT ... FOR UPDATE` and judged again after the lock (404 `not_found`); status in `PENDING_REVIEW` or
@@ -8183,6 +8259,32 @@ this fix.
 ---
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
+
+> **Purchase auto-matching: every channel runs the engine, only the Inbox returns the per-line result (ETP-6520).**
+> Completing a purchase invoice links its lines to vendor receipt / order lines in a
+> `ProcessInvoiceHook.preProcess` (`InvoiceCompletionMatchingHook`), so REST (single and batch), MCP and the classic
+> window all get the same links and the same `M_MatchInv` / `M_MatchPO` rows. The per-line `matching` answer
+> (links and unlinked quantity) exists ONLY in the Invoice Inbox `confirm` answer; the REST header
+> `documentAction`, the create-and-complete actions and MCP answer exactly what they answered before, so an agent
+> that completes a purchase invoice is not told which lines were linked (the links are readable afterwards
+> on the invoice lines). Declared limits: the standard completion (core) does not cap over-matching
+> across invoices, so the engine does not cap it either beyond its own locks, and a concurrent standard completion
+> on the same receipt line is not refused; the classic window keeps the residual risk that a refusal by another hook
+> after the engine's write does not roll back (NEO rolls back on any non-success, in
+> `InvoiceCompletionService`); invoice lines created through CRUD
+> with the links already set bypass the engine.
+>
+> **Not behind the flag: a refused completion is now rolled back (ETP-6520).** `InvoiceCompletionService` calls
+> `NeoErrorResponses.rollbackUnlessBatchOwned()` on every non-200 answer, for EVERY invoice completion (sales
+> included) on REST, MCP and the Inbox, whether or not `purchase-invoice-auto-matching` is on; a batch keeps owning
+> its transaction (no-op there). What changed: core `ProcessInvoiceUtil` returns WITHOUT rollback when a
+> `preProcess` hook refuses, on the BP currency check and on a hook exception, and the NEO request layer
+> (`DalRequestFilter`) commits an error response. Before ETP-6520, whatever the request had written before the
+> refusal (the total-discount line, the SII `claveTipo` / `tipoRectif` corrections of `RectificationFiscalCodeGuard`,
+> the Verifactu native UPDATE, `documentAction = 'CO'`) was committed; now it is discarded and the invoice stays as
+> it was. **Unverified:** no runtime check that nothing relies on those writes surviving; the Verifactu
+> `GenerateRF` / `AccountingAdjuster` `preProcess` writes were not inspected; the MCP route is not confirmed to
+> share the DAL filter.
 
 > **Declared divergence: the MCP `steps` form (ETP-6567).** `etendo_batch` with `steps` exists only on the
 > MCP, only behind the per-account flag `mcp-batch-steps`, and is **not atomic** (each step commits by itself);

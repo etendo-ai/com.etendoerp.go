@@ -26,6 +26,7 @@ import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
@@ -58,7 +59,9 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups;
  * already confirmed answers {@code alreadyConfirmed: true} and emits nothing.</p>
  *
  * <p>Answers: 200 {@code {id, status, invoice {id, documentNo, identifier}, adjusted, createdVendor,
- * createdProducts, alreadyConfirmed}}; refusals 403 {@code access_denied} / {@code org_not_allowed} /
+ * createdProducts, alreadyConfirmed, totalMismatch, matching}} (ETP-6520: {@code matching}, the
+ * per-line links to receipts and orders, see {@link PurchaseInvoiceMatchingReport}; always present on a
+ * success); refusals 403 {@code access_denied} / {@code org_not_allowed} /
  * {@code QUOTA_EXCEEDED}, 404 {@code not_found}, 409 {@code not_confirmable} / {@code stale_document},
  * 422 {@code not_valid} / {@code duplicate_invoice} / {@code missing_exchange_rate} /
  * {@code price_list_tax_included} / {@code vendor_address_missing} /
@@ -82,6 +85,8 @@ final class InvoiceInboxConfirm {
   private static final String KEY_UPDATED = "updated";
   private static final String KEY_TIMING = "timing";
   private static final String KEY_SHARE_MS = "shareMs";
+  /** The per-line result of the purchase auto-matching (ETP-6520); always present on a success. */
+  static final String KEY_MATCHING = "matching";
 
   private InvoiceInboxConfirm() {
   }
@@ -159,7 +164,8 @@ final class InvoiceInboxConfirm {
           InvoiceInboxConfirmClaim.STATUS_CONFIRMED, "invoice",
           new JSONObject(Map.of("id", done.invoiceId)), "adjusted", done.adjusted,
           "createdVendor", done.createdVendor, "createdProducts", done.createdProducts,
-          "alreadyConfirmed", true, "totalMismatch", done.totalMismatch)));
+          "alreadyConfirmed", true, "totalMismatch", done.totalMismatch,
+          KEY_MATCHING, done.matchingOrRead())));
     }
   }
 
@@ -200,13 +206,19 @@ final class InvoiceInboxConfirm {
       throws JSONException {
     Invoice invoice = OBDal.getInstance().get(Invoice.class, done.invoiceId);
     return NeoResponse.ok(answer(rowId, invoice, done.adjusted, done.createdVendor,
-        done.createdProducts, false, done.totalMismatch));
+        done.createdProducts, false, done.totalMismatch, done.matchingOrRead()));
   }
 
   private static NeoResponse answerAlready(IncomingDocument row) throws JSONException {
     return NeoResponse.ok(answer(row.getId(), row.getInvoice(),
         Boolean.TRUE.equals(row.isAdjusted()), false, 0, true,
-        totalMismatchOf(row)));
+        totalMismatchOf(row), alreadyMatching(row)));
+  }
+
+  /** The matching of the confirmed invoice, for the replay; empty when the row has no invoice. */
+  private static JSONArray alreadyMatching(IncomingDocument row) {
+    return row.getInvoice() == null ? new JSONArray()
+        : PurchaseInvoiceMatchingReport.forInvoiceOrEmpty(row.getInvoice().getId());
   }
 
   private static boolean totalMismatchOf(IncomingDocument row) throws JSONException {
@@ -217,8 +229,8 @@ final class InvoiceInboxConfirm {
 
   /** The 200 body; the id is the inbox row's, as the other actions of the inbox answer. */
   private static JSONObject answer(String rowId, Invoice invoice, boolean adjusted,
-      boolean createdVendor, int createdProducts, boolean already, boolean totalMismatch)
-      throws JSONException {
+      boolean createdVendor, int createdProducts, boolean already, boolean totalMismatch,
+      JSONArray matching) throws JSONException {
     return new JSONObject().put("id", rowId)
         .put("status", InvoiceInboxConfirmClaim.STATUS_CONFIRMED)
         .put("invoice", invoice == null ? JSONObject.NULL
@@ -227,7 +239,7 @@ final class InvoiceInboxConfirm {
                 .put("identifier", invoice.getIdentifier()))
         .put("adjusted", adjusted).put("createdVendor", createdVendor)
         .put("createdProducts", createdProducts).put("alreadyConfirmed", already)
-        .put("totalMismatch", totalMismatch);
+        .put("totalMismatch", totalMismatch).put(KEY_MATCHING, matching);
   }
 
   /** What a request carries: the stale-check token and the dialog share of the batch, in ms. */
