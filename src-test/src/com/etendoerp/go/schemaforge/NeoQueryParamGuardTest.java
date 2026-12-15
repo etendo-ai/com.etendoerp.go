@@ -24,6 +24,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
@@ -246,5 +247,52 @@ public class NeoQueryParamGuardTest {
     assertEquals(SUMMARY, refused(SUMMARY, "[\"sum\"]"));
     assertEquals(SUMMARY, refused(SUMMARY, "{\"amount\":[\"sum\"]}"));
     assertEquals(SUMMARY, refused(SUMMARY, "{\"amount\":\"COUNT\"}"));
+  }
+
+  // ─── long values: no stack overflow (Sonar java:S5998) ──────────────────────
+
+  /** The production thread stack ({@code -Xss1m}). */
+  private static final long PROD_STACK_BYTES = 1L << 20;
+  /** About 4000 characters, 2000 path segments: fits in a GET query string. */
+  private static final String LONG_PATH = "a" + ".a".repeat(2000);
+
+  /** Runs {@code check} on a thread with the production stack and returns what it returned. */
+  private static String onProdStack(java.util.function.Supplier<String> check) throws Exception {
+    AtomicReference<Object> outcome = new AtomicReference<>();
+    Thread thread = new Thread(null, () -> {
+      try {
+        outcome.set(String.valueOf(check.get()));
+      } catch (Throwable t) { // NOSONAR the test reports the Error instead of dying with the thread
+        outcome.set(t);
+      }
+    }, "guard-prod-stack", PROD_STACK_BYTES);
+    thread.start();
+    thread.join();
+    Object result = outcome.get();
+    assertFalse("the guard threw " + result, result instanceof Throwable);
+    return (String) result;
+  }
+
+  @Test
+  public void aLongMultiSegmentSortIsRefusedWithoutAnError() throws Exception {
+    assertEquals(SORT_BY, onProdStack(() -> refused(SORT_BY, LONG_PATH)));
+    assertEquals("_orderBy", onProdStack(() -> refused("_orderBy", "-" + LONG_PATH + " desc")));
+    assertEquals("false",
+        onProdStack(() -> String.valueOf(NeoQueryParamGuard.isPlainSortExpression(LONG_PATH))));
+  }
+
+  @Test
+  public void aLongMultiSegmentSummaryKeyIsRefusedWithoutAnError() throws Exception {
+    assertEquals(SUMMARY,
+        onProdStack(() -> refused(SUMMARY, "{\"" + LONG_PATH + "\":\"count\"}")));
+  }
+
+  @Test
+  public void aSortAndSummaryKeyUpToTheCapAreStillMatched() throws Exception {
+    // 1023 characters: the documented cap is 1024 (neo-headless.md §7)
+    String atCap = "a" + ".a".repeat(511);
+    assertEquals("null", onProdStack(() -> refused(SORT_BY, atCap)));
+    assertEquals("null", onProdStack(() -> refused(SUMMARY, "{\"" + atCap + "\":\"sum\"}")));
+    assertEquals(SORT_BY, refused(SORT_BY, atCap + "a.a"));
   }
 }

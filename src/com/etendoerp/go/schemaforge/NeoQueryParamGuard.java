@@ -84,13 +84,22 @@ public final class NeoQueryParamGuard {
 
   /**
    * One property path as core spells it in a sort or summary key: identifiers joined by {@code .}
-   * or {@code $} ({@code DalUtil.FIELDSEPARATOR}), including {@code x$_identifier}.
+   * or {@code $} ({@code DalUtil.FIELDSEPARATOR}), including {@code x$_identifier}. Possessive
+   * quantifiers: a backtracking repeated group recurses once per segment and a long path overflows
+   * the thread stack (Sonar java:S5998); the possessive form is matched iteratively. No segment can
+   * end in {@code .}, so giving nothing back never loses a match.
    */
-  private static final String PATH = "[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*";
+  private static final String PATH =
+      "[A-Za-z_$][A-Za-z0-9_$]*+(?:\\.[A-Za-z_$][A-Za-z0-9_$]*+)*+";
   private static final Pattern PROPERTY_PATH = Pattern.compile(PATH);
   /** One sort token: optional {@code -}, a path, optional single-space {@code asc}/{@code desc}. */
   private static final Pattern SORT_TOKEN = Pattern.compile(
       "-?" + PATH + "(?: (?i:asc|desc))?");
+  /**
+   * Longest {@code _sortBy}/{@code _orderBy} value and {@code _summary} key accepted. A real one is
+   * a handful of paths of a few dozen characters; 1024 leaves ten times that and bounds the work.
+   */
+  static final int MAX_PATH_EXPRESSION_LENGTH = 1024;
 
   private NeoQueryParamGuard() {
   }
@@ -140,7 +149,8 @@ public final class NeoQueryParamGuard {
   /**
    * Whether a sort expression is a comma-separated list of plain property paths, each optionally
    * prefixed with {@code -} or followed by one space and {@code asc}/{@code desc}. Blank tokens
-   * are ignored. Anything with brackets, operators or further words is not plain.
+   * are ignored. Anything with brackets, operators or further words, or longer than
+   * {@link #MAX_PATH_EXPRESSION_LENGTH}, is not plain.
    *
    * @param sortBy the {@code _sortBy}/{@code _orderBy} value or an MCP {@code orderBy}
    * @return {@code true} for a blank value or a plain list
@@ -148,6 +158,9 @@ public final class NeoQueryParamGuard {
   public static boolean isPlainSortExpression(String sortBy) {
     if (StringUtils.isBlank(sortBy)) {
       return true;
+    }
+    if (sortBy.length() > MAX_PATH_EXPRESSION_LENGTH) {
+      return false;
     }
     for (String token : sortBy.split(",", -1)) {
       String trimmed = token.trim();
@@ -279,7 +292,8 @@ public final class NeoQueryParamGuard {
       while (keys.hasNext()) {
         String key = String.valueOf(keys.next());
         Object function = summary.get(key);
-        if (!PROPERTY_PATH.matcher(key).matches() || !(function instanceof String)
+        if (key.length() > MAX_PATH_EXPRESSION_LENGTH || !PROPERTY_PATH.matcher(key).matches()
+            || !(function instanceof String)
             || !SUMMARY_FUNCTIONS.contains(function)) {
           return false;
         }

@@ -12663,8 +12663,13 @@ they name no spec, entity or field. `NeoQueryParamGuard` holds them:
 | Parameter | Accepted | Refused |
 |---|---|---|
 | `criteria` | the grid clauses: a leaf names its `fieldName`; `and` / `or` / `not` composites (with or without `_constructor`) nest further clauses, at any depth | a clause with `operator: "exists"` (any case) or an `existsQuery` key, at any depth; a leaf with no `fieldName`; the separator `__;__` anywhere, as received or in the text written back from the parsed value (so also when spelled with JSON `\u` escapes); core splits on it without regard to quoting; text that does not parse |
-| `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` or followed by one space and `asc`/`desc` | anything else: brackets, functions, operators, extra words |
-| `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` | any other function, a key that is not a property path, a value that is not a string |
+| `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` or followed by one space and `asc`/`desc` | anything else: brackets, functions, operators, extra words; a value longer than 1024 characters |
+| `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` | any other function, a key that is not a property path or is longer than 1024 characters, a value that is not a string |
+
+**Long values.** The 1024-character cap on a sort value and a summary key is about ten times the
+longest real one. It bounds the work the gate does on input that fits in a GET query string; the
+path pattern itself uses possessive quantifiers, so matching is iterative and a long path cannot
+overflow the request thread's stack (`-Xss1m`) into a `StackOverflowError` instead of the `400`.
 
 **The answer** is `400` with `error.code: "query_parameter_refused"` and
 `error.messageKeys: ["ETGO_QueryParamRefused"]` (catalog key in `neo_hints_{en,es}.properties`, no
