@@ -88,6 +88,8 @@ import com.etendoerp.go.schemaforge.util.RoleAccessMatrix;
  *   <li>{@code handle()} routing — wrong HTTP method and wrong entity name both
  *       respond 405; missing query parameters respond 400.</li>
  * </ul>
+ *
+ * @covers com.etendoerp.go.schemaforge.Fiscal303BoxesHandler
  */
 public class Fiscal303BoxesHandlerTest {
 
@@ -1563,6 +1565,184 @@ public class Fiscal303BoxesHandlerTest {
     assertBd("-8.00",  result.boxes.get(15));
     // 210.00 + (-8.00) = 202.00 — plain sum, not a further-adjusted/double-counted value.
     assertBd("202.00", result.boxes.get(27));
+  }
+
+  /**
+   * Amounts converted from a foreign currency arrive from {@code calculateAmountsMap} with many
+   * decimals. Every casilla must come out rounded to cents (scale 2, HALF_UP), as the classic
+   * engine writes it into the AEAT file ({@code NumericAmount303}), and so must the totals.
+   */
+  @Test
+  public void testComputeBoxes_longDecimalConvertedAmount_boxesRoundedToCents() {
+    Organization org = mock(Organization.class);
+    TaxReport taxReport = mock(TaxReport.class);
+    when(taxReport.getId()).thenReturn("test-report-id");
+    List<Period> periods = Collections.emptyList();
+    AEAT303CalculationsHelper helper = mock(AEAT303CalculationsHelper.class);
+    AEAT303Report2014Dao dao303 = mock(AEAT303Report2014Dao.class);
+    when(dao303.getTaxReportParameter(any(TaxReport.class), anyString(), anyString()))
+        .thenReturn(null);
+
+    TaxReportParameter param = mock(TaxReportParameter.class);
+    TaxRate rate = mock(TaxRate.class);
+    when(rate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_SALES"), eq("VAT_SALES_GENERAL")))
+        .thenReturn(param);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(), eq(param)))
+        .thenReturn(Collections.singletonList(rate));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_NORMAL)))
+        .thenReturn(amounts("166.45884717271880", "34.96074266921970"));
+
+    ComputeResult result = handler.computeBoxes(org, taxReport, periods, helper, dao303);
+
+    assertEquals(new BigDecimal("166.46"), result.boxes.get(7));
+    assertEquals(new BigDecimal("34.96"), result.boxes.get(9));
+    assertEquals(new BigDecimal("34.96"), result.boxes.get(27));
+    assertEquals(new BigDecimal("34.96"), result.boxes.get(46));
+  }
+
+  /**
+   * Box 27 is the sum of the ROUNDED cuota casillas, exactly as the classic file computes it
+   * ({@code AEAT303Report2014#getLineByPercentage} adds {@code NumericAmount303.getAmount()} of
+   * each line to the total) — not the rounding of the unrounded sum. With box 9 = 10.005 and
+   * box 15 = 10.005, each casilla is 10.01 and box 27 must be 20.02, not round(20.010) = 20.01.
+   */
+  @Test
+  public void testComputeBoxes_totalIsSumOfRoundedCasillas_matchesClassicFile() {
+    Organization org = mock(Organization.class);
+    TaxReport taxReport = mock(TaxReport.class);
+    when(taxReport.getId()).thenReturn("test-report-id");
+    List<Period> periods = Collections.emptyList();
+    AEAT303CalculationsHelper helper = mock(AEAT303CalculationsHelper.class);
+    AEAT303Report2014Dao dao303 = mock(AEAT303Report2014Dao.class);
+    when(dao303.getTaxReportParameter(any(TaxReport.class), anyString(), anyString()))
+        .thenReturn(null);
+
+    TaxReportParameter param = mock(TaxReportParameter.class);
+    TaxRate rate = mock(TaxRate.class);
+    when(rate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_SALES"), eq("VAT_SALES_GENERAL")))
+        .thenReturn(param);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(), eq(param)))
+        .thenReturn(Collections.singletonList(rate));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_NORMAL)))
+        .thenReturn(amounts("47.645", "10.005"));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_MEMO_AND_CORRECTIVE)))
+        .thenReturn(amounts("47.645", "10.005"));
+
+    ComputeResult result = handler.computeBoxes(org, taxReport, periods, helper, dao303);
+
+    assertEquals(new BigDecimal("10.01"), result.boxes.get(9));
+    assertEquals(new BigDecimal("10.01"), result.boxes.get(15));
+    assertEquals(new BigDecimal("20.02"), result.boxes.get(27));
+    assertEquals(new BigDecimal("20.02"), result.boxes.get(46));
+  }
+
+  /**
+   * A negative contribution on a half-cent boundary rounds HALF_UP away from zero, as the classic
+   * {@code NumericAmount303} does: -10.005 becomes -10.01, not -10.00.
+   */
+  @Test
+  public void testComputeBoxes_negativeHalfCentContribution_roundsAwayFromZero() {
+    ComputeResult result = computeWithSalesGeneral21(amounts("-47.645", "-10.005"));
+
+    assertEquals(new BigDecimal("-47.65"), result.boxes.get(7));
+    assertEquals(new BigDecimal("-10.01"), result.boxes.get(9));
+    assertEquals(new BigDecimal("-10.01"), result.boxes.get(27));
+  }
+
+  /**
+   * A contribution that rounds to zero cents (0.004) leaves its casilla absent — no key at all,
+   * exactly like an exact zero — and adds nothing to box 27.
+   */
+  @Test
+  public void testComputeBoxes_subCentContribution_leavesBoxAbsent() {
+    ComputeResult result = computeWithSalesGeneral21(amounts("0.004", "0.004"));
+
+    assertFalse(result.boxes.containsKey(7));
+    assertFalse(result.boxes.containsKey(9));
+    assertEquals(new BigDecimal("0.00"), result.boxes.get(27));
+  }
+
+  /**
+   * Box 45 is the sum of the ROUNDED deductible casillas and box 46 is 27 - 45 computed from the
+   * rounded values: two deductible casillas of 10.005 (box 29 normal, box 41 rectificación) give
+   * 45 = 20.02, not round(20.010) = 20.01; with box 9 = round(100.004) = 100.00, box 46 must be
+   * 79.98, not round(100.004 - 20.010) = 79.99, and 66/69/71 repeat that box 46.
+   */
+  @Test
+  public void testComputeBoxes_deductibleTotalIsSumOfRoundedCasillas_resultUsesRoundedValues() {
+    Organization org = mock(Organization.class);
+    TaxReport taxReport = mock(TaxReport.class);
+    when(taxReport.getId()).thenReturn("test-report-id");
+    List<Period> periods = Collections.emptyList();
+    AEAT303CalculationsHelper helper = mock(AEAT303CalculationsHelper.class);
+    AEAT303Report2014Dao dao303 = mock(AEAT303Report2014Dao.class);
+    when(dao303.getTaxReportParameter(any(TaxReport.class), anyString(), anyString()))
+        .thenReturn(null);
+
+    TaxReportParameter salesParam = mock(TaxReportParameter.class);
+    TaxRate salesRate = mock(TaxRate.class);
+    when(salesRate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_SALES"), eq("VAT_SALES_GENERAL")))
+        .thenReturn(salesParam);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(),
+        eq(salesParam))).thenReturn(Collections.singletonList(salesRate));
+
+    TaxReportParameter purchParam = mock(TaxReportParameter.class);
+    TaxRate purchRate = mock(TaxRate.class);
+    when(purchRate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_PURCHASE"), eq("Normal_Operations")))
+        .thenReturn(purchParam);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(),
+        eq(purchParam))).thenReturn(Collections.singletonList(purchRate));
+
+    when(helper.calculateAmountsMap(
+        argThat(list -> list != null && list.contains(salesRate)),
+        eq(InvoiceType.ONLY_NORMAL))).thenReturn(amounts("476.21", "100.004"));
+    when(helper.calculateAmountsMap(
+        argThat(list -> list != null && list.contains(purchRate)),
+        eq(InvoiceType.ONLY_NORMAL))).thenReturn(amounts("47.645", "10.005"));
+    when(helper.calculateAmountsMap(
+        argThat(list -> list != null && list.contains(purchRate)),
+        eq(InvoiceType.ONLY_MEMO_AND_CORRECTIVE))).thenReturn(amounts("47.645", "10.005"));
+
+    ComputeResult result = handler.computeBoxes(org, taxReport, periods, helper, dao303);
+
+    assertEquals(new BigDecimal("100.00"), result.boxes.get(9));
+    assertEquals(new BigDecimal("10.01"), result.boxes.get(29));
+    assertEquals(new BigDecimal("10.01"), result.boxes.get(41));
+    assertEquals(new BigDecimal("100.00"), result.boxes.get(27));
+    assertEquals(new BigDecimal("20.02"), result.boxes.get(45));
+    assertEquals(new BigDecimal("79.98"), result.boxes.get(46));
+    assertEquals(new BigDecimal("79.98"), result.boxes.get(66));
+    assertEquals(new BigDecimal("79.98"), result.boxes.get(69));
+    assertEquals(new BigDecimal("79.98"), result.boxes.get(71));
+  }
+
+  /**
+   * Runs {@code computeBoxes} with a single VAT_SALES_GENERAL 21% rate whose normal-invoice
+   * amounts are {@code normalAmounts} and no corrective activity.
+   */
+  private ComputeResult computeWithSalesGeneral21(Map<String, BigDecimal> normalAmounts) {
+    Organization org = mock(Organization.class);
+    TaxReport taxReport = mock(TaxReport.class);
+    when(taxReport.getId()).thenReturn("test-report-id");
+    AEAT303CalculationsHelper helper = mock(AEAT303CalculationsHelper.class);
+    AEAT303Report2014Dao dao303 = mock(AEAT303Report2014Dao.class);
+    when(dao303.getTaxReportParameter(any(TaxReport.class), anyString(), anyString()))
+        .thenReturn(null);
+
+    TaxReportParameter param = mock(TaxReportParameter.class);
+    TaxRate rate = mock(TaxRate.class);
+    when(rate.getRate()).thenReturn(new BigDecimal("21"));
+    when(dao303.getTaxReportParameter(eq(taxReport), eq("VAT_SALES"), eq("VAT_SALES_GENERAL")))
+        .thenReturn(param);
+    when(dao303.get303Taxes(eq("test-report-id"), anyString(), anyString(), anyString(), eq(param)))
+        .thenReturn(Collections.singletonList(rate));
+    when(helper.calculateAmountsMap(any(), eq(InvoiceType.ONLY_NORMAL))).thenReturn(normalAmounts);
+
+    return handler.computeBoxes(org, taxReport, Collections.<Period>emptyList(), helper, dao303);
   }
 
   // ── computePreOct2024EcDominantRate — regression: dominant-rate selection must also use

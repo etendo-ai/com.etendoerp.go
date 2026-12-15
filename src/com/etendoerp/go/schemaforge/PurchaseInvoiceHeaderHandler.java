@@ -215,6 +215,24 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
+  /** Tells an agent refused a PIS action what to do instead (ETP-6641). */
+  @Override
+  public String agentExcludedReason(String action) {
+    return PaymentActionHandlerSupport.agentExcludedReason(action);
+  }
+
+  /**
+   * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
+   * for the caller (ETP-6709), as the window hides them.
+   *
+   * @return the field names to withhold
+   */
+  @Override
+  public Set<String> schemaWithheldFields() {
+    return InactiveDimensionFence.withheldFields(Invoice.ENTITY_NAME,
+        InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES);
+  }
+
   /**
    * The answers given before anything is captured or written: the read-only actions and selectors
    * this header serves itself, then the write guards. {@code null} lets the request continue.
@@ -240,6 +258,12 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
         InvoicePostingGate.checkHeaderRequest(context, completedEditableHeaderFields());
     if (invoiceGuard != null) {
       return invoiceGuard;
+    }
+    // ETP-6709: no value for a dimension the accounting schema has deactivated, as the UI hides it.
+    NeoResponse dimensionInactive = InactiveDimensionFence.checkWrite(context,
+        InactiveDimensionFence.PURCHASE_INVOICE_DOC_BASE_TYPES, null);
+    if (dimensionInactive != null) {
+      return dimensionInactive;
     }
     // ETP-6284: "Importación con DUA" on → DUA and DUA date required (unless Multiple DUA).
     return PurchaseInvoiceImportDua.checkHeaderWrite(context);

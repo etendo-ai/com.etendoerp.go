@@ -138,14 +138,31 @@ final class InvoiceInboxConfirmWork {
     final boolean createdVendor;
     final int createdProducts;
     final boolean totalMismatch;
+    /**
+     * ETP-6520: what the purchase auto-matching left on each line of the committed invoice, read
+     * from the persisted rows ({@link PurchaseInvoiceMatchingReport}); {@code null} when the
+     * producer did not read it, in which case {@link #matchingOrRead()} reads it.
+     */
+    final JSONArray matching;
 
     Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
         boolean totalMismatch) {
+      this(invoiceId, adjusted, createdVendor, createdProducts, totalMismatch, null);
+    }
+
+    Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
+        boolean totalMismatch, JSONArray matching) {
       this.totalMismatch = totalMismatch;
       this.invoiceId = invoiceId;
       this.adjusted = adjusted;
       this.createdVendor = createdVendor;
       this.createdProducts = createdProducts;
+      this.matching = matching;
+    }
+
+    /** The per-line matching of the invoice: the one this unit read, else read now; never null. */
+    JSONArray matchingOrRead() {
+      return matching != null ? matching : PurchaseInvoiceMatchingReport.forInvoiceOrEmpty(invoiceId);
     }
   }
 
@@ -197,7 +214,10 @@ final class InvoiceInboxConfirmWork {
       work.completeInvoice(invoiceId);
       // From here the unit is committed: nothing below may fail the confirmation.
       afterCommit();
-      return new Done(invoiceId, adjusted, work.createdVendor, work.productIds.size(), mismatch);
+      // Read-only, and never failing: it is information about a document already committed.
+      JSONArray matching = PurchaseInvoiceMatchingReport.forInvoiceOrEmpty(invoiceId);
+      return new Done(invoiceId, adjusted, work.createdVendor, work.productIds.size(), mismatch,
+          matching);
     } catch (JSONException | IOException e) {
       log.warn("Inbox confirm: the unit failed: {}", e.getMessage());
       throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.COMPLETION_ERROR));
@@ -258,11 +278,24 @@ final class InvoiceInboxConfirmWork {
       return;
     }
     JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
+    List<InvoiceInboxConfirmSeeds.CountryRow> countries = InvoiceInboxLiveChecks.countries();
     String countryId = InvoiceInboxConfirmSeeds.countryId(
-        extracted == null ? "" : extracted.optString(InvoiceInboxConfirmSeeds.K_COUNTRY, ""),
-        InvoiceInboxLiveChecks.countries());
-    if (!S_NEW.equals(vendor.optString(K_STATE, ""))
-        || !InvoiceInboxConfirmSeeds.hasUsableAddress(extracted) || countryId == null) {
+        InvoiceInboxConfirmSeeds.printedCountry(extracted), countries);
+    if (!S_NEW.equals(vendor.optString(K_STATE, ""))) {
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    // The same rule the review told (ETP-6361): an identifier with the fields, never the raw
+    // "Missing required field(s): streetName" of the address handler.
+    InvoiceInboxAddressGap gap = InvoiceInboxAddressGap.of(extracted,
+        InvoiceInboxApplyVendorAddress.structuredEnabled(), () -> countries);
+    if (gap != null) {
+      // flag off: the refusal as before the flag; flag on: the identifier with the fields
+      if (gap.structured()) {
+        throw new Stop(gap.failure());
+      }
+      throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
+    }
+    if (countryId == null) {
       throw new Stop(InvoiceInboxConfirmChecks.vendorAddressMissing());
     }
     boolean categoryType = ContactTypeRules.isEnabled();
@@ -275,9 +308,25 @@ final class InvoiceInboxConfirmWork {
     ops.put(op(OP_VENDOR, SPEC_CONTACTS, K_BUSINESS_PARTNER, null, withOrganization(
         InvoiceInboxConfirmSeeds.vendorBody(extracted, categoryType, category))));
     ops.put(op(OP_ADDRESS, SPEC_CONTACTS, "locationAddress", OP_VENDOR,
-        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId)
+        InvoiceInboxConfirmSeeds.addressBody(extracted, countryId,
+            checkedRegion(extracted, countryId))
             .put(K_BUSINESS_PARTNER, BatchService.REF_PREFIX + OP_VENDOR)));
     createdVendor = true;
+  }
+
+  /**
+   * The region of the address to create (ETP-6361): the stored one only while it still exists, is
+   * usable and belongs to the address' country; a stale or foreign one is left out rather than
+   * failing the confirm or storing an inconsistent address.
+   */
+  private String checkedRegion(JSONObject extracted, String countryId) {
+    String regionId = extracted == null ? "" : extracted.optString(InvoiceInboxConfirmSeeds.K_REGION,
+        "");
+    if (StringUtils.isBlank(regionId)) {
+      return null;
+    }
+    return lookups.regionById(regionId).filter(region -> countryId.equals(region.countryId()))
+        .map(OcrLookups.RegionRef::id).orElse(null);
   }
 
   private void planProducts(JSONArray ops) throws JSONException {
@@ -583,10 +632,22 @@ final class InvoiceInboxConfirmWork {
       return InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.SEARCH_KEY_EXISTS,
           java.util.Arrays.copyOf(params, i));
     }
+    List<String> missing = missingOf(result);
+    // Only under the structured rule: with the flag off the failure stays the generic step_failed
+    // with the handler's own text, exactly as before ETP-6361.
+    if (InvoiceInboxFailureDetail.STEP_VENDOR_ADDRESS.equals(
+        step.get(InvoiceInboxFailureDetail.P_STEP))
+        && InvoiceInboxApplyVendorAddress.structuredEnabled()) {
+      List<String> required = missing.isEmpty() ? InvoiceInboxAddressGap.requiredIn(reason)
+          : missing;
+      if (!required.isEmpty()) {
+        // the address handler refused required fields: report them as the review names them
+        return InvoiceInboxAddressGap.incomplete(required);
+      }
+    }
     params[i++] = InvoiceInboxFailureDetail.P_REASON;
     params[i++] = reason;
     params[i++] = InvoiceInboxFailureDetail.P_MISSING;
-    List<String> missing = missingOf(result);
     // an empty list stays out of the params, exactly as the former null did
     params[i++] = missing.isEmpty() ? null : missing;
     params[i++] = InvoiceInboxFailureDetail.P_MESSAGE_KEYS;

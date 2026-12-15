@@ -18,9 +18,24 @@
 package com.etendoerp.go.attributes;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,6 +53,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONObject;
 
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.hql.internal.ast.ASTQueryTranslatorFactory;
@@ -46,6 +69,8 @@ import org.hibernate.query.Query;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.Answers;
+import org.mockito.MockedStatic;
 import org.openbravo.base.provider.OBProvider;
 import org.openbravo.base.weld.test.WeldBaseTest;
 import org.openbravo.dal.core.DalUtil;
@@ -56,6 +81,11 @@ import org.openbravo.model.common.plm.Product;
 import org.openbravo.model.common.plm.ProductCategory;
 
 import com.etendoerp.go.schemaforge.NeoContext;
+import com.etendoerp.go.schemaforge.NeoRefusalException;
+import com.etendoerp.go.schemaforge.NeoResponse;
+import com.etendoerp.go.schemaforge.NeoServlet;
+import com.etendoerp.go.schemaforge.data.SFSpec;
+import com.etendoerp.go.schemaforge.NeoListAggregateQuery;
 import com.etendoerp.go.schemaforge.NeoListPage;
 import com.etendoerp.go.schemaforge.NeoExtensionChannel;
 import com.etendoerp.go.schemaforge.NeoReadPredicates;
@@ -67,10 +97,15 @@ import com.etendoerp.go.schemaforge.data.SFEntity;
  * Hibernate emits to {@code build/poc/*.sql}; this fixture is for query correctness, not scale measurements.
  *
  * @covers com.etendoerp.go.attributes.ConfigurableAttributeRules
+ * @covers com.etendoerp.go.attributes.AttributeListQuery
+ * @covers com.etendoerp.go.attributes.AttributeListHql
+ * @covers com.etendoerp.go.schemaforge.NeoListAggregateQuery
  */
 public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   private static final String CLIENT_A = "23C59575B9CF467C9620760EB255B389";
+  /** QA Testing sample client: another tenant, never readable from client A. */
+  private static final String CLIENT_B = "4028E6C72959682B01295A070852010D";
   private static final Path OUT = Path.of("build", "poc");
   private static final int PAGE = 50;
   private static final int MATCHING_PRODUCTS = PAGE * 4;
@@ -254,12 +289,18 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         + "\",\"prefix\":\"" + marker + "_\"}]", "attrSortDef", definitionId);
     AttributeListRequest request = AttributeListRequest.parse(params,
         id -> new AttributeListRequest.Definition(id, false, false, false));
-    AttributeListHql hql = AttributeListHql.build(request, "BusinessPartner", null,
-        List.of(CLIENT_A), Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
+    AttributeListHql hql = AttributeListHql.build(request,
+        Arrays.asList(OBContext.getOBContext().getReadableOrganizations()));
     Query<String> page = OBDal.getInstance().getSession()
-        .createQuery(hql.getIdsHql(), String.class);
+        .createQuery("select e.id from BusinessPartner e " + hql.getJoin() + " where e.client.id = :client and ("
+            + hql.getPredicate() + ") order by " + hql.getLeadingOrder() + ", e.id", String.class);
+    page.setParameter("client", CLIENT_A);
     for (Map.Entry<String, Object> bind : hql.getIdsBinds().entrySet()) {
-      page.setParameter(bind.getKey(), bind.getValue());
+      if (bind.getValue() instanceof Collection) {
+        page.setParameterList(bind.getKey(), (Collection<?>) bind.getValue());
+      } else {
+        page.setParameter(bind.getKey(), bind.getValue());
+      }
     }
     assertEquals(List.of(second, first), page.list());
 
@@ -309,12 +350,12 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         .queryParams(params)
         .build();
 
-    NeoListPage page = new CustomFieldsListContributor().listPage(context,
-        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+    NeoListPage page = listPage(context);
 
+    // Ties follow the list's own order: without _sortBy core orders by id, descending (its single-column rule).
     List<String> expectedIds = nativeIds("select v.record_id from etgo_attr_record_value v"
         + " where v.etgo_attr_def_id = '" + defNumber + "' and v.value_number between 100 and 110"
-        + " order by v.value_number desc, v.record_id asc limit 10");
+        + " order by v.value_number desc, v.record_id desc limit 10");
     assertEquals(expectedIds, page.getIds());
     assertEquals(MATCHING_PRODUCTS, page.getTotalRows());
   }
@@ -340,6 +381,295 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     assertEquals(Set.of(midnight, afternoon), new HashSet<>(range.getIds()));
   }
 
+  /**
+   * The attribute page starts from the list's own query, so the entity's read predicate (Product: no system category)
+   * and the session's readable clients still apply: a matching value on a hidden product or on another client's
+   * product is neither listed nor counted.
+   */
+  @Test
+  public void theAttributePageKeepsTheReadPredicateAndTheTenantFilters() {
+    String definition = newDefinition("rp", "N", 95);
+    String visible = newProduct("RP_VISIBLE");
+    String hidden = newProduct("RP_SYSCAT");
+    Product hiddenProduct = OBDal.getInstance().get(Product.class, hidden);
+    hiddenProduct.setProductCategory(OBDal.getInstance().get(ProductCategory.class, newCategory("SYSTEM", true)));
+    newValue(visible, definition, null, BigDecimal.ONE);
+    newValue(hidden, definition, null, BigDecimal.ONE);
+    OBDal.getInstance().flush();
+    OBDal.getInstance().commitAndClose();
+    Object[] otherClientProduct = (Object[]) OBDal.getInstance().getSession()
+        .createNativeQuery("select m_product_id, ad_org_id from m_product where ad_client_id = '" + CLIENT_B
+            + "' order by m_product_id limit 1").uniqueResult();
+    assertTrue("client B needs a product", otherClientProduct != null);
+    exec("insert into etgo_attr_record_value (etgo_attr_record_value_id, ad_client_id, ad_org_id, isactive, created,"
+        + " createdby, updated, updatedby, record_id, etgo_attr_def_id, value_number) values (get_uuid(), '" + CLIENT_B
+        + "', '" + otherClientProduct[1] + "', 'Y', now(), '100', now(), '100', '" + otherClientProduct[0] + "', '"
+        + definition + "', 1)");
+    asClientA();
+
+    NeoListPage page = dateListPage(Map.of("attrFilters",
+        "[{\"definitionId\":\"" + definition + "\",\"operator\":\"equals\",\"value\":1}]"));
+
+    assertEquals(List.of(visible), page.getIds());
+    assertEquals(1, page.getTotalRows());
+  }
+
+  /** A query-string id makes the request a read by id, which has no list read predicate: refused before any query. */
+  @Test
+  public void attributeParametersWithAQueryStringIdAreRefused() {
+    Map<String, String> params = new HashMap<>(Map.of("attrSortDef", defNumber, "id", sampleProduct,
+        "_noCount", "false"));
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).httpMethod("GET").queryParams(params).build();
+    try {
+      listPage(context);
+      fail("an attribute page with a query-string id must be refused");
+    } catch (NeoRefusalException e) {
+      assertEquals(AttributeListRequest.MSG_WITH_RECORD_ID, e.getMessageKey());
+      assertEquals(400, e.getResponse().getHttpStatus());
+    }
+  }
+
+  /**
+   * ETP-6591 (live QA BUG-3/BUG-5): a read by id is not a list, so attribute filter/sort parameters are refused on
+   * the REST path with a keyed 400, the same for the path id (it used to answer 200 and ignore them) and for a
+   * query-string id (it used to answer an untranslated message with no key).
+   */
+  @Test
+  public void attributeParametersOnAReadByIdAreRefusedWithAKeyedErrorOnTheRestPath() throws Exception {
+    for (boolean pathId : new boolean[] { true, false }) {
+      Map<String, String> query = new HashMap<>();
+      query.put("attrFilters", "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"isNotNull\"}]");
+      if (!pathId) {
+        query.put("id", sampleProduct);
+      }
+
+      RestCall call = restList(query, pathId ? sampleProduct : null);
+
+      assertEquals(call.body(), 400, call.response.getHttpStatus());
+      JSONObject error = call.response.getBody().getJSONObject("error");
+      assertEquals(call.body(), AttributeListRequest.CODE_WITH_RECORD_ID, error.getString("code"));
+      assertEquals(AttributeListRequest.MSG_WITH_RECORD_ID, error.getJSONArray("messageKeys").getString(0));
+    }
+  }
+
+  /** A malformed attribute filter answers a keyed 400 on the REST path, so the SPA and API clients read it translated. */
+  @Test
+  public void aMalformedAttributeFilterIsRefusedWithAKeyedErrorOnTheRestPath() throws Exception {
+    Map<String, String> query = new HashMap<>();
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber + "\",\"operator\":\"iContains\",\"value\":\"1\"}]");
+
+    RestCall call = restList(query);
+
+    assertEquals(call.body(), 400, call.response.getHttpStatus());
+    JSONObject error = call.response.getBody().getJSONObject("error");
+    assertEquals(call.body(), AttributeListRequest.CODE_INVALID_PARAMETER, error.getString("code"));
+    assertEquals(AttributeListRequest.MSG_OPERATOR_NOT_FOR_TYPE, error.getJSONArray("messageKeys").getString(0));
+  }
+
+  // ---- ETP-6591: through the real REST list path (NeoCrudHandler builds the DAL params) ----
+
+  /**
+   * The list's grid criteria on an FK path (core adds a {@code join_N} and binds {@code alias_N}) combine with an
+   * operator-form attribute filter: the page is the intersection, and the exact count equals the page.
+   */
+  @Test
+  public void anFkPathCriterionAndAnAttributeFilterCombineOnTheRestListPath() throws Exception {
+    String otherCategory = newCategory("_OTHER", false);
+    String first = newProductIn("FK_A", otherCategory);
+    String second = newProductIn("FK_B", otherCategory);
+    String outOfRange = newProductIn("FK_C", otherCategory);
+    newValue(first, defNumber, null, new BigDecimal("105"));
+    newValue(second, defNumber, null, new BigDecimal("107"));
+    newValue(outOfRange, defNumber, null, new BigDecimal("500"));
+    OBDal.getInstance().flush();
+
+    Map<String, String> query = new HashMap<>();
+    query.put("criteria", new JSONObject().put("_constructor", "AdvancedCriteria").put("operator", "and")
+        .put("criteria", new JSONArray().put(new JSONObject().put("fieldName", "productCategory$name")
+            .put("operator", "equals").put("value", marker + "_CATEGORY_OTHER")))
+        .toString());
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
+        + "\",\"operator\":\"between\",\"start\":100,\"end\":110}]");
+    query.put("_sortBy", "name");
+    query.put("_startRow", "0");
+    query.put("_endRow", "49");
+    query.put("_noCount", "false");
+
+    RestCall call = restList(query);
+
+    assertTrue("a list read runs the hooks", call.hooksCalled);
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    assertEquals(List.of(first, second), call.ids());
+    assertEquals(2, call.page().getInt("totalRows"));
+  }
+
+  /** With an attribute sort, rows that tie on the attribute value follow the list's own {@code _sortBy}. */
+  @Test
+  public void attributeSortTiesFollowTheListSortOnTheRestListPath() throws Exception {
+    Map<String, String> query = new HashMap<>();
+    query.put("attrSortDef", defNumber);
+    query.put("attrSortDir", "asc");
+    query.put("_sortBy", "-name");
+    query.put("_startRow", "0");
+    query.put("_endRow", "29");
+
+    RestCall call = restList(query);
+
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    List<String> expected = nativeIds("select v.record_id from etgo_attr_record_value v join m_product p"
+        + " on p.m_product_id = v.record_id where v.etgo_attr_def_id = '" + defNumber + "'"
+        + " order by v.value_number asc, p.name desc limit 30");
+    assertEquals(expected, call.ids());
+  }
+
+  /** A {@code _summary} fetch never reads the attribute parameters, so it is still refused rather than ignored. */
+  @Test
+  public void aSummaryFetchWithAttributeParametersIsStillRefusedOnTheRestListPath() throws Exception {
+    Map<String, String> query = new HashMap<>();
+    query.put("attrSortDef", defNumber);
+    query.put("_summary", "{\"name\":\"count\"}");
+
+    RestCall call = restList(query);
+
+    assertEquals(call.body(), 400, call.response.getHttpStatus());
+    assertEquals(AttributeListRequest.CODE_WITH_LIST_CRITERIA,
+        call.response.getBody().getJSONObject("error").getString("code"));
+  }
+
+  /** The REST {@code _distinct} value fetch is answered before the hooks and ignores the attribute parameters. */
+  @Test
+  public void theRestDistinctFetchIgnoresAttributeParameters() throws Exception {
+    Map<String, String> query = new HashMap<>();
+    query.put("_distinct", "searchKey");
+    query.put("criteria", new JSONObject().put("_constructor", "AdvancedCriteria").put("operator", "and")
+        .put("criteria", new JSONArray().put(new JSONObject().put("fieldName", "name")
+            .put("operator", "equals").put("value", marker + "_SAMPLE")))
+        .toString());
+    // The sample product's value of defNumber is 4: applying this filter would leave no value.
+    query.put("attrFilters", "[{\"definitionId\":\"" + defNumber
+        + "\",\"operator\":\"between\",\"start\":100,\"end\":110}]");
+
+    RestCall call = restList(query);
+
+    assertFalse("the distinct fetch never runs the hooks", call.hooksCalled);
+    assertEquals(call.body(), 200, call.response.getHttpStatus());
+    JSONArray data = call.page().getJSONArray("data");
+    assertEquals(data.toString(), 1, data.length());
+    assertTrue(data.toString(), data.toString().contains(marker + "_SAMPLE"));
+  }
+
+  /** The page size follows {@code _endRow} but is capped at 10000, which bounds the id list spliced into HQL. */
+  @Test
+  public void thePageSizeIsCappedAtTenThousand() {
+    Map<String, String> params = new HashMap<>(Map.of("attrSortDef", defNumber, "_startRow", "0",
+        "_endRow", "49999", "_noCount", "false"));
+    SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
+    NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
+        .adTab(header.getADTab()).queryParams(params).build();
+    String readPredicate = rememberListParams(context);
+    NeoListAggregateQuery list = spy(NeoListAggregateQuery.sortedOf(context));
+
+    NeoListPage page;
+    try (MockedStatic<NeoListAggregateQuery> lists = mockStatic(NeoListAggregateQuery.class, CALLS_REAL_METHODS)) {
+      lists.when(() -> NeoListAggregateQuery.sortedOf(same(context))).thenReturn(list);
+      page = new CustomFieldsListContributor().listPage(context, readPredicate);
+    }
+
+    verify(list).idsPage(any(), isNull(), any(), any(), eq(0), eq(10000));
+    assertEquals(Math.min(page.getTotalRows(), 10000L), page.getIds().size());
+  }
+
+  /** The response written by one REST call, and whether it went through the hook pipeline. */
+  private static final class RestCall {
+    private NeoResponse response;
+    private boolean hooksCalled;
+
+    JSONObject page() throws Exception {
+      return response.getBody().getJSONObject("response");
+    }
+
+    List<String> ids() throws Exception {
+      JSONArray data = page().getJSONArray("data");
+      List<String> ids = new ArrayList<>();
+      for (int i = 0; i < data.length(); i++) {
+        ids.add(data.getJSONObject(i).getString("id"));
+      }
+      return ids;
+    }
+
+    String body() {
+      return String.valueOf(response.getBody());
+    }
+  }
+
+  /**
+   * One REST list GET of the product header through {@code NeoCrudHandler.handleWindowEntityCrud}: only the
+   * servlet's HTTP seams are stubbed; the DAL params, the hook pipeline (custom-fields flag on), the default list path
+   * and the contributors are the real ones. They are package-private in {@code schemaforge}, hence the reflection.
+   */
+  private static RestCall restList(Map<String, String> query) throws Exception {
+    return restList(query, null);
+  }
+
+  /** {@link #restList(Map)} with an id in the path ({@code /product/<entity>/<recordId>}), or none when null. */
+  private static RestCall restList(Map<String, String> query, String recordId) throws Exception {
+    SFSpec spec = CustomFieldTargets.spec("product");
+    SFEntity header = CustomFieldTargets.header(spec);
+    Class<?> crudType = Class.forName("com.etendoerp.go.schemaforge.NeoCrudHandler");
+    Class<?> supportType = Class.forName("com.etendoerp.go.schemaforge.NeoServletSupport");
+    Method hooks = supportType.getDeclaredMethod("handleWithHooks", String.class, NeoContext.class, crudType);
+    hooks.setAccessible(true);
+    RestCall call = new RestCall();
+    AtomicReference<Object> handler = new AtomicReference<>();
+    AtomicBoolean hooksCalled = new AtomicBoolean();
+    NeoServlet servlet = mock(NeoServlet.class, inv -> {
+      switch (inv.getMethod().getName()) {
+        case "findEntity":
+          return header;
+        case "extractQueryParams":
+          return new HashMap<>(query);
+        case "handleWithHooks":
+          hooksCalled.set(true);
+          return invoke(hooks, null, inv.getArgument(0), inv.getArgument(1), handler.get());
+        case "writeResponse":
+          call.response = inv.getArgument(1);
+          return null;
+        case "sendError":
+          call.response = NeoResponse.error((int) inv.getArgument(1), (String) inv.getArgument(2));
+          return null;
+        default:
+          return Answers.RETURNS_DEFAULTS.answer(inv);
+      }
+    });
+    Constructor<?> crud = crudType.getDeclaredConstructor(NeoServlet.class);
+    crud.setAccessible(true);
+    handler.set(crud.newInstance(servlet));
+    Constructor<NeoServlet.NeoPathInfo> path = NeoServlet.NeoPathInfo.class.getDeclaredConstructor(String.class,
+        String.class, String.class);
+    path.setAccessible(true);
+    Method entityCrud = crudType.getDeclaredMethod("handleWindowEntityCrud", SFSpec.class,
+        NeoServlet.NeoPathInfo.class, String.class, HttpServletRequest.class, HttpServletResponse.class);
+    entityCrud.setAccessible(true);
+    try (MockedStatic<CustomFieldsFlag> flag = mockStatic(CustomFieldsFlag.class, CALLS_REAL_METHODS)) {
+      flag.when(CustomFieldsFlag::isEnabled).thenReturn(true);
+      invoke(entityCrud, handler.get(), spec, path.newInstance("product", header.getName(), recordId), "GET",
+          mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+    }
+    call.hooksCalled = hooksCalled.get();
+    assertNotNull("the REST response must be captured", call.response);
+    return call;
+  }
+
+  private static Object invoke(Method method, Object target, Object... args) throws Exception {
+    try {
+      return method.invoke(target, args);
+    } catch (InvocationTargetException e) {
+      throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+    }
+  }
+
   private static NeoListPage dateListPage(Map<String, String> filter) {
     Map<String, String> params = new HashMap<>(filter);
     params.put("_startRow", "0");
@@ -348,8 +678,31 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
     SFEntity header = CustomFieldTargets.header(CustomFieldTargets.spec("product"));
     NeoContext context = NeoContext.builder().specName("product").entityName(header.getName()).sfEntity(header)
         .adTab(header.getADTab()).queryParams(params).build();
-    return new CustomFieldsListContributor().listPage(context,
-        NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE));
+    return listPage(context);
+  }
+
+  /**
+   * The attribute page starts from core's query for the DAL params the default list path remembered
+   * (ETP-6591): the product list's own params, its header-tab filter and read predicate included.
+   */
+  private static NeoListPage listPage(NeoContext context) {
+    String readPredicate = rememberListParams(context);
+    return new CustomFieldsListContributor().listPage(context, readPredicate);
+  }
+
+  /** What the default list path does before the contributors run: remember the DAL params. */
+  private static String rememberListParams(NeoContext context) {
+    String readPredicate = NeoReadPredicates.resolve(context, NeoExtensionChannel.REST_SINGLE);
+    Map<String, String> dalParams = new HashMap<>(context.getQueryParams());
+    dalParams.put("_entityName", context.getAdTab().getTable().getName());
+    dalParams.put("_noActiveFilter", "true");
+    dalParams.put("_use_alias", "true");
+    String where = NeoReadPredicates.and(CustomFieldTargets.windowFilter(context.getAdTab()), readPredicate);
+    if (where != null && !where.isBlank()) {
+      dalParams.put("whereAndFilterClause", where);
+    }
+    NeoListAggregateQuery.remember(context, dalParams);
+    return readPredicate;
   }
 
   private void newDateValue(String productId, String definitionId, LocalDateTime at) {
@@ -373,10 +726,15 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
   }
 
   private String newCategory() {
+    return newCategory("", false);
+  }
+
+  private String newCategory(String suffix, boolean systemCategory) {
     ProductCategory category = OBProvider.getInstance().get(ProductCategory.class);
-    category.setSearchKey(marker + "_CATEGORY");
-    category.setName(marker + "_CATEGORY");
+    category.setSearchKey(marker + "_CATEGORY" + suffix);
+    category.setName(marker + "_CATEGORY" + suffix);
     category.setPlannedMargin(BigDecimal.ZERO);
+    category.set("etgoIssystemcategory", systemCategory);
     OBDal.getInstance().save(category);
     return category.getId();
   }
@@ -418,6 +776,14 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
         .setParameter("client", CLIENT_A)
         .setParameterList("orgs", Arrays.asList(OBContext.getOBContext().getReadableOrganizations()))
         .setFirstResult(index).setMaxResults(1).uniqueResult();
+  }
+
+  private String newProductIn(String suffix, String categoryId) {
+    String id = newProduct(suffix);
+    OBDal.getInstance().get(Product.class, id)
+        .setProductCategory(OBDal.getInstance().get(ProductCategory.class, categoryId));
+    OBDal.getInstance().flush();
+    return id;
   }
 
   private String newProduct(String suffix) {

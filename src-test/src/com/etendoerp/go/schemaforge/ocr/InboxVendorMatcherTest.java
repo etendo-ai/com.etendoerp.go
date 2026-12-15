@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -31,11 +32,13 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.Party;
+import com.etendoerp.go.schemaforge.ocr.OcrLookups.ScoredParty;
 
 /**
  * How the inbox finds the vendor of a document with nobody to ask: by tax id (with or without its
- * VAT prefix) first, then by an exact name that no tax id contradicts. A name that only contains the
- * text never links, even with one hit.
+ * VAT prefix) first, then by an exact name that no tax id contradicts, then (ETP-6361) by whole-name
+ * similarity: the best candidate from 70 % is linked with up to three candidates, below that the
+ * vendor is new. The similarity itself is the database's; the fake lookups script it.
  *
  * @covers com.etendoerp.go.schemaforge.ocr.InboxVendorMatcher
  */
@@ -182,71 +185,6 @@ class InboxVendorMatcherTest {
   }
 
   @Test
-  @DisplayName("every candidate carries probable explicitly: true on the best strong one only")
-  void probableIsExplicitOnEveryCandidate() throws Exception {
-    Party weak = new Party("V4", "Acme S.L. Weak");
-    lookups.byName = List.of(weak, new Party("V3", "Acme S.L. Logistics"));
-    lookups.storedTaxIds.put("V4", "A28000727");
-
-    JSONArray candidates = matcher.match("Acme", TAX_ID).getJSONArray(CANDIDATES);
-
-    assertEquals("V3", candidates.getJSONObject(0).getString("id"));
-    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
-    assertEquals("V4", candidates.getJSONObject(1).getString("id"));
-    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("all exact names contradict the tax id: strong partial rows still win over new")
-  void strongPartialRowsBeatAnAllWeakExactSet() throws Exception {
-    lookups.byName = List.of(ACME, ACME_TWIN, new Party("V3", "Acme S.L. Logistics"));
-    lookups.storedTaxIds.put("V1", "A28000727");
-    lookups.storedTaxIds.put("V2", "A28000728");
-
-    JSONObject vendor = matcher.match("Acme S.L.", TAX_ID);
-
-    assertEquals("ambiguous", vendor.getString(STATE));
-    assertEquals("V3", vendor.getJSONArray(CANDIDATES).getJSONObject(0).getString("id"));
-    assertTrue(vendor.getJSONArray(CANDIDATES).getJSONObject(0).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("every partial hit contradicts the tax id: new, no candidates")
-  void allWeakPartialRowsAreNew() throws Exception {
-    lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"));
-    lookups.storedTaxIds.put("V3", "A28000727");
-
-    JSONObject vendor = matcher.match("Acme", TAX_ID);
-
-    assertEquals("new", vendor.getString(STATE));
-    assertEquals(0, vendor.getJSONArray(CANDIDATES).length());
-  }
-
-  @Test
-  @DisplayName("two vendors with the exact name are ambiguous, and only they are the candidates")
-  void twoExactNamesAreAmbiguous() throws Exception {
-    lookups.byName = List.of(ACME, ACME_TWIN, new Party("V3", "Acme S.L. Logistics"));
-
-    JSONObject vendor = matcher.match("Acme S.L.", "");
-
-    assertEquals("ambiguous", vendor.getString(STATE));
-    assertEquals(2, vendor.getJSONArray(CANDIDATES).length());
-  }
-
-  @Test
-  @DisplayName("a name that only contains the text is ambiguous even with a single hit: never linked")
-  void aContainsHitNeverLinks() throws Exception {
-    lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"));
-
-    JSONObject vendor = matcher.match("Acme", "");
-
-    assertEquals("ambiguous", vendor.getString(STATE));
-    assertEquals("name", vendor.getString(MATCHED_BY));
-    assertEquals(1, vendor.getJSONArray(CANDIDATES).length());
-    assertFalse(vendor.has("id"));
-  }
-
-  @Test
   @DisplayName("an exact name among other hits is still the only exact one: linked")
   void oneExactAmongSeveralHitsIsLinked() throws Exception {
     lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"), ACME);
@@ -284,15 +222,7 @@ class InboxVendorMatcherTest {
     assertEquals("none", matcher.match("", TAX_ID).getString(STATE));
   }
 
-  // ---------------------------------------------------------------- tiers, order and cap (ETP-6051)
-
-  private static List<String> ids(JSONArray candidates) throws Exception {
-    List<String> out = new ArrayList<>();
-    for (int i = 0; i < candidates.length(); i++) {
-      out.add(candidates.getJSONObject(i).getString("id"));
-    }
-    return out;
-  }
+  // ---------------------------------------------------------------- tax id spellings
 
   @Test
   @DisplayName("the stored tax id with a VAT prefix, spaces or lower case is the printed one: exact name linked")
@@ -318,178 +248,190 @@ class InboxVendorMatcherTest {
     assertEquals("taxId", vendor.getString(MATCHED_BY));
   }
 
-  @Test
-  @DisplayName("partial names, tax id missing on the printed side: ambiguous, closest first, probable only on it")
-  void partialNameWithoutAPrintedTaxIdOrdersByProximity() throws Exception {
-    Party far = new Party("V3", "Acme S.L. Logistics International");
-    Party close = new Party("V4", "Acme S.L. Log");
-    lookups.byName = List.of(far, close, new Party("V5", "Acme S.L."));
-    lookups.storedTaxIds.put("V3", "A28000727");
-    lookups.storedTaxIds.put("V4", "A28000728");
+  // ---------------------------------------------------------------- whole-name similarity (ETP-6361)
 
-    JSONObject vendor = matcher.match("Acme S.L. Lo", "");
-
-    assertEquals("ambiguous", vendor.getString(STATE));
-    JSONArray candidates = vendor.getJSONArray(CANDIDATES);
-    assertEquals(List.of("V4", "V5", "V3"), ids(candidates));
-    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
-    for (int i = 1; i < candidates.length(); i++) {
-      assertFalse(candidates.getJSONObject(i).getBoolean("probable"));
-    }
+  private static ScoredParty scored(String id, String name, String similarity) {
+    return new ScoredParty(new Party(id, name), new BigDecimal(similarity));
   }
 
   @Test
-  @DisplayName("several equally exact names are listed alone and none is probable; partial rows are not mixed in")
-  void severalExactNamesAreListedWithoutThePartialRows() throws Exception {
-    lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"), ACME, ACME_TWIN);
-
-    JSONArray candidates = matcher.match("Acme S.L.", "").getJSONArray(CANDIDATES);
-
-    assertEquals(List.of("V1", "V2"), ids(candidates));
-    assertFalse(candidates.getJSONObject(0).getBoolean("probable"));
-    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("two equally close partial names tie: no candidate is probable")
-  void tiedPartialNamesAreNeverProbable() throws Exception {
-    lookups.byName = List.of(new Party("V3", "Acme S.L. Aa"), new Party("V4", "Acme S.L. Bb"));
-
-    JSONArray candidates = matcher.match("Acme S.L.", "").getJSONArray(CANDIDATES);
-
-    assertEquals(2, candidates.length());
-    assertFalse(candidates.getJSONObject(0).getBoolean("probable"));
-    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("two vendors with the same tax id: no candidate is probable")
-  void sameTaxIdVendorsAreNeverProbable() throws Exception {
-    lookups.byTaxId.put(TAX_ID, List.of(ACME, new Party("V2", "Other")));
-
-    JSONArray candidates = matcher.match("x", TAX_ID).getJSONArray(CANDIDATES);
-
-    assertFalse(candidates.getJSONObject(0).getBoolean("probable"));
-    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("a strong candidate among weak ones is probable: weak never competes in a tie")
-  void strongAmongWeakIsProbable() throws Exception {
-    lookups.byName = List.of(new Party("W1", "Acme S.L. Aa"), new Party("S1", "Acme S.L. Zzzzzz"),
-        new Party("W2", "Acme S.L. Bb"));
-    lookups.storedTaxIds.put("W1", "A28000727");
-    lookups.storedTaxIds.put("W2", "A28000728");
-
-    JSONArray candidates = matcher.match("Acme S.L.", TAX_ID).getJSONArray(CANDIDATES);
-
-    assertEquals("S1", candidates.getJSONObject(0).getString("id"));
-    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
-    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
-    assertFalse(candidates.getJSONObject(2).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("partial name, tax id missing on the stored side: not a conflict, ambiguous with probable on the best")
-  void partialNameWithoutAStoredTaxIdIsStrong() throws Exception {
-    lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"), new Party("V4", "Acme S.L. Log"));
-
-    JSONObject vendor = matcher.match("Acme S.L.", TAX_ID);
-
-    assertEquals("ambiguous", vendor.getString(STATE));
-    JSONArray candidates = vendor.getJSONArray(CANDIDATES);
-    assertEquals(List.of("V4", "V3"), ids(candidates));
-    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
-    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("mixed tiers: strong rows first (best flagged), weak rows after, never flagged, each tier ordered")
-  void mixedTiersListStrongFirst() throws Exception {
-    lookups.byName = List.of(new Party("W1", "Acme S.L. Weak Long Name"), new Party("S1", "Acme S.L. Strong Long"),
-        new Party("W2", "Acme S.L. W"), new Party("S2", "Acme S.L. S"));
-    lookups.storedTaxIds.put("W1", "A28000727");
-    lookups.storedTaxIds.put("W2", "A28000728");
-    lookups.storedTaxIds.put("S1", "ES" + TAX_ID);
-
-    JSONObject vendor = matcher.match("Acme S.L.", TAX_ID);
-
-    JSONArray candidates = vendor.getJSONArray(CANDIDATES);
-    assertEquals(List.of("S2", "S1", "W2", "W1"), ids(candidates));
-    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
-    for (int i = 1; i < candidates.length(); i++) {
-      assertFalse(candidates.getJSONObject(i).getBoolean("probable"), "candidate " + i);
-    }
-  }
-
-  @Test
-  @DisplayName("a missing tax id on either side never ends as new while some row has no conflict")
-  void aMissingTaxIdNeverEndsAsNew() throws Exception {
-    lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"));
-    lookups.storedTaxIds.put("V3", "A28000727");
-    assertEquals("ambiguous", matcher.match("Acme", "").getString(STATE));
-
-    lookups.storedTaxIds.clear();
-    assertEquals("ambiguous", matcher.match("Acme", TAX_ID).getString(STATE));
-  }
-
-  @Test
-  @DisplayName("the cap of ten is applied after ordering: the best row, last in the search, is still kept first")
-  void theCapKeepsTheBestAfterOrdering() throws Exception {
-    List<Party> rows = new ArrayList<>();
-    for (int i = 0; i < 14; i++) {
-      rows.add(new Party("V" + i, "Acme S.L. Logistics Extra Long " + i));
-    }
-    rows.add(new Party("BEST", "Acme S.L. X"));
-    lookups.byName = rows;
-
-    JSONArray candidates = matcher.match("Acme S.L.", "").getJSONArray(CANDIDATES);
-
-    assertEquals(10, candidates.length());
-    assertEquals("BEST", candidates.getJSONObject(0).getString("id"));
-    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
-  }
-
-  @Test
-  @DisplayName("more than twenty search rows: the one without a tax id conflict beyond the first twenty is found")
-  void aStrongRowBeyondTheTwentiethIsFound() throws Exception {
-    List<Party> rows = new ArrayList<>();
-    for (int i = 0; i < 30; i++) {
-      Party party = new Party("W" + i, "Acme S.L. Weak " + i);
-      rows.add(party);
-      lookups.storedTaxIds.put(party.id(), "A28000727");
-    }
-    rows.add(new Party("STRONG", "Acme S.L. Strong"));
-    lookups.byName = rows;
-
-    JSONObject vendor = matcher.match("Acme S.L.", TAX_ID);
-
-    assertEquals("ambiguous", vendor.getString(STATE));
-    assertEquals("STRONG", vendor.getJSONArray(CANDIDATES).getJSONObject(0).getString("id"));
-    assertEquals(List.of(100), lookups.nameSearchLimits, "the search is wide enough to reach it");
-  }
-
-  @Test
-  @DisplayName("every candidate of every ambiguous result carries a boolean probable")
-  void everyCandidateCarriesAnExplicitBooleanProbable() throws Exception {
-    lookups.byTaxId.put(TAX_ID, List.of(ACME, new Party("V2", "Other")));
-    assertAllBoolean(matcher.match("x", TAX_ID));
-
-    lookups = new InboxFakeLookups();
-    matcher = new InboxVendorMatcher(lookups);
-    lookups.byName = List.of(ACME, ACME_TWIN);
-    assertAllBoolean(matcher.match("Acme S.L.", ""));
-
-    lookups.byName = List.of(ACME);
+  @DisplayName("the best candidate from 70 % is linked by similarity, carrying its similarity and the candidates")
+  void aBestCandidateFromSeventyIsLinkedBySimilarity() throws Exception {
+    lookups.similar = List.of(scored("V1", "Acme Logistica", "85.71"),
+        scored("V2", "Acme Logistics", "70"), scored("V3", "Acme Group", "55.5"));
     lookups.storedTaxIds.put("V1", "A28000727");
-    assertAllBoolean(matcher.match("Acme S.L.", TAX_ID));
+
+    JSONObject vendor = matcher.match("ACME Logistica S.L.", "");
+
+    assertEquals("linked", vendor.getString(STATE));
+    assertEquals("similarity", vendor.getString(MATCHED_BY));
+    assertEquals("V1", vendor.getString("id"));
+    assertEquals("Acme Logistica", vendor.getString("name"));
+    assertEquals(85.71, vendor.getDouble("similarity"), 0.0);
+    JSONArray candidates = vendor.getJSONArray(CANDIDATES);
+    assertEquals(List.of("V1", "V2", "V3"), ids(candidates));
+    assertTrue(candidates.getJSONObject(0).getBoolean("probable"));
+    assertFalse(candidates.getJSONObject(1).getBoolean("probable"));
+    assertEquals(85.71, candidates.getJSONObject(0).getDouble("similarity"), 0.0);
+    assertEquals("A28000727", candidates.getJSONObject(0).getString("taxId"));
+    assertEquals(List.of("ACME Logistica S.L.|50|10"), lookups.similarAsks);
   }
 
-  private static void assertAllBoolean(JSONObject vendor) throws Exception {
-    JSONArray candidates = vendor.getJSONArray(CANDIDATES);
-    assertTrue(candidates.length() > 0);
-    for (int i = 0; i < candidates.length(); i++) {
-      assertTrue(candidates.getJSONObject(i).get("probable") instanceof Boolean);
+  @Test
+  @DisplayName("band edges: 69.99 is new with no candidates; 70, 80 and 80.01 are linked by similarity")
+  void theBandEdgesAreInclusiveAtSeventy() throws Exception {
+    lookups.similar = List.of(scored("V1", "Acme Logistica", "69.99"));
+    JSONObject below = matcher.match("Acme Logistics", "");
+    assertEquals("new", below.getString(STATE));
+    assertEquals(0, below.getJSONArray(CANDIDATES).length());
+    assertFalse(below.has("id"));
+
+    for (String edge : new String[] { "70", "70.00", "80", "80.01", "100" }) {
+      lookups.similar = List.of(scored("V1", "Acme Logistica", edge));
+      JSONObject vendor = matcher.match("Acme Logistics", "");
+      assertEquals("linked", vendor.getString(STATE), edge);
+      assertEquals("similarity", vendor.getString(MATCHED_BY), edge);
+      assertEquals(new BigDecimal(edge).doubleValue(), vendor.getDouble("similarity"), 0.0, edge);
     }
+  }
+
+  @Test
+  @DisplayName("a similarity of 69.996 rounds to 70.00 (float noise) and links; the value is two decimals")
+  void similarityIsRoundedToTwoDecimals() throws Exception {
+    lookups.similar = List.of(scored("V1", "Acme Logistica", "69.996"));
+
+    JSONObject vendor = matcher.match("Acme Logistics", "");
+
+    assertEquals("linked", vendor.getString(STATE));
+    assertEquals(70.0, vendor.getDouble("similarity"), 0.0);
+  }
+
+  @Test
+  @DisplayName("without a name nothing is searched by similarity: none; a name with no candidate is new")
+  void similarityNeedsAName() throws Exception {
+    assertEquals("none", matcher.match("", "").getString(STATE));
+    assertTrue(lookups.similarAsks.isEmpty());
+
+    assertEquals("new", matcher.match("Brand New Ltd", "").getString(STATE));
+    assertEquals(1, lookups.similarAsks.size());
+  }
+
+  @Test
+  @DisplayName("a candidate whose tax id is present on both sides and different is dropped, never linked")
+  void aTaxIdConflictNeverLinks() throws Exception {
+    lookups.similar = List.of(scored("W1", "Acme Logistica", "95"), scored("S1", "Acme Logistics", "72"));
+    lookups.storedTaxIds.put("W1", "A28000727");
+
+    JSONObject vendor = matcher.match("Acme Logistica", TAX_ID);
+
+    assertEquals("S1", vendor.getString("id"));
+    assertEquals(List.of("S1"), ids(vendor.getJSONArray(CANDIDATES)));
+  }
+
+  @Test
+  @DisplayName("every candidate contradicting the tax id: new with no candidates, as when only weak names matched")
+  void onlyConflictingCandidatesAreNew() throws Exception {
+    lookups.similar = List.of(scored("W1", "Acme Logistica", "95"));
+    lookups.storedTaxIds.put("W1", "A28000727");
+
+    JSONObject vendor = matcher.match("Acme Logistica", TAX_ID);
+
+    assertEquals("new", vendor.getString(STATE));
+    assertEquals(0, vendor.getJSONArray(CANDIDATES).length());
+  }
+
+  @Test
+  @DisplayName("a missing tax id on either side is no conflict: the candidate links")
+  void aMissingTaxIdIsNoConflict() throws Exception {
+    lookups.similar = List.of(scored("V1", "Acme Logistica", "90"));
+    assertEquals("linked", matcher.match("Acme Logistica", TAX_ID).getString(STATE));
+
+    lookups.storedTaxIds.put("V1", "A28000727");
+    assertEquals("linked", matcher.match("Acme Logistica", "").getString(STATE));
+  }
+
+  @Test
+  @DisplayName("a tie is deterministic: similarity descending, then name, then id; the first is linked and probable")
+  void tiesAreDeterministic() throws Exception {
+    lookups.similar = List.of(scored("V9", "Zeta Logistica", "80"), scored("V2", "acme logistica", "80"),
+        scored("V1", "Acme Logistica", "80"), scored("V3", "Beta Logistica", "81"));
+
+    JSONObject vendor = matcher.match("Logistica", "");
+
+    assertEquals("V3", vendor.getString("id"));
+    assertEquals(List.of("V3", "V1", "V2"), ids(vendor.getJSONArray(CANDIDATES)));
+
+    lookups.similar = List.of(scored("V2", "Acme", "80"), scored("V1", "Acme", "80"));
+    assertEquals(List.of("V1", "V2"), ids(matcher.match("Acme x", "").getJSONArray(CANDIDATES)));
+  }
+
+  @Test
+  @DisplayName("at most three candidates are kept")
+  void threeCandidatesAreKept() throws Exception {
+    List<ScoredParty> rows = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      rows.add(scored("V" + i, "Acme " + i, String.valueOf(90 - i)));
+    }
+    lookups.similar = rows;
+
+    assertEquals(List.of("V0", "V1", "V2"), ids(matcher.match("Acme", "").getJSONArray(CANDIDATES)));
+  }
+
+  @Test
+  @DisplayName("two vendors with the exact name are not ambiguous: linked by similarity, the first by name is chosen")
+  void twoExactNamesLinkTheFirst() throws Exception {
+    lookups.byName = List.of(ACME_TWIN, ACME);
+    lookups.similar = List.of(scored("V2", "Acme S.L.", "100"), scored("V1", "Acme S.L.", "100"));
+
+    JSONObject vendor = matcher.match("Acme S.L.", "");
+
+    assertEquals("linked", vendor.getString(STATE));
+    assertEquals("similarity", vendor.getString(MATCHED_BY));
+    assertEquals("V1", vendor.getString("id"));
+    assertEquals(List.of("V1", "V2"), ids(vendor.getJSONArray(CANDIDATES)));
+  }
+
+  @Test
+  @DisplayName("a name that merely contains the text never links by name: with no similar candidate it is new")
+  void aContainsHitWithoutSimilarityIsNew() throws Exception {
+    lookups.byName = List.of(new Party("V3", "Acme S.L. Logistics"));
+
+    JSONObject vendor = matcher.match("Acme", "");
+
+    assertEquals("new", vendor.getString(STATE));
+    assertFalse(vendor.has("id"));
+  }
+
+  @Test
+  @DisplayName("the tax id decides before any similarity: one hit links by tax id, several stay ambiguous")
+  void theTaxIdRuleKeepsPrecedence() throws Exception {
+    lookups.similar = List.of(scored("V9", "Other Name", "99"));
+    lookups.byTaxId.put(TAX_ID, List.of(ACME));
+    assertEquals("taxId", matcher.match("Other Name", TAX_ID).getString(MATCHED_BY));
+
+    lookups.byTaxId.put(TAX_ID, List.of(ACME, ACME_TWIN));
+    assertEquals("ambiguous", matcher.match("Other Name", TAX_ID).getString(STATE));
+    assertTrue(lookups.similarAsks.isEmpty());
+  }
+
+  @Test
+  @DisplayName("the unique exact name keeps linking by name, without a similarity")
+  void theUniqueExactNameStillLinksByName() throws Exception {
+    lookups.byName = List.of(ACME);
+    lookups.similar = List.of(scored("V9", "Acme S.L. Logistics", "95"));
+
+    JSONObject vendor = matcher.match("Acme S.L.", "");
+
+    assertEquals("name", vendor.getString(MATCHED_BY));
+    assertFalse(vendor.has("similarity"));
+    assertTrue(lookups.similarAsks.isEmpty());
+  }
+
+  private static List<String> ids(JSONArray candidates) throws Exception {
+    List<String> out = new ArrayList<>();
+    for (int i = 0; i < candidates.length(); i++) {
+      out.add(candidates.getJSONObject(i).getString("id"));
+    }
+    return out;
   }
 }

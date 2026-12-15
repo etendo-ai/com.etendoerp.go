@@ -93,7 +93,14 @@ final class InvoiceInboxLiveChecks {
     } catch (JSONException e) {
       throw new IllegalStateException("Could not read invoice inbox payment terms", e);
     }
-    return InvoiceInboxValidator.validate(document, extraMissing(document, row));
+    Live live = live(document, row);
+    return InvoiceInboxValidator.validate(document, live.missing, live.details);
+  }
+
+  /** The live missing codes and the details of those that have any. */
+  private static final class Live {
+    private final List<String> missing = new ArrayList<>();
+    private final JSONObject details = new JSONObject();
   }
 
   /**
@@ -104,44 +111,90 @@ final class InvoiceInboxLiveChecks {
    * @return the codes, empty when nothing is missing or nothing could be asked
    */
   static List<String> extraMissing(JSONObject document, IncomingDocument row) {
-    List<String> missing = new ArrayList<>();
+    return live(document, row).missing;
+  }
+
+  private static Live live(JSONObject document, IncomingDocument row) {
+    Live live = new Live();
     JSONObject header = document == null ? null : document.optJSONObject(K_HEADER);
     if (header == null) {
-      return missing;
+      return live;
     }
     if (InvoiceInboxPaymentTerms.isMissing(header)) {
-      missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
+      live.missing.add(InvoiceInboxPaymentTerms.PAYMENT_TERMS);
     }
     try {
-      if (!vendorAddressUsable(header.optJSONObject(K_VENDOR))) {
-        missing.add(VENDOR_ADDRESS);
-      }
+      addVendorAddress(header.optJSONObject(K_VENDOR), live);
       if (StringUtils.isNotBlank(header.optString(K_CURRENCY_UNAVAILABLE, ""))
           || rateMissing(header, row)) {
-        missing.add(EXCHANGE_RATE);
+        live.missing.add(EXCHANGE_RATE);
       }
     } catch (RuntimeException e) {
       log.warn("Invoice inbox live checks failed: {}", e.getClass().getSimpleName());
     }
-    return missing;
+    return live;
   }
 
-  /** Whether the vendor of the document can carry an invoice address. */
+  private static void addVendorAddress(JSONObject vendor, Live live) {
+    String state = vendor == null ? "" : vendor.optString(K_STATE, "");
+    if (S_LINKED.equals(state)) {
+      if (A_MISSING.equals(vendor.optString(K_ADDRESS_STATE, ""))) {
+        live.missing.add(VENDOR_ADDRESS);
+      }
+      return;
+    }
+    InvoiceInboxAddressGap gap = newVendorGap(vendor);
+    if (gap != null) {
+      live.missing.add(VENDOR_ADDRESS);
+      if (gap.structured()) {
+        // Only the structured rule is detailed: with the flag off the API is exactly what it was
+        // (the bare code, and vendor_address_missing at confirm).
+        try {
+          live.details.put(VENDOR_ADDRESS, gap.toJson());
+        } catch (JSONException e) {
+          throw new IllegalStateException("Could not build the vendor address detail", e);
+        }
+      }
+    }
+  }
+
+  /**
+   * Whether the vendor of the document can carry an invoice address. Intentionally test-visible:
+   * production reads {@link #newVendorGap} through the verdict; this is the boolean the unit tests pin.
+   */
   static boolean vendorAddressUsable(JSONObject vendor) {
     String state = vendor == null ? "" : vendor.optString(K_STATE, "");
     if (S_LINKED.equals(state)) {
       return !A_MISSING.equals(vendor.optString(K_ADDRESS_STATE, ""));
     }
+    return newVendorGap(vendor) == null;
+  }
+
+  /**
+   * What a NEW vendor still lacks to get an address (ETP-6361); {@code null} when it lacks nothing or
+   * the vendor is not a new one.
+   */
+  static InvoiceInboxAddressGap newVendorGap(JSONObject vendor) {
+    String state = vendor == null ? "" : vendor.optString(K_STATE, "");
     if (!S_NEW.equals(state)) {
-      return true;
+      return null;
     }
-    JSONObject extracted = vendor.optJSONObject(K_EXTRACTED);
-    if (!InvoiceInboxConfirmSeeds.hasUsableAddress(extracted)) {
+    return InvoiceInboxAddressGap.of(vendor.optJSONObject(K_EXTRACTED), structuredEnabled(),
+        InvoiceInboxLiveChecks::countries);
+  }
+
+  /**
+   * Whether the structured-address flag is on for the account of the request; total, so a context with
+   * no resolvable account (a background reader) reads it as off, the rule before the flag.
+   */
+  private static boolean structuredEnabled() {
+    try {
+      return InvoiceInboxApplyVendorAddress.structuredEnabled();
+    } catch (RuntimeException e) {
+      log.warn("Invoice inbox structured address flag unavailable: {}",
+          e.getClass().getSimpleName());
       return false;
     }
-    String printed = extracted.optString(InvoiceInboxConfirmSeeds.K_COUNTRY, "");
-    return StringUtils.isBlank(printed)
-        || InvoiceInboxConfirmSeeds.countryId(printed, countries()) != null;
   }
 
   /** The active countries and their translated names, for {@link InvoiceInboxConfirmSeeds}. */

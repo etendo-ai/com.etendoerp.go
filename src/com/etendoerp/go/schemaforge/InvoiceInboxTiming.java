@@ -43,9 +43,15 @@ import org.openbravo.dal.service.OBDal;
  * {@code GREATEST}/{@code LEAST} ignore {@code NULL}s, so every review statement carries
  * {@code review_seconds IS NOT NULL}.</p>
  *
- * <p>The extraction clock runs while the row is {@code PROCESSING}: it starts at the intake and at
- * every reprocess claim ({@code extraction_started = now()}), and stops, adding the elapsed time to
- * {@code extraction_seconds}, at every exit of {@code PROCESSING} ({@link #STOP_EXTRACTION}).</p>
+ * <p>The extraction clock follows the ticket's definition: from the moment the PDF is uploaded until
+ * the document leaves {@code PROCESSING} (to pending review or to error). It therefore INCLUDES the
+ * wait in the queue behind other documents: it starts when the intake creates the row and when a
+ * reprocess request puts the row back to {@code PROCESSING} ({@link #START_EXTRACTION}), and stops,
+ * adding the elapsed time to {@code extraction_seconds}, at every exit of {@code PROCESSING}
+ * ({@link #STOP_EXTRACTION}). The worker's claim neither starts nor restarts it, and a release for a
+ * later pass (an OCR retry waiting in the scheduler, a recovery by the sweeper) does not stop it: the
+ * document is still processing. A reprocess adds its pass to the total already accumulated. The queue
+ * wait is visible separately only in the inbox-timing log ({@code queue_ms}).</p>
  */
 final class InvoiceInboxTiming {
 
@@ -57,7 +63,7 @@ final class InvoiceInboxTiming {
   static final String STOP_EXTRACTION = "extraction_seconds = extraction_seconds + GREATEST(0,"
       + " EXTRACT(EPOCH FROM (now() - extraction_started))), extraction_started = NULL";
 
-  /** The SET fragment that starts the extraction clock. */
+  /** The SET fragment that starts the extraction clock (intake and reprocess request). */
   static final String START_EXTRACTION = "extraction_started = now()";
 
   /** Most a single panel report adds, in milliseconds (a report covers at most a few minutes). */

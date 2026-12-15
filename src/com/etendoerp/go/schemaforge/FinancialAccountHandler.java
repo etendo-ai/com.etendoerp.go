@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -98,11 +99,14 @@ public class FinancialAccountHandler implements NeoHandler {
   private static final Logger log = LogManager.getLogger(FinancialAccountHandler.class);
 
   static final String SPEC = "financial-account";
+
   private static final String METHOD_GET = "GET";
   private static final String METHOD_POST = "POST";
   private static final String METHOD_PUT = "PUT";
   private static final String METHOD_PATCH = "PATCH";
   private static final String METHOD_DELETE = "DELETE";
+  private static final String MSG_DELETE_STILL_REFERENCED =
+      "Cannot delete this account. Other records still reference it.";
 
   private static final String FIELD_NAME = "name";
   static final String FIELD_CURRENCY = "currency";
@@ -285,6 +289,18 @@ public class FinancialAccountHandler implements NeoHandler {
     return Set.of(FIELD_COUNTRY);
   }
 
+  /**
+   * {@inheritDoc} ETP-6665: the account currency is accepted when a document header would accept it
+   * ({@link CurrencyOptionsHandler#offersHeaderCurrency}: organization currency or a currency with
+   * a conversion range against it) rather than through the generic {@code Currency} selector and
+   * its EUR/USD/GBP allowlist.
+   */
+  @Override
+  public Optional<Boolean> offersReference(String propertyName, String candidateId,
+      Map<String, String> mergedRecord) {
+    return CurrencyOptionsHandler.offersHeaderCurrency(propertyName, candidateId, mergedRecord);
+  }
+
   @Override
   public NeoResponse handle(NeoContext context) {
     if (!SPEC.equals(context.getSpecName())) {
@@ -293,6 +309,14 @@ public class FinancialAccountHandler implements NeoHandler {
     NeoResponse accountAction = accountAction(context);
     if (accountAction != null) {
       return accountAction;
+    }
+    if (ENTITY_ACCOUNT.equals(context.getEntityName())) {
+      // ETP-6665: the account serves the same currency selector as a document header
+      // (organization currency + ranged currencies) instead of the generic EUR/USD/GBP-only one.
+      NeoResponse currency = HeaderCurrencySelector.handleIfCurrencySelector(context);
+      if (currency != null) {
+        return currency;
+      }
     }
     if (!NeoEndpointTypes.isCrud(context)) {
       // Button actions, callouts, display logic and selectors are not account writes: let the
@@ -895,7 +919,8 @@ public class FinancialAccountHandler implements NeoHandler {
     // validateBodyCountry already proved a non-cleared body id resolves (and wrote back the trimmed
     // id); a cleared one is JSON null here. The repeated loadCountry is a session-cache hit.
     Country effectiveCountry = bodyHasCountry
-        ? loadCountryOrNull(FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY))
+        ? FinancialAccountCountrySupport.countryOrNull(
+            FinancialAccountCountrySupport.bodyString(body, FIELD_COUNTRY), this::loadCountry)
         : FinancialAccountCountrySupport.storedCountry(stored);
     if (effectiveCountry == null) {
       // Update only: the country was explicitly cleared, or left untouched on a legacy row that
@@ -946,10 +971,6 @@ public class FinancialAccountHandler implements NeoHandler {
     return null;
   }
 
-  private Country loadCountryOrNull(String countryId) {
-    return StringUtils.isBlank(countryId) ? null : loadCountry(countryId);
-  }
-
   // ---------------------------------------------------------------------------
   // Archive guard (moved here from the former DELETE-based archive(); ETP-4871)
   // ---------------------------------------------------------------------------
@@ -990,6 +1011,9 @@ public class FinancialAccountHandler implements NeoHandler {
    * <p>The blocker checks and the config sweep live in {@link FinancialAccountDeleteSupport}
    * (extracted purely to keep this class under the Sonar method-count threshold, java:S1448) —
    * this method is the only remaining caller in this class.
+   *
+   * <p>Safety net (ETP-6660): a FK violation the checks missed is answered 409
+   * {@code record_in_use}, never 500 — see {@link #refusalForReferencedAccount}.
    */
   NeoResponse deleteAccount(String id) {
     if (StringUtils.isBlank(id)) {
@@ -1004,10 +1028,33 @@ public class FinancialAccountHandler implements NeoHandler {
       return NeoResponse.error(HttpServletResponse.SC_CONFLICT,
           "Cannot delete this account. " + String.join(" ", blockers));
     }
-    FinancialAccountDeleteSupport.sweepOwnConfig(account);
-    OBDal.getInstance().remove(account);
-    OBDal.getInstance().flush();
+    try {
+      FinancialAccountDeleteSupport.sweepOwnConfig(account);
+      OBDal.getInstance().remove(account);
+      OBDal.getInstance().flush();
+    } catch (RuntimeException e) {
+      return refusalForReferencedAccount(id, e);
+    }
     return NeoResponse.noContent();
+  }
+
+  /**
+   * Safety net of {@link #deleteAccount} (ETP-6660): a FK violation raised by the sweep, the remove
+   * or the flush means something still references the account that no blocker check names, so it
+   * answers 409 instead of a 500. Any other failure is rethrown unchanged. The session is rolled
+   * back before anything else touches the DAL, and the log line uses only the exception and the id.
+   */
+  private NeoResponse refusalForReferencedAccount(String id, RuntimeException e) {
+    NeoErrorClassifier.Classification classification =
+        NeoErrorClassifier.classify(e, METHOD_DELETE);
+    if (!NeoErrorClassifier.CODE_RECORD_IN_USE.equals(classification.code())) {
+      throw e;
+    }
+    doRollbackAndClose();
+    log.warn("Delete of financial account {} refused: a foreign key still references it ({})", id,
+        e.getClass().getSimpleName());
+    return NeoErrorResponses.toResponse(HttpServletResponse.SC_CONFLICT,
+        NeoErrorClassifier.CODE_RECORD_IN_USE, MSG_DELETE_STILL_REFERENCED, null);
   }
 
   // ---------------------------------------------------------------------------

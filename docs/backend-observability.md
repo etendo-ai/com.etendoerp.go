@@ -220,6 +220,26 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
   `[A-Za-z0-9/_.:-]` and 64 characters. `resources/read` URIs are not included. A request that fails before
   the message is parsed (authentication, access check, malformed JSON) carries no detail and logs the plain line.
   MCP requests keep the general threshold.
+- `etendo_batch` (ETP-6698) carries its specs per operation or step, so its detail adds
+  `ops=<n> async=<true|false> specs=<a+b>` for the `operations` form (`async` defaults to `true`) or
+  `steps=<n> specs=<a+b>` for the `steps` form (specs starting with `$` are skipped). Specs are
+  distinct, in first-appearance order, sanitized like the other values and cut after 5 with `+...`.
+  Never a body, an operation id or a record id. Malformed arguments leave the detail at `tool=etendo_batch`.
+
+```
+Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch ops=3 async=false specs=sales-order+business-partner] took 14210 ms (threshold 10000 ms)
+```
+
+- **Batch breakdown:** `BatchService.executeBatch` (MCP synchronous batch, REST `/sws/neo/batch` and each
+  row of an async job) logs one `warn` when a call takes longer than 10 s, on success and on failure:
+  `[BATCH] slow batch: committed=<bool> <reached> of <n> op(s) reached in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
+  `preprocess` is the MCP body transforms (0 on REST), `write` the create/delete of each record,
+  `commit` the commit plus the after-commit actions. It never names an operation id, a body or a
+  record id. Correlate it with the slow-request line through the request's `rid` (an async job row runs
+  on a worker thread and has no `rid`). `log.debug` adds one line per operation. The invoice-inbox unit
+  (`executeInCallerTransaction`) is not covered: the caller owns its commit.
+- **Datadog fingerprint change:** `etendo_batch` slow lines also change (`tool=etendo_batch ops=...`);
+  monitors on `tool=etendo_batch] took` must be adjusted.
 - **Datadog fingerprint change:** MCP slow lines no longer match `Slow Etendo GO request: POST /sws/mcp took`;
   monitors and saved searches on that text must be adjusted, and Error Tracking may group them per tool/spec.
   Correlate a slow line with the call's other log lines through the request's `rid`.
@@ -886,7 +906,7 @@ background thread (queue 1000, dropped when full), once, with no retry, and neve
 |---|---|
 | `adjusted` | boolean, the `ADJUSTED` flag the document carried (the confirm never writes it) |
 | `account_id` | the tenant (`AD_Client_ID`) |
-| `extraction_seconds` | Double (one decimal, 0-86400): sum of the document's `PROCESSING` passes, reprocesses included |
+| `extraction_seconds` | Double (one decimal, 0-86400): from the upload until the document leaves `PROCESSING` (pending review or error), summed over its runs, reprocesses included; it includes the wait in the queue and the waits between retries |
 | `review_seconds` | Double (one decimal, 0-86400): the person's active time (review panel, share of the upload, share of the confirmation) |
 | `processing_seconds` | Double (one decimal, 0-86400): `extraction_seconds + review_seconds` |
 | `ad_client_id`, `account_id` | the tenant; `account_id` is the transition alias of `ad_client_id`, same value (it is also set by `InvoiceInboxTelemetry`) |
@@ -901,12 +921,32 @@ The three `*_seconds` travel **all or none**: only when every one is known and w
 allow-list and the numeric bounds of `NeoTelemetryService` drop an out-of-range value silently, so
 `InvoiceInboxTelemetry` omits the three instead of sending a partial set). A document created before the
 columns existed was never measured (`NULL`) and its event carries no times. They are not `durationMs`
-(milliseconds, other semantics). The extraction time is wall time in `PROCESSING`, so it includes queue
-time and worker or OCR outages: a row whose values exceed the 0-86400 s bound (for example a document
-that waited more than 24 h in `PROCESSING` over a weekend outage) keeps them in the row, but its
+(milliseconds, other semantics). The extraction clock follows the ticket's definition: it starts at the upload (or at the reprocess request) and
+stops when the document leaves `PROCESSING`, so it INCLUDES the wait in the queue behind other documents and the
+backoff between retries (a release for a retry does not stop it; the worker's claim does not start it). The queue
+wait is visible separately only in the `inbox-timing` log (`queue_ms`). A row whose values exceed the
+0-86400 s bound (for example a document that stayed in `PROCESSING` over a weekend outage) keeps them in the row, but its
 confirmed event is sent WITHOUT the three properties (all-or-none), so the KPI leaves out exactly the
 slowest cases (a debug log line records it). No record id, file name or amount. The times are frozen once by
 `InvoiceInboxTiming.freezeAtConfirm`; see `docs/neo-headless.md` (Invoice inbox, Processing time).
+
+### Invoice inbox worker timing log (ETP-6615)
+
+`InvoiceInboxProcessor` logs ONE INFO line per processed pass (`com.etendoerp.go.schemaforge.InvoiceInboxProcessor`
+logger), with no names, amounts or file names:
+
+```
+inbox-timing doc=<id> pass=<n> queue_ms=<m> ocr_ms=<m> attempts=<k> match_ms=<m> persist_ms=<m> result=<PENDING_REVIEW|ERROR|released|skipped>
+```
+
+It splits a document's latency into the wait for a worker (`queue_ms`), the OCR call (`ocr_ms`, `attempts` calls: 0
+when the stored extraction was reused), the matcher (`match_ms`) and the final write (`persist_ms`).
+`queue_ms=-1` means it could not be told (a retry made runnable by another node). `released` is a pass that
+gave the row back for a retry or for the sweeper (`docs/neo-headless.md`, Invoice inbox, Processing). Two more
+INFO/WARN lines come with it: `Invoice inbox: N worker thread(s), queue of 200` once at worker creation, and a
+WARN per OCR failure that will be retried (`timeout` or `error`, with the delay). Worker count and OCR budget are
+configurable (`etendo.go.invoiceinbox.workers`, `etendo.go.invoiceinbox.ocr.budgetSeconds`; read once, a Tomcat
+restart applies them).
 
 ## Adding Authoritative Backend KPIs
 
