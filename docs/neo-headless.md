@@ -8159,8 +8159,9 @@ this fix.
 > **A refused list parameter: same rule, two envelopes (ETP-6712).** REST refuses a `criteria`,
 > `_sortBy`, `_orderBy` or `_summary` that core would read as query text with HTTP `400`
 > `query_parameter_refused` (§7, *List parameters core reads as query text*). MCP `etendo_list`
-> applies the same sort rule to `orderBy` and answers its `422 validation_error` on `orderBy`, as
-> every MCP argument refusal does. MCP has no `criteria` or `_summary` argument; batch reads nothing.
+> applies the same sort rule to `orderBy`, and the full check to the maps `etendo_widget` and the
+> read providers forward, answering its `422 validation_error` as every MCP argument refusal does.
+> MCP has no `criteria` or `_summary` argument of its own; batch reads nothing.
 
 > **Product Movements sorted by the visible Type label is REST only (ETP-5908).** The REST list
 > of `product/transactions` honours `typeLabelOrder` (§5.3.4.a) when `_sortBy` starts with
@@ -12661,7 +12662,7 @@ they name no spec, entity or field. `NeoQueryParamGuard` holds them:
 
 | Parameter | Accepted | Refused |
 |---|---|---|
-| `criteria` | the grid clauses: a leaf names its `fieldName`; `and` / `or` / `not` composites (with or without `_constructor`) nest further clauses, at any depth | a clause with `operator: "exists"` (any case) or an `existsQuery` key, at any depth; a leaf with no `fieldName`; the text `__;__` anywhere (core splits on it without regard to quoting); text that does not parse |
+| `criteria` | the grid clauses: a leaf names its `fieldName`; `and` / `or` / `not` composites (with or without `_constructor`) nest further clauses, at any depth | a clause with `operator: "exists"` (any case) or an `existsQuery` key, at any depth; a leaf with no `fieldName`; the separator `__;__` anywhere, as received or in the text written back from the parsed value (so also when spelled with JSON `\u` escapes); core splits on it without regard to quoting; text that does not parse |
 | `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` or followed by one space and `asc`/`desc` | anything else: brackets, functions, operators, extra words |
 | `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` | any other function, a key that is not a property path, a value that is not a string |
 
@@ -12675,7 +12676,11 @@ predicates) are added after the check and are not subject to it. The ETP-5568 si
 **MCP.** `etendo_list` sends no `criteria` or `_summary`, but its `orderBy` becomes `_sortBy`:
 `McpToolRouter#handleList` applies the same sort rule (`NeoQueryParamGuard#isPlainSortExpression`)
 before the read provider and the query, answering the MCP `422 validation_error` on `orderBy`
-(§4.12.9). The public API gateway already allow-lists its own parameters and is unaffected.
+(§4.12.9). Two MCP paths hand a customization a query-param map without passing the servlet:
+`etendo_widget` copies its `params` (`McpWidgetHandler`) and a read provider gets the list's
+`filters` flattened (`McpHookExecutor#buildReadProviderParams`). Both run
+`NeoQueryParamGuard#findRefusedParameter` on that map and answer `422 validation_error` naming
+the parameter. The public API gateway already allow-lists its own parameters and is unaffected.
 
 The root fix in core (an allow-list in `AdvancedQueryBuilder`) is ETP-6748; this gate stays as
 defence in depth.

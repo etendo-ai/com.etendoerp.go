@@ -197,7 +197,11 @@ public final class NeoQueryParamGuard {
    * The criteria is parsed the way core will read it. Core's {@code JsonUtils#buildCriteria}
    * serializes an array back to text and splits it on {@link JsonConstants#IN_PARAMETER_SEPARATOR}
    * WITHOUT regard to quoting, so a string value holding the separator becomes a clause of its own
-   * that a plain JSON walk would never see. No NEO client sends the separator: it is refused.
+   * that a plain JSON walk would never see. No NEO client sends the separator: it is refused, both
+   * in the text as received (core splits a non-array criteria as is) and in the text written back
+   * from the parsed value, where a separator spelled with JSON unicode escapes has been decoded into
+   * a real one (core's write-back of an array, and NEO's own rewrites of the criteria before core
+   * reads it, both produce that text).
    */
   private static boolean isSafeCriteria(String raw) {
     if (raw.contains(JsonConstants.IN_PARAMETER_SEPARATOR)) {
@@ -206,13 +210,19 @@ public final class NeoQueryParamGuard {
     try {
       if (raw.startsWith("[")) {
         JSONArray clauses = BoundedJsonParser.parseArray(raw);
-        return areSafeClauses(clauses);
+        return !writesBackSeparator(clauses) && areSafeClauses(clauses);
       }
-      return isSafeClause(BoundedJsonParser.parseObject(raw));
+      JSONObject clause = BoundedJsonParser.parseObject(raw);
+      return !writesBackSeparator(clause) && isSafeClause(clause);
     } catch (JSONException e) {
       // MalformedJsonException included: what cannot be parsed here is not handed to core either
       return false;
     }
+  }
+
+  /** Whether the jettison text of {@code parsed}, as core writes it back, holds the separator. */
+  private static boolean writesBackSeparator(Object parsed) {
+    return String.valueOf(parsed).contains(JsonConstants.IN_PARAMETER_SEPARATOR);
   }
 
   private static boolean areSafeClauses(JSONArray clauses) throws JSONException {

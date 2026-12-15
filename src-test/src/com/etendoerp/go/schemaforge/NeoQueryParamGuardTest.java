@@ -91,6 +91,17 @@ public class NeoQueryParamGuardTest {
   }
 
   @Test
+  public void refusesTheSeparatorSpelledWithJsonUnicodeEscapes() {
+    // jettison decodes the escapes, so the text written back (by core, or by NEO's rewrites)
+    // carries a real separator although the text as received does not
+    String escaped = "\\u005f\\u005f;\\u005f\\u005f";
+    assertEquals(CRITERIA, refused(CRITERIA,
+        "[{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"a" + escaped + "b\"}]"));
+    assertEquals(CRITERIA, refused(CRITERIA,
+        "{\"fieldName\":\"name\",\"operator\":\"equals\",\"value\":\"a" + escaped + "b\"}"));
+  }
+
+  @Test
   public void refusesMalformedCriteriaAndNonObjectElements() {
     assertEquals(CRITERIA, refused(CRITERIA, "[{\"fieldName\":\"name\""));
     assertEquals(CRITERIA, refused(CRITERIA, "[\"name\"]"));

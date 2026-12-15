@@ -550,7 +550,8 @@ class NeoCrudHandler {
     normalizeBooleanCriteria(params, dalEntityName);
     // ETP-6712: NeoServlet already refused these for every REST request; checked again here, on
     // the map core reads, for the callers that reach this without one. Before the server's own
-    // where clause and default sort are added: those are not the client's.
+    // where clause and default sort are added: those are not the client's. Writes are checked too:
+    // their query params reach core in the same map, and no write needs these forms either.
     NeoQueryParamGuard.requireAcceptable(params);
 
     String parentId = context.getQueryParams() != null
