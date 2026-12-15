@@ -732,7 +732,7 @@ class NeoServletProcessRequestTest {
     verify(response).setStatus(HttpServletResponse.SC_BAD_REQUEST);
     JSONObject error = new JSONObject(body.toString()).getJSONObject("error");
     assertEquals(NeoQueryParamGuard.CODE_REFUSED, error.getString("code"));
-    assertTrue(error.getString("message"), error.getString("message").contains("'_sortBy'"));
+    assertTrue(error.getString("message").contains("'_sortBy'"), error.getString("message"));
     verify(builtIns.constructed().get(0), never()).handle(any(), anyString(), any(), any());
     verify(routers.constructed().get(0), never())
         .handleSpecRequest(any(), anyString(), any(), any());

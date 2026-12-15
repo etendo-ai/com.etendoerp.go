@@ -1173,7 +1173,8 @@ class NeoCrudHandlerTest {
       assertEquals(400, response.getHttpStatus());
       JSONObject error = response.getBody().getJSONObject("error");
       assertEquals(NeoQueryParamGuard.CODE_REFUSED, error.getString("code"));
-      assertTrue(error.getString("message"), error.getString("message").contains("'" + parameter + "'"));
+      assertTrue(error.getString("message").contains("'" + parameter + "'"),
+          error.getString("message"));
     }
 
     @Test
