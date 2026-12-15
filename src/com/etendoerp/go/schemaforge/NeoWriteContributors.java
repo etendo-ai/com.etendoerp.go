@@ -24,7 +24,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
-import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.service.OBDal;
 
 /**
@@ -62,15 +61,9 @@ public final class NeoWriteContributors {
     return run(discover(), context, write, BatchService.callerOwnsTransaction());
   }
 
-  /**
-   * The contributors CDI discovers; none without a CDI container (a plain unit test of a caller), where there is
-   * nothing to discover and the write runs as before. Production always runs inside Weld.
-   */
+  /** The contributors CDI discovers; none without a CDI container ({@link NeoContributorDiscovery}). */
   static List<NeoWriteContributor> discover() {
-    if (WeldUtils.getStaticInstanceBeanManager() == null) {
-      return List.of();
-    }
-    return WeldUtils.getInstances(NeoWriteContributor.class);
+    return NeoContributorDiscovery.instances(NeoWriteContributor.class);
   }
 
   static NeoResponse run(Iterable<NeoWriteContributor> contributors, NeoContext context,
