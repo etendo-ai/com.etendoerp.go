@@ -23,6 +23,7 @@ import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
+import org.codehaus.jettison.json.JSONException;
 import org.codehaus.jettison.json.JSONObject;
 import org.openbravo.dal.service.OBDal;
 
@@ -43,6 +44,8 @@ import org.openbravo.dal.service.OBDal;
 public final class NeoWriteContributors {
 
   private static final Logger log = LogManager.getLogger(NeoWriteContributors.class);
+  private static final String KEY_ERROR = "error";
+  private static final String KEY_MESSAGE = "message";
 
   private NeoWriteContributors() {
   }
@@ -99,23 +102,34 @@ public final class NeoWriteContributors {
     return refusal != null ? refusal : enrich(claimed, context, response);
   }
 
-  /** The write and its contributions in a transaction this runner owns: one commit, or one rollback. */
+  /**
+   * The write and its contributions in a transaction this runner owns: one commit, or one rollback.
+   *
+   * <p>While the runner owns the transaction, core's failure classification skips its rollback and translates on a
+   * session a DB error may have aborted, so an AD message (a trigger's refusal) reads as the generic fallback. Every
+   * refusal is therefore rolled back here and translated again, as {@link BatchService} does after its rollback
+   * (ETP-5782). The {@link NeoBatchScope#runAfterCommit} actions of the write are queued and run only after the
+   * commit: none of them runs for a write that a contribution then rolled back.</p>
+   */
   private static NeoResponse runOwning(List<NeoWriteContribution> claimed, NeoContext context,
       Supplier<NeoResponse> write) {
-    boolean ended = false;
     BatchService.beginCallerOwnedTransaction();
+    List<Runnable> previousQueue = NeoBatchScope.deferAfterCommit();
+    boolean claimReleased = false;
+    boolean queueEnded = false;
+    boolean rolledBack = false;
     try {
       NeoResponse response = write.get();
-      if (!isSuccess(response)) {
-        return response;
-      }
-      NeoResponse refusal = afterWrite(claimed, context, response);
+      NeoResponse refusal = isSuccess(response) ? afterWrite(claimed, context, response) : response;
       if (refusal != null) {
-        return refusal;
+        rolledBack = true;
+        return rolledBackAndRetranslated(refusal);
       }
       NeoResponse enriched = enrich(claimed, context, response);
       BatchService.endCallerOwnedTransaction();
-      ended = true;
+      claimReleased = true;
+      List<Runnable> afterCommit = NeoBatchScope.endDeferredAfterCommit(previousQueue);
+      queueEnded = true;
       try {
         OBDal.getInstance().commitAndClose();
       } catch (RuntimeException e) {
@@ -123,13 +137,35 @@ public final class NeoWriteContributors {
         return NeoErrorResponses.fromException(e, context.getHttpMethod(),
             "Write with contributions on " + context.getSpecName() + "/" + context.getEntityName(), null);
       }
+      NeoBatchScope.runAll(afterCommit);
       return enriched;
     } finally {
-      if (!ended) {
+      if (!queueEnded) {
+        NeoBatchScope.endDeferredAfterCommit(previousQueue);
+      }
+      if (!claimReleased) {
         BatchService.endCallerOwnedTransaction();
-        rollbackQuietly();
+        if (!rolledBack) {
+          rollbackQuietly();
+        }
       }
     }
+  }
+
+  /** Rolls the owned transaction back, then translates the refusal again on a usable session. */
+  private static NeoResponse rolledBackAndRetranslated(NeoResponse refusal) {
+    rollbackQuietly();
+    JSONObject body = refusal.getBody();
+    NeoErrorResponses.retranslateBatchFailure(body);
+    JSONObject error = body != null ? body.optJSONObject(KEY_ERROR) : null;
+    if (error != null && body.has(KEY_MESSAGE)) {
+      try {
+        body.put(KEY_MESSAGE, error.optString(KEY_MESSAGE, body.optString(KEY_MESSAGE)));
+      } catch (JSONException e) {
+        log.debug("Could not synchronize the refusal message: {}", e.getMessage());
+      }
+    }
+    return refusal;
   }
 
   private static NeoResponse afterWrite(List<NeoWriteContribution> claimed, NeoContext context,
