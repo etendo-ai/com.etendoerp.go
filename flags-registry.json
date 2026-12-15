@@ -1353,6 +1353,49 @@
       }
     },
     {
+      "id": "support-user-features",
+      "flagKey": "support-user-features",
+      "symbols": [
+        "FLAG_SUPPORT_USER_FEATURES",
+        "ETGO_FLAG_SUPPORT_USER_FEATURES",
+        "etendo.go.flags.support-user-features",
+        "supportUserFeatures",
+        "CAPABILITY_SUPPORT_USER_FEATURES",
+        "SupportUserFeatures",
+        "SupportFeaturesEndpoint",
+        "product-features.json",
+        "enabledForUser"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportUserFeatures.java",
+        "src/com/etendoerp/go/support/SupportFeaturesEndpoint.java",
+        "src/com/etendoerp/go/support/product-features.json",
+        "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportUserFeaturesTest.java",
+            "expected": true,
+            "note": "The catalogue (every FLAG_ constant is a product flag or internal), the state per account, roadmap items matched to flags by Jira key then by a strict name match."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/features: 404 with the flag off, 403 without the BFF secret, 429; the roadmap items carry flag and enabledForUser only with the flag; the supportUserFeatures capability."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-ticket-on-escalation-only",
       "flagKey": "support-ticket-on-escalation-only",
       "symbols": [

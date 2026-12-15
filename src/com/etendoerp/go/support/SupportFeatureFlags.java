@@ -45,6 +45,9 @@ public final class SupportFeatureFlags {
   public static final String CAPABILITY_SUPPORT_STRONG_MODEL = "supportStrongModel";
   public static final String CAPABILITY_SUPPORT_CODE_SEARCH = "supportCodeSearch";
 
+  /** JSON key of the user-features capability (Epic ETP-3504, 12-15). */
+  public static final String CAPABILITY_SUPPORT_USER_FEATURES = "supportUserFeatures";
+
   private SupportFeatureFlags() {
   }
 
@@ -118,6 +121,12 @@ public final class SupportFeatureFlags {
   public static boolean supportCodeSearch(String accountEmail, String clientId) {
     return copilotNativeSupport(accountEmail, clientId)
         && isEnabled(GoFeatureFlags.FLAG_SUPPORT_CODE_SEARCH, accountEmail, clientId);
+  }
+
+  /** The user's own product features ({@code POST /sws/support/features}, flag state on the roadmap items); needs native support on as well. */
+  public static boolean supportUserFeatures(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_USER_FEATURES, accountEmail, clientId);
   }
 
   /**

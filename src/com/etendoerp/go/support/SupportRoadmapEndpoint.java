@@ -57,6 +57,25 @@ final class SupportRoadmapEndpoint {
   }
 
   /**
+   * Flag {@code support-user-features}: each item that is matched to a product flag says which one and whether it is on
+   * for the user ({@link SupportUserFeatures#annotate}). Off, the answer is not touched. Never fails the request.
+   */
+  private static void annotateWithUserFeatures(SupportConversationStore store, JSONObject answer,
+      SupportConversationsServlet.AuthContext ctx) {
+    OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
+    try {
+      String email = GoAccountResolver.currentAccountEmail();
+      if (SupportFeatureFlags.supportUserFeatures(email, ctx.clientId)) {
+        SupportUserFeatures.annotate(answer.optJSONArray("items"), SupportUserFeatures.forAccount(email, ctx.clientId));
+      }
+    } catch (RuntimeException e) {
+      log.warn("Could not add the user's features to the roadmap answer: {}", e.toString());
+    } finally {
+      store.restoreTenantContext(previous);
+    }
+  }
+
+  /**
    * Handles the roadmap request.
    *
    * @param store the conversation store
@@ -91,8 +110,9 @@ final class SupportRoadmapEndpoint {
         return;
       }
       // Outside the tenant context on purpose: this waits on GitHub, not on the database.
-      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
-          SupportRoadmap.lookup(topic, SupportDiagnostics.configSource.get()));
+      JSONObject answer = SupportRoadmap.lookup(topic, SupportDiagnostics.configSource.get());
+      annotateWithUserFeatures(store, answer, ctx);
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK, answer);
     } catch (Exception e) {
       log.error("Error looking up the roadmap", e);
       SupportConversationsServlet.writeError(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,

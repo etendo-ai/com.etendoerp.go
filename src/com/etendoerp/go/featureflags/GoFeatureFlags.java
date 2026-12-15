@@ -541,6 +541,19 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_CODE_SEARCH = "support-code-search";
   /**
+   * Epic ETP-3504 (12-15) — <b>the product features the user already has</b>, for the Copilot's native support.
+   * The roadmap says "in progress" or "beta" for features that are already switched on for the account, and the
+   * agent cannot see product flags. On: {@code POST /sws/support/features} (AI BFF only) answers the state of every
+   * product flag for the caller's account ({@code SupportUserFeatures}), and {@code POST /sws/support/roadmap} adds
+   * to each item the flag it matches and whether it is enabled for the user. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404 and the roadmap answer is unchanged.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportUserFeatures} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-user-features} / {@code ETGO_FLAG_SUPPORT_USER_FEATURES}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_USER_FEATURES = "support-user-features";
+  /**
    * Epic ETP-3504 (12-15) — <b>verified ticket creation</b> of the support escalation. Jira sometimes creates
    * the ticket but the answer does not arrive in time (the 8 s create timeout), and the user was told the
    * escalation failed. On: the create call waits longer, carries a unique reference in the ticket description

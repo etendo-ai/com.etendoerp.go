@@ -468,12 +468,14 @@ class SupportConversationsServletTest {
           flagsMock.when(() -> SupportFeatureFlags.supportTurnLogging(any(), any())).thenReturn(on);
           flagsMock.when(() -> SupportFeatureFlags.supportStrongModel(any(), any())).thenReturn(on);
           flagsMock.when(() -> SupportFeatureFlags.supportCodeSearch(any(), any())).thenReturn(on);
+          flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(on);
 
           new SupportConversationsServlet().doGet(request, response);
         }
 
         org.codehaus.jettison.json.JSONObject out = new org.codehaus.jettison.json.JSONObject(capture.toString());
-        for (String key : new String[] { "supportAnswerQuality", "supportTurnLogging", "supportStrongModel", "supportCodeSearch" }) {
+        for (String key : new String[] { "supportAnswerQuality", "supportTurnLogging", "supportStrongModel", "supportCodeSearch",
+            "supportUserFeatures" }) {
           assertEquals(on, out.getBoolean(key), key);
         }
       }
@@ -3867,6 +3869,8 @@ class SupportConversationsServletTest {
       final StringWriter capture = new StringWriter();
       HttpServletResponse response;
       boolean flagOn = true;
+      /** Flag support-user-features: the items matched to a product flag say whether it is on for the user. */
+      boolean userFeatures = false;
       /** The BFF's shared secret header ({@link SupportBffAuth#HEADER}); null: the browser's own call, without it. */
       String secret = "bff-secret";
 
@@ -3882,6 +3886,7 @@ class SupportConversationsServletTest {
              MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
              MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
           flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(flagOn);
+          flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(userFeatures);
           OBDal obDal = mockObDal(dalMock);
           User authUser = mockUser(USER_ID);
           Client authClient = mock(Client.class);
@@ -3952,6 +3957,51 @@ class SupportConversationsServletTest {
     }
 
     @Test
+    @DisplayName("Flag support-user-features: the items matched to a product flag carry flag and enabledForUser (by key or by name); "
+        + "off, the answer has neither")
+    void itemsCarryTheUsersFeatures() throws Exception {
+      SupportUserFeatures.Catalog original = SupportUserFeatures.catalog.get();
+      java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> originalEvaluators = SupportUserFeatures.evaluators;
+      SupportUserFeatures.evaluators = (email, client) -> key -> "sepa-remittances".equals(key);
+      fake.responder = c -> c.url.contains("/graphql")
+          ? SupportDiagnosticsTest.ok("{\"data\":{\"organization\":{\"projectV2\":{\"items\":{\"pageInfo\":"
+              + "{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":["
+              + "{\"content\":{\"title\":\"Remesas de cobros y pagos\",\"body\":\"Generar remesas para el banco\"},\"fieldValues\":{\"nodes\":[{\"name\":\"In progress\",\"field\":{\"name\":\"Status\"}}]}},"
+              + "{\"content\":{\"title\":\"Historial de Movimiento por Producto (ETP-5908)\",\"body\":\"Movimientos de un producto\"},\"fieldValues\":{\"nodes\":[{\"name\":\"Beta\",\"field\":{\"name\":\"Status\"}}]}}"
+              + "]}}}}}")
+          : SupportDiagnosticsTest.ok("{\"items\":[]}");
+      try {
+        Run on = new Run();
+        on.userFeatures = true;
+        on.post("{\"topic\":\"remesas de cobros\"}");
+        verify(on.response).setStatus(200);
+        JSONObject remittances = on.json().getJSONArray("items").getJSONObject(0);
+        assertEquals("sepa-remittances", remittances.getString("flag"));
+        assertTrue(remittances.getBoolean("enabledForUser"));
+
+        SupportRoadmap.resetCache();
+        SupportDiagnostics.resetRateLimit();
+        Run movements = new Run();
+        movements.userFeatures = true;
+        movements.post("{\"topic\":\"historial de movimientos de un producto\"}");
+        JSONObject history = movements.json().getJSONArray("items").getJSONObject(0);
+        assertEquals("product-movements-tab", history.getString("flag"));
+        assertFalse(history.getBoolean("enabledForUser"));
+
+        SupportRoadmap.resetCache();
+        SupportDiagnostics.resetRateLimit();
+        Run off = new Run();
+        off.post("{\"topic\":\"remesas de cobros\"}");
+        JSONObject plain = off.json().getJSONArray("items").getJSONObject(0);
+        assertFalse(plain.has("flag"));
+        assertFalse(plain.has("enabledForUser"));
+      } finally {
+        SupportUserFeatures.evaluators = originalEvaluators;
+        SupportUserFeatures.catalog.set(original);
+      }
+    }
+
+    @Test
     @DisplayName("Rate limit, the one of /diagnostics: the 11th call of the same user within a minute is a 429 and costs no call")
     void rateLimited() throws Exception {
       for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
@@ -3990,6 +4040,141 @@ class SupportConversationsServletTest {
       down.post(BODY);
       verify(down.response).setStatus(200);
       assertEquals("unavailable", down.json().getString("status"));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // doPost — /features
+  // -------------------------------------------------------------------------
+
+  @Nested
+  @DisplayName("doPost — /features (my_features tool)")
+  class DoPostFeatures {
+
+    private static final String PATH = "/features";
+
+    private SupportDiagnostics.Http previousHttp;
+    private java.util.function.Supplier<SupportDiagnosticsConfig> previousConfig;
+    private java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> previousEvaluators;
+
+    @BeforeEach
+    void installFakes() {
+      previousHttp = SupportDiagnostics.http;
+      previousConfig = SupportDiagnostics.configSource;
+      previousEvaluators = SupportUserFeatures.evaluators;
+      SupportDiagnostics.http = new SupportDiagnosticsTest.FakeHttp();
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
+      SupportUserFeatures.evaluators = (email, client) -> key -> "sepa-remittances".equals(key);
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    @AfterEach
+    void removeFakes() {
+      SupportDiagnostics.http = previousHttp;
+      SupportDiagnostics.configSource = previousConfig;
+      SupportUserFeatures.evaluators = previousEvaluators;
+      SupportDiagnostics.resetRateLimit();
+    }
+
+    private class Run {
+      final StringWriter capture = new StringWriter();
+      HttpServletResponse response;
+      boolean flagOn = true;
+      String secret = "bff-secret";
+
+      Run() throws Exception {
+        response = mockResponse(capture);
+      }
+
+      void post() throws Exception {
+        HttpServletRequest request = authenticatedRequest(PATH, "{}");
+        when(request.getHeader(SupportBffAuth.HEADER)).thenReturn(secret);
+        try (MockedStatic<SecureWebServicesUtils> swsMock = mockValidAuth();
+             MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+             MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+             MockedStatic<SupportFeatureFlags> flagsMock = mockStatic(SupportFeatureFlags.class)) {
+          flagsMock.when(() -> SupportFeatureFlags.supportUserFeatures(any(), any())).thenReturn(flagOn);
+          OBDal obDal = mockObDal(dalMock);
+          User authUser = mockUser(USER_ID);
+          Client authClient = mock(Client.class);
+          Organization authOrg = mock(Organization.class);
+          when(obDal.get(User.class, USER_ID)).thenReturn(authUser);
+          when(obDal.get(Client.class, CLIENT_ID)).thenReturn(authClient);
+          when(obDal.get(Organization.class, ORG_ID)).thenReturn(authOrg);
+          new SupportConversationsServlet().doPost(request, response);
+        }
+      }
+
+      JSONObject json() throws Exception {
+        return new JSONObject(capture.toString());
+      }
+    }
+
+    @Test
+    @DisplayName("Flag off: 404 as if the endpoint did not exist")
+    void flagOff() throws Exception {
+      Run run = new Run();
+      run.flagOn = false;
+      run.post();
+      verify(run.response).setStatus(404);
+    }
+
+    @Test
+    @DisplayName("Only the AI BFF may call it: no secret or a wrong one is a 403; with no secret configured in the core it is a 404")
+    void onlyTheBffMayCall() throws Exception {
+      Run missing = new Run();
+      missing.secret = null;
+      missing.post();
+      verify(missing.response).setStatus(403);
+
+      Run wrong = new Run();
+      wrong.secret = "bff-secre";
+      wrong.post();
+      verify(wrong.response).setStatus(403);
+
+      SupportDiagnostics.configSource = () -> SupportDiagnosticsConfig.builder().githubToken("ghp_secret")
+          .githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1).build();
+      Run unset = new Run();
+      unset.post();
+      verify(unset.response).setStatus(404);
+    }
+
+    @Test
+    @DisplayName("Flag on: 200 with the state of every product flag (key, enabled, jira, title) and nothing else")
+    void flagOn() throws Exception {
+      Run run = new Run();
+      run.post();
+
+      verify(run.response).setStatus(200);
+      JSONObject out = run.json();
+      assertEquals(1, out.length());
+      org.json.JSONArray features = out.getJSONArray("features");
+      assertEquals(SupportUserFeatures.catalog.get().features.size(), features.length());
+      boolean remittances = false;
+      for (int i = 0; i < features.length(); i++) {
+        JSONObject f = features.getJSONObject(i);
+        assertFalse(f.getString("key").startsWith("support-"));
+        if ("sepa-remittances".equals(f.getString("key"))) {
+          remittances = f.getBoolean("enabled");
+        } else {
+          assertFalse(f.getBoolean("enabled"), f.getString("key"));
+        }
+      }
+      assertTrue(remittances);
+    }
+
+    @Test
+    @DisplayName("Rate limit, the one of /roadmap: the 11th call of the same user within a minute is a 429")
+    void rateLimited() throws Exception {
+      for (int i = 0; i < SupportDiagnostics.RATE_LIMIT; i++) {
+        Run ok = new Run();
+        ok.post();
+        verify(ok.response).setStatus(200);
+      }
+      Run limited = new Run();
+      limited.post();
+      verify(limited.response).setStatus(429);
+      verify(limited.response).setHeader(eq("Retry-After"), anyString());
     }
   }
 

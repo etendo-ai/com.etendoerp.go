@@ -67,6 +67,8 @@ import com.etendoerp.go.schemaforge.data.SupportMessage;
  *                                                              one topic (flag support-roadmap-tool)
  *   POST /sws/support/code-search                            — Copilot native support: read-only code search
  *                                                              of the org, for internal use (flag support-code-search)
+ *   POST /sws/support/features                               — Copilot native support: the state of the product flags
+ *                                                              for the caller's account (flag support-user-features)
  *
  * Conversations and messages are persisted through a {@link SupportConversationStore}
  * ({@link DalSupportConversationStore}: OBDal) against the AD-registered entities
@@ -254,6 +256,11 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
 
     if ("/code-search".equals(pathInfo)) {
       SupportCodeSearchEndpoint.handle(store, request, response, ctx);
+      return;
+    }
+
+    if ("/features".equals(pathInfo)) {
+      SupportFeaturesEndpoint.handle(store, request, response, ctx);
       return;
     }
 
@@ -901,6 +908,8 @@ public class SupportConversationsServlet extends EtendoGoCorsServlet {
           SupportFeatureFlags.supportStrongModel(accountEmail, ctx.clientId));
       result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_CODE_SEARCH,
           SupportFeatureFlags.supportCodeSearch(accountEmail, ctx.clientId));
+      result.put(SupportFeatureFlags.CAPABILITY_SUPPORT_USER_FEATURES,
+          SupportFeatureFlags.supportUserFeatures(accountEmail, ctx.clientId));
       writeJson(store, response, HttpServletResponse.SC_OK, result);
     } catch (Exception e) {
       log.error("Error resolving support capabilities", e);
