@@ -81,6 +81,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
  * @covers com.etendoerp.go.schemaforge.AgingReportHandler
  * @covers com.etendoerp.go.schemaforge.AgingPayableReportHandler
  * @covers com.etendoerp.go.schemaforge.AgingDueDates
+ * @covers com.etendoerp.go.schemaforge.AgingOverdueSelection
  */
 class AgingReportHandlerTest {
 
