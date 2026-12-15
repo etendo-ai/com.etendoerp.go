@@ -202,9 +202,10 @@ public class PortalLinkServiceTest {
   }
 
   /**
-   * A context that already bypasses the client/organization write check — none at all, the shared
-   * admin context of a session-less request, or the System role — is not switched: the stamp runs
-   * as it is, and no System context is built for it.
+   * A context that already bypasses the client/organization write check — the shared admin
+   * context of a session-less request, or the System role — is not switched: the stamp runs as it
+   * is, and no System context is built for it. No context at all is the safe default: switched to
+   * System, and handed back as none.
    */
   @Test
   public void validateStampsInPlaceWhenTheContextAlreadyBypassesTheWriteCheck() {
@@ -222,7 +223,6 @@ public class PortalLinkServiceTest {
     });
     // Columns: label, the request's context.
     Object[][] cases = {
-        { "no context", null },
         { "admin context", adminContext },
         { "System role", systemRoleContext },
     };
@@ -238,6 +238,15 @@ public class PortalLinkServiceTest {
       obContext.verify(() -> OBContext.setOBContext(anyString(), anyString(), anyString(),
           anyString()), never());
     }
+
+    obContext.when(OBContext::getOBContext).thenReturn(null);
+    obContext.clearInvocations();
+    stamps.set(0);
+
+    assertEquals(PortalLinkService.State.VALID, service().validate(TOKEN).getState());
+    assertEquals(1, stamps.get());
+    obContext.verify(() -> OBContext.setOBContext(SYSTEM_ID, SYSTEM_ID, SYSTEM_ID, SYSTEM_ID));
+    obContext.verify(() -> OBContext.setOBContext((OBContext) null));
   }
 
   /**

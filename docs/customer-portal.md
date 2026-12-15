@@ -57,8 +57,8 @@ neutralise it: the `true` keeps the client/organization write check, which rejec
 link's tenant and marks the whole request for rollback. So every DAL write made from a portal
 request runs as System (`PortalLinkService#writeAsSystem`): the usage stamp, the deactivation of a
 renewal whose email did not leave, and the portal link a confirmed decision mints. Only a request
-that carries a session's context is switched (`SystemContext`); one already in the shared admin
-context or the System role writes as it is. The tenant still comes only
+that carries a session's context, or none at all, is switched (`SystemContext`); one already in
+the shared admin context or the System role writes as it is. The tenant still comes only
 from the validated row. Writes in native SQL (portal sessions, KPI stamps, decision rows) do not
 go through that check.
 

@@ -710,9 +710,10 @@ public class PortalLinkService {
   /**
    * Runs a DAL write of a portal request as System — the one rule for every such write (ETP-6732,
    * see {@link #stampUsed}). When the current context already bypasses the client/organization
-   * write check (no context, the shared admin context of a session-less request, or the System
-   * role) the write runs as it is, sparing the build of a System context; only a request that
-   * carries a real session's context is switched, through {@link SystemContext}.
+   * write check (the shared admin context of a session-less request, or the System role) the
+   * write runs as it is, sparing the build of a System context. Any other context — a real
+   * session's, or none at all, which DAL could not write with — is switched, through
+   * {@link SystemContext}.
    *
    * @param operation a short description of the write, used only in error logs
    * @param write the write
@@ -725,8 +726,8 @@ public class PortalLinkService {
   }
 
   private static boolean bypassesWriteCheck(OBContext context) {
-    return context == null || context.isAdminContext()
-        || (context.getRole() != null && SYSTEM_ROLE_ID.equals(context.getRole().getId()));
+    return context != null && (context.isAdminContext()
+        || (context.getRole() != null && SYSTEM_ROLE_ID.equals(context.getRole().getId())));
   }
 
   /**
