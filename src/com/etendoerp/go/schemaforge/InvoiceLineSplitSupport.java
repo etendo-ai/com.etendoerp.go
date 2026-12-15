@@ -94,6 +94,15 @@ final class InvoiceLineSplitSupport {
     }
   }
 
+  /** The {@code count} line numbers that follow {@code lineNo}, one by one. */
+  private static List<Long> consecutiveAfter(long lineNo, int count) {
+    List<Long> numbers = new ArrayList<>();
+    for (int k = 1; k <= count; k++) {
+      numbers.add(lineNo + k);
+    }
+    return numbers;
+  }
+
   /**
    * The line numbers of the extra pieces. Each extra piece takes the next free number right after
    * its line ({@code L+1}, {@code L+2}, ...) as long as it stays below the number of the next
@@ -118,14 +127,10 @@ final class InvoiceLineSplitSupport {
       }
       long limit = i + 1 < sorted.size() ? sorted.get(i + 1).lineNo : Long.MAX_VALUE;
       if (line.lineNo + count >= limit) {
-        fits = false;
-        break;
+        fits = false; // ends the loop through its condition
+      } else {
+        extras.put(line.id, consecutiveAfter(line.lineNo, count));
       }
-      List<Long> numbers = new ArrayList<>();
-      for (int k = 1; k <= count; k++) {
-        numbers.add(line.lineNo + k);
-      }
-      extras.put(line.id, numbers);
     }
     if (fits) {
       return new Numbering(extras, new HashMap<>());

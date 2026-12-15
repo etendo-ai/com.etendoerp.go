@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -1082,8 +1083,8 @@ public class PurchaseInvoiceMatchingIntegrationTest extends WeldBaseTest {
       line.setCharge(null);
     }
     BigDecimal qty = new BigDecimal("5");
-    // A line with neither product nor account has no net amount (C_INVLINE_CHK_RESTRICTIONS_TRG);
-    // a charge line carries its amount in ChargeAmt.
+    // A line with neither product nor account has no net amount, so a charge line carries its
+    // amount in the charge amount column instead.
     BigDecimal price = charge ? BigDecimal.ZERO : PRICE;
     BigDecimal net = charge ? BigDecimal.ZERO : PRICE.multiply(qty);
     line.setInvoicedQuantity(qty);
@@ -1132,7 +1133,8 @@ public class PurchaseInvoiceMatchingIntegrationTest extends WeldBaseTest {
       Future<Long> second = pool.submit(
           () -> matchAndCompleteInASession(secondInvoice, null, null));
 
-      Thread.sleep(2_000);
+      assertTrue("the second session is blocked on a lock held by the first",
+          waitUntilASessionWaitsOnALock(second));
       assertFalse("the second session waits on the row lock while the first holds it",
           second.isDone());
 
@@ -1821,6 +1823,27 @@ public class PurchaseInvoiceMatchingIntegrationTest extends WeldBaseTest {
         return value == null ? BigDecimal.ZERO : value;
       }
     }
+  }
+
+  /**
+   * Polls, with a deadline, until some other backend waits on a lock it was not granted. Fails fast
+   * when the given session finishes meanwhile, because then it never waited. Replaces a fixed sleep:
+   * the wait ends as soon as the database reports the blocked session.
+   */
+  private static boolean waitUntilASessionWaitsOnALock(Future<Long> session) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    while (System.nanoTime() < deadline) {
+      assertFalse("the session finished without ever waiting on a lock", session.isDone());
+      if (count("SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND pid <> pg_backend_pid()") > 0) {
+        return true;
+      }
+      try {
+        session.get(200, TimeUnit.MILLISECONDS);
+      } catch (TimeoutException stillRunning) {
+        // expected: the session is still running, poll the lock table again
+      }
+    }
+    return false;
   }
 
   private static long count(String sql, String... args) throws Exception {

@@ -381,6 +381,20 @@ public class PurchaseInvoiceMatchingPlannerTest {
   }
 
   @Test
+  public void aReceiptWhoseOrderLineIsUsedUpByAnEarlierSegmentIsSkipped() {
+    // The order line has only 60 pending and both receipts show 60: R1 takes all of it, so R2 has
+    // nothing left to give and takes no segment; the rest of the line stays unlinked.
+    List<Source> receipts = List.of(receiptOf("R1", "60", "OL1", "60", "5"),
+        receiptOf("R2", "60", "OL1", "60", "5"));
+
+    LinePlan plan = plan(List.of(line("L1", "100", "5")), receipts, List.of()).get(0);
+
+    assertEquals(1, plan.segments.size());
+    assertSegment(plan.segments.get(0), "R1", "60");
+    assertEquals(0, q("40").compareTo(plan.remainder));
+  }
+
+  @Test
   public void theLedgerIsUpdatedWithEverySegmentPlanned() {
     Ledger ledger = new Ledger();
 

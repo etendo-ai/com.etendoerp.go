@@ -1421,4 +1421,22 @@ public class PurchaseInvoiceMatchingServiceTest {
 
     assertEquals(List.of("5s"), timeouts);
   }
+
+  @Test
+  public void theFlushSeamFlushesTheDalAndTheConnectionSeamHandsOutItsConnection() {
+    OBDal dal = mock(OBDal.class);
+    Connection conn = mock(Connection.class);
+    when(dal.getConnection()).thenReturn(conn);
+
+    try (MockedStatic<OBDal> dalStatic = Mockito.mockStatic(OBDal.class)) {
+      dalStatic.when(OBDal::getInstance).thenReturn(dal);
+      PurchaseInvoiceMatchingService svc = new PurchaseInvoiceMatchingService();
+
+      svc.flush();
+      Connection handedOut = svc.connection();
+
+      verify(dal, times(1)).flush();
+      assertSame("the connection of the current DAL session", conn, handedOut);
+    }
+  }
 }

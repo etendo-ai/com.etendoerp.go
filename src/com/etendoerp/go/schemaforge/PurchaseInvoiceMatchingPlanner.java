@@ -108,6 +108,8 @@ final class PurchaseInvoiceMatchingPlanner {
     /** The price the line was bought at (the order line's; a receipt is priced through it). */
     final BigDecimal price;
 
+    // One value per column of the candidate query: a holder type would only repeat these fields.
+    @SuppressWarnings("java:S107")
     Source(Kind kind, String id, String documentNo, long lineNo, String productId, String uomId,
         BigDecimal pending, String orderLineId, BigDecimal orderPending, BigDecimal price) {
       this.kind = kind;
@@ -314,10 +316,8 @@ final class PurchaseInvoiceMatchingPlanner {
       return new LinePlan(line, segments, BigDecimal.ZERO);
     }
     BigDecimal left = line.quantity;
-    for (Source source : pool) {
-      if (left.signum() == 0) {
-        break;
-      }
+    for (int i = 0; i < pool.size() && left.signum() != 0; i++) {
+      Source source = pool.get(i);
       // Re-read at the moment of taking: a segment just planned may have used the order line this
       // source shares with it.
       BigDecimal available = source.effectivePending(ledger);

@@ -211,6 +211,8 @@ class PurchaseInvoiceMatchingService {
     /** Whether the line may be split (see {@link #NOT_SPLITTABLE_SQL}). */
     final boolean splittable;
 
+    // One value per column of the line query: a holder type would only repeat these fields.
+    @SuppressWarnings("java:S107")
     LineRow(String id, long lineNo, boolean active, String productId, String productType,
         String uomId, BigDecimal quantity, BigDecimal price, String chargeId,
         String receiptLineId, String orderLineId, String receiptOrderLineId) {
@@ -218,6 +220,8 @@ class PurchaseInvoiceMatchingService {
           receiptLineId, orderLineId, receiptOrderLineId, true);
     }
 
+    // One value per column of the line query: a holder type would only repeat these fields.
+    @SuppressWarnings("java:S107")
     LineRow(String id, long lineNo, boolean active, String productId, String productType,
         String uomId, BigDecimal quantity, BigDecimal price, String chargeId,
         String receiptLineId, String orderLineId, String receiptOrderLineId,
@@ -268,6 +272,11 @@ class PurchaseInvoiceMatchingService {
   /** One statement that may fail with a {@link SQLException}. */
   @FunctionalInterface
   interface SqlAction {
+    /**
+     * Runs the statement.
+     *
+     * @throws SQLException when the statement fails; the caller decides whether it is retriable
+     */
     void run() throws SQLException;
   }
 
@@ -309,16 +318,8 @@ class PurchaseInvoiceMatchingService {
   private Outcome runInAdminMode(Header header) throws SQLException {
     flush();
     List<LineRow> rows = readLines(header.invoiceId);
-    List<LineRow> eligible = new ArrayList<>();
     Ledger ledger = new Ledger();
-    for (LineRow row : rows) {
-      if (row.isEligible()) {
-        eligible.add(row);
-      } else if (row.active && row.hasLink() && row.quantity != null && row.quantity.signum() > 0) {
-        ledger.seed(row.receiptLineId,
-            row.orderLineId != null ? row.orderLineId : row.receiptOrderLineId, row.quantity);
-      }
-    }
+    List<LineRow> eligible = eligibleLinesSeedingLedger(rows, ledger);
     if (eligible.isEmpty()) {
       return Outcome.NONE;
     }
@@ -335,11 +336,7 @@ class PurchaseInvoiceMatchingService {
     }
     Set<String> receiptIds = idsOf(firstReceipts);
     Set<String> orderIds = idsOf(firstOrders);
-    for (Source receipt : firstReceipts) {
-      if (receipt.orderLineId != null) {
-        orderIds.add(receipt.orderLineId);
-      }
-    }
+    addOrderLinesOfReceipts(orderIds, firstReceipts);
     lock(receiptIds, orderIds);
     List<Source> receipts = readReceipts(header, orgs, products, receiptIds);
     List<Source> orders = readOrders(header, orgs, products, orderIds);
@@ -352,6 +349,32 @@ class PurchaseInvoiceMatchingService {
     log.info("[PURCHASE-MATCHING] invoice {}: {} line(s) linked, {} line(s) added by the split",
         header.invoiceId, plans.size(), added);
     return new Outcome(plans.size(), added);
+  }
+
+  /**
+   * The lines to match, in order. The quantity of every other active line that is already linked is
+   * seeded into the ledger, so what it consumed is not offered again.
+   */
+  private static List<LineRow> eligibleLinesSeedingLedger(List<LineRow> rows, Ledger ledger) {
+    List<LineRow> eligible = new ArrayList<>();
+    for (LineRow row : rows) {
+      if (row.isEligible()) {
+        eligible.add(row);
+      } else if (row.active && row.hasLink() && row.quantity != null && row.quantity.signum() > 0) {
+        ledger.seed(row.receiptLineId,
+            row.orderLineId != null ? row.orderLineId : row.receiptOrderLineId, row.quantity);
+      }
+    }
+    return eligible;
+  }
+
+  /** Adds the order line each candidate receipt draws on: it is locked together with the rest. */
+  private static void addOrderLinesOfReceipts(Set<String> orderIds, List<Source> receipts) {
+    for (Source receipt : receipts) {
+      if (receipt.orderLineId != null) {
+        orderIds.add(receipt.orderLineId);
+      }
+    }
   }
 
   // ── Selection ───────────────────────────────────────────────────────────────────────────────

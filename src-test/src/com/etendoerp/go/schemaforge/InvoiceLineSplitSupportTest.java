@@ -225,6 +225,17 @@ public class InvoiceLineSplitSupportTest {
   }
 
   @Test
+  public void twoLinesWithTheSameNumberAreOrderedByIdSoTheNumberingIsStable() {
+    // Both lines are 10: the id breaks the tie, so A comes first and B is the line right after it,
+    // which leaves A no free number (it would be the last one, with room, if B came first).
+    Numbering numbering = number(List.of(new Numbered("B", 10), new Numbered("A", 10)),
+        Map.of("A", 1));
+
+    assertEquals("the piece follows A", List.of(20L), numbering.extras.get("A"));
+    assertEquals("B moves after the piece", Long.valueOf(30), numbering.renumbered.get("B"));
+  }
+
+  @Test
   public void theLastLineHasNoUpperBound() {
     Numbering numbering = number(List.of(new Numbered("A", 10), new Numbered("B", 20)),
         Map.of("B", 5));
