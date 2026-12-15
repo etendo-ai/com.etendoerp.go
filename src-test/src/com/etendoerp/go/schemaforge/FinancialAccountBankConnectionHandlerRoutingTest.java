@@ -936,7 +936,9 @@ public class FinancialAccountBankConnectionHandlerRoutingTest {
         MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
         MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
-            mockStatic(AccountTransactionsSync.class)) {
+            mockStatic(AccountTransactionsSync.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> link =
+            BankConnectionHandlerTestSupport.connected(finAcc)) {
       BankConnectionHandlerTestSupport.stubObContext(obContext);
       lang.when(NeoLanguage::currentCode).thenReturn("en_US");
       // The flag is a process-wide read; these cases are about the sync without the refresh, so it
