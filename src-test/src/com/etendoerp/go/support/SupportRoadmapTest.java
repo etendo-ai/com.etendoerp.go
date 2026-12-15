@@ -159,6 +159,29 @@ class SupportRoadmapTest {
     }
 
     @Test
+    @DisplayName("12-15: sharing only generic words (clientes, facturas, portal) is not covering the idea: no false 'already covered'")
+    void genericOverlapDoesNotCover() {
+      // Bizum payments in the portal vs the portal's document consultation: shares 'cliente' and 'portal' only.
+      assertFalse(matches("pagar facturas con Bizum en el portal del cliente", "Portal del cliente: consulta de documentos de venta"));
+      assertFalse(matches("recordatorios por WhatsApp a clientes con facturas vencidas", "Portal del cliente: consulta de documentos de venta"));
+      assertFalse(matches("recordatorios por WhatsApp a clientes con facturas vencidas", "Facturas recurrentes a clientes"));
+      assertFalse(matches("avisar a un cliente por WhatsApp cuando su factura vence", "Factura electronica para clientes"));
+      // The body counts for the generic part only: a body that names the customers and invoices is still not WhatsApp.
+      assertFalse(SupportRoadmapMatcher.score(SupportRoadmapMatcher.parse("recordatorios por WhatsApp a clientes con facturas vencidas"),
+          "Cobros", "Seguimiento de clientes y facturas vencidas").isMatch());
+    }
+
+    @Test
+    @DisplayName("12-15: true positives stay: the item names the core of the suggestion")
+    void coreOfTheSuggestionStillCovers() {
+      assertTrue(matches("campos personalizados en clientes", "Campos Personalizados"));
+      assertTrue(matches("campos personalizados en clientes", "Campos personalizados en la ficha de clientes"));
+      assertTrue(matches("recordatorios por WhatsApp a clientes con facturas vencidas", "Recordatorios de facturas vencidas por WhatsApp"));
+      assertTrue(matches("hay mejoras del portal del cliente", "Portal del cliente: consulta de documentos de venta"));
+      assertTrue(matches("informe de impuestos", "Informe de impuestos"));
+    }
+
+    @Test
     @DisplayName("Plurals, accents and case are folded; ES and EN synonyms are one concept")
     void normalisation() {
       assertEquals(SupportRoadmapMatcher.stem("currencies"), SupportRoadmapMatcher.stem("currency"));

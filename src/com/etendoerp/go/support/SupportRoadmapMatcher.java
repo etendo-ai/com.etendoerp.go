@@ -67,6 +67,14 @@ final class SupportRoadmapMatcher {
       List.of("exportar", "export", "descargar", "download"),
       List.of("importar", "import", "carga masiva", "bulk load"));
 
+  /**
+   * Concepts every Etendo suggestion mentions (invoices, customers, ...): they say where, not what. An item that
+   * shares only these with the topic is not about it ("pagar facturas con Bizum en el portal del cliente" is not
+   * "Portal del cliente: consulta de documentos"), so the topic's specific words must be covered too.
+   */
+  private static final Set<String> GENERIC_CONCEPT_ALIASES = Set.of("factura", "pago", "pedido", "informe", "producto",
+      "cliente", "proveedor", "tercero", "impuesto", "inventario");
+
   /** Words that carry no topic: connectors, question and intent words (plans, "is it coming"), generic nouns. */
   private static final Set<String> NOISE = new HashSet<>();
 
@@ -183,6 +191,17 @@ final class SupportRoadmapMatcher {
     int units() {
       return concepts.size() + words.size();
     }
+
+    /** The concepts that are about something specific (not the generic ones of {@link #GENERIC_CONCEPT_ALIASES}). */
+    Set<Integer> specificConcepts() {
+      Set<Integer> out = new LinkedHashSet<>();
+      for (int c : concepts) {
+        if (!GENERIC_CONCEPT_ALIASES.contains(SYNONYM_GROUPS.get(c).get(0))) {
+          out.add(c);
+        }
+      }
+      return out;
+    }
   }
 
   /**
@@ -251,16 +270,25 @@ final class SupportRoadmapMatcher {
     final double value;
     final int matched;
     final int units;
+    /** The specific part of the topic (its words and its non-generic concepts) and how much of it is covered. */
+    final int specificMatched;
+    final int specificUnits;
 
-    Score(double value, int matched, int units) {
+    Score(double value, int matched, int units, int specificMatched, int specificUnits) {
       this.value = value;
       this.matched = matched;
       this.units = units;
+      this.specificMatched = specificMatched;
+      this.specificUnits = specificUnits;
     }
 
-    /** At least half of what the topic asks about is covered. */
+    /**
+     * At least half of what the topic asks about is covered, and so is at least half of its specific part: sharing
+     * only "clientes" and "facturas" with the topic is not covering it.
+     */
     boolean isMatch() {
-      return units > 0 && matched > 0 && matched * 2 >= units;
+      return units > 0 && matched > 0 && matched * 2 >= units
+          && (specificUnits == 0 || specificMatched * 2 >= specificUnits);
     }
   }
 
@@ -271,26 +299,32 @@ final class SupportRoadmapMatcher {
     Set<Integer> bodyConcepts = concepts(bodyTokens).keySet();
     Set<String> titleWords = new HashSet<>(titleTokens);
     Set<String> bodyWords = new HashSet<>(bodyTokens);
+    Set<Integer> specific = topic.specificConcepts();
     double value = 0;
     int matched = 0;
+    int specificMatched = 0;
     for (int c : topic.concepts) {
       if (titleConcepts.contains(c)) {
         value += CONCEPT_IN_TITLE;
         matched++;
+        specificMatched += specific.contains(c) ? 1 : 0;
       } else if (bodyConcepts.contains(c)) {
         value += CONCEPT_IN_BODY;
         matched++;
+        specificMatched += specific.contains(c) ? 1 : 0;
       }
     }
     for (String w : topic.words) {
       if (titleWords.contains(w)) {
         value += WORD_IN_TITLE;
         matched++;
+        specificMatched++;
       } else if (bodyWords.contains(w)) {
         value += WORD_IN_BODY;
         matched++;
+        specificMatched++;
       }
     }
-    return new Score(value, matched, topic.units());
+    return new Score(value, matched, topic.units(), specificMatched, specific.size() + topic.words.size());
   }
 }
