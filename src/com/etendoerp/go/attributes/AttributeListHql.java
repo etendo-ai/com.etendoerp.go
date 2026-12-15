@@ -44,6 +44,9 @@ public final class AttributeListHql {
   private static final String AND = " and ";
   private static final String ORGS = "attrOrgs";
   private static final String SORT_ALIAS = "attrv";
+  private static final String GTE_PARAM = " >= :";
+  private static final String LIKE = " like ";
+  private static final String LIKE_ESCAPE = " escape '!'";
 
   private final String join;
   private final String predicate;
@@ -141,13 +144,13 @@ public final class AttributeListHql {
     switch (filter.getOperator()) {
       case AttributeListRequest.OP_BETWEEN:
         binds.put(bind + "End", values.get(1));
-        return column + " >= :" + bind + AND + column + " <= :" + bind + "End";
+        return column + GTE_PARAM + bind + AND + column + " <= :" + bind + "End";
       case AttributeListRequest.OP_NOT_EQUAL:
         return column + " <> :" + bind;
       case AttributeListRequest.OP_GREATER_THAN:
         return column + " > :" + bind;
       case AttributeListRequest.OP_GREATER_OR_EQUAL:
-        return column + " >= :" + bind;
+        return column + GTE_PARAM + bind;
       case AttributeListRequest.OP_LESS_THAN:
         return column + " < :" + bind;
       case AttributeListRequest.OP_LESS_OR_EQUAL:
@@ -189,7 +192,7 @@ public final class AttributeListHql {
     }
     List<String> cond = new ArrayList<>();
     if (from != null) {
-      cond.add(column + " >= :" + bind + "From");
+      cond.add(column + GTE_PARAM + bind + "From");
       binds.put(bind + "From", startOfDay(from));
     }
     if (toExclusive != null) {
@@ -208,13 +211,13 @@ public final class AttributeListHql {
     switch (filter.getOperator()) {
       case AttributeListRequest.OP_I_CONTAINS:
         binds.put(bind, "%" + escapeLike((String) value) + "%");
-        return upper + " like " + upperBind + " escape '!'";
+        return upper + LIKE + upperBind + LIKE_ESCAPE;
       case AttributeListRequest.OP_I_NOT_CONTAINS:
         binds.put(bind, "%" + escapeLike((String) value) + "%");
-        return "not (" + upper + " like " + upperBind + " escape '!')";
+        return "not (" + upper + LIKE + upperBind + " escape '!')";
       case AttributeListRequest.OP_I_STARTS_WITH:
         binds.put(bind, escapeLike((String) value) + "%");
-        return upper + " like " + upperBind + " escape '!'";
+        return upper + LIKE + upperBind + LIKE_ESCAPE;
       case AttributeListRequest.OP_I_EQUALS:
         binds.put(bind, value);
         return upper + " = " + upperBind;
@@ -223,7 +226,7 @@ public final class AttributeListHql {
         return upper + " <> " + upperBind;
       case AttributeListRequest.OP_STARTS_WITH:
         binds.put(bind, escapeLike((String) value) + "%");
-        return column + " like :" + bind + " escape '!'";
+        return column + " like :" + bind + LIKE_ESCAPE;
       case AttributeListRequest.OP_NOT_EQUAL:
         binds.put(bind, value);
         return column + (value instanceof Collection ? " not in (:" + bind + ")" : " <> :" + bind);
