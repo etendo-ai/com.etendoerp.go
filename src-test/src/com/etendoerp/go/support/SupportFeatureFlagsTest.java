@@ -112,12 +112,14 @@ class SupportFeatureFlagsTest {
       + "everything off is the default")
   void newSupportFlagsRequireNativeAndTheirOwnFlag() {
     String[] keys = { GoFeatureFlags.FLAG_SUPPORT_ANSWER_QUALITY, GoFeatureFlags.FLAG_SUPPORT_TURN_LOGGING,
-        GoFeatureFlags.FLAG_SUPPORT_STRONG_MODEL, GoFeatureFlags.FLAG_SUPPORT_CODE_SEARCH };
+        GoFeatureFlags.FLAG_SUPPORT_STRONG_MODEL, GoFeatureFlags.FLAG_SUPPORT_CODE_SEARCH,
+        GoFeatureFlags.FLAG_SUPPORT_JIRA_CREATE_VERIFY };
     java.util.function.BiPredicate<String, String>[] reads = new java.util.function.BiPredicate[] {
         (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportAnswerQuality,
         (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportTurnLogging,
         (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportStrongModel,
-        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportCodeSearch };
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportCodeSearch,
+        (java.util.function.BiPredicate<String, String>) SupportFeatureFlags::supportJiraCreateVerify };
     for (int i = 0; i < keys.length; i++) {
       final String key = keys[i];
       try (MockedStatic<GoFeatureFlags> flags = mockStatic(GoFeatureFlags.class)) {

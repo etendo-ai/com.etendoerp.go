@@ -1238,6 +1238,43 @@
       }
     },
     {
+      "id": "support-jira-create-verify",
+      "flagKey": "support-jira-create-verify",
+      "symbols": [
+        "FLAG_SUPPORT_JIRA_CREATE_VERIFY",
+        "ETGO_FLAG_SUPPORT_JIRA_CREATE_VERIFY",
+        "etendo.go.flags.support-jira-create-verify",
+        "supportJiraCreateVerify",
+        "createVerify",
+        "recoverByReference"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "A create that times out, fails in transport or answers 5xx is looked up by its unique reference (retries, budget, refused search); found is a success, not found a failure; a 4xx is not searched; flag off: old 8 s wait, no reference, no search."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "Recovered ticket is a 200 (hand-off and suggestion), unrecovered a 503 with no takeover, the same idea or report within minutes returns its ticket, flag off never dedupes."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-strong-model",
       "flagKey": "support-strong-model",
       "symbols": [

@@ -87,6 +87,18 @@ final class SupportJiraEscalation {
   /** Total time the Jira calls of one escalation may take, roughly. */
   static final long BUDGET_MS = 15_000;
   private static final long CREATE_TIMEOUT_MS = 8_000;
+  /**
+   * With {@link Request#createVerify} (flag support-jira-create-verify): a longer create call, and a budget that
+   * still leaves room, after it, for looking the ticket up and for the rest of the escalation. The AI BFF waits
+   * 60 s for the whole escalation, more than this.
+   */
+  static final long BUDGET_VERIFY_MS = 35_000;
+  static final long CREATE_TIMEOUT_VERIFY_MS = 15_000;
+  /** Searches for a ticket after a create that did not answer, and the wait between them (Jira's index lags a little). */
+  static final int RECOVERY_SEARCHES = 3;
+  static final long RECOVERY_WAIT_MS = 2_000;
+  /** The unique reference a verified creation puts at the end of the description (letters and digits only, so a text search finds it as one word). */
+  static final String REFERENCE_PREFIX = "etgoreq";
   private static final long STEP_TIMEOUT_MS = 4_000;
   private static final long MIN_TIMEOUT_MS = 1_000;
 
@@ -154,6 +166,15 @@ final class SupportJiraEscalation {
 
   /** Time source for the budget (nanoseconds); package-private and swappable so tests can move time without sleeping. */
   static LongSupplier nanoClock = System::nanoTime;
+
+  /** Pause between the searches of a recovery; swappable so tests do not sleep. */
+  static java.util.function.LongConsumer sleeper = ms -> {
+    try {
+      Thread.sleep(ms);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  };
 
   /** Package-private and swappable so tests never touch the network. */
   static Transport transport = SupportJiraEscalation::realCall;
@@ -324,6 +345,12 @@ final class SupportJiraEscalation {
     List<String> transcript = new ArrayList<>();
     /** Markdown-ish internal note, see {@link #buildInternalNote}; null/blank = no note. */
     String internalNote;
+    /**
+     * Flag {@code support-jira-create-verify}: the create call waits longer and carries a unique reference, and when
+     * it times out (or fails in transport, or with a 5xx) the ticket is looked up by that reference before a failure
+     * is reported (Jira may have created it anyway).
+     */
+    boolean createVerify;
     /** The files the user attached in the chat, already validated ({@link SupportJiraAttachments#select}); uploaded last. */
     List<SupportJiraAttachments.FileToUpload> attachments = new ArrayList<>();
     /**
@@ -359,7 +386,7 @@ final class SupportJiraEscalation {
     }
     Settings settings = Settings.fromRuntime();
     String base = stripTrailingSlash(config.getUrl());
-    long deadline = nanoClock.getAsLong() + BUDGET_MS * 1_000_000L;
+    long deadline = nanoClock.getAsLong() + (req.createVerify ? BUDGET_VERIFY_MS : BUDGET_MS) * 1_000_000L;
 
     String key = req.existingKey;
     if (key == null || key.isEmpty()) {
@@ -492,6 +519,10 @@ final class SupportJiraEscalation {
           description.append("\n- ").append(f);
         }
       }
+      String reference = req.createVerify ? REFERENCE_PREFIX + UUID.randomUUID().toString().replace("-", "") : null;
+      if (reference != null) {
+        description.append("\n\nRef: ").append(reference);
+      }
       JSONObject fields = new JSONObject().put("summary", summary).put("description", description.toString());
       JSONObject payload = new JSONObject()
           .put("serviceDeskId", s.serviceDeskId)
@@ -501,10 +532,12 @@ final class SupportJiraEscalation {
         payload.put("raiseOnBehalfOf", req.reporterEmail);
       }
       Reply r = transport.exec("POST", base + "/rest/servicedeskapi/request", payload.toString(), true,
-          timeout(CREATE_TIMEOUT_MS, deadline));
+          timeout(req.createVerify ? CREATE_TIMEOUT_VERIFY_MS : CREATE_TIMEOUT_MS, deadline));
       if (r.status != 201) {
         log.warn("Jira create ticket FAILED ← {}: {}", r.status, abbreviate(r.body));
-        return null;
+        // A timeout or a transport error (-1), or a 5xx: Jira may have created the ticket all the same.
+        return reference != null && (r.status == -1 || r.status >= 500)
+            ? recoverByReference(base, reference, deadline) : null;
       }
       String key = new JSONObject(r.body).optString("issueKey", "");
       if (key.isEmpty()) {
@@ -517,6 +550,48 @@ final class SupportJiraEscalation {
       log.warn("Jira create ticket: unusable answer or payload: {}", e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * After a create call that did not answer (timeout, transport error or 5xx): looks for the ticket by the unique
+   * reference that call carried in its description (JQL text search), up to {@link #RECOVERY_SEARCHES} times with
+   * {@link #RECOVERY_WAIT_MS} between them (a new ticket takes a moment to be indexed) and only while the budget
+   * allows. Never throws.
+   *
+   * @return the key of the ticket Jira did create, or null when it cannot be found (the creation failed)
+   */
+  private static String recoverByReference(String base, String reference, long deadline) {
+    String url = base + "/rest/api/3/search/jql?fields=key&maxResults=1&jql="
+        + URLEncoder.encode("description ~ \"" + reference + "\"", StandardCharsets.UTF_8);
+    for (int attempt = 1; attempt <= RECOVERY_SEARCHES; attempt++) {
+      long leftMs = (deadline - nanoClock.getAsLong()) / 1_000_000L;
+      if (leftMs < MIN_TIMEOUT_MS) {
+        break;
+      }
+      Reply r = transport.exec("GET", url, null, false, timeout(STEP_TIMEOUT_MS, deadline));
+      if (r.ok()) {
+        try {
+          JSONArray issues = new JSONObject(r.body).optJSONArray("issues");
+          String key = issues == null || issues.length() == 0 ? "" : issues.getJSONObject(0).optString("key", "");
+          if (!key.isEmpty()) {
+            log.info("Jira ticket {} recovered after the create call did not answer (found by reference, attempt {})",
+                key, attempt);
+            return key;
+          }
+        } catch (JSONException e) {
+          log.warn("Jira recovery search: unusable answer: {}", e.getMessage());
+          break;
+        }
+      } else if (r.status >= 400 && r.status < 500) {
+        log.warn("Jira recovery search refused ← {}: {}", r.status, abbreviate(r.body));
+        break;
+      }
+      if (attempt < RECOVERY_SEARCHES) {
+        sleeper.accept(RECOVERY_WAIT_MS);
+      }
+    }
+    log.warn("Jira create ticket: not found after the create call did not answer, reported as failed");
+    return null;
   }
 
   /**

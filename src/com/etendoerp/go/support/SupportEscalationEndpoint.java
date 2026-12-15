@@ -151,7 +151,8 @@ final class SupportEscalationEndpoint {
         return;
       }
       try {
-        escalateLocked(chatId, body, reason, kind);
+        escalateLocked(chatId, body, reason, kind,
+            SupportFeatureFlags.supportJiraCreateVerify(accountEmail, ctx.clientId));
       } finally {
         lock.unlock();
       }
@@ -182,7 +183,7 @@ final class SupportEscalationEndpoint {
   }
 
   /** The escalation proper, with the chat's lock held. */
-  private void escalateLocked(String chatId, JSONObject body, String reason, String kind)
+  private void escalateLocked(String chatId, JSONObject body, String reason, String kind, boolean createVerify)
       throws Exception {
     SupportConversation conv = store.findConversation(chatId);
     if (conv != null && !SupportConversationsServlet.belongsToUser(conv, ctx.userId)) {
@@ -195,6 +196,15 @@ final class SupportEscalationEndpoint {
         body.optJSONArray(SupportConversationsServlet.FIELD_ATTACHMENTS));
     if (isEscalatedToPerson(conv)) {
       replyAlreadyEscalated(conv, files);
+      return;
+    }
+
+    // Flag support-jira-create-verify: the same idea or report of this chat a few minutes ago is not opened twice.
+    String recentKey = createVerify ? recentReport(chatId, kind, reason) : null;
+    if (recentKey != null) {
+      log.info("Support case {}: {} repeated, ticket {} returned instead of opening another", chatId, kind, recentKey);
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
+          escalationResult(recentKey, false));
       return;
     }
 
@@ -217,6 +227,7 @@ final class SupportEscalationEndpoint {
     SupportJiraEscalation.Request req = buildEscalationRequest(conv, chatId, ctx, reason, kind, userEmail,
         appContext);
     req.attachments = files;
+    req.createVerify = createVerify;
     // Right after the ticket exists, before comments, transition, assignment and files: the case holds
     // the key and it is COMMITTED. Jira's webhooks about our own comments arrive within moments and look
     // the case up by key; until then they would find nothing and be dropped.
@@ -249,6 +260,9 @@ final class SupportEscalationEndpoint {
       store.commitAndStart();
     }
     log.info("Support case {} escalated ({}): ticket {}", chatId, kind, result.ticketKey);
+    if (createVerify && SupportJiraEscalation.isUserReport(kind)) {
+      rememberReport(chatId, kind, reason, result.ticketKey);
+    }
     SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_OK,
         escalationResult(result.ticketKey, false));
   }
@@ -343,6 +357,48 @@ final class SupportEscalationEndpoint {
     conv.setLastActivity(now);
     store.saveConversation(conv);
     return conv;
+  }
+
+  // --- recent reports (flag support-jira-create-verify) ---
+
+  /** How long an idea or report of a chat is remembered, to answer a repeat with the same ticket. */
+  static final long RECENT_REPORT_WINDOW_MS = 5 * 60_000L;
+  private static final int MAX_RECENT_REPORTS = 500;
+  /** Time source of the window; swappable so tests can move time. */
+  static java.util.function.LongSupplier recentClock = System::currentTimeMillis;
+  private static final java.util.Map<String, Object[]> RECENT_REPORTS = new java.util.LinkedHashMap<>();
+
+  private static String reportKey(String chatId, String kind, String reason) {
+    return chatId + "|" + kind + "|" + reason.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+  }
+
+  /** The ticket this chat opened for the same kind and reason within the window, or null. */
+  static String recentReport(String chatId, String kind, String reason) {
+    if (!SupportJiraEscalation.isUserReport(kind)) {
+      return null;
+    }
+    synchronized (RECENT_REPORTS) {
+      Object[] hit = RECENT_REPORTS.get(reportKey(chatId, kind, reason));
+      return hit != null && (Long) hit[1] > recentClock.getAsLong() ? (String) hit[0] : null;
+    }
+  }
+
+  static void rememberReport(String chatId, String kind, String reason, String ticketKey) {
+    long now = recentClock.getAsLong();
+    synchronized (RECENT_REPORTS) {
+      RECENT_REPORTS.values().removeIf(v -> (Long) v[1] <= now);
+      while (RECENT_REPORTS.size() >= MAX_RECENT_REPORTS) {
+        RECENT_REPORTS.remove(RECENT_REPORTS.keySet().iterator().next());
+      }
+      RECENT_REPORTS.put(reportKey(chatId, kind, reason), new Object[] { ticketKey, now + RECENT_REPORT_WINDOW_MS });
+    }
+  }
+
+  /** For tests. */
+  static void resetRecentReports() {
+    synchronized (RECENT_REPORTS) {
+      RECENT_REPORTS.clear();
+    }
   }
 
   private static boolean isEscalatedToPerson(SupportConversation conv) {

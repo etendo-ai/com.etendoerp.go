@@ -108,6 +108,12 @@ public final class SupportFeatureFlags {
         && isEnabled(GoFeatureFlags.FLAG_SUPPORT_STRONG_MODEL, accountEmail, clientId);
   }
 
+  /** The verified Jira ticket creation of the support escalation (recover after a timeout, no duplicates); needs native support on as well. */
+  public static boolean supportJiraCreateVerify(String accountEmail, String clientId) {
+    return copilotNativeSupport(accountEmail, clientId)
+        && isEnabled(GoFeatureFlags.FLAG_SUPPORT_JIRA_CREATE_VERIFY, accountEmail, clientId);
+  }
+
   /** The read-only code search of the native support ({@code POST /sws/support/code-search}); needs native support on as well. */
   public static boolean supportCodeSearch(String accountEmail, String clientId) {
     return copilotNativeSupport(accountEmail, clientId)

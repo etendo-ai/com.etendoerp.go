@@ -541,6 +541,18 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_CODE_SEARCH = "support-code-search";
   /**
+   * Epic ETP-3504 (12-15) — <b>verified ticket creation</b> of the support escalation. Jira sometimes creates
+   * the ticket but the answer does not arrive in time (the 8 s create timeout), and the user was told the
+   * escalation failed. On: the create call waits longer, carries a unique reference in the ticket description
+   * and, when it times out or fails in transport (or with a 5xx), looks the ticket up by that reference before
+   * reporting a failure; an idea or a failure report repeated within minutes for the same chat returns the
+   * ticket it already opened. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Locally {@code etendo.go.flags.support-jira-create-verify} /
+   * {@code ETGO_FLAG_SUPPORT_JIRA_CREATE_VERIFY}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_JIRA_CREATE_VERIFY = "support-jira-create-verify";
+  /**
    * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
    * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
    * reverses it (same amount, opposite sign). Positive polarity: {@code true} = suggestions on;

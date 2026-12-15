@@ -2181,6 +2181,7 @@ class SupportConversationsServletTest {
       /** What {@code OBDal.get(Copilot chat)} knows: stubbed per test. */
       boolean unifiedFlag = false;
       boolean roadmapFlag = false;
+      boolean verifyFlag = false;
       long contentLength = 0;
 
       Run() throws Exception {
@@ -2203,6 +2204,7 @@ class SupportConversationsServletTest {
           flagsMock.when(() -> SupportFeatureFlags.copilotNativeSupport(any(), any())).thenReturn(flagOn);
           flagsMock.when(() -> SupportFeatureFlags.unifiedSupportCopilot(any(), any())).thenReturn(unifiedFlag);
           flagsMock.when(() -> SupportFeatureFlags.supportRoadmapTool(any(), any())).thenReturn(roadmapFlag);
+          flagsMock.when(() -> SupportFeatureFlags.supportJiraCreateVerify(any(), any())).thenReturn(verifyFlag);
           OBDal obDal = mockObDal(dalMock);
           User authUser = mockUser(USER_ID);
           Client authClient = mock(Client.class);
@@ -2592,6 +2594,107 @@ class SupportConversationsServletTest {
       assertEquals("EGS-77", bug.json().getString("ticket"));
       assertEquals(2, jira.to("/rest/servicedeskapi/request").size(), "the bug is another ticket");
       verify(bug.existing, never()).setJiraTicketKey(anyString());
+    }
+
+    @BeforeEach
+    void freshRecentReports() {
+      SupportEscalationEndpoint.resetRecentReports();
+    }
+
+    @Test
+    @DisplayName("Flag support-jira-create-verify: the create times out, Jira did create the ticket, the search finds it: 200 with that "
+        + "ticket (not a 503), for a hand-off as well as for a suggestion")
+    void recoveredTicketIsASuccess() throws Exception {
+      jira.createStatus = -1;
+      jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-680\"}]}"));
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.verifyFlag = true;
+
+      run.post("{\"reason\":\"Que el agente pueda consultar el roadmap\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      assertEquals("EGS-680", run.json().getString("ticket"));
+
+      jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-681\"}]}"));
+      Run person = new Run();
+      person.verifyFlag = true;
+      person.post(BODY_PERSON);
+      verify(person.response).setStatus(200);
+      assertEquals("EGS-681", person.json().getString("ticket"));
+      verify(person.created).setJiraTicketKey("EGS-681");
+      verify(person.created).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("Flag support-jira-create-verify: the create times out and the ticket is not found: 503 ticket_unavailable and no takeover, "
+        + "as without the flag; without the flag no search is even made")
+    void notRecoveredIsStillAFailure() throws Exception {
+      jira.createStatus = -1;
+      Run run = new Run();
+      run.verifyFlag = true;
+      run.post(BODY_PERSON);
+      verify(run.response).setStatus(503);
+      assertEquals("ticket_unavailable", run.json().getString("error"));
+      verify(run.created, never()).setHumanTakeover(true);
+      assertEquals(SupportJiraEscalation.RECOVERY_SEARCHES, jira.to("/search/jql").size());
+
+      jira.calls.clear();
+      Run off = new Run();
+      off.post(BODY_PERSON);
+      verify(off.response).setStatus(503);
+      assertTrue(jira.to("/search/jql").isEmpty());
+    }
+
+    @Test
+    @DisplayName("Flag support-jira-create-verify: the same idea or report of the chat within minutes returns its ticket instead of opening "
+        + "another; another reason, another kind or the window gone opens a new one; flag off never dedupes")
+    void repeatedReportReturnsTheSameTicket() throws Exception {
+      long[] now = { 1_000_000L };
+      java.util.function.LongSupplier previousClock = SupportEscalationEndpoint.recentClock;
+      SupportEscalationEndpoint.recentClock = () -> now[0];
+      try {
+        String idea = "{\"reason\":\"Que el agente pueda consultar el roadmap\",\"kind\":\"suggestion\"}";
+        Run first = new Run();
+        first.roadmapFlag = true;
+        first.verifyFlag = true;
+        first.post(idea);
+        assertEquals("EGS-77", first.json().getString("ticket"));
+        assertEquals(1, jira.to("/rest/servicedeskapi/request").size());
+
+        jira.createdKey = "EGS-78";
+        now[0] += 60_000;
+        Run again = new Run();
+        again.roadmapFlag = true;
+        again.verifyFlag = true;
+        again.post("{\"reason\":\"  que el agente pueda  consultar el ROADMAP \",\"kind\":\"suggestion\"}");
+        verify(again.response).setStatus(200);
+        assertEquals("EGS-77", again.json().getString("ticket"));
+        assertEquals(false, again.json().getBoolean("alreadyEscalated"));
+        assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "no second ticket");
+
+        Run other = new Run();
+        other.roadmapFlag = true;
+        other.verifyFlag = true;
+        other.post("{\"reason\":\"Que el agente pueda consultar el roadmap\",\"kind\":\"bug\"}");
+        assertEquals("EGS-78", other.json().getString("ticket"));
+
+        now[0] += SupportEscalationEndpoint.RECENT_REPORT_WINDOW_MS + 1;
+        jira.createdKey = "EGS-79";
+        Run late = new Run();
+        late.roadmapFlag = true;
+        late.verifyFlag = true;
+        late.post(idea);
+        assertEquals("EGS-79", late.json().getString("ticket"));
+
+        Run off = new Run();
+        off.roadmapFlag = true;
+        off.post(idea);
+        assertEquals("EGS-79", off.json().getString("ticket"));
+        assertEquals(4, jira.to("/rest/servicedeskapi/request").size(), "flag off: nothing is deduplicated");
+      } finally {
+        SupportEscalationEndpoint.recentClock = previousClock;
+      }
     }
 
     @Test

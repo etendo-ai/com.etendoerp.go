@@ -18,6 +18,7 @@ package com.etendoerp.go.support;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +27,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -75,6 +78,10 @@ class SupportJiraEscalationTest {
     String createdKey = "EGS-77";
     /** Status returned for every call whose url contains the key; -1 simulates a network failure. */
     final java.util.Map<String, Integer> statusByUrlPart = new java.util.HashMap<>();
+    /** Answers of the recovery searches (JQL), in order; once empty, the search finds nothing. */
+    /** Runs when the ticket create call arrives (a test moves its fake clock here). */
+    Runnable onCreate;
+    final java.util.ArrayDeque<SupportJiraEscalation.Reply> searchReplies = new java.util.ArrayDeque<>();
 
     private SupportJiraEscalation.Transport previous;
     private java.util.function.Supplier<JiraConfig> previousConfig;
@@ -116,12 +123,18 @@ class SupportJiraEscalationTest {
     public SupportJiraEscalation.Reply exec(String method, String url, String body, boolean experimental,
         Duration timeout) {
       calls.add(new Call(method, url, body, experimental, timeout));
+      if (url.contains("/rest/api/3/search/jql")) {
+        return searchReplies.isEmpty() ? new SupportJiraEscalation.Reply(200, "{\"issues\":[]}") : searchReplies.poll();
+      }
       for (java.util.Map.Entry<String, Integer> e : statusByUrlPart.entrySet()) {
         if (url.contains(e.getKey())) {
           return new SupportJiraEscalation.Reply(e.getValue(), "");
         }
       }
       if (url.endsWith("/rest/servicedeskapi/request")) {
+        if (onCreate != null) {
+          onCreate.run();
+        }
         return new SupportJiraEscalation.Reply(createStatus,
             createStatus == 201 ? "{\"issueKey\":\"" + createdKey + "\"}" : "{\"errorMessage\":\"nope\"}");
       }
@@ -373,6 +386,151 @@ class SupportJiraEscalationTest {
       r.kind = kind;
       SupportJiraEscalation.escalate(r);
       assertEquals(1, jira.to("/transitions").size(), kind);
+    }
+  }
+
+  // --- flag support-jira-create-verify: a create that does not answer may still have created the ticket ---
+
+  private final List<Long> sleeps = new ArrayList<>();
+  private java.util.function.LongConsumer previousSleeper;
+
+  @BeforeEach
+  void noRealSleeping() {
+    previousSleeper = SupportJiraEscalation.sleeper;
+    SupportJiraEscalation.sleeper = sleeps::add;
+  }
+
+  @AfterEach
+  void restoreSleeper() {
+    SupportJiraEscalation.sleeper = previousSleeper;
+  }
+
+  private static SupportJiraEscalation.Request verified() {
+    SupportJiraEscalation.Request r = request();
+    r.kind = SupportJiraEscalation.KIND_SUGGESTION;
+    r.reason = "Que el agente pueda consultar el roadmap";
+    r.createVerify = true;
+    return r;
+  }
+
+  private String referenceOf(FakeJira.Call create) throws Exception {
+    String description = new JSONObject(create.body).getJSONObject("requestFieldValues").getString("description");
+    Matcher m = Pattern.compile("Ref: (etgoreq[0-9a-f]{32})$").matcher(description);
+    assertTrue(m.find(), description);
+    return m.group(1);
+  }
+
+  @Test
+  @DisplayName("Flag off: a create that times out is a failure at once, with no reference in the description, no search, and the old 8 s wait")
+  void createTimeoutWithoutTheFlagIsAFailure() throws Exception {
+    jira.createStatus = -1;
+    SupportJiraEscalation.Request r = request();
+    r.createVerify = false;
+
+    assertNull(SupportJiraEscalation.escalate(r));
+
+    assertEquals(1, jira.calls.size());
+    assertFalse(jira.calls.get(0).body.contains("Ref:"));
+    assertEquals(Duration.ofSeconds(8), jira.calls.get(0).timeout);
+    assertTrue(jira.to("/search/jql").isEmpty());
+  }
+
+  @Test
+  @DisplayName("Flag on: the create waits longer and carries a unique reference; a normal creation does not search")
+  void verifiedCreateCarriesAReference() throws Exception {
+    SupportJiraEscalation.Result a = SupportJiraEscalation.escalate(verified());
+    String first = referenceOf(jira.calls.get(0));
+    jira.calls.clear();
+    SupportJiraEscalation.escalate(verified());
+
+    assertEquals("EGS-77", a.ticketKey);
+    assertEquals(Duration.ofSeconds(15), jira.calls.get(0).timeout);
+    assertNotEquals(first, referenceOf(jira.calls.get(0)), "a new reference each time");
+    assertTrue(jira.to("/search/jql").isEmpty());
+  }
+
+  @Test
+  @DisplayName("Flag on: the create times out, Jira did create the ticket: found by its reference (after the index catches up) "
+      + "and the escalation goes on with that key")
+  void timeoutThenTheSearchFindsTheTicket() throws Exception {
+    jira.createStatus = -1;
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[]}"));
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-680\"}]}"));
+    List<String> created = new ArrayList<>();
+    SupportJiraEscalation.Request r = verified();
+    r.onTicketCreated = created::add;
+
+    SupportJiraEscalation.Result result = SupportJiraEscalation.escalate(r);
+
+    assertEquals("EGS-680", result.ticketKey);
+    assertEquals(List.of("EGS-680"), created, "the case is linked to the recovered ticket");
+    List<FakeJira.Call> searches = jira.to("/search/jql");
+    assertEquals(2, searches.size());
+    assertEquals("GET", searches.get(0).method);
+    String jql = java.net.URLDecoder.decode(searches.get(0).url, java.nio.charset.StandardCharsets.UTF_8);
+    assertTrue(jql.contains("description ~ \"" + referenceOf(jira.calls.get(0)) + "\""), jql);
+    assertEquals(List.of(SupportJiraEscalation.RECOVERY_WAIT_MS), sleeps);
+    assertFalse(jira.to("EGS-680").isEmpty());
+  }
+
+  @Test
+  @DisplayName("Flag on: a 5xx on the create is recovered the same way; a 4xx (Jira refused it) is not searched for")
+  void serverErrorIsRecoveredButARefusalIsNot() throws Exception {
+    jira.createStatus = 502;
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-681\"}]}"));
+    assertEquals("EGS-681", SupportJiraEscalation.escalate(verified()).ticketKey);
+
+    jira.calls.clear();
+    jira.createStatus = 400;
+    assertNull(SupportJiraEscalation.escalate(verified()));
+    assertTrue(jira.to("/search/jql").isEmpty());
+  }
+
+  @Test
+  @DisplayName("Flag on: the create times out and the ticket is not there after the searches: a failure, as today (three searches, waits between)")
+  void timeoutAndNothingFoundIsAFailure() throws Exception {
+    jira.createStatus = -1;
+
+    assertNull(SupportJiraEscalation.escalate(verified()));
+
+    assertEquals(SupportJiraEscalation.RECOVERY_SEARCHES, jira.to("/search/jql").size());
+    assertEquals(SupportJiraEscalation.RECOVERY_SEARCHES - 1, sleeps.size());
+    assertTrue(jira.to("/comment").isEmpty() && jira.to("/transitions").isEmpty(), "nothing done to a ticket that does not exist");
+  }
+
+  @Test
+  @DisplayName("Flag on: a search that is refused (403) or answers rubbish stops at once and reads as a failure; a failing search is retried")
+  void brokenSearchesEndTheRecovery() throws Exception {
+    jira.createStatus = -1;
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(403, "{}"));
+    assertNull(SupportJiraEscalation.escalate(verified()));
+    assertEquals(1, jira.to("/search/jql").size());
+
+    jira.calls.clear();
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "not json"));
+    assertNull(SupportJiraEscalation.escalate(verified()));
+    assertEquals(1, jira.to("/search/jql").size());
+
+    jira.calls.clear();
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(-1, ""));
+    jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-682\"}]}"));
+    assertEquals("EGS-682", SupportJiraEscalation.escalate(verified()).ticketKey);
+  }
+
+  @Test
+  @DisplayName("Flag on: the budget is never exceeded by the recovery: with no time left no search is made")
+  void noSearchWithoutBudget() throws Exception {
+    long[] now = { 0 };
+    SupportJiraEscalation.nanoClock = () -> now[0];
+    try {
+      jira.createStatus = -1;
+      jira.onCreate = () -> now[0] += SupportJiraEscalation.BUDGET_VERIFY_MS * 1_000_000L;
+
+      assertNull(SupportJiraEscalation.escalate(verified()));
+
+      assertTrue(jira.to("/search/jql").isEmpty());
+    } finally {
+      SupportJiraEscalation.nanoClock = System::nanoTime;
     }
   }
 
