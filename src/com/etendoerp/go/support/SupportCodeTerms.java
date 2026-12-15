@@ -30,9 +30,9 @@ import java.util.regex.Pattern;
 /**
  * The terms of a code search (flag {@code support-code-search}): what the model sends ({@code terms}, or the words
  * of the old free {@code query}) as a short list of distinctive technical terms. Spanish product words are folded
- * into the English technical ones the code uses ("factura" is "invoice", "número" is "documentno" and "sequence",
+ * into the English technical ones the code uses ("factura" is INVOICE, "número" is "documentno" and SEQUENCE,
  * "extracto" is "statement"), filler is dropped, and each term gets a weight so that an identifier-like term
- * ({@code C_Invoice}, {@code documentno}) counts more than a generic one ("delete", "number") when the candidates
+ * ({@code C_Invoice}, {@code documentno}) counts more than a generic one (DELETE, "number") when the candidates
  * are ranked ({@link SupportCodeRanker}) and when only the most distinctive terms are searched.
  */
 final class SupportCodeTerms {
@@ -53,6 +53,16 @@ final class SupportCodeTerms {
     }
   }
 
+  private static final String DELETE = "delete";
+  private static final String PAYMENT = "payment";
+  private static final String PRODUCT = "product";
+  private static final String BPARTNER = "bpartner";
+  private static final String INVOICE = "invoice";
+  private static final String CUSTOMER = "customer";
+  private static final String SEQUENCE = "sequence";
+  private static final String COMPLETE = "complete";
+  private static final String CURRENCY = "currency";
+
   private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{N}_]{2,40}");
 
   /** Filler of a question or a sentence, in Spanish and English: never a term. */
@@ -68,34 +78,34 @@ final class SupportCodeTerms {
 
   /** Terms that say little on their own: kept, with half the weight. */
   private static final Set<String> GENERIC = new java.util.HashSet<>(java.util.Arrays.asList(
-      "delete", "deleted", "draft", "error", "number", "value", "values", "check", "set", "get", "user", "data", "name",
+      DELETE, "deleted", "draft", "error", "number", "value", "values", "check", "set", "get", "user", "data", "name",
       "type", "list", "new", "old", "item", "items", "record", "records", "field", "fields", "case", "reuse", "reused",
       "behaviour", "behavior", "limit", "max", "maximum", "code", "update", "create", "save", "open", "close", "show",
-      "invoice", "payment", "order", "product", "customer", "bpartner", "vendor", "sales", "purchase"));
+      INVOICE, PAYMENT, "order", PRODUCT, CUSTOMER, BPARTNER, "vendor", "sales", "purchase"));
 
   /**
    * Spanish (no accents) to the English technical terms of the code, first one searched, the rest also accepted as
    * a spelling of the same term.
    */
   private static final Map<String, List<String>> ES_EN = Map.ofEntries(
-      Map.entry("factura", List.of("invoice")), Map.entry("facturas", List.of("invoice")),
-      Map.entry("facturacion", List.of("invoice")),
-      Map.entry("numero", List.of("documentno", "sequence")), Map.entry("numeracion", List.of("sequence", "documentno")),
-      Map.entry("secuencia", List.of("sequence")), Map.entry("correlativo", List.of("sequence")),
+      Map.entry("factura", List.of(INVOICE)), Map.entry("facturas", List.of(INVOICE)),
+      Map.entry("facturacion", List.of(INVOICE)),
+      Map.entry("numero", List.of("documentno", SEQUENCE)), Map.entry("numeracion", List.of(SEQUENCE, "documentno")),
+      Map.entry("secuencia", List.of(SEQUENCE)), Map.entry("correlativo", List.of(SEQUENCE)),
       Map.entry("extracto", List.of("statement")), Map.entry("extractos", List.of("statement")),
       Map.entry("banco", List.of("bank")), Map.entry("bancario", List.of("bank")), Map.entry("bancaria", List.of("bank")),
-      Map.entry("pago", List.of("payment")), Map.entry("pagos", List.of("payment")),
-      Map.entry("cobro", List.of("receipt", "payment")), Map.entry("cobros", List.of("receipt", "payment")),
+      Map.entry("pago", List.of(PAYMENT)), Map.entry("pagos", List.of(PAYMENT)),
+      Map.entry("cobro", List.of("receipt", PAYMENT)), Map.entry("cobros", List.of("receipt", PAYMENT)),
       Map.entry("iva", List.of("tax")), Map.entry("impuesto", List.of("tax")), Map.entry("impuestos", List.of("tax")),
       Map.entry("vencimiento", List.of("duedate", "paymentterm")), Map.entry("vence", List.of("duedate")),
-      Map.entry("borrador", List.of("draft")), Map.entry("completar", List.of("complete", "process")),
-      Map.entry("completada", List.of("complete", "processed")), Map.entry("completado", List.of("complete", "processed")),
+      Map.entry("borrador", List.of("draft")), Map.entry("completar", List.of(COMPLETE, "process")),
+      Map.entry("completada", List.of(COMPLETE, "processed")), Map.entry("completado", List.of(COMPLETE, "processed")),
       Map.entry("anular", List.of("void", "reverse")), Map.entry("anulada", List.of("void", "reverse")),
-      Map.entry("borrar", List.of("delete")), Map.entry("eliminar", List.of("delete")),
-      Map.entry("producto", List.of("product")), Map.entry("productos", List.of("product")),
-      Map.entry("cliente", List.of("bpartner", "customer")), Map.entry("clientes", List.of("bpartner", "customer")),
-      Map.entry("proveedor", List.of("bpartner", "vendor")), Map.entry("moneda", List.of("currency")),
-      Map.entry("monedas", List.of("currency")), Map.entry("divisa", List.of("currency")),
+      Map.entry("borrar", List.of(DELETE)), Map.entry("eliminar", List.of(DELETE)),
+      Map.entry("producto", List.of(PRODUCT)), Map.entry("productos", List.of(PRODUCT)),
+      Map.entry("cliente", List.of(BPARTNER, CUSTOMER)), Map.entry("clientes", List.of(BPARTNER, CUSTOMER)),
+      Map.entry("proveedor", List.of(BPARTNER, "vendor")), Map.entry("moneda", List.of(CURRENCY)),
+      Map.entry("monedas", List.of(CURRENCY)), Map.entry("divisa", List.of(CURRENCY)),
       Map.entry("redondeo", List.of("rounding", "precision")), Map.entry("redondea", List.of("rounding", "precision")),
       Map.entry("periodo", List.of("period")), Map.entry("cerrado", List.of("closed", "period")),
       Map.entry("pendiente", List.of("outstanding")), Map.entry("condiciones", List.of("paymentterm", "term")),
@@ -137,23 +147,31 @@ final class SupportCodeTerms {
     List<Term> out = new ArrayList<>();
     Set<String> seen = new LinkedHashSet<>();
     for (String w : words) {
-      String folded = fold(w);
-      if (folded.length() < 3 && !"vat".equals(folded) || STOP.contains(folded)) {
-        continue;
-      }
-      List<String> english = ES_EN.getOrDefault(folded, List.of(folded));
-      String primary = english.get(0);
-      if (!seen.add(primary)) {
-        continue;
-      }
-      Set<String> aliases = new LinkedHashSet<>(english);
-      aliases.add(folded);
-      out.add(new Term(primary, Collections.unmodifiableSet(aliases), weight(primary)));
-      if (out.size() >= MAX_TERMS) {
-        break;
+      Term term = toTerm(w, seen);
+      if (term != null) {
+        out.add(term);
+        if (out.size() >= MAX_TERMS) {
+          break;
+        }
       }
     }
     return out;
+  }
+
+  /** The term of a word, or null when it is filler or its primary was already taken (recorded in {@code seen}). */
+  private static Term toTerm(String word, Set<String> seen) {
+    String folded = fold(word);
+    if (folded.length() < 3 && !"vat".equals(folded) || STOP.contains(folded)) {
+      return null;
+    }
+    List<String> english = ES_EN.getOrDefault(folded, List.of(folded));
+    String primary = english.get(0);
+    if (!seen.add(primary)) {
+      return null;
+    }
+    Set<String> aliases = new LinkedHashSet<>(english);
+    aliases.add(folded);
+    return new Term(primary, Collections.unmodifiableSet(aliases), weight(primary));
   }
 
   private static void addWords(List<String> into, String text) {
@@ -171,10 +189,20 @@ final class SupportCodeTerms {
     if (GENERIC.contains(term)) {
       return 0.5;
     }
-    if (term.indexOf('_') >= 0 || term.length() >= 9 || term.matches(".*\\d.*")) {
+    if (term.indexOf('_') >= 0 || term.length() >= 9 || hasDigit(term)) {
       return 1.5;
     }
     return 1.0;
+  }
+
+  private static boolean hasDigit(String text) {
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      if (c >= '0' && c <= '9') {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** The {@code n} heaviest terms (ties keep the given order), as primaries, in the given order. */

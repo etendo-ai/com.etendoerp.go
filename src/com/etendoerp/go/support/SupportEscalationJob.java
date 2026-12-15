@@ -42,7 +42,7 @@ import org.openbravo.model.ad.access.User;
  * ticket is made in the background, so the user never waits on Jira (its create call sometimes takes longer than
  * we can wait, and answering "failed" for a ticket that was in fact created was wrong and led to duplicates).
  *
- * <p>The job tries up to {@link #ATTEMPT_BACKOFF_MS}{@code .length} times. Every attempt after the first looks the
+ * <p>The job tries up to {@link #attemptBackoffMs}{@code .length} times. Every attempt after the first looks the
  * ticket up by the request's unique reference before creating another one ({@link SupportJiraEscalation}), so a
  * ticket made by an attempt whose answer was lost is found, not duplicated. When the ticket exists:
  * <ul>
@@ -51,7 +51,7 @@ import org.openbravo.model.ad.access.User;
  * <li>a message with the case key is added to the chat ({@link #SENDER_SYSTEM}), which the front shows in the
  * same chat like a person's reply (it polls the case).</li>
  * </ul>
- * If every attempt fails, one message says so, one more attempt is made {@link #LATE_RETRY_MS} later and, failing
+ * If every attempt fails, one message says so, one more attempt is made {@link #lateRetryMs} later and, failing
  * that too, an ERROR is logged ("Support escalation NOT registered") for an alarm to catch. The request is kept in
  * memory only: a restart of the core loses a job that has not finished.
  *
@@ -71,24 +71,37 @@ final class SupportEscalationJob {
   static final String MSG_FAILED = "No pudimos registrar el caso ahora mismo. Lo estamos reintentando.";
 
   /** Wait before each attempt (the first one is immediate). */
-  static long[] ATTEMPT_BACKOFF_MS = { 0, 5_000, 20_000 };
+  static long[] attemptBackoffMs = { 0, 5_000, 20_000 };
   /**
    * The notice is posted once the turn that asked for the escalation has saved its assistant reply, so it sorts after
    * it (a turn's messages are saved when the turn ends, usually after a quick ticket is made). Polled this often, for
    * at most this long; a chat that saves nothing (no Copilot chat) gets its notice after the wait.
    */
-  static long TURN_WAIT_MS = 60_000L;
-  static long TURN_POLL_MS = 2_000L;
+  static long turnWaitMs = 60_000L;
+  static long turnPollMs = 2_000L;
   /** One more attempt this long after the last one failed. */
-  static long LATE_RETRY_MS = 5 * 60_000L;
+  static long lateRetryMs = 5 * 60_000L;
   /** How long a request is remembered, to answer a repeat with the same request id. */
   static final long WINDOW_MS = 5 * 60_000L;
   private static final int MAX_REMEMBERED = 500;
 
   /** Where the background work runs; swappable so tests run it on their own thread (Mockito's static mocks are thread-local). */
   interface Dispatcher {
+    /**
+     * Runs the task in the background, now.
+     *
+     * @param name what the task is, for the thread and the logs
+     * @param task the work
+     */
     void run(String name, Runnable task);
 
+    /**
+     * Runs the task in the background after a delay.
+     *
+     * @param name what the task is, for the thread and the logs
+     * @param delayMs how long to wait first, in milliseconds
+     * @param task the work
+     */
     void later(String name, long delayMs, Runnable task);
   }
 
@@ -203,9 +216,9 @@ final class SupportEscalationJob {
   }
 
   void run() {
-    for (int attempt = 0; attempt < ATTEMPT_BACKOFF_MS.length; attempt++) {
-      if (ATTEMPT_BACKOFF_MS[attempt] > 0) {
-        sleeper.accept(ATTEMPT_BACKOFF_MS[attempt]);
+    for (int attempt = 0; attempt < attemptBackoffMs.length; attempt++) {
+      if (attemptBackoffMs[attempt] > 0) {
+        sleeper.accept(attemptBackoffMs[attempt]);
       }
       req.recoverFirst = attempt > 0;
       if (attemptOnce(attempt + 1)) {
@@ -213,15 +226,15 @@ final class SupportEscalationJob {
       }
     }
     reportFailure();
-    dispatcher.later("support-escalation-late", LATE_RETRY_MS, this::lateRetry);
+    dispatcher.later("support-escalation-late", lateRetryMs, this::lateRetry);
   }
 
   private void lateRetry() {
     req.recoverFirst = true;
-    if (!attemptOnce(ATTEMPT_BACKOFF_MS.length + 1)) {
+    if (!attemptOnce(attemptBackoffMs.length + 1)) {
       forget(chatId, kind, reason);
       log.error("Support escalation NOT registered: chat {} kind {} request {} failed after {} attempts and a late retry",
-          chatId, kind, requestId, ATTEMPT_BACKOFF_MS.length);
+          chatId, kind, requestId, attemptBackoffMs.length);
     }
   }
 
@@ -304,6 +317,13 @@ final class SupportEscalationJob {
     failureReported = true;
     log.warn("Support escalation {} ({}): every attempt failed, the user is told and a late retry is scheduled",
         requestId, kind);
+    if (storeFailureMessage()) {
+      postNotice(MSG_FAILED, 0);
+    }
+  }
+
+  /** Makes sure the chat has its case; false when that could not be stored (logged, rolled back). */
+  private boolean storeFailureMessage() {
     OBContext previous = store.enterTenantAdminMode(ctx.userId, ctx.roleId, ctx.clientId, ctx.orgId);
     try {
       Date now = new Date();
@@ -313,19 +333,19 @@ final class SupportEscalationJob {
       }
       store.saveConversation(conv);
       store.commitAndClose();
+      return true;
     } catch (RuntimeException e) {
       log.warn("Support escalation {}: the failure message could not be stored: {}", requestId, e.toString());
       safeRollback();
-      return;
+      return false;
     } finally {
       store.restoreTenantContext(previous);
     }
-    postNotice(MSG_FAILED, 0);
   }
 
   /**
    * Posts a notice to the chat once the turn that asked for the escalation has saved its reply (polling, bounded by
-   * {@link #TURN_WAIT_MS}), stamped after that reply, so in every view that orders by time (the chat after a reload,
+   * {@link #turnWaitMs}), stamped after that reply, so in every view that orders by time (the chat after a reload,
    * the case, the backoffice panel) it reads after the agent's answer. Best effort: a failure is logged.
    */
   private void postNotice(String text, long waitedMs) {
@@ -334,7 +354,7 @@ final class SupportEscalationJob {
     try {
       Date reply = store.lastCopilotReplyTime(chatId);
       boolean saved = reply != null && reply.getTime() >= requestedAt;
-      if (!saved && waitedMs < TURN_WAIT_MS) {
+      if (!saved && waitedMs < turnWaitMs) {
         waiting = true;
         store.rollbackAndClose();
       } else {
@@ -355,7 +375,7 @@ final class SupportEscalationJob {
       store.restoreTenantContext(previous);
     }
     if (waiting) {
-      dispatcher.later("support-escalation-notice", TURN_POLL_MS, () -> postNotice(text, waitedMs + TURN_POLL_MS));
+      dispatcher.later("support-escalation-notice", turnPollMs, () -> postNotice(text, waitedMs + turnPollMs));
     }
   }
 

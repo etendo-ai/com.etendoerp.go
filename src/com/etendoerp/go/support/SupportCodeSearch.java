@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -51,7 +52,7 @@ import org.codehaus.jettison.json.JSONObject;
  * Same token as {@link SupportGithubInsights} ({@code ETGO_SUPPORT_GITHUB_TOKEN}); code search needs
  * {@code contents:read} on it, so a 401, 403 or 422 reads {@code unavailable} and logs a warning.
  *
- * <p>What never leaves: paths that look like secret stores ({@link #SECRET_PATH}), and in the fragments
+ * <p>What never leaves: paths that look like secret stores ({@link #isSecretPath}), and in the fragments
  * anything that looks like a credential ({@link #maskSecrets}) or a link, email or ticket key
  * ({@link SupportGithubInsights#mask}). Never throws: every failure reads {@code unavailable}.
  */
@@ -71,31 +72,88 @@ final class SupportCodeSearch {
   static final String SECRET_MASK = "<secreto>";
   private static final String FIELD_ITEMS = "items";
 
-  /** Files that hold secrets or keys, or sit anywhere under a directory that does (any segment of the path): never sent. */
-  static final Pattern SECRET_PATH = Pattern.compile(
-      "(?i)(^|/)(\\.env[^/]*|[^/]*\\.(pem|key|p12|pfx|jks|keystore|crt)|[^/]*secrets?[^/]*|[^/]*credentials?[^/]*"
-          + "|id_[rd]sa[^/]*|[^/]*\\.tfstate|[^/]*\\.tfvars|\\.npmrc|\\.netrc|\\.ssh|\\.aws|\\.gnupg)(/|$)");
+  private static final List<String> SECRET_NAME_PARTS = List.of("secret", "credential");
+  private static final List<String> SECRET_NAME_PREFIXES = List.of(".env", "id_rsa", "id_dsa");
+  private static final List<String> SECRET_NAME_SUFFIXES = List.of(
+      ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".crt", ".tfstate", ".tfvars");
+  private static final Set<String> SECRET_NAMES = Set.of(".npmrc", ".netrc", ".ssh", ".aws", ".gnupg");
+
+  /**
+   * True for files that hold secrets or keys, or that sit anywhere under a directory that does (any segment of the
+   * path): never sent. Checked segment by segment, case insensitive: {@code .env*}, {@code *.pem / .key / .p12 /
+   * .pfx / .jks / .keystore / .crt / .tfstate / .tfvars}, any name with {@code secret} or {@code credential} in it,
+   * {@code id_rsa* / id_dsa*}, {@code .npmrc .netrc .ssh .aws .gnupg}.
+   *
+   * @param path the path of a file in a repository
+   * @return whether any segment of it looks like a secret store
+   */
+  static boolean isSecretPath(String path) {
+    for (String segment : path.toLowerCase(Locale.ROOT).split("/", -1)) {
+      if (isSecretName(segment)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isSecretName(String name) {
+    return SECRET_NAMES.contains(name) || startsWithAny(name, SECRET_NAME_PREFIXES)
+        || endsWithAny(name, SECRET_NAME_SUFFIXES) || containsAny(name, SECRET_NAME_PARTS);
+  }
+
+  private static boolean startsWithAny(String text, List<String> prefixes) {
+    for (String prefix : prefixes) {
+      if (text.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean endsWithAny(String text, List<String> suffixes) {
+    for (String suffix : suffixes) {
+      if (text.endsWith(suffix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsAny(String text, List<String> parts) {
+    for (String part : parts) {
+      if (text.contains(part)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /** Words of the query: identifiers and plain words only. */
-  private static final Pattern WORD = Pattern.compile("[A-Za-z0-9_]{2,40}");
+  private static final Pattern WORD = Pattern.compile("\\w{2,40}");
 
   /** Credential shapes that are recognisable on their own, wherever they appear. */
   private static final Pattern[] TOKEN_SHAPES = {
       Pattern.compile("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
       Pattern.compile("\\bgh[pousr]_[A-Za-z0-9]{20,}\\b"),
-      Pattern.compile("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b"),
+      Pattern.compile("\\bgithub_pat_\\w{20,}\\b"),
       Pattern.compile("\\b(AKIA|ASIA)[0-9A-Z]{16}\\b"),
       Pattern.compile("\\bsk-[A-Za-z0-9_-]{16,}\\b"),
       Pattern.compile("\\bxox[abprs]-[A-Za-z0-9-]{10,}\\b"),
       Pattern.compile("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{4,}\\b"),
-      Pattern.compile("(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]{12,}"),
+      Pattern.compile("(?i)\\bbearer\\s+[a-z0-9._~+/=-]{12,}"),
       // Long opaque strings (keys, hashes, base64 blobs); an identifier of 40+ characters is rare enough to lose.
       Pattern.compile("\\b[A-Za-z0-9+/_=-]{40,}\\b"),
   };
-  /** {@code password = "x"}, {@code "apiKey": "x"}, {@code client_secret=x}: the value goes, the name stays. */
-  private static final Pattern ASSIGNMENT = Pattern.compile(
-      "(?i)(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|"
-          + "authorization|credential)([\"']?\\s*[:=]\\s*)([\"']?)[^\\s\"',;)}]+");
+  /**
+   * {@code password = "x"}, {@code "apiKey": "x"}, {@code client_secret=x}: the value goes, the name stays. Split in
+   * three small patterns (they share the tail: separator, optional quote, value) so that none of them is complex.
+   */
+  private static final String ASSIGNMENT_TAIL = "([\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',;)}]+";
+  private static final Pattern[] ASSIGNMENTS = {
+      Pattern.compile("(?i)(pass(?:word|wd)?|pwd|secret|token|credential)" + ASSIGNMENT_TAIL),
+      Pattern.compile("(?i)((?:api|access|private)[_-]?key)" + ASSIGNMENT_TAIL),
+      Pattern.compile("(?i)(client[_-]?secret|authorization)" + ASSIGNMENT_TAIL),
+  };
 
   private SupportCodeSearch() {
   }
@@ -115,13 +173,41 @@ final class SupportCodeSearch {
     for (Pattern p : TOKEN_SHAPES) {
       t = p.matcher(t).replaceAll(SECRET_MASK);
     }
-    Matcher m = ASSIGNMENT.matcher(t);
-    StringBuffer out = new StringBuffer();
-    while (m.find()) {
-      m.appendReplacement(out, Matcher.quoteReplacement(m.group(1) + m.group(2) + m.group(3) + SECRET_MASK));
+    return maskAssignments(t);
+  }
+
+  /**
+   * Masks the value of every assignment: the leftmost one of the three patterns each time, so that what one of them
+   * takes as a value is never looked into by another (the same result as one pattern with all the names).
+   */
+  private static String maskAssignments(String text) {
+    Matcher[] matchers = new Matcher[ASSIGNMENTS.length];
+    int[] nextStart = new int[ASSIGNMENTS.length];
+    for (int i = 0; i < matchers.length; i++) {
+      matchers[i] = ASSIGNMENTS[i].matcher(text);
+      nextStart[i] = -1;
     }
-    m.appendTail(out);
-    return out.toString();
+    StringBuilder out = new StringBuilder(text.length());
+    int copied = 0;
+    int from = 0;
+    while (true) {
+      int best = -1;
+      for (int i = 0; i < matchers.length; i++) {
+        if (nextStart[i] < from) {
+          nextStart[i] = matchers[i].find(from) ? matchers[i].start() : Integer.MAX_VALUE;
+        }
+        if (nextStart[i] != Integer.MAX_VALUE && (best < 0 || nextStart[i] < nextStart[best])) {
+          best = i;
+        }
+      }
+      if (best < 0) {
+        return out.append(text, copied, text.length()).toString();
+      }
+      Matcher m = matchers[best];
+      out.append(text, copied, m.start()).append(m.group(1)).append(m.group(2)).append(SECRET_MASK);
+      copied = m.end();
+      from = m.end();
+    }
   }
 
   /** The plain words of the query, at most {@link #MAX_WORDS}, without duplicates. */
@@ -255,33 +341,9 @@ final class SupportCodeSearch {
       if (hit != null) {
         return hit;
       }
-      List<SupportCodeRanker.Candidate> gathered = new ArrayList<>();
-      List<SupportCodeRanker.Candidate> ranked = new ArrayList<>();
-      int searches = 0;
-      for (String q : plan(parsed)) {
-        if (searches > 1 && !ranked.isEmpty() && SupportCodeRanker.coverage(ranked.get(0), parsed) >= GOOD_COVERAGE) {
-          break;
-        }
-        if (!acquire()) {
-          if (searches == 0) {
-            return result(STATUS_UNAVAILABLE, new JSONArray());
-          }
-          break;
-        }
-        searches++;
-        SupportDiagnostics.Reply reply = githubSearch(q, config);
-        if (!reply.ok()) {
-          warnRefused(reply.status);
-          if (reply.status == 429 || reply.status == 403 && reply.body.toLowerCase(Locale.ROOT).contains("rate limit")) {
-            backOff();
-          }
-          if (gathered.isEmpty()) {
-            return result(STATUS_UNAVAILABLE, new JSONArray());
-          }
-          break;
-        }
-        collect(new JSONObject(reply.body).optJSONArray(FIELD_ITEMS), gathered);
-        ranked = SupportCodeRanker.rank(gathered, parsed, area);
+      List<SupportCodeRanker.Candidate> ranked = gather(parsed, area, config);
+      if (ranked == null) {
+        return result(STATUS_UNAVAILABLE, new JSONArray());
       }
       JSONObject out = result(ranked.isEmpty() ? STATUS_NOT_FOUND : STATUS_FOUND, present(ranked, parsed));
       remember(key, out);
@@ -293,6 +355,48 @@ final class SupportCodeSearch {
       } catch (JSONException ex) {
         return new JSONObject();
       }
+    }
+  }
+
+  /**
+   * Runs the planned GitHub searches and returns the files gathered so far, ranked; null when nothing could be
+   * gathered because GitHub is off limits (rate window spent, backing off, or the first answer was a refusal).
+   */
+  private static List<SupportCodeRanker.Candidate> gather(List<SupportCodeTerms.Term> parsed, String area,
+      SupportDiagnosticsConfig config) throws JSONException {
+    List<SupportCodeRanker.Candidate> gathered = new ArrayList<>();
+    List<SupportCodeRanker.Candidate> ranked = new ArrayList<>();
+    int searches = 0;
+    for (String q : plan(parsed)) {
+      if (searches > 1 && !ranked.isEmpty() && SupportCodeRanker.coverage(ranked.get(0), parsed) >= GOOD_COVERAGE) {
+        break;
+      }
+      if (!acquire()) {
+        return unlessUnavailable(searches == 0, ranked);
+      }
+      searches++;
+      SupportDiagnostics.Reply reply = githubSearch(q, config);
+      if (!reply.ok()) {
+        onRefused(reply);
+        return unlessUnavailable(gathered.isEmpty(), ranked);
+      }
+      collect(new JSONObject(reply.body).optJSONArray(FIELD_ITEMS), gathered);
+      ranked = SupportCodeRanker.rank(gathered, parsed, area);
+    }
+    return ranked;
+  }
+
+  /** The value, or null when GitHub is unavailable (nothing could be gathered). */
+  private static List<SupportCodeRanker.Candidate> unlessUnavailable(boolean unavailable,
+      List<SupportCodeRanker.Candidate> ranked) {
+    return unavailable ? null : ranked;
+  }
+
+  /** GitHub refused or failed: logs it, and holds off further searches when it is a rate limit. */
+  private static void onRefused(SupportDiagnostics.Reply reply) {
+    warnRefused(reply.status);
+    if (reply.status == 429 || reply.status == 403 && reply.body.toLowerCase(Locale.ROOT).contains("rate limit")) {
+      backOff();
     }
   }
 
@@ -337,28 +441,35 @@ final class SupportCodeSearch {
   /** The files of one GitHub answer, without secret paths, appended in GitHub's order. */
   private static void collect(JSONArray items, List<SupportCodeRanker.Candidate> into) {
     for (int i = 0; items != null && i < items.length(); i++) {
-      JSONObject it = items.optJSONObject(i);
-      if (it == null) {
-        continue;
+      SupportCodeRanker.Candidate candidate = candidate(items.optJSONObject(i), into.size());
+      if (candidate != null) {
+        into.add(candidate);
       }
-      String path = SupportGithubInsights.str(it, "path");
-      if (path.isEmpty() || SECRET_PATH.matcher(path).find()) {
-        continue;
-      }
-      JSONObject repository = it.optJSONObject("repository");
-      String repo = repository == null ? "" : SupportGithubInsights.str(repository, "full_name");
-      List<String> fragments = new ArrayList<>();
-      JSONArray matches = it.optJSONArray("text_matches");
-      for (int j = 0; matches != null && j < matches.length(); j++) {
-        JSONObject m = matches.optJSONObject(j);
-        String raw = m == null ? "" : SupportGithubInsights.str(m, "fragment");
-        if (!raw.isBlank()) {
-          // Masked BEFORE any cut, so a credential is never left half visible.
-          fragments.add(maskSecrets(raw));
-        }
-      }
-      into.add(new SupportCodeRanker.Candidate(repo, path, fragments, into.size()));
     }
+  }
+
+  /** One file of a GitHub answer, or null when it is not an object, has no path or sits on a secret path. */
+  private static SupportCodeRanker.Candidate candidate(JSONObject item, int order) {
+    if (item == null) {
+      return null;
+    }
+    String path = SupportGithubInsights.str(item, "path");
+    if (path.isEmpty() || isSecretPath(path)) {
+      return null;
+    }
+    JSONObject repository = item.optJSONObject("repository");
+    String repo = repository == null ? "" : SupportGithubInsights.str(repository, "full_name");
+    List<String> fragments = new ArrayList<>();
+    JSONArray matches = item.optJSONArray("text_matches");
+    for (int j = 0; matches != null && j < matches.length(); j++) {
+      JSONObject m = matches.optJSONObject(j);
+      String raw = m == null ? "" : SupportGithubInsights.str(m, "fragment");
+      if (!raw.isBlank()) {
+        // Masked BEFORE any cut, so a credential is never left half visible.
+        fragments.add(maskSecrets(raw));
+      }
+    }
+    return new SupportCodeRanker.Candidate(repo, path, fragments, order);
   }
 
   /** The best {@link #MAX_RESULTS} candidates as {@code [{repo, path, fragmento}]}, fragments masked. */

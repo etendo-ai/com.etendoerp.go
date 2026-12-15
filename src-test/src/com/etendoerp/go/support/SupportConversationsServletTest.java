@@ -2626,8 +2626,8 @@ class SupportConversationsServletTest {
       previousSleeper = SupportEscalationJob.sleeper;
       previousJobClock = SupportEscalationJob.clock;
       SupportEscalationJob.sleeper = ms -> { };
-      previousWait = SupportEscalationJob.TURN_WAIT_MS;
-      SupportEscalationJob.TURN_WAIT_MS = 0; // the tests that wait for the turn set it
+      previousWait = SupportEscalationJob.turnWaitMs;
+      SupportEscalationJob.turnWaitMs = 0; // the tests that wait for the turn set it
       SupportJiraEscalation.sleeper = ms -> { };
       // Mockito's static mocks are thread-local: the job runs on the test's thread, inside Run.post, once the reply is out.
       SupportEscalationJob.dispatcher = new SupportEscalationJob.Dispatcher() {
@@ -2650,11 +2650,11 @@ class SupportConversationsServletTest {
       SupportEscalationJob.dispatcher = previousDispatcher;
       SupportEscalationJob.sleeper = previousSleeper;
       SupportEscalationJob.clock = previousJobClock;
-      SupportEscalationJob.TURN_WAIT_MS = previousWait;
+      SupportEscalationJob.turnWaitMs = previousWait;
       SupportEscalationJob.reset();
     }
 
-    private Run verified(String... unusedMarker) throws Exception {
+    private Run verified() throws Exception {
       Run run = new Run();
       run.roadmapFlag = true;
       run.verifyFlag = true;
@@ -2764,8 +2764,8 @@ class SupportConversationsServletTest {
       postAndRunJobs(run, IDEA, false);
 
       verify(run.message, org.mockito.Mockito.times(1)).setText(SupportEscalationJob.MSG_FAILED);
-      assertEquals(List.of(SupportEscalationJob.LATE_RETRY_MS), laterDelays);
-      assertEquals(SupportEscalationJob.ATTEMPT_BACKOFF_MS.length, jira.to("/rest/servicedeskapi/request").size(),
+      assertEquals(List.of(SupportEscalationJob.lateRetryMs), laterDelays);
+      assertEquals(SupportEscalationJob.attemptBackoffMs.length, jira.to("/rest/servicedeskapi/request").size(),
           "one create per attempt");
       assertEquals("pending", run.json().getString("status"));
 
@@ -2779,12 +2779,12 @@ class SupportConversationsServletTest {
     @DisplayName("Flag on: the notice waits until the turn that asked for the escalation has saved its reply, then is stamped AFTER it "
         + "(never above the agent's answer); if the reply was saved later than the ticket, the stamp is reply + 1 ms")
     void noticeSortsAfterTheReplyOfItsTurn() throws Exception {
-      SupportEscalationJob.TURN_WAIT_MS = 60_000L;
+      SupportEscalationJob.turnWaitMs = 60_000L;
       Run run = verified(); // no reply saved yet
       postAndRunJobs(run, IDEA, false);
       verify(run.response).setStatus(202);
       verify(run.message, never()).setText(anyString());
-      assertEquals(List.of(SupportEscalationJob.TURN_POLL_MS), laterDelays, "waits and polls again");
+      assertEquals(List.of(SupportEscalationJob.turnPollMs), laterDelays, "waits and polls again");
       assertEquals(1, jira.to("/rest/servicedeskapi/request").size(), "the ticket itself is not delayed");
 
       // The turn ends: its reply is saved a little after the ticket was made (and after "now": a skewed or slow clock).
@@ -2808,19 +2808,19 @@ class SupportConversationsServletTest {
     @DisplayName("Flag on: when the reply is already saved the notice is posted at once, stamped now (not before the reply); "
         + "a chat that never saves a reply gets its notice after the wait, not never")
     void noticeWhenTheReplyIsSavedOrNeverComes() throws Exception {
-      SupportEscalationJob.TURN_WAIT_MS = 60_000L;
+      SupportEscalationJob.turnWaitMs = 60_000L;
       Run saved = verified();
       saved.replyTime = new java.util.Date(System.currentTimeMillis() + 1_000L); // saved right after the request
       postAndRunJobs(saved, IDEA, false);
       verify(saved.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
       assertTrue(laterDelays.isEmpty());
 
-      // Never saved: after TURN_WAIT_MS of polls the notice goes out anyway.
+      // Never saved: after turnWaitMs of polls the notice goes out anyway.
       queued.clear();
       Run never = verified();
       postAndRunJobs(never, "{\"reason\":\"otra idea distinta\",\"kind\":\"suggestion\"}", false);
       verify(never.message, never()).setText(anyString());
-      SupportEscalationJob.TURN_WAIT_MS = SupportEscalationJob.TURN_POLL_MS * 2;
+      SupportEscalationJob.turnWaitMs = SupportEscalationJob.turnPollMs * 2;
       Run carrier = new Run();
       carrier.flagOn = false;
       carrier.drain = () -> {
@@ -3961,8 +3961,8 @@ class SupportConversationsServletTest {
         + "off, the answer has neither")
     void itemsCarryTheUsersFeatures() throws Exception {
       SupportUserFeatures.Catalog original = SupportUserFeatures.catalog.get();
-      java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> originalEvaluators = SupportUserFeatures.evaluators;
-      SupportUserFeatures.evaluators = (email, client) -> key -> "sepa-remittances".equals(key);
+      java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> originalEvaluators = SupportUserFeatures.evaluators.get();
+      SupportUserFeatures.evaluators.set((email, client) -> key -> "sepa-remittances".equals(key));
       fake.responder = c -> c.url.contains("/graphql")
           ? SupportDiagnosticsTest.ok("{\"data\":{\"organization\":{\"projectV2\":{\"items\":{\"pageInfo\":"
               + "{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":["
@@ -3996,7 +3996,7 @@ class SupportConversationsServletTest {
         assertFalse(plain.has("flag"));
         assertFalse(plain.has("enabledForUser"));
       } finally {
-        SupportUserFeatures.evaluators = originalEvaluators;
+        SupportUserFeatures.evaluators.set(originalEvaluators);
         SupportUserFeatures.catalog.set(original);
       }
     }
@@ -4061,10 +4061,10 @@ class SupportConversationsServletTest {
     void installFakes() {
       previousHttp = SupportDiagnostics.http;
       previousConfig = SupportDiagnostics.configSource;
-      previousEvaluators = SupportUserFeatures.evaluators;
+      previousEvaluators = SupportUserFeatures.evaluators.get();
       SupportDiagnostics.http = new SupportDiagnosticsTest.FakeHttp();
       SupportDiagnostics.configSource = () -> SupportDiagnosticsTest.ALL_ON;
-      SupportUserFeatures.evaluators = (email, client) -> key -> "sepa-remittances".equals(key);
+      SupportUserFeatures.evaluators.set((email, client) -> key -> "sepa-remittances".equals(key));
       SupportDiagnostics.resetRateLimit();
     }
 
@@ -4072,7 +4072,7 @@ class SupportConversationsServletTest {
     void removeFakes() {
       SupportDiagnostics.http = previousHttp;
       SupportDiagnostics.configSource = previousConfig;
-      SupportUserFeatures.evaluators = previousEvaluators;
+      SupportUserFeatures.evaluators.set(previousEvaluators);
       SupportDiagnostics.resetRateLimit();
     }
 

@@ -169,16 +169,6 @@ final class SupportRoadmapMatcher {
     return found;
   }
 
-  private static int indexOf(List<String> haystack, List<String> needle) {
-    int n = needle.size();
-    for (int i = 0; n > 0 && i + n <= haystack.size(); i++) {
-      if (haystack.subList(i, i + n).equals(needle)) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
   // --- the topic ---
 
   /** What a topic asks about: concepts (synonym groups) and the words no concept covers. */

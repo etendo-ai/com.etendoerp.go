@@ -45,12 +45,12 @@ import com.etendoerp.go.featureflags.GoFeatureFlags;
 class SupportUserFeaturesTest {
 
   private SupportUserFeatures.Catalog original = SupportUserFeatures.catalog.get();
-  private java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> originalEvaluators = SupportUserFeatures.evaluators;
+  private java.util.function.BiFunction<String, String, SupportUserFeatures.Evaluator> originalEvaluators = SupportUserFeatures.evaluators.get();
 
   @AfterEach
   void restore() {
     SupportUserFeatures.catalog.set(original);
-    SupportUserFeatures.evaluators = originalEvaluators;
+    SupportUserFeatures.evaluators.set(originalEvaluators);
   }
 
   private static JSONObject item(String title, String description) throws Exception {

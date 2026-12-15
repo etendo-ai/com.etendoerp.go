@@ -202,6 +202,9 @@ interface SupportConversationStore {
   /**
    * When the Copilot chat with this id last saved an assistant reply, or null when unknown. A turn's messages are
    * saved when the turn ends, so this tells whether the turn that asked for an escalation is already stored.
+   *
+   * @param chatId the id of the Copilot chat
+   * @return the time of the last saved assistant reply, or null when unknown
    */
   default java.util.Date lastCopilotReplyTime(String chatId) {
     return null;

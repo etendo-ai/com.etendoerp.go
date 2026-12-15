@@ -763,7 +763,7 @@ class SupportJiraEscalationTest {
   @Test
   @DisplayName("markdownAdf: bold, code and bullets become ADF; transcriptAdf is a bold title plus one paragraph per turn")
   void adf() throws Exception {
-    JSONObject md = SupportJiraEscalation.markdownAdf("**Título**\n\n- uno `x`\n- dos\nfin");
+    JSONObject md = SupportJiraAdf.markdown("**Título**\n\n- uno `x`\n- dos\nfin");
     assertEquals("doc", md.getString("type"));
     JSONArray blocks = md.getJSONArray("content");
     assertEquals(3, blocks.length());
@@ -772,7 +772,7 @@ class SupportJiraEscalationTest {
     assertEquals("bulletList", blocks.getJSONObject(1).getString("type"));
     assertEquals(2, blocks.getJSONObject(1).getJSONArray("content").length());
 
-    JSONObject tr = SupportJiraEscalation.transcriptAdf(Arrays.asList("Cliente: a\nb", "Asistente: c"));
+    JSONObject tr = SupportJiraAdf.transcript(Arrays.asList("Cliente: a\nb", "Asistente: c"));
     JSONArray t = tr.getJSONArray("content");
     assertEquals(3, t.length());
     assertTrue(t.toString().contains("hardBreak"));

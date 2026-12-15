@@ -29,7 +29,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.LongSupplier;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.logging.log4j.LogManager;
@@ -118,10 +117,7 @@ final class SupportJiraEscalation {
   private static final String HEADER_AUTHORIZATION = "Authorization";
   private static final String HEADER_EXPERIMENTAL = "X-ExperimentalApi";
   private static final String JSON = "application/json";
-  private static final String TEXT = "text";
   private static final String TYPE = "type";
-  private static final String CONTENT = "content";
-  private static final Pattern INLINE = Pattern.compile("(\\*\\*[^*\\n]+\\*\\*|`[^`\\n]+`)");
   private static final Duration LOG_WINDOW = Duration.ofMinutes(15);
 
   private SupportJiraEscalation() {
@@ -404,10 +400,10 @@ final class SupportJiraEscalation {
     }
     String reporter = getReporterAccountId(base, key, deadline);
     if (!req.transcript.isEmpty()) {
-      postComment(base, key, transcriptAdf(req.transcript), false, deadline);
+      postComment(base, key, SupportJiraAdf.transcript(req.transcript), false, deadline);
     }
     if (req.internalNote != null && !req.internalNote.isBlank()) {
-      postComment(base, key, markdownAdf(req.internalNote), true, deadline);
+      postComment(base, key, SupportJiraAdf.markdown(req.internalNote), true, deadline);
     }
     // An idea or a failure report is only a ticket in the queue: no "work in progress" and no assignee, so
     // nothing can read it as a person handling the chat (the takeover sync follows the assignee).
@@ -510,26 +506,7 @@ final class SupportJiraEscalation {
   /** {@code create_ticket}: POST servicedeskapi/request on behalf of the customer. */
   private static String createTicket(String base, Settings s, Request req, long deadline) {
     try {
-      String tag = kindTag(req.kind);
-      String summary = tag + sanitizeSummary(req.reason);
-      if (summary.length() > MAX_SUMMARY) {
-        summary = summary.substring(0, MAX_SUMMARY);
-      }
-      StringBuilder description = new StringBuilder(tag);
-      if (req.previousKey != null && !req.previousKey.isEmpty()) {
-        description.append("[Seguimiento de ").append(req.previousKey).append("] ");
-      }
-      description.append(req.reason == null ? "" : req.reason.trim());
-      if (!req.findings.isEmpty()) {
-        description.append("\n\n" + FINDINGS_HEADING_DESCRIPTION);
-        for (String f : req.findings) {
-          description.append("\n- ").append(f);
-        }
-      }
-      if (req.createVerify && req.reference == null) {
-        req.reference = REFERENCE_PREFIX + UUID.randomUUID().toString().replace("-", "");
-      }
-      String reference = req.createVerify ? req.reference : null;
+      String reference = referenceOf(req);
       if (reference != null && req.recoverFirst) {
         // A retry: an earlier attempt may have created the ticket after all (its answer was lost).
         String earlier = recoverByReference(base, reference, deadline);
@@ -537,24 +514,12 @@ final class SupportJiraEscalation {
           return earlier;
         }
       }
-      if (reference != null) {
-        description.append("\n\nRef: ").append(reference);
-      }
-      JSONObject fields = new JSONObject().put("summary", summary).put("description", description.toString());
-      JSONObject payload = new JSONObject()
-          .put("serviceDeskId", s.serviceDeskId)
-          .put("requestTypeId", s.requestTypeFor(req.kind))
-          .put("requestFieldValues", fields);
-      if (req.reporterEmail != null && !req.reporterEmail.isEmpty()) {
-        payload.put("raiseOnBehalfOf", req.reporterEmail);
-      }
-      Reply r = transport.exec("POST", base + "/rest/servicedeskapi/request", payload.toString(), true,
+      Reply r = transport.exec("POST", base + "/rest/servicedeskapi/request",
+          ticketPayload(s, req, reference).toString(), true,
           timeout(req.createVerify ? CREATE_TIMEOUT_VERIFY_MS : CREATE_TIMEOUT_MS, deadline));
       if (r.status != 201) {
         log.warn("Jira create ticket FAILED ← {}: {}", r.status, abbreviate(r.body));
-        // A timeout or a transport error (-1), or a 5xx: Jira may have created the ticket all the same.
-        return reference != null && (r.status == -1 || r.status >= 500)
-            ? recoverByReference(base, reference, deadline) : null;
+        return recoverAfterFailure(base, reference, r.status, deadline);
       }
       String key = new JSONObject(r.body).optString("issueKey", "");
       if (key.isEmpty()) {
@@ -569,6 +534,51 @@ final class SupportJiraEscalation {
     }
   }
 
+  /** The unique reference of the create call (flag support-jira-create-verify), made on the first use; null without the flag. */
+  private static String referenceOf(Request req) {
+    if (req.createVerify && req.reference == null) {
+      req.reference = REFERENCE_PREFIX + UUID.randomUUID().toString().replace("-", "");
+    }
+    return req.createVerify ? req.reference : null;
+  }
+
+  /** A timeout or a transport error (-1), or a 5xx: Jira may have created the ticket all the same. */
+  private static String recoverAfterFailure(String base, String reference, int status, long deadline) {
+    return reference != null && (status == -1 || status >= 500) ? recoverByReference(base, reference, deadline) : null;
+  }
+
+  /** The body of the create call: service desk, request type, summary and description, and the customer. */
+  private static JSONObject ticketPayload(Settings s, Request req, String reference) throws JSONException {
+    String tag = kindTag(req.kind);
+    String summary = tag + sanitizeSummary(req.reason);
+    if (summary.length() > MAX_SUMMARY) {
+      summary = summary.substring(0, MAX_SUMMARY);
+    }
+    StringBuilder description = new StringBuilder(tag);
+    if (req.previousKey != null && !req.previousKey.isEmpty()) {
+      description.append("[Seguimiento de ").append(req.previousKey).append("] ");
+    }
+    description.append(req.reason == null ? "" : req.reason.trim());
+    if (!req.findings.isEmpty()) {
+      description.append("\n\n" + FINDINGS_HEADING_DESCRIPTION);
+      for (String f : req.findings) {
+        description.append("\n- ").append(f);
+      }
+    }
+    if (reference != null) {
+      description.append("\n\nRef: ").append(reference);
+    }
+    JSONObject fields = new JSONObject().put("summary", summary).put("description", description.toString());
+    JSONObject payload = new JSONObject()
+        .put("serviceDeskId", s.serviceDeskId)
+        .put("requestTypeId", s.requestTypeFor(req.kind))
+        .put("requestFieldValues", fields);
+    if (req.reporterEmail != null && !req.reporterEmail.isEmpty()) {
+      payload.put("raiseOnBehalfOf", req.reporterEmail);
+    }
+    return payload;
+  }
+
   /**
    * After a create call that did not answer (timeout, transport error or 5xx): looks for the ticket by the unique
    * reference that call carried in its description (JQL text search), up to {@link #RECOVERY_SEARCHES} times with
@@ -580,28 +590,14 @@ final class SupportJiraEscalation {
   private static String recoverByReference(String base, String reference, long deadline) {
     String url = base + "/rest/api/3/search/jql?fields=key&maxResults=1&jql="
         + URLEncoder.encode("description ~ \"" + reference + "\"", StandardCharsets.UTF_8);
-    for (int attempt = 1; attempt <= RECOVERY_SEARCHES; attempt++) {
-      long leftMs = (deadline - nanoClock.getAsLong()) / 1_000_000L;
-      if (leftMs < MIN_TIMEOUT_MS) {
+    for (int attempt = 1; attempt <= RECOVERY_SEARCHES
+        && (deadline - nanoClock.getAsLong()) / 1_000_000L >= MIN_TIMEOUT_MS; attempt++) {
+      String key = recoverySearch(url, deadline, attempt);
+      if (key == null) {
         break;
       }
-      Reply r = transport.exec("GET", url, null, false, timeout(STEP_TIMEOUT_MS, deadline));
-      if (r.ok()) {
-        try {
-          JSONArray issues = new JSONObject(r.body).optJSONArray("issues");
-          String key = issues == null || issues.length() == 0 ? "" : issues.getJSONObject(0).optString("key", "");
-          if (!key.isEmpty()) {
-            log.info("Jira ticket {} recovered after the create call did not answer (found by reference, attempt {})",
-                key, attempt);
-            return key;
-          }
-        } catch (JSONException e) {
-          log.warn("Jira recovery search: unusable answer: {}", e.getMessage());
-          break;
-        }
-      } else if (r.status >= 400 && r.status < 500) {
-        log.warn("Jira recovery search refused ← {}: {}", r.status, abbreviate(r.body));
-        break;
+      if (!key.isEmpty()) {
+        return key;
       }
       if (attempt < RECOVERY_SEARCHES) {
         sleeper.accept(RECOVERY_WAIT_MS);
@@ -609,6 +605,30 @@ final class SupportJiraEscalation {
     }
     log.warn("Jira create ticket: not found after the create call did not answer, reported as failed");
     return null;
+  }
+
+  /** One search by reference: the key when found, an empty string to try again, null to give up (refused or unusable). */
+  private static String recoverySearch(String url, long deadline, int attempt) {
+    Reply r = transport.exec("GET", url, null, false, timeout(STEP_TIMEOUT_MS, deadline));
+    if (r.ok()) {
+      try {
+        JSONArray issues = new JSONObject(r.body).optJSONArray("issues");
+        String key = issues == null || issues.length() == 0 ? "" : issues.getJSONObject(0).optString("key", "");
+        if (!key.isEmpty()) {
+          log.info("Jira ticket {} recovered after the create call did not answer (found by reference, attempt {})",
+              key, attempt);
+        }
+        return key;
+      } catch (JSONException e) {
+        log.warn("Jira recovery search: unusable answer: {}", e.getMessage());
+        return null;
+      }
+    }
+    if (r.status >= 400 && r.status < 500) {
+      log.warn("Jira recovery search refused ← {}: {}", r.status, abbreviate(r.body));
+      return null;
+    }
+    return "";
   }
 
   /**
@@ -857,122 +877,6 @@ final class SupportJiraEscalation {
       parts.add(arr.optString(i));
     }
     return String.join(sep, parts);
-  }
-
-  // --- ADF ---
-
-  /** The public comment with the Copilot conversation: a bold title and one paragraph per turn. */
-  static JSONObject transcriptAdf(List<String> turns) {
-    try {
-      JSONArray blocks = new JSONArray();
-      blocks.put(paragraph(new JSONArray().put(textNode(TRANSCRIPT_TITLE, "strong"))));
-      for (String turn : turns) {
-        blocks.put(paragraph(plainNodes(turn)));
-      }
-      return doc(blocks);
-    } catch (JSONException e) {
-      throw new IllegalStateException(e);
-    }
-  }
-
-  /** Markdown subset (bold, code, "- " bullets) as ADF, like {@code _md_to_adf_content}. */
-  static JSONObject markdownAdf(String markdown) {
-    try {
-      JSONArray blocks = new JSONArray();
-      JSONArray items = null;
-      for (String raw : markdown.split("\n")) {
-        String line = raw.strip();
-        if (line.isEmpty()) {
-          items = flushList(blocks, items);
-          continue;
-        }
-        if (line.startsWith("- ")) {
-          if (items == null) {
-            items = new JSONArray();
-          }
-          items.put(new JSONObject().put(TYPE, "listItem")
-              .put(CONTENT, new JSONArray().put(paragraph(inlineNodes(line.substring(2))))));
-        } else {
-          items = flushList(blocks, items);
-          blocks.put(paragraph(inlineNodes(line)));
-        }
-      }
-      flushList(blocks, items);
-      if (blocks.length() == 0) {
-        blocks.put(paragraph(new JSONArray().put(textNode(markdown, null))));
-      }
-      return doc(blocks);
-    } catch (JSONException e) {
-      throw new IllegalStateException(e);
-    }
-  }
-
-  private static JSONArray flushList(JSONArray blocks, JSONArray items) throws JSONException {
-    if (items != null) {
-      blocks.put(new JSONObject().put(TYPE, "bulletList").put(CONTENT, items));
-    }
-    return null;
-  }
-
-  private static JSONObject doc(JSONArray blocks) throws JSONException {
-    return new JSONObject().put(TYPE, "doc").put("version", 1).put(CONTENT, blocks);
-  }
-
-  private static JSONObject paragraph(JSONArray inline) throws JSONException {
-    return new JSONObject().put(TYPE, "paragraph").put(CONTENT, inline);
-  }
-
-  private static JSONObject textNode(String text, String mark) throws JSONException {
-    JSONObject n = new JSONObject().put(TYPE, TEXT).put(TEXT, text);
-    if (mark != null) {
-      n.put("marks", new JSONArray().put(new JSONObject().put(TYPE, mark)));
-    }
-    return n;
-  }
-
-  private static JSONArray inlineNodes(String text) throws JSONException {
-    JSONArray nodes = new JSONArray();
-    Matcher m = INLINE.matcher(text);
-    int last = 0;
-    while (m.find()) {
-      if (m.start() > last) {
-        nodes.put(textNode(text.substring(last, m.start()), null));
-      }
-      String part = m.group();
-      if (part.startsWith("**")) {
-        nodes.put(textNode(part.substring(2, part.length() - 2), "strong"));
-      } else {
-        nodes.put(textNode(part.substring(1, part.length() - 1), "code"));
-      }
-      last = m.end();
-    }
-    if (last < text.length()) {
-      nodes.put(textNode(text.substring(last), null));
-    }
-    if (nodes.length() == 0) {
-      nodes.put(textNode(text.isEmpty() ? " " : text, null));
-    }
-    return nodes;
-  }
-
-  /** Text nodes separated by hard breaks (ADF text cannot hold a newline); no markdown interpretation. */
-  private static JSONArray plainNodes(String text) throws JSONException {
-    JSONArray nodes = new JSONArray();
-    boolean first = true;
-    for (String line : text.split("\n")) {
-      if (line.isEmpty()) {
-        continue;
-      }
-      if (!first) {
-        nodes.put(new JSONObject().put(TYPE, "hardBreak"));
-      }
-      nodes.put(textNode(line, null));
-      first = false;
-    }
-    if (nodes.length() == 0) {
-      nodes.put(textNode(" ", null));
-    }
-    return nodes;
   }
 
   // --- small helpers ---

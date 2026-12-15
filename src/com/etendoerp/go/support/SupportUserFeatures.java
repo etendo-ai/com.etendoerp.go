@@ -86,6 +86,12 @@ final class SupportUserFeatures {
 
   /** The flag state of one account: swappable so a test never needs the control plane. */
   interface Evaluator {
+    /**
+     * Whether a product flag is on for the account.
+     *
+     * @param flagKey the key of the flag
+     * @return {@code true} when the flag is on
+     */
     boolean enabled(String flagKey);
   }
 
@@ -130,6 +136,21 @@ final class SupportUserFeatures {
   /** The catalogue of a JSON text; an internal key or a malformed entry is dropped with a warning. */
   static Catalog parse(String json) throws JSONException {
     JSONObject root = new JSONObject(json);
+    List<String> prefixes = internalPrefixes(root);
+    Catalog rules = new Catalog(new ArrayList<>(), prefixes);
+    List<Feature> features = new ArrayList<>();
+    Set<String> seen = new LinkedHashSet<>();
+    JSONArray array = root.optJSONArray("features");
+    for (int i = 0; array != null && i < array.length(); i++) {
+      Feature feature = parseFeature(array.optJSONObject(i), i, rules, seen);
+      if (feature != null) {
+        features.add(feature);
+      }
+    }
+    return new Catalog(features, prefixes);
+  }
+
+  private static List<String> internalPrefixes(JSONObject root) {
     List<String> prefixes = new ArrayList<>();
     JSONArray p = root.optJSONArray("internalPrefixes");
     for (int i = 0; p != null && i < p.length(); i++) {
@@ -138,35 +159,33 @@ final class SupportUserFeatures {
         prefixes.add(prefix);
       }
     }
-    Catalog rules = new Catalog(new ArrayList<>(), prefixes);
-    List<Feature> features = new ArrayList<>();
-    Set<String> seen = new LinkedHashSet<>();
-    JSONArray array = root.optJSONArray("features");
-    for (int i = 0; array != null && i < array.length(); i++) {
-      JSONObject e = array.optJSONObject(i);
-      String key = e == null ? "" : e.optString("key", "").trim();
-      String title = e == null ? "" : e.optString("title", "").trim();
-      if (key.isEmpty() || title.isEmpty() || rules.isInternal(key) || !seen.add(key)) {
-        log.warn("[USER_FEATURES] entry {} dropped (key and title are required, internal and repeated keys are not listed)", i);
-        continue;
-      }
-      List<String> also = new ArrayList<>();
-      JSONArray a = e.optJSONArray("alsoJira");
-      for (int j = 0; a != null && j < a.length(); j++) {
-        also.add(a.optString(j, "").trim());
-      }
-      String jira = e.optString("jira", "").trim();
-      features.add(new Feature(key, title, jira.isEmpty() ? null : jira, also));
+    return prefixes;
+  }
+
+  /** One entry of the catalogue, or null (with a warning) when it is malformed, internal or a repeated key. */
+  private static Feature parseFeature(JSONObject e, int index, Catalog rules, Set<String> seen) {
+    String key = e == null ? "" : e.optString("key", "").trim();
+    String title = e == null ? "" : e.optString("title", "").trim();
+    if (key.isEmpty() || title.isEmpty() || rules.isInternal(key) || !seen.add(key)) {
+      log.warn("[USER_FEATURES] entry {} dropped (key and title are required, internal and repeated keys are not listed)", index);
+      return null;
     }
-    return new Catalog(features, prefixes);
+    List<String> also = new ArrayList<>();
+    JSONArray a = e.optJSONArray("alsoJira");
+    for (int j = 0; a != null && j < a.length(); j++) {
+      also.add(a.optString(j, "").trim());
+    }
+    String jira = e.optString("jira", "").trim();
+    return new Feature(key, title, jira.isEmpty() ? null : jira, also);
   }
 
   /** How the state of the flags of an account is read; swappable so a test never needs the control plane. */
-  static volatile BiFunction<String, String, Evaluator> evaluators = SupportUserFeatures::appEvaluator;
+  static final AtomicReference<BiFunction<String, String, Evaluator>> evaluators =
+      new AtomicReference<>(SupportUserFeatures::appEvaluator);
 
   /** The state of the flags for one account and tenant. */
   static Evaluator forAccount(String accountEmail, String clientId) {
-    return evaluators.apply(accountEmail, clientId);
+    return evaluators.get().apply(accountEmail, clientId);
   }
 
   /** Evaluated exactly as the app does: the account email as targeting key, the tenant as {@code clientId}. */
@@ -224,16 +243,7 @@ final class SupportUserFeatures {
    */
   static Feature match(String title, String description) {
     Catalog c = catalog.get();
-    Set<String> keys = jiraKeys(title, description);
-    List<Feature> byKey = new ArrayList<>();
-    for (Feature f : c.features) {
-      for (String key : keys) {
-        if (f.keys.contains(key)) {
-          byKey.add(f);
-          break;
-        }
-      }
-    }
+    List<Feature> byKey = featuresWithKey(c, jiraKeys(title, description));
     if (!byKey.isEmpty()) {
       return byKey.size() == 1 ? byKey.get(0) : null;
     }
@@ -249,6 +259,17 @@ final class SupportUserFeatures {
       }
     }
     return found;
+  }
+
+  /** The flags that go by any of the Jira keys. */
+  private static List<Feature> featuresWithKey(Catalog c, Set<String> keys) {
+    List<Feature> out = new ArrayList<>();
+    for (Feature f : c.features) {
+      if (!Collections.disjoint(f.keys, keys)) {
+        out.add(f);
+      }
+    }
+    return out;
   }
 
   /** The item title covers the whole flag title and the flag title most of the item's specific part. */

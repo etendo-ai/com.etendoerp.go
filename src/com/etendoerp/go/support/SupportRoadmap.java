@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -72,6 +73,12 @@ final class SupportRoadmap {
   static final String ST_PLANNED = "planificado";
   static final String ST_EVALUATING = "en evaluación";
 
+  private static final String FIELD_NUMBER = "number";
+  private static final String FIELD_ITEMS = "items";
+  private static final String FIELD_TITLE = "title";
+  private static final String FIELD_TITULO = "titulo";
+  private static final String FIELD_ESTADO = "estado";
+
   static final int MAX_PAGES = 10;
   static final int PAGE_SIZE = 100;
   static final int MAX_ITEMS = 5;
@@ -99,16 +106,20 @@ final class SupportRoadmap {
   private static final List<String> HIDDEN = List.of("dropped", "archived", "dropped / archived", "cancelled",
       "canceled", "descartado", "archivado");
 
-  /** Fields never sent: people, money and internal planning. Matched on the field name, lower case. */
-  static final Pattern HIDDEN_FIELD_NAMES = Pattern.compile(
-      "assign|owner|respons|lead|reporter|author|autor|dev|person|people|persona|team|equipo|cost|coste|price|precio"
-          + "|revenue|customer|cliente|budget|presupuesto|effort|esfuerzo|size|estimate|estimac|point|priority|prioridad"
-          + "|status|estado");
+  /** Fields never sent: people, money and internal planning. A field is hidden when its name (lower case) contains any of these. */
+  static final List<String> HIDDEN_FIELD_NAMES = List.of(
+      "assign", "owner", "respons", "lead", "reporter", "author", "autor", "dev", "person", "people", "persona", "team",
+      "equipo", "cost", "coste", "price", "precio", "revenue", "customer", "cliente", "budget", "presupuesto", "effort",
+      "esfuerzo", "size", "estimate", "estimac", "point", "priority", "prioridad", "status", "estado");
 
   private static final Pattern STATUS_FIELD = Pattern.compile("(?i)^(status|estado)$");
-  private static final Pattern NOT_STARTED = Pattern.compile("\\b(not started|no iniciad[oa]|sin empezar|todo|to do|por hacer|"
-      + "triage|idea|ideas|proposed|propuest[oa]|new|nuevo|backlog|evaluating|evaluation|evaluacion|en evaluacion|"
-      + "research|investigacion|discovery|unknown|under review)\\b");
+  /** The alternatives are split over two patterns (a status matches when any of them finds it) to keep each simple. */
+  private static final Pattern[] NOT_STARTED = {
+      Pattern.compile("\\b(not started|no iniciad[oa]|sin empezar|todo|to do|por hacer|triage|idea|ideas|proposed|"
+          + "propuest[oa])\\b"),
+      Pattern.compile("\\b(new|nuevo|backlog|evaluating|evaluation|evaluacion|en evaluacion|research|investigacion|"
+          + "discovery|unknown|under review)\\b"),
+  };
   private static final Pattern TESTING = Pattern.compile("\\b(beta|testing|in test|qa|in review|validation|staging|"
       + "en pruebas|prueba|pruebas|ready for release|pending release|release candidate)\\b");
   private static final Pattern READY_TO_START = Pattern.compile("\\b(ready for|ready to|listo para|lista para)\\b");
@@ -117,9 +128,12 @@ final class SupportRoadmap {
   private static final Pattern DEVELOPMENT = Pattern.compile("\\b(in progress|progress|doing|in development|"
       + "development|developing|en desarrollo|desarrollo|wip|en curso|working|implementing|building|started|"
       + "iniciado|iniciada|empezado|in dev)\\b");
-  private static final Pattern PLANNED = Pattern.compile("\\b(planned|planning|planificado|planificada|plan|ready|next|"
-      + "siguiente|roadmap|committed|comprometido|scheduled|programado|programada|approved|aprobado|aprobada|"
-      + "upcoming|prioritized|priorizado|selected|seleccionado)\\b");
+  private static final Pattern[] PLANNED = {
+      Pattern.compile("\\b(planned|planning|planificado|planificada|plan|ready|next|siguiente|roadmap|committed|"
+          + "comprometido)\\b"),
+      Pattern.compile("\\b(scheduled|programado|programada|approved|aprobado|aprobada|upcoming|prioritized|"
+          + "priorizado|selected|seleccionado)\\b"),
+  };
 
   private SupportRoadmap() {
   }
@@ -143,7 +157,7 @@ final class SupportRoadmap {
     if (HIDDEN.contains(lower) || HIDDEN.contains(s)) {
       return null;
     }
-    if (NOT_STARTED.matcher(s).find()) {
+    if (anyFinds(NOT_STARTED, s)) {
       return ST_EVALUATING;
     }
     if (TESTING.matcher(s).find()) {
@@ -158,10 +172,19 @@ final class SupportRoadmap {
     if (DEVELOPMENT.matcher(s).find()) {
       return ST_DEVELOPMENT;
     }
-    if (PLANNED.matcher(s).find()) {
+    if (anyFinds(PLANNED, s)) {
       return ST_PLANNED;
     }
     return ST_EVALUATING;
+  }
+
+  private static boolean anyFinds(Pattern[] patterns, String text) {
+    for (Pattern pattern : patterns) {
+      if (pattern.matcher(text).find()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // --- the project items ---
@@ -227,43 +250,13 @@ final class SupportRoadmap {
    */
   static Fetch fetchProject(SupportDiagnosticsConfig config, long deadlineNanos) {
     String key = config.roadmapOwner + "/" + config.roadmapNumber;
-    synchronized (CACHE_LOCK) {
-      if (cachedItems != null && key.equals(cachedFor) && System.currentTimeMillis() - cachedAt < CACHE_TTL_MS) {
-        Fetch hit = new Fetch();
-        hit.items.addAll(cachedItems);
-        hit.complete = true;
-        return hit;
-      }
+    Fetch hit = cachedFetch(key);
+    if (hit != null) {
+      return hit;
     }
     Fetch fetch = new Fetch();
-    String cursor = null;
     try {
-      for (int page = 0; page < MAX_PAGES; page++) {
-        if (System.nanoTime() >= deadlineNanos) {
-          log.warn("[GITHUB] roadmap lookup: out of time after {} page(s)", page);
-          fetch.failed = page == 0;
-          return fetch;
-        }
-        JSONObject items = readPage(config, cursor);
-        if (items == null) {
-          fetch.failed = page == 0;
-          return fetch;
-        }
-        JSONArray nodes = items.optJSONArray("nodes");
-        for (int i = 0; nodes != null && i < nodes.length(); i++) {
-          Item item = toItem(nodes.optJSONObject(i));
-          if (item != null) {
-            fetch.items.add(item);
-          }
-        }
-        JSONObject pageInfo = items.optJSONObject("pageInfo");
-        if (pageInfo == null || !pageInfo.optBoolean("hasNextPage", false)
-            || pageInfo.optString("endCursor", "").isEmpty()) {
-          fetch.complete = true;
-          break;
-        }
-        cursor = pageInfo.optString("endCursor");
-      }
+      readPages(config, deadlineNanos, fetch);
     } catch (JSONException | RuntimeException e) {
       log.warn("[GITHUB] roadmap lookup failed: {}", e.toString());
       fetch.failed = fetch.items.isEmpty();
@@ -280,9 +273,65 @@ final class SupportRoadmap {
     return fetch;
   }
 
+  /** The cached project of this owner / number when it is still fresh, as a complete fetch; else null. */
+  private static Fetch cachedFetch(String key) {
+    synchronized (CACHE_LOCK) {
+      if (cachedItems != null && key.equals(cachedFor) && System.currentTimeMillis() - cachedAt < CACHE_TTL_MS) {
+        Fetch hit = new Fetch();
+        hit.items.addAll(cachedItems);
+        hit.complete = true;
+        return hit;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Reads the pages into {@code fetch} until there is no next page ({@code complete}), the page limit or the deadline;
+   * {@code failed} when not even the first page could be read.
+   */
+  private static void readPages(SupportDiagnosticsConfig config, long deadlineNanos, Fetch fetch)
+      throws JSONException {
+    String cursor = null;
+    for (int page = 0; page < MAX_PAGES; page++) {
+      if (System.nanoTime() >= deadlineNanos) {
+        log.warn("[GITHUB] roadmap lookup: out of time after {} page(s)", page);
+        fetch.failed = page == 0;
+        return;
+      }
+      JSONObject items = readPage(config, cursor);
+      if (items == null) {
+        fetch.failed = page == 0;
+        return;
+      }
+      JSONArray nodes = items.optJSONArray("nodes");
+      for (int i = 0; nodes != null && i < nodes.length(); i++) {
+        Item item = toItem(nodes.optJSONObject(i));
+        if (item != null) {
+          fetch.items.add(item);
+        }
+      }
+      cursor = nextCursor(items);
+      if (cursor == null) {
+        fetch.complete = true;
+        return;
+      }
+    }
+  }
+
+  /** The cursor of the next page, or null when this was the last one. */
+  private static String nextCursor(JSONObject items) {
+    JSONObject pageInfo = items.optJSONObject("pageInfo");
+    if (pageInfo == null || !pageInfo.optBoolean("hasNextPage", false)
+        || pageInfo.optString("endCursor", "").isEmpty()) {
+      return null;
+    }
+    return pageInfo.optString("endCursor");
+  }
+
   /** One page of the project's items ({@code {pageInfo, nodes}}), or null when GitHub did not answer with one. */
   private static JSONObject readPage(SupportDiagnosticsConfig config, String cursor) throws JSONException {
-    JSONObject variables = new JSONObject().put("owner", config.roadmapOwner).put("number", config.roadmapNumber);
+    JSONObject variables = new JSONObject().put("owner", config.roadmapOwner).put(FIELD_NUMBER, config.roadmapNumber);
     if (cursor != null) {
       variables.put("after", cursor);
     }
@@ -298,7 +347,7 @@ final class SupportRoadmap {
     JSONObject data = payload.optJSONObject("data");
     JSONObject project = data == null ? null
         : SupportGithubInsights.child(SupportGithubInsights.child(data, "organization"), "projectV2");
-    JSONObject items = SupportGithubInsights.child(project, "items");
+    JSONObject items = SupportGithubInsights.child(project, FIELD_ITEMS);
     if (items == null) {
       log.warn("[GITHUB] roadmap lookup: no project {}/{} in the answer", config.roadmapOwner, config.roadmapNumber);
     }
@@ -311,14 +360,37 @@ final class SupportRoadmap {
       return null;
     }
     JSONObject content = node.optJSONObject("content");
-    String title = content == null ? "" : SupportGithubInsights.str(content, "title").trim();
+    String title = content == null ? "" : SupportGithubInsights.str(content, FIELD_TITLE).trim();
     if (title.isEmpty() || SupportGithubInsights.internalRoadmap(title)) {
       return null;
     }
     Item item = new Item();
-    String rawStatus = null;
     JSONObject fv = node.optJSONObject("fieldValues");
-    JSONArray values = fv == null ? null : fv.optJSONArray("nodes");
+    String rawStatus = readFields(fv == null ? null : fv.optJSONArray("nodes"), item);
+    String status = statusPhrase(rawStatus);
+    if (status == null) {
+      return null;
+    }
+    item.status = status;
+    item.title = SupportGithubInsights.mask(title, SupportGithubInsights.MAX_TITLE);
+    item.description = describe(SupportGithubInsights.str(content, "body"), MAX_DESCRIPTION);
+    return item.title.isEmpty() ? null : item;
+  }
+
+  /** Whether the name of a project field is one of the {@link #HIDDEN_FIELD_NAMES} (people, money, internal planning). */
+  static boolean isHiddenField(String name) {
+    String lower = name.toLowerCase(Locale.ROOT);
+    for (String hidden : HIDDEN_FIELD_NAMES) {
+      if (lower.contains(hidden)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Adds the worth-telling fields of the values to the item and returns the raw option of the Status field, or null. */
+  private static String readFields(JSONArray values, Item item) {
+    String rawStatus = null;
     for (int i = 0; values != null && i < values.length(); i++) {
       JSONObject value = values.optJSONObject(i);
       String fieldName = fieldName(value);
@@ -334,14 +406,7 @@ final class SupportRoadmap {
         }
       }
     }
-    String status = statusPhrase(rawStatus);
-    if (status == null) {
-      return null;
-    }
-    item.status = status;
-    item.title = SupportGithubInsights.mask(title, SupportGithubInsights.MAX_TITLE);
-    item.description = describe(SupportGithubInsights.str(content, "body"), MAX_DESCRIPTION);
-    return item.title.isEmpty() ? null : item;
+    return rawStatus;
   }
 
   private static String fieldName(JSONObject value) {
@@ -355,21 +420,21 @@ final class SupportRoadmap {
    * ({@link #HIDDEN_FIELD_NAMES}).
    */
   static Field field(String name, JSONObject value) {
-    if (HIDDEN_FIELD_NAMES.matcher(name.toLowerCase(Locale.ROOT)).find()) {
+    if (isHiddenField(name)) {
       return null;
     }
     String shown = SupportGithubInsights.mask(name, 60);
     if (value.has("date") && !value.isNull("date")) {
       return of(shown, "fecha", SupportGithubInsights.str(value, "date"));
     }
-    if (value.has("startDate") || (value.has("duration") && value.has("title"))) {
+    if (value.has("startDate") || (value.has("duration") && value.has(FIELD_TITLE))) {
       return of(shown, "iteracion", iteration(value));
     }
     if (value.has("text") && !value.isNull("text")) {
       return of(shown, "texto", SupportGithubInsights.mask(SupportGithubInsights.str(value, "text"), MAX_FIELD_VALUE));
     }
-    if (value.has("number") && !value.isNull("number")) {
-      return of(shown, "numero", String.valueOf(value.opt("number")));
+    if (value.has(FIELD_NUMBER) && !value.isNull(FIELD_NUMBER)) {
+      return of(shown, "numero", String.valueOf(value.opt(FIELD_NUMBER)));
     }
     if (value.has("name") && !value.isNull("name")) {
       return of(shown, "opcion", SupportGithubInsights.mask(SupportGithubInsights.str(value, "name"), MAX_FIELD_VALUE));
@@ -383,7 +448,7 @@ final class SupportRoadmap {
 
   /** {@code "Sprint 12 (2026-02-02 – 2026-02-15)"}; just the title when there is no start date. */
   private static String iteration(JSONObject value) {
-    String title = SupportGithubInsights.mask(SupportGithubInsights.str(value, "title"), 60);
+    String title = SupportGithubInsights.mask(SupportGithubInsights.str(value, FIELD_TITLE), 60);
     String start = SupportGithubInsights.str(value, "startDate");
     if (start.isEmpty()) {
       return title;
@@ -412,18 +477,19 @@ final class SupportRoadmap {
   private static final Pattern OPEN_FENCE = Pattern.compile("(?s)```.*$");
   private static final Pattern INLINE_CODE = Pattern.compile("`[^`\\n]*`");
   /** Markdown indented code (four spaces or a tab). */
-  private static final Pattern INDENTED_CODE = Pattern.compile("(?m)^(?: {4,}|\\t).*$");
+  private static final Pattern INDENTED_CODE = Pattern.compile("(?m)^(?: {4,}+|\\t).*+$");
   private static final Pattern URL = Pattern.compile("https?://\\S+");
-  /** A path or an org/repo name: slash-joined words; dropped when it has a file extension, a dir like src/ or a - _ . in it. */
-  private static final Pattern SLASH_TOKEN = Pattern.compile(
-      "(?<![\\w/])(?:\\.{1,2}/|/)?[A-Za-z_][\\w.-]*(?:/[\\w.-]*[\\w-])+");
+  /**
+   * A path or an org/repo name is a slash-joined run of words ({@link #slashTokenEnd}); dropped when it has a file
+   * extension, a dir like src/ or a - _ . in it.
+   */
   private static final Pattern PATH_HINT = Pattern.compile(
       "(?i)(?:^|/)(?:src|src-test|lib|libs|modules|web|build|node_modules)/|\\.[a-z0-9]{1,6}(?:/|$)|[-_.]");
   /** Files and Java/JS names: Foo.java, com.etendoerp.go.Foo, run(), doThing(x). */
-  private static final Pattern FILE_NAME = Pattern.compile(
-      "\\b[\\w-]+\\.(?:java|js|jsx|ts|tsx|mjs|json|xml|ya?ml|sql|py|md|html|css|gradle|properties|sh|txt|csv)\\b",
-      Pattern.CASE_INSENSITIVE);
-  private static final Pattern PACKAGE_NAME = Pattern.compile("\\b[a-z][a-z0-9]*(?:\\.[A-Za-z_]\\w*){2,}\\b");
+  private static final Pattern FILE_CANDIDATE = Pattern.compile("\\b[\\w-]+\\.(\\w+)\\b");
+  private static final Set<String> FILE_EXTENSIONS = Set.of(
+      "java", "js", "jsx", "ts", "tsx", "mjs", "json", "xml", "yml", "yaml", "sql", "py", "md", "html", "css", "gradle",
+      "properties", "sh", "txt", "csv");
   private static final Pattern CALL = Pattern.compile("\\b\\w+\\([^)\\n]{0,40}\\)");
   private static final Pattern EMPTY_PARENS = Pattern.compile("\\(\\s*\\)");
   /** Below this many characters what is left says nothing: the cleaned title alone is used. */
@@ -448,9 +514,9 @@ final class SupportRoadmap {
     t = LINK.matcher(t).replaceAll("$1");
     t = URL.matcher(t).replaceAll(" ");
     t = HTML.matcher(t).replaceAll(" ");
-    t = SLASH_TOKEN.matcher(t).replaceAll(m -> PATH_HINT.matcher(m.group()).find() ? " " : Matcher.quoteReplacement(m.group()));
-    t = FILE_NAME.matcher(t).replaceAll(" ");
-    t = PACKAGE_NAME.matcher(t).replaceAll(" ");
+    t = dropPaths(t);
+    t = dropFileNames(t);
+    t = dropPackageNames(t);
     t = CALL.matcher(t).replaceAll(" ");
     t = SupportGithubInsights.stripTechTokens(t);
     t = EMPTY_PARENS.matcher(t).replaceAll(" ");
@@ -462,15 +528,207 @@ final class SupportRoadmap {
     return out.length() < MIN_DESCRIPTION ? "" : out;
   }
 
+  // --- the technical tokens of a description (scanned by hand: linear, no regex backtracking) ---
+
+  private static boolean isWordChar(char c) {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+  }
+
+  private static boolean isIdentStart(char c) {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_';
+  }
+
+  private static boolean isLowerOrDigit(char c) {
+    return c >= 'a' && c <= 'z' || c >= '0' && c <= '9';
+  }
+
+  /** The index of the first character from {@code from} on that is not a word character. */
+  private static int wordEnd(String t, int from) {
+    int end = from;
+    while (end < t.length() && isWordChar(t.charAt(end))) {
+      end++;
+    }
+    return end;
+  }
+
+  /** A character of a path segment: a word character, a dot or a hyphen. */
+  private static boolean isPathChar(char c) {
+    return isWordChar(c) || c == '.' || c == '-';
+  }
+
+  /** The text without its paths and org/repo names that read as technical ({@link #PATH_HINT}); the rest as it was. */
+  static String dropPaths(String text) {
+    StringBuilder out = new StringBuilder(text.length());
+    int copied = 0;
+    int i = 0;
+    while (i < text.length()) {
+      int end = slashTokenEnd(text, i);
+      if (end < 0) {
+        i = -end;
+        continue;
+      }
+      if (PATH_HINT.matcher(text.substring(i, end)).find()) {
+        out.append(text, copied, i).append(' ');
+        copied = end;
+      }
+      i = end;
+    }
+    return out.append(text, copied, text.length()).toString();
+  }
+
+  /**
+   * Looks for a slash-joined token starting at {@code at}: not right after a word character or a slash, an optional
+   * {@code ./}, {@code ../} or {@code /}, a word ({@code [A-Za-z_][\w.-]*}) and one or more {@code /segment}
+   * where a segment is a run of {@code [\w.-]} without its trailing dots and not empty.
+   *
+   * @return the end of the token when there is one; else the negated position where the search goes on
+   */
+  private static int slashTokenEnd(String t, int at) {
+    int resume = -(at + 1);
+    if (at > 0 && (isWordChar(t.charAt(at - 1)) || t.charAt(at - 1) == '/')) {
+      return resume;
+    }
+    int p = slashPrefixEnd(t, at);
+    if (p >= t.length() || !isIdentStart(t.charAt(p))) {
+      return resume;
+    }
+    int wordEnd = pathCharsEnd(t, p + 1);
+    int end = segmentsEnd(t, wordEnd);
+    // A start inside this word reaches the same slash, so it fails the same way: go on from where a ./ or ../ can begin.
+    return end < 0 ? -Math.max(at + 1, wordEnd - 2) : end;
+  }
+
+  /** Where the optional {@code ../}, {@code ./} or {@code /} that opens a path ends (at {@code at} when there is none). */
+  private static int slashPrefixEnd(String t, int at) {
+    if (t.startsWith("../", at)) {
+      return at + 3;
+    }
+    if (t.startsWith("./", at)) {
+      return at + 2;
+    }
+    return t.charAt(at) == '/' ? at + 1 : at;
+  }
+
+  /** The index of the first character from {@code from} on that is not a path character. */
+  private static int pathCharsEnd(String t, int from) {
+    int end = from;
+    while (end < t.length() && isPathChar(t.charAt(end))) {
+      end++;
+    }
+    return end;
+  }
+
+  /** The end of the run of {@code /segment} that starts at {@code slash} (a segment is not empty and does not end in a dot), or -1. */
+  private static int segmentsEnd(String t, int slash) {
+    int end = -1;
+    int pos = slash;
+    while (pos < t.length() && t.charAt(pos) == '/') {
+      int last = pathCharsEnd(t, pos + 1);
+      while (last > pos + 1 && t.charAt(last - 1) == '.') {
+        last--;
+      }
+      if (last == pos + 1) {
+        return end;
+      }
+      end = last;
+      pos = last;
+    }
+    return end;
+  }
+
+  /** The text without its file names (Foo.java, build.gradle, data.csv...), each replaced by a space. */
+  static String dropFileNames(String text) {
+    Matcher m = FILE_CANDIDATE.matcher(text);
+    StringBuilder out = new StringBuilder(text.length());
+    int copied = 0;
+    int from = 0;
+    while (from <= text.length() && m.find(from)) {
+      if (FILE_EXTENSIONS.contains(m.group(1).toLowerCase(Locale.ROOT))) {
+        out.append(text, copied, m.start()).append(' ');
+        copied = m.end();
+        from = m.end();
+      } else {
+        // Not a file extension: a name that follows it (a.xyz.json) may still be a file.
+        from = m.start(1);
+      }
+    }
+    return out.append(text, copied, text.length()).toString();
+  }
+
+  /** The Java regex word boundary, used as such (it is Unicode aware where {@code \\w} is not). */
+  private static final Pattern WORD_BOUNDARY = Pattern.compile("\\b");
+
+  private static boolean boundaryAt(Matcher boundary, int index) {
+    boundary.region(index, index);
+    return boundary.lookingAt();
+  }
+
+  /** The text without its Java package / class names (com.etendoerp.go.Foo: a lower case word and two or more dotted names). */
+  static String dropPackageNames(String text) {
+    Matcher boundary = WORD_BOUNDARY.matcher(text).useTransparentBounds(true).useAnchoringBounds(false);
+    StringBuilder out = new StringBuilder(text.length());
+    int copied = 0;
+    int i = 0;
+    int n = text.length();
+    while (i < n) {
+      int end = packageNameEnd(text, i, boundary);
+      if (end > 0) {
+        out.append(text, copied, i).append(' ');
+        copied = end;
+        i = end;
+      } else {
+        i++;
+      }
+    }
+    return out.append(text, copied, n).toString();
+  }
+
+  /**
+   * The end of {@code \b[a-z][a-z0-9]*(\.[A-Za-z_]\w*){2,}\b} starting at {@code at}, or -1. With the word boundary
+   * after the last name failing (a letter that is not ASCII follows it) one name less is tried, as the regex does.
+   */
+  private static int packageNameEnd(String t, int at, Matcher boundary) {
+    int n = t.length();
+    char first = t.charAt(at);
+    if (first < 'a' || first > 'z' || !boundaryAt(boundary, at)) {
+      return -1;
+    }
+    int pos = at + 1;
+    while (pos < n && isLowerOrDigit(t.charAt(pos))) {
+      pos++;
+    }
+    List<Integer> ends = new ArrayList<>();
+    while (pos + 1 < n && t.charAt(pos) == '.' && isIdentStart(t.charAt(pos + 1))) {
+      pos = wordEnd(t, pos + 2);
+      ends.add(pos);
+    }
+    for (int names = ends.size(); names >= 2; names--) {
+      if (boundaryAt(boundary, ends.get(names - 1))) {
+        return ends.get(names - 1);
+      }
+    }
+    return -1;
+  }
+
   // --- open issues and pull requests of the organization ---
 
-  /** A leading "Feature ETP-6665:" / "Bug:" / "Fix:" tag of a title, which means nothing to a customer. */
-  private static final Pattern TITLE_TAG = Pattern.compile(
-      "(?i)^\\s*(?:feature|bug|fix|hotfix|chore|task|story|epic)\\s*(?:[A-Z][A-Z0-9]{1,9}-\\d+\\s*:?|:)\\s*");
+  /** A leading "Feature ETP-6665:" / "Bug:" / "Fix:" tag of a title, which means nothing to a customer: its word... */
+  private static final Pattern TITLE_TAG_WORD = Pattern.compile(
+      "(?i)^\\s*(?:feature|bug|fix|hotfix|chore|task|story|epic)");
+  /** ...and what must follow the word: an optional ticket key, then the colon (or the key without it). */
+  private static final Pattern TITLE_TAG_REST = Pattern.compile(
+      "(?i)\\s*(?:[A-Z][A-Z0-9]{1,9}-\\d+\\s*:?|:)\\s*");
 
   /** An issue or pull request title in plain words: no tag, ticket key, technical name or link. */
   static String cleanWorkTitle(String title) {
-    String t = TITLE_TAG.matcher(title == null ? "" : title).replaceFirst("");
+    String t = title == null ? "" : title;
+    Matcher word = TITLE_TAG_WORD.matcher(t);
+    if (word.find()) {
+      Matcher rest = TITLE_TAG_REST.matcher(t).region(word.end(), t.length());
+      if (rest.lookingAt()) {
+        t = t.substring(rest.end());
+      }
+    }
     return SupportGithubInsights.mask(SupportGithubInsights.cleanIssueTitle(t), SupportGithubInsights.MAX_TITLE);
   }
 
@@ -482,10 +740,10 @@ final class SupportRoadmap {
   static JSONArray relatedIssues(SupportRoadmapMatcher.Topic topic, SupportDiagnosticsConfig config) {
     JSONArray out = new JSONArray();
     try {
-      List<Object[]> ranked = searchOpenWork(topic, config, "issue", MAX_EXTRACT);
+      List<Object[]> ranked = searchOpenWork(topic, config, KIND_ISSUE, MAX_EXTRACT);
       for (int i = 0; i < ranked.size() && out.length() < MAX_ISSUES; i++) {
-        JSONObject issue = new JSONObject().put("tipo", KIND_ISSUE).put("titulo", ranked.get(i)[1])
-            .put("estado", ST_OPEN_REQUEST);
+        JSONObject issue = new JSONObject().put("tipo", KIND_ISSUE).put(FIELD_TITULO, ranked.get(i)[1])
+            .put(FIELD_ESTADO, ST_OPEN_REQUEST);
         if (!((String) ranked.get(i)[2]).isEmpty()) {
           issue.put("extracto", ranked.get(i)[2]);
         }
@@ -507,10 +765,10 @@ final class SupportRoadmap {
   static JSONArray relatedPullRequests(SupportRoadmapMatcher.Topic topic, SupportDiagnosticsConfig config) {
     JSONArray out = new JSONArray();
     try {
-      List<Object[]> ranked = searchOpenWork(topic, config, "pr", MAX_DESCRIPTION);
+      List<Object[]> ranked = searchOpenWork(topic, config, KIND_PULL_REQUEST, MAX_DESCRIPTION);
       for (int i = 0; i < ranked.size() && out.length() < MAX_PULL_REQUESTS; i++) {
-        JSONObject pr = new JSONObject().put("tipo", KIND_PULL_REQUEST).put("titulo", ranked.get(i)[1])
-            .put("estado", ST_DEVELOPMENT);
+        JSONObject pr = new JSONObject().put("tipo", KIND_PULL_REQUEST).put(FIELD_TITULO, ranked.get(i)[1])
+            .put(FIELD_ESTADO, ST_DEVELOPMENT);
         if (!((String) ranked.get(i)[2]).isEmpty()) {
           pr.put("descripcion", ranked.get(i)[2]);
         }
@@ -544,13 +802,13 @@ final class SupportRoadmap {
       log.warn("[GITHUB] roadmap {} search -> HTTP {}", type, reply.status);
       return ranked;
     }
-    JSONArray found = new JSONObject(reply.body).optJSONArray("items");
+    JSONArray found = new JSONObject(reply.body).optJSONArray(FIELD_ITEMS);
     for (int i = 0; found != null && i < found.length(); i++) {
       JSONObject it = found.optJSONObject(i);
       if (it == null) {
         continue;
       }
-      String title = cleanWorkTitle(SupportGithubInsights.str(it, "title"));
+      String title = cleanWorkTitle(SupportGithubInsights.str(it, FIELD_TITLE));
       String extract = describe(SupportGithubInsights.str(it, "body"), extractLimit);
       SupportRoadmapMatcher.Score score = SupportRoadmapMatcher.score(topic, title, extract);
       if (!title.isEmpty() && score.isMatch()) {
@@ -588,7 +846,7 @@ final class SupportRoadmap {
       Future<Fetch> project = SupportDiagnostics.submit(() -> fetchProject(config, deadline));
       Future<JSONArray> issues = SupportDiagnostics.submit(() -> relatedIssues(parsed, config));
       Future<JSONArray> pulls = SupportDiagnostics.submit(() -> relatedPullRequests(parsed, config));
-      Fetch fetch = SupportDiagnostics.await(project, deadline, null, "roadmap");
+      Fetch fetch = SupportDiagnostics.await(project, deadline, null, KIND_ROADMAP);
       JSONArray related = SupportDiagnostics.await(issues, deadline, new JSONArray(), "roadmap-issues");
       JSONArray inDevelopment = SupportDiagnostics.await(pulls, deadline, new JSONArray(), "roadmap-pulls");
       boolean projectFailed = fetch == null || fetch.failed;
@@ -637,7 +895,7 @@ final class SupportRoadmap {
   }
 
   private static JSONObject toJson(Item item) throws JSONException {
-    JSONObject o = new JSONObject().put("tipo", KIND_ROADMAP).put("titulo", item.title).put("estado", item.status);
+    JSONObject o = new JSONObject().put("tipo", KIND_ROADMAP).put(FIELD_TITULO, item.title).put(FIELD_ESTADO, item.status);
     if (!item.description.isEmpty()) {
       o.put("descripcion", item.description);
     }
@@ -652,6 +910,6 @@ final class SupportRoadmap {
   }
 
   private static JSONObject result(String status, JSONArray items, JSONArray issues) throws JSONException {
-    return new JSONObject().put("status", status).put("items", items).put("issues", issues);
+    return new JSONObject().put("status", status).put(FIELD_ITEMS, items).put("issues", issues);
   }
 }

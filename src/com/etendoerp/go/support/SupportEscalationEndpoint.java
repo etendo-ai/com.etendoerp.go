@@ -182,6 +182,24 @@ final class SupportEscalationEndpoint {
     }
   }
 
+  /**
+   * Flag support-jira-create-verify: the escalation is accepted at once, the ticket is made in the background and the
+   * chat is told its key when it exists; 503 when Jira is not configured.
+   */
+  private void acceptInBackground(String chatId, String reason, String kind, SupportJiraEscalation.Request req,
+      List<SupportJiraAttachments.FileToUpload> files) throws Exception {
+    if (!SupportJiraEscalation.isConfigured()) {
+      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_TICKET_UNAVAILABLE));
+      return;
+    }
+    SupportEscalationJob job = new SupportEscalationJob(store, ctx, chatId, reason, kind, req, files);
+    job.start();
+    log.info("Support case {} escalation ({}) accepted, request {}", chatId, kind, job.requestId);
+    SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_ACCEPTED,
+        pendingResult(job.requestId));
+  }
+
   /** The escalation proper, with the chat's lock held. */
   private void escalateLocked(String chatId, JSONObject body, String reason, String kind, boolean createVerify)
       throws Exception {
@@ -230,17 +248,7 @@ final class SupportEscalationEndpoint {
     req.attachments = files;
     req.createVerify = createVerify;
     if (createVerify) {
-      // Accepted at once; the ticket is made in the background and the chat is told its key when it exists.
-      if (!SupportJiraEscalation.isConfigured()) {
-        SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_SERVICE_UNAVAILABLE,
-            new JSONObject().put(SupportConversationsServlet.FIELD_ERROR, ERROR_TICKET_UNAVAILABLE));
-        return;
-      }
-      SupportEscalationJob job = new SupportEscalationJob(store, ctx, chatId, reason, kind, req, files);
-      job.start();
-      log.info("Support case {} escalation ({}) accepted, request {}", chatId, kind, job.requestId);
-      SupportConversationsServlet.writeJson(store, response, HttpServletResponse.SC_ACCEPTED,
-          pendingResult(job.requestId));
+      acceptInBackground(chatId, reason, kind, req, files);
       return;
     }
     // Right after the ticket exists, before comments, transition, assignment and files: the case holds
