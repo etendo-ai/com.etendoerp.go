@@ -6775,6 +6775,43 @@ public class NeoDefaultsServiceTest {
     assertTrue(line, line.contains("42703"));
   }
 
+  /** Drives resolveDefaults with one pass-1 field whose default read throws {@code failure}. */
+  @SuppressWarnings("unchecked")
+  private static List<String> logOfSwallowedFieldFailure(RuntimeException failure) {
+    OBCriteria<SFField> fieldCriteria = mock(OBCriteria.class);
+    SFField sfField = mock(SFField.class);
+    Column adColumn = mock(Column.class);
+    when(sfField.getADColumn()).thenReturn(adColumn);
+    when(adColumn.getDBColumnName()).thenReturn("Name");
+    when(sfField.getDefaultValue()).thenThrow(failure);
+    when(fieldCriteria.list()).thenReturn(Collections.singletonList(sfField));
+    return captureLog(NeoDefaultsService.class, () -> {
+      try {
+        resolveDefaultsWithFields(fieldCriteria);
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    });
+  }
+
+  @Test
+  public void resolveDefaultsWarnsWithSqlStateWhenAFieldSqlFailureIsSwallowed() {
+    List<String> logged = logOfSwallowedFieldFailure(missingColumnFailure());
+
+    String line = logged.stream().filter(m -> m.startsWith("WARN SQL failure resolving"))
+        .findFirst().orElse("");
+    assertTrue(String.join("\n", logged), line.contains("column Name"));
+    assertTrue(line, line.contains("(SQLState 42703)"));
+  }
+
+  @Test
+  public void resolveDefaultsKeepsNonSqlFieldFailureAtDebug() {
+    List<String> logged = logOfSwallowedFieldFailure(new IllegalStateException("not sql"));
+
+    assertTrue(String.join("\n", logged),
+        logged.stream().noneMatch(m -> m.startsWith("WARN SQL failure resolving")));
+  }
+
   @Test
   public void resolveDefaultsFailureLogDoesNotThrowWhenEntityAndTabAreNull() {
     NeoContext ctx = NeoContext.builder().sfEntity(null).obContext(mock(OBContext.class)).build();

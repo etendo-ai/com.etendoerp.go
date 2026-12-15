@@ -1044,9 +1044,20 @@ the bound values). When a savepoint cannot be created the statement runs as befo
 inside a Hibernate model query (AD/DAL vs physical schema mismatch) is not covered: it still
 returns 500, now with the stage and column in the log.
 
-follow-up: Identify and fix the default behind the production NEO defaults 500
+**Swallowed per-field failures.** Pass 1 and pass 2 catch each field's failure and leave the field
+unresolved. When that failure carries an SQLState it is logged as a WARN
+(`SQL failure resolving the default of column <column>: <message> (SQLState <state>)`), any other
+failure stays at DEBUG. This matters because an SQL failure there still aborts the transaction:
+the 500 that follows reports SQLState `25P02` (`current transaction is aborted`) and the stage
+where it surfaced, so the WARN is the line that names the statement that actually failed. Read the
+two together: a `25P02` ERROR is never the cause.
 
-Tests: the `resolveDefaultsFailureLog*` and `resolve*Savepoint*` cases in `NeoDefaultsServiceTest`.
+The production occurrence behind etendo-ai/etendo-ai#343 (2026-12-14, `sales-invoice` and
+`purchase-invoice` header) was not a broken default: during a deploy the `ETGO_SF_FIELD` rows of a
+new column were imported about 8 minutes before its `AD_COLUMN` row, while the old task kept
+serving. It stopped when the task rotated.
+
+Tests: the `resolveDefaultsFailureLog*`, `resolveDefaultsWarnsWithSqlState*`, `resolveDefaultsKeepsNonSql*` and `resolve*Savepoint*` cases in `NeoDefaultsServiceTest`.
 
 #### 4.3.6 Bulk writes through `/sws/neo/batch` — per-row cost options (ETP-5676)
 
