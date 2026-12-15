@@ -23,6 +23,7 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -46,6 +47,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
 import org.junit.Before;
@@ -58,6 +60,7 @@ import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.core.SessionHandler;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.erpCommon.utility.SequenceIdData;
+import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.system.Client;
 import org.openbravo.model.common.businesspartner.BusinessPartner;
 import org.openbravo.model.common.enterprise.Organization;
@@ -95,6 +98,10 @@ public class PortalLinkServiceTest {
   private static final String TO = "billing@customer.test, ap@customer.test";
   private static final String CC = "boss@customer.test";
   private static final String URL_PREFIX = "https://app.example.test/portal/";
+  private static final String SYSTEM_ID = "0";
+  /** Where a write ran: as System, or in the request's own context. */
+  private static final String AS_SYSTEM = "system";
+  private static final String AS_REQUEST = "request";
 
   private MockedStatic<PortalLinkDal> dal;
   private MockedStatic<PortalUsageEvents> events;
@@ -167,6 +174,110 @@ public class PortalLinkServiceTest {
     assertEquals(CLIENT_ID, validation.getSession().get().getClientId());
     assertEquals(BP_ID, validation.getSession().get().getBusinessPartnerId());
     dal.verify(() -> PortalLinkDal.touchUsed(row, Date.from(NOW)));
+  }
+
+  /**
+   * ETP-6732: a browser that also holds an Etendo session brings that session's context (another
+   * tenant's role) into the portal request, and admin mode alone keeps the client/organization
+   * write check that rejected the link's row. The stamp runs as System and the request's own
+   * context is put back afterwards.
+   */
+  @Test
+  public void validateStampsTheLinkAsSystemWhateverContextTheRequestCarries() {
+    OBContext requestContext = mock(OBContext.class);
+    AtomicReference<String> current = trackContext(requestContext);
+    BaseOBObject row = present(sentLink(NOW.plus(Duration.ofHours(1)), true));
+    List<String> stampedAs = new ArrayList<>();
+    dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW))).thenAnswer(inv -> {
+      stampedAs.add(current.get());
+      return null;
+    });
+
+    PortalLinkService.Validation validation = service().validate(TOKEN);
+
+    assertEquals(PortalLinkService.State.VALID, validation.getState());
+    assertEquals(Collections.singletonList(AS_SYSTEM), stampedAs);
+    assertEquals(AS_REQUEST, current.get());
+    verify(obDal, never()).rollbackAndClose();
+  }
+
+  /**
+   * A context that already bypasses the client/organization write check — the shared admin
+   * context of a session-less request, or the System role — is not switched: the stamp runs as it
+   * is, and no System context is built for it. No context at all is the safe default: switched to
+   * System, and handed back as none.
+   */
+  @Test
+  public void validateStampsInPlaceWhenTheContextAlreadyBypassesTheWriteCheck() {
+    OBContext adminContext = mock(OBContext.class);
+    when(adminContext.isAdminContext()).thenReturn(true);
+    Role systemRole = mock(Role.class);
+    when(systemRole.getId()).thenReturn(SYSTEM_ID);
+    OBContext systemRoleContext = mock(OBContext.class);
+    when(systemRoleContext.getRole()).thenReturn(systemRole);
+    BaseOBObject row = present(sentLink(NOW.plus(Duration.ofHours(1)), true));
+    AtomicInteger stamps = new AtomicInteger();
+    dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW))).thenAnswer(inv -> {
+      stamps.incrementAndGet();
+      return null;
+    });
+    // Columns: label, the request's context.
+    Object[][] cases = {
+        { "admin context", adminContext },
+        { "System role", systemRoleContext },
+    };
+    for (Object[] c : cases) {
+      obContext.when(OBContext::getOBContext).thenReturn((OBContext) c[1]);
+      obContext.clearInvocations();
+      stamps.set(0);
+
+      PortalLinkService.Validation validation = service().validate(TOKEN);
+
+      assertEquals((String) c[0], PortalLinkService.State.VALID, validation.getState());
+      assertEquals((String) c[0], 1, stamps.get());
+      obContext.verify(() -> OBContext.setOBContext(anyString(), anyString(), anyString(),
+          anyString()), never());
+    }
+
+    obContext.when(OBContext::getOBContext).thenReturn(null);
+    obContext.clearInvocations();
+    stamps.set(0);
+
+    assertEquals(PortalLinkService.State.VALID, service().validate(TOKEN).getState());
+    assertEquals(1, stamps.get());
+    obContext.verify(() -> OBContext.setOBContext(SYSTEM_ID, SYSTEM_ID, SYSTEM_ID, SYSTEM_ID));
+    obContext.verify(() -> OBContext.setOBContext((OBContext) null));
+  }
+
+  /**
+   * A stamp that still fails is bookkeeping: the link stays valid, the failed write is discarded
+   * (a dirty row would fail again at the request's next commit), and a rollback mark the failure
+   * raised is taken back, so the rest of the request is not silently rolled back.
+   */
+  @Test
+  public void aFailedStampStillAnswersValidAndLeavesTheRequestCommittable() {
+    BaseOBObject row = present(sentLink(NOW.plus(Duration.ofHours(1)), true));
+    List<String> steps = new ArrayList<>();
+    doAnswer(inv -> steps.add("mark " + inv.getArgument(0))).when(sessionHandler)
+        .setDoRollback(anyBoolean());
+    doAnswer(inv -> steps.add("rollback")).when(obDal).rollbackAndClose();
+    dal.when(() -> PortalLinkDal.touchUsed(row, Date.from(NOW))).thenAnswer(inv -> {
+      // What DAL's write check does before it throws.
+      sessionHandler.setDoRollback(true);
+      throw new IllegalStateException("not writable");
+    });
+    // The mark the request already had before the stamp: it is put back as it was, whichever.
+    for (boolean before : new boolean[] { false, true }) {
+      when(sessionHandler.getDoRollback()).thenReturn(before);
+      steps.clear();
+
+      PortalLinkService.Validation validation = service().validate(TOKEN);
+
+      assertEquals(PortalLinkService.State.VALID, validation.getState());
+      assertTrue(validation.getSession().isPresent());
+      assertEquals("marked before: " + before,
+          Arrays.asList("mark true", "rollback", "mark " + before), steps);
+    }
   }
 
   @Test
@@ -506,8 +617,12 @@ public class PortalLinkServiceTest {
     AtomicInteger activeRenewals = new AtomicInteger();
     dal.when(() -> PortalLinkDal.countRenewalsOf(eq(LINK_ID), any(Date.class)))
         .thenAnswer(inv -> activeRenewals.get());
+    // ETP-6732: back in the request's context after the send, so it must be written as System.
+    AtomicReference<String> current = trackContext(mock(OBContext.class));
+    List<String> deactivatedAs = new ArrayList<>();
     dal.when(() -> PortalLinkDal.deactivatePendingRenewalsOf(LINK_ID))
         .thenAnswer(inv -> {
+          deactivatedAs.add(current.get());
           activeRenewals.set(0);
           return null;
         });
@@ -525,6 +640,8 @@ public class PortalLinkServiceTest {
     assertEquals("a retry inside the cool-down must not be blocked by the failed attempt",
         PortalLinkService.RenewalOutcome.SENT, service.renew(TOKEN));
     assertEquals(2, renewalEmails.size());
+    assertEquals(Collections.singletonList(AS_SYSTEM), deactivatedAs);
+    assertEquals(AS_REQUEST, current.get());
   }
 
   @Test
@@ -860,6 +977,25 @@ public class PortalLinkServiceTest {
       EnvironmentAccessGuard.Denial denial = mock(EnvironmentAccessGuard.Denial.class);
       when(guard.checkAsSystem(CLIENT_ID, "portal")).thenReturn(denial);
     }
+  }
+
+  /**
+   * Makes {@code requestContext} the request's context and follows the switches to System and
+   * back; the answer reads {@link #AS_SYSTEM} or {@link #AS_REQUEST}.
+   */
+  private AtomicReference<String> trackContext(OBContext requestContext) {
+    AtomicReference<String> current = new AtomicReference<>(AS_REQUEST);
+    obContext.when(OBContext::getOBContext).thenReturn(requestContext);
+    obContext.when(() -> OBContext.setOBContext(SYSTEM_ID, SYSTEM_ID, SYSTEM_ID, SYSTEM_ID))
+        .thenAnswer(inv -> {
+          current.set(AS_SYSTEM);
+          return null;
+        });
+    obContext.when(() -> OBContext.setOBContext(requestContext)).thenAnswer(inv -> {
+      current.set(AS_REQUEST);
+      return null;
+    });
+    return current;
   }
 
   /** Makes {@link #TOKEN} resolve to {@code link}; answers the row it is read from. */

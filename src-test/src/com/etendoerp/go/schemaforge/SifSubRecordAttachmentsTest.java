@@ -55,6 +55,9 @@ import org.openbravo.module.sii.utils.SIIRecordStatus;
  *       two from being injected</li>
  *   <li>SII also gets every {@code aeatsii_facturas} id, oldest first, and the record each row
  *       belongs to ({@code aeatsiiFacturaRecords}) (ETP-6284)</li>
+ *   <li>Verifactu and TBAI also get every id, oldest first, and the facts of each send
+ *       ({@code invoiceVerifactuRecords}, {@code tbaiSyncInvoiceRecords} with the
+ *       {@code tbai_valcode} messages); a failing facts query only loses its own key (ETP-6727)</li>
  *   <li>the per-record SII state ({@code aeatsiiRecords}): latest state per record, accepted
  *       and pending flags; absent when the invoice has no identified record (ETP-6284)</li>
  *   <li>when {@code OBDal} is entirely unavailable (bare unit-test context, no live
@@ -152,13 +155,13 @@ public class SifSubRecordAttachmentsTest {
       JSONObject rec = new JSONObject().put("id", "inv-004");
       SifSubRecordAttachments.enrich(rec, "inv-004");
 
-      // 3 latest-row lookups + the SII all-ids and per-row-record lookups (ETP-6284), checked
-      // separately below.
+      // 3 latest-row lookups + per table the all-ids and per-row-facts lookups (ETP-6284,
+      // ETP-6727) + the tbai_valcode messages, all oldest first and checked separately.
       java.util.List<String> queries = sqlCaptor.getAllValues().stream()
-          .filter(sql -> !sql.contains("ORDER BY created ASC"))
+          .filter(sql -> !sql.contains(" ASC"))
           .collect(java.util.stream.Collectors.toList());
       assertEquals(3, queries.size());
-      assertEquals(5, sqlCaptor.getAllValues().size());
+      assertEquals(10, sqlCaptor.getAllValues().size());
       for (String sql : queries) {
         assertTrue("Query must order by created DESC to pick the most recent retry: " + sql,
             sql.contains("ORDER BY created DESC"));
@@ -197,8 +200,8 @@ public class SifSubRecordAttachmentsTest {
       assertEquals("sii-f1", ids.getString(0));
       assertEquals("sii-f5-a", ids.getString(1));
       assertEquals("sii-f5-b", ids.getString(2));
-      assertFalse("TBAI has no list key", rec.has("tbaiSyncInvoiceIds"));
-      assertFalse("Verifactu has no list key", rec.has("invoiceVerifactuIds"));
+      assertFalse("TBAI without rows has no list key", rec.has("tbaiSyncInvoiceIds"));
+      assertFalse("Verifactu without rows has no list key", rec.has("invoiceVerifactuIds"));
     }
   }
 
@@ -332,7 +335,11 @@ public class SifSubRecordAttachmentsTest {
       assertFalse(rec.has("aeatsiiFacturaIds"));
       assertFalse(rec.has("aeatsiiFacturaRecords"));
       assertFalse(rec.has("tbaiSyncInvoiceId"));
+      assertFalse(rec.has("tbaiSyncInvoiceIds"));
+      assertFalse(rec.has("tbaiSyncInvoiceRecords"));
       assertFalse(rec.has("invoiceVerifactuId"));
+      assertFalse(rec.has("invoiceVerifactuIds"));
+      assertFalse(rec.has("invoiceVerifactuRecords"));
     }
   }
 
@@ -360,6 +367,172 @@ public class SifSubRecordAttachmentsTest {
       assertFalse(rec.has("tbaiSyncInvoiceId"));
       assertEquals("vf-row-001", rec.getString("invoiceVerifactuId"));
     }
+  }
+
+  // ── every Verifactu / TBAI send — ETP-6727 ───────────────────────────────
+
+  @Test
+  public void testEnrichInjectsEveryVerifactuSendOldestFirstWithItsFacts() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      Connection conn = mockConnection(obDalMock);
+
+      PreparedStatement idsPs = mock(PreparedStatement.class);
+      ResultSet idsRs = mock(ResultSet.class);
+      when(idsRs.next()).thenReturn(true, true, true, false);
+      when(idsRs.getString(1)).thenReturn("vf-invalid", "vf-alta", "vf-baja");
+      when(idsPs.executeQuery()).thenReturn(idsRs);
+      when(conn.prepareStatement(Mockito.argThat(sql -> sql != null && sql.contains("etvfac_c_invoice_verifactu")
+          && sql.contains("ORDER BY created ASC") && !sql.contains("type_operation"))))
+          .thenReturn(idsPs);
+
+      PreparedStatement rowsPs = mock(PreparedStatement.class);
+      ResultSet rowsRs = mock(ResultSet.class);
+      when(rowsRs.next()).thenReturn(true, true, true, false);
+      when(rowsRs.getString(1)).thenReturn("vf-invalid", "vf-alta", "vf-baja");
+      when(rowsRs.getString(2)).thenReturn("AL", "AL", "BA");
+      when(rowsRs.getString(3)).thenReturn("IN", "AC", "AC");
+      when(rowsRs.getString(4)).thenReturn(null, null, null);
+      when(rowsRs.getString(5)).thenReturn("Seleccione una causa de exención", null, null);
+      when(rowsRs.getString(6)).thenReturn("N", "Y", "N");
+      when(rowsRs.getTimestamp(7)).thenReturn(new java.sql.Timestamp(1000L), null,
+          new java.sql.Timestamp(3000L));
+      when(rowsPs.executeQuery()).thenReturn(rowsRs);
+      when(conn.prepareStatement(Mockito.argThat(sql -> sql != null && sql.contains("type_operation")
+          && sql.contains("isactive = 'Y'") && sql.contains("ORDER BY created ASC"))))
+          .thenReturn(rowsPs);
+
+      JSONObject rec = new JSONObject().put("id", "inv-010");
+      SifSubRecordAttachments.enrich(rec, "inv-010");
+
+      JSONArray ids = rec.getJSONArray("invoiceVerifactuIds");
+      assertEquals(3, ids.length());
+      assertEquals("vf-invalid", ids.getString(0));
+      assertEquals("vf-baja", ids.getString(2));
+      JSONArray rows = rec.getJSONArray("invoiceVerifactuRecords");
+      assertEquals(3, rows.length());
+      JSONObject invalid = rows.getJSONObject(0);
+      assertEquals("vf-invalid", invalid.getString("id"));
+      assertEquals("AL", invalid.getString("operationType"));
+      assertEquals("IN", invalid.getString("status"));
+      assertEquals("", invalid.getString("errorCode"));
+      assertEquals("Seleccione una causa de exención", invalid.getString("errorMessage"));
+      assertFalse(invalid.getBoolean("subsanation"));
+      assertEquals("1970-01-01T00:00:01Z", invalid.getString("created"));
+      JSONObject alta = rows.getJSONObject(1);
+      assertTrue(alta.getBoolean("subsanation"));
+      assertEquals("", alta.getString("errorMessage"));
+      assertFalse("a null created is omitted", alta.has("created"));
+      JSONObject baja = rows.getJSONObject(2);
+      assertEquals("BA", baja.getString("operationType"));
+      assertEquals("AC", baja.getString("status"));
+    }
+  }
+
+  @Test
+  public void testEnrichKeepsVerifactuIdsWhenTheFactsQueryFails() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      Connection conn = mockConnection(obDalMock);
+      stubTableQuery(conn, "etvfac_c_invoice_verifactu", "vf-row-001");
+      // An older Verifactu module without code_error: only the facts query fails.
+      when(conn.prepareStatement(contains("code_error")))
+          .thenThrow(new SQLException("column \"code_error\" does not exist"));
+
+      JSONObject rec = new JSONObject().put("id", "inv-011");
+      SifSubRecordAttachments.enrich(rec, "inv-011");
+
+      assertEquals("vf-row-001", rec.getString("invoiceVerifactuId"));
+      assertEquals("vf-row-001", rec.getJSONArray("invoiceVerifactuIds").getString(0));
+      assertFalse(rec.has("invoiceVerifactuRecords"));
+    }
+  }
+
+  @Test
+  public void testEnrichInjectsEveryTbaiSendWithItsValidationMessages() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      Connection conn = mockConnection(obDalMock);
+      stubTbaiRows(conn);
+
+      PreparedStatement valPs = mock(PreparedStatement.class);
+      ResultSet valRs = mock(ResultSet.class);
+      when(valRs.next()).thenReturn(true, true, true, false);
+      when(valRs.getString(1)).thenReturn("tbai-rejected", "tbai-rejected", "tbai-received");
+      when(valRs.getString(2)).thenReturn("1", "4", "9");
+      when(valRs.getString(3)).thenReturn("Certificado incorrecto", "NIF no censado",
+          "AVISO: Posible error de encadenamiento");
+      when(valPs.executeQuery()).thenReturn(valRs);
+      when(conn.prepareStatement(contains("tbai_valcode"))).thenReturn(valPs);
+
+      JSONObject rec = new JSONObject().put("id", "inv-012");
+      SifSubRecordAttachments.enrich(rec, "inv-012");
+
+      JSONArray ids = rec.getJSONArray("tbaiSyncInvoiceIds");
+      assertEquals(2, ids.length());
+      assertEquals("tbai-rejected", ids.getString(0));
+      assertEquals("tbai-received", ids.getString(1));
+      JSONArray rows = rec.getJSONArray("tbaiSyncInvoiceRecords");
+      JSONObject rejected = rows.getJSONObject(0);
+      assertEquals("tbai-rejected", rejected.getString("id"));
+      assertEquals("Rechazado", rejected.getString("status"));
+      assertEquals("01", rejected.getString("statusCode"));
+      assertEquals("1 - Certificado incorrecto\n4 - NIF no censado",
+          rejected.getString("errorMessage"));
+      JSONObject received = rows.getJSONObject(1);
+      assertEquals("Recibido", received.getString("status"));
+      assertEquals("9 - AVISO: Posible error de encadenamiento", received.getString("errorMessage"));
+      assertEquals("1970-01-01T00:00:02Z", received.getString("created"));
+    }
+  }
+
+  @Test
+  public void testEnrichKeepsTbaiSendsWhenTheValidationMessagesFail() throws Exception {
+    try (MockedStatic<OBDal> obDalMock = Mockito.mockStatic(OBDal.class)) {
+      Connection conn = mockConnection(obDalMock);
+      stubTbaiRows(conn);
+      when(conn.prepareStatement(contains("tbai_valcode")))
+          .thenThrow(new SQLException("relation \"tbai_valcode\" does not exist"));
+
+      JSONObject rec = new JSONObject().put("id", "inv-013");
+      SifSubRecordAttachments.enrich(rec, "inv-013");
+
+      JSONArray rows = rec.getJSONArray("tbaiSyncInvoiceRecords");
+      assertEquals(2, rows.length());
+      assertEquals("", rows.getJSONObject(0).getString("errorMessage"));
+      assertEquals("Recibido", rows.getJSONObject(1).getString("status"));
+    }
+  }
+
+  private static Connection mockConnection(MockedStatic<OBDal> obDalMock) throws SQLException {
+    OBDal dal = mock(OBDal.class);
+    obDalMock.when(OBDal::getReadOnlyInstance).thenReturn(dal);
+    Connection conn = mock(Connection.class);
+    when(dal.getConnection()).thenReturn(conn);
+    when(conn.prepareStatement(anyString())).thenAnswer(inv -> emptyStatement());
+    return conn;
+  }
+
+  /** Two tbai_syncinvoice sends: a rejected one, then an accepted retry. */
+  private static void stubTbaiRows(Connection conn) throws SQLException {
+    PreparedStatement idsPs = mock(PreparedStatement.class);
+    when(idsPs.executeQuery()).thenAnswer(inv -> {
+      ResultSet rs = mock(ResultSet.class);
+      when(rs.next()).thenReturn(true, true, false);
+      when(rs.getString(1)).thenReturn("tbai-rejected", "tbai-received");
+      return rs;
+    });
+    when(conn.prepareStatement(Mockito.argThat(sql -> sql != null && sql.startsWith("SELECT tbai_syncinvoice_id FROM")
+        && sql.contains("ORDER BY created ASC")))).thenReturn(idsPs);
+
+    PreparedStatement rowsPs = mock(PreparedStatement.class);
+    ResultSet rowsRs = mock(ResultSet.class);
+    when(rowsRs.next()).thenReturn(true, true, false);
+    when(rowsRs.getString(1)).thenReturn("tbai-rejected", "tbai-received");
+    when(rowsRs.getString(2)).thenReturn("Rechazado", "Recibido");
+    when(rowsRs.getString(3)).thenReturn("01", "00");
+    when(rowsRs.getTimestamp(4)).thenReturn(new java.sql.Timestamp(1000L),
+        new java.sql.Timestamp(2000L));
+    when(rowsPs.executeQuery()).thenReturn(rowsRs);
+    when(conn.prepareStatement(Mockito.argThat(sql -> sql != null && sql.contains("estado, descripcion")
+        && sql.contains("FROM tbai_syncinvoice")))).thenReturn(rowsPs);
   }
 
   // ── helpers ──────────────────────────────────────────────────────────────
