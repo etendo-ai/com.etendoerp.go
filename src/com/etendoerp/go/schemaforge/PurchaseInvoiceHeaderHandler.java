@@ -215,6 +215,12 @@ public class PurchaseInvoiceHeaderHandler extends AbstractInvoiceHeaderHandler i
     return PaymentActionHandlerSupport.AGENT_EXCLUDED_ACTIONS;
   }
 
+  /** Tells an agent refused a PIS action what to do instead (ETP-6641). */
+  @Override
+  public String agentExcludedReason(String action) {
+    return PaymentActionHandlerSupport.agentExcludedReason(action);
+  }
+
   /**
    * Withholds project and cost center from {@code etendo_schema} while the dimension is inactive
    * for the caller (ETP-6709), as the window hides them.

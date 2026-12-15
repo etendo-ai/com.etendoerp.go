@@ -971,6 +971,24 @@ public class ClassicMessageRemapTest {
   }
 
   /**
+   * The module's message can carry its argument as {@code %0}: the account name is captured and
+   * kept in both languages, whichever placeholder style the catalog text uses.
+   */
+  @Test
+  public void theNoActiveConnectionMessageWithAZeroPlaceholderCapturesTheAccountName() {
+    ClassicMessageRemap.setTextsForTest(Map.of("PSD2_NoActiveConnectionForAccount", List.of(
+        "No active bank connection found for financial account %0. Connect the account first.")));
+    String classic =
+        "No active bank connection found for financial account Cuenta Principal. Connect the "
+            + "account first.";
+
+    assertEquals("No hay ninguna conexión bancaria activa para la cuenta financiera Cuenta "
+        + "Principal. Conecta primero la cuenta.", ClassicMessageRemap.remapText(classic, "es_ES"));
+    assertEquals("There is no active bank connection for financial account Cuenta Principal. "
+        + "Connect the account first.", ClassicMessageRemap.remapText(classic, "en_US"));
+  }
+
+  /**
    * The refresh-first sync prefixes the module's line with a GO sentence on the same line: the
    * prefix stays, the module's sentence is reworded.
    */

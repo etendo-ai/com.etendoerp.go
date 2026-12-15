@@ -887,7 +887,9 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
-            mockStatic(AccountTransactionsSync.class)) {
+            mockStatic(AccountTransactionsSync.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> link =
+            BankConnectionHandlerTestSupport.connected(finAcc)) {
       // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
       refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
@@ -919,7 +921,9 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
-            mockStatic(AccountTransactionsSync.class)) {
+            mockStatic(AccountTransactionsSync.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> link =
+            BankConnectionHandlerTestSupport.connected(finAcc)) {
       // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
       refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
@@ -943,7 +947,9 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
     try (MockedStatic<OBContext> obContext = mockStatic(OBContext.class);
         MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
-            mockStatic(AccountTransactionsSync.class)) {
+            mockStatic(AccountTransactionsSync.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> link =
+            BankConnectionHandlerTestSupport.connected(finAcc)) {
       // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
       refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);
@@ -2337,7 +2343,9 @@ public class FinancialAccountBankConnectionHandlerLinkTest {
         MockedStatic<NeoLanguage> lang = mockStatic(NeoLanguage.class);
         MockedStatic<Psd2SyncRefreshFlag> refreshFlag = mockStatic(Psd2SyncRefreshFlag.class);
         MockedStatic<AccountTransactionsSync> syncStatic =
-            mockStatic(AccountTransactionsSync.class)) {
+            mockStatic(AccountTransactionsSync.class);
+        MockedStatic<SaltEdgeAccountLinkHelper> link =
+            BankConnectionHandlerTestSupport.connected(finAcc)) {
       // The refresh flag is a process-wide read: pinned off, these cases are about the sync alone.
       refreshFlag.when(Psd2SyncRefreshFlag::isEnabled).thenReturn(false);
       stubObContext(obContext);

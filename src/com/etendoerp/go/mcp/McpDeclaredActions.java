@@ -220,7 +220,8 @@ final class McpDeclaredActions {
       names.add(configured);
     }
     for (String name : names) {
-      refuseUnlessRunnable(specName, entityName, action, name, excluded, config, parameters);
+      refuseUnlessRunnable(specName, entityName, action, name, excluded, customization, config,
+          parameters);
     }
     NeoActionContract contract = describing(declared, names);
     if (contract != null) {
@@ -294,14 +295,16 @@ final class McpDeclaredActions {
   /**
    * Refuses the call when {@code name} — one spelling of the requested action — is excluded by
    * the customization, hidden or redirected by {@code MCP_CONFIG.actions}, or given a value the
-   * configuration does not allow.
+   * configuration does not allow. An excluded action is refused with the reason the customization
+   * gives ({@code NeoHandler#agentExcludedReason(String)}), else with a generic one.
    */
   private static void refuseUnlessRunnable(String specName, String entityName, String action,
-      String name, Set<String> excluded, McpActionsSection.View config, JSONObject parameters)
-      throws JSONException {
+      String name, Set<String> excluded, NeoHandler customization, McpActionsSection.View config,
+      JSONObject parameters) throws JSONException {
     if (excluded.contains(name)) {
+      String reason = excludedReasonOf(customization, name);
       throw McpRoutingException.actionHidden(specName, entityName, action,
-          "its customization keeps it for people only");
+          reason != null ? reason : "its customization keeps it for people only");
     }
     if (config.isHidden(name)) {
       throw McpRoutingException.actionHidden(specName, entityName, action, config.reasonOf(name));
@@ -312,6 +315,29 @@ final class McpDeclaredActions {
           config.redirectReasonOf(name));
     }
     requireAllowedValue(specName, entityName, action, config, name, parameters);
+  }
+
+  /**
+   * The reason the customization gives for keeping {@code name} for people only
+   * ({@code NeoHandler#agentExcludedReason(String)}).
+   *
+   * @param customization the entity's customization, may be {@code null}
+   * @param name          the excluded action name
+   * @return the reason, or {@code null} when there is no customization, it gives none or it
+   *         cannot say (the caller then uses its generic reason; the refusal does not change)
+   */
+  private static String excludedReasonOf(NeoHandler customization, String name) {
+    if (customization == null) {
+      return null;
+    }
+    try {
+      String reason = customization.agentExcludedReason(name);
+      return StringUtils.isBlank(reason) ? null : reason;
+    } catch (RuntimeException e) {
+      log.debug("Could not read the agent-excluded reason of '{}' from {} ({})", name,
+          customization.getClass().getName(), e.getClass().getSimpleName());
+      return null;
+    }
   }
 
   /** Refuses the call (422) when its parameters do not satisfy the declared contract. */
