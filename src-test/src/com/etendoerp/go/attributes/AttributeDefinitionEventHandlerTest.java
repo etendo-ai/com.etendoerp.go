@@ -100,7 +100,8 @@ public class AttributeDefinitionEventHandlerTest {
   public void wire() throws Exception {
     setObservedEntityCache(null);
     for (String name : new String[] { ETGOAttrDef.PROPERTY_SPEC, ETGOAttrDef.PROPERTY_TABLE,
-        ETGOAttrDef.PROPERTY_DATATYPE, ETGOAttrDef.PROPERTY_MANDATORY, ETGOAttrDef.PROPERTY_ACTIVE }) {
+        ETGOAttrDef.PROPERTY_DATATYPE, ETGOAttrDef.PROPERTY_MANDATORY, ETGOAttrDef.PROPERTY_ACTIVE,
+        ETGOAttrDef.PROPERTY_SEARCHKEY }) {
       Property property = mock(Property.class);
       when(property.getName()).thenReturn(name);
       properties.put(name, property);
@@ -142,6 +143,9 @@ public class AttributeDefinitionEventHandlerTest {
 
     current.put(ETGOAttrDef.PROPERTY_TABLE, requestTable);
     current.put(ETGOAttrDef.PROPERTY_DATATYPE, "T");
+    // ETP-6584: a valid code that the updates below leave unchanged (the code is frozen after creation).
+    current.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "CF_TEST");
+    previous.put(ETGOAttrDef.PROPERTY_SEARCHKEY, "CF_TEST");
   }
 
   @After
