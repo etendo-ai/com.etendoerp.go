@@ -193,7 +193,8 @@ final class InvoiceInboxIntake {
         return rejectedByStore(name, stored);
       }
       // ETP-6615: the extraction clock starts with the row, on the database clock, in the same
-      // transaction (native: UPDATED stays as the insert left it).
+      // transaction (native: UPDATED stays as the insert left it). The ticket measures from the upload,
+      // so the wait in the queue counts.
       OBDal.getInstance().getSession().createNativeQuery("UPDATE etgo_incoming_document SET "
           + InvoiceInboxTiming.START_EXTRACTION + " WHERE etgo_incoming_document_id = :id")
           .setParameter("id", rowId).executeUpdate();

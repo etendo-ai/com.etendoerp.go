@@ -29,11 +29,13 @@ import org.hibernate.criterion.Restrictions;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.test.base.OBBaseTest;
 
+import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.data.SFSpec;
 
 /**
@@ -112,6 +114,29 @@ public class NeoWidgetMcpIntegrationTest extends OBBaseTest {
     return router.route(McpConstants.TOOL_NEO_WIDGET, args, READ_SCOPE);
   }
 
+  /**
+   * Skips a handler-dependent test when this JVM has no live CDI container to resolve widget
+   * handlers from. {@code goIsolatedDalTest} runs every DAL test class in one JVM, so the static
+   * bean manager is whatever the last {@code WeldBaseTest} class left behind: absent (no servlet
+   * context), shut down ({@code WELD-001333 ... not available after shutdown}) or already removed
+   * from Weld's registry ({@code Singleton not set for STATIC_INSTANCE}), depending on which
+   * classes ran before this one. None of those is a widget defect, and the error text alone is
+   * not a stable signal, so the container is probed directly with the same call the lookup makes.
+   */
+  private static void assumeLiveCdiContainer() {
+    boolean live;
+    try {
+      WeldUtils.getStaticInstanceBeanManager().getBeans(NeoHandler.class, WeldUtils.ANY_LITERAL);
+      live = true;
+    } catch (RuntimeException e) {
+      live = false;
+    }
+    assumeTrue("Skipping widget handler invocation: no live CDI container in this test JVM "
+        + "(handler resolution needs the McpServlet HTTP request). This path is validated live "
+        + "via the MCP post-deploy; etendo_widget routing is still covered by the unknown-widget "
+        + "test.", live);
+  }
+
   private static String textOf(JSONObject result) throws Exception {
     return result.getJSONArray(FIELD_CONTENT).getJSONObject(0).getString("text");
   }
@@ -170,6 +195,7 @@ public class NeoWidgetMcpIntegrationTest extends OBBaseTest {
    */
   @Test
   public void testEachWidgetReturnsNormalizedPayload() throws Exception {
+    assumeLiveCdiContainer();
     for (String widget : ALL_WIDGETS) {
       JSONObject result = invokeWidget(widget, null);
       assertNotNull("Widget '" + widget + "' must return a result", result);
@@ -208,6 +234,7 @@ public class NeoWidgetMcpIntegrationTest extends OBBaseTest {
    */
   @Test
   public void testRangeParamIsForwardedToHandler() throws Exception {
+    assumeLiveCdiContainer();
     JSONObject params = new JSONObject();
     params.put("range", "last30d");
 
@@ -228,6 +255,7 @@ public class NeoWidgetMcpIntegrationTest extends OBBaseTest {
    */
   @Test
   public void testKpisWidgetExposesDataArray() throws Exception {
+    assumeLiveCdiContainer();
     JSONObject result = invokeWidget("kpis", null);
 
     String err = skipIfServletContextLimitation(result);
