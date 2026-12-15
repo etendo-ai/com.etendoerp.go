@@ -54,7 +54,7 @@ public final class ConfigurableAttributeRules {
    * The code of a definition: ASCII letters, digits and underscores, 1 to 60 characters (ETP-6584). The public API
    * uses it as a JSON key, in {@code filter[custom_fields.<code>]} and in {@code sort}.
    */
-  public static final Pattern CODE_PATTERN = Pattern.compile("^[A-Za-z0-9_]{1,60}$");
+  public static final Pattern CODE_PATTERN = Pattern.compile("^\\w{1,60}$");
   /** More than one typed value column is set. */
   public static final String MSG_ONE_VALUE_COLUMN = "ETGO_CustomFieldOneValueColumn";
   /** The value is in the column of another type. */
