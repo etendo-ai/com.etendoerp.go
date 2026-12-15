@@ -334,6 +334,9 @@ never changes an existing row, so an inactive or renamed System cause stays as i
 touches client rows. Key, name and tax type must stay equal to the lists in the schema_forge
 data-fixes R40 and R61.
 
+The GOClient sampledata must not carry its own copy of these causes: the selector lists client and
+System rows together, so after `install.source` GOClient would see each cause twice.
+
 A failing module script fails `update.database`, but not `install.source`: `import.sample.data`
 prints the stack trace and goes on. After a new installation, check the result in the database.
 
