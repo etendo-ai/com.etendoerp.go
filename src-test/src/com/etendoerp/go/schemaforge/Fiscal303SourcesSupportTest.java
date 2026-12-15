@@ -30,6 +30,7 @@ import java.math.BigDecimal;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,7 +40,9 @@ import org.hibernate.Session;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.common.currency.Currency;
 import org.openbravo.model.common.enterprise.DocumentType;
 import org.openbravo.model.common.enterprise.Organization;
 import org.openbravo.model.common.invoice.Invoice;
@@ -48,12 +51,15 @@ import org.openbravo.model.financialmgmt.calendar.Period;
 import org.openbravo.model.financialmgmt.tax.TaxRate;
 import org.openbravo.module.aeat303.es.api.CashVATOperationType;
 import org.openbravo.module.aeat303.es.report.v2014.AEAT303Report2014Dao;
+import org.openbravo.module.aeat303.es.util.AEAT303CalculationsHelper;
+import org.openbravo.module.aeat303.es.util.AEAT303_Utility;
 
 /**
  * Unit tests for {@link Fiscal303SourcesSupport}: the ETP-5338 {@code accountingDate} field, and
  * the ETP-5456 row-per-declaration-side grouping (replacing the discarded halving approach — see
  * the class javadoc on {@link Fiscal303SourcesSupport} for the full history), the sign-preserving
- * accumulation rule, and the {@code accrued}/{@code deductible} {@code type} label.
+ * accumulation rule, the {@code accrued}/{@code deductible} {@code type} label, and the conversion
+ * of every row amount to euros with the same helper the casillas use.
  *
  * <p>{@code buildNewInvoiceRow} is {@code private}, so it is exercised indirectly through
  * {@link Fiscal303SourcesSupport#collectSources}, its only caller — the package-private (not
@@ -63,7 +69,17 @@ import org.openbravo.module.aeat303.es.report.v2014.AEAT303Report2014Dao;
  */
 public class Fiscal303SourcesSupportTest {
 
+  private static final String EURO_ID = AEAT303CalculationsHelper.EURO_ID;
+  private static final String USD_ID = "100";
+
   private Fiscal303BoxesHandler handler;
+
+  /**
+   * Stubbed results of {@code AEAT303_Utility.getConvertedAmtforInvoice}, keyed by
+   * {@code invoiceId|amount}. Any call not listed here runs the real helper, which returns the
+   * amount unchanged for an invoice already in euros.
+   */
+  private final Map<String, BigDecimal> eurConversions = new HashMap<>();
 
   @Before
   public void setUp() {
@@ -515,6 +531,70 @@ public class Fiscal303SourcesSupportTest {
     assertEquals(new BigDecimal("14.70"), row.get("vat"));
   }
 
+  /**
+   * A foreign-currency (USD) sales invoice: the row must show the amounts converted to euros by
+   * the same helper the casillas use, not the raw C_INVOICETAX amounts in the invoice currency
+   * (100.12 USD at 21% must read 91.46 / 19.21, not 100.12 / 21.03).
+   */
+  @Test
+  public void testCollectSources_foreignCurrencyInvoice_rowAmountsConvertedToEuros() {
+    Invoice inv = buildInvoice("inv-usd-1", "F-2026-0400", date(2026, 3, 18), date(2026, 3, 18));
+    setCurrency(inv, USD_ID);
+    InvoiceTax it = buildInvoiceTax(inv, "100.12", "21.03");
+    stubConversion(inv, "100.12", "91.459620");
+    stubConversion(inv, "21.03", "19.210905");
+
+    List<Map<String, Object>> rows = runCollectSources(it, "rate-usd", 7, 9);
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals(new BigDecimal("91.46"), row.get("base"));
+    assertEquals(new BigDecimal("19.21"), row.get("vat"));
+    assertEquals(new BigDecimal("110.67"), row.get("total"));
+  }
+
+  /**
+   * An invoice already in euros goes through the real conversion helper and comes back
+   * unchanged.
+   */
+  @Test
+  public void testCollectSources_euroInvoice_amountsUnchangedByConversion() {
+    Invoice inv = buildInvoice("inv-eur-1", "F-2026-0401", date(2026, 3, 19), date(2026, 3, 19));
+    InvoiceTax it = buildInvoiceTax(inv, "100.12", "21.03");
+
+    List<Map<String, Object>> rows = runCollectSources(it, "rate-eur", 7, 9);
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals(new BigDecimal("100.12"), row.get("base"));
+    assertEquals(new BigDecimal("21.03"), row.get("vat"));
+    assertEquals(new BigDecimal("121.15"), row.get("total"));
+  }
+
+  /**
+   * A foreign-currency corrective line with a negative base: the base is converted with its own
+   * sign, the tax magnitude is converted from its absolute value, and the converted tax is then
+   * re-signed to match the base.
+   */
+  @Test
+  public void testCollectSources_foreignCurrencyNegativeBase_convertedAndKeepsSign() {
+    Invoice inv = buildInvoice("inv-usd-rect-1", "RECT-2000004", date(2026, 3, 20),
+        date(2026, 3, 20));
+    setCurrency(inv, USD_ID);
+    InvoiceTax it = buildInvoiceTax(inv, "-100.12", "-21.03");
+    stubConversion(inv, "-100.12", "-91.459620");
+    stubConversion(inv, "21.03", "19.210905");
+
+    List<Map<String, Object>> rows = runCollectSources(it, "rate-usd-rect", 7, 9);
+
+    assertEquals(1, rows.size());
+    Map<String, Object> row = rows.get(0);
+    assertEquals("14,15", row.get(Fiscal303BoxesHandler.BOXES));
+    assertEquals(new BigDecimal("-91.46"), row.get("base"));
+    assertEquals(new BigDecimal("-19.21"), row.get("vat"));
+    assertEquals(new BigDecimal("-110.67"), row.get("total"));
+  }
+
   // ── helpers ───────────────────────────────────────────────────────────────
 
   @SuppressWarnings("unchecked")
@@ -533,7 +613,18 @@ public class Fiscal303SourcesSupportTest {
   @SuppressWarnings("unchecked")
   private List<Map<String, Object>> runCollectSources(List<InvoiceTax> items, List<String> rateIds,
       List<List<Integer>> boxesPerLine) {
-    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class)) {
+    try (MockedStatic<OBDal> dalMock = mockStatic(OBDal.class);
+        MockedStatic<OBContext> ctxMock = mockStatic(OBContext.class);
+        MockedStatic<AEAT303_Utility> utilMock = mockStatic(AEAT303_Utility.class, invocation -> {
+          if (!"getConvertedAmtforInvoice".equals(invocation.getMethod().getName())) {
+            return invocation.callRealMethod();
+          }
+          BigDecimal amount = invocation.getArgument(0);
+          Invoice inv = invocation.getArgument(1);
+          assertEquals(EURO_ID, invocation.getArgument(2));
+          BigDecimal converted = eurConversions.get(inv.getId() + "|" + amount.toPlainString());
+          return converted != null ? converted : invocation.callRealMethod();
+        })) {
       OBDal obDal = mock(OBDal.class);
       dalMock.when(OBDal::getInstance).thenReturn(obDal);
       Session session = mock(Session.class);
@@ -579,7 +670,18 @@ public class Fiscal303SourcesSupportTest {
     when(docType.getDocumentCategory()).thenReturn("ARI");
     when(inv.getDocumentType()).thenReturn(docType);
     when(inv.getBusinessPartner()).thenReturn(null);
+    setCurrency(inv, EURO_ID);
     return inv;
+  }
+
+  private static void setCurrency(Invoice inv, String currencyId) {
+    Currency currency = mock(Currency.class);
+    when(currency.getId()).thenReturn(currencyId);
+    when(inv.getCurrency()).thenReturn(currency);
+  }
+
+  private void stubConversion(Invoice inv, String amount, String euros) {
+    eurConversions.put(inv.getId() + "|" + amount, new BigDecimal(euros));
   }
 
   /**
