@@ -25,6 +25,7 @@ import static org.junit.Assert.assertTrue;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.codehaus.jettison.json.JSONObject;
 import org.junit.Test;
 
 /**
@@ -161,6 +162,18 @@ public class NeoQueryParamGuardTest {
   public void acceptsTheGridSummary() {
     assertNull(refused(SUMMARY, "{\"amount\":\"sum\",\"id\":\"count\"}"));
     assertNull(refused(SUMMARY, "{\"line.amount\":\"max\",\"qty\":\"avg\",\"price\":\"min\"}"));
+  }
+
+  @Test
+  public void refusalNamesTheParameterKeyedAndWithoutTheValue() throws Exception {
+    NeoResponse response = NeoQueryParamGuard.refusal(CRITERIA);
+    assertEquals(400, response.getHttpStatus());
+    JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals(NeoQueryParamGuard.CODE_REFUSED, error.getString("code"));
+    assertEquals(NeoQueryParamGuard.MSG_REFUSED, error.getJSONArray("messageKeys").getString(0));
+    String message = error.getString("message");
+    assertTrue(message, message.contains("'criteria'"));
+    assertFalse(message, message.contains("{0}"));
   }
 
   @Test

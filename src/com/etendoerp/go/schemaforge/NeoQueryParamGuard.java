@@ -167,7 +167,9 @@ public final class NeoQueryParamGuard {
    */
   public static NeoResponse refusal(String parameter) {
     return NeoErrorResponses.toResponse(HttpServletResponse.SC_BAD_REQUEST, CODE_REFUSED,
-        NeoMessageText.text(MSG_REFUSED, parameter), List.of(MSG_REFUSED));
+        // An Object[], not the bare String: text(key, String, Object...) would take the parameter
+        // name for the language and leave {0} unfilled.
+        NeoMessageText.text(MSG_REFUSED, new Object[] { parameter }), List.of(MSG_REFUSED));
   }
 
   /**
