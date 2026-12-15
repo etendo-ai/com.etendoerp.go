@@ -112,4 +112,5 @@ com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsTaxCurrencyIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrLookupsVendorTaxIdIntegrationTest
 com.etendoerp.go.schemaforge.PurchaseInvoiceOcrVendorSimilarityIntegrationTest
 com.etendoerp.go.schemaforge.ocr.InboxVendorMatcherSimilarityIntegrationTest
+com.etendoerp.go.schemaforge.util.AddressLineSplitterTest
 com.etendoerp.go.schemaforge.webhooks.SFListMenuInvoiceInboxIntegrationTest

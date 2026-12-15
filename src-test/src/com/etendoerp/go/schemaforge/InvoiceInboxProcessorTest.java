@@ -100,6 +100,8 @@ class InvoiceInboxProcessorTest {
   private MockedStatic<OBDal> dalStatic;
   private MockedStatic<NeoAttachmentsHelper> attachments;
   private MockedStatic<OcrLookupsRegistry> registry;
+  private MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts;
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags;
   private OBDal dal;
   private InvoiceInboxWorkStore store;
   private OcrServiceClient client;
@@ -124,6 +126,13 @@ class InvoiceInboxProcessorTest {
 
   @BeforeEach
   void setUp() throws Exception {
+    // The structured-address flag is pinned off: the real one is read from the local environment's
+    // properties and, with it on, the worker would also reach the account and the countries.
+    accounts = mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail).thenReturn(null);
+    flags = mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(anyString(), any()))
+        .thenReturn(false);
     context = mockStatic(OBContext.class);
     context.when(() -> OBContext.setOBContext(anyString(), anyString(), anyString(), anyString()))
         .thenAnswer(invocation -> contextCalls.add(describe(invocation.getArguments())));
@@ -199,6 +208,8 @@ class InvoiceInboxProcessorTest {
   @AfterEach
   void tearDown() {
     registry.close();
+    flags.close();
+    accounts.close();
     attachments.close();
     dalStatic.close();
     context.close();
