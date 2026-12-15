@@ -96,6 +96,21 @@ import com.etendoerp.go.schemaforge.util.ReportAccessCatalog;
 @Named("journalEntriesReportHandler")
 public class JournalEntriesReportHandler extends AbstractSqlReportHandler {
 
+  /**
+   * ETP-6722 CP-17: {@code fact_acct.description} without the prefix the posting engine writes ({@code FactLine}:
+   * "DocumentNo # partner name at posting time # line"), keeping the user's own "(…)" line text and any text that does
+   * not follow the pattern. A bank transaction line has no document number nor line number (" # partner (payment
+   * description)"): its "(…)" is kept too. Same expression as the Journal Entries and General Ledger report contracts.
+   */
+  static final String FACT_DESCRIPTION_SQL = "(CASE"
+      + " WHEN fa.description ~ ' # [0-9]+ \\(.*\\)$'"
+      + " THEN substring(fa.description from ' # [0-9]+ \\((.*)\\)$')"
+      + " WHEN fa.description ~ '^ \\(.*\\)$' THEN substring(fa.description from '^ \\((.*)\\)$')"
+      + " WHEN fa.description ~ '^ # .* \\(.*\\)$'"
+      + " THEN substring(fa.description from '^ # .* \\((.*)\\)$')"
+      + " WHEN fa.description ~ '^\\S* # ' OR fa.description ~ ' # [0-9]+$' THEN ''"
+      + " ELSE fa.description END)";
+
   private static final String PARAM_FACT_ACCT_GROUP_ID = "factAcctGroupId";
   private static final String PARAM_SHOW_REGULAR = "showRegularEntries";
   private static final String PARAM_SHOW_PL_CLOSING = "showPlClosingEntries";
@@ -412,7 +427,7 @@ public class JournalEntriesReportHandler extends AbstractSqlReportHandler {
             + "    COALESCE(MAX(rlt.name), MAX(rl.name), MAX(dt.name), 'Journal') AS document_type, "
             + "    MAX(COALESCE(dt.docbasetype, " + DOCBASETYPE_FALLBACK_CASE + ")) AS docbasetype, "
             + "    MAX(dt.isreturn) AS isreturn, "
-            + "    COALESCE(MAX(fa.description), '') AS entry_description, "
+            + "    COALESCE(MAX(" + FACT_DESCRIPTION_SQL + "), '') AS entry_description, "
             + "    MAX(bp.name) AS bpname, MAX(p.name) AS productname, MAX(pj.name) AS projectname, "
             + "    MAX(cc.name) AS costcentername, "
             + "    MAX(" + DOC_WINDOW_CASE + ") AS doc_window, "

@@ -340,7 +340,8 @@ class ConversionRateWrites {
    *
    * @param id the id of the request
    * @return the row, or {@code null} when it is unknown, of another tenant or of System
-   * @throws ConversionRateRefusal {@code SYNCED_LOCKED} when the row is downloaded
+   * @throws ConversionRateRefusal {@code SYNCED_LOCKED} when the row is downloaded or of an
+   *     automatic currency
    */
   ConversionRate writableRate(String id) {
     ConversionRate row = store.readableRate(id);
@@ -353,12 +354,42 @@ class ConversionRateWrites {
 
   /**
    * Every manual range can be changed or deleted, used in accounting or not: a posted document
-   * keeps the rate it was posted with. Only a downloaded row is locked.
+   * keeps the rate it was posted with. A downloaded row is locked, and so is every row between the
+   * organization currency and a currency whose rate is downloaded automatically, synced flag or
+   * not: such a currency has no manual range (ETP-6365).
    */
   void checkEditable(ConversionRate row) {
-    if (store.isSynced(row)) {
+    if (store.isSynced(row) || isOfAutoCurrency(row)) {
       throw ConversionRateRefusal.conflict(ConversionRateRefusal.SYNCED_LOCKED);
     }
+  }
+
+  /**
+   * Whether {@code row}, in either direction, pairs the organization currency with an automatic
+   * one. A row of a pair without the organization currency, or a request whose organization has
+   * no currency, is not.
+   */
+  private boolean isOfAutoCurrency(ConversionRate row) {
+    String orgCurrencyId = store.orgCurrencyId();
+    if (orgCurrencyId == null) {
+      return false;
+    }
+    String otherId = otherCurrencyId(row, orgCurrencyId);
+    return otherId != null
+        && store.autoCurrencyIds(store.currentClientId(), orgCurrencyId).contains(otherId);
+  }
+
+  private static String otherCurrencyId(ConversionRate row, String orgCurrencyId) {
+    String fromId = idOf(row.getCurrency());
+    String toId = idOf(row.getToCurrency());
+    if (orgCurrencyId.equals(fromId)) {
+      return toId;
+    }
+    return orgCurrencyId.equals(toId) ? fromId : null;
+  }
+
+  private static String idOf(Currency currency) {
+    return currency != null ? currency.getId() : null;
   }
 
   /**

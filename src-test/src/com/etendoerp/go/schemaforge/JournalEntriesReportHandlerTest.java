@@ -184,6 +184,7 @@ class JournalEntriesReportHandlerTest {
     when(obContext.getCurrentOrganization()).thenReturn(org);
     when(obContext.getLanguage()).thenReturn(language);
 
+    String[] mainSql = new String[1];
     Session session = mock(Session.class);
     NativeQuery<Object[]> mainQuery = mock(NativeQuery.class);
     when(mainQuery.setParameter(anyString(), any())).thenReturn(mainQuery);
@@ -196,6 +197,9 @@ class JournalEntriesReportHandlerTest {
     // The count query's SQL starts with "SELECT COUNT(DISTINCT", the main query's with "WITH je".
     when(session.createNativeQuery(anyString())).thenAnswer(invocation -> {
       String sql = invocation.getArgument(0);
+      if (!sql.contains("COUNT(DISTINCT")) {
+        mainSql[0] = sql;
+      }
       return sql.contains("COUNT(DISTINCT") ? countQuery : mainQuery;
     });
 
@@ -225,6 +229,9 @@ class JournalEntriesReportHandlerTest {
           return "Unexpected non-200 response";
         }
       });
+
+      assertTrue(mainSql[0].contains(JournalEntriesReportHandler.FACT_DESCRIPTION_SQL),
+          "entry_description must strip the automatic fact description prefix with the shared expression");
 
       ArgumentCaptor<Object> valueCaptor = ArgumentCaptor.forClass(Object.class);
       ArgumentCaptor<String> nameCaptor = ArgumentCaptor.forClass(String.class);

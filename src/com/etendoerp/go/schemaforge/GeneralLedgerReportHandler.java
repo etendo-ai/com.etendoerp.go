@@ -384,7 +384,7 @@ public class GeneralLedgerReportHandler extends AbstractSqlReportHandler {
         "WITH gl AS ( "
             + "  SELECT ev.value AS account_no, ev.c_elementvalue_id AS account_id, ev.name AS account_name, "
             + "    fa.dateacct, fa.fact_acct_group_id, fa.fact_acct_id, "
-            + "    COALESCE(bp.name, fa.description) AS groupbyname, "
+            + "    COALESCE(bp.name, " + JournalEntriesReportHandler.FACT_DESCRIPTION_SQL + ") AS groupbyname, "
             + "    fa.amtacctdr, fa.amtacctcr, "
             + "    bp.name AS bpname, p.name AS productname, pj.name AS projectname, cc.name AS costcentername, "
             + "    DENSE_RANK() OVER (ORDER BY ev.value, ev.name) AS account_rn, "

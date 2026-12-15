@@ -660,6 +660,24 @@ public interface NeoHandler {
   }
 
   /**
+   * Why an action named by {@link #agentExcludedActions()} is kept for people, in a short phrase
+   * that tells the agent what to do instead (ETP-6641).
+   *
+   * <p>Read by the MCP only, when it refuses (405) an excluded action: the phrase replaces the
+   * generic "its customization keeps it for people only". It is put after "is not available
+   * through MCP: " and before ". Nothing was run.", so it has no final period. Language-neutral
+   * text for an agent, not a user message.</p>
+   *
+   * <p>Returns {@code null} by default: the generic reason is used.</p>
+   *
+   * @param action the excluded action name, as listed by {@link #agentExcludedActions()}
+   * @return the reason, or {@code null} to use the generic one
+   */
+  default String agentExcludedReason(String action) {
+    return null;
+  }
+
+  /**
    * The name the user knows this customization's window by, in the request language, when it is
    * not the AD window name (ETP-6365: a window renamed only while a per-account flag is on).
    *
