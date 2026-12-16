@@ -367,9 +367,15 @@ caller of the header entity of an allowed window:
 - `_customFieldsVersion` is an opaque digest of the window's active definition ids and the id and `updated` of each of
   the record's active values (`CustomFieldValuesPayload#version`): it changes when a value is created, changed or
   deleted and when a definition is activated or deactivated, never otherwise. The public API puts it in the ETag.
+- On each row `_customFieldsEditable` (ETP-6747): whether the window's lock rule lets the record's values change now
+  (`AttributeTargetResolver#isEditable` with `CustomFieldTargets#lock`: always `true` for `NONE`; for `DOCUMENT` /
+  `PROCESSED` the record is read through the session and judged on its `DocStatus` / `Processed` columns). It is the
+  `editable` of "One record's custom fields" below, per row. The app's record tab (`CustomFieldsTab`) reads it; the
+  public API gateway does not expose it (not part of the `/api/v1` contract).
 - It never refuses, unlike `attrGrid`: with the flag off, on another entity or window, or on an error response it adds
   nothing (no `customFields` member). Its access is the record's window: the role needs no access to the Settings
-  window. It is served by `CustomFieldsListContributor` (`enrichList` / `enrichRead`) and on writes by the contributor
+  window. That is why the app's record tab reads and writes custom fields this way (ETP-6747): a manual role
+  without the Settings window (the `attribute-definition` spec) still fills the values of the windows it opens. It is served by `CustomFieldsListContributor` (`enrichList` / `enrichRead`) and on writes by the contributor
   below. It is not one of the attribute list parameters, so it is never refused on a read by id.
 
 **Write** — a REST `POST` / `PUT` / `PATCH` of that header entity (single, or a create inside `POST /sws/neo/batch`)

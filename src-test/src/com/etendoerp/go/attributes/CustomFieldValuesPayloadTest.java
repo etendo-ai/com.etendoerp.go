@@ -107,6 +107,8 @@ public class CustomFieldValuesPayloadTest {
     obDal = mockStatic(OBDal.class);
     grid = mockStatic(AttributeGridPayload.class);
     targets.when(() -> CustomFieldTargets.isHeaderRequest(any())).thenReturn(true);
+    // A window without a lock rule: the editable flag needs no record read here.
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenReturn(CustomFieldLock.NONE);
     flag.when(CustomFieldsFlag::isEnabled).thenReturn(true);
     obContext.when(OBContext::getOBContext).thenReturn(context);
     obDal.when(OBDal::getInstance).thenReturn(dal);
