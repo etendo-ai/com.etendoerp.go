@@ -540,12 +540,17 @@ class InvoiceInboxConfirmWorkTest {
     String noAddress = "{state:'new',extracted:{name:'Acme'}}";
     String notNew = "{state:'none',extracted:{name:'Acme',city:'Madrid'}}";
 
-    for (String vendor : new String[] { oslo, noAddress, notNew }) {
-      InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
-          () -> run(document(vendor, EXISTING_LINE)), vendor);
-      assertNotNull(stop.refusal(), vendor);
-      assertEquals("vendor_address_missing",
-          stop.refusal().getBody().getJSONObject("error").getString("code"));
+    // Pinned to the flat layout: the real flag comes from the local environment's properties.
+    try (MockedStatic<InvoiceInboxApplyVendorAddress> address =
+        mockStatic(InvoiceInboxApplyVendorAddress.class)) {
+      address.when(InvoiceInboxApplyVendorAddress::structuredEnabled).thenReturn(false);
+      for (String vendor : new String[] { oslo, noAddress, notNew }) {
+        InvoiceInboxConfirmWork.Stop stop = assertThrows(InvoiceInboxConfirmWork.Stop.class,
+            () -> run(document(vendor, EXISTING_LINE)), vendor);
+        assertNotNull(stop.refusal(), vendor);
+        assertEquals("vendor_address_missing",
+            stop.refusal().getBody().getJSONObject("error").getString("code"));
+      }
     }
     assertTrue(batches.isEmpty());
   }

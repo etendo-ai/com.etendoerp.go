@@ -173,8 +173,8 @@ final class InvoiceInboxApply {
 
   /** The keys the {@code newVendor.fields} patch accepts: the extracted vendor data. */
   private static final Set<String> VENDOR_FIELDS = Set.of(K_NAME, KEY_TAX_ID, "address",
-      "postalCode", "city", "countryName", "email", "phone", "buildingNumber", "buildingName",
-      "region");
+      "address2", "postalCode", "city", "countryName", "email", "phone", "buildingNumber",
+      "buildingName", "region");
 
   private static final Map<String, Set<String>> OP_KEYS = Map.of(
       OP_SET_HEADER, Set.of(KEY_OP, K_DOCUMENT_NO, K_INVOICE_DATE, K_DISCOUNT,

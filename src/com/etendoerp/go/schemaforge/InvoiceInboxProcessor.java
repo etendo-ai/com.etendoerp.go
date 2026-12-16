@@ -513,11 +513,17 @@ public final class InvoiceInboxProcessor {
       return;
     }
     long started = System.nanoTime();
+    // The structured-address flag is decided once; the previous reading is also built in the opposite
+    // layout, so a vendor stored before the flag changed (single line vs split) is not mistaken for an edit.
     InboxMatcher matcher = new InboxMatcher(lookups.get(), claimed.orgId());
-    JSONObject fresh = matcher.build(extraction);
-    JSONObject baseline = baselineOf(matcher, claimed.extractedData(), id);
+    boolean structured = matcher.structuredAddress();
+    InboxMatcher current = matcher.withStructuredAddress(structured);
+    InboxMatcher other = matcher.withStructuredAddress(!structured);
+    JSONObject fresh = current.build(extraction);
+    JSONObject baseline = baselineOf(current, claimed.extractedData(), id);
+    JSONObject otherBaseline = baselineOf(other, claimed.extractedData(), id);
     InvoiceInboxReprocessMerge.Result merged = InvoiceInboxReprocessMerge.merge(
-        parseOrNull(claimed.currentData()), baseline, fresh);
+        parseOrNull(claimed.currentData()), baseline, otherBaseline, fresh);
     OBDal.getInstance().rollbackAndClose();
     pass.timing.match(System.nanoTime() - started);
     persistReprocessed(id, merged, extraction, lookups.get(), pass);

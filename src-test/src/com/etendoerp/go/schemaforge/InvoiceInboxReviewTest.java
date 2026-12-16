@@ -76,12 +76,21 @@ class InvoiceInboxReviewTest {
   private MockedStatic<OBContext> obContext;
   private MockedStatic<OBMessageUtils> messages;
   private MockedStatic<OcrLookupsRegistry> registry;
+  private MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts;
+  private MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags;
   private IncomingDocument row;
   private OcrLookups lookups;
   private Client client;
 
   @BeforeEach
   void open() {
+    // The structured-address flag is pinned off: the real one is read from the local environment's
+    // properties (true on a dev machine), and this class asserts the legacy single-address rule.
+    accounts = mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+    accounts.when(com.etendoerp.go.common.GoAccountResolver::currentAccountEmail).thenReturn(null);
+    flags = mockStatic(com.etendoerp.go.featureflags.GoFeatureFlags.class);
+    flags.when(() -> com.etendoerp.go.featureflags.GoFeatureFlags.isEnabled(anyString(), any()))
+        .thenReturn(false);
     row = mock(IncomingDocument.class);
     when(row.getId()).thenReturn(ID);
     when(row.getStatus()).thenReturn("PENDING_REVIEW");
@@ -105,6 +114,8 @@ class InvoiceInboxReviewTest {
 
   @AfterEach
   void close() {
+    flags.close();
+    accounts.close();
     registry.close();
     messages.close();
     obContext.close();
