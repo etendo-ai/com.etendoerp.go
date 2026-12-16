@@ -26,8 +26,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import javax.inject.Named;
-
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
@@ -43,6 +41,7 @@ import org.openbravo.service.json.JsonConstants;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.NeoHandler;
 import com.etendoerp.go.schemaforge.TenantOwnership;
@@ -102,9 +101,10 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  *       the GL Item's name silently stale.</li>
  * </ul>
  *
- * <p>{@code @Named} only — never a normal CDI scope. See CLAUDE.md §NeoHandler Pattern.
+ * <p>Bound by {@code @NeoExtension} (ETP-6104; was {@code @Named("chart-of-accounts")} + the row's
+ * {@code Java_Qualifier}). Never a normal CDI scope. See CLAUDE.md §NeoHandler Pattern.
  */
-@Named("chart-of-accounts")
+@NeoExtension(spec = "chart-of-accounts", entity = "elementValue")
 public class ChartOfAccountsHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(ChartOfAccountsHandler.class);

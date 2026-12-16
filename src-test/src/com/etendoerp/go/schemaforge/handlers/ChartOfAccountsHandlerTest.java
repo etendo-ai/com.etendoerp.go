@@ -42,7 +42,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-import javax.inject.Named;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -67,6 +66,7 @@ import org.openbravo.service.json.JsonUtils;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
+import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
@@ -95,13 +95,14 @@ public class ChartOfAccountsHandlerTest {
 
   private final ChartOfAccountsHandler handler = new ChartOfAccountsHandler();
 
-  // ── @Named annotation ──────────────────────────────────────────────────────
+  // ── @NeoExtension binding (ETP-6104) ─────────────────────────────────────────
 
   @Test
-  public void handlerCarriesChartOfAccountsNamedQualifier() {
-    Named named = ChartOfAccountsHandler.class.getAnnotation(Named.class);
-    assertNotNull("ChartOfAccountsHandler must be annotated @Named", named);
-    assertEquals("chart-of-accounts", named.value());
+  public void handlerIsBoundToTheChartOfAccountsElementValuePair() {
+    NeoExtension binding = ChartOfAccountsHandler.class.getAnnotation(NeoExtension.class);
+    assertNotNull("ChartOfAccountsHandler must be annotated @NeoExtension", binding);
+    assertEquals("chart-of-accounts", binding.spec());
+    assertEquals("elementValue", binding.entity());
   }
 
   // ── handle() routing ──────────────────────────────────────────────────────
