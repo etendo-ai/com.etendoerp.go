@@ -19,18 +19,16 @@ package com.etendoerp.go.onboarding.pool;
 import org.apache.commons.lang3.StringUtils;
 
 import com.etendoerp.go.common.GoRuntimeProperties;
-import com.etendoerp.go.featureflags.FeatureFlagContext;
-import com.etendoerp.go.featureflags.GoFeatureFlags;
 
 /**
  * Configuration of the pre-provisioned tenant pool (ETP-5389).
  *
- * <p>The switch is the module's feature-flag stack ({@link GoFeatureFlags}, flag
- * {@value GoFeatureFlags#FLAG_ONBOARDING_TENANT_POOL}), resolved like every other backend flag:
- * ConfigCat when an SDK key is configured, otherwise {@code etendo.go.flags.onboarding-tenant-pool}
- * / {@code ETGO_FLAG_ONBOARDING_TENANT_POOL}. Absent means <b>off</b>, and off means onboarding is
- * exactly the classic from-scratch path. The numeric knobs are plain runtime properties
- * ({@link GoRuntimeProperties}), since the flag stack only carries booleans.
+ * <p>The pool is always on: the {@code onboarding-tenant-pool} flag that switched it was retired
+ * in ETP-6731, after serving everyone in Production since 2026-10-14. A signup that the pool cannot
+ * serve (another currency, country or language, or an empty pool) still takes the classic
+ * from-scratch path. An instance that must keep no READY tenants sets the pool size
+ * ({@link #PROP_SIZE} / {@link #ENV_SIZE}) to 0. The knobs are plain runtime properties
+ * ({@link GoRuntimeProperties}).
  */
 public final class TenantPoolConfig {
 
@@ -60,17 +58,6 @@ public final class TenantPoolConfig {
   public static final String PLACEHOLDER_PREFIX = "POOL-";
 
   private TenantPoolConfig() {
-  }
-
-  /**
-   * Resolves whether the tenant pool is enabled for an account.
-   *
-   * @param accountEmail the account onboarding, or {@code null} for the filler (no account)
-   * @return whether pool-based onboarding is switched on
-   */
-  public static boolean isEnabled(String accountEmail) {
-    return GoFeatureFlags.isEnabled(GoFeatureFlags.FLAG_ONBOARDING_TENANT_POOL,
-        FeatureFlagContext.forAccount(accountEmail));
   }
 
   /** @return the configured pool size, clamped to {@code [0, MAX_SIZE]} */

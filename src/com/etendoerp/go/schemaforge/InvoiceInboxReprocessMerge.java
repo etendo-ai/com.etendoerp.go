@@ -75,7 +75,9 @@ import com.etendoerp.go.schemaforge.ocr.ReceiverTaxIdCheck;
  *       difference with the baseline, including removing the discount.</li>
  *   <li>The vendor: one the person chose ({@code matchedBy = manual}), or one they decided to create
  *       or edited ({@code state = new} carrying the {@code userCreated} marker of the {@code
- *       newVendor} operation, or with another {@code extracted} than the baseline's). A
+ *       newVendor} operation, or with another {@code extracted} than the baseline's, in either
+ *       structured-address layout: a vendor stored as the single address line, or as the split,
+ *       before the flag changed is the matcher's own, not an edit). A
  *       {@code new} state only the matcher produced at the previous reading is NOT an edit: the
  *       vendor may exist in the catalog by now, and the new reading decides. Neither is an
  *       automatic match that merely differs from what the matcher would give today.</li>
@@ -166,6 +168,24 @@ final class InvoiceInboxReprocessMerge {
    */
   static Result merge(JSONObject current, JSONObject baseline, JSONObject fresh)
       throws JSONException {
+    return merge(current, baseline, null, fresh);
+  }
+
+  /**
+   * As {@link #merge(JSONObject, JSONObject, JSONObject)}, with the baseline also built in the
+   * opposite structured-address layout (single address line vs street / number / building name). A
+   * stored new vendor whose {@code extracted} equals either baseline is untouched: it only has the
+   * shape the matcher gave it before the flag changed, and the new reading replaces it.
+   *
+   * @param current           the stored {@code CURRENT_DATA}, edits included; may be {@code null}
+   * @param baseline          what the matcher builds from the previous extraction, in today's layout
+   * @param otherLayoutBase   the same in the opposite layout; may be {@code null}
+   * @param fresh             the matcher's result for the new extraction
+   * @return the merged document
+   * @throws JSONException when a block cannot be copied
+   */
+  static Result merge(JSONObject current, JSONObject baseline, JSONObject otherLayoutBase,
+      JSONObject fresh) throws JSONException {
     Result out = new Result(new JSONObject(fresh.toString()));
     JSONObject curHeader = current == null ? null : current.optJSONObject(K_HEADER);
     JSONObject baseHeader = baseline == null ? null : baseline.optJSONObject(K_HEADER);
@@ -173,7 +193,8 @@ final class InvoiceInboxReprocessMerge {
     if (curHeader == null || baseHeader == null || header == null || foreign(header)) {
       return out;
     }
-    mergeHeader(out, curHeader, baseHeader, header);
+    JSONObject otherHeader = otherLayoutBase == null ? null : otherLayoutBase.optJSONObject(K_HEADER);
+    mergeHeader(out, curHeader, baseHeader, otherHeader, header);
     mergeLines(out, current.optJSONArray(K_LINES), baseline.optJSONArray(K_LINES));
     return out;
   }
@@ -186,8 +207,8 @@ final class InvoiceInboxReprocessMerge {
 
   // ── Header ───────────────────────────────────────────────────────────────────────────────────
 
-  private static void mergeHeader(Result out, JSONObject cur, JSONObject base, JSONObject header)
-      throws JSONException {
+  private static void mergeHeader(Result out, JSONObject cur, JSONObject base,
+      JSONObject otherBase, JSONObject header) throws JSONException {
     if (carryScalar(cur, base, header, K_DOCUMENT_NO)) {
       out.docNoCarried = true;
     }
@@ -197,7 +218,8 @@ final class InvoiceInboxReprocessMerge {
     carryScalar(cur, base, header, K_DISCOUNT);
     out.anyEdit = out.docNoCarried || out.dateCarried
         || !same(cur.opt(K_DISCOUNT), base.opt(K_DISCOUNT));
-    mergeVendor(out, cur.optJSONObject(K_VENDOR), base.optJSONObject(K_VENDOR), header);
+    mergeVendor(out, cur.optJSONObject(K_VENDOR), base.optJSONObject(K_VENDOR),
+        otherBase == null ? null : otherBase.optJSONObject(K_VENDOR), header);
     if (CURRENCY_MANUAL.equals(cur.optString(K_CURRENCY_SOURCE, ""))
         && cur.has(K_CURRENCY_ID)) {
       header.put(K_CURRENCY_ID, cur.get(K_CURRENCY_ID)).put(K_CURRENCY_SOURCE, CURRENCY_MANUAL);
@@ -237,15 +259,16 @@ final class InvoiceInboxReprocessMerge {
    * The person's vendor: chosen by them, or created / edited by them. A chosen one keeps the new
    * reading's {@code extracted}; a created one keeps the person's own.
    */
-  private static void mergeVendor(Result out, JSONObject cur, JSONObject base, JSONObject header)
-      throws JSONException {
+  private static void mergeVendor(Result out, JSONObject cur, JSONObject base,
+      JSONObject otherBase, JSONObject header) throws JSONException {
     if (cur == null) {
       return;
     }
     boolean chosen = MATCHED_MANUAL.equals(cur.optString(K_MATCHED_BY, ""));
     boolean created = S_NEW.equals(cur.optString(K_STATE, "")) && (base == null
         || cur.optBoolean(InvoiceInboxApplyResolution.USER_CREATED, false)
-        || !same(cur.opt(K_EXTRACTED), base.opt(K_EXTRACTED)));
+        || (!same(cur.opt(K_EXTRACTED), base.opt(K_EXTRACTED))
+            && (otherBase == null || !same(cur.opt(K_EXTRACTED), otherBase.opt(K_EXTRACTED)))));
     if (!chosen && !created) {
       return;
     }

@@ -25,7 +25,9 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 
 import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.Session;
@@ -35,10 +37,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
 import org.openbravo.model.ad.access.Role;
 import org.openbravo.model.ad.access.User;
 
+import com.etendoerp.go.payment.SubscriptionService;
+import com.etendoerp.go.schemaforge.data.Plan;
+import com.etendoerp.go.schemaforge.data.Subscription;
 import com.etendoerp.go.schemaforge.util.OwnerSupport;
 
 /**
@@ -54,6 +60,8 @@ class EnvironmentDetailsTest {
   private MockedStatic<OBDal> obDalStatic;
   private MockedStatic<OwnerSupport> ownerSupportStatic;
   private MockedStatic<EtendoGoJwtSupport> jwtSupportStatic;
+  private MockedStatic<OBContext> obContextStatic;
+  private SubscriptionService subscriptions;
   private OBDal dal;
   private NativeQuery<Object> countQuery;
   private User environmentUser;
@@ -70,12 +78,16 @@ class EnvironmentDetailsTest {
     obDalStatic.when(OBDal::getInstance).thenReturn(dal);
     ownerSupportStatic = mockStatic(OwnerSupport.class);
     jwtSupportStatic = mockStatic(EtendoGoJwtSupport.class);
+    obContextStatic = mockStatic(OBContext.class);
+    subscriptions = mock(SubscriptionService.class);
+    when(subscriptions.findOpen(anyString())).thenReturn(Optional.empty());
     environmentUser = mock(User.class);
     when(environmentUser.getId()).thenReturn("user-1");
   }
 
   @AfterEach
   void tearDown() {
+    obContextStatic.close();
     jwtSupportStatic.close();
     ownerSupportStatic.close();
     obDalStatic.close();
@@ -86,12 +98,83 @@ class EnvironmentDetailsTest {
   void ownerGetsUserCountOnly() throws Exception {
     when(countQuery.uniqueResult()).thenReturn(4L);
 
-    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true);
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
 
     assertEquals(4, details.getInt(EnvironmentDetails.FIELD_USER_COUNT));
     assertFalse(details.has(EnvironmentDetails.FIELD_OWNER_NAME));
     assertFalse(details.has(EnvironmentDetails.FIELD_ROLE_NAME));
+    assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_NAME));
     verify(countQuery).setParameter("clientId", CLIENT_ID);
+  }
+
+  @Test
+  @DisplayName("an owner with an open subscription gets its catalog plan name and price")
+  void ownerGetsPlanPrice() throws Exception {
+    when(countQuery.uniqueResult()).thenReturn(2L);
+    mockOpenPlan(new BigDecimal("45.00"), "EUR", "month");
+
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
+
+    assertEquals("Pro", details.getString(EnvironmentDetails.FIELD_PLAN_NAME));
+    assertEquals("45.00", details.getString(EnvironmentDetails.FIELD_PLAN_DISPLAY_PRICE));
+    assertEquals("EUR", details.getString(EnvironmentDetails.FIELD_PLAN_CURRENCY));
+    assertEquals("month", details.getString(EnvironmentDetails.FIELD_PLAN_BILLING_INTERVAL));
+    assertEquals(2, details.getInt(EnvironmentDetails.FIELD_USER_COUNT));
+    verify(subscriptions).findOpen(CLIENT_ID);
+  }
+
+  @Test
+  @DisplayName("a plan without a catalog price adds no plan field at all")
+  void ownerPlanWithoutPriceAddsNothing() {
+    mockOpenPlan(null, "EUR", "month");
+
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
+
+    assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_NAME));
+    assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_DISPLAY_PRICE));
+  }
+
+  @Test
+  @DisplayName("a plan without a billing interval adds no plan field at all")
+  void ownerPlanWithoutIntervalAddsNothing() {
+    mockOpenPlan(new BigDecimal("45"), "EUR", " ");
+
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
+
+    assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_DISPLAY_PRICE));
+  }
+
+  @Test
+  @DisplayName("a failing subscription lookup leaves the plan out and keeps the user count")
+  void ownerPlanFailureIsDropped() throws Exception {
+    when(countQuery.uniqueResult()).thenReturn(1L);
+    when(subscriptions.findOpen(CLIENT_ID)).thenThrow(new IllegalStateException("db down"));
+
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
+
+    assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_NAME));
+    assertEquals(1, details.getInt(EnvironmentDetails.FIELD_USER_COUNT));
+  }
+
+  @Test
+  @DisplayName("an invitee never gets the plan price, even when the company has one")
+  void invitedGetsNoPlanPrice() {
+    mockOpenPlan(new BigDecimal("45"), "EUR", "month");
+
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, false, subscriptions);
+
+    assertFalse(details.has(EnvironmentDetails.FIELD_PLAN_DISPLAY_PRICE));
+  }
+
+  private void mockOpenPlan(BigDecimal price, String currency, String interval) {
+    Plan plan = mock(Plan.class);
+    when(plan.getName()).thenReturn("Pro");
+    when(plan.getDisplayPrice()).thenReturn(price);
+    when(plan.getCurrencyCode()).thenReturn(currency);
+    when(plan.getBillingInterval()).thenReturn(interval);
+    Subscription subscription = mock(Subscription.class);
+    when(subscription.getPlan()).thenReturn(plan);
+    when(subscriptions.findOpen(CLIENT_ID)).thenReturn(Optional.of(subscription));
   }
 
   @Test
@@ -99,7 +182,7 @@ class EnvironmentDetailsTest {
   void ownerUserCountFailureIsDropped() {
     when(countQuery.uniqueResult()).thenThrow(new IllegalStateException("db down"));
 
-    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true);
+    JSONObject details = EnvironmentDetails.resolve(CLIENT_ID, environmentUser, true, subscriptions);
 
     assertFalse(details.has(EnvironmentDetails.FIELD_USER_COUNT));
   }

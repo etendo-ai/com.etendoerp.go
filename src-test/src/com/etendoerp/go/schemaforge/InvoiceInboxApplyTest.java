@@ -2107,6 +2107,49 @@ class InvoiceInboxApplyTest {
   }
 
   @Test
+  void address2IsStoredTrimmedWithOrWithoutTheFlag() throws Exception {
+    for (boolean on : new boolean[] {false, true}) {
+      useVendor(SPAIN_VENDOR);
+      try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+          mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+          MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(on, accounts)) {
+        assertSaved(apply("{op:'newVendor',fields:{address2:' Piso 2 '}}"));
+      }
+
+      assertEquals("Piso 2",
+          header().getJSONObject("vendor").getJSONObject("extracted").getString("address2"), "flag " + on);
+      assertTrue(state.adjusted);
+    }
+  }
+
+  @Test
+  void address2IsBoundedBySixtyCharacters() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address2:'" + "B".repeat(61) + "'}}"), 422,
+        "invalid_value");
+    assertSaved(apply("{op:'newVendor',fields:{address2:'" + "B".repeat(60) + "'}}"));
+    assertEquals(60,
+        header().getJSONObject("vendor").getJSONObject("extracted").getString("address2").length());
+  }
+
+  @Test
+  void aBlankAddress2ClearsIt() throws Exception {
+    useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',countryName:'Spain',"
+        + "address2:'Piso 2'},addressState:'UNKNOWN',locationId:null}");
+
+    assertSaved(apply("{op:'newVendor',fields:{address2:'  '}}"));
+
+    assertEquals("", header().getJSONObject("vendor").getJSONObject("extracted").optString("address2", ""));
+    assertTrue(state.adjusted);
+  }
+
+  @Test
+  void anUnknownVendorKeyIsStillRefusedNextToAddress2() throws Exception {
+    useVendor(SPAIN_VENDOR);
+    assertRefusal(apply("{op:'newVendor',fields:{address2:'Piso 2',address3:'x'}}"), 400, "invalid_request");
+  }
+
+  @Test
   void resendingAnUntouchedLongOcrAddressIsANoOpButNewLongInputIsRefused() throws Exception {
     String longAddress = "C".repeat(70);
     useVendor("{state:'new',candidates:[],extracted:{name:'ACME SL',taxId:'B1',address:'"
@@ -2657,7 +2700,13 @@ class InvoiceInboxApplyTest {
     use(doc()).getJSONObject("header").put("vendor", op("{state:'new',extracted:{name:'Acme',"
         + "taxId:'B1'},candidates:[]}"));
 
-    apply("{op:'setHeader',documentNo:'F-9'}");
+    // Pinned to the flat layout: the live verdict reads the real flag, which a local environment
+    // may have on (then the countries are read from the database).
+    try (MockedStatic<com.etendoerp.go.common.GoAccountResolver> accounts =
+        mockStatic(com.etendoerp.go.common.GoAccountResolver.class);
+        MockedStatic<com.etendoerp.go.featureflags.GoFeatureFlags> flags = structuredFlag(false, accounts)) {
+      apply("{op:'setHeader',documentNo:'F-9'}");
+    }
 
     JSONObject validation = saved().getJSONObject("validation");
     assertFalse(validation.getBoolean("valid"));

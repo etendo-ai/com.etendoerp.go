@@ -15,6 +15,8 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
+import com.etendoerp.go.schemaforge.util.NeoLanguage;
+
 /**
  * Generic file export for any NEO list GET. When a list request carries {@code export=csv} or
  * {@code export=xlsx}, the servlet delegates here instead of writing JSON: the rows the handler
@@ -81,9 +83,16 @@ final class NeoCsvExportService {
    *
    * <p>An unrecognized {@code export} value declines rather than guessing a format: the caller
    * then writes JSON, which is the same behaviour as before the param existed.
+   *
+   * <p>{@code acceptLanguage} is the request's {@code Accept-Language} (the UI locale the frontend
+   * sends on every call): a Spanish one
+   * ({@code es_ES}, {@code es_AR}) writes the CSV with {@code ;} and a {@code ,} decimal, which a
+   * Spanish Excel opens in columns with numbers it can sum (ETP-6719); any other, or none, keeps
+   * {@code ,} and {@code .}. The raw header is read on purpose: the OBContext language only follows
+   * it when that language is active in AD_Language, and the UI locale is what the user sees.
    */
   static boolean tryExport(NeoResponse neoResponse, Map<String, String> queryParams,
-      HttpServletResponse response) throws IOException {
+      String acceptLanguage, HttpServletResponse response) throws IOException {
     if (queryParams == null) {
       return false;
     }
@@ -107,7 +116,8 @@ final class NeoCsvExportService {
       NeoXlsxExportWriter.write(table, filename, response);
       return true;
     }
-    writeCsvResponse(table, filename, response);
+    writeCsvResponse(table, filename, response, StringUtils.startsWith(
+        NeoLanguage.fromAcceptLanguage(acceptLanguage), "es"));
     return true;
   }
 
@@ -155,7 +165,7 @@ final class NeoCsvExportService {
    * that safe.
    */
   private static void writeCsvResponse(NeoExportTable table, String filename,
-      HttpServletResponse response) throws IOException {
+      HttpServletResponse response, boolean spanish) throws IOException {
     response.setStatus(HttpServletResponse.SC_OK);
     response.setContentType("text/csv; charset=UTF-8");
     response.setCharacterEncoding(StandardCharsets.UTF_8.name());
@@ -164,12 +174,13 @@ final class NeoCsvExportService {
     PrintWriter writer = response.getWriter();
     // Excel will not detect UTF-8 in a CSV without the BOM and mangles every accent.
     writer.write(UTF8_BOM);
-    writeCsv(writer, table);
+    writeCsv(writer, table, spanish);
     writer.flush();
   }
 
-  private static void writeCsv(PrintWriter writer, NeoExportTable table) {
-    writer.write(joinCsv(table.headers()));
+  private static void writeCsv(PrintWriter writer, NeoExportTable table, boolean spanish) {
+    char separator = spanish ? ';' : ',';
+    writer.write(joinCsv(table.headers(), null, separator, spanish));
     writer.write(CRLF);
 
     JSONArray rows = table.rows();
@@ -178,28 +189,31 @@ final class NeoCsvExportService {
       if (!table.isKept(row)) {
         continue;
       }
-      writer.write(joinCsv(table.cells(row), table));
+      writer.write(joinCsv(table.cells(row), table, separator, spanish));
       writer.write(CRLF);
     }
-  }
-
-  private static String joinCsv(List<String> values) {
-    return joinCsv(values, null);
   }
 
   /**
    * Joins one CSV line. In the phone column a plain phone number is written as-is, quoted, with
    * no apostrophe (ETP-6225): an apostrophe changes the value, so an exported file could not be
    * imported back. A phone-column value that is not a plain phone still goes through the
-   * neutralization like any other cell.
+   * neutralization like any other cell. A plain number in a numeric column (ETP-6719) is written
+   * unquoted and never neutralized, in the locale's decimal: the apostrophe a leading {@code -}
+   * would get turns a negative amount into text.
    */
-  private static String joinCsv(List<String> values, NeoExportTable table) {
+  private static String joinCsv(List<String> values, NeoExportTable table, char separator,
+      boolean decimalComma) {
     StringBuilder line = new StringBuilder();
     for (int i = 0; i < values.size(); i++) {
       if (i > 0) {
-        line.append(',');
+        line.append(separator);
       }
       String value = values.get(i);
+      if (table != null && table.isNumberCell(i, value)) {
+        line.append(decimalComma ? value.replace('.', ',') : value);
+        continue;
+      }
       boolean plainPhone = table != null && table.isPhoneColumn(i) && NeoExportTable.isPlainPhone(value);
       line.append(plainPhone ? quoted(value) : csvField(value));
     }

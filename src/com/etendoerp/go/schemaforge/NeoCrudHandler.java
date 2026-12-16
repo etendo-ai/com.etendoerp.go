@@ -222,7 +222,8 @@ class NeoCrudHandler {
       // Generic file export: when the GET carries export=csv or export=xlsx, stream the rows
       // the handler produced as a file attachment instead of the JSON envelope.
       if ("GET".equals(method)
-          && NeoCsvExportService.tryExport(neoResponse, queryParams, response)) {
+          && NeoCsvExportService.tryExport(neoResponse, queryParams,
+              request.getHeader("Accept-Language"), response)) {
         return;
       }
       servlet.writeResponse(response, neoResponse);
@@ -609,17 +610,13 @@ class NeoCrudHandler {
       DefaultJsonDataService jsonService, Map<String, String> params) throws Exception {
     String result;
     switch (context.getHttpMethod()) {
-      case "GET": {
-        NeoListPage customPage;
+      case "GET":
         try {
-          customPage = NeoReadPredicates.resolveListPage(context);
-        } catch (IllegalArgumentException e) {
-          return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+          result = NeoReadPredicates.fetchRead(context, jsonService, params);
+        } catch (NeoRefusalException e) {
+          return e.getResponse();
         }
-        result = customPage == null ? jsonService.fetch(params)
-            : NeoCustomListPage.fetch(jsonService, params, customPage);
         break;
-      }
       case "POST": {
         NeoResponse earlyError = validatePostRequest(context);
         if (earlyError != null) {

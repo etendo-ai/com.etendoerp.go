@@ -906,7 +906,7 @@ background thread (queue 1000, dropped when full), once, with no retry, and neve
 |---|---|
 | `adjusted` | boolean, the `ADJUSTED` flag the document carried (the confirm never writes it) |
 | `account_id` | the tenant (`AD_Client_ID`) |
-| `extraction_seconds` | Double (one decimal, 0-86400): sum of the document's `PROCESSING` passes, reprocesses included |
+| `extraction_seconds` | Double (one decimal, 0-86400): from the upload until the document leaves `PROCESSING` (pending review or error), summed over its runs, reprocesses included; it includes the wait in the queue and the waits between retries |
 | `review_seconds` | Double (one decimal, 0-86400): the person's active time (review panel, share of the upload, share of the confirmation) |
 | `processing_seconds` | Double (one decimal, 0-86400): `extraction_seconds + review_seconds` |
 | `ad_client_id`, `account_id` | the tenant; `account_id` is the transition alias of `ad_client_id`, same value (it is also set by `InvoiceInboxTelemetry`) |
@@ -921,12 +921,32 @@ The three `*_seconds` travel **all or none**: only when every one is known and w
 allow-list and the numeric bounds of `NeoTelemetryService` drop an out-of-range value silently, so
 `InvoiceInboxTelemetry` omits the three instead of sending a partial set). A document created before the
 columns existed was never measured (`NULL`) and its event carries no times. They are not `durationMs`
-(milliseconds, other semantics). The extraction time is wall time in `PROCESSING`, so it includes queue
-time and worker or OCR outages: a row whose values exceed the 0-86400 s bound (for example a document
-that waited more than 24 h in `PROCESSING` over a weekend outage) keeps them in the row, but its
+(milliseconds, other semantics). The extraction clock follows the ticket's definition: it starts at the upload (or at the reprocess request) and
+stops when the document leaves `PROCESSING`, so it INCLUDES the wait in the queue behind other documents and the
+backoff between retries (a release for a retry does not stop it; the worker's claim does not start it). The queue
+wait is visible separately only in the `inbox-timing` log (`queue_ms`). A row whose values exceed the
+0-86400 s bound (for example a document that stayed in `PROCESSING` over a weekend outage) keeps them in the row, but its
 confirmed event is sent WITHOUT the three properties (all-or-none), so the KPI leaves out exactly the
 slowest cases (a debug log line records it). No record id, file name or amount. The times are frozen once by
 `InvoiceInboxTiming.freezeAtConfirm`; see `docs/neo-headless.md` (Invoice inbox, Processing time).
+
+### Invoice inbox worker timing log (ETP-6615)
+
+`InvoiceInboxProcessor` logs ONE INFO line per processed pass (`com.etendoerp.go.schemaforge.InvoiceInboxProcessor`
+logger), with no names, amounts or file names:
+
+```
+inbox-timing doc=<id> pass=<n> queue_ms=<m> ocr_ms=<m> attempts=<k> match_ms=<m> persist_ms=<m> result=<PENDING_REVIEW|ERROR|released|skipped>
+```
+
+It splits a document's latency into the wait for a worker (`queue_ms`), the OCR call (`ocr_ms`, `attempts` calls: 0
+when the stored extraction was reused), the matcher (`match_ms`) and the final write (`persist_ms`).
+`queue_ms=-1` means it could not be told (a retry made runnable by another node). `released` is a pass that
+gave the row back for a retry or for the sweeper (`docs/neo-headless.md`, Invoice inbox, Processing). Two more
+INFO/WARN lines come with it: `Invoice inbox: N worker thread(s), queue of 200` once at worker creation, and a
+WARN per OCR failure that will be retried (`timeout` or `error`, with the delay). Worker count and OCR budget are
+configurable (`etendo.go.invoiceinbox.workers`, `etendo.go.invoiceinbox.ocr.budgetSeconds`; read once, a Tomcat
+restart applies them).
 
 ## Adding Authoritative Backend KPIs
 

@@ -1693,7 +1693,7 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
    */
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  public void handleCreateReturnInvoice_completionRejected_answers400RollsBackOnceAndNeverCommits()
+  public void handleCreateReturnInvoice_completionRejected_answers400RollsBackAndNeverCommits()
       throws Exception {
     try (MockedStatic<OBContext> ignored = Mockito.mockStatic(OBContext.class);
          MockedStatic<OBDal> dalMock = Mockito.mockStatic(OBDal.class);
@@ -1718,7 +1718,9 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
         verify(completion.processInvoiceUtil, Mockito.times(1))
             .process(eq("ret-inv-9"), eq("CO"), anyString(), anyString(), anyString(), any(), any());
         verify(dal, Mockito.never()).commitAndClose();
-        verify(dal, Mockito.times(1)).rollbackAndClose();
+        // ETP-6520: the completion service now rolls back on a refused completion too; the handler's own
+        // rollback is the harmless defensive second one, so what is pinned is that it rolls back.
+        verify(dal, Mockito.atLeastOnce()).rollbackAndClose();
       }
     }
   }
@@ -1752,7 +1754,9 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
             .fieldName("createReturnInvoice").recordId("ret-1").build());
 
         assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, result.getHttpStatus());
-        verify(dal, Mockito.times(1)).rollbackAndClose();
+        // ETP-6520: the completion service now rolls back on a refused completion too; the handler's own
+        // rollback is the harmless defensive second one, so what is pinned is that it rolls back.
+        verify(dal, Mockito.atLeastOnce()).rollbackAndClose();
         verify(dal, Mockito.never()).commitAndClose();
       }
     }
@@ -1785,7 +1789,9 @@ public class ReturnToVendorShipmentHeaderHandlerTest {
 
         assertEquals(HttpServletResponse.SC_BAD_REQUEST, result.getHttpStatus());
         assertEquals("The period is closed", errorMessage(result));
-        verify(dal, Mockito.times(1)).rollbackAndClose();
+        // ETP-6520: the completion service now rolls back on a refused completion too; the handler's own
+        // rollback is the harmless defensive second one, so what is pinned is that it rolls back.
+        verify(dal, Mockito.atLeastOnce()).rollbackAndClose();
       }
     }
   }

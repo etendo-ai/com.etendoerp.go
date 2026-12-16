@@ -36,7 +36,8 @@ public class CustomFieldsListContributor implements NeoListContributor {
 
   @Override
   public NeoListPage listPage(NeoContext context, String readPredicate) {
-    return AttributeListQuery.page(context, readPredicate);
+    // The read predicate is already in the DAL params the attribute page starts from (core's where clause).
+    return AttributeListQuery.page(context);
   }
 
   @Override
