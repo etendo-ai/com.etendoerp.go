@@ -201,12 +201,12 @@ public class CustomFieldValuesPayloadTest {
     return entity;
   }
 
-  private static BaseOBObject record(Entity entity, String docStatus, Boolean processed) {
-    BaseOBObject record = mock(BaseOBObject.class);
-    when(record.getEntity()).thenReturn(entity);
-    when(record.get("documentStatus")).thenReturn(docStatus);
-    when(record.get("processed")).thenReturn(processed);
-    return record;
+  private static BaseOBObject mockRecord(Entity entity, String docStatus, Boolean processed) {
+    BaseOBObject mockRecord = mock(BaseOBObject.class);
+    when(mockRecord.getEntity()).thenReturn(entity);
+    when(mockRecord.get("documentStatus")).thenReturn(docStatus);
+    when(mockRecord.get("processed")).thenReturn(processed);
+    return mockRecord;
   }
 
   /**
@@ -314,35 +314,35 @@ public class CustomFieldValuesPayloadTest {
   public void aDraftDocumentIsEditable() throws Exception {
     Entity entity = orderEntity(true, true);
 
-    assertTrue(editableFlag(CustomFieldLock.DOCUMENT, entity, record(entity, "DR", false)));
+    assertTrue(editableFlag(CustomFieldLock.DOCUMENT, entity, mockRecord(entity, "DR", false)));
   }
 
   @Test
   public void aCompletedDocumentIsNotEditable() throws Exception {
     Entity entity = orderEntity(true, true);
 
-    assertFalse(editableFlag(CustomFieldLock.DOCUMENT, entity, record(entity, "CO", true)));
+    assertFalse(editableFlag(CustomFieldLock.DOCUMENT, entity, mockRecord(entity, "CO", true)));
   }
 
   @Test
   public void aProcessedRecordIsNotEditableUnderTheProcessedRule() throws Exception {
     Entity entity = orderEntity(false, true);
 
-    assertFalse(editableFlag(CustomFieldLock.PROCESSED, entity, record(entity, null, true)));
+    assertFalse(editableFlag(CustomFieldLock.PROCESSED, entity, mockRecord(entity, null, true)));
   }
 
   @Test
   public void anUnprocessedRecordIsEditableUnderTheProcessedRule() throws Exception {
     Entity entity = orderEntity(false, true);
 
-    assertTrue(editableFlag(CustomFieldLock.PROCESSED, entity, record(entity, null, false)));
+    assertTrue(editableFlag(CustomFieldLock.PROCESSED, entity, mockRecord(entity, null, false)));
   }
 
   @Test
   public void theProcessedRuleOnATableWithoutAProcessedColumnIsNotEditable() throws Exception {
     Entity entity = orderEntity(false, false);
 
-    assertFalse(editableFlag(CustomFieldLock.PROCESSED, entity, record(entity, null, null)));
+    assertFalse(editableFlag(CustomFieldLock.PROCESSED, entity, mockRecord(entity, null, null)));
   }
 
   @Test
@@ -359,7 +359,7 @@ public class CustomFieldValuesPayloadTest {
     Table table = mock(Table.class);
     targets.when(() -> CustomFieldTargets.lock(anyString())).thenReturn(CustomFieldLock.DOCUMENT);
     targets.when(() -> CustomFieldTargets.table(spec)).thenReturn(table);
-    BaseOBObject draft = record(entity, "DR", false);
+    BaseOBObject draft = mockRecord(entity, "DR", false);
     when(dal.get("Order", RECORD)).thenReturn(draft);
 
     try (MockedStatic<AttributeTargetResolver> resolver = mockStatic(AttributeTargetResolver.class,
