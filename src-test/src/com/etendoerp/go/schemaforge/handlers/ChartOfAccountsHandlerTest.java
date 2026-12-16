@@ -2026,6 +2026,120 @@ public class ChartOfAccountsHandlerTest {
     }
   }
 
+  // ── list afterHandle: which YTD query runs ────────────────────────────────
+
+  /** Native queries the list afterHandle created, by a marker of their SQL. */
+  private static final class ListRun {
+    final Map<String, NativeQuery<Object>> queries = new HashMap<>();
+    JSONArray data;
+  }
+
+  /**
+   * Runs the list afterHandle over a page of {@code id -> isSummary} rows, with an active fiscal
+   * year, a tree {@code LEAF -> SUM} and one posted balance on {@code LEAF}.
+   */
+  @SuppressWarnings("unchecked")
+  private ListRun runListAfterHandle(Map<String, Boolean> page) throws Exception {
+    ListRun run = new ListRun();
+    run.data = new JSONArray();
+    for (String id : page.keySet()) {
+      run.data.put(new JSONObject().put("id", id));
+    }
+    NeoContext ctx = mock(NeoContext.class);
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
+    when(ctx.getHttpMethod()).thenReturn("GET");
+    when(ctx.getRecordId()).thenReturn(null);
+    when(ctx.getPreviousResult()).thenReturn(NeoResponse.ok(
+        new JSONObject().put("response", new JSONObject().put("data", run.data))));
+    OBContext obCtx = mock(OBContext.class);
+    Client client = mock(Client.class);
+    when(client.getId()).thenReturn("CLIENT");
+    when(obCtx.getCurrentClient()).thenReturn(client);
+    when(ctx.getObContext()).thenReturn(obCtx);
+
+    List<ElementValue> accounts = new java.util.ArrayList<>();
+    page.forEach((id, summary) -> {
+      ElementValue ev = mock(ElementValue.class);
+      when(ev.getId()).thenReturn(id);
+      when(ev.isSummaryLevel()).thenReturn(summary);
+      accounts.add(ev);
+    });
+    OBQuery<ElementValue> evQuery = mock(OBQuery.class);
+    when(evQuery.list()).thenReturn(accounts);
+    OBDal dal = mock(OBDal.class);
+    when(dal.createQuery(any(Class.class), anyString())).thenReturn(evQuery);
+    Session session = mock(Session.class);
+    when(dal.getSession()).thenReturn(session);
+    when(session.createNativeQuery(anyString())).thenAnswer(inv -> {
+      String sql = inv.getArgument(0);
+      NativeQuery<Object> q = mock(NativeQuery.class);
+      List<Object> rows = new java.util.ArrayList<>();
+      String key;
+      if (sql.contains("FROM c_year")) {
+        key = "year";
+        rows.add("YEAR");
+      } else if (sql.contains("FROM ad_tree ")) {
+        key = "tree";
+        rows.add("TREE");
+      } else if (sql.contains("FROM ad_treenode")) {
+        key = "nodes";
+        rows.add(new Object[] { "LEAF", "SUM" });
+        rows.add(new Object[] { "SUM", "0" });
+      } else if (sql.contains("FROM c_elementvalue WHERE")) {
+        key = "values";
+      } else {
+        key = sql.contains(":accountIds") ? "balancesOfAccounts" : "balances";
+        rows.add(new Object[] { "LEAF", bd("10"), bd("2"), bd("8") });
+      }
+      when(q.list()).thenReturn(rows);
+      run.queries.put(key, q);
+      return q;
+    });
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+        MockedStatic<OBContext> obCtxStatic = mockStatic(OBContext.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(dal);
+      handler.afterHandle(ctx);
+    }
+    return run;
+  }
+
+  @Test
+  public void listPageOfPostingAccountsReadsOnlyTheirOwnBalancesWithoutRollup() throws Exception {
+    Map<String, Boolean> page = new java.util.LinkedHashMap<>();
+    page.put("LEAF", false);
+    page.put("OTHER", false);
+
+    ListRun run = runListAfterHandle(page);
+
+    assertNull("the client-wide balance query must not run for a page of posting accounts",
+        run.queries.get("balances"));
+    NativeQuery<Object> scoped = run.queries.get("balancesOfAccounts");
+    assertNotNull("the account-scoped balance query must run", scoped);
+    verify(scoped).setParameterList("accountIds", java.util.Arrays.asList("LEAF", "OTHER"));
+    assertEquals(bd("8"), run.data.getJSONObject(0).get("ytdBalance"));
+    assertEquals("an account without postings stays at zero", bd("0"),
+        run.data.getJSONObject(1).get("ytdBalance"));
+  }
+
+  @Test
+  public void listPageHoldingASummaryAccountReadsTheWholeClientAndRollsUp() throws Exception {
+    Map<String, Boolean> page = new java.util.LinkedHashMap<>();
+    page.put("SUM", true);
+    page.put("LEAF", false);
+
+    ListRun run = runListAfterHandle(page);
+
+    assertNull("the account-scoped query must not run when a summary account is listed",
+        run.queries.get("balancesOfAccounts"));
+    NativeQuery<Object> full = run.queries.get("balances");
+    assertNotNull("the client-wide balance query must run", full);
+    verify(full, never()).setParameterList(anyString(), any(java.util.Collection.class));
+    assertEquals("the summary account carries its child's balance", bd("8"),
+        run.data.getJSONObject(0).get("ytdBalance"));
+    assertEquals(bd("8"), run.data.getJSONObject(1).get("ytdBalance"));
+  }
+
   // ── helpers ───────────────────────────────────────────────────────────────
 
   /** Shorthand for creating BigDecimal from string. */
