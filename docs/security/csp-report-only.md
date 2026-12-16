@@ -8,7 +8,7 @@ attach the headers; `CspPolicyTest` fails when `CspPolicy` and that file differ.
 
 - `Content-Security-Policy-Report-Only`: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self';
   form-action 'self'; frame-ancestors 'none'; img-src 'self' blob: data: https://track.hubspot.com https://d1uuj3mi6rzwpm.cloudfront.net; frame-src 'self' blob:;
-  connect-src 'self' <AWS RUM> <marketing origins> <deployment origins>; report-uri /sws/go/csp-report;
+  connect-src 'self' blob: <AWS RUM> <marketing origins> <deployment origins>; report-uri /sws/go/csp-report;
   report-to csp-endpoint`.
 - `Reporting-Endpoints: csp-endpoint="/sws/go/csp-report"` accompanies it (`report-to`).
 - `Permissions-Policy: camera=(), geolocation=(), microphone=()`.
@@ -40,7 +40,8 @@ e-mail-like path segments become `[redacted]`; `blob:` and `data:` keep only the
 | Marketing connections from the GTM container on `app.etendo.ai` | `connect-src` includes the exact Google and HubSpot origins in `CspPolicy.MARKETING_CONNECT_ORIGINS` | `INVENTORY_MARKETING` |
 | HubSpot pixels (`__ptq.gif`, `__ptc.gif`) | `https://track.hubspot.com` in `img-src` | `INVENTORY_MARKETING` |
 | PSD2 bank logos from Salt Edge | `https://d1uuj3mi6rzwpm.cloudfront.net` in `img-src`, matching the provider logo host accepted by the backend | Allowed in the baseline |
-| Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; never `connect-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
+| Blobs: attachment/print/report previews, CSV export | `blob:` in `img-src` and `frame-src`; `object-src` stays `'none'` | `INVENTORY_BLOB` |
+| Blobs the SPA reads back: the PDF preview attached when sending a document by email (`fetch(pdfBlobUrl)`) and the pdf.js viewer (sales invoices, invoice inbox), reported in RUM (ETP-6737) | `blob:` in `connect-src` (only a same-origin document can mint a `blob:` URL); never `data:` or `filesystem:` | `INVENTORY_BLOB` |
 | Same-origin / `data:` previews in `frame-src`, `img-src`, `object-src`, `media-src`, `child-src` | allowed by `'self'`/`data:` where listed; reported otherwise | `INVENTORY_PREVIEW` |
 | WebAssembly compilation (observed in RUM, etendo-ai/etendo-ai#291; source not yet attributed) | `'wasm-unsafe-eval'` in `script-src`; never `'unsafe-eval'` | Allowed in the baseline |
 | Browser extensions | not actionable | `EXPECTED_EXTENSION` |
