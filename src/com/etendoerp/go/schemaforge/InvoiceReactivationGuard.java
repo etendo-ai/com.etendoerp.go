@@ -466,7 +466,8 @@ public final class InvoiceReactivationGuard {
    * consistent with it — a backend-side comma join can't know the SPA's active locale.
    *
    * <p>ETP-6247 CP-43: also {@code reactivationBlockedReason} ({@value #REASON_FISCAL} |
-   * {@value #REASON_REMITTANCE} | {@value #REASON_VOIDED_PAYMENTS}) when blocked; for
+   * {@value #REASON_REMITTANCE} | {@value #REASON_VOIDED_PAYMENTS} | {@value #REASON_TBAI_SENT})
+   * when blocked; for
    * {@value #REASON_REMITTANCE} the fiscal fields are absent and {@code reactivationBlockedRemittances} is {@code [{id, documentNo, status}]}.
    * {@code reactivationBlocked} stays {@code true} for any reason.</p>
    *
