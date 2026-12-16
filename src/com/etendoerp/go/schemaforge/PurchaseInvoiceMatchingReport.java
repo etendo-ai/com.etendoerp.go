@@ -42,7 +42,7 @@ import org.openbravo.dal.service.OBDal;
  * <p>Shape, one entry per invoice line, ordered by line number:
  * <pre>
  * { "lineNo": 10, "product": {"id": "...", "name": "..."}, "invoicedQty": 60,
- *   "links": [ {"kind": "receipt"|"order", "documentNo": "...", "lineNo": 10, "qty": 60} ],
+ *   "links": [ {"kind": "receipt"|"order", "documentId": "...", "documentNo": "...", "lineNo": 10, "qty": 60} ],
  *   "unlinkedQty": 0 }
  * </pre>
  * Numbers are JSON numbers. A line with no links has {@code links: []} and {@code unlinkedQty}
@@ -66,22 +66,22 @@ final class PurchaseInvoiceMatchingReport {
       + "AND p.producttype = 'I' AND il.c_charge_id IS NULL "
       + "ORDER BY il.line, il.c_invoiceline_id";
 
-  private static final String RECEIPT_LINKS_SQL = "SELECT mi.c_invoiceline_id, io.documentno, "
+  private static final String RECEIPT_LINKS_SQL = "SELECT mi.c_invoiceline_id, io.m_inout_id AS document_id, io.documentno, "
       + "iol.line, SUM(mi.qty) AS qty FROM m_matchinv mi "
       + "JOIN m_inoutline iol ON iol.m_inoutline_id = mi.m_inoutline_id "
       + "JOIN m_inout io ON io.m_inout_id = iol.m_inout_id "
       + "WHERE mi.isactive = 'Y' AND mi.c_invoiceline_id IN "
       + "(SELECT c_invoiceline_id FROM c_invoiceline WHERE c_invoice_id = ?) "
-      + "GROUP BY mi.c_invoiceline_id, iol.m_inoutline_id, io.documentno, iol.line, io.movementdate "
+      + "GROUP BY mi.c_invoiceline_id, iol.m_inoutline_id, io.m_inout_id, io.documentno, iol.line, io.movementdate "
       + "ORDER BY mi.c_invoiceline_id, io.movementdate, io.documentno, iol.line, iol.m_inoutline_id";
 
-  private static final String ORDER_LINKS_SQL = "SELECT mp.c_invoiceline_id, o.documentno, "
+  private static final String ORDER_LINKS_SQL = "SELECT mp.c_invoiceline_id, o.c_order_id AS document_id, o.documentno, "
       + "ol.line, SUM(mp.qty) AS qty FROM m_matchpo mp "
       + "JOIN c_orderline ol ON ol.c_orderline_id = mp.c_orderline_id "
       + "JOIN c_order o ON o.c_order_id = ol.c_order_id "
       + "WHERE mp.isactive = 'Y' AND mp.c_invoiceline_id IN "
       + "(SELECT c_invoiceline_id FROM c_invoiceline WHERE c_invoice_id = ?) "
-      + "GROUP BY mp.c_invoiceline_id, ol.c_orderline_id, o.documentno, ol.line, o.dateordered "
+      + "GROUP BY mp.c_invoiceline_id, ol.c_orderline_id, o.c_order_id, o.documentno, ol.line, o.dateordered "
       + "ORDER BY mp.c_invoiceline_id, o.dateordered, o.documentno, ol.line, ol.c_orderline_id";
 
   private PurchaseInvoiceMatchingReport() {
@@ -107,12 +107,15 @@ final class PurchaseInvoiceMatchingReport {
   /** One matched source line of an invoice line. */
   static final class LinkRec {
     final String invoiceLineId;
+    final String documentId;
     final String documentNo;
     final long lineNo;
     final BigDecimal quantity;
 
-    LinkRec(String invoiceLineId, String documentNo, long lineNo, BigDecimal quantity) {
+    LinkRec(String invoiceLineId, String documentId, String documentNo, long lineNo,
+        BigDecimal quantity) {
       this.invoiceLineId = invoiceLineId;
+      this.documentId = documentId;
       this.documentNo = documentNo;
       this.lineNo = lineNo;
       this.quantity = quantity;
@@ -188,7 +191,8 @@ final class PurchaseInvoiceMatchingReport {
   }
 
   private static JSONObject link(String kind, LinkRec link) throws JSONException {
-    return new JSONObject().put("kind", kind).put("documentNo", link.documentNo)
+    return new JSONObject().put("kind", kind).put("documentId", link.documentId)
+        .put("documentNo", link.documentNo)
         .put("lineNo", link.lineNo).put("qty", number(link.quantity));
   }
 
@@ -237,8 +241,8 @@ final class PurchaseInvoiceMatchingReport {
       ps.setString(1, invoiceId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          links.add(new LinkRec(rs.getString("c_invoiceline_id"), rs.getString("documentno"),
-              rs.getLong("line"), rs.getBigDecimal("qty")));
+          links.add(new LinkRec(rs.getString("c_invoiceline_id"), rs.getString("document_id"),
+              rs.getString("documentno"), rs.getLong("line"), rs.getBigDecimal("qty")));
         }
       }
     }
