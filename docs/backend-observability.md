@@ -710,6 +710,7 @@ of whose candidates, is the other.
 | `chosen_among_alternatives` | the user discarded one candidate of an ambiguous pair (`discardPair`, an `applySuggestions` `bouncePair` group naming a candidate — the modal's *Excluir*, ETP-6359 — or `dismissPair` naming the candidate) |
 | `channel` | `mcp` for an MCP tool call or MCP batch, else `ui` (the server cannot tell the SPA from another REST client) |
 | `flag_enabled` | always `true` |
+| `internal` | boolean, the tenant owner is on an internal e-mail domain (`NeoInternalTenant`); added to all three bounce events on the sender thread |
 | `ai_assessed` | ETP-6359: the AI second layer had assessed the rejection (an assessment was in the cache). Only when the AI assessed this rejection (a valid assessment is in the cache), always `true` then |
 | `ai_probability` | ETP-6359: 0-100, the percentage the AI gave the outflow the user chose; absent when no outflow was chosen or it was not assessed |
 | `ai_recommended` | ETP-6359: the AI recommended an outflow for the rejection |
