@@ -153,6 +153,8 @@ public final class ClassicMessageRemap {
       Entry.ofAdMessage("TBAI_EmptyExemptionCause"),
       // ETP-6759: same moments; a line whose tax is only a withholding declares no base.
       Entry.ofAdMessage("TBAI_WithholdingWithoutBase"),
+      // ETP-6759: same moments; the IVA regime keys of the taxes cannot go in one invoice.
+      Entry.ofAdMessage("TBAI_IncompatibleRegimeKeys"),
       // ETP-6284 (QA CP-21b): raised by AEATSII_C_INVOICE_POST_EP on completion; it names no field.
       Entry.ofAdMessage("AEATSII_NULL_FIELD_PUR"),
       // C — misleading in both products, corrected in GO only

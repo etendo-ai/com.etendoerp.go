@@ -498,6 +498,24 @@ public class ClassicMessageRemapTest {
         ClassicMessageRemap.remapText(raised, "es_ES"));
   }
 
+  /** ETP-6759: the check of incompatible IVA regime keys keeps the keys, commas included. */
+  @Test
+  public void theTicketBaiRegimeKeysCheckKeepsTheKeys() {
+    String classic = "Los impuestos de la factura usan las claves de régimen de IVA %s, que TicketBAI"
+        + " no admite juntas en una misma factura. Facture por separado las operaciones de cada"
+        + " régimen.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_IncompatibleRegimeKeys", List.of(classic)));
+    String raised = String.format(classic, "11, 01");
+
+    assertEquals("The taxes of the invoice use the VAT regime keys 11, 01, which TicketBAI does not "
+        + "accept together. Issue a separate invoice for the operations of each regime, or check "
+        + "the key in the SIF data of each tax.", ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("Los impuestos de la factura usan las claves de régimen de IVA 11, 01, que "
+        + "TicketBAI no admite juntas. Haz una factura por separado para las operaciones de cada "
+        + "régimen, o revisa la clave en los datos SIF de cada impuesto.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
   /**
    * ETP-6284 (QA CP-21b): the SII completion check of a purchase invoice
    * ({@code AEATSII_NULL_FIELD_PUR}, raised by {@code AEATSII_C_INVOICE_POST_EP}) names no field
