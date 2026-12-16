@@ -3614,9 +3614,12 @@ implements is `docs/plans/ETP-6361-api-contract.md`; the behaviour, in short:
 - **Duplicate warning on open.** `review` asks `InvoiceInboxDuplicates.refreshForOpen` for editable rows: one bounded query
   (50 rows, not `DISCARDED`, only organizations the role can read) replaces `document.header.duplicate.inbox` and the
   `duplicate_in_inbox` notice in the ANSWER. Nothing is written.
-- **Purge of discarded documents.** `InvoiceInboxPurgeConfigStartup` makes sure Log Clean Up (`OBULOG_CONFIG`) has
-  one row for `ETGO_INCOMING_DOCUMENT`: column `DISCARDED_AT`, 90 days, `status = 'DISCARDED'`, system level. It is
-  created only when the table has no row (to stop the purge, deactivate the row; do not delete it).
+- **Purge of discarded documents.** The Log Clean Up (`OBULOG_CONFIG`) row for `ETGO_INCOMING_DOCUMENT` (column `DISCARDED_AT`, 90 days,
+  `status = 'DISCARDED'`, system level) comes from the module's reference data (dataset "Invoice Inbox Discarded
+  Documents Purge", `defaultValues="true"`). Etendo applies a module's reference data only when the module is installed
+  or upgraded, not on a plain `update.database` of a source module. It never overwrites an administrator's change to
+  the days. To stop the purge, deactivate the row; if the row is deleted it comes back on the next install/upgrade of
+  the module.
   `InvoiceInboxCleanEntity` (`@Qualifier("ETGO_Incoming_Document")` over `CleanEntity`) deletes the attachments of
   the selected rows through `AttachImplementationManager` and then lets the default cleaner delete the WHOLE row
   (current and extracted data included, no audit kept). **The purge never runs by itself: an administrator must
