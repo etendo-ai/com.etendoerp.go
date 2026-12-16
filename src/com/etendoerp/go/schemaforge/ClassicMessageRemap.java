@@ -148,6 +148,9 @@ public final class ClassicMessageRemap {
       Entry.ofAdMessage("TBAI_EmptyNifCode"),
       Entry.ofAdMessage("TBAI_EmptyPostalCode"),
       Entry.ofAdMessage("TBAI_EmptyDir"),
+      // ETP-6759: raised on Confirmar and on a TicketBAI send; the Classic text names the
+      // organization SIF configuration, GO edits the cause in the tax SIF data.
+      Entry.ofAdMessage("TBAI_EmptyExemptionCause"),
       // ETP-6284 (QA CP-21b): raised by AEATSII_C_INVOICE_POST_EP on completion; it names no field.
       Entry.ofAdMessage("AEATSII_NULL_FIELD_PUR"),
       // C — misleading in both products, corrected in GO only

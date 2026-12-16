@@ -456,6 +456,28 @@ public class ClassicMessageRemapTest {
   }
 
   /**
+   * ETP-6759: the TicketBAI exemption-cause check names the tax; the name survives the remap, in
+   * both languages, also when the send wraps the message in the sync error sentence.
+   */
+  @Test
+  public void theTicketBaiExemptionCauseCheckKeepsTheTaxName() {
+    String classic = "El impuesto exento %s no tiene causa de exención de TicketBAI. Indique la "
+        + "causa de exención en el impuesto o en su configuración SIF de la organización.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_EmptyExemptionCause", List.of(classic)));
+    String raised = "Se ha producido un error durante la sincronización Gipuzkoa: "
+        + String.format(classic, "Exento 0% (E1)") + ".";
+
+    String en = ClassicMessageRemap.remapText(raised, "en_US");
+    String es = ClassicMessageRemap.remapText(raised, "es_ES");
+
+    assertTrue(en, en.startsWith("Se ha producido un error durante la sincronización Gipuzkoa: "
+        + "The exempt tax Exento 0% (E1) has no TicketBAI exemption cause. Set it in the SIF data "
+        + "of the tax (in Taxes or from the invoice line) and try again."));
+    assertTrue(es, es.contains("El impuesto exento Exento 0% (E1) no tiene causa de exención de "
+        + "TicketBAI. Indícala en los datos SIF del impuesto"));
+  }
+
+  /**
    * ETP-6284 (QA CP-21b): the SII completion check of a purchase invoice
    * ({@code AEATSII_NULL_FIELD_PUR}, raised by {@code AEATSII_C_INVOICE_POST_EP}) names no field
    * in Classic; GO answers its own text, from {@code neo_hints_es} and {@code neo_hints_en}, naming
