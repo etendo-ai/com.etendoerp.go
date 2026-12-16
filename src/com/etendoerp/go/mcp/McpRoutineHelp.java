@@ -81,17 +81,38 @@ final class McpRoutineHelp {
   static final String EXAMPLE_RUN = "{\"mode\":\"run\",\"name\":\"invoice-one-product\","
       + "\"params\":{\"customer\":\"Globex\",\"product\":\"Fernet\",\"quantity\":3,\"price\":12.5}}";
 
+  /**
+   * Example 5: an invoice only when the customer exists, one line per product found, answering
+   * two values instead of the step results.
+   */
+  static final String EXAMPLE_FOR_EACH = "{\"mode\":\"exec\",\"steps\":["
+      + "{\"id\":\"customer\",\"tool\":\"etendo_list\",\"args\":{\"spec\":\"contacts\","
+      + "\"entity\":\"businessPartner\",\"filters\":{\"name\":{\"contains\":\"Acme\"}},"
+      + "\"fields\":[\"id\",\"name\"]}},"
+      + "{\"id\":\"water\",\"tool\":\"etendo_list\",\"args\":{\"spec\":\"product\","
+      + "\"entity\":\"product\",\"filters\":{\"name\":{\"contains\":\"Agua\"}},"
+      + "\"fields\":[\"id\",\"name\"]}},"
+      + "{\"id\":\"invoice\",\"tool\":\"etendo_create\","
+      + "\"when\":{\"$ref:customer.totalRows\":{\"gt\":0}},"
+      + "\"args\":{\"spec\":\"sales-invoice\",\"entity\":\"header\","
+      + "\"fields\":{\"businessPartner\":\"$ref:customer.data[0].id\"}}},"
+      + "{\"id\":\"lines\",\"tool\":\"etendo_create\",\"forEach\":\"$ref:water.data\","
+      + "\"when\":{\"$ref:customer.totalRows\":{\"gt\":0}},"
+      + "\"args\":{\"spec\":\"sales-invoice\",\"entity\":\"lines\",\"parentId\":\"$ref:invoice\","
+      + "\"fields\":{\"product\":\"$item.id\",\"invoicedQuantity\":1}}}],"
+      + "\"return\":{\"invoiceId\":\"$ref:invoice\",\"lineIds\":\"$ref:lines.data[*].data.id\"}}";
+
   private McpRoutineHelp() {
   }
 
-  /** @return the help body: how a routine is written, and the four examples as JSON */
+  /** @return the help body: how a routine is written, and the examples as JSON */
   static JSONObject body() {
     try {
       JSONObject body = new JSONObject();
       body.put("steps", "A routine is a list of at most " + McpRoutineSteps.MAX_STEPS + " steps, "
-          + "run in order. Each step is {id, tool, args, returnResult?}. 'id' names the step "
-          + "(letters, digits, '_' or '-', starting with a letter). 'tool' is one of "
-          + McpRoutineSteps.STEP_TOOLS + ". 'args' are exactly the arguments that tool takes "
+          + "run in order. Each step is {id, tool, args, returnResult?, forEach?, when?}. 'id' "
+          + "names the step (letters, digits, '_' or '-', starting with a letter). 'tool' is one "
+          + "of " + McpRoutineSteps.STEP_TOOLS + ". 'args' are exactly the arguments that tool takes "
           + "on its own: write a step the way you would write that call. returnResult:true puts "
           + "that step's full result in the answer; with none marked, only the last step's is.");
       body.put("references", "Inside 'args', a string value that IS a reference is replaced "
@@ -102,6 +123,24 @@ final class McpRoutineHelp {
           + "'$param.<name>' is a parameter of a saved routine; an optional one that is not sent "
           + "removes the key that held it. Only earlier steps can be referenced, and the whole "
           + "string must be the reference ('Invoice $ref:x' is not replaced).");
+      body.put("forEachAndWhen", "'forEach' runs the step once per item of a list: a literal "
+          + "array or a reference to one ('$ref:water.data'). Inside its 'args' and 'when', "
+          + "'$item' is the current item and '$item.<path>' a value of it; the step's result is "
+          + "{data:[each result], count}, so '$ref:lines.data[*].data.id' is the id of every line. "
+          + "At most " + McpRoutineSteps.MAX_FOR_EACH_ITEMS + " items per forEach and "
+          + McpRoutineSteps.MAX_CALLS + " tool calls per call. 'when' is {<reference>: "
+          + "<condition>}: the step runs only when every condition holds — an exact value, or "
+          + "{gt|gte|lt|lte: v}, {between:[a,b]}, {contains:'text'}, {in:[...]}; a path a result "
+          + "does not have reads as null. A skipped step leaves nothing to reference: guard the "
+          + "steps that use it with the same 'when' (example 5).");
+      body.put("return", "exec and run take 'return', {<name>: <reference>}: the answer then "
+          + "carries 'result' with exactly those values instead of 'results' (example 5).");
+      body.put("confirm", "etendo_action cannot be undone: it may complete, post or void a "
+          + "document. When a step is etendo_action, exec and run run nothing and answer the plan "
+          + "(each step, whether it writes, its tool calls) with a 'confirm' value; send the SAME "
+          + "call again with confirm:'<that value>' to run it. This happens on every exec and "
+          + "every run, saved routines included; any change to the steps, params or return needs "
+          + "a new plan. plan:true returns the plan of any call without running it.");
       body.put("parameters", "A saved routine declares its parameters in 'params': "
           + "{<name>: {type: string|number|boolean|id, required: true|false, description}}. "
           + "Every declared parameter must be used as '$param.<name>' by some step, and every "
@@ -115,9 +154,9 @@ final class McpRoutineHelp {
           + "Then mode run with the values (example 4). mode describe shows a saved routine's "
           + "steps and parameters; mode update stores a complete new version (steps and params).");
       body.put("tools", "Steps may read (etendo_list, etendo_get, etendo_selectors, "
-          + "etendo_defaults) and write (etendo_create, etendo_update, etendo_action). Deleting "
-          + "and sending email are separate calls you decide on one by one; a routine cannot run "
-          + "another routine.");
+          + "etendo_defaults, etendo_get_document_pdf, etendo_report) and write (etendo_create, "
+          + "etendo_update, etendo_action). Deleting and sending email are separate calls you "
+          + "decide on one by one; a routine cannot run another routine.");
       body.put("failures", "Not atomic: each step commits when it succeeds. The first failing "
           + "step is rolled back and the routine stops; the error names it (failedAt), carries "
           + "that tool's own error (stepError), lists the steps that are done and stay done with "
@@ -127,13 +166,15 @@ final class McpRoutineHelp {
       body.put("names", "Routine names: lowercase letters, digits, '-' or '_' (at most 60), "
           + "unique among your routines. Routines are yours only; list shows them.");
       JSONArray examples = new JSONArray();
-      examples.put(example("1. Solve a task inline: an invoice for a customer, completed",
-          EXAMPLE_EXEC));
+      examples.put(example("1. Solve a task inline: an invoice for a customer, completed (it "
+          + "answers a plan first: send it again with its confirm)", EXAMPLE_EXEC));
       examples.put(example("2. Save example 1 as a routine, with four values as parameters",
           EXAMPLE_SAVE_FROM_EXECUTION));
       examples.put(example("3. Write a routine directly, with an optional parameter",
           EXAMPLE_SAVE));
       examples.put(example("4. Run a saved routine", EXAMPLE_RUN));
+      examples.put(example("5. forEach, when and return: one invoice line per product found, "
+          + "only if the customer exists", EXAMPLE_FOR_EACH));
       body.put("examples", examples);
       return body;
     } catch (JSONException e) {

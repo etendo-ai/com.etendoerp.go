@@ -251,6 +251,13 @@ public class NeoServlet extends HttpBaseServlet {
 
   private void dispatch(NeoPathInfo pathInfo, String method, HttpServletRequest request,
       HttpServletResponse response) throws Exception {
+    // ETP-6712: before any route runs, so no route can hand core a list parameter whose text it
+    // would splice into the HQL.
+    String refused = findRefusedQueryParameter(request);
+    if (refused != null) {
+      writeResponse(response, NeoQueryParamGuard.refusal(refused));
+      return;
+    }
     if (builtInEndpointHandler.handle(pathInfo, method, request, response)) {
       return;
     }
@@ -367,6 +374,29 @@ public class NeoServlet extends HttpBaseServlet {
     criteria.setMaxResults(1);
     List<SFEntity> results = criteria.list();
     return results.isEmpty() ? null : results.get(0);
+  }
+
+  /**
+   * ETP-6712: the first {@link NeoQueryParamGuard#GUARDED_PARAMS guarded} request parameter with
+   * a refused value. Every value of a repeated parameter is checked, not only the first one
+   * {@link #extractQueryParams} keeps.
+   *
+   * @param request the request
+   * @return the refused parameter name, or {@code null}
+   */
+  static String findRefusedQueryParameter(HttpServletRequest request) {
+    for (String name : NeoQueryParamGuard.GUARDED_PARAMS) {
+      String[] values = request.getParameterValues(name);
+      if (values == null) {
+        continue;
+      }
+      for (String value : values) {
+        if (!NeoQueryParamGuard.isAcceptable(name, value)) {
+          return name;
+        }
+      }
+    }
+    return null;
   }
 
   Map<String, String> extractQueryParams(HttpServletRequest request) {

@@ -98,7 +98,7 @@ class SupportDiagnosticsTest {
 
   static final SupportDiagnosticsConfig ALL_ON = SupportDiagnosticsConfig.builder()
       .githubToken("ghp_secret").githubRepo("etendo-ai/etendo-ai").roadmapOwner("etendo-ai").roadmapNumber(1)
-      .datadogApiKey("dd-api").datadogAppKey("dd-app").datadogApiUrl("https://api.datadog.test")
+      .bffSecret("bff-secret").datadogApiKey("dd-api").datadogAppKey("dd-app").datadogApiUrl("https://api.datadog.test")
       .datadogLogsQuery("@aws.awslogs.logGroup:\"/ecs/etendo-production\"")
       .datadogLogsEnvironments("app.etendo.ai, app.etendo.software").build();
   static final SupportDiagnosticsConfig ALL_OFF = SupportDiagnosticsConfig.builder()

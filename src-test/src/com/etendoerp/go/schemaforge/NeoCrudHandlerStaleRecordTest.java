@@ -22,13 +22,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 
 import java.lang.reflect.Method;
+import java.util.List;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.apache.logging.log4j.Level;
 import org.codehaus.jettison.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -36,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.core.OBContext;
 
+import com.etendoerp.go.payment.TestLogCapture;
 import com.etendoerp.go.schemaforge.util.NeoRecordVersion;
 
 /**
@@ -170,6 +174,79 @@ class NeoCrudHandlerStaleRecordTest {
         updateContext(RECORD_ID, bodyWithUpdated("   ")));
     assertNotNull(response);
     assertEquals("missing_updated", response.getBody().getString("error"));
+  }
+
+  /**
+   * A present but malformed token (an invented literal) is refused up front with its own
+   * discriminator, field, hint, and an ERROR line carrying the abbreviated raw value.
+   */
+  @Test
+  @DisplayName("a malformed `updated` is refused as 400 invalid_updated and logged at ERROR")
+  void updateWithMalformedUpdatedIsRefused() throws Exception {
+    TestLogCapture log = TestLogCapture.attachTo(NeoWriteRefusalLog.class, Level.ERROR);
+    NeoResponse response;
+    try {
+      response = invokeValidateUpdateRequest(updateContext(RECORD_ID, bodyWithUpdated("x")));
+    } finally {
+      log.detach();
+    }
+
+    assertNotNull(response);
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, response.getHttpStatus());
+    JSONObject body = response.getBody();
+    assertEquals("invalid_updated", body.getString("error"));
+    assertEquals("updated", body.getString("field"));
+    assertFalse(body.getString("detail").trim().isEmpty());
+    assertFalse(body.getString("hint").trim().isEmpty());
+    List<String> errors = log.messagesAt(Level.ERROR);
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0).contains("'x'"));
+  }
+
+  @Test
+  @DisplayName("a date-only `updated` is refused as invalid_updated, a long one is abbreviated in the log")
+  void dateOnlyAndLongUpdatedAreRefused() throws Exception {
+    assertEquals("invalid_updated", invokeValidateUpdateRequest(
+        updateContext(RECORD_ID, bodyWithUpdated("2026-10-22"))).getBody().getString("error"));
+
+    String longValue = "y".repeat(200);
+    TestLogCapture log = TestLogCapture.attachTo(NeoWriteRefusalLog.class, Level.ERROR);
+    try {
+      invokeValidateUpdateRequest(updateContext(RECORD_ID, bodyWithUpdated(longValue)));
+    } finally {
+      log.detach();
+    }
+    assertFalse(log.messagesAt(Level.ERROR).get(0).contains(longValue));
+  }
+
+  @Test
+  @DisplayName("control characters in a malformed `updated` never reach the log line")
+  void controlCharactersInUpdatedAreNotLogged() throws Exception {
+    TestLogCapture log = TestLogCapture.attachTo(NeoWriteRefusalLog.class, Level.ERROR);
+    NeoResponse response;
+    try {
+      response = invokeValidateUpdateRequest(
+          updateContext(RECORD_ID, bodyWithUpdated("x\nFAKE ERROR line\r")));
+    } finally {
+      log.detach();
+    }
+
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, response.getHttpStatus());
+    assertEquals("invalid_updated", response.getBody().getString("error"));
+    List<String> errors = log.messagesAt(Level.ERROR);
+    assertEquals(1, errors.size());
+    assertFalse(errors.get(0).contains("\n") || errors.get(0).contains("\r"), errors.get(0));
+    assertTrue(errors.get(0).contains("FAKE ERROR line"));
+  }
+
+  @Test
+  @DisplayName("Z, offset-less and compact-offset tokens pass validation")
+  void wellFormedTokenShapesPass() throws Exception {
+    for (String token : new String[] { "2026-10-22T17:21:04.014+00:00", "2026-10-22T17:21:04Z",
+        "2026-10-22T17:21:04", "2026-10-22T17:21:04+0200" }) {
+      assertNull(invokeValidateUpdateRequest(updateContext(RECORD_ID, bodyWithUpdated(token))),
+          token);
+    }
   }
 
   /**

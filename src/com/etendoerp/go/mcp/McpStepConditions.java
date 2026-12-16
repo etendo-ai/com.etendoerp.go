@@ -24,7 +24,7 @@ import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
 /**
- * The {@code when} of a step of {@code etendo_batch} (ETP-6567): an in-memory test of a value an
+ * The {@code when} of a step of {@code etendo_routine}: an in-memory test of a value an
  * earlier step returned (or an item of a {@code forEach}, or a parameter) against a condition.
  *
  * <p>There is no second expression language: a condition is one of the shapes of an

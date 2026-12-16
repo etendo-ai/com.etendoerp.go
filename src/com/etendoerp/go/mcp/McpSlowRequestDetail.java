@@ -87,7 +87,7 @@ final class McpSlowRequestDetail {
   }
 
   /**
-   * Adds {@code ops=<n> async=<bool> specs=a+b} (or {@code steps=<n> specs=a+b}) for an
+   * Adds {@code ops=<n> async=<bool> specs=a+b} for an
    * {@code etendo_batch} call. Reads only counts, the async flag and spec strings, with no database
    * access; on malformed arguments it appends nothing.
    */
@@ -98,12 +98,8 @@ final class McpSlowRequestDetail {
     try {
       StringBuilder summary = new StringBuilder();
       Set<String> specs = new LinkedHashSet<>();
-      JSONArray steps = arguments.optJSONArray(McpBatchSteps.PARAM_STEPS);
       JSONArray operations = arguments.optJSONArray("operations");
-      if (steps != null) {
-        summary.append(" steps=").append(steps.length());
-        summarizeSteps(steps, specs);
-      } else if (operations != null) {
+      if (operations != null) {
         summary.append(" ops=").append(operations.length()).append(" async=")
             .append(arguments.optBoolean(BatchJobService.PARAM_ASYNC, true));
         summarizeOperations(operations, specs);
@@ -120,15 +116,6 @@ final class McpSlowRequestDetail {
   }
 
   /** Literal step specs only: a {@code $ref} is not known until the step runs. */
-  private static void summarizeSteps(JSONArray steps, Set<String> specs) {
-    // follow-up: Per-step timing for the etendo_batch steps form
-    for (int i = 0; i < steps.length(); i++) {
-      JSONObject step = steps.optJSONObject(i);
-      JSONObject args = step == null ? null : step.optJSONObject(McpRoutineSteps.STEP_ARGS);
-      addSpec(specs, args == null ? null : args.opt(SPEC), true);
-    }
-  }
-
   private static void summarizeOperations(JSONArray operations, Set<String> specs) {
     for (int i = 0; i < operations.length(); i++) {
       JSONObject op = operations.optJSONObject(i);

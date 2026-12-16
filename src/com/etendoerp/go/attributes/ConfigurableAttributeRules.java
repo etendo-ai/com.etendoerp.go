@@ -22,6 +22,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Date;
+import java.util.regex.Pattern;
 
 /**
  * Pure type rules for window-scoped custom fields. Every refusal is a {@code neo_hints} message key: the event
@@ -42,6 +43,18 @@ public final class ConfigurableAttributeRules {
   public static final String MSG_UNSUPPORTED_TYPE = "ETGO_CustomFieldUnsupportedType";
   /** The type or window of a definition that already has values changed. */
   public static final String MSG_TYPE_LOCKED = "ETGO_CustomFieldTypeLocked";
+  /**
+   * Changing the code ({@code value}) of a definition (ETP-6584): the public API keys values by it, so it never
+   * changes after creation.
+   */
+  public static final String MSG_CODE_LOCKED = "ETGO_CustomFieldCodeLocked";
+  /** A new definition whose code does not match {@link #CODE_PATTERN} (ETP-6584). */
+  public static final String MSG_CODE_INVALID = "ETGO_CustomFieldCodeInvalid";
+  /**
+   * The code of a definition: ASCII letters, digits and underscores, 1 to 60 characters (ETP-6584). The public API
+   * uses it as a JSON key, in {@code filter[custom_fields.<code>]} and in {@code sort}.
+   */
+  public static final Pattern CODE_PATTERN = Pattern.compile("^\\w{1,60}$");
   /** More than one typed value column is set. */
   public static final String MSG_ONE_VALUE_COLUMN = "ETGO_CustomFieldOneValueColumn";
   /** The value is in the column of another type. */
@@ -107,6 +120,16 @@ public final class ConfigurableAttributeRules {
    */
   public static String checkDefinitionType(String dataType) {
     return isSupportedType(dataType) ? null : MSG_UNSUPPORTED_TYPE;
+  }
+
+  /**
+   * Checks the code of a definition being created (ETP-6584).
+   *
+   * @param code the definition's code ({@code value})
+   * @return {@link #MSG_CODE_INVALID}, or null when the code matches {@link #CODE_PATTERN}
+   */
+  public static String checkDefinitionCode(String code) {
+    return code != null && CODE_PATTERN.matcher(code).matches() ? null : MSG_CODE_INVALID;
   }
 
   /**

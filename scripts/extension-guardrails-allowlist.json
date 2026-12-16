@@ -1,7 +1,5 @@
 {
   "legacyHandlers": [
-    "AgingPayableReportHandler",
-    "AgingReportHandler",
     "AmortizationHeaderHandler",
     "AmortizationLineHandler",
     "AssetsHandler",
@@ -26,7 +24,6 @@
     "FactAcctHandler",
     "FinancialAccountAccountingHandler",
     "FinancialAccountTransactionsHandler",
-    "GeneralLedgerConfigurationHandler",
     "GeneralLedgerReportHandler",
     "GlJournalHeaderHandler",
     "GoodsMovementLineHandler",
