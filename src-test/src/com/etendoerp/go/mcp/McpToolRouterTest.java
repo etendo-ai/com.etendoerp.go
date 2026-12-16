@@ -1890,6 +1890,75 @@ public class McpToolRouterTest {
     return index;
   }
 
+  // ── etendo_list orderBy (ETP-6712) ──────────────────────────────────
+
+  /** Runs the private {@code handleList}; a refusal thrown by it is unwrapped. */
+  private static JSONObject listWith(JSONObject args) throws Exception {
+    java.lang.reflect.Method list = McpToolRouter.class.getDeclaredMethod("handleList",
+        String.class, JSONObject.class);
+    list.setAccessible(true);
+    try {
+      return (JSONObject) list.invoke(new McpToolRouter(), SPEC_SALES_ORDER, args);
+    } catch (java.lang.reflect.InvocationTargetException e) {
+      if (e.getCause() instanceof Exception) {
+        throw (Exception) e.getCause();
+      }
+      throw e;
+    }
+  }
+
+  private static JSONObject listArgs(String orderBy) throws Exception {
+    return new JSONObject().put("entity", "order").put("orderBy", orderBy);
+  }
+
+  /**
+   * An {@code orderBy} that is not a list of plain field names is a 422 on {@code orderBy}, before
+   * the spec is looked up, a read provider runs or a fetch is made. The value is not echoed.
+   */
+  @Test
+  public void testListRefusesAnOrderByThatIsNotPlainFieldNames() throws Exception {
+    for (String orderBy : new String[] { "fn(name)", "name desc nulls", "name; amount",
+        "-name, fn(amount)" }) {
+      try (MockedStatic<McpToolRouterSupport> support = mockStatic(McpToolRouterSupport.class);
+          MockedStatic<McpHookExecutor> hooks = mockStatic(McpHookExecutor.class)) {
+        try {
+          listWith(listArgs(orderBy));
+          org.junit.Assert.fail("orderBy '" + orderBy + "' must be refused");
+        } catch (McpRoutingException e) {
+          assertEquals("validation_error", e.getErrorCode());
+          assertEquals("orderBy", e.getField());
+          JSONObject envelope = new JSONObject(McpToolResponses.buildRoutingErrorBody(e,
+              TOOL_NEO_LIST));
+          assertEquals(422, envelope.getInt("status"));
+          assertEquals("orderBy", envelope.getString("field"));
+          assertFalse(envelope.toString().contains(orderBy));
+        }
+        support.verify(() -> McpToolRouterSupport.findActiveSpecByName(
+            ArgumentMatchers.anyString()), org.mockito.Mockito.never());
+        hooks.verifyNoInteractions();
+      }
+    }
+  }
+
+  /** Plain sort expressions pass the gate: the list goes on to look the spec up. */
+  @Test
+  public void testListAcceptsPlainOrderByExpressions() throws Exception {
+    for (String orderBy : new String[] { "-documentNo, amount", "name desc", "name",
+        "lines.product$_identifier ASC" }) {
+      try (MockedStatic<McpToolRouterSupport> support = mockStatic(McpToolRouterSupport.class)) {
+        support.when(() -> McpToolRouterSupport.findActiveSpecByName(ArgumentMatchers.anyString()))
+            .thenThrow(McpRoutingException.specNotFound(SPEC_SALES_ORDER));
+        try {
+          listWith(listArgs(orderBy));
+          org.junit.Assert.fail("the stubbed spec lookup must have been reached");
+        } catch (McpRoutingException e) {
+          assertEquals("the gate refused a plain orderBy '" + orderBy + "'", "spec",
+              e.getField());
+        }
+      }
+    }
+  }
+
   // ── classified failures (ETP-5782) ───────────────────────────────────
 
   /** A keyed refusal thrown out of a tool is a business rule the agent can act on, not a fault. */

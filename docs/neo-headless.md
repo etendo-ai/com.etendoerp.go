@@ -8345,6 +8345,13 @@ this fix.
 > hides the value itself. Stripping it from REST would make posted documents editable in the UI.
 > Posting and un-posting are refused on both channels alike (§ access control, 4b).
 
+> **A refused list parameter: same rule, two envelopes (ETP-6712).** REST refuses a `criteria`,
+> `_sortBy`, `_orderBy` or `_summary` that core would read as query text with HTTP `400`
+> `query_parameter_refused` (§7, *List parameters core reads as query text*). MCP `etendo_list`
+> applies the same sort rule to `orderBy`, and the full check to the maps `etendo_widget` and the
+> read providers forward, answering its `422 validation_error` as every MCP argument refusal does.
+> MCP has no `criteria` or `_summary` argument of its own; batch reads nothing.
+
 > **Product Movements sorted by the visible Type label is REST only (ETP-5908).** The REST list
 > of `product/transactions` honours `typeLabelOrder` (§5.3.4.a) when `_sortBy` starts with
 > `etgoDocKind`; MCP `etendo_list` never goes through `handleDefault`, ignores the parameter, and
@@ -12835,6 +12842,52 @@ every action of every entity, before the customization and before the AD button:
   organization's) record, or one whose ownership lookup fails, now answers 404 instead of running. Every action on the caller's own
   records is unchanged, and the SPA only ever sends ids it read through NEO.
 
+### List parameters core reads as query text (ETP-6712)
+
+Core's `AdvancedQueryBuilder` reads four list parameters partly as HQL text, not as data. NEO
+refuses those forms before any route runs, on every REST request (`NeoServlet#dispatch`, every value
+of a repeated parameter), and again on the map `NeoCrudHandler#buildDalParams` hands to core, for
+callers that reach it without an HTTP request. That second check runs for writes too (their query
+params reach core in the same map) and for the `_distinct` fetch; there a `NeoRefusalException`
+becomes the same `400`. A blank value is always accepted. The rules are about the parameter's shape only;
+they name no spec, entity or field. `NeoQueryParamGuard` holds them:
+
+| Parameter | Accepted | Refused |
+|---|---|---|
+| `criteria` | the grid clauses: a leaf names its `fieldName`; `and` / `or` / `not` composites (with or without `_constructor`), and any clause whose `criteria` is an array, nest further clauses, at any depth | a clause with `operator: "exists"` (any case) or an `existsQuery` key, at any depth; a leaf with no `fieldName`; a composite whose `criteria` is not an array; an array element that is not an object; the separator `__;__` anywhere, as received or in the text written back from the parsed value (so also when spelled with JSON `\u` escapes); core splits on it without regard to quoting; text that does not parse |
+| `_sortBy`, `_orderBy` | comma-separated property paths (`.` or `$`, so `x$_identifier` too), each optionally prefixed with `-` and/or followed by one space and `asc`/`desc` (any case); blank tokens are skipped | anything else: brackets, functions, operators, extra words; a value longer than 1024 characters |
+| `_summary` | `{"<property path>": "sum" \| "avg" \| "min" \| "max" \| "count"}` (lowercase) | any other function (or another case of these), a key that is not a property path or is longer than 1024 characters, a value that is not a string |
+
+**Long values.** The 1024-character cap on a sort value and a summary key is about ten times the
+longest real one. It bounds the work the gate does on input that fits in a GET query string; the
+path pattern itself uses possessive quantifiers, so matching is iterative and a long path cannot
+overflow the request thread's stack (`-Xss1m`) into a `StackOverflowError` instead of the `400`.
+
+**The answer** is `400` with `error.code: "query_parameter_refused"` and
+`error.messageKeys: ["ETGO_QueryParamRefused"]` (catalog key in `neo_hints_{en,es}.properties`, no
+`AD_MESSAGE` row); the message names the parameter and never echoes its value. The parameters the
+server builds itself (the default sort of `NeoTabDefaultSort`, the tab where clause, the read
+predicates) are added after the check and are not subject to it. The ETP-5568 silent strip of
+`whereAndFilterClause`, `_where` and `_neoWhere` is unchanged.
+
+**MCP.** `etendo_list` sends no `criteria` or `_summary`, but its `orderBy` becomes `_sortBy`:
+`McpToolRouter#handleList` applies the same sort rule (`NeoQueryParamGuard#isPlainSortExpression`)
+before the read provider and the query, answering the MCP `422 validation_error` on `orderBy`
+(§4.12.9). Two MCP paths hand a customization a query-param map without passing the servlet:
+`etendo_widget` copies its `params` (`McpWidgetHandler`) and a read provider gets the list's
+`filters` flattened (`McpHookExecutor#buildReadProviderParams`). Both run
+`NeoQueryParamGuard#findRefusedParameter` on that map and answer `422 validation_error` naming
+the parameter.
+
+**Public API gateway.** The gateway allow-lists its own parameters and builds `_sortBy` and
+`criteria` itself, so no sort or summary it sends is refused. A text filter value (`eq`, `ne`,
+`contains`, an `in` item) is copied into `criteria` as is, though: one holding the `__;__`
+separator is refused by this gate, and the gateway relays the `400` with
+`code: "query_parameter_refused"` (schema_forge `docs/public-api.md` §4.10).
+
+The root fix in core (an allow-list in `AdvancedQueryBuilder`) is ETP-6748; this gate stays as
+defence in depth.
+
 ### Client-supplied JSON (ETP-5475)
 
 Every JSON text a client sends — a request body, or a JSON-valued request parameter such as
@@ -15326,6 +15379,7 @@ The module includes unit tests that run without a backend:
 | `SFListMenuTest` | -- | Tree building/pruning, flat search, role-based filtering (window/process/OBUIAPP-process nodes), no-role → empty menu, multi-level nesting, viewer-role identity fields (`viewerRoleId`/`viewerIsClientAdmin`) present when a role is resolved and absent when it isn't. |
 | `SFWindowAccessMapTest` | -- | Role-based windowAccess resolution (full/read-only/absent), no-role → both maps empty, admin/client-admin bypass → full access to every active Etendo GO window + every capability true, `showAccountingFields` true/false/unset/missing-role, `isAdminOrClientAdmin` true on bypass / false for a restricted role. |
 | `NeoAccountingAccessPolicyTest` | -- | Accounting-entity criterion (child tab + `C_AcctSchema_ID`; header and column-less tabs excluded), `canSeeAccounting` (null role, admin/client-admin bypass, flag Y/N/missing), the role flag read only for accounting entities, fail-closed case-insensitive name lookup (ETP-5648). Posting actions (ETP-5684): post/unpost, a button is posting by its process (explicit or `Posted` fallback), the 403 body, the flag read only for a posting action. Accounting field names in filters and sorts (ETP-6087): property and column names in any case, `$_identifier`, reference paths; look-alikes such as `postedBy` are not accounting. |
+| `NeoQueryParamGuardTest` (ETP-6712) | -- | The list-parameter gate (§7, *List parameters core reads as query text*): `exists` / `existsQuery` at any depth and in any case, a leaf without `fieldName`, the separator raw and unicode-escaped, malformed criteria and non-object elements; the grid criteria, sort forms and summaries the clients send are accepted; the 1024-character cap on sort values and summary keys answers the refusal (not a `StackOverflowError`); the `400` names the parameter and never echoes the value. Gate wiring is covered in `NeoServletProcessRequestTest`, `NeoCrudHandlerTest`, `McpToolRouterTest`, `McpWidgetRestrictedTest` and `McpHookExecutorTest`. |
 | `McpQuerySupportAccountingTest` | -- | ETP-6087: for a role without `showAccountingFields`, an `etendo_list` filter on an accounting field gets the excluded-field refusal and a sort on one the `orderBy` refusal; a role with the capability filters and sorts by `posted`; other fields never read the role flag. |
 | `WidgetAccessPolicyTest` | -- | ETP-5088 dashboard widget gate: financial-account reachable by Finance only (and not by Sales/Purchasing), product reachable by every template role, null role denied without consulting the access helper, the helper always asked with `GET`, per-slug sales/purchase split, unknown/blank/null slug denied (fail closed). |
 | `SFRolesOverviewTest` | -- | Admin/client-admin access gate (no role, restricted role, System Administrator, client-admin); tenant-relative role resolution via a client-scoped `Role` criteria (not hardcoded ids), admin-first-then-fixed-name sort order, a tenant with fewer than 5 matching roles; distinct-user-count aggregation; GO-window intersection (native-only windows excluded); tier resolution (full/read-only); exception handling. Two defense-in-depth regression cases confirm the gate is genuinely `isAdminOrClientAdmin`, not "is this one of the tenant's 5 fixed roles": a caller authenticated AS one of those roles (Finance) but not admin/client-admin is still denied (empty `roles`, zero `Role` lookups), and a role with zero active `AD_User_Roles` AND zero active `AD_Window_Access` rows degrades gracefully to `userCount: 0` + an empty `windows` array for all 5 roles rather than throwing or omitting the role. **ETP-4907 additions:** missing tenant roles fall back to the system-level templates with composition-based `userCount` (`UserRoleCompositionService` constructed lazily, once, via `mockConstruction`); an active tenant role is never overridden by its template counterpart, and the composition service is never even constructed when unneeded; the `matrix` covers every GO window (including one no role can reach, resolving to `"none"`) grouped by category, and a window with no resolvable category falls back to the `"Other"` bucket. QA (Sentinel) added 3 more targeting the fallback's early-return branch: a system-template role that doesn't resolve at all (`OBDal.get` returns `null`, e.g. deleted/never-seeded) is silently omitted rather than appearing as a 5th entry with null/empty fields; a system-template role that resolves but is `IsActive = 'N'` is treated identically (also omitted, not returned with stale data); and the full degradation case — every one of the 4 templates missing/inactive — still returns a valid minimal response (just the admin card, `roles.length() == 1`) without ever constructing `UserRoleCompositionService`, confirming the fallback's laziness holds even under total non-resolution, not only when every fixed name already has a tenant role. **ETP-5402 additions (7 cases, 43 tests total):** the Informes `reports`/`reportCount`/`reportsMatrix` contract — a role with no grants at all gets an empty `reports` array; an OBUIAPP grant on the Receivables Aging process surfaces `aging-receivable` with the correct tier; a classic `AD_Process_Access` grant on `tax-report` always resolves `"full"`, never `"read-only"`, even when the grant row itself has `IsEditableField = false` (binary semantics); a `FULL` grant on the "Informes financieros" pseudo-window surfaces all 5 financial-family rows without any separate per-row grant; `inventory-stock-report` resolves via its own pseudo-window grant independent of `goWindows` membership, and never leaks into the real `windows`/`windowCount`; `reportsMatrix` groups rows by their hardcoded category (`Finance`/`Inventory`/`Taxes`/`Treasury`) and marks every ungranted row `"none"`. |
