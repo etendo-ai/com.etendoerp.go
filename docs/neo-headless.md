@@ -8346,7 +8346,8 @@ this fix.
 > `etendo_batch` path. The same rules apply wherever the members are accepted, because every path calls
 > `AttributeRecordValues.write`.
 > The REST read (`attrValues=true`, `CustomFieldValuesPayload`) also marks each row with
-> `_customFieldsEditable` (the window's lock rule, ETP-6747), which the app's record tab uses instead of the
+> `_customFieldsEditable` (the window's lock rule only, not the role's window access: a read-only role still gets
+> `true` on a draft, ETP-6747), which the app's record tab uses instead of the
 > `attribute-definition` spec so that its access follows the record's window; MCP does not serve it, as it serves
 > no custom-field payload. Reference: [`product-attributes.md`](product-attributes.md).
 

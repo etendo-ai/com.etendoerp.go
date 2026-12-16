@@ -371,7 +371,17 @@ caller of the header entity of an allowed window:
   (`AttributeTargetResolver#isEditable` with `CustomFieldTargets#lock`: always `true` for `NONE`; for `DOCUMENT` /
   `PROCESSED` the record is read through the session and judged on its `DocStatus` / `Processed` columns). It is the
   `editable` of "One record's custom fields" below, per row. The app's record tab (`CustomFieldsTab`) reads it; the
-  public API gateway does not expose it (not part of the `/api/v1` contract).
+  public API gateway does not expose it (not part of the `/api/v1` contract). Exact semantics:
+  - `DOCUMENT` (the default for a window without an explicit lock): `true` only when `DocStatus` is `DR` and, **if the
+    table has a `Processed` column**, it is not `Y`. A table without `Processed` is judged on `DocStatus` alone.
+  - `PROCESSED`: `true` only when `Processed` is not `Y`.
+  - It fails closed: a column the rule requires and the table lacks (`DocStatus` for `DOCUMENT`, `Processed` for
+    `PROCESSED`), or a record the session cannot read, gives `false`.
+  - **It reflects only the lock rule, never the role's window access.** A role with read-only access to the window
+    still gets `true` on a draft (or on any record of a `NONE` window); its write is refused by the record write
+    itself, which needs read-write access. A client must combine the flag with the window's access level to decide
+    whether to offer editing (the app's tab does: it is read-only without a locked hint when the window access is
+    read-only).
 - It never refuses, unlike `attrGrid`: with the flag off, on another entity or window, or on an error response it adds
   nothing (no `customFields` member). Its access is the record's window: the role needs no access to the Settings
   window. That is why the app's record tab reads and writes custom fields this way (ETP-6747): a manual role
