@@ -400,6 +400,8 @@ class FiscalSifGuardTest {
     final Map<String, String> isActive = new HashMap<>();
     final Map<String, String> orgOf = new HashMap<>();
     String tbaiTerritory;
+    /** The TicketBAI config's PRODUCTION_ENV; mandatory in the table, {@code Y} by default. */
+    String tbaiProductionEnv = "Y";
     final List<String> sqls = new ArrayList<>();
     /** The parameters each statement in {@link #sqls} was bound with, by position. */
     final List<Map<String, Object>> sqlParams = new ArrayList<>();
@@ -440,6 +442,9 @@ class FiscalSifGuardTest {
       if (sql.startsWith("SELECT etsg_sif_territory")) {
         return tbaiTerritory;
       }
+      if (sql.startsWith("SELECT production_env")) {
+        return tbaiProductionEnv;
+      }
       throw new AssertionError("unexpected SQL: " + sql);
     }
   }
@@ -469,6 +474,17 @@ class FiscalSifGuardTest {
     FiscalSifGuard.lockOrganization(null);
 
     assertTrue(tables.sqls.isEmpty(), "no organization, no statement");
+  }
+
+  @Test
+  void tbaiProductionEnvOfIsFalseOnlyForATestConfig() {
+    assertTrue(FiscalSifGuard.tbaiProductionEnvOf("T"));
+    tables.tbaiProductionEnv = "N";
+    assertFalse(FiscalSifGuard.tbaiProductionEnvOf("T"));
+    tables.tbaiProductionEnv = null;
+    assertTrue(FiscalSifGuard.tbaiProductionEnvOf("T"), "no value is the column default, Y");
+    assertTrue(tables.sqls.get(0).contains("FROM tbai_config"), tables.sqls.get(0));
+    assertEquals("T", tables.sqlParams.get(0).get("id"));
   }
 
   @Test

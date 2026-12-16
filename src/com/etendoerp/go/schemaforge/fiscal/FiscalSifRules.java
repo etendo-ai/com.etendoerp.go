@@ -192,17 +192,37 @@ public final class FiscalSifRules {
   }
 
   /**
-   * The body of one record. Also used for the SII record added on top of an existing TicketBAI
-   * ("Añadir SII"), which gets exactly the SII part of the SII+TBAI onboarding for the territory.
+   * The body of one record in the production environment, as every first activation creates it.
    *
    * @param recordSystem {@link #SII}, {@link #TBAI} or {@link #VERIFACTU}
    * @param territory    a territory id
    * @param today        the adoption day, {@code yyyy-MM-dd}
    * @return the body
    * @throws JSONException never in practice
+   * @see #recordPayload(String, String, String, boolean)
    */
   public static JSONObject recordPayload(String recordSystem, String territory, String today)
       throws JSONException {
+    return recordPayload(recordSystem, territory, today, true);
+  }
+
+  /**
+   * The body of one record. Also used for the SII record added on top of an existing TicketBAI
+   * ("Añadir SII"), which gets exactly the SII part of the SII+TBAI onboarding for the territory,
+   * in the environment of that TicketBAI config.
+   *
+   * @param recordSystem {@link #SII}, {@link #TBAI} or {@link #VERIFACTU}
+   * @param territory    a territory id
+   * @param today        the adoption day, {@code yyyy-MM-dd}
+   * @param production   whether the record sends to the production environment (SII
+   *                     {@code entornoDeProduccin}, TicketBAI {@code productionEnv}); VERI*FACTU
+   *                     has no such field
+   * @return the body
+   * @throws JSONException never in practice
+   */
+  public static JSONObject recordPayload(String recordSystem, String territory, String today,
+      boolean production) throws JSONException {
+    String environment = production ? YES : "N";
     JSONObject body = new JSONObject();
     if (SII.equals(recordSystem)) {
       if (NAVARRA.equals(territory)) {
@@ -215,14 +235,14 @@ public final class FiscalSifRules {
       // Acogido from creation, on every channel: the activation is the act of joining SII. The
       // wizard used to post 'N' and turn it on with its detail save (ETP-6053).
       body.put("acogidaAlSII", YES);
-      body.put("entornoDeProduccin", YES);
+      body.put("entornoDeProduccin", environment);
       body.put("adjuntarArchivosXML", YES);
       body.put("fechaAcogidaSII", today);
       body.put("monitordate", today);
     } else if (TBAI.equals(recordSystem)) {
       body.put("etsgSifTerritory", tbaiTerritory(territory));
       body.put("tbaisystemdate", today);
-      body.put("productionEnv", YES);
+      body.put("productionEnv", environment);
       body.put("uSEAsproductDesc", "N");
       body.put("validatePreviousInvoice", "N");
     } else if (VERIFACTU.equals(recordSystem)) {

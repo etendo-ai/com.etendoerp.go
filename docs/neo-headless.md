@@ -6938,7 +6938,10 @@ Every value derived from the territory is built here and is not a parameter: SII
 `guipuzcoa` and `taxtype`, TicketBAI `etsgSifTerritory`, VERI*FACTU `tAXType` (*Impuesto de
 aplicación*), plus the defaults (adoption dates = today, production flags, `nextSendWaitTime`,
 `defaultQR`). "Añadir SII" gets the SII part of SII+TBAI for TicketBAI's territory (`taxtype`
-IVA, and `guipuzcoa` for Gipuzkoa).
+IVA, and `guipuzcoa` for Gipuzkoa), **in TicketBAI's environment**: `entornoDeProduccin` copies
+the TicketBAI config's `PRODUCTION_ENV` (`FiscalSifGuard.tbaiProductionEnvOf`; only an explicit
+`N` is test), so a test TicketBAI gets a test SII (ETP-6759). A first activation has no
+configuration to follow and creates every record in production.
 
 **The SII is acogido al SII from creation, on every channel** (`INSIISYSTEM = 'Y'`, with
 `fechaAcogidaSII` = today). Until ETP-6053 the wizard posted it with `acogidaAlSII: 'N'` and turned
