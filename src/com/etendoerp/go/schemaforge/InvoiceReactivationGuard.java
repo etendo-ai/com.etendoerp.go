@@ -67,6 +67,14 @@ import com.etendoerp.go.schemaforge.util.NeoActionContract;
  * from un-posting first. Only voided payments are covered: an invoice with a live payment and no
  * remittance still reaches Classic as before.</p>
  *
+ * <p><b>Fourth reason, "tbaiSent" (ETP-6759).</b> Evaluated right after the fiscal one: the
+ * invoice was sent to TicketBAI ({@code EM_TBAI_ISSENT = 'Y'}). The TicketBAI module's own
+ * {@code TBAI_REACTIVATE_INV} extension point refuses that reactivation in the database
+ * ({@code @TBAI_ReactivateInvoice@}), so the SPA offered "Reactivar", un-posted a posted invoice
+ * first and then failed. Same PM rule: refused up front, with its own reason, nothing touched. The
+ * condition is exactly the database one: the stored "sent" flag of this invoice, whatever its
+ * TicketBAI status (a rejected invoice keeps the flag off and stays reactivatable).</p>
+ *
  * <p><b>Fails OPEN on a read error</b> (mirrors {@link InvoicePostingGate#checkUnpost}): this
  * guard's own failure to read the invoice or its rectificativas must never block a legitimate
  * reactivation — the risk of wrongly blocking a valid user action outweighs the risk of this rare
@@ -106,8 +114,12 @@ public final class InvoiceReactivationGuard {
   /** Same convention, for the "invoice has voided/returned payments" refusal (ETP-6247 CP-61). */
   static final String MSG_REACTIVATE_VOIDED_PAYMENTS = "ETGO_InvoiceReactivateVoidedPayments";
 
+  /** Same convention, for the "invoice was sent to TicketBAI" refusal (ETP-6759). */
+  static final String MSG_REACTIVATE_TBAI_SENT = "ETGO_InvoiceReactivateTbaiSent";
+
   /** {@link Block#reason} / GET {@code reactivationBlockedReason} values. */
   static final String REASON_FISCAL = "fiscal";
+  static final String REASON_TBAI_SENT = "tbaiSent";
   static final String REASON_REMITTANCE = "remittance";
   static final String REASON_VOIDED_PAYMENTS = "voidedPayments";
 
@@ -201,6 +213,8 @@ public final class InvoiceReactivationGuard {
         return rejectInRemittance(block.remittances);
       case REASON_VOIDED_PAYMENTS:
         return rejectVoidedPayments(block.voidedPayments);
+      case REASON_TBAI_SENT:
+        return rejectTbaiSent();
       default:
         return reject(block.fiscalSystems, block.rectificativaDocNos);
     }
@@ -230,6 +244,9 @@ public final class InvoiceReactivationGuard {
       Block fiscal = fiscalBlock(invoice, invoiceId);
       if (fiscal != null) {
         return fiscal;
+      }
+      if (Boolean.TRUE.equals(invoice.isTbaiIssent())) {
+        return Block.tbaiSent();
       }
       Block remittance = remittanceBlock(invoice, invoiceId);
       return remittance != null ? remittance : voidedPaymentsBlock(invoiceId);
@@ -359,6 +376,11 @@ public final class InvoiceReactivationGuard {
       return new Block(REASON_REMITTANCE, List.of(), List.of(), remittances, List.of());
     }
 
+    /** A block because the invoice was sent to TicketBAI (ETP-6759). */
+    static Block tbaiSent() {
+      return new Block(REASON_TBAI_SENT, List.of(), List.of(), List.of(), List.of());
+    }
+
     /** A block because the invoice links to voided payments; {@code docNos} not empty. */
     static Block withVoidedPayments(List<String> docNos) {
       return new Block(REASON_VOIDED_PAYMENTS, List.of(), List.of(), List.of(), docNos);
@@ -448,6 +470,8 @@ public final class InvoiceReactivationGuard {
    * {@value #REASON_REMITTANCE} the fiscal fields are absent and {@code reactivationBlockedRemittances} is {@code [{id, documentNo, status}]}.
    * {@code reactivationBlocked} stays {@code true} for any reason.</p>
    *
+   * <p>ETP-6759: for {@value #REASON_TBAI_SENT} only {@code reactivationBlockedReason} is added.</p>
+   *
    * <p>ETP-6247 CP-61: for {@value #REASON_VOIDED_PAYMENTS} the fiscal fields are absent too and
    * {@code reactivationBlockedPayments} is the document numbers of the voided or returned payments,
    * a {@code JSONArray} of strings, ordered.</p>
@@ -470,7 +494,7 @@ public final class InvoiceReactivationGuard {
       rec.put("reactivationBlockedRemittances", remittances);
     } else if (REASON_VOIDED_PAYMENTS.equals(block.reason)) {
       rec.put("reactivationBlockedPayments", new JSONArray(block.voidedPayments));
-    } else {
+    } else if (REASON_FISCAL.equals(block.reason)) {
       rec.put("reactivationBlockedFiscalSystem", new JSONArray(block.fiscalSystems));
       rec.put("reactivationBlockedRectificativas", new JSONArray(block.rectificativaDocNos));
     }
@@ -630,6 +654,19 @@ public final class InvoiceReactivationGuard {
     messageParams.put("remittanceStatus", first.status);
     messageParams.put("remittanceId", first.id);
     body.put(NeoProcessService.MESSAGE_PARAMS, messageParams);
+    return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
+  }
+
+  /**
+   * The 422 for an invoice already sent to TicketBAI (ETP-6759), same flat shape as
+   * {@link #reject}; no {@code messageParams}.
+   */
+  private static NeoResponse rejectTbaiSent() throws JSONException {
+    JSONObject body = new JSONObject();
+    body.put(NeoProcessService.SUCCESS, false);
+    body.put(NeoProcessService.MESSAGE,
+        "This invoice cannot be reactivated because it has already been sent to TicketBAI.");
+    body.put(NeoProcessService.MESSAGE_KEYS, new JSONArray(List.of(MSG_REACTIVATE_TBAI_SENT)));
     return NeoResponse.error(NeoActionContract.SC_UNPROCESSABLE, body);
   }
 

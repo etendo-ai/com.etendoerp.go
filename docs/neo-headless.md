@@ -18221,7 +18221,7 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
   still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
   because it only holds remittance lines.
-- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` | `voidedPayments`
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `tbaiSent` | `remittance` | `voidedPayments`
   whenever `reactivationBlocked` is `true` (it stays `true` for any reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
   are absent. The fiscal reason keeps its fields unchanged. For `voidedPayments`,
@@ -18250,6 +18250,21 @@ invoices alike, REST and MCP (same guard). It fails OPEN on a read error (`log.w
 - **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="voidedPayments"`, `reactivationBlockedPayments=[...]`.
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
   reactivated: it has voided or returned payments (1000150)."
+
+**ETP-6759 — `tbaiSent`: the invoice was already sent to TicketBAI.** Evaluated right after the fiscal reason
+(ETP-5745), before the remittance one. Condition: `C_Invoice.EM_TBAI_ISSENT = 'Y'` (`Invoice#isTbaiIssent`) — exactly
+the condition of the TicketBAI module's `TBAI_REACTIVATE_INV` extension point, which raises `@TBAI_ReactivateInvoice@`
+inside `C_Invoice_Post`. Until now "Reactivar" was offered for a TicketBAI-accepted invoice, the reactivation un-posted
+it first (`ReactivationUnpost`) and the database then refused it. A rejected or failed TicketBAI send keeps the flag
+off, so that invoice stays reactivatable. Refused before `ReactivationUnpost`, on sales and purchase invoices alike,
+REST and MCP (same guard); fails OPEN on a read error. An invoice that is TicketBAI-accepted AND rectified keeps the
+`fiscal` reason (it names the rectificativas).
+- **422** (`checkReactivation`, same flat shape): `messageKeys=["ETGO_InvoiceReactivateTbaiSent"]` (a plain string
+  key, not an `AD_MESSAGE`; the SPA renders `backendError.invoiceReactivateTbaiSent`); no `messageParams`; English
+  `message` "This invoice cannot be reactivated because it has already been sent to TicketBAI."
+- **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="tbaiSent"`, no other `reactivationBlocked*` field.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
+  reactivated: it has already been sent to TicketBAI."
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the
