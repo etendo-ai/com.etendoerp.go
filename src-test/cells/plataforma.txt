@@ -4,7 +4,7 @@
 # Una clase de test por línea (nombre completo). Las *IntegrationTest / *DbTest son de integración;
 # el resto, con mocks. Ejecutar: ./gradlew goCellTest -Pcell=plataforma [-Pkind=mock|integration|all]
 
-# --- con mocks (726)
+# --- con mocks (731)
 com.etendoerp.go.mcp.McpStepConditionsTest
 com.etendoerp.go.attributes.AttributeDefinitionEventHandlerTest
 com.etendoerp.go.attributes.AttributeGridPayloadTest
@@ -21,6 +21,8 @@ com.etendoerp.go.attributes.AttributeRecordValuesTest
 com.etendoerp.go.attributes.CustomFieldRecordCleanupTest
 com.etendoerp.go.attributes.CustomFieldValueClearingTest
 com.etendoerp.go.attributes.CustomFieldsCompletionGuardTest
+com.etendoerp.go.attributes.CustomFieldValuesPayloadTest
+com.etendoerp.go.attributes.CustomFieldsWriteContributorTest
 com.etendoerp.go.modulescript.EnsureDocumentStatusTranslationsScriptTest
 com.etendoerp.go.onboarding.OnboardingRemittanceSetupServiceTest
 com.etendoerp.go.payment.CheckoutPromotionTermsTest
@@ -414,6 +416,7 @@ com.etendoerp.go.schemaforge.NeoCertificateHelperTest
 com.etendoerp.go.schemaforge.NeoCommercialDocumentFactoryTest
 com.etendoerp.go.schemaforge.NeoCommercialLinePolicyTest
 com.etendoerp.go.schemaforge.NeoContextTest
+com.etendoerp.go.schemaforge.NeoContributorDiscoveryTest
 com.etendoerp.go.schemaforge.NeoConversionHelperTest
 com.etendoerp.go.schemaforge.NeoCrudHandlerBatchQualifierTest
 com.etendoerp.go.schemaforge.NeoCrudHandlerBooleanCriteriaTest
@@ -505,6 +508,7 @@ com.etendoerp.go.schemaforge.NeoUpdateCalloutRefireTest
 com.etendoerp.go.schemaforge.NeoUsageEventEndpointTest
 com.etendoerp.go.schemaforge.NeoVectorSearchEndpointTest
 com.etendoerp.go.schemaforge.NeoWriteChannelTest
+com.etendoerp.go.schemaforge.NeoWriteContributorsTest
 com.etendoerp.go.schemaforge.NeoWritePreflightTest
 com.etendoerp.go.schemaforge.NeoWriteUsageTest
 com.etendoerp.go.schemaforge.PopulateSpecProcessTest

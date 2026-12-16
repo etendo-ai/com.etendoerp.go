@@ -1222,7 +1222,11 @@
         "ETGO_CustomFieldMandatoryMissing",
         "ETGO_CustomFieldMandatoryListNeedsOption",
         "CustomFieldsCompletionGuard",
-        "completionButton"
+        "completionButton",
+        "CustomFieldValuesPayload",
+        "CustomFieldsWriteContributor",
+        "ETGO_CustomFieldCodeLocked",
+        "ETGO_CustomFieldCodeInvalid"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1249,7 +1253,9 @@
         "src/com/etendoerp/go/attributes/CustomFieldsListContributor.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java",
-        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java"
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",
+        "src/com/etendoerp/go/attributes/CustomFieldValuesPayload.java",
+        "src/com/etendoerp/go/attributes/CustomFieldsWriteContributor.java"
       ],
       "testSpecs": {
         "unit": [
@@ -1391,6 +1397,26 @@
           "refs": [
             "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
             "ETP-6591"
+          ]
+        },
+        {
+          "id": "public-api-flag-per-key-owner",
+          "kind": "precondition",
+          "note": "ETP-6584 (decision 3, Román 2026-12-15): on the public API the custom-fields flag resolves for the API key OWNER's account (GoAccountResolver reads the OBContext user the key's token binds), plus the tenant. Therefore two keys of the same tenant owned by different accounts can see different shapes: one gets custom_fields in every response and may write them, the other never sees the member and gets 400 custom_fields_disabled when it sends it. Accepted for alpha. Fix before beta: evaluate the flag per tenant for public API tokens (or target the flag per tenant), so every key of a tenant sees the same contract.",
+          "refs": [
+            "CustomFieldsFlag#isEnabled",
+            "GoAccountResolver#currentAccountEmail",
+            "ETP-6584"
+          ]
+        },
+        {
+          "id": "custom-fields-version-check-race",
+          "kind": "open",
+          "note": "ETP-6584 (W4, decided by Román on 2026-12-15, accepted for V1): two concurrent custom-only PATCHes carrying the same _customFieldsVersion (the same composite ETag) both pass and the last one wins. CustomFieldValuesPayload compares the version and AttributeRecordValues.write then writes, with no lock between check and write (check-then-write). It mirrors the existing stale check on the record's `updated`, which has the same window. Fix: lock the header row (or the value rows) before comparing, e.g. SELECT ... FOR UPDATE on the record inside the write transaction.",
+          "refs": [
+            "CustomFieldValuesPayload (version check)",
+            "CustomFieldsWriteContributor#afterWrite",
+            "ETP-6584"
           ]
         }
       ]

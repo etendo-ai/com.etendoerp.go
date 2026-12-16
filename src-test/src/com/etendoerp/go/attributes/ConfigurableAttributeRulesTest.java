@@ -55,6 +55,28 @@ public class ConfigurableAttributeRulesTest {
     }
   }
 
+  // --- the code of a definition (ETP-6584) ------------------------------------------------------------
+
+  @Test
+  public void aCodeOfOneToSixtyLettersDigitsOrUnderscoresIsAccepted() {
+    for (String code : new String[] { "a", "Z", "7", "_", "CF_Colour_01", repeat('x', 60) }) {
+      assertNull(code, ConfigurableAttributeRules.checkDefinitionCode(code));
+    }
+  }
+
+  @Test
+  public void aCodeOutsideThePatternIsRefused() {
+    for (String code : new String[] { null, "", repeat('x', 61), "with space", "dash-ed", "dot.ted", "año",
+        "colour\n", "\ncolour", "custom_fields.code" }) {
+      assertEquals(String.valueOf(code), ConfigurableAttributeRules.MSG_CODE_INVALID,
+          ConfigurableAttributeRules.checkDefinitionCode(code));
+    }
+  }
+
+  private static String repeat(char c, int times) {
+    return String.valueOf(c).repeat(times);
+  }
+
   @Test
   public void aTextDefinitionNeedsExactlyATextValue() {
     assertNull(ConfigurableAttributeRules.checkValueColumns("T", "red", null));

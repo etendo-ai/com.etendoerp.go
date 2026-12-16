@@ -58,6 +58,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.base.weld.WeldUtils;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBCriteria;
 import org.openbravo.dal.service.OBDal;
@@ -5239,6 +5240,11 @@ class McpToolRouterRouteTest {
      * initialiser needs a servlet container (see this class's javadoc), and it may surface as an
      * error result or as an {@code Error} escaping {@code route}'s {@code catch (Exception)}.
      * What this test pins is only that no hook ran before that point.</p>
+     *
+     * <p>{@code WeldUtils} is stubbed so that initialiser does not fail: a failed static
+     * initialiser poisons the class for the rest of the JVM, and every later test in the same
+     * Gradle fork that mocks {@code DefaultJsonDataService} then fails with
+     * {@code NoClassDefFoundError} (NeoCrudHandlerTest, for one).</p>
      */
     @Test
     @DisplayName("an entity WITH a tab never reaches the read hook")
@@ -5249,7 +5255,8 @@ class McpToolRouterRouteTest {
       setupEntityLookup(entity, mockTab());
 
       try (MockedStatic<McpHookExecutor> hookMock = mockStatic(McpHookExecutor.class);
-          MockedStatic<NeoHandlerLookup> lookupMock = mockStatic(NeoHandlerLookup.class)) {
+          MockedStatic<NeoHandlerLookup> lookupMock = mockStatic(NeoHandlerLookup.class);
+          MockedStatic<WeldUtils> weld = mockStatic(WeldUtils.class)) {
         lookupMock.when(() -> NeoHandlerLookup.forEntity(entity))
             .thenReturn(mock(NeoHandler.class));
 

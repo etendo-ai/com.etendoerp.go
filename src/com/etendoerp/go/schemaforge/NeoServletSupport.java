@@ -243,12 +243,17 @@ class NeoServletSupport {
     return enrichList(context, effective);
   }
 
-  /** A REST list {@code GET} goes through the {@link NeoListContributor}s; anything else is untouched. */
+  /**
+   * A REST {@code GET} goes through the {@link NeoListContributor}s: a list through
+   * {@link NeoListContributor#enrichList}, a read by id through {@link NeoListContributor#enrichRead}
+   * (ETP-6584). Anything else is untouched.
+   */
   private static NeoResponse enrichList(NeoContext context, NeoResponse response) {
-    if (context != null && "GET".equals(context.getHttpMethod()) && !context.isReadById()) {
-      return NeoListContributors.enrichList(context, response);
+    if (context == null || !"GET".equals(context.getHttpMethod())) {
+      return response;
     }
-    return response;
+    return context.isReadById() ? NeoListContributors.enrichRead(context, response)
+        : NeoListContributors.enrichList(context, response);
   }
 
   /**
