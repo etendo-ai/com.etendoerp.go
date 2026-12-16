@@ -474,13 +474,13 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
 
   private void applyGeneralChanges(AggregateState state, JSONObject general) {
     if (general.has("name")) {
-      state.schema.setName(trimmedOrNull(general.optString("name", null)));
+      state.schema.setName(textOf(general, "name"));
     }
     if (general.has("gAAP")) {
-      state.schema.setGAAP(trimmedOrNull(general.optString("gAAP", null)));
+      state.schema.setGAAP(textOf(general, "gAAP"));
     }
     if (general.has(FIELD_DESCRIPTION)) {
-      state.schema.setDescription(trimmedOrNull(general.optString(FIELD_DESCRIPTION, null)));
+      state.schema.setDescription(textOf(general, FIELD_DESCRIPTION));
     }
     // FIELD_ACCRUAL is intentionally NOT applied here: Etendo Go doesn't support Caja
     // (cash-basis) for taxes, so accrual must stay fixed to Devengo (ETP-5372). The
@@ -489,7 +489,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
     // negativos" checkbox was removed entirely from the General tab (ETP-4947). The
     // constant is still used by buildGeneral() to report the current persisted value.
     if (general.has(FIELD_CURRENCY) && !general.isNull(FIELD_CURRENCY)) {
-      String currencyId = trimmedOrNull(general.optString(FIELD_CURRENCY, null));
+      String currencyId = textOf(general, FIELD_CURRENCY);
       if (currencyId != null) {
         Currency currency = TenantOwnership.loadOwned(Currency.class, currencyId);
         if (currency == null) {
@@ -580,7 +580,7 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
 
     for (int i = 0; i < dimensions.length(); i++) {
       JSONObject item = dimensions.optJSONObject(i);
-      String id = item != null ? trimmedOrNull(item.optString("id", null)) : null;
+      String id = item != null ? textOf(item, "id") : null;
       AcctSchemaElement row = id != null ? byId.get(id) : null;
       if (row != null && item.has(FIELD_ACTIVE) && !LOCKED_DIMENSION_TYPES.contains(row.getType())) {
         if (bool(row.isMandatory()) && !item.optBoolean(FIELD_ACTIVE)) {
@@ -639,8 +639,13 @@ public class GeneralLedgerConfigurationHandler implements NeoHandler {
     return Boolean.TRUE.equals(value);
   }
 
-  private String trimmedOrNull(String value) {
-    return StringUtils.trimToNull(value);
+  /**
+   * The trimmed text at {@code key}, or {@code null} when it is absent, blank or JSON
+   * {@code null}. ETP-6561: {@code optString} turns JSON {@code null} into the string "null",
+   * which a client re-sending the aggregate it read would otherwise store.
+   */
+  private String textOf(JSONObject obj, String key) {
+    return obj.isNull(key) ? null : StringUtils.trimToNull(obj.optString(key, null));
   }
 
   private Object toCombinationId(Object combo) {

@@ -324,6 +324,36 @@ class NeoRecordVersionDiagnosticsTest {
     assertEquals("2026-08-28T12:30:15+02:00", NeoRecordVersion.forCore("2026-08-28T12:30:15+02:00"));
   }
 
+  @Test
+  @DisplayName("a trailing Z or z becomes +00:00, with or without a fraction; other values are untouched")
+  void forCoreRewritesTheZuluDesignator() {
+    assertEquals("2026-08-28T12:30:15+00:00", NeoRecordVersion.forCore("2026-08-28T12:30:15Z"));
+    assertEquals("2026-08-28T12:30:15+00:00", NeoRecordVersion.forCore("2026-08-28T12:30:15.123Z"));
+    assertEquals("2026-08-28T12:30:15+00:00", NeoRecordVersion.forCore("2026-08-28T12:30:15z"));
+    assertEquals("2026-12-16", NeoRecordVersion.forCore("2026-12-16"));
+    assertEquals("2026-08-28T12:30:15+02:00", NeoRecordVersion.forCore("2026-08-28T12:30:15+02:00"));
+  }
+
+  @Test
+  @DisplayName("core's own parse accepts the rewritten Z token and yields the same instant as +00:00")
+  void forCoreZuluTokenSurvivesCoreParse() throws Exception {
+    Date zulu = org.openbravo.service.json.JsonUtils.createDateTimeFormat().parse(
+        org.openbravo.service.json.JsonUtils.convertFromXSDToJavaFormat(
+            NeoRecordVersion.forCore("2026-08-28T12:30:15Z")));
+    Date offset = org.openbravo.service.json.JsonUtils.createDateTimeFormat().parse(
+        org.openbravo.service.json.JsonUtils.convertFromXSDToJavaFormat("2026-08-28T12:30:15+00:00"));
+    assertEquals(offset.getTime(), zulu.getTime());
+  }
+
+  @Test
+  @DisplayName("forCore(body, key) rewrites a Z token in place")
+  void forCoreOverloadRewritesZuluInPlace() throws Exception {
+    org.codehaus.jettison.json.JSONObject body =
+        new org.codehaus.jettison.json.JSONObject().put("updated", "2026-12-16T12:50:00Z");
+    NeoRecordVersion.forCore(body, "updated");
+    assertEquals("2026-12-16T12:50:00+00:00", body.getString("updated"));
+  }
+
   // ---------------------------------------------------------------------------------------------
   // isWellFormedToken, and which ERROR a malformed token logs (ETP-6561)
   // ---------------------------------------------------------------------------------------------

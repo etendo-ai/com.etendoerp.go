@@ -509,11 +509,17 @@ public final class NeoRecordVersion {
    * fails the whole write on them, so every write path hands core this form once NEO's own
    * check is done.
    *
+   * <p>ETP-6561: a trailing {@code Z} becomes {@code +00:00} too (see
+   * {@link #normalizeZoneDesignator}): core's repair turns {@code ...Z} into an unparseable
+   * {@code ...Z+0000}, so a token NEO had just accepted made the write fail with a ParseException.
+   *
    * @param token the {@code updated} value the client sent; may be {@code null}
-   * @return the same token without its fraction, or the input unchanged when it has none
+   * @return the same token without its fraction and with {@code Z} as {@code +00:00}, or the
+   *     input unchanged when it has neither
    */
   public static String forCore(String token) {
-    return token == null ? null : FRACTION.matcher(token).replaceFirst("$1");
+    return token == null ? null
+        : FRACTION.matcher(normalizeZoneDesignator(token)).replaceFirst("$1");
   }
 
   /**

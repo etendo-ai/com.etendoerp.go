@@ -625,6 +625,38 @@ class GeneralLedgerConfigurationHandlerTest {
   }
 
   @Test
+  @DisplayName("POST stores JSON null description and name as null, never the string \"null\"")
+  void postTreatsJsonNullAsNull() throws Exception {
+    wireOrgWithLedger();
+    wireLoadCriteria(Collections.emptyList());
+
+    JSONObject body = new JSONObject().put("general",
+        new JSONObject().put("description", JSONObject.NULL).put("name", JSONObject.NULL));
+
+    NeoResponse response = handler.handle(postCtx(ORG_ID, body));
+
+    assertEquals(200, response.getHttpStatus());
+    verify(schema).setDescription(null);
+    verify(schema, never()).setDescription("null");
+    verify(schema, never()).setName("null");
+  }
+
+  @Test
+  @DisplayName("POST trims a description and stores a blank one as null")
+  void postTrimsDescriptionAndNullsBlank() throws Exception {
+    wireOrgWithLedger();
+    wireLoadCriteria(Collections.emptyList());
+
+    handler.handle(postCtx(ORG_ID,
+        new JSONObject().put("general", new JSONObject().put("description", "  Foo "))));
+    verify(schema).setDescription("Foo");
+
+    handler.handle(postCtx(ORG_ID,
+        new JSONObject().put("general", new JSONObject().put("description", "   "))));
+    verify(schema).setDescription(null);
+  }
+
+  @Test
   @DisplayName("POST updates name and description together via applyGeneralChanges")
   void postUpdatesNameAndMultipleFields() throws Exception {
     wireOrgWithLedger();
