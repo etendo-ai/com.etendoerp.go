@@ -855,7 +855,9 @@ public class ToolRegistry {
             + "of sales orders only) and each names its parent. Use parentId to read one parent."));
     props.put("limit", numericProp(TYPE_INTEGER, "Maximum number of records to return (default 100)"));
     props.put("offset", numericProp(TYPE_INTEGER, "Number of records to skip for pagination"));
-    props.put("orderBy", stringProp("Column name to sort by, prefix with '-' for descending"));
+    props.put("orderBy", stringProp("Field name to sort by, as etendo_list returns it (a column "
+        + "name is also accepted); prefix with '-' for descending, comma-separate several. "
+        + "A field the entity does not expose is refused."));
     props.put(McpFieldProjection.PARAM_FIELDS, stringArrayProp(
         "Optional projection: return only these field names per row (e.g. "
             + "[\"documentNo\",\"businessPartner\",\"grandTotalAmount\"]). A FK's $_identifier "

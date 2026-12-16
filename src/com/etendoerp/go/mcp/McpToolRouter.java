@@ -544,7 +544,13 @@ public class McpToolRouter {
     params.put(JsonConstants.NOCOUNT_PARAMETER, "false");
 
     if (StringUtils.isNotBlank(orderBy)) {
-      params.put(JsonConstants.SORTBY_PARAMETER, McpQuerySupport.withIdTieBreak(orderBy));
+      // ETP-6104: a field core cannot resolve was a 500 or a silently unsorted page; refuse it here.
+      Entity dalEntity = ModelProvider.getInstance()
+          .getEntityByTableName(adTab.getTable().getDBTableName());
+      String sortBy = dalEntity == null ? orderBy
+          : McpSortResolver.resolve(orderBy, dalEntity, sfEntity, NeoPropertyPaths.of(fieldFilter),
+              entityName);
+      params.put(JsonConstants.SORTBY_PARAMETER, McpQuerySupport.withIdTieBreak(sortBy));
     }
     // ETP-5611: same default as the REST list — a child tab without orderBy follows the AD tab's
     // order-by instead of the random id order.
