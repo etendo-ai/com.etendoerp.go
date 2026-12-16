@@ -1738,6 +1738,10 @@ class McpToolRouterRouteTest {
           anyString())).thenReturn(mock(com.etendoerp.go.schemaforge.NeoFieldFilter.class));
       versionMock.when(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion.isStale(
           anyString(), anyString(), anyString(), any())).thenReturn(false);
+      // ETP-6561: the router refuses a malformed token through this check. The helper is mocked
+      // with its class, so it answers "well formed" here; its verdicts are NeoRecordVersion's tests.
+      versionMock.when(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion
+          .isWellFormedToken(any())).thenReturn(true);
 
       // refusalForUndeliveredDelegation is the router's second guard call: keep the real answer,
       // which reads the attribute the (stubbed) waiver sets on the probe context.
@@ -1801,6 +1805,49 @@ class McpToolRouterRouteTest {
       // The stale-record check sits right in front of the write: never reaching it means no write.
       versionMock.verify(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion.isStale(
           anyString(), anyString(), anyString(), any()), never());
+    }
+
+    @Test
+    @DisplayName("etendo_update with updated 'x' is refused as 422 invalid updated (ETP-6561)")
+    void malformedUpdatedIsRefusedBeforeAnyWork() throws Exception {
+      guardWaives();
+      versionMock.when(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion
+          .isWellFormedToken(any())).thenReturn(false);
+      for (String bad : new String[] { "x", "2026-10-22" }) {
+        JSONObject args = updateArgs(new JSONObject().put("sif", "v"));
+        args.put("updated", bad);
+
+        JSONObject result = router.route("etendo_update", args, WRITE_SCOPES);
+
+        assertTrue(result.getBoolean("isError"), result.toString());
+        JSONObject envelope = new JSONObject(contentText(result));
+        assertEquals(422, envelope.getInt("status"));
+        assertEquals("validation_error", envelope.getString("error"));
+        assertEquals("updated", envelope.getString("field"));
+        assertTrue(envelope.getString("detail").contains("not a timestamp"), envelope.toString());
+        assertTrue(envelope.getString("hint").contains("etendo_get"), envelope.toString());
+      }
+      versionMock.verify(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion.isStale(
+          anyString(), anyString(), anyString(), any()), never());
+      dispatcherMock.verifyNoInteractions();
+      guardMock.verify(() -> NeoActionRecordGuard.updateRefusalFor(any(SFEntity.class),
+          any(NeoContext.class)), never());
+    }
+
+    @Test
+    @DisplayName("etendo_update keeps the missing-argument refusal for a blank updated (ETP-6561)")
+    void blankUpdatedKeepsMissingArgumentRefusal() throws Exception {
+      for (String blank : new String[] { "", "null" }) {
+        JSONObject args = updateArgs(new JSONObject().put("sif", "v"));
+        args.put("updated", blank);
+
+        JSONObject envelope = new JSONObject(contentText(
+            router.route("etendo_update", args, WRITE_SCOPES)));
+
+        assertEquals(422, envelope.getInt("status"));
+        assertTrue(envelope.getString("detail").startsWith("Missing required argument"),
+            envelope.toString());
+      }
     }
 
     @Test

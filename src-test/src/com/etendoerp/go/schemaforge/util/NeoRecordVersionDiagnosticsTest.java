@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -30,8 +31,10 @@ import static com.etendoerp.go.schemaforge.util.NeoRecordVersionFixtures.RECORD_
 
 import java.util.Calendar;
 import java.util.Date;
+import java.util.List;
 import java.util.TimeZone;
 
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -40,6 +43,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.openbravo.dal.service.OBDal;
+
+import com.etendoerp.go.payment.TestLogCapture;
 
 /**
  * The zone-offset diagnostic and the route helper added to {@link NeoRecordVersion} by ETP-5255.
@@ -317,6 +322,78 @@ class NeoRecordVersionDiagnosticsTest {
   void forCoreDropsTheFraction() {
     assertEquals("2026-08-28T12:30:15+02:00", NeoRecordVersion.forCore("2026-08-28T12:30:15.581+02:00"));
     assertEquals("2026-08-28T12:30:15+02:00", NeoRecordVersion.forCore("2026-08-28T12:30:15+02:00"));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // isWellFormedToken, and which ERROR a malformed token logs (ETP-6561)
+  // ---------------------------------------------------------------------------------------------
+
+  @ParameterizedTest
+  @ValueSource(strings = { "x", "   ", "", "2026-10-22", "2026-08-28T12:30:15+02" })
+  @DisplayName("a blank, invented or date-only token is not well formed")
+  void malformedTokensAreNotWellFormed(String value) {
+    assertFalse(NeoRecordVersion.isWellFormedToken(value));
+  }
+
+  @Test
+  @DisplayName("a null token is not well formed")
+  void nullTokenIsNotWellFormed() {
+    assertFalse(NeoRecordVersion.isWellFormedToken(null));
+  }
+
+  /** Never stricter than the check: every shape the check parses, including offset-less. */
+  @ParameterizedTest
+  @ValueSource(strings = { "2026-10-22T17:21:04.014+00:00", "2026-10-22T17:21:04+00:00",
+      "2026-10-22T17:21:04Z", "2026-10-22T17:21:04+0200", "2026-10-22T17:21:04" })
+  @DisplayName("every shape the concurrency check can parse is well formed")
+  void parseableTokensAreWellFormed(String value) {
+    assertTrue(NeoRecordVersion.isWellFormedToken(value));
+  }
+
+  @Test
+  @DisplayName("isWellFormedToken logs nothing")
+  void isWellFormedTokenLogsNothing() {
+    TestLogCapture log = TestLogCapture.attachTo(NeoRecordVersion.class, Level.ERROR);
+    try {
+      NeoRecordVersion.isWellFormedToken("x");
+      NeoRecordVersion.isWellFormedToken(OFFSETLESS);
+    } finally {
+      log.detach();
+    }
+    assertTrue(log.messagesAt(Level.ERROR).isEmpty());
+  }
+
+  @Test
+  @DisplayName("a raw 'x' logs only the unparseable-guard ERROR, not the no-zone one")
+  void invalidTokenLogsOnlyTheUnparseableGuard() {
+    storedUpdatedIs(at("UTC", Calendar.AUGUST, 28, 12, 30, 15));
+    TestLogCapture log = TestLogCapture.attachTo(NeoRecordVersion.class, Level.ERROR);
+    boolean stale;
+    try {
+      stale = NeoRecordVersion.isStale(ENTITY, RECORD_ID, "x");
+    } finally {
+      log.detach();
+    }
+    List<String> errors = log.messagesAt(Level.ERROR);
+    assertFalse(stale);
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0).contains("Concurrency check DID NOT RUN"));
+    assertFalse(errors.get(0).contains("carries no zone offset"));
+  }
+
+  @Test
+  @DisplayName("an offset-less datetime still logs the no-zone ERROR")
+  void offsetlessTokenStillLogsTheNoZoneError() {
+    storedUpdatedIs(at("UTC", Calendar.AUGUST, 28, 12, 30, 15));
+    TestLogCapture log = TestLogCapture.attachTo(NeoRecordVersion.class, Level.ERROR);
+    try {
+      NeoRecordVersion.isStale(ENTITY, RECORD_ID, OFFSETLESS);
+    } finally {
+      log.detach();
+    }
+    List<String> errors = log.messagesAt(Level.ERROR);
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0).contains("carries no zone offset"));
   }
 
   // ---------------------------------------------------------------------------------------------

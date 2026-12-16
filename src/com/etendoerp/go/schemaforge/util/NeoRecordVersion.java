@@ -144,6 +144,30 @@ public final class NeoRecordVersion {
   }
 
   /**
+   * ETP-6561: whether {@code clientValue} is a timestamp the concurrency check can read, so a
+   * write entry point can refuse a malformed {@code updated} up front, naming the field, instead
+   * of letting it run the check unparsed (two ERROR lines) and fail in core with a generic error.
+   *
+   * <p>Uses the exact derivation {@link #isStale} parses ({@code forCore}, then
+   * {@link #repairedForCompare}), so it is never stricter than the check itself: a token the check
+   * accepts today is never refused here. Logs nothing; the caller reports the refusal.
+   *
+   * @param clientValue the {@code updated} value the caller sent
+   * @return {@code false} for a blank value or one that does not parse as a datetime
+   */
+  public static boolean isWellFormedToken(String clientValue) {
+    if (StringUtils.isBlank(clientValue)) {
+      return false;
+    }
+    try {
+      JsonUtils.createDateTimeFormat().parse(repairedForCompare(forCore(clientValue)));
+      return true;
+    } catch (ParseException | RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
    * As {@link #isStale(String, String, String)}, naming the endpoint in every line it logs.
    *
    * <p>ETP-5255: the DAL entity name alone does not identify the caller. Several endpoints write
@@ -267,7 +291,9 @@ public final class NeoRecordVersion {
   private static Date parseClientValue(String clientValue, String dalEntityName, String recordId,
       String requestPath) {
     String repaired = repairedForCompare(forCore(clientValue));
-    if (!hasZoneOffset(clientValue)) {
+    // ETP-6561: only a value with a time part can have lost its zone; anything else ('x', a bare
+    // date) is malformed, and the unparseable guard below says so without a second, wrong lead.
+    if (StringUtils.contains(clientValue, 'T') && !hasZoneOffset(clientValue)) {
       log.error("Client `updated` carries no zone offset — {}, entity '{}', record '{}', raw '{}',"
           + " repaired '{}', server timezone '{}'. This is NOT refused and NOT skipped: core's XSD"
           + " repair appends '+0000' rather than rejecting it, so the token parses cleanly and is"

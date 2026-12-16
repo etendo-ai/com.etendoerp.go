@@ -750,6 +750,10 @@ class NeoCrudHandler {
       NeoWriteRefusalLog.missingUpdated(context, FIELD_UPDATED);
       return buildMissingUpdatedResponse();
     }
+    if (!NeoRecordVersion.isWellFormedToken(updated)) {
+      NeoWriteRefusalLog.invalidUpdated(context, FIELD_UPDATED, updated);
+      return buildInvalidUpdatedResponse();
+    }
     return null;
   }
 
@@ -793,6 +797,31 @@ class NeoCrudHandler {
    */
   static final String STALE_RECORD_MESSAGE =
       "This record was modified by someone else after you read it. Your changes were not saved.";
+
+  /**
+   * ETP-6561: the 400 for an update whose {@code updated} is present but not a timestamp. Same flat
+   * IMP-5 shape and status as {@link #buildMissingUpdatedResponse()}, its own discriminator. Refused
+   * here, before the concurrency check, because a token that cannot be parsed means the check would
+   * not run and core would then fail on the same value with a generic error.
+   */
+  private NeoResponse buildInvalidUpdatedResponse() {
+    try {
+      JSONObject errorObj = new JSONObject();
+      errorObj.put(KEY_STATUS, HttpServletResponse.SC_BAD_REQUEST);
+      errorObj.put(KEY_ERROR, "invalid_updated");
+      errorObj.put(KEY_DETAIL, "The '" + FIELD_UPDATED + "' value is not a timestamp. Updates must"
+          + " carry the '" + FIELD_UPDATED + "' value of the record exactly as it was read.");
+      errorObj.put(KEY_FIELD, FIELD_UPDATED);
+      errorObj.put(KEY_HINT, "Re-read the record (GET the same URL, or etendo_get) and send back the"
+          + " '" + FIELD_UPDATED + "' value it returns, verbatim and unmodified. Never invent it.");
+      errorObj.put(KEY_SEE_ALSO, "docs(topic:\"updating records\")");
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, errorObj);
+    } catch (Exception fallback) {
+      log.warn("Could not build invalid_updated body: {}", fallback.getMessage());
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
+          "The '" + FIELD_UPDATED + "' value is not a timestamp");
+    }
+  }
 
   /**
    * ETP-5073 / DOC-04: the structured 400 returned when an update omits {@code updated}.

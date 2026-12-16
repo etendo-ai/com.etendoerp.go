@@ -30,6 +30,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
@@ -59,6 +60,8 @@ import org.openbravo.model.financialmgmt.accounting.coa.AcctSchemaElement;
 import org.openbravo.model.financialmgmt.accounting.coa.AcctSchemaGL;
 import org.openbravo.model.financialmgmt.accounting.coa.ElementValue;
 import org.openbravo.model.financialmgmt.calendar.Calendar;
+
+import com.etendoerp.go.schemaforge.util.NeoDateFormat;
 
 /**
  * Unit tests for {@link GeneralLedgerConfigurationHandler}.
@@ -391,6 +394,84 @@ class GeneralLedgerConfigurationHandlerTest {
 
     // The refreshed aggregate reflects the new value.
     assertEquals("New GL Name", aggregateRow(response).getJSONObject("general").getString("name"));
+  }
+
+  // ── `updated` concurrency token (ETP-6561) ───────────────────────────────────
+
+  private NeoContext getByIdCtx(String orgId, String recordId) {
+    return NeoContext.builder()
+        .httpMethod("GET")
+        .specName(SPEC)
+        .entityName(ENTITY)
+        .endpointType(NeoEndpointType.CRUD)
+        .recordId(recordId)
+        .queryParams(Map.of("selectedOrgId", orgId))
+        .build();
+  }
+
+  @Test
+  @DisplayName("GET by id falls through to the generic read (null) and loads no state")
+  void getByIdFallsThroughWithoutLoadingState() {
+    wireOrgWithLedger();
+    wireLoadCriteria(Collections.emptyList());
+
+    assertNull(handler.handle(getByIdCtx(ORG_ID, LEDGER_ID)));
+
+    verify(obDal, never()).get(Organization.class, ORG_ID);
+    verify(obDal, never()).createCriteria(AcctSchemaGL.class);
+  }
+
+  @Test
+  @DisplayName("GET list carries the audit token of the general and generalAccounts rows")
+  void getListCarriesUpdatedOnBothSections() throws Exception {
+    wireOrgWithLedger();
+    wireLoadCriteria(Collections.emptyList());
+    Date schemaUpdated = new Date(1_700_000_000_123L);
+    Date glUpdated = new Date(1_700_000_500_456L);
+    when(schema.getUpdated()).thenReturn(schemaUpdated);
+    when(generalAccounts.getUpdated()).thenReturn(glUpdated);
+
+    JSONObject row = aggregateRow(handler.handle(getCtx(ORG_ID)));
+
+    assertEquals(NeoDateFormat.toAuditToken(schemaUpdated),
+        row.getJSONObject("general").getString("updated"));
+    assertEquals(NeoDateFormat.toAuditToken(glUpdated),
+        row.getJSONObject("generalAccounts").getString("updated"));
+  }
+
+  @Test
+  @DisplayName("GET list omits `updated` when the row has none (null-safe)")
+  void getListOmitsUpdatedWhenNull() throws Exception {
+    wireOrgWithLedger();
+    wireLoadCriteria(Collections.emptyList());
+    when(schema.getUpdated()).thenReturn(null);
+    when(generalAccounts.getUpdated()).thenReturn(null);
+
+    JSONObject row = aggregateRow(handler.handle(getCtx(ORG_ID)));
+
+    assertFalse(row.getJSONObject("general").has("updated"));
+    assertFalse(row.getJSONObject("generalAccounts").has("updated"));
+  }
+
+  @Test
+  @DisplayName("POST whose sections echo `updated` still saves; the key is ignored")
+  void postIgnoresEchoedUpdated() throws Exception {
+    wireOrgWithLedger();
+    wireLoadCriteria(Collections.emptyList());
+    when(schema.getName()).thenReturn("New GL Name");
+
+    JSONObject body = new JSONObject()
+        .put("general", new JSONObject().put("name", "New GL Name")
+            .put("updated", "2026-10-22T17:21:04.014+00:00"))
+        .put("generalAccounts", new JSONObject().put("updated", "x"));
+
+    NeoResponse response = handler.handle(postCtx(ORG_ID, body));
+
+    assertEquals(200, response.getHttpStatus());
+    verify(schema).setName("New GL Name");
+    verify(obDal).save(schema);
+    verify(obDal).flush();
+    verify(sessionHandler, never()).rollback();
   }
 
   @Test

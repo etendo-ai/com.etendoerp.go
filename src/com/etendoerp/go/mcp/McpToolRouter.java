@@ -1132,6 +1132,9 @@ public class McpToolRouter {
       throw McpRoutingException.missingArgument(
           "Missing required argument: " + McpConstants.PARAM_UPDATED, McpConstants.PARAM_UPDATED);
     }
+    if (!NeoRecordVersion.isWellFormedToken(updated)) {
+      throw McpRoutingException.invalidUpdated(McpConstants.PARAM_UPDATED);
+    }
 
     SFSpec spec = McpToolRouterSupport.findActiveSpecByName(specName);
     SFEntity sfEntity = McpToolRouterSupport.resolveIncludedEntityOrExplain(spec, entityName);
