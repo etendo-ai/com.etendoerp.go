@@ -18200,7 +18200,7 @@ Reactivating (`documentAction=RE`) a sales or purchase invoice whose payment-sch
 remittance is refused **before anything is touched** (before `ReactivationUnpost`): until now the SPA
 un-posted, then `RE` died on the `rem_remline_finpayschdet` foreign key (or Classic answered "La factura tiene
 pagos relacionados. <payment no>", the number of the payment, not of the remittance). The fiscal reason
-(ETP-5745) is evaluated first; the remittance one only when the fiscal one does not apply. Condition: an
+(ETP-5745) is evaluated first, then `tbaiSent` (ETP-6759, below); the remittance one only when neither applies. Condition: an
 **active** `REM_RemittanceLine` of a remittance whose `remittanceStatus` is not `AN` that points to the invoice
 by either path: `FIN_Payment_ScheduleDetail_ID` (draft remittance, `PE`) or `FIN_Payment_ID` (processed: the
 payment's details link back to the invoice's schedule details). It is a data fact, so it applies with or
