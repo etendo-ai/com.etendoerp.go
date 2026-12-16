@@ -479,7 +479,7 @@ public class ClassicMessageRemapTest {
         + "factura) y vuelve a intentarlo."));
   }
 
-  /** ETP-6759: the check of a line with only an exempt withholding also keeps the tax name. */
+  /** ETP-6759: the check of a line with only a withholding also keeps the tax name. */
   @Test
   public void theTicketBaiWithholdingWithoutBaseCheckKeepsTheTaxName() {
     String classic = "El impuesto %s solo tiene la retención y ningún impuesto que"
