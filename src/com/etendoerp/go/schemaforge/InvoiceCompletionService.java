@@ -93,7 +93,10 @@ import org.openbravo.service.db.DalConnectionProvider;
  *       entities by id.</li>
  *   <li>The rollback on failure is what makes create-and-confirm all-or-nothing: creation handlers
  *       only {@code flush()}, never commit, so a failed completion reverts the header, its lines,
- *       the discount line, the line links and the document-number sequence advance together.</li>
+ *       the discount line, the line links and the document-number sequence advance together.
+ *       Since ETP-6520 that rollback is made here, explicitly, on EVERY non-success answer
+ *       (unless a batch owns the transaction): the process does not roll back by itself when a
+ *       hook refuses, and the purchase auto-matching hook has already written by then.</li>
  * </ul>
  */
 final class InvoiceCompletionService {
@@ -128,6 +131,26 @@ final class InvoiceCompletionService {
    * (ETP-6060) instead of answering it, for the creation handlers that map it themselves.
    */
   private static NeoResponse completeOrRefuse(String invoiceId, OBContext obContext) {
+    return discardUnlessCompleted(completeUnguarded(invoiceId, obContext));
+  }
+
+  /**
+   * ETP-6520: on any answer that is not a success, discards what this transaction wrote (unless a
+   * batch owns it, which rolls back the whole set itself). The completion process closes the
+   * session by itself on most failures, but NOT when a {@code ProcessInvoiceHook.preProcess}
+   * refuses, nor on the business-partner currency check that follows the hooks: there it returns
+   * without a rollback, so whatever an earlier hook wrote (the purchase auto-matching links and
+   * split lines) would otherwise stay in a transaction the REST / MCP caller never rolls back.
+   * Harmless where the process already rolled back: a rollback on a closed session is a no-op.
+   */
+  private static NeoResponse discardUnlessCompleted(NeoResponse response) {
+    if (response.getHttpStatus() != HttpServletResponse.SC_OK) {
+      NeoErrorResponses.rollbackUnlessBatchOwned();
+    }
+    return response;
+  }
+
+  private static NeoResponse completeUnguarded(String invoiceId, OBContext obContext) {
     if (StringUtils.isBlank(invoiceId)) {
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
           "Missing invoice record id for completion");

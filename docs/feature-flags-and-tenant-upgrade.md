@@ -202,6 +202,7 @@ Declare every flag's key as a constant on `GoFeatureFlags` and add its row here.
 | `copilot-native-support` | `etendo.go.flags.copilot-native-support` | `ETGO_FLAG_COPILOT_NATIVE_SUPPORT` | absent ⇒ **`false`** (the Copilot keeps consulting ValerIA; only counts with `unified-support-copilot` on). Placeholder TTL 2027-03-31 |
 | `support-ticket-on-escalation-only` | `etendo.go.flags.support-ticket-on-escalation-only` | `ETGO_FLAG_SUPPORT_TICKET_ON_ESCALATION_ONLY` | absent ⇒ **`false`** (ValerIA opens a ticket on the first answered turn, as before). Placeholder TTL 2027-03-31 |
 | `support-direct-escalation` | `etendo.go.flags.support-direct-escalation` | `ETGO_FLAG_SUPPORT_DIRECT_ESCALATION` | absent ⇒ **`false`** (ValerIA offers to escalate, as before). Placeholder TTL 2027-03-31 |
+| `purchase-invoice-auto-matching` | `etendo.go.flags.purchase-invoice-auto-matching` | `ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING` | absent ⇒ **`false`** (completing a purchase invoice links nothing and the Invoice Inbox confirm answers `matching: []`: the completion as before ETP-6520; per account on a hosted arm only; TTL in the schema_forge registry) — see its section below |
 | *(pattern for a new flag)* | `etendo.go.flags.<key>` | `ETGO_FLAG_<KEY>` | absent ⇒ **`false`** |
 
 `bp-portal-link` (ETP-5267, extended in ETP-6209) decides whether a sales document email —
@@ -1084,6 +1085,38 @@ list of gated requests is `ConversionRateFlagGate`):
 `etgoRateStatus` column. **Known gap:** the entity's `DELETE` method comes from configuration
 (`ETGO_SF_ENTITY`), so `etendo_delete` still lists the spec while the flag is off; the call is
 refused with the 403 above.
+
+### `purchase-invoice-auto-matching` (ETP-6520) — backend-only, per account, off by default
+
+Gates the **automatic matching of a purchase invoice's lines to vendor receipt and order lines** on
+completion, and the per-line `matching` result of the Invoice Inbox confirm answer. Positive polarity:
+`true` = the engine runs. Default and every failure = `false`, the completion as it was before ETP-6520.
+Registry id and key: `purchase-invoice-auto-matching` (the TTL lives in the schema_forge entry).
+
+**What it gates, on every channel** (REST single and batch, MCP, the Inbox confirm and the classic window all
+complete through `ProcessInvoiceUtil`): `InvoiceCompletionMatchingHook` does nothing, so no link, no split line and
+no `M_MatchInv` / `M_MatchPO` from the engine; and the Inbox confirm answer carries `matching: []`
+(`PurchaseInvoiceMatchingReport.forInvoiceOrEmpty`), also on `alreadyConfirmed`, even for lines a user linked by
+hand. The details of the engine are in `neo-headless.md` (Invoice Inbox, *Purchase invoice auto-matching*).
+
+**The one gate.** `PurchaseInvoiceAutoMatchingFlag` is the only reader of
+`GoFeatureFlags.FLAG_PURCHASE_INVOICE_AUTO_MATCHING`. `isEnabled()` evaluates for the account of the user
+completing the invoice (`GoAccountResolver.currentAccountEmail()`, published lowercase as `email`) and their tenant
+(`clientId`), never with an environment-wide context. Every completion runs synchronously on the user's request
+thread, so the account resolves inside `preProcess`; a thread with no resolvable account (an admin user with no
+`ETGO_ACCOUNT`) reads off, never on.
+
+**Targeting.** Per account on the hosted arms: write Datadog rules on the lowercase `email` attribute only. Locally
+the flag is a plain per-environment boolean, with no per-account notion.
+
+**Turning it on locally** (the whole environment, so also for `goadmin`): add
+`feature-flag purchase-invoice-auto-matching=true` to the worktree's `worktree.conf` and run `local-env up` (it writes
+`export ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING=true` into `build/local-env/env`, which Tomcat inherits, and restarts
+the backend configuration), or set `etendo.go.flags.purchase-invoice-auto-matching=true` in `Openbravo.properties`
+and restart Tomcat.
+
+**Rollout prerequisite:** create the boolean setting in Datadog (default `false`) before targeting anyone on a shared
+environment; an undefined key reads `false`, exactly like "off".
 
 ### `dynamic-tax-report` (ETP-6618) — backend-only, per account, off by default
 

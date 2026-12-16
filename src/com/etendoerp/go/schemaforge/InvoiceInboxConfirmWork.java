@@ -138,14 +138,31 @@ final class InvoiceInboxConfirmWork {
     final boolean createdVendor;
     final int createdProducts;
     final boolean totalMismatch;
+    /**
+     * ETP-6520: what the purchase auto-matching left on each line of the committed invoice, read
+     * from the persisted rows ({@link PurchaseInvoiceMatchingReport}); {@code null} when the
+     * producer did not read it, in which case {@link #matchingOrRead()} reads it.
+     */
+    final JSONArray matching;
 
     Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
         boolean totalMismatch) {
+      this(invoiceId, adjusted, createdVendor, createdProducts, totalMismatch, null);
+    }
+
+    Done(String invoiceId, boolean adjusted, boolean createdVendor, int createdProducts,
+        boolean totalMismatch, JSONArray matching) {
       this.totalMismatch = totalMismatch;
       this.invoiceId = invoiceId;
       this.adjusted = adjusted;
       this.createdVendor = createdVendor;
       this.createdProducts = createdProducts;
+      this.matching = matching;
+    }
+
+    /** The per-line matching of the invoice: the one this unit read, else read now; never null. */
+    JSONArray matchingOrRead() {
+      return matching != null ? matching : PurchaseInvoiceMatchingReport.forInvoiceOrEmpty(invoiceId);
     }
   }
 
@@ -197,7 +214,10 @@ final class InvoiceInboxConfirmWork {
       work.completeInvoice(invoiceId);
       // From here the unit is committed: nothing below may fail the confirmation.
       afterCommit();
-      return new Done(invoiceId, adjusted, work.createdVendor, work.productIds.size(), mismatch);
+      // Read-only, and never failing: it is information about a document already committed.
+      JSONArray matching = PurchaseInvoiceMatchingReport.forInvoiceOrEmpty(invoiceId);
+      return new Done(invoiceId, adjusted, work.createdVendor, work.productIds.size(), mismatch,
+          matching);
     } catch (JSONException | IOException e) {
       log.warn("Inbox confirm: the unit failed: {}", e.getMessage());
       throw new Stop(InvoiceInboxFailureDetail.of(InvoiceInboxFailureDetail.COMPLETION_ERROR));

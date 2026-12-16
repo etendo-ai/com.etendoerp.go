@@ -449,4 +449,88 @@ class InvoiceInboxConfirmSeedsTest {
     assertArrayEquals(new String[] {"", ""}, InvoiceInboxConfirmSeeds.splitStreetAndNumber("  "));
     assertArrayEquals(new String[] {"", ""}, InvoiceInboxConfirmSeeds.splitStreetAndNumber(null));
   }
+
+  @Test
+  @DisplayName("ETP-6361: flag OFF sends address2 as addressLine2 and omits it when blank or absent")
+  void addressLine2IsSentWhenTheFlagIsOff() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(false)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject with = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle 1").put("address2", " Piso 2 "), "C_ES");
+      JSONObject blank = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle 1").put("address2", "  "), "C_ES");
+      JSONObject absent = InvoiceInboxConfirmSeeds.addressBody(
+          new JSONObject().put("address", "Calle 1"), "C_ES");
+
+      assertEquals("Calle 1", with.getString("addressLine1"));
+      assertEquals("Piso 2", with.getString("addressLine2"));
+      assertFalse(blank.has("addressLine2"));
+      assertFalse(absent.has("addressLine2"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON ignores address2 silently")
+  void addressLine2IsIgnoredWhenTheFlagIsOn() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 45").put("address2", "Piso 2"), "C_ES");
+
+      assertFalse(body.has("addressLine2"));
+      assertEquals("Calle Mayor", body.getString("streetName"));
+      assertEquals("45", body.getString("buildingNumber"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, blank number: the confirm-time split sends the floor fragment as buildingName")
+  void theFallbackSplitSendsTheFloorFragmentAsBuildingName() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 10, 2ºB"), "C_ES");
+
+      assertEquals("Calle Mayor", body.getString("streetName"));
+      assertEquals("10", body.getString("buildingNumber"));
+      assertEquals("2ºB", body.getString("buildingName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, blank number and a typed buildingName: the typed name wins over the split detail")
+  void aTypedBuildingNameWinsOverTheSplitDetail() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Mayor 10, 2ºB").put("buildingName", "Torre Norte"), "C_ES");
+
+      assertEquals("10", body.getString("buildingNumber"));
+      assertEquals("Torre Norte", body.getString("buildingName"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6361: flag ON, blank number: the postal code and city are stripped from the line before the split")
+  void theFallbackSplitStripsTheLocality() throws Exception {
+    try (MockedStatic<GoAccountResolver> accounts = mockStatic(GoAccountResolver.class);
+        MockedStatic<GoFeatureFlags> flags = stubStructuredAddressFlag(true)) {
+      accounts.when(GoAccountResolver::currentAccountEmail).thenReturn("acme@example.com");
+
+      JSONObject body = InvoiceInboxConfirmSeeds.addressBody(new JSONObject()
+          .put("address", "Calle Alcalá 120, 28009 Madrid").put("postalCode", "28009")
+          .put("city", "Madrid"), "C_ES");
+
+      assertEquals("Calle Alcalá", body.getString("streetName"));
+      assertEquals("120", body.getString("buildingNumber"));
+    }
+  }
 }

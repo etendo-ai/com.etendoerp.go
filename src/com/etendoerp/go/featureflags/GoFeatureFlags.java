@@ -661,6 +661,30 @@ public final class GoFeatureFlags {
   public static final String FLAG_CURRENCY_CONVERSION_V2 = "currency-conversion-v2";
 
   /**
+   * ETP-6520 — the automatic matching of a PURCHASE invoice's lines to vendor receipt and purchase
+   * order lines when the invoice is completed ({@code InvoiceCompletionMatchingHook}), and the
+   * per-line {@code matching} result the Invoice Inbox confirm answers. Positive polarity:
+   * {@code true} = the engine runs; the default and every failure read {@code false}, which is the
+   * completion as it was before ETP-6520 (nothing linked, {@code matching: []}).
+   *
+   * <p><b>What it gates.</b> Everything of the feature, on every channel (REST, batch, MCP, the
+   * Inbox confirm and the classic window, all of which complete through
+   * {@code ProcessInvoiceUtil}): the hook does nothing, and the Inbox answer carries
+   * {@code matching: []} even for lines a user linked by hand.
+   *
+   * <p><b>One reader.</b> Only {@code PurchaseInvoiceAutoMatchingFlag} reads this key, evaluated
+   * per request and never cached. <b>Targeted per account</b>: the {@code ETGO_ACCOUNT} email of the
+   * user completing the invoice plus their tenant ({@code clientId}); no account, no email or a
+   * failed lookup reads off. Locally {@code etendo.go.flags.purchase-invoice-auto-matching} /
+   * {@code ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING}.
+   *
+   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}; the SPA only shows what the
+   * answer carries.
+   */
+  public static final String FLAG_PURCHASE_INVOICE_AUTO_MATCHING =
+      "purchase-invoice-auto-matching";
+
+  /**
    * ETP-6618 — the <b>Tax Report</b> on the dynamic report engine. Positive polarity: {@code true}
    * = the new behaviour; the default and every failure read {@code false}, which is the Tax Report
    * as it was before ETP-6618.
