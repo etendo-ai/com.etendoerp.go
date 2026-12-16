@@ -675,6 +675,8 @@ com.etendoerp.go.startup.TemplateRoleAccessStartupTest
 com.etendoerp.go.startup.UsageAggregationScheduleStartupTest
 com.etendoerp.go.support.SupportAppContextTest
 com.etendoerp.go.support.SupportAttachmentStoreTest
+com.etendoerp.go.support.SupportBffAuthTest
+com.etendoerp.go.support.SupportCodeSearchTest
 com.etendoerp.go.support.SupportConversationsServletTest
 com.etendoerp.go.support.SupportCopilotTranscriptChatTest
 com.etendoerp.go.support.SupportDiagnosticsTest
@@ -683,6 +685,9 @@ com.etendoerp.go.support.SupportIntegrationClientTest
 com.etendoerp.go.support.SupportJiraAttachmentsTest
 com.etendoerp.go.support.SupportJiraEscalationTest
 com.etendoerp.go.support.SupportJiraWebhookHandlerTest
+com.etendoerp.go.support.SupportRegexRewritesTest
+com.etendoerp.go.support.SupportRoadmapTest
+com.etendoerp.go.support.SupportUserFeaturesTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest
 com.etendoerp.go.supportaccess.SupportAccessServiceTest
 com.etendoerp.go.supportaccess.SupportHandoffServiceTest

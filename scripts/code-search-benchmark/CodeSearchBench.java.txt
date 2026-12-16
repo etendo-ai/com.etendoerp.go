@@ -1,0 +1,103 @@
+package com.etendoerp.go.support;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.*;
+import org.codehaus.jettison.json.*;
+
+/** Benchmark of the code search: hit@5 and noise per question and input variant. Disk cache of GitHub answers. */
+public class CodeSearchBench {
+  static final Path CACHE = Paths.get(System.getProperty("bench.cache", "/tmp/bench-cache"));
+  static long lastReal = 0;
+  static int realCalls = 0;
+
+  static String sha(String s) throws Exception {
+    byte[] h = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+    StringBuilder b = new StringBuilder(); for (byte x : h) b.append(String.format("%02x", x)); return b.toString();
+  }
+
+  public static void main(String[] args) throws Exception {
+    Files.createDirectories(CACHE);
+    String mode = args[0]; // old | new
+    String fixture = args[1];
+    String token = System.getenv("ETGO_SUPPORT_GITHUB_TOKEN");
+    SupportDiagnosticsConfig config = SupportDiagnosticsConfig.builder().githubToken(token).githubRepo("etendo-ai/etendo-ai")
+        .roadmapOwner("etendo-ai").roadmapNumber(1).build();
+    SupportDiagnostics.Http real = SupportDiagnostics.http;
+    SupportDiagnostics.http = (method, url, headers, body, timeout) -> {
+      try {
+        Path f = CACHE.resolve(sha(url));
+        if (Files.exists(f)) { String[] p = new String(Files.readAllBytes(f), StandardCharsets.UTF_8).split("\n", 2); return new SupportDiagnostics.Reply(Integer.parseInt(p[0]), p.length > 1 ? p[1] : ""); }
+        long wait = 7000 - (System.currentTimeMillis() - lastReal); if (wait > 0) Thread.sleep(wait);
+        SupportDiagnostics.Reply r = real.exec(method, url, headers, body, Duration.ofSeconds(20)); lastReal = System.currentTimeMillis(); realCalls++;
+        if (r.status == 429 || r.status == 403) { System.err.println("rate limited, waiting 65s: " + r.status); Thread.sleep(65000); r = real.exec(method, url, headers, body, Duration.ofSeconds(20)); lastReal = System.currentTimeMillis(); }
+        if (r.ok()) Files.write(f, (r.status + "\n" + r.body).getBytes(StandardCharsets.UTF_8));
+        return r;
+      } catch (Exception e) { return new SupportDiagnostics.Reply(-1, ""); }
+    };
+    JSONObject fx = new JSONObject(new String(Files.readAllBytes(Paths.get(fixture)), StandardCharsets.UTF_8));
+    JSONArray qs = fx.getJSONArray("questions");
+    Map<String, int[]> totals = new LinkedHashMap<>();
+    for (int i = 0; i < qs.length(); i++) {
+      JSONObject q = qs.getJSONObject(i);
+      Set<String> expected = new HashSet<>();
+      boolean reachable = q.optBoolean("reachable", false);
+      if (!reachable && System.getProperty("bench.only") != null) continue;
+      JSONArray exp = q.optJSONArray("expected_indexed");
+      for (int k = 0; exp != null && k < exp.length(); k++) expected.add(exp.getJSONObject(k).getString("path"));
+      Map<String, Object> variants = new LinkedHashMap<>();
+      JSONArray old = q.getJSONArray("old_style_queries");
+      variants.put("old-q1", old.getString(0));
+      variants.put("old-q2", old.getString(1));
+      variants.put("terms-en", list(q.getJSONArray("model_terms")));
+      variants.put("terms-es", list(q.getJSONArray("model_terms_es")));
+      if (System.getProperty("bench.only") == null) variants.put("oracle", list(q.getJSONArray("oracle_terms")));
+      StringBuilder line = new StringBuilder(q.getString("id") + " ");
+      for (Map.Entry<String, Object> v : variants.entrySet()) {
+        SupportCodeSearch.reset();
+        JSONObject out;
+        String q0 = v.getValue() instanceof String ? (String) v.getValue() : String.join(" ", (List<String>) v.getValue());
+        if (mode.equals("old")) out = oldSearch(q0, config);
+        else if (v.getValue() instanceof String) out = SupportCodeSearch.search(null, q.optString("area", null), (String) v.getValue(), config);
+        else out = SupportCodeSearch.search((List<String>) v.getValue(), q.optString("area", null), null, config);
+        JSONArray res = out.getJSONArray("results");
+        int hit = 0, noise = 0, rank = 0;
+        for (int r = 0; r < res.length(); r++) {
+          String path = res.getJSONObject(r).getString("path");
+          if (expected.contains(path) && hit == 0) { hit = 1; rank = r + 1; }
+          if (SupportCodeRanker.kind(path, false) < 0.8) noise++;
+        }
+        line.append(String.format("%s:%s/n%d  ", v.getKey(), !reachable ? "(unreach)" : hit == 1 ? "HIT@" + rank : "miss", noise));
+        int[] t = totals.computeIfAbsent(v.getKey(), k -> new int[4]); t[0] += hit; t[1] += noise; t[2] += res.length(); if (reachable) t[3]++;
+        if (System.getProperty("bench.verbose") != null) { System.out.println("  [" + v.getKey() + "] " + out.getString("status") + " " + q0); for (int r = 0; r < res.length(); r++) System.out.println("     " + res.getJSONObject(r).getString("repo").replace("etendo-ai/", "") + ":" + res.getJSONObject(r).getString("path")); }
+      }
+      System.out.println(line);
+    }
+    System.out.println("TOTAL (hit@5 of 10, noise results of results) " + mode);
+    for (Map.Entry<String, int[]> e : totals.entrySet()) System.out.println("  " + e.getKey() + ": hit@5=" + e.getValue()[0] + "/" + e.getValue()[3] + " (reachable) noise=" + e.getValue()[1] + "/" + e.getValue()[2]);
+    System.out.println("real GitHub calls: " + realCalls);
+  }
+
+  static List<String> list(JSONArray a) throws Exception { List<String> l = new ArrayList<>(); for (int i = 0; i < a.length(); i++) l.add(a.getString(i)); return l; }
+
+  /** The code of the first implementation: one AND of the words, five files in GitHub's order. */
+  static JSONObject oldSearch(String query, SupportDiagnosticsConfig config) throws Exception {
+    List<String> words = SupportCodeSearch.words(query);
+    String q = String.join(" ", words) + " org:" + config.roadmapOwner;
+    String url = SupportGithubInsights.API_BASE + "/search/code?per_page=5&q=" + java.net.URLEncoder.encode(q, StandardCharsets.UTF_8);
+    Map<String, String> headers = SupportGithubInsights.headers(config);
+    headers.put("Accept", "application/vnd.github.text-match+json");
+    SupportDiagnostics.Reply reply = SupportDiagnostics.http.exec("GET", url, headers, null, SupportDiagnostics.HTTP_TIMEOUT);
+    JSONArray out = new JSONArray();
+    if (reply.ok()) {
+      JSONArray items = new JSONObject(reply.body).optJSONArray("items");
+      for (int i = 0; items != null && i < items.length() && out.length() < 5; i++) {
+        JSONObject it = items.getJSONObject(i);
+        out.put(new JSONObject().put("repo", it.getJSONObject("repository").getString("full_name")).put("path", it.getString("path")));
+      }
+    }
+    return new JSONObject().put("status", reply.ok() ? "found" : "unavailable").put("results", out);
+  }
+}

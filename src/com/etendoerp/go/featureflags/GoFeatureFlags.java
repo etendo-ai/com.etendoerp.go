@@ -471,6 +471,91 @@ public final class GoFeatureFlags {
    */
   public static final String FLAG_SUPPORT_DIRECT_ESCALATION = "support-direct-escalation";
   /**
+   * Epic ETP-3504 (12-14) — <b>roadmap tool and support tickets for ideas and reports</b> in the
+   * Copilot's native support: the AI BFF gets {@code check_roadmap} ({@code POST /sws/support/roadmap}: a
+   * complete GitHub Projects v2 roadmap lookup with the real status of each item), and a product idea or a
+   * failure the user reports reaches support as an EGS Jira ticket ({@code kind} {@code suggestion} /
+   * {@code bug} of the escalation) instead of only a usage-telemetry row. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}: with that one off this reads off too. Off (the default and
+   * every failure), the roadmap keeps being the short per-turn prefetch of {@code /diagnostics} and the
+   * escalation refuses the two new kinds.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code supportRoadmapTool} by {@code GET /sws/support/capabilities} (read by the AI BFF with the
+   * user's own credential). Locally {@code etendo.go.flags.support-roadmap-tool} /
+   * {@code ETGO_FLAG_SUPPORT_ROADMAP_TOOL}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_ROADMAP_TOOL = "support-roadmap-tool";
+  /**
+   * Epic ETP-3504 (12-14) — <b>answer-quality prompt rules</b> of the Copilot's native support (read the
+   * whole message, check the configuration before recommending a change, no closing offer in every answer,
+   * no claims about what the team knows or plans without a tool result). Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}. Off (the default and every failure), the prompt is byte for
+   * byte the old one.
+   *
+   * <p><b>Backend-only.</b> Evaluated per account by {@code SupportFeatureFlags} and published as
+   * {@code supportAnswerQuality} by {@code GET /sws/support/capabilities}. Locally
+   * {@code etendo.go.flags.support-answer-quality} / {@code ETGO_FLAG_SUPPORT_ANSWER_QUALITY}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_ANSWER_QUALITY = "support-answer-quality";
+  /**
+   * Epic ETP-3504 (12-14) — <b>one structured diagnostics log line per turn</b> in the AI BFF (chat id,
+   * model, duration, finish reason, tool calls with duration and outcome; never message text, tool
+   * arguments, emails or tokens). Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportTurnLogging} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-turn-logging} / {@code ETGO_FLAG_SUPPORT_TURN_LOGGING}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_TURN_LOGGING = "support-turn-logging";
+  /**
+   * Epic ETP-3504 (12-14) — the Copilot's native support runs on the <b>stronger model</b> the AI BFF reads from
+   * its {@code SUPPORT_STRONG_MODEL} environment variable (intended value {@code anthropic/claude-sonnet-5-5})
+   * instead of {@code OPENCODE_MODEL}. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportStrongModel} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-strong-model} / {@code ETGO_FLAG_SUPPORT_STRONG_MODEL}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_STRONG_MODEL = "support-strong-model";
+  /**
+   * Epic ETP-3504 (12-14) — <b>read-only code access</b> for the Copilot's native support: the AI BFF gets the
+   * internal {@code search_code} tool, served by {@code POST /sws/support/code-search} (GitHub code search
+   * restricted to the product organization, secrets masked). Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportCodeSearch} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-code-search} / {@code ETGO_FLAG_SUPPORT_CODE_SEARCH}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_CODE_SEARCH = "support-code-search";
+  /**
+   * Epic ETP-3504 (12-15) — <b>the product features the user already has</b>, for the Copilot's native support.
+   * The roadmap says "in progress" or "beta" for features that are already switched on for the account, and the
+   * agent cannot see product flags. On: {@code POST /sws/support/features} (AI BFF only) answers the state of every
+   * product flag for the caller's account ({@code SupportUserFeatures}), and {@code POST /sws/support/roadmap} adds
+   * to each item the flag it matches and whether it is enabled for the user. Only meaningful on top of
+   * {@link #FLAG_COPILOT_NATIVE_SUPPORT}; off, the endpoint answers 404 and the roadmap answer is unchanged.
+   *
+   * <p><b>Backend-only.</b> Published as {@code supportUserFeatures} by {@code GET /sws/support/capabilities}.
+   * Locally {@code etendo.go.flags.support-user-features} / {@code ETGO_FLAG_SUPPORT_USER_FEATURES}. TTL
+   * 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_USER_FEATURES = "support-user-features";
+  /**
+   * Epic ETP-3504 (12-15) — <b>verified ticket creation</b> of the support escalation. Jira sometimes creates
+   * the ticket but the answer does not arrive in time (the 8 s create timeout), and the user was told the
+   * escalation failed. On: the create call waits longer, carries a unique reference in the ticket description
+   * and, when it times out or fails in transport (or with a 5xx), looks the ticket up by that reference before
+   * reporting a failure; an idea or a failure report repeated within minutes for the same chat returns the
+   * ticket it already opened. Only meaningful on top of {@link #FLAG_COPILOT_NATIVE_SUPPORT}.
+   *
+   * <p><b>Backend-only.</b> Locally {@code etendo.go.flags.support-jira-create-verify} /
+   * {@code ETGO_FLAG_SUPPORT_JIRA_CREATE_VERIFY}. TTL 2027-03-31, provisional.
+   */
+  public static final String FLAG_SUPPORT_JIRA_CREATE_VERIFY = "support-jira-create-verify";
+  /**
    * ETP-5581 — the automatic <b>bounce-pair suggestions</b> of the bank reconciliation of
    * PSD2-synced financial accounts. A bounce is an outgoing bank-statement line plus the line that
    * reverses it (same amount, opposite sign). Positive polarity: {@code true} = suggestions on;
