@@ -601,22 +601,6 @@ public final class GoFeatureFlags {
   public static final String FLAG_PSD2_SYNC_REFRESH = "psd2-sync-refresh";
 
   /**
-   * ETP-6236 — whether the MCP offers {@code etendo_routine}: several tool calls in one call, and
-   * personal, versioned routines saved to run them again. <b>Positive polarity, off by default</b>:
-   * unset, unreachable or not a boolean reads {@code false}, and the tool is neither listed in
-   * {@code tools/list} nor routed (a call by name answers {@code tool_disabled}). Saved routines
-   * and executions stay in their tables while it is off.
-   *
-   * <p><b>Per account</b> on a hosted arm (Datadog or ConfigCat), evaluated for the
-   * {@code ETGO_ACCOUNT} email of the request user; locally {@code etendo.go.flags.mcp-routines} /
-   * {@code ETGO_FLAG_MCP_ROUTINES} is a plain per-environment boolean. Its only evaluator is
-   * {@code McpRoutinesFlag}.
-   *
-   * <p><b>Backend-only</b>: never add it to {@code flag-keys.js}. TTL 2026-12-01.
-   */
-  public static final String FLAG_MCP_ROUTINES = "mcp-routines";
-
-  /**
    * ETP-6365 — the redesigned <b>Currency Conversion</b> window: manual conversion rates written
    * through the {@code conversion-rates} actions. Positive polarity: {@code true} = the new
    * behaviour; the default and every failure read {@code false}, which is the window as it was

@@ -19698,9 +19698,9 @@ Usage telemetry records the call with verb `whoami`. Tests: `McpWhoamiToolTest`,
 A flow whose steps the agent already knows — create a customer, its address and an invoice for it, then
 complete the invoice — used to cost one call per step, each one paying the round trip and the context of the
 answer. `etendo_routine` runs those calls in **one** call, in order, each step able to use what an earlier step
-returned, and saves a flow as a **routine** the same user runs again with new values. Behind the
-per-account flag `mcp-routines` (off by default; `docs/feature-flags-and-tenant-upgrade.md`): with it
-off the tool is neither listed nor routed (`tool_disabled`). Design and decisions:
+returned, and saves a flow as a **routine** the same user runs again with new values. Offered to every
+session that can read since ETP-6794 retired its per-account flag `mcp-routines` (GA on 2026-12-16; it was
+off by default, and with it off the tool was neither listed nor routed). Design and decisions:
 `docs/proposals/mcp-routines.md` in schema_forge. Since ETP-6621 a step also takes `forEach` and `when`, `exec`
 and `run` take `return`, and a step with `etendo_action` is planned and confirmed on every call (see **Plan and
 confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
@@ -19886,7 +19886,7 @@ them an overview of the tools. Two channels now carry it (`McpHowToTool`):
   `etendo_update` after `etendo_get`, `etendo_delete`, `etendo_action`, `etendo_batch` +
   `etendo_job_status`), documents and reports; rules (never invent ids, read the error, confirm an
   irreversible step the user did not ask for, `etendo_feedback`, `docs` topic `mcp`).
-- `ROUTINES`, only where `etendo_routine` is offered (`mcp-routines` flag, `McpRoutinesFlag`): run a saved
+- `ROUTINES`, only where `etendo_routine` is offered (every session with read scope): run a saved
   routine that fits, use `exec` for a known multi-step flow, and after a repeated flow OFFER to save it
   (`save` with `fromExecution`), never without the user's OK.
 
@@ -19906,11 +19906,11 @@ documentation describe Etendo Classic.
   "how/where do I … in Etendo" questions), the model looked up `etendo_how_to` first in 41 of 42 runs;
   `etendo_start_here` in 14, `etendo_help` in 27, and with no such tool it answered from memory in 39.
   - No arguments (any is refused), read scope, read-only/idempotent hints, first in `tools/list`.
-  - Returns `{product, usage, routines?, appUrl?}`. `routines` (flag on) is `{guide, yours, more?}`:
+  - Returns `{product, usage, routines?, appUrl?}`. `routines` is `{guide, yours, more?}`:
     `yours` lists the caller's saved routines by name and description, at most 20, `more` counts the
     rest; a failed lookup leaves `yours` out and keeps the guide. `appUrl` is the instance's app base
     URL when configured.
-  - Its description names routines only when the flag is on (`tools/list` is per caller).
+  - Its description names saved routines.
   - `usage` says `etendo_batch` creates many records as a job and that a flow of different calls is
     `etendo_routine` `exec`.
   - Its `tools/list` entry carries `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code loads it with

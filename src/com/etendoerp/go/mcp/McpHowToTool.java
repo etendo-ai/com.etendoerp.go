@@ -38,8 +38,8 @@ import com.etendoerp.go.mcp.McpRoutineStore.Routine;
  * ETP-6421: {@code etendo_how_to}, the overview of this MCP. Models answered "where do I do X in
  * Etendo" from what they learned about Etendo Classic (the SmartClient ERP), whose menus and windows
  * the web app does not have, and nothing told them how the tools fit together. It answers three
- * things: which Etendo this is ({@link #PRODUCT}), how the tools are used ({@link #USAGE}) and, behind
- * the {@code mcp-routines} flag, how to reuse work with routines ({@link #ROUTINES}).
+ * things: which Etendo this is ({@link #PRODUCT}), how the tools are used ({@link #USAGE}) and how
+ * to reuse work with routines ({@link #ROUTINES}).
  * <p>The server {@code instructions} ({@link #INSTRUCTIONS}) say the first part to the clients that
  * read them; this tool reaches the ones that do not (Claude desktop and claude.ai show the model only
  * tool names until it searches them, and {@code etendo_how_to} is the name models looked up most often
@@ -53,7 +53,7 @@ final class McpHowToTool {
   static final String KEY_PRODUCT = "product";
   /** Result key: how the tools fit together. */
   static final String KEY_USAGE = "usage";
-  /** Result key: the routines guide and the caller's routines; only with the flag on. */
+  /** Result key: the routines guide and the caller's routines. */
   static final String KEY_ROUTINES = "routines";
   /** Key, inside {@link #KEY_ROUTINES}, of the guide text. */
   static final String KEY_GUIDE = "guide";
@@ -117,7 +117,7 @@ final class McpHowToTool {
   /** How the tools are used. */
   static final String USAGE = USAGE_START + BATCH_OPERATIONS + USAGE_END;
 
-  /** How to reuse work with routines; only for sessions where etendo_routine is offered. */
+  /** How to reuse work with routines. */
   static final String ROUTINES = "A routine is a saved flow of etendo_* calls you run again with "
       + "new values in one call (etendo_routine). Using them is expected: "
       + "1) Before a task of several steps, check 'yours' below: if a routine fits, run it "
@@ -136,17 +136,14 @@ final class McpHowToTool {
   /**
    * Builds the tool definition. It takes no arguments.
    *
-   * @param routines whether {@code etendo_routine} is offered to this session; the description then
-   *     names routines too
    * @return the definition
    */
-  static McpToolDefinition definition(boolean routines) {
+  static McpToolDefinition definition() {
     return new McpToolDefinition(
         McpConstants.TOOL_NEO_HOW_TO,
         "How to use this MCP: which Etendo this is (the web app, not Etendo Classic), how the "
-            + "tools fit together"
-            + (routines ? ", and your saved routines and when to offer new ones" : "")
-            + ", and where things are and how to do them in this Etendo. "
+            + "tools fit together, and your saved routines and when to offer new ones, and where "
+            + "things are and how to do them in this Etendo. "
             + "Changes nothing and is cheap.",
         buildObjectSchema(new LinkedHashMap<>(), List.of()));
   }
@@ -157,24 +154,21 @@ final class McpHowToTool {
    * @return the MCP tool result
    */
   static JSONObject handle() {
-    return handle(McpRoutinesFlag.isEnabled(), () -> new McpRoutineJdbcStore().list(Owner.current()));
+    return handle(() -> new McpRoutineJdbcStore().list(Owner.current()));
   }
 
   /**
    * Builds the answer.
    *
-   * @param routinesEnabled whether the {@code mcp-routines} flag is on for this user
-   * @param savedRoutines   the user's saved routines; read only when the flag is on
+   * @param savedRoutines the user's saved routines
    * @return the MCP tool result
    */
-  static JSONObject handle(boolean routinesEnabled, Supplier<List<Routine>> savedRoutines) {
+  static JSONObject handle(Supplier<List<Routine>> savedRoutines) {
     try {
       JSONObject body = new JSONObject();
       body.put(KEY_PRODUCT, PRODUCT);
       body.put(KEY_USAGE, USAGE);
-      if (routinesEnabled) {
-        body.put(KEY_ROUTINES, routines(savedRoutines));
-      }
+      body.put(KEY_ROUTINES, routines(savedRoutines));
       String appUrl = PublicUrlResolver.resolveConfiguredAppBaseUrl();
       if (StringUtils.isNotBlank(appUrl)) {
         body.put(KEY_APP_URL, appUrl);
