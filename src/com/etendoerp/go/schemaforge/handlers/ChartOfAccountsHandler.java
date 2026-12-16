@@ -206,6 +206,10 @@ public class ChartOfAccountsHandler implements NeoHandler {
       + "  AND fa.ad_client_id = :clientId "
       + "GROUP BY fa.account_id";
 
+  /** {@link #SQL_YTD_BALANCES} for the given posting accounts only (ETP-6104). */
+  private static final String SQL_YTD_BALANCES_OF_ACCOUNTS = SQL_YTD_BALANCES.replace(
+      "GROUP BY ", "  AND fa.account_id IN (:accountIds) GROUP BY ");
+
   /**
    * SQL used for the CoA list endpoint. It intentionally bypasses
    * {@code DefaultJsonDataService}, whose readable-client filtering can return an empty list
@@ -667,7 +671,11 @@ public class ChartOfAccountsHandler implements NeoHandler {
         String clientId = obCtx.getCurrentClient().getId();
         TreeData treeData = loadTreeData(clientId);
         applyHierarchyMetadata(data, treeData);
-        Map<String, BigDecimal[]> ytdBalances = computeYtdBalances(clientId, treeData.nodeParentMap);
+        // ETP-6104: a page of posting accounts needs only their own balances, no rollup: read
+        // fact_acct by account (indexed) instead of the client's whole year.
+        List<String> leafPageIds = isSummaryMap.containsValue(Boolean.TRUE) ? null : ids;
+        Map<String, BigDecimal[]> ytdBalances = computeYtdBalances(clientId, treeData.nodeParentMap,
+            leafPageIds);
         applyYtdBalances(data, ytdBalances);
       }
     }
@@ -966,12 +974,14 @@ public class ChartOfAccountsHandler implements NeoHandler {
    *
    * @param clientId      the {@code AD_Client_ID} of the current tenant
    * @param nodeParentMap tree parent relationship (from {@link #loadTreeData})
+   * @param leafIds       posting accounts to read alone, without rollup; {@code null} reads every
+   *                      account of the client and rolls the totals up to the summary accounts
    * @return map of {@code C_ElementValue_ID} → {@code [ytdDebit, ytdCredit, ytdBalance]};
    *         empty map when no fiscal year is active
    */
   @SuppressWarnings("unchecked")
   private Map<String, BigDecimal[]> computeYtdBalances(String clientId,
-      Map<String, String> nodeParentMap) {
+      Map<String, String> nodeParentMap, List<String> leafIds) {
     OBContext.setAdminMode(true);
     try {
       // 1. Find the current fiscal year
@@ -989,9 +999,12 @@ public class ChartOfAccountsHandler implements NeoHandler {
       // 2. Aggregate YTD balances for all posting accounts
       NativeQuery<Object> balQry = (NativeQuery<Object>) OBDal.getInstance()
           .getSession()
-          .createNativeQuery(SQL_YTD_BALANCES);
+          .createNativeQuery(leafIds == null ? SQL_YTD_BALANCES : SQL_YTD_BALANCES_OF_ACCOUNTS);
       balQry.setParameter("yearId", yearId);
       balQry.setParameter(PARAM_CLIENT_ID, clientId);
+      if (leafIds != null) {
+        balQry.setParameterList("accountIds", leafIds);
+      }
       List<Object> balRows = balQry.list();
 
       Map<String, BigDecimal[]> balances = new HashMap<>(balRows.size() * 2);
@@ -1004,8 +1017,10 @@ public class ChartOfAccountsHandler implements NeoHandler {
         balances.put(accountId, new BigDecimal[]{debit, credit, balance});
       }
 
-      // 3. Roll up leaf totals to summary/parent accounts in-memory
-      rollupBalances(balances, nodeParentMap);
+      // 3. Roll up leaf totals to summary/parent accounts in-memory (a leaf-only page has none)
+      if (leafIds == null) {
+        rollupBalances(balances, nodeParentMap);
+      }
 
       return balances;
 
