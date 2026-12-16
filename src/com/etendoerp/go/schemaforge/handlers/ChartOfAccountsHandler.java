@@ -272,6 +272,30 @@ public class ChartOfAccountsHandler implements NeoHandler {
   }
 
   /**
+   * ETP-6104: the list serves posting accounts only, as the app does — summary accounts are the
+   * tree's headings. Excluded in the query itself so the page and its {@code totalRows} agree: the
+   * post-hook used to drop them from a page core had already paged and counted, which answered an
+   * MCP list sorted by name with 0 rows and totalRows 0. A caller that filters on the summary
+   * flag itself (by property or column name) asked for headings on purpose and gets its filter.
+   *
+   * <p>Applies to the generic list reads (MCP {@code etendo_list}); the REST list is served by
+   * {@link #fetchElementValuesDirectly}, whose SQL already reads {@code issummary = 'N'}.</p>
+   */
+  @Override
+  public List<String> readPredicates(NeoContext context) {
+    Map<String, String> params = context.getQueryParams();
+    if (params != null && params.keySet().stream().anyMatch(ChartOfAccountsHandler::isSummaryKey)) {
+      return Collections.emptyList();
+    }
+    return List.of("e.summaryLevel = false");
+  }
+
+  /** The summary flag as a filter key: its DAL property or its DB column, in any case. */
+  private static boolean isSummaryKey(String key) {
+    return "summaryLevel".equalsIgnoreCase(key) || "IsSummary".equalsIgnoreCase(key);
+  }
+
+  /**
    * Post-hook:
    * <ul>
    *   <li>CRUD GET: enriches every record with {@code isLeaf}. For list responses
@@ -646,11 +670,6 @@ public class ChartOfAccountsHandler implements NeoHandler {
         Map<String, BigDecimal[]> ytdBalances = computeYtdBalances(clientId, treeData.nodeParentMap);
         applyYtdBalances(data, ytdBalances);
       }
-      // Show only subaccounts (issummary = 'N') — summary/group accounts are navigation
-      // artefacts only; the UI groups rows by parentCode4 instead.
-      if (containsSummaryRows(isSummaryMap)) {
-        filterToSubaccounts(data, isSummaryMap, context.getPreviousResult().getBody());
-      }
     }
 
     return NeoResponse.ok(context.getPreviousResult().getBody());
@@ -726,36 +745,6 @@ public class ChartOfAccountsHandler implements NeoHandler {
       OBContext.restorePreviousMode();
     }
     return result;
-  }
-
-  /**
-   * Removes summary accounts ({@code IsSummary = 'Y'}) from the list response in-place.
-   * Rebuilds the {@code response.data} JSONArray keeping only posting/subaccounts,
-   * and updates {@code response.totalRows} to match.
-   */
-  private static void filterToSubaccounts(JSONArray data, Map<String, Boolean> isSummaryMap,
-      JSONObject responseBody) throws Exception {
-    JSONArray filtered = new JSONArray();
-    for (int i = 0; i < data.length(); i++) {
-      JSONObject entry = data.optJSONObject(i);
-      if (entry == null) {
-        continue;
-      }
-      String id = entry.optString("id", null);
-      Boolean isSummary = id != null ? isSummaryMap.get(id) : null;
-      if (!Boolean.TRUE.equals(isSummary)) {
-        filtered.put(entry);
-      }
-    }
-    JSONObject response = responseBody.optJSONObject(RESP_RESPONSE);
-    if (response != null) {
-      response.put("data", filtered);
-      response.put(RESP_TOTAL_ROWS, filtered.length());
-    }
-  }
-
-  private static boolean containsSummaryRows(Map<String, Boolean> isSummaryMap) {
-    return isSummaryMap.values().stream().anyMatch(Boolean.TRUE::equals);
   }
 
   // ── B. Hierarchy metadata ──────────────────────────────────────────────────
@@ -938,7 +927,7 @@ public class ChartOfAccountsHandler implements NeoHandler {
     JSONArray ancestors = ChartOfAccountsTreeMath.buildAncestorChain(id, tree.nodeParentMap,
         tree.nodeValueMap, tree.nodeNameMap, tree.nodeElementLevelMap);
     // ETP-5399: resolved from this row's DIRECT PARENT, not the row's own id. Every real GET
-    // list row here is a leaf (issummary = 'N' at the SQL level — see filterToSubaccounts), and
+    // list row here is a leaf (issummary = 'N' at the SQL level — see readPredicates), and
     // a leaf's direct parent is always the Breakdown-level grouping node whose Value is the
     // correct new-subaccount prefix (confirmed: this client's whole wired tree has zero
     // exceptions to the E -> E|C -> D -> S level chain). This is the corrected, structural

@@ -1341,6 +1341,92 @@ public class ChartOfAccountsHandlerTest {
   }
 
   /**
+   * ETP-6104: the list post-hook must not drop rows from a page core already paged and counted. It
+   * used to remove the summary accounts of the page and overwrite {@code totalRows} with what was
+   * left, so an MCP list whose page began with summary accounts answered 0 rows and totalRows 0.
+   * Summary accounts are kept out of the list by the read predicate instead, before paging.
+   */
+  @SuppressWarnings("unchecked")
+  @Test
+  public void afterHandleKeepsThePageAndItsTotalWhenThePageHoldsSummaryAccounts() throws Exception {
+    JSONArray dataArray = new JSONArray()
+        .put(new JSONObject().put("id", "SUM1"))
+        .put(new JSONObject().put("id", "LEAF1"));
+    JSONObject responseJson = new JSONObject().put("data", dataArray).put("totalRows", 1797);
+    JSONObject body = new JSONObject().put("response", responseJson);
+
+    NeoResponse prevResult = mock(NeoResponse.class);
+    when(prevResult.getBody()).thenReturn(body);
+
+    OBContext obCtxInstance = mock(OBContext.class);
+    Client clientMock = mock(Client.class);
+    when(clientMock.getId()).thenReturn("TEST_CLIENT");
+    when(obCtxInstance.getCurrentClient()).thenReturn(clientMock);
+
+    NeoContext ctx = mock(NeoContext.class);
+    when(ctx.getEndpointType()).thenReturn(NeoEndpointType.CRUD);
+    when(ctx.getHttpMethod()).thenReturn("GET");
+    when(ctx.getRecordId()).thenReturn(null);
+    when(ctx.getPreviousResult()).thenReturn(prevResult);
+    when(ctx.getObContext()).thenReturn(obCtxInstance);
+
+    ElementValue summary = mock(ElementValue.class);
+    when(summary.getId()).thenReturn("SUM1");
+    when(summary.isSummaryLevel()).thenReturn(Boolean.TRUE);
+    ElementValue leaf = mock(ElementValue.class);
+    when(leaf.getId()).thenReturn("LEAF1");
+    when(leaf.isSummaryLevel()).thenReturn(Boolean.FALSE);
+
+    OBDal dalMock = mock(OBDal.class);
+    OBQuery<ElementValue> summaryQry = mock(OBQuery.class);
+    when(dalMock.createQuery(any(Class.class), anyString())).thenReturn(summaryQry);
+    when(summaryQry.setNamedParameter(anyString(), any())).thenReturn(summaryQry);
+    when(summaryQry.list()).thenReturn(java.util.Arrays.asList(summary, leaf));
+
+    Session sessionMock = mock(Session.class);
+    when(dalMock.getSession()).thenReturn(sessionMock);
+    NativeQuery<Object> treeQry = mock(NativeQuery.class);
+    when(treeQry.list()).thenReturn(Collections.emptyList()); // no EV tree
+    NativeQuery<Object> yearQry = mock(NativeQuery.class);
+    when(yearQry.list()).thenReturn(Collections.emptyList()); // no fiscal year
+    when(sessionMock.createNativeQuery(anyString())).thenReturn(treeQry).thenReturn(yearQry);
+
+    try (MockedStatic<OBDal> obDalStatic = mockStatic(OBDal.class);
+         MockedStatic<OBContext> obCtxStatic = mockStatic(OBContext.class)) {
+      obDalStatic.when(OBDal::getInstance).thenReturn(dalMock);
+
+      NeoResponse result = handler.afterHandle(ctx);
+
+      JSONObject response = result.getBody().getJSONObject("response");
+      assertEquals("the page keeps every row core returned", 2,
+          response.getJSONArray("data").length());
+      assertEquals("totalRows stays core's count", 1797, response.getInt("totalRows"));
+      assertFalse(response.getJSONArray("data").getJSONObject(0).getBoolean("isLeaf"));
+      assertTrue(response.getJSONArray("data").getJSONObject(1).getBoolean("isLeaf"));
+    }
+  }
+
+  /**
+   * ETP-6104: summary accounts are excluded in the list query itself, so the page and its count
+   * agree; an explicit {@code summaryLevel} filter is the caller's choice and is left alone.
+   */
+  @Test
+  public void readPredicatesExcludeSummaryAccountsUnlessTheCallerFiltersOnSummaryLevel() {
+    NeoContext plain = mock(NeoContext.class);
+    when(plain.getQueryParams()).thenReturn(new HashMap<>());
+    assertEquals(List.of("e.summaryLevel = false"), handler.readPredicates(plain));
+
+    for (String key : new String[] { "summaryLevel", "IsSummary", "issummary" }) {
+      NeoContext filtered = mock(NeoContext.class);
+      Map<String, String> params = new HashMap<>();
+      params.put(key, "true");
+      when(filtered.getQueryParams()).thenReturn(params);
+      assertTrue("filter key " + key + " must lift the predicate",
+          handler.readPredicates(filtered).isEmpty());
+    }
+  }
+
+  /**
    * ETP-5399: the per-row {@code insertionChildren} field is resolved from the row's DIRECT
    * PARENT, not the row's own id — every GET list row is a leaf, and a leaf's direct parent is
    * always the Breakdown-level grouping node. Fixture: {@code LEAF1 -> 4300A-ID (D) -> 430A-ID
