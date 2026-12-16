@@ -464,17 +464,19 @@ public class ClassicMessageRemapTest {
     String classic = "El impuesto exento %s no tiene causa de exención de TicketBAI. Indique la "
         + "causa de exención en el impuesto o en su configuración SIF de la organización.";
     ClassicMessageRemap.setTextsForTest(Map.of("TBAI_EmptyExemptionCause", List.of(classic)));
+    // As ticketbai raises it: TBAI_syncError drops its closing period after a closed sentence.
     String raised = "Se ha producido un error durante la sincronización Gipuzkoa: "
-        + String.format(classic, "Exento 0% (E1)") + ".";
+        + String.format(classic, "Exento 0% (E1)");
 
     String en = ClassicMessageRemap.remapText(raised, "en_US");
     String es = ClassicMessageRemap.remapText(raised, "es_ES");
 
-    assertTrue(en, en.startsWith("Se ha producido un error durante la sincronización Gipuzkoa: "
-        + "The exempt tax Exento 0% (E1) has no TicketBAI exemption cause. Set it in the SIF data "
-        + "of the tax (in Taxes or from the invoice line) and try again."));
-    assertTrue(es, es.contains("El impuesto exento Exento 0% (E1) no tiene causa de exención de "
-        + "TicketBAI. Indícala en los datos SIF del impuesto"));
+    assertEquals("Se ha producido un error durante la sincronización Gipuzkoa: The exempt tax "
+        + "Exento 0% (E1) has no TicketBAI exemption cause. Set it in the SIF data of the tax (in "
+        + "Taxes or from the invoice line) and try again.", en);
+    assertTrue(es, es.endsWith("El impuesto exento Exento 0% (E1) no tiene causa de exención de "
+        + "TicketBAI. Indícala en los datos SIF del impuesto (en Impuestos o desde la línea de la "
+        + "factura) y vuelve a intentarlo."));
   }
 
   /**
