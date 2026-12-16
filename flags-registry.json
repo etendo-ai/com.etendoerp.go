@@ -867,23 +867,9 @@
         "src/com/etendoerp/go/mcp/McpRoutinesFlag.java",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_VERSION.xml",
-        "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml"
-      ]
-    },
-    {
-      "id": "mcp-batch-steps",
-      "flagKey": "mcp-batch-steps",
-      "symbols": [
-        "FLAG_MCP_BATCH_STEPS",
-        "ETGO_FLAG_MCP_BATCH_STEPS",
-        "etendo.go.flags.mcp-batch-steps",
-        "McpBatchStepsFlag"
-      ],
-      "paths": [
-        "src/com/etendoerp/go/mcp/McpBatchSteps.java",
+        "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml",
+        "src/com/etendoerp/go/mcp/McpStepsPlan.java",
         "src/com/etendoerp/go/mcp/McpStepConditions.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsSchema.java",
         "src/com/etendoerp/go/mcp/McpStepReferences.java"
       ]
     },
