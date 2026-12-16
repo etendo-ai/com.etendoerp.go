@@ -47,7 +47,7 @@ class CspPolicyTest {
         "frame-src 'self' blob:", "report-uri /sws/go/csp-report", "report-to csp-endpoint"}) {
       assertTrue(csp.contains(d), d);
     }
-    assertTrue(csp.contains("connect-src 'self' https://dataplane.rum.eu-west-3.amazonaws.com"
+    assertTrue(csp.contains("connect-src 'self' blob: https://dataplane.rum.eu-west-3.amazonaws.com"
         + " https://www.googletagmanager.com https://www.google-analytics.com"
         + " https://region1.google-analytics.com https://analytics.google.com"
         + " https://region1.analytics.google.com https://stats.g.doubleclick.net https://www.google.com"
@@ -138,7 +138,7 @@ class CspPolicyTest {
     assertFalse(csp.contains("'unsafe-inline'"));
     assertFalse(csp.contains("*"));
     assertFalse(csp.matches("(?s).*script-src[^;]*unsafe-inline.*"));
-    assertFalse(csp.contains("connect-src 'self' blob:"));
+    assertFalse(csp.matches("(?s).*connect-src[^;]*\\s(data|filesystem|https):[\\s;].*"));
     assertTrue(csp.contains("https://glitchtip.example.com"));
   }
 
