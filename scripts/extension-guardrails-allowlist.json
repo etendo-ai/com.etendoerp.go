@@ -7,7 +7,6 @@
     "BankStatementEntityHandler",
     "BusinessPartnerCategoryAccountingHandler",
     "CashCloseHandler",
-    "ChartOfAccountsHandler",
     "ContactsBpStatsHandler",
     "ContactsBpTrendHandler",
     "CorrectInvoiceHandler",

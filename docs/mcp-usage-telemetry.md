@@ -41,7 +41,9 @@ log line already answers.
 **2. Shape, never content (D25).** The table records *that* `etendo_create` was called on `sales-order`
 touching `businessPartner` and `orderDate`. It does not record the partner, the amount, or anything
 the user typed. `fields_touched` is built by reading JSON **keys** (`McpUsageTelemetry.fieldsTouched`);
-a `fields` array is a projection list, whose entries are field names too. The error envelope's
+a `fields` array is a projection list, whose entries are field names too. An `etendo_list` `orderBy`
+adds one `sort:<field>` per sort key, direction stripped (`-name` and `name desc` both record
+`sort:name`); a token that is not a plain field path is not recorded (ETP-6104). The error envelope's
 `detail` is deliberately *not* stored — it is prose about one call and can quote what the agent sent.
 
 ## Table
