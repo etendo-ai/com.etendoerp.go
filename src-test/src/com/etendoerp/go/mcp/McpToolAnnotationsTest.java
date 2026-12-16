@@ -61,16 +61,6 @@ class McpToolAnnotationsTest {
   }
 
   @Test
-  void batchIsOpenWorldOnlyWithItsStepsFlag() throws Exception {
-    // ETP-6567: a step of the 'steps' form may send an email; without the flag the tool only creates.
-    assertFalse(McpToolAnnotations.of("etendo_batch", false).getBoolean("openWorldHint"));
-    JSONObject on = McpToolAnnotations.of("etendo_batch", true);
-    assertTrue(on.getBoolean("openWorldHint"));
-    assertTrue(on.getBoolean("destructiveHint"));
-    assertFalse(McpToolAnnotations.of("etendo_create", true).getBoolean("openWorldHint"));
-  }
-
-  @Test
   void everyFixedToolTakesAnExplicitPosition() {
     Set<String> classified = new HashSet<>();
     for (Set<String> group : List.of(McpToolAnnotations.READ_ONLY, McpToolAnnotations.ADDITIVE,
@@ -155,7 +145,7 @@ class McpToolAnnotationsTest {
 
   private static void assertHints(String tool, boolean readOnly, boolean destructive,
       boolean idempotent) throws Exception {
-    JSONObject hints = McpToolAnnotations.of(tool, false);
+    JSONObject hints = McpToolAnnotations.of(tool);
     assertEquals(readOnly, hints.getBoolean("readOnlyHint"), tool);
     assertEquals(destructive, hints.getBoolean("destructiveHint"), tool);
     assertEquals(idempotent, hints.getBoolean("idempotentHint"), tool);

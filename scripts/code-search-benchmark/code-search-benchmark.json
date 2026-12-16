@@ -1,0 +1,634 @@
+{
+ "generated": "2026-12-15",
+ "questions": [
+  {
+   "id": "q01",
+   "question_es": "Si borro una factura de venta en borrador, ¿su número se vuelve a usar en la siguiente factura?",
+   "terms": [
+    "AD_Sequence_Doc",
+    "CurrentNext",
+    "documentno",
+    "IncrementNo"
+   ],
+   "terms_alt": [
+    "document sequence next number",
+    "AD_Sequence_DocType"
+   ],
+   "old_style_queries": [
+    "invoice document number sequence reused after delete draft",
+    "document sequence next number"
+   ],
+   "area": "invoice",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/AD_SEQUENCE_DOC.xml",
+     "why": "function that takes CurrentNext and increments it (no give-back on delete, so numbers are not reused)",
+     "tracked": true,
+     "size": 2806,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/AD_SEQUENCE_DOCTYPE.xml",
+     "why": "resolves the doctype's document sequence and calls AD_Sequence_Doc",
+     "tracked": true,
+     "size": 3376,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "medium",
+   "notes": "Answer is by absence: nothing returns CurrentNext on delete of a draft. No Go/SPA code reuses numbers.",
+   "model_terms": [
+    "document number",
+    "sequence",
+    "draft invoice",
+    "delete"
+   ],
+   "model_terms_es": [
+    "factura",
+    "numero",
+    "borrador",
+    "borrar"
+   ],
+   "oracle_terms": [
+    "AD_Sequence_Doc",
+    "CurrentNext",
+    "documentno",
+    "IncrementNo"
+   ],
+   "expected_indexed": [],
+   "reachable": false,
+   "notes_indexed": "Counter logic (AD_Sequence_Doc CurrentNext) lives only in etendo_core. Indexed repos hold only document-sequence admin config and data-fixes. systemPrompt.js/codeNudge.js in tools/ai-bff mention 'deleted draft leaves a gap' but that is the chatbot's own prompt example, excluded as contamination."
+  },
+  {
+   "id": "q02",
+   "question_es": "¿Por qué me sale el error \"Duplicate statement line\" al importar un extracto bancario?",
+   "terms": [
+    "bank statement",
+    "duplicate",
+    "import",
+    "BANK_SYNC_DUPLICATE_CHECK_FAILED"
+   ],
+   "terms_alt": [
+    "bank sync duplicate check failed",
+    "already imported bank transactions"
+   ],
+   "old_style_queries": [
+    "error duplicate statement line importing bank statement",
+    "bank statement duplicate"
+   ],
+   "area": "bank",
+   "expected": [
+    {
+     "repo": "etendo-ai/com.etendoerp.go",
+     "path": "src/com/etendoerp/go/schemaforge/FinancialAccountBankConnectionHandler.java",
+     "why": "bank sync import: duplicate check against already-imported transactions, code BANK_SYNC_DUPLICATE_CHECK_FAILED",
+     "tracked": true,
+     "size": 75726,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "tools/app-shell/src/lib/backendErrors.js",
+     "why": "maps BANK_SYNC_DUPLICATE_CHECK_FAILED / lock codes to user message",
+     "tracked": true,
+     "size": 156479,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "low",
+   "notes": "Literal 'Duplicate statement line' string does not exist in any of the three repos (git grep -i). Closest are the PSD2 bank-sync duplicate guards. A test fixture (tools/ai-bff/test/codeNudge.test.js) quotes the question only. Possibly no right answer in code.",
+   "model_terms": [
+    "duplicate",
+    "statement",
+    "line",
+    "import"
+   ],
+   "model_terms_es": [
+    "extracto",
+    "duplicado",
+    "linea",
+    "importar"
+   ],
+   "oracle_terms": [
+    "bank statement",
+    "duplicate",
+    "import",
+    "BANK_SYNC_DUPLICATE_CHECK_FAILED"
+   ],
+   "expected_indexed": [],
+   "reachable": false,
+   "notes_indexed": "No bank import duplicate logic or message in the indexed repo (only the BANK_SYNC_DUPLICATE_CHECK_FAILED code->text mapping in backendErrors.js, which does not explain a 'Duplicate statement line' error); the import code is in com.etendoerp.go / etendo_core."
+  },
+  {
+   "id": "q03",
+   "question_es": "Si cambio el IVA de un producto, ¿qué pasa con las facturas ya emitidas?",
+   "terms": [
+    "C_Tax_ID",
+    "C_InvoiceLine",
+    "C_GetTax",
+    "taxcategory"
+   ],
+   "terms_alt": [
+    "tax determination invoice line"
+   ],
+   "old_style_queries": [
+    "change product tax effect on existing invoices",
+    "invoice line tax"
+   ],
+   "area": "tax",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/tables/C_INVOICELINE.xml",
+     "why": "C_TAX_ID is a stored column on each invoice line, so issued invoices keep their tax",
+     "tracked": true,
+     "size": 17425,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_GETTAX.xml",
+     "why": "tax determination used only when a line is created/edited",
+     "tracked": true,
+     "size": 13731,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "medium",
+   "notes": "Also relevant: C_INVOICELINETAX_INSERT.xml (per-line tax rows stored) and Go DefaultTaxResolver.java.",
+   "model_terms": [
+    "tax",
+    "product",
+    "invoice line",
+    "change"
+   ],
+   "model_terms_es": [
+    "iva",
+    "producto",
+    "factura",
+    "linea"
+   ],
+   "oracle_terms": [
+    "C_Tax_ID",
+    "C_InvoiceLine",
+    "C_GetTax",
+    "taxcategory"
+   ],
+   "expected_indexed": [],
+   "reachable": false,
+   "notes_indexed": "Tax stored on invoice line / tax determination is in etendo_core SQL; indexed repo has contracts that list fields but no rule about issued invoices."
+  },
+  {
+   "id": "q04",
+   "question_es": "¿Cómo se calcula el importe pendiente de una factura con pagos parciales?",
+   "terms": [
+    "outstandingamt",
+    "FIN_Payment_Schedule",
+    "paymentComplete",
+    "FIN_PaymentMonitorProcess"
+   ],
+   "terms_alt": [
+    "outstanding amount invoice partial payment"
+   ],
+   "old_style_queries": [
+    "how outstanding amount of invoice is calculated partial payments",
+    "outstanding amount invoice"
+   ],
+   "area": "payment",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "modules_core/org.openbravo.advpaymentmngt/src/org/openbravo/advpaymentmngt/process/FIN_PaymentMonitorProcess.java",
+     "why": "computes outstandingAmt = schedule amount - paid and sets Invoice.outstandingAmount / paymentComplete",
+     "tracked": true,
+     "size": 26794,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/tables/FIN_PAYMENT_SCHEDULE.xml",
+     "why": "payment schedule table with AMOUNT/OUTSTANDINGAMT/PAIDAMT",
+     "tracked": true,
+     "size": 5940,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "high",
+   "notes": "",
+   "model_terms": [
+    "outstanding amount",
+    "invoice",
+    "partial payment"
+   ],
+   "model_terms_es": [
+    "importe pendiente",
+    "factura",
+    "pago"
+   ],
+   "oracle_terms": [
+    "outstandingamt",
+    "FIN_Payment_Schedule",
+    "paymentComplete",
+    "FIN_PaymentMonitorProcess"
+   ],
+   "expected_indexed": [],
+   "reachable": false,
+   "notes_indexed": "Outstanding amount is computed server-side (FIN_PaymentMonitorProcess in etendo_core); SPA only displays/consumes the outstanding value (invoiceDueDate.js, boundedAmount.js)."
+  },
+  {
+   "id": "q05",
+   "question_es": "¿Cómo se redondea el total de una factura?",
+   "terms": [
+    "stdprecision",
+    "C_InvoiceTax_Rounding",
+    "C_InvoiceLineTax_Insert",
+    "grandtotal"
+   ],
+   "terms_alt": [
+    "tax rounding invoice total currency precision"
+   ],
+   "old_style_queries": [
+    "how invoice total is rounded currency precision",
+    "invoice tax rounding"
+   ],
+   "area": "invoice",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_INVOICELINETAX_INSERT.xml",
+     "why": "taxamt = ROUND(ROUND(base,stdprecision)*rate/100,stdprecision)",
+     "tracked": true,
+     "size": 5338,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_INVOICETAX_ROUNDING.xml",
+     "why": "adjusts tax lines so totals match grand total at currency stdprecision",
+     "tracked": true,
+     "size": 2996,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/com.etendoerp.go",
+     "path": "src/com/etendoerp/go/schemaforge/TaxAmountCalculator.java",
+     "why": "Go-side tax amount calc, HALF_UP at currency precision",
+     "tracked": true,
+     "size": 6595,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "medium",
+   "notes": "",
+   "model_terms": [
+    "invoice",
+    "total",
+    "rounding",
+    "precision"
+   ],
+   "model_terms_es": [
+    "factura",
+    "total",
+    "redondeo"
+   ],
+   "oracle_terms": [
+    "stdprecision",
+    "C_InvoiceTax_Rounding",
+    "C_InvoiceLineTax_Insert",
+    "grandtotal"
+   ],
+   "expected_indexed": [
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "tools/app-shell/src/lib/documentTotals.js",
+     "why": "client-side totals: round2 per subtotal and tax; grandTotal = sum of rounded subtotal + tax, with the double-rounding rationale",
+     "size": 6032
+    }
+   ],
+   "reachable": true,
+   "notes_indexed": "Only the SPA display rule; the authoritative server rounding (C_InvoiceLineTax_Insert, stdprecision) is in etendo_core."
+  },
+  {
+   "id": "q06",
+   "question_es": "¿Qué monedas acepta una cuenta financiera?",
+   "terms": [
+    "CurrencyIsoAllowlistSelectorPolicy",
+    "EUR",
+    "USD",
+    "GBP"
+   ],
+   "terms_alt": [
+    "currency allowlist selector financial account"
+   ],
+   "old_style_queries": [
+    "which currencies financial account accepts",
+    "financial account currency"
+   ],
+   "area": "bank",
+   "expected": [
+    {
+     "repo": "etendo-ai/com.etendoerp.go",
+     "path": "src/com/etendoerp/go/schemaforge/selector/policy/CurrencyIsoAllowlistSelectorPolicy.java",
+     "why": "Currency selector filtered to iSOCode in ('EUR','USD','GBP')",
+     "tracked": true,
+     "size": 2614,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "tools/app-shell/src/windows/custom/financial-account/AccountFormStep.jsx",
+     "why": "account creation currency picker; allowed set enforced by the selector",
+     "tracked": true,
+     "size": 12202,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "high",
+   "notes": "",
+   "model_terms": [
+    "financial account",
+    "currency",
+    "allowed"
+   ],
+   "model_terms_es": [
+    "cuenta",
+    "financiera",
+    "moneda"
+   ],
+   "oracle_terms": [
+    "CurrencyIsoAllowlistSelectorPolicy",
+    "EUR",
+    "USD",
+    "GBP"
+   ],
+   "expected_indexed": [
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "tools/app-shell/src/windows/custom/financial-account/AccountFormStep.jsx",
+     "why": "comment states allowed account currencies are EUR/USD/GBP, enforced server-side by the C_Currency_ID selector; picker lists only those",
+     "size": 12202
+    }
+   ],
+   "reachable": true,
+   "notes_indexed": "Weak: statement is in a code comment; the filter itself is CurrencyIsoAllowlistSelectorPolicy.java in com.etendoerp.go."
+  },
+  {
+   "id": "q07",
+   "question_es": "¿Cuál es la longitud máxima del nombre de un producto?",
+   "terms": [
+    "M_PRODUCT",
+    "NAME",
+    "NVARCHAR",
+    "size"
+   ],
+   "terms_alt": [
+    "product name column length"
+   ],
+   "old_style_queries": [
+    "maximum length of product name",
+    "product name length"
+   ],
+   "area": "product",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/tables/M_PRODUCT.xml",
+     "why": "column NAME NVARCHAR size=\"60\"",
+     "tracked": true,
+     "size": 28208,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "high",
+   "notes": "AD_COLUMN.xml in sourcedata would also hold FIELDLENGTH but is huge (>384 KB) and not searchable.",
+   "model_terms": [
+    "product",
+    "name",
+    "length"
+   ],
+   "model_terms_es": [
+    "producto",
+    "nombre",
+    "longitud"
+   ],
+   "oracle_terms": [
+    "M_PRODUCT",
+    "NAME",
+    "NVARCHAR",
+    "size"
+   ],
+   "expected_indexed": [
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "artifacts/product/generated/web/product/ProductForm.jsx",
+     "why": "name field declared with maxLength: 60",
+     "size": 2673
+    }
+   ],
+   "reachable": true,
+   "notes_indexed": "Generated file. The authoritative artifacts/product/contract.json (validation.maxLength 60 on name) is 429388 bytes, over the 384000 limit, so not searchable."
+  },
+  {
+   "id": "q08",
+   "question_es": "¿Se puede editar una factura de venta ya completada?",
+   "terms": [
+    "processed",
+    "@20501@",
+    "C_INVOICE_TRG",
+    "CompletedInvoiceWriteFence"
+   ],
+   "terms_alt": [
+    "completed invoice not editable processed"
+   ],
+   "old_style_queries": [
+    "can a completed sales invoice be edited",
+    "completed invoice edit"
+   ],
+   "area": "invoice",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/triggers/C_INVOICE_TRG.xml",
+     "why": "raises @20501@ when changing a processed (completed) invoice",
+     "tracked": true,
+     "size": 6856,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/com.etendoerp.go",
+     "path": "src/com/etendoerp/go/schemaforge/CompletedInvoiceWriteFence.java",
+     "why": "API write fence: completed invoice accepts only an allowlist of field changes",
+     "tracked": true,
+     "size": 22549,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "high",
+   "notes": "",
+   "model_terms": [
+    "completed",
+    "invoice",
+    "edit",
+    "processed"
+   ],
+   "model_terms_es": [
+    "factura",
+    "completada",
+    "editar"
+   ],
+   "oracle_terms": [
+    "processed",
+    "@20501@",
+    "C_INVOICE_TRG",
+    "CompletedInvoiceWriteFence"
+   ],
+   "expected_indexed": [
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "artifacts/sales-invoice/decisions.json",
+     "why": "draftMode: once completed (CO) only accountingDate, project, costcenter, aeatsiiErrorRegistral on header and project/costcenter on lines stay editable",
+     "size": 44160
+    }
+   ],
+   "reachable": true,
+   "notes_indexed": ""
+  },
+  {
+   "id": "q09",
+   "question_es": "¿Cómo se calcula la fecha de vencimiento a partir de las condiciones de pago?",
+   "terms": [
+    "C_PaymentDueDate",
+    "C_PaymentTerm",
+    "C_PaymentTermLine",
+    "netdays"
+   ],
+   "terms_alt": [
+    "payment term due date calculation"
+   ],
+   "old_style_queries": [
+    "how due date is calculated from payment terms",
+    "payment term due date"
+   ],
+   "area": "payment",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_PAYMENTDUEDATE.xml",
+     "why": "function computing due date from payment term (net days, fixed day, line offsets)",
+     "tracked": true,
+     "size": 4801,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_INVOICE_POST.xml",
+     "why": "creates payment schedule lines from C_PAYMENTTERMLINE on completion",
+     "tracked": true,
+     "size": 95069,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "medium",
+   "notes": "",
+   "model_terms": [
+    "due date",
+    "payment term",
+    "invoice"
+   ],
+   "model_terms_es": [
+    "vencimiento",
+    "condiciones",
+    "pago"
+   ],
+   "oracle_terms": [
+    "C_PaymentDueDate",
+    "C_PaymentTerm",
+    "C_PaymentTermLine",
+    "netdays"
+   ],
+   "expected_indexed": [
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "cli/src/data-fixes/sql/20261022T150000Z__R52-payment-terms-extended.sql",
+     "why": "comment: a net-days term makes APRM_GEN_PAYMENTSCHEDULE_INV compute due date = invoice date + N days, moved to next business day (IsNextBusinessDay)",
+     "size": 9535
+    }
+   ],
+   "reachable": true,
+   "notes_indexed": "Explanation is in a data-fix comment; the actual function is in etendo_core."
+  },
+  {
+   "id": "q10",
+   "question_es": "¿Por qué no puedo completar una factura en un periodo cerrado?",
+   "terms": [
+    "PeriodNotAvailable",
+    "C_Chk_Open_Period",
+    "C_Invoice_Post",
+    "C_PeriodControl"
+   ],
+   "terms_alt": [
+    "period not opened complete invoice"
+   ],
+   "old_style_queries": [
+    "cannot complete invoice closed period error",
+    "period not available"
+   ],
+   "area": "accounting",
+   "expected": [
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_INVOICE_POST.xml",
+     "why": "calls C_CHK_OPEN_PERIOD and raises @PeriodNotAvailable@ when period not open",
+     "tracked": true,
+     "size": 95069,
+     "over_384kb": false
+    },
+    {
+     "repo": "etendo-ai/etendo_core",
+     "path": "src-db/database/model/functions/C_CHK_OPEN_PERIOD.xml",
+     "why": "checks period control status for org/date/doctype",
+     "tracked": true,
+     "size": 2980,
+     "over_384kb": false
+    }
+   ],
+   "confidence": "high",
+   "notes": "Message text lives in src-db/database/sourcedata/AD_MESSAGE.xml (1.8 MB, not searchable). Go MCP: McpPeriodRefusal.java; SPA: tools/app-shell/src/lib/periodNotAvailable.js.",
+   "model_terms": [
+    "invoice",
+    "complete",
+    "closed period"
+   ],
+   "model_terms_es": [
+    "factura",
+    "completar",
+    "periodo",
+    "cerrado"
+   ],
+   "oracle_terms": [
+    "PeriodNotAvailable",
+    "C_Chk_Open_Period",
+    "C_Invoice_Post",
+    "C_PeriodControl"
+   ],
+   "expected_indexed": [
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "tools/app-shell/src/lib/periodNotAvailable.js",
+     "why": "explains PeriodNotAvailable refusal: completion/payment/posting is refused until the accounting period is open; a new tenant starts with all periods never opened",
+     "size": 4411
+    },
+    {
+     "repo": "etendo-ai/etendo_schema_forge",
+     "path": "artifacts/open-close-period-control/decisions.json",
+     "why": "period control actions: O=Open, C=Closed, P=Permanently closed (cannot be reopened)",
+     "size": 7028
+    }
+   ],
+   "reachable": true,
+   "notes_indexed": "Explains the cause for the user; the check itself (C_Chk_Open_Period) is in etendo_core."
+  }
+ ]
+}

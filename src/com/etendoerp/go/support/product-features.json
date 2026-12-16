@@ -1,0 +1,21 @@
+{
+  "$comment": "Product features the support agent may tell the user about (flag support-user-features, Epic ETP-3504, 12-15). The registry (flags-registry.json of etendo_schema_forge) is not shipped with the product, so the human side of it lives here: a plain Spanish title per PRODUCT flag and its Jira keys (jira = the registry's; alsoJira = other keys the roadmap board uses for the same feature). RULE: a flag is a product flag when a customer can see its effect in the app; support-, unified-, copilot-, onboarding-, billing-, usage-, environment-, batch-, mcp- flags (support, Copilot, tenant provisioning, billing and usage jobs, kill switches, plumbing, MCP tooling) are internal and are never listed (internalPrefixes). Only flags the core declares in GoFeatureFlags (FLAG_*) can be evaluated here; frontend-only flags are not. SupportUserFeaturesTest fails when a FLAG_* constant is neither listed here nor internal, so a new flag forces the decision.",
+  "internalPrefixes": ["support-", "unified-", "copilot-", "onboarding-", "billing-", "usage-", "environment-", "batch-", "mcp-"],
+  "features": [
+    { "key": "sepa-remittances", "title": "Remesas de cobros y pagos", "jira": "ETP-6148", "alsoJira": ["ETP-6068"] },
+    { "key": "product-movements-tab", "title": "Historial de movimientos por producto", "jira": "ETP-5889", "alsoJira": ["ETP-5908"] },
+    { "key": "invoice-inbox", "title": "Bandeja de facturas de compra con lectura automática de documentos", "jira": "ETP-6047", "alsoJira": ["ETP-6046", "ETP-6048"] },
+    { "key": "custom-fields", "title": "Campos personalizados", "jira": "ETP-6587" },
+    { "key": "fiscal-model-390", "title": "Modelo 390 resumen anual de IVA", "jira": "ETP-5716" },
+    { "key": "dynamic-tax-report", "title": "Informe de impuestos dinámico", "jira": "ETP-6618" },
+    { "key": "currency-conversion-v2", "title": "Conversión de divisas con tipos de cambio manuales", "jira": "ETP-6365" },
+    { "key": "sii-import-dua", "title": "Importación de facturas de compra con DUA", "jira": "ETP-6284" },
+    { "key": "bank-bounce-suggestions", "title": "Sugerencias de devoluciones bancarias en la conciliación", "jira": "ETP-5581" },
+    { "key": "psd2-statement-import-settings", "title": "Ajustes de importación de extractos de cuentas con conexión bancaria", "jira": "ETP-6151" },
+    { "key": "psd2-sync-refresh", "title": "Sincronización inmediata de cuentas con conexión bancaria", "jira": "ETP-6500" },
+    { "key": "structured-address-for-sepa", "title": "Dirección estructurada con calle y número", "jira": "ETP-5806" },
+    { "key": "contact-category-type", "title": "Tipo de contacto en las categorías de contacto", "jira": "ETP-5791" },
+    { "key": "bp-portal-link", "title": "Portal del cliente con enlace desde los documentos de venta", "jira": "ETP-5267" },
+    { "key": "purchase-invoice-auto-matching", "title": "Vinculación automática de las facturas de compra con albaranes y pedidos al completarlas", "jira": "ETP-6520" }
+  ]
+}
