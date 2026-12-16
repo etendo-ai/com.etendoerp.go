@@ -15,6 +15,7 @@
     { "key": "psd2-sync-refresh", "title": "Sincronización inmediata de cuentas con conexión bancaria", "jira": "ETP-6500" },
     { "key": "structured-address-for-sepa", "title": "Dirección estructurada con calle y número", "jira": "ETP-5806" },
     { "key": "contact-category-type", "title": "Tipo de contacto en las categorías de contacto", "jira": "ETP-5791" },
-    { "key": "bp-portal-link", "title": "Portal del cliente con enlace desde los documentos de venta", "jira": "ETP-5267" }
+    { "key": "bp-portal-link", "title": "Portal del cliente con enlace desde los documentos de venta", "jira": "ETP-5267" },
+    { "key": "purchase-invoice-auto-matching", "title": "Vinculación automática de las facturas de compra con albaranes y pedidos al completarlas", "jira": "ETP-6520" }
   ]
 }
