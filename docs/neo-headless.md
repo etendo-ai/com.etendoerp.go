@@ -12408,7 +12408,7 @@ pass straight through. MCP `etendo_batch` reaches it through `BatchService.creat
 | Method | Called | Answer |
 |---|---|---|
 | `NeoWriteContribution claim(NeoContext)` | first, for every record write; must be cheap | `null` declines. Otherwise it removes the body members it owns (the record write never sees them) and returns what it will do |
-| `boolean needsTransaction()` | after the claims | `true` when the contribution writes rows: the runner then owns the transaction |
+| `boolean needsTransaction()` | after every `beforeWrite` | `true` when the contribution writes rows or checks something that must roll back with the record: the runner then owns the transaction. `beforeWrite` may lower it (a check that cannot fail is dropped), so a write with nothing to protect keeps core's own commit |
 | `NeoResponse beforeWrite(NeoContext)` | before anything is written | a refusal answers instead of the write; `null` goes on |
 | `NeoResponse afterWrite(NeoContext, String recordId)` | after a successful record write, in its transaction | a refusal rolls the record back too; `null` goes on |
 | `NeoResponse enrich(NeoContext, NeoResponse)` | after every `afterWrite`, before the commit | the response to send |

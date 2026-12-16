@@ -25,7 +25,7 @@ public interface NeoWriteContribution {
 
   /**
    * Whether this contribution writes rows of its own, so the record write and {@link #afterWrite} must commit or
-   * roll back together.
+   * roll back together. Asked after every {@link #beforeWrite}, which may lower it when there is nothing to protect.
    *
    * @return {@code true} when the runner must own the transaction (unless a batch already does)
    */

@@ -169,6 +169,25 @@ public final class CustomFieldValuesPayload {
   }
 
   /**
+   * Whether a version can be taken as current without reading any record: the window has no readable active
+   * definition now, and the caller's version is the one every record of such a window carries. Such a window holds
+   * no value a write could overwrite, so its version cannot be stale.
+   *
+   * @param spec          the window
+   * @param callerVersion the version the caller read
+   * @return {@code true} only for that empty version on a window without active definitions
+   */
+  public static boolean matchesWindowWithoutDefinitions(SFSpec spec, Object callerVersion) {
+    if (callerVersion == null || !version(List.of(), Map.of()).equals(String.valueOf(callerVersion))) {
+      return false;
+    }
+    OBContext obContext = OBContext.getOBContext();
+    return allDefinitions(spec, Arrays.asList(obContext.getReadableClients()),
+        Arrays.asList(obContext.getReadableOrganizations())).stream()
+        .noneMatch(definition -> Boolean.TRUE.equals(definition.isActive()));
+  }
+
+  /**
    * The custom-fields version of a record: a digest of the window's active definitions and of the id and
    * {@code updated} of each active value. It changes when a value is created, changed or deleted and when a
    * definition is activated or deactivated; it ignores everything else. Opaque to callers.

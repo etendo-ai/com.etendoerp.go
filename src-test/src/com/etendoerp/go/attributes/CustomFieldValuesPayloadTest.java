@@ -276,6 +276,27 @@ public class CustomFieldValuesPayloadTest {
     assertEquals("deactivated again", one, CustomFieldValuesPayload.version(List.of("A"), Map.of()));
   }
 
+  // --- matchesWindowWithoutDefinitions ----------------------------------------------------------------
+
+  @Test
+  public void aWindowWithoutActiveDefinitionsMatchesOnlyTheEmptyVersion() {
+    List<ETGOAttrDef> onlyInactive = List.of(definition(INACTIVE, false));
+    when(definitionsQuery.list()).thenReturn(onlyInactive);
+    String empty = CustomFieldValuesPayload.version(List.of(), Map.of());
+
+    assertTrue(CustomFieldValuesPayload.matchesWindowWithoutDefinitions(spec, empty));
+    assertFalse("a version read while a definition was active",
+        CustomFieldValuesPayload.matchesWindowWithoutDefinitions(spec,
+            CustomFieldValuesPayload.version(List.of(INACTIVE), Map.of())));
+    assertFalse(CustomFieldValuesPayload.matchesWindowWithoutDefinitions(spec, null));
+  }
+
+  @Test
+  public void aWindowWithAnActiveDefinitionNeverMatches() {
+    assertFalse(CustomFieldValuesPayload.matchesWindowWithoutDefinitions(spec,
+        CustomFieldValuesPayload.version(List.of(), Map.of())));
+  }
+
   @Test
   public void theVersionIgnoresTheValueTextItself() {
     assertEquals(CustomFieldValuesPayload.version(List.of("A"), Map.of("A", value("V1", "A", "x", 1000L))),

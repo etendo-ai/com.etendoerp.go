@@ -151,6 +151,49 @@ public class CustomFieldsWriteContributorTest {
     flag.verifyNoInteractions();
   }
 
+  /**
+   * The public API sends the version on every write of a window that opts in, with or without values. On a window
+   * with no active definition that version cannot change, so a write without values is left to core's own
+   * transaction, exactly like a write without custom fields.
+   */
+  @Test
+  public void aVersionAloneOnAWindowWithoutDefinitionsLeavesTheTransactionToCore() throws Exception {
+    payload.when(() -> CustomFieldValuesPayload.matchesWindowWithoutDefinitions(spec, "empty")).thenReturn(true);
+    NeoContext context = context(new JSONObject().put(CustomFieldValuesPayload.FIELD_VERSION, "empty"), false);
+    NeoWriteContribution contribution = contributor.claim(context);
+
+    assertNull(contribution.beforeWrite(context));
+
+    assertFalse(contribution.needsTransaction());
+    assertNull(contribution.afterWrite(context, RECORD));
+    payload.verify(() -> CustomFieldValuesPayload.currentVersion(any(), any()), never());
+  }
+
+  @Test
+  public void aVersionAloneOnAWindowWithDefinitionsKeepsTheTransactionAndTheCheck() throws Exception {
+    payload.when(() -> CustomFieldValuesPayload.matchesWindowWithoutDefinitions(spec, "stale")).thenReturn(false);
+    payload.when(() -> CustomFieldValuesPayload.currentVersion(spec, RECORD)).thenReturn("current");
+    NeoContext context = context(new JSONObject().put(CustomFieldValuesPayload.FIELD_VERSION, "stale"), false);
+    NeoWriteContribution contribution = contributor.claim(context);
+
+    assertNull(contribution.beforeWrite(context));
+
+    assertTrue(contribution.needsTransaction());
+    assertEquals(409, contribution.afterWrite(context, RECORD).getHttpStatus());
+  }
+
+  @Test
+  public void valuesWithAVersionAlwaysKeepTheTransaction() throws Exception {
+    NeoContext context = context(new JSONObject().put(CustomFieldValuesPayload.FIELD_VALUES, values())
+        .put(CustomFieldValuesPayload.FIELD_VERSION, "empty"), false);
+    NeoWriteContribution contribution = contributor.claim(context);
+
+    assertNull(contribution.beforeWrite(context));
+
+    assertTrue(contribution.needsTransaction());
+    payload.verify(() -> CustomFieldValuesPayload.matchesWindowWithoutDefinitions(any(), any()), never());
+  }
+
   // --- beforeWrite ------------------------------------------------------------------------------------
 
   private NeoResponse beforeWrite(Object values) throws Exception {

@@ -388,6 +388,12 @@ may carry next to the record's fields:
   below, with the same refusals and `error.field`. A refusal rolls the record write back too: nothing is half written.
 - The version is compared after the record write on purpose: the record write already refused a missing or
   unreadable record with 404 and a stale `updated` with 409, so a stale version never reveals another tenant's record.
+- A write without `_customFields` on a window with no active definition skips the version check when its
+  `_customFieldsVersion` is the one such a window carries (`CustomFieldValuesPayload#matchesWindowWithoutDefinitions`):
+  there is no value it could overwrite, so it runs in core's own transaction, exactly like a write without custom
+  fields. The public API sends the version on every write of a window that opts in, so this keeps those writes on
+  the plain path. A version read while a definition was active still answers 409, and a write with values, or on
+  a window with an active definition, always runs the check in one transaction with the record.
 - A write that changes only custom fields sends `updated` and `_customFields`; the record's `updated` does **not**
   change (no column changed), only `_customFieldsVersion` does.
 - Refused before anything is written: the flag off (403 `feature_disabled`), another entity or a window outside the

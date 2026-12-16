@@ -310,6 +310,37 @@ class NeoWriteContributorsTest {
     }
   }
 
+  /**
+   * Core refuses a stale {@code updated} inside the record write, while it converts the request and before anything
+   * is flushed or committed. Whether the runner owns the transaction does not change that refusal: both paths answer
+   * the record write's own 409, and only the owned one rolls back.
+   */
+  @Test
+  void aStaleRecordRefusalOfTheRecordWriteIsTheSameWhetherTheRunnerOwnsTheTransactionOrNot() throws Exception {
+    List<String> events = new ArrayList<>();
+    OBDal recordingDal = dalRecording(events);
+    try (MockedStatic<OBDal> obDal = mockStatic(OBDal.class);
+         MockedStatic<NeoErrorResponses> errors = mockStatic(NeoErrorResponses.class)) {
+      obDal.when(OBDal::getInstance).thenReturn(recordingDal);
+      Supplier<NeoResponse> staleWrite = () -> {
+        events.add(BatchService.callerOwnsTransaction() ? "write owned" : "write plain");
+        return stale();
+      };
+      Recording owning = new Recording(true);
+      Recording plain = new Recording(false);
+
+      NeoResponse fromPlain = NeoWriteContributors.run(claiming(plain), POST, staleWrite, false);
+      NeoResponse fromOwned = NeoWriteContributors.run(claiming(owning), POST, staleWrite, false);
+
+      assertEquals(409, fromPlain.getHttpStatus());
+      assertEquals(fromPlain.getHttpStatus(), fromOwned.getHttpStatus());
+      assertEquals(fromPlain.getBody().toString(), fromOwned.getBody().toString());
+      assertEquals(0, owning.afterWriteCalls);
+      assertEquals(List.of("write plain", "write owned", "rollback"), events);
+      assertFalse(BatchService.callerOwnsTransaction());
+    }
+  }
+
   @Test
   void aBeforeWriteRefusalWritesNothing() {
     Recording contribution = new Recording(true);
@@ -409,6 +440,15 @@ class NeoWriteContributorsTest {
     try {
       return NeoResponse.error(422, new JSONObject().put("error",
           new JSONObject().put("message", message).put("status", 422)));
+    } catch (org.codehaus.jettison.json.JSONException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static NeoResponse stale() {
+    try {
+      return NeoResponse.error(409, new JSONObject().put("error", "stale_record")
+          .put("message", "The record was changed by someone else."));
     } catch (org.codehaus.jettison.json.JSONException e) {
       throw new IllegalStateException(e);
     }

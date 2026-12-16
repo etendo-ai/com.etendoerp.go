@@ -70,22 +70,33 @@ public class CustomFieldsWriteContributor implements NeoWriteContributor {
     private final Object values;
     private final Object version;
     private final boolean enrich;
+    /** Whether the version is checked after the record write; cleared when it cannot be stale. */
+    private boolean checksVersion;
 
     Contribution(boolean hasValues, Object values, Object version, boolean enrich) {
       this.hasValues = hasValues;
       this.values = values;
       this.version = version;
       this.enrich = enrich;
+      this.checksVersion = version != null;
     }
 
     @Override
     public boolean needsTransaction() {
-      return hasValues || version != null;
+      return hasValues || checksVersion;
     }
 
+    /**
+     * Refuses what cannot be written, then decides whether the version check is needed. The public API sends the
+     * version on every write of a window that opts in, with or without values. When the write carries no values and
+     * the window has no active definition, the version cannot be stale (there is no value to overwrite): the check
+     * is dropped, so the write needs no transaction of its own and runs in core's, exactly as a write without
+     * custom fields does. A definition activated between this check and the write is harmless for the same reason:
+     * a write without values does not touch values.
+     */
     @Override
     public NeoResponse beforeWrite(NeoContext context) {
-      if (!needsTransaction()) {
+      if (!hasValues && version == null) {
         return null;
       }
       if (!CustomFieldTargets.isHeaderRequest(context)) {
@@ -97,6 +108,10 @@ public class CustomFieldsWriteContributor implements NeoWriteContributor {
       if (hasValues && !(values instanceof JSONObject)) {
         return AttributeRecordValues.invalidRecordWrite();
       }
+      if (!hasValues && CustomFieldValuesPayload.matchesWindowWithoutDefinitions(
+          context.getSfEntity().getETGOSFSpec(), version)) {
+        checksVersion = false;
+      }
       return null;
     }
 
@@ -107,7 +122,7 @@ public class CustomFieldsWriteContributor implements NeoWriteContributor {
      */
     @Override
     public NeoResponse afterWrite(NeoContext context, String recordId) {
-      if (version != null && recordId != null
+      if (checksVersion && recordId != null
           && !String.valueOf(version).equals(CustomFieldValuesPayload.currentVersion(
               context.getSfEntity().getETGOSFSpec(), recordId))) {
         return NeoErrorResponses.staleRecordConflict();
