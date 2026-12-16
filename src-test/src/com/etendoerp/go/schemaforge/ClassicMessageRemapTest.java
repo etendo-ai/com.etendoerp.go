@@ -479,6 +479,25 @@ public class ClassicMessageRemapTest {
         + "factura) y vuelve a intentarlo."));
   }
 
+  /** ETP-6759: the check of a line with only an exempt withholding also keeps the tax name. */
+  @Test
+  public void theTicketBaiWithholdingWithoutBaseCheckKeepsTheTaxName() {
+    String classic = "El impuesto %s solo tiene la retención y ningún impuesto que"
+        + " declare la base de la línea, por lo que TicketBAI rechazaría la factura. Use en"
+        + " la línea un impuesto que incluya el IVA, aunque sea exento, además de la retención.";
+    ClassicMessageRemap.setTextsForTest(Map.of("TBAI_WithholdingWithoutBase", List.of(classic)));
+    String raised = String.format(classic, "Arrendamientos 0% -20%R (cobros)");
+
+    assertEquals("The tax Arrendamientos 0% -20%R (cobros) only includes the withholding and has no "
+        + "VAT to declare the base, so TicketBAI would reject the invoice. Choose a tax for the "
+        + "line that includes both the VAT (even if exempt) and the withholding.",
+        ClassicMessageRemap.remapText(raised, "en_US"));
+    assertEquals("El impuesto Arrendamientos 0% -20%R (cobros) solo incluye la retención y le falta "
+        + "el IVA que declara la base, así que TicketBAI rechazaría la factura. Elige en la línea "
+        + "un impuesto que incluya el IVA (aunque sea exento) y la retención.",
+        ClassicMessageRemap.remapText(raised, "es_ES"));
+  }
+
   /**
    * ETP-6284 (QA CP-21b): the SII completion check of a purchase invoice
    * ({@code AEATSII_NULL_FIELD_PUR}, raised by {@code AEATSII_C_INVOICE_POST_EP}) names no field
