@@ -26,9 +26,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -48,9 +50,12 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.openbravo.base.model.Entity;
+import org.openbravo.base.model.Property;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.ad.datamodel.Table;
 
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoResponse;
@@ -61,7 +66,8 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
 /**
  * The custom fields a REST response carries for the public API: the definitions of the window (even on an empty
  * page), the values and version of each row (active values of active definitions only), and the version itself,
- * which changes exactly when a value or the set of active definitions changes. The DAL is mocked.
+ * which changes exactly when a value or the set of active definitions changes, and whether each row's values can be
+ * written now under its window's lock rule ({@code _customFieldsEditable}). The DAL is mocked.
  *
  * @covers com.etendoerp.go.attributes.CustomFieldValuesPayload
  */
@@ -73,6 +79,7 @@ public class CustomFieldValuesPayloadTest {
 
   private final SFSpec spec = mock(SFSpec.class);
   private final Session session = mock(Session.class);
+  private final OBDal dal = mock(OBDal.class);
   private Query<ETGOAttrDef> definitionsQuery;
   private Query<BaseOBObject> valuesQuery;
 
@@ -98,7 +105,6 @@ public class CustomFieldValuesPayloadTest {
     OBContext context = mock(OBContext.class);
     when(context.getReadableClients()).thenReturn(new String[] { "C" });
     when(context.getReadableOrganizations()).thenReturn(new String[] { "O" });
-    OBDal dal = mock(OBDal.class);
     when(dal.getSession()).thenReturn(session);
 
     targets = mockStatic(CustomFieldTargets.class);
@@ -162,6 +168,65 @@ public class CustomFieldValuesPayloadTest {
 
   private static NeoResponse page(JSONArray rows) throws Exception {
     return NeoResponse.ok(new JSONObject().put("response", new JSONObject().put("data", rows)));
+  }
+
+  private static NeoResponse oneRecordPage() throws Exception {
+    return page(new JSONArray().put(new JSONObject().put("id", RECORD)));
+  }
+
+  private static JSONObject firstRow(NeoResponse response) throws Exception {
+    return response.getBody().getJSONObject("response").getJSONArray("data").getJSONObject(0);
+  }
+
+  private static Property column(String columnName, String propertyName) {
+    Property property = mock(Property.class);
+    when(property.getColumnName()).thenReturn(columnName);
+    when(property.getName()).thenReturn(propertyName);
+    return property;
+  }
+
+  /** A DAL entity named {@code Order} with the given columns (DocStatus / Processed or neither). */
+  private static Entity orderEntity(boolean withDocStatus, boolean withProcessed) {
+    List<Property> properties = new ArrayList<>();
+    properties.add(column("C_Order_ID", "id"));
+    if (withDocStatus) {
+      properties.add(column("DocStatus", "documentStatus"));
+    }
+    if (withProcessed) {
+      properties.add(column("Processed", "processed"));
+    }
+    Entity entity = mock(Entity.class);
+    when(entity.getName()).thenReturn("Order");
+    when(entity.getProperties()).thenReturn(properties);
+    return entity;
+  }
+
+  private static BaseOBObject record(Entity entity, String docStatus, Boolean processed) {
+    BaseOBObject record = mock(BaseOBObject.class);
+    when(record.getEntity()).thenReturn(entity);
+    when(record.get("documentStatus")).thenReturn(docStatus);
+    when(record.get("processed")).thenReturn(processed);
+    return record;
+  }
+
+  /**
+   * Runs attach on a one-record page of a window with the given lock rule, whose table maps to {@code entity} and whose
+   * record reads as {@code stored} ({@code null}: unreadable), and returns the row's editable flag. The resolver is a
+   * partial mock: only {@code entity(Table)} is stubbed, {@code isEditable} runs for real.
+   */
+  private boolean editableFlag(CustomFieldLock lock, Entity entity, BaseOBObject stored) throws Exception {
+    Table table = mock(Table.class);
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenReturn(lock);
+    targets.when(() -> CustomFieldTargets.table(spec)).thenReturn(table);
+    when(dal.get("Order", RECORD)).thenReturn(stored);
+    NeoResponse response = oneRecordPage();
+    try (MockedStatic<AttributeTargetResolver> resolver = mockStatic(AttributeTargetResolver.class,
+        CALLS_REAL_METHODS)) {
+      resolver.when(() -> AttributeTargetResolver.entity(table)).thenReturn(entity);
+      CustomFieldValuesPayload.attach(asked(), response);
+    }
+    verify(dal).get("Order", RECORD);
+    return firstRow(response).getBoolean(CustomFieldValuesPayload.FIELD_EDITABLE);
   }
 
   // --- attach -----------------------------------------------------------------------------------------
@@ -230,6 +295,81 @@ public class CustomFieldValuesPayloadTest {
     assertSame(response, CustomFieldValuesPayload.attach(asked(), response));
     assertEquals(before, response.getBody().toString());
     obDal.verifyNoInteractions();
+  }
+
+  // --- _customFieldsEditable (ETP-6747) ---------------------------------------------------------------
+
+  @Test
+  public void aWindowWithoutALockRuleIsEditableWithoutReadingTheRecord() throws Exception {
+    NeoResponse response = oneRecordPage();
+
+    CustomFieldValuesPayload.attach(asked(), response);
+
+    assertTrue(firstRow(response).getBoolean(CustomFieldValuesPayload.FIELD_EDITABLE));
+    verify(dal, never()).get(anyString(), any());
+    targets.verify(() -> CustomFieldTargets.table(any()), never());
+  }
+
+  @Test
+  public void aDraftDocumentIsEditable() throws Exception {
+    Entity entity = orderEntity(true, true);
+
+    assertTrue(editableFlag(CustomFieldLock.DOCUMENT, entity, record(entity, "DR", false)));
+  }
+
+  @Test
+  public void aCompletedDocumentIsNotEditable() throws Exception {
+    Entity entity = orderEntity(true, true);
+
+    assertFalse(editableFlag(CustomFieldLock.DOCUMENT, entity, record(entity, "CO", true)));
+  }
+
+  @Test
+  public void aProcessedRecordIsNotEditableUnderTheProcessedRule() throws Exception {
+    Entity entity = orderEntity(false, true);
+
+    assertFalse(editableFlag(CustomFieldLock.PROCESSED, entity, record(entity, null, true)));
+  }
+
+  @Test
+  public void anUnprocessedRecordIsEditableUnderTheProcessedRule() throws Exception {
+    Entity entity = orderEntity(false, true);
+
+    assertTrue(editableFlag(CustomFieldLock.PROCESSED, entity, record(entity, null, false)));
+  }
+
+  @Test
+  public void theProcessedRuleOnATableWithoutAProcessedColumnIsNotEditable() throws Exception {
+    Entity entity = orderEntity(false, false);
+
+    assertFalse(editableFlag(CustomFieldLock.PROCESSED, entity, record(entity, null, null)));
+  }
+
+  @Test
+  public void aRecordThatCannotBeReadIsNotEditable() throws Exception {
+    assertFalse(editableFlag(CustomFieldLock.DOCUMENT, orderEntity(true, true), null));
+  }
+
+  @Test
+  public void theRecordAWriteEchoesBackAlsoCarriesTheEditableFlag() throws Exception {
+    // A write echo is response.data as one object (CustomFieldsWriteContributor calls attach with it).
+    JSONObject echoed = new JSONObject().put("id", RECORD);
+    NeoResponse response = NeoResponse.ok(new JSONObject().put("response", new JSONObject().put("data", echoed)));
+    Entity entity = orderEntity(true, true);
+    Table table = mock(Table.class);
+    targets.when(() -> CustomFieldTargets.lock(anyString())).thenReturn(CustomFieldLock.DOCUMENT);
+    targets.when(() -> CustomFieldTargets.table(spec)).thenReturn(table);
+    BaseOBObject draft = record(entity, "DR", false);
+    when(dal.get("Order", RECORD)).thenReturn(draft);
+
+    try (MockedStatic<AttributeTargetResolver> resolver = mockStatic(AttributeTargetResolver.class,
+        CALLS_REAL_METHODS)) {
+      resolver.when(() -> AttributeTargetResolver.entity(table)).thenReturn(entity);
+      CustomFieldValuesPayload.attach(asked(), response);
+    }
+
+    assertTrue(echoed.getBoolean(CustomFieldValuesPayload.FIELD_EDITABLE));
+    verify(dal, times(1)).get("Order", RECORD);
   }
 
   // --- version ----------------------------------------------------------------------------------------
