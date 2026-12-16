@@ -98,7 +98,7 @@ class InboxMatcherTest {
   }
 
   private JSONObject build(JSONObject extraction) throws Exception {
-    return new InboxMatcher(lookups).build(extraction);
+    return new InboxMatcher(lookups, null, () -> false).build(extraction);
   }
 
   private static JSONObject header(JSONObject document) throws JSONException {
@@ -226,7 +226,7 @@ class InboxMatcherTest {
     JSONObject extraction = extraction();
     extraction.getJSONArray(LINE_ITEMS).getJSONObject(0).put("unit", "kg");
 
-    JSONObject document = new InboxMatcher(lookups, "ROW-ORG").build(extraction);
+    JSONObject document = new InboxMatcher(lookups, "ROW-ORG", () -> false).build(extraction);
 
     JSONObject line = document.getJSONArray("lines").getJSONObject(0);
     assertEquals("kg", line.getString("unitPrinted"));
@@ -649,7 +649,7 @@ class InboxMatcherTest {
   @Test
   @DisplayName("the default currency is asked with the matcher's organization, for a linked vendor")
   void theDefaultCurrencyIsAskedWithTheMatchersOrganizationForALinkedVendor() throws Exception {
-    new InboxMatcher(lookups, "ROW-ORG").build(extraction());
+    new InboxMatcher(lookups, "ROW-ORG", () -> false).build(extraction());
 
     assertEquals(List.of(java.util.Arrays.asList("V1", "ROW-ORG")), lookups.currencyOrgAsks);
   }
@@ -661,7 +661,7 @@ class InboxMatcherTest {
     lookups.byTaxId.clear();
     lookups.byName = List.of();
 
-    new InboxMatcher(lookups, "ROW-ORG").build(extraction());
+    new InboxMatcher(lookups, "ROW-ORG", () -> false).build(extraction());
 
     assertEquals(List.of(java.util.Arrays.asList(null, "ROW-ORG")), lookups.currencyOrgAsks);
   }
@@ -673,7 +673,7 @@ class InboxMatcherTest {
     JSONObject extraction = extraction();
     extraction.put("currency", "USD").put("currency_raw", "US$");
 
-    new InboxMatcher(lookups, "ROW-ORG").build(extraction);
+    new InboxMatcher(lookups, "ROW-ORG", () -> false).build(extraction);
 
     assertTrue(lookups.currencyOrgAsks.isEmpty());
   }
@@ -818,7 +818,7 @@ class InboxMatcherTest {
       extraction.put("currency_raw", raw);
     }
     lookups.currency = java.util.Optional.of(EUR);
-    return header(new InboxMatcher(lookups, "ROW-ORG").build(extraction));
+    return header(new InboxMatcher(lookups, "ROW-ORG", () -> false).build(extraction));
   }
 
   @Test
@@ -857,7 +857,7 @@ class InboxMatcherTest {
     assertEquals("default", header.getString("currencySource"));
     assertEquals("EUR-ID", header.getString("currencyId"));
     assertTrue(lookups.symbolAsks.isEmpty());
-    assertFalse(notices(new InboxMatcher(lookups).build(extractionWith("CHF", "$")))
+    assertFalse(notices(new InboxMatcher(lookups, null, () -> false).build(extractionWith("CHF", "$")))
         .contains("currency_symbol_ambiguous"));
   }
 
@@ -898,7 +898,7 @@ class InboxMatcherTest {
     lookups.currency = java.util.Optional.of(EUR);
     for (String symbol : new String[] { "$", "kr" }) {
       JSONObject extraction = extraction().put("currency_raw", symbol);
-      JSONObject document = new InboxMatcher(lookups).build(extraction);
+      JSONObject document = new InboxMatcher(lookups, null, () -> false).build(extraction);
 
       assertTrue(notices(document).contains("currency_symbol_ambiguous"), symbol);
       assertEquals("EUR-ID", header(document).getString("currencyId"));
@@ -912,7 +912,7 @@ class InboxMatcherTest {
   void noPrintedCurrencyIsTheDefault() throws Exception {
     JSONObject extraction = extraction();
     lookups.currency = java.util.Optional.of(EUR);
-    JSONObject document = new InboxMatcher(lookups).build(extraction);
+    JSONObject document = new InboxMatcher(lookups, null, () -> false).build(extraction);
 
     JSONObject header = header(document);
     assertEquals("default", header.getString("currencySource"));
@@ -983,5 +983,81 @@ class InboxMatcherTest {
 
     assertEquals(121.0, header(document).getDouble(TOTAL_AMOUNT), 0.0);
     assertEquals(10.0, header(document).getDouble("discount"), 0.0);
+  }
+
+  // ---------------------------------------------------------------- structured address (ETP-6361)
+
+  private JSONObject extractedWith(boolean structured, String address, String postal, String city)
+      throws Exception {
+    JSONObject extraction = extraction().put("vendor_address", address)
+        .put("vendor_postal_code", postal).put("vendor_city", city);
+    JSONObject document = new InboxMatcher(lookups, "ROW-ORG", () -> structured).build(extraction);
+    return header(document).getJSONObject(VENDOR).getJSONObject("extracted");
+  }
+
+  @Test
+  @DisplayName("structured address ON: the OCR line is split into street, number and building name")
+  void theStructuredFlagSplitsTheOcrAddress() throws Exception {
+    JSONObject extracted = extractedWith(true, "Calle Mayor 10, 2ºB", "28001", "Madrid");
+
+    assertEquals("Calle Mayor", extracted.getString("address"));
+    assertEquals("10", extracted.getString("buildingNumber"));
+    assertEquals("2ºB", extracted.getString("buildingName"));
+    assertEquals("28001", extracted.getString("postalCode"));
+    assertEquals("Madrid", extracted.getString("city"));
+  }
+
+  @Test
+  @DisplayName("structured address ON: a plain street and number seeds no building name; locality is stripped")
+  void theStructuredFlagSeedsOnlyWhatTheSplitFinds() throws Exception {
+    JSONObject plain = extractedWith(true, "Calle Alcalá 120, 28009 Madrid", "28009", "Madrid");
+    JSONObject noNumber = extractedWith(true, "Polígono Industrial Norte", "28001", "Madrid");
+
+    assertEquals("Calle Alcalá", plain.getString("address"));
+    assertEquals("120", plain.getString("buildingNumber"));
+    assertFalse(plain.has("buildingName"));
+    assertEquals("Polígono Industrial Norte", noNumber.getString("address"));
+    assertFalse(noNumber.has("buildingNumber"));
+    assertFalse(noNumber.has("buildingName"));
+  }
+
+  @Test
+  @DisplayName("structured address ON with a blank line: nothing is split or seeded")
+  void aBlankAddressIsNotSplit() throws Exception {
+    JSONObject extracted = extractedWith(true, "", "28001", "Madrid");
+
+    assertEquals("", extracted.getString("address"));
+    assertFalse(extracted.has("buildingNumber"));
+    assertFalse(extracted.has("buildingName"));
+  }
+
+  @Test
+  @DisplayName("structured address OFF: the OCR line stays as it was read")
+  void theFlatLayoutKeepsTheSingleLine() throws Exception {
+    JSONObject extracted = extractedWith(false, "Calle Mayor 10, 2ºB", "28001", "Madrid");
+
+    assertEquals("Calle Mayor 10, 2ºB", extracted.getString("address"));
+    assertFalse(extracted.has("buildingNumber"));
+    assertFalse(extracted.has("buildingName"));
+  }
+
+  @Test
+  @DisplayName("withStructuredAddress fixes the decision whatever the original supplier says")
+  void withStructuredAddressFixesTheDecision() throws Exception {
+    InboxMatcher flagOff = new InboxMatcher(lookups, "ROW-ORG", () -> false);
+    InboxMatcher flagOn = new InboxMatcher(lookups, "ROW-ORG", () -> true);
+
+    assertFalse(flagOff.structuredAddress());
+    assertTrue(flagOn.structuredAddress());
+    assertTrue(flagOff.withStructuredAddress(true).structuredAddress());
+    assertFalse(flagOn.withStructuredAddress(false).structuredAddress());
+
+    JSONObject split = header(flagOff.withStructuredAddress(true).build(extraction().put("vendor_address",
+        "Calle Mayor 10"))).getJSONObject(VENDOR).getJSONObject("extracted");
+    JSONObject flat = header(flagOn.withStructuredAddress(false).build(extraction().put("vendor_address",
+        "Calle Mayor 10"))).getJSONObject(VENDOR).getJSONObject("extracted");
+    assertEquals("Calle Mayor", split.getString("address"));
+    assertEquals("10", split.getString("buildingNumber"));
+    assertEquals("Calle Mayor 10", flat.getString("address"));
   }
 }

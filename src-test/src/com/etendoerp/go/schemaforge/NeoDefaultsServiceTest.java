@@ -6642,4 +6642,101 @@ public class NeoDefaultsServiceTest {
           never());
     }
   }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ETP-6704 — parent id derived from the link-to-parent property
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /** Builds a child tab (level 1) whose table has one active link-to-parent column. */
+  private static Tab childTabLinkedBy(String dbColumn, Entity dalEntity, String propertyName) {
+    Tab adTab = mock(Tab.class);
+    Table table = mock(Table.class);
+    Column link = mock(Column.class);
+    Property prop = mock(Property.class);
+    when(adTab.getTabLevel()).thenReturn(1L);
+    when(adTab.getTable()).thenReturn(table);
+    when(table.getId()).thenReturn("TABLE-CHILD");
+    when(table.getADColumnList()).thenReturn(Collections.singletonList(link));
+    when(link.isLinkToParentColumn()).thenReturn(true);
+    when(link.isActive()).thenReturn(true);
+    when(link.getDBColumnName()).thenReturn(dbColumn);
+    when(prop.getName()).thenReturn(propertyName);
+    when(dalEntity.getPropertyByColumnName(dbColumn)).thenReturn(prop);
+    return adTab;
+  }
+
+  @Test
+  public void parentIdFromLinkColumnReadsTheLinkPropertyOfAChildTab() throws JSONException {
+    Entity dalEntity = mock(Entity.class);
+    Tab adTab = childTabLinkedBy("C_Order_ID", dalEntity, "salesOrder");
+    JSONObject body = new JSONObject().put("salesOrder", "ORDER-1");
+
+    assertEquals("ORDER-1",
+        NeoMandatoryDefaultsService.parentIdFromLinkColumn(body, adTab, dalEntity));
+  }
+
+  @Test
+  public void parentIdFromLinkColumnReadsTheIdOfAReferenceObject() throws JSONException {
+    Entity dalEntity = mock(Entity.class);
+    Tab adTab = childTabLinkedBy("C_Order_ID", dalEntity, "salesOrder");
+    JSONObject body = new JSONObject().put("salesOrder", new JSONObject().put("id", "ORDER-2"));
+
+    assertEquals("ORDER-2",
+        NeoMandatoryDefaultsService.parentIdFromLinkColumn(body, adTab, dalEntity));
+  }
+
+  @Test
+  public void parentIdFromLinkColumnIgnoresAMissingBlankOrNullLink() throws JSONException {
+    Entity dalEntity = mock(Entity.class);
+    Tab adTab = childTabLinkedBy("C_Order_ID", dalEntity, "salesOrder");
+
+    assertNull(NeoMandatoryDefaultsService.parentIdFromLinkColumn(
+        new JSONObject(), adTab, dalEntity));
+    assertNull(NeoMandatoryDefaultsService.parentIdFromLinkColumn(
+        new JSONObject().put("salesOrder", ""), adTab, dalEntity));
+    assertNull(NeoMandatoryDefaultsService.parentIdFromLinkColumn(
+        new JSONObject().put("salesOrder", "null"), adTab, dalEntity));
+    assertNull(NeoMandatoryDefaultsService.parentIdFromLinkColumn(
+        new JSONObject().put("salesOrder", JSONObject.NULL), adTab, dalEntity));
+  }
+
+  @Test
+  public void parentIdFromLinkColumnIsNullForAHeaderTab() throws JSONException {
+    Entity dalEntity = mock(Entity.class);
+    Tab adTab = childTabLinkedBy("C_Order_ID", dalEntity, "salesOrder");
+    when(adTab.getTabLevel()).thenReturn(0L);
+
+    assertNull(NeoMandatoryDefaultsService.parentIdFromLinkColumn(
+        new JSONObject().put("salesOrder", "ORDER-1"), adTab, dalEntity));
+  }
+
+  /**
+   * A child create that names its parent only through the link property loads the parent's
+   * values (header date, business partner...) as if it had sent {@code parentId}; an explicit
+   * {@code parentId} still wins over the body's link.
+   */
+  @Test
+  public void injectMandatoryDefaultsLoadsTheParentNamedByTheLinkProperty() throws JSONException {
+    Entity dalEntity = mock(Entity.class);
+    Tab adTab = childTabLinkedBy("C_Order_ID", dalEntity, "salesOrder");
+    OBContext obContext = mock(OBContext.class);
+    NeoContext ctx = NeoContext.builder().obContext(obContext).build();
+
+    try (MockedStatic<ModelProvider> modelMock = mockStatic(ModelProvider.class);
+         MockedStatic<NeoDefaultsService> defaultsMock = mockStatic(NeoDefaultsService.class);
+         MockedStatic<NeoParentValuesLoader> loaderMock = mockStatic(NeoParentValuesLoader.class)) {
+      ModelProvider mp = mock(ModelProvider.class);
+      modelMock.when(ModelProvider::getInstance).thenReturn(mp);
+      when(mp.getEntityByTableId("TABLE-CHILD")).thenReturn(dalEntity);
+      loaderMock.when(() -> NeoParentValuesLoader.load(any(), any())).thenReturn(new HashMap<>());
+
+      NeoMandatoryDefaultsService.injectMandatoryDefaults(
+          new JSONObject().put("salesOrder", "ORDER-1"), adTab, ctx, null, false);
+      NeoMandatoryDefaultsService.injectMandatoryDefaults(
+          new JSONObject().put("salesOrder", "ORDER-1"), adTab, ctx, "ORDER-EXPLICIT", false);
+
+      loaderMock.verify(() -> NeoParentValuesLoader.load(adTab, "ORDER-1"));
+      loaderMock.verify(() -> NeoParentValuesLoader.load(adTab, "ORDER-EXPLICIT"));
+    }
+  }
 }

@@ -389,6 +389,41 @@ class NeoCrudHandlerTest {
       verify(servlet).writeResponse(response, hookResponse);
     }
 
+    @Test
+    @DisplayName("ETP-6719: a GET export receives the request's Accept-Language header")
+    void getExportForwardsTheAcceptLanguageHeader() throws Exception {
+      SFSpec spec = mock(SFSpec.class);
+      SFEntity entity = createMockEntity(true, false, false, false, false, false);
+      Tab adTab = mock(Tab.class);
+      Table table = mock(Table.class);
+      HttpServletRequest request = mock(HttpServletRequest.class);
+      HttpServletResponse response = mock(HttpServletResponse.class);
+      NeoServlet.NeoPathInfo pathInfo = new NeoServlet.NeoPathInfo("testSpec", "orders", null);
+      when(spec.getId()).thenReturn("SPEC-1");
+      when(entity.getADTab()).thenReturn(adTab);
+      when(entity.getJavaQualifier()).thenReturn("orderHook");
+      when(adTab.getTable()).thenReturn(table);
+      when(table.getName()).thenReturn("Order");
+      when(servlet.findEntity("SPEC-1", "orders")).thenReturn(entity);
+      Map<String, String> query = new HashMap<>();
+      query.put("export", "csv");
+      when(servlet.extractQueryParams(any())).thenReturn(query);
+      when(request.getHeader("Accept-Language")).thenReturn("es-ES");
+      NeoResponse hookResponse = NeoResponse.ok(new JSONObject());
+      when(servlet.handleWithHooks(eq("orderHook"), any(), eq(request), eq(response)))
+          .thenReturn(hookResponse);
+
+      try (MockedStatic<NeoCsvExportService> csv = Mockito.mockStatic(NeoCsvExportService.class)) {
+        csv.when(() -> NeoCsvExportService.tryExport(any(), any(), any(), any())).thenReturn(true);
+
+        handler.handleWindowEntityCrud(spec, pathInfo, "GET", request, response);
+
+        csv.verify(() -> NeoCsvExportService.tryExport(eq(hookResponse), eq(query), eq("es-ES"),
+            eq(response)));
+      }
+      verify(servlet, never()).writeResponse(any(), any());
+    }
+
     /**
      * ETP-5785: the reference-ownership refusal is answered BEFORE the customization runs. A
      * customization's handle() may persist on its own (ContactsLocationAddressHandler writes under

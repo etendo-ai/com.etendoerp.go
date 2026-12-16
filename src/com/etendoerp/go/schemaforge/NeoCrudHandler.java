@@ -222,7 +222,8 @@ class NeoCrudHandler {
       // Generic file export: when the GET carries export=csv or export=xlsx, stream the rows
       // the handler produced as a file attachment instead of the JSON envelope.
       if ("GET".equals(method)
-          && NeoCsvExportService.tryExport(neoResponse, queryParams, response)) {
+          && NeoCsvExportService.tryExport(neoResponse, queryParams,
+              request.getHeader("Accept-Language"), response)) {
         return;
       }
       servlet.writeResponse(response, neoResponse);

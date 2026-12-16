@@ -105,18 +105,8 @@ public class PooledTenantClaimServiceTest {
   }
 
   @Test
-  public void flagOffNeverTouchesThePool() {
-    TestClaimService service = new TestClaimService(false);
-
-    assertNull(service.claim(new RecordingSink(), SUPPORTED));
-
-    assertTrue(service.fakeStore.calls.isEmpty());
-    assertFalse(service.personalized);
-  }
-
-  @Test
   public void unsupportedCombinationTakesTheClassicPath() {
-    TestClaimService service = new TestClaimService(true);
+    TestClaimService service = new TestClaimService();
     PooledTenantClaimService.ClaimRequest usd = new PooledTenantClaimService.ClaimRequest(
         "owner@acme.test", "Acme", "", "USD", "ES", "es_ES", "secret");
     PooledTenantClaimService.ClaimRequest english = new PooledTenantClaimService.ClaimRequest(
@@ -135,12 +125,12 @@ public class PooledTenantClaimServiceTest {
    */
   @Test
   public void eligibilityNeverDependsOnTheCompanyNameBeingTaken() {
-    assertTrue(new TestClaimService(true).isEligible(SUPPORTED));
+    assertTrue(new TestClaimService().isEligible(SUPPORTED));
   }
 
   @Test
   public void aPlaceholderNameIsNeverServedFromThePool() {
-    TestClaimService service = new TestClaimService(true);
+    TestClaimService service = new TestClaimService();
     PooledTenantClaimService.ClaimRequest placeholder = new PooledTenantClaimService.ClaimRequest(
         "owner@acme.test", "POOL-123", "", "EUR", "ES", "es_ES", "secret");
 
@@ -151,7 +141,7 @@ public class PooledTenantClaimServiceTest {
 
   @Test
   public void anEmptyPoolFallsBackWithoutError() {
-    TestClaimService service = new TestClaimService(true);
+    TestClaimService service = new TestClaimService();
     RecordingSink sink = new RecordingSink();
 
     assertNull(service.claim(sink, SUPPORTED));
@@ -164,7 +154,7 @@ public class PooledTenantClaimServiceTest {
 
   @Test
   public void aClaimedTenantIsPersonalizedInsideTheCallerTransaction() {
-    TestClaimService service = new TestClaimService(true);
+    TestClaimService service = new TestClaimService();
     service.fakeStore.nextClaim = new TenantPoolStore.Claim("ROW1", "POOLED-CLIENT");
     RecordingSink sink = new RecordingSink();
 
@@ -184,7 +174,7 @@ public class PooledTenantClaimServiceTest {
 
   @Test
   public void aPersonalizationFailureRetiresTheTenantAndFallsBack() {
-    TestClaimService service = new TestClaimService(true);
+    TestClaimService service = new TestClaimService();
     service.fakeStore.nextClaim = new TenantPoolStore.Claim("ROW1", "POOLED-CLIENT");
     service.personalizationFailure = new IllegalStateException("admin user missing");
 
@@ -201,7 +191,7 @@ public class PooledTenantClaimServiceTest {
 
   @Test
   public void aStoreFailureFallsBackToTheClassicPath() {
-    TestClaimService service = new TestClaimService(true);
+    TestClaimService service = new TestClaimService();
     service.fakeStore.claimFailure = new IllegalStateException("relation does not exist");
 
     try (MockedStatic<OBDal> dal = mockStatic(OBDal.class)) {
@@ -215,20 +205,13 @@ public class PooledTenantClaimServiceTest {
 
   private static final class TestClaimService extends PooledTenantClaimService {
     final FakeTenantPoolStore fakeStore = new FakeTenantPoolStore();
-    private final boolean enabled;
     RuntimeException personalizationFailure;
     boolean personalized;
     String personalizedClientId;
     ClaimRequest personalizedRequest;
 
-    TestClaimService(boolean enabled) {
-      this.enabled = enabled;
+    TestClaimService() {
       this.store = fakeStore;
-    }
-
-    @Override
-    boolean isPoolEnabled(String accountEmail) {
-      return enabled;
     }
 
     @Override

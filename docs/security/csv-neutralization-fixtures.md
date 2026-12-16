@@ -75,6 +75,24 @@ value in that column, and every other column, follows the table.
 A CSV cannot carry a cell type: the value is quoted and left untouched. An xlsx export already
 writes string cells (also with spaces stripped here).
 
+### Number cell exception (ETP-6719)
+
+A cell that is a **number** is never neutralized, in every implementation: the apostrophe a leading
+`-` would get turns a negative amount into text that Excel cannot sum. A cell counts as a number only
+when its column is numeric AND its value is a plain number, `^-?\d+(\.\d+)?$` (optional minus,
+digits, optional dot decimals). Only that shape skips the table; it has no letters, so it cannot
+carry a function or DDE payload. The column type alone never skips it: in the Java export the type
+comes from the client's query string (`columns=key:Label:amount`). The plain number is then written
+in the request locale's decimal (`-57,27` for Spanish), unquoted.
+
+| Implementation | Numeric column | Input | Expected cell value (es_ES / en_US) |
+|---|---|---|---|
+| Java (`NeoExportTable.isNumberCell`) | `amount`, `decimal`, `price`, `quantity` | `-57.27` | `-57,27` / `-57.27` |
+| Java | `amount` | `=SUM(A1)` | `'=SUM(A1)` (quoted) |
+| Java | any other type | `-57.27` | `'-57.27` (quoted) |
+| JS `csvNumber` / jsreport `csvNum` | the caller decides | `-57.27` | `-57,27` / `-57.27` |
+| JS `csvNumber` / jsreport `csvNum` | the caller decides | `-1+1` | `'-1+1` |
+
 The serialized fixtures additionally assert:
 
 - Neutralization occurs before quote escaping.

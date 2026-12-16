@@ -204,17 +204,14 @@
       "testSpecs": {
         "unit": [
           {
-            "path": "src-test/src/com/etendoerp/go/rest/EnvironmentDetailsTest.java",
-            "expected": true
+            "path": "src-test/src/com/etendoerp/go/rest/EnvironmentDetailsTest.java"
           },
           {
             "path": "src-test/src/com/etendoerp/go/rest/EtendoGoJwtServletTest.java",
-            "expected": true,
             "note": "Shared spec; covers the ?details=true branch of GET /environments."
           },
           {
             "path": "src-test/src/com/etendoerp/go/rest/CompanyInvitationServiceTest.java",
-            "expected": true,
             "note": "Shared spec; covers the invitation-origin fields."
           }
         ],
@@ -878,7 +875,7 @@
     },
     {
       "id": "onboarding-tenant-pool",
-      "flagKey": "onboarding-tenant-pool"
+      "contribution": true
     },
     {
       "id": "sii-import-dua",
@@ -1397,6 +1394,69 @@
           ]
         }
       ]
+    },
+    {
+      "id": "purchase-invoice-auto-matching",
+      "flagKey": "purchase-invoice-auto-matching",
+      "symbols": [
+        "FLAG_PURCHASE_INVOICE_AUTO_MATCHING",
+        "PurchaseInvoiceAutoMatchingFlag",
+        "ETGO_FLAG_PURCHASE_INVOICE_AUTO_MATCHING",
+        "etendo.go.flags.purchase-invoice-auto-matching"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceAutoMatchingFlag.java",
+        "src/com/etendoerp/go/schemaforge/InvoiceCompletionMatchingHook.java",
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingService.java",
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingPlanner.java",
+        "src/com/etendoerp/go/schemaforge/InvoiceLineSplitSupport.java",
+        "src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingReport.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceAutoMatchingFlagTest.java",
+            "note": "The gate: isEnabled(email, clientId) publishes the targeting key, Email, lowercase email and clientId into a capturing provider; blank email reads off; current account and tenant; no OBContext; unset, non-boolean and failing provider read false; local property arm."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingPlannerTest.java",
+            "note": "Allocation rules (exact, price tie, oldest, split, remainder, orders only without receipt candidates, shared ledger) and the non-splittable guard."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceLineSplitSupportTest.java",
+            "note": "Cumulative amount rounding and the line numbering of the split."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingReportTest.java",
+            "note": "The per-line matching report and its flag gate (off answers an empty array)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceCompletionMatchingHookTest.java",
+            "note": "Hook gating: complete action, purchase, draft, standard document type, flag per account."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingServiceTest.java",
+            "note": "Selection, locks and retry, write path and the splittable read, with the DAL seams overridden."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/PurchaseInvoiceMatchingIntegrationTest.java",
+            "note": "DB-backed matching scenarios (WeldBaseTest)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceCompletionServiceTest.java",
+            "note": "Shared spec, extended: any non-200 completion answer rolls the transaction back (discardUnlessCompleted)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceInboxConfirmTest.java",
+            "note": "Shared spec, extended: the confirm answer carries the per-line matching result (empty while the flag is off)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/schemaforge/InvoiceInboxConfirmWorkTest.java",
+            "note": "Shared spec, extended: the confirm work returns the matching result read after the commit (empty while the flag is off)."
+          }
+        ],
+        "e2e": []
+      }
     }
   ]
 }
