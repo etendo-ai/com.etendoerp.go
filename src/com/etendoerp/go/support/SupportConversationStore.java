@@ -190,4 +190,28 @@ interface SupportConversationStore {
 
   /** Commits the current transaction and starts a new one. */
   void commitAndStart();
+
+  /**
+   * Commits and releases the session: the end of a unit of work that runs OUTSIDE a request (a background job
+   * has no request-scoped session to keep going). Stores without such a session just commit.
+   */
+  default void commitAndClose() {
+    commitAndStart();
+  }
+
+  /**
+   * When the Copilot chat with this id last saved an assistant reply, or null when unknown. A turn's messages are
+   * saved when the turn ends, so this tells whether the turn that asked for an escalation is already stored.
+   *
+   * @param chatId the id of the Copilot chat
+   * @return the time of the last saved assistant reply, or null when unknown
+   */
+  default java.util.Date lastCopilotReplyTime(String chatId) {
+    return null;
+  }
+
+  /** Discards the pending changes and releases the session (background jobs); no-op by default. */
+  default void rollbackAndClose() {
+    // nothing to discard
+  }
 }

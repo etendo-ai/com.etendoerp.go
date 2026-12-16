@@ -100,26 +100,6 @@ public class McpSlowRequestDetailTest {
   }
 
   @Test
-  public void slowRequestDetailOfEtendoBatchStepsCountsStepsAndSkipsReferenceSpecs()
-      throws Exception {
-    JSONArray steps = new JSONArray()
-        .put(new JSONObject().put("tool", "etendo_create")
-            .put("args", new JSONObject().put("spec", "sales-order")))
-        .put(new JSONObject().put("tool", "etendo_create")
-            .put("args", new JSONObject().put("spec", "$ref:s1.spec")))
-        .put(new JSONObject().put("tool", "etendo_create")
-            .put("args", new JSONObject().put("spec", "business-partner")))
-        .put(new JSONObject().put("tool", "etendo_create")
-            .put("args", new JSONObject().put("spec", " ")));
-
-    String detail = McpSlowRequestDetail.describe("tools/call", "etendo_batch",
-        batchParams(new JSONObject().put("steps", steps)));
-
-    assertEquals("mcp method=tools/call tool=etendo_batch steps=4"
-        + " specs=sales-order+business-partner", detail);
-  }
-
-  @Test
   public void slowRequestDetailOfEtendoBatchBoundsAndSanitizesSpecs() throws Exception {
     JSONArray operations = new JSONArray();
     for (int i = 1; i <= 7; i++) {

@@ -1,0 +1,6 @@
+#!/bin/bash
+# usage: bench.sh old|new [verbose]
+S=/tmp/claude-1000/s/821305685591/scratchpad
+set -a; . $S/e2e/core.env; set +a
+V=""; [ -n "$2" ] && V="-Dbench.verbose=1 -Dbench.only=1"
+/usr/lib/jvm/java-17-oracle/bin/java $V -Dbench.cache=$S/e2e/bench/cache -cp "$S/out:$(cat $S/cp.txt)" com.etendoerp.go.support.CodeSearchBench $1 $S/e2e/bench/code-search-benchmark.json 2>&1 | grep -v "^SLF4J\|WARNING\|^log4j\|StatusLogger"

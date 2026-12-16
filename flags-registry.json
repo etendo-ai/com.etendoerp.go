@@ -867,23 +867,9 @@
         "src/com/etendoerp/go/mcp/McpRoutinesFlag.java",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE.xml",
         "src-db/database/model/tables/ETGO_MCP_ROUTINE_VERSION.xml",
-        "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml"
-      ]
-    },
-    {
-      "id": "mcp-batch-steps",
-      "flagKey": "mcp-batch-steps",
-      "symbols": [
-        "FLAG_MCP_BATCH_STEPS",
-        "ETGO_FLAG_MCP_BATCH_STEPS",
-        "etendo.go.flags.mcp-batch-steps",
-        "McpBatchStepsFlag"
-      ],
-      "paths": [
-        "src/com/etendoerp/go/mcp/McpBatchSteps.java",
+        "src-db/database/model/tables/ETGO_MCP_ROUTINE_EXEC.xml",
+        "src/com/etendoerp/go/mcp/McpStepsPlan.java",
         "src/com/etendoerp/go/mcp/McpStepConditions.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsFlag.java",
-        "src/com/etendoerp/go/mcp/McpBatchStepsSchema.java",
         "src/com/etendoerp/go/mcp/McpStepReferences.java"
       ]
     },
@@ -1119,6 +1105,280 @@
       }
     },
     {
+      "id": "support-roadmap-tool",
+      "flagKey": "support-roadmap-tool",
+      "symbols": [
+        "FLAG_SUPPORT_ROADMAP_TOOL",
+        "ETGO_FLAG_SUPPORT_ROADMAP_TOOL",
+        "etendo.go.flags.support-roadmap-tool",
+        "supportRoadmapTool",
+        "CAPABILITY_SUPPORT_ROADMAP_TOOL",
+        "SupportRoadmap",
+        "SupportRoadmapEndpoint",
+        "KIND_SUGGESTION",
+        "KIND_BUG",
+        "SupportBffAuth"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportRoadmap.java",
+        "src/com/etendoerp/go/support/SupportRoadmapMatcher.java",
+        "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportBffAuth.java",
+        "src/com/etendoerp/go/support/SupportDiagnosticsEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportBffAuthTest.java",
+            "expected": true,
+            "note": "The shared secret that keeps the endpoint for the AI BFF: exact, constant-time match; none configured matches nothing."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportRoadmapTest.java",
+            "expected": true,
+            "note": "Topic matching (the 10-12 financial accounts / ARS case), plain-language statuses, generic project fields, paging past 100 items, related open issues and open pull requests of the org (an open pull request reads en desarrollo; no number, link or repository leaves), not found and unavailable answers."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "The roadmap tool needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/roadmap (404 with the flag off, 429, 400, fail-soft), the supportRoadmapTool capability, skipRoadmap of /diagnostics, and the suggestion and bug kinds of the escalation (refused with the flag off; with it on they open the ticket but do NOT hand the chat to a person, person and system_failure still do)."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "suggestion opens a support-type ticket and bug a Bug-type one, both tagged."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-answer-quality",
+      "flagKey": "support-answer-quality",
+      "symbols": [
+        "FLAG_SUPPORT_ANSWER_QUALITY",
+        "ETGO_FLAG_SUPPORT_ANSWER_QUALITY",
+        "etendo.go.flags.support-answer-quality",
+        "supportAnswerQuality",
+        "CAPABILITY_SUPPORT_ANSWER_QUALITY"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-turn-logging",
+      "flagKey": "support-turn-logging",
+      "symbols": [
+        "FLAG_SUPPORT_TURN_LOGGING",
+        "ETGO_FLAG_SUPPORT_TURN_LOGGING",
+        "etendo.go.flags.support-turn-logging",
+        "supportTurnLogging",
+        "CAPABILITY_SUPPORT_TURN_LOGGING"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-jira-create-verify",
+      "flagKey": "support-jira-create-verify",
+      "symbols": [
+        "FLAG_SUPPORT_JIRA_CREATE_VERIFY",
+        "ETGO_FLAG_SUPPORT_JIRA_CREATE_VERIFY",
+        "etendo.go.flags.support-jira-create-verify",
+        "supportJiraCreateVerify",
+        "createVerify",
+        "recoverByReference",
+        "SupportEscalationJob"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportJiraEscalation.java",
+        "src/com/etendoerp/go/support/SupportEscalationEndpoint.java",
+        "src/com/etendoerp/go/support/SupportEscalationJob.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportJiraEscalationTest.java",
+            "expected": true,
+            "note": "A create that times out, fails in transport or answers 5xx is looked up by its unique reference (retries, budget, refused search); found is a success, not found a failure; a 4xx is not searched; flag off: old 8 s wait, no reference, no search."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "Accepted at once (202 pending, no Jira call on the request), background job: ticket + system message with the key per kind, timeout then found by reference (no duplicate), retry looks before creating, all attempts fail: one failure message and a late retry, repeat returns the same request id, Jira not configured is still a 503, flag off is synchronous and never dedupes."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-strong-model",
+      "flagKey": "support-strong-model",
+      "symbols": [
+        "FLAG_SUPPORT_STRONG_MODEL",
+        "ETGO_FLAG_SUPPORT_STRONG_MODEL",
+        "etendo.go.flags.support-strong-model",
+        "supportStrongModel",
+        "CAPABILITY_SUPPORT_STRONG_MODEL"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "The capability is published by GET /sws/support/capabilities as the core resolves it (explicit false when off)."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-code-search",
+      "flagKey": "support-code-search",
+      "symbols": [
+        "FLAG_SUPPORT_CODE_SEARCH",
+        "ETGO_FLAG_SUPPORT_CODE_SEARCH",
+        "etendo.go.flags.support-code-search",
+        "supportCodeSearch",
+        "CAPABILITY_SUPPORT_CODE_SEARCH",
+        "SupportCodeSearch",
+        "SupportCodeSearchEndpoint",
+        "SupportBffAuth"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportCodeSearch.java",
+        "src/com/etendoerp/go/support/SupportCodeSearchEndpoint.java",
+        "src/com/etendoerp/go/support/SupportBffAuth.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportBffAuthTest.java",
+            "expected": true,
+            "note": "The shared secret that keeps the endpoint for the AI BFF: exact, constant-time match; none configured matches nothing."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportCodeSearchTest.java",
+            "expected": true,
+            "note": "Org-restricted query, five results at most, credentials and secret-looking files masked, unavailable on 401/403/422 and failures."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/code-search: 404 with the flag off, 429, 400, fail-soft; the supportCodeSearch capability."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
+      "id": "support-user-features",
+      "flagKey": "support-user-features",
+      "symbols": [
+        "FLAG_SUPPORT_USER_FEATURES",
+        "ETGO_FLAG_SUPPORT_USER_FEATURES",
+        "etendo.go.flags.support-user-features",
+        "supportUserFeatures",
+        "CAPABILITY_SUPPORT_USER_FEATURES",
+        "SupportUserFeatures",
+        "SupportFeaturesEndpoint",
+        "product-features.json",
+        "enabledForUser"
+      ],
+      "paths": [
+        "src/com/etendoerp/go/support/SupportUserFeatures.java",
+        "src/com/etendoerp/go/support/SupportFeaturesEndpoint.java",
+        "src/com/etendoerp/go/support/product-features.json",
+        "src/com/etendoerp/go/support/SupportRoadmapEndpoint.java",
+        "src/com/etendoerp/go/support/SupportConversationsServlet.java",
+        "src/com/etendoerp/go/support/SupportFeatureFlags.java"
+      ],
+      "testSpecs": {
+        "unit": [
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportUserFeaturesTest.java",
+            "expected": true,
+            "note": "The catalogue (every FLAG_ constant is a product flag or internal), the state per account, roadmap items matched to flags by Jira key then by a strict name match."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportFeatureFlagsTest.java",
+            "expected": true,
+            "note": "Needs native support on as well; off by default."
+          },
+          {
+            "path": "src-test/src/com/etendoerp/go/support/SupportConversationsServletTest.java",
+            "expected": true,
+            "note": "POST /sws/support/features: 404 with the flag off, 403 without the BFF secret, 429; the roadmap items carry flag and enabledForUser only with the flag; the supportUserFeatures capability."
+          }
+        ],
+        "e2e": []
+      }
+    },
+    {
       "id": "support-ticket-on-escalation-only",
       "flagKey": "support-ticket-on-escalation-only",
       "symbols": [
@@ -1236,7 +1496,11 @@
         "ETGO_CustomFieldMandatoryMissing",
         "ETGO_CustomFieldMandatoryListNeedsOption",
         "CustomFieldsCompletionGuard",
-        "completionButton"
+        "completionButton",
+        "CustomFieldValuesPayload",
+        "CustomFieldsWriteContributor",
+        "ETGO_CustomFieldCodeLocked",
+        "ETGO_CustomFieldCodeInvalid"
       ],
       "paths": [
         "src/com/etendoerp/go/attributes/AttributeDefinitionEventHandler.java",
@@ -1263,7 +1527,9 @@
         "src/com/etendoerp/go/attributes/CustomFieldsListContributor.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeDefinitionReadHandler.java",
         "src/com/etendoerp/go/schemaforge/handlers/AttributeEnumOptionHandler.java",
-        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java"
+        "src/com/etendoerp/go/schemaforge/handlers/AttributeValueHandler.java",
+        "src/com/etendoerp/go/attributes/CustomFieldValuesPayload.java",
+        "src/com/etendoerp/go/attributes/CustomFieldsWriteContributor.java"
       ],
       "testSpecs": {
         "unit": [
@@ -1405,6 +1671,26 @@
           "refs": [
             "AttributeListHql#valueColumn (the sort column; named sortColumn before ETP-6591)",
             "ETP-6591"
+          ]
+        },
+        {
+          "id": "public-api-flag-per-key-owner",
+          "kind": "precondition",
+          "note": "ETP-6584 (decision 3, Román 2026-12-15): on the public API the custom-fields flag resolves for the API key OWNER's account (GoAccountResolver reads the OBContext user the key's token binds), plus the tenant. Therefore two keys of the same tenant owned by different accounts can see different shapes: one gets custom_fields in every response and may write them, the other never sees the member and gets 400 custom_fields_disabled when it sends it. Accepted for alpha. Fix before beta: evaluate the flag per tenant for public API tokens (or target the flag per tenant), so every key of a tenant sees the same contract.",
+          "refs": [
+            "CustomFieldsFlag#isEnabled",
+            "GoAccountResolver#currentAccountEmail",
+            "ETP-6584"
+          ]
+        },
+        {
+          "id": "custom-fields-version-check-race",
+          "kind": "open",
+          "note": "ETP-6584 (W4, decided by Román on 2026-12-15, accepted for V1): two concurrent custom-only PATCHes carrying the same _customFieldsVersion (the same composite ETag) both pass and the last one wins. CustomFieldValuesPayload compares the version and AttributeRecordValues.write then writes, with no lock between check and write (check-then-write). It mirrors the existing stale check on the record's `updated`, which has the same window. Fix: lock the header row (or the value rows) before comparing, e.g. SELECT ... FOR UPDATE on the record inside the write transaction.",
+          "refs": [
+            "CustomFieldValuesPayload (version check)",
+            "CustomFieldsWriteContributor#afterWrite",
+            "ETP-6584"
           ]
         }
       ]

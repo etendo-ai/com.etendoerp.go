@@ -124,6 +124,12 @@ organizations). Nothing is written. A later discard of the other row removes the
 No API. Log Clean Up (`OBULOG_CONFIG`, table `ETGO_INCOMING_DOCUMENT`, column `DISCARDED_AT`, 90 days,
 `status = 'DISCARDED'`) deletes the whole row and its attachments. Nothing to show in the SPA.
 
+The configuration row comes from the module's reference data (dataset "Invoice Inbox Discarded Documents Purge",
+`defaultValues="true"`). It is created when the module is installed or upgraded (Etendo applies a module's reference
+data only on install/upgrade, not on a plain `update.database` of a source module) and it never overwrites an
+administrator's change to the days. To stop the purge, deactivate the row; if the row is deleted it comes back on the
+next install/upgrade of the module.
+
 **Operations:** the purge never runs by itself. An administrator must schedule the `Log Clean Up` process (Process
 Request, system administrator role, a recurring timing such as daily). Without that request discarded documents are
 never purged. The 90 days are in the `OBULOG_CONFIG` row (`OLDER_THAN`); the list does NOT serve them, so the SPA
