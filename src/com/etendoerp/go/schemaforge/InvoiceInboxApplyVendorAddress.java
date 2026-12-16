@@ -40,7 +40,9 @@ import com.etendoerp.go.schemaforge.util.StructuredAddressComposer;
  * {@code structured-address-for-sepa} flag is on for the account: with it off they are ignored
  * silently and never stored. Their length is bounded by {@link StructuredAddressComposer}; the flat
  * {@code address}, {@code city} and {@code postalCode} are bounded by their {@code C_Location}
- * columns (60, 60, 10).
+ * columns (60, 60, 10). The optional {@code address2} (the flat layout's second line, ETP-6361) is
+ * bounded by {@code C_Location.ADDRESS2} (60); it is stored whatever the flag but only sent to the
+ * location when the flag is off.
  * {@code region} (a {@code C_Region} id, {@code null} or blank to clear) is honored with and without
  * the flag; it must exist, be active and readable, and belong to the country the vendor's
  * {@code countryName} resolves to; its display name is stored next to it as {@code regionName} so the
@@ -50,11 +52,12 @@ final class InvoiceInboxApplyVendorAddress {
 
   /**
    * The length of the {@code C_Location} columns the flat address fields end in: {@code ADDRESS1}
-   * (also the street, whose own cap is the same 60), {@code CITY} and {@code POSTAL}. A longer value
+   * (also the street, whose own cap is the same 60), {@code ADDRESS2}, {@code CITY} and {@code POSTAL}. A longer value
    * is refused here with {@code invalid_value} instead of failing only at confirm.
    */
   private static final Map<String, Integer> ADDRESS_MAX_LENGTH = Map.of(
-      InvoiceInboxConfirmSeeds.K_ADDRESS, 60, InvoiceInboxConfirmSeeds.K_CITY, 60,
+      InvoiceInboxConfirmSeeds.K_ADDRESS, 60, InvoiceInboxConfirmSeeds.K_ADDRESS2, 60,
+      InvoiceInboxConfirmSeeds.K_CITY, 60,
       InvoiceInboxConfirmSeeds.K_POSTAL_CODE, 10);
 
   private InvoiceInboxApplyVendorAddress() {

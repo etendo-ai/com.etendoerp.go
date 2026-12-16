@@ -58,6 +58,7 @@ import com.etendoerp.go.schemaforge.BatchService;
 import com.etendoerp.go.schemaforge.ClassicMessageRemap;
 import com.etendoerp.go.schemaforge.NeoActionRecordGuard;
 import com.etendoerp.go.schemaforge.NeoCommercialLinePolicy;
+import com.etendoerp.go.schemaforge.NeoQueryParamGuard;
 import com.etendoerp.go.schemaforge.handlers.ReactivationUnpost;
 import com.etendoerp.go.schemaforge.util.NeoAccountingAccessPolicy;
 import com.etendoerp.go.schemaforge.util.NeoActionContract;
@@ -482,6 +483,11 @@ public class McpToolRouter {
     int limit = args.optInt("limit", 100);
     int offset = args.optInt("offset", 0);
     String orderBy = args.optString("orderBy", null);
+    // ETP-6712: orderBy reaches core as _sortBy, where a token written fn(path) puts fn in the
+    // order by verbatim. Only plain field names are accepted; the read provider gets the same.
+    if (!NeoQueryParamGuard.isPlainSortExpression(orderBy)) {
+      throw McpRequestRefusals.sortExpressionNotPlain();
+    }
     JSONObject filters = args.optJSONObject("filters");
     String parentId = McpArgumentUtils.optionalString(args, McpConstants.PARAM_PARENT_ID);
 

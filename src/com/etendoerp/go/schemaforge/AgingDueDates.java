@@ -50,9 +50,10 @@ final class AgingDueDates {
 
   /**
    * Adds {@code dueDates} to every document under {@code rows[].docs}; rows without documents
-   * (no {@code showDetails}) are left as they are.
+   * (no {@code showDetails}) are left as they are. In overdue mode only installments due on or
+   * before the as-of date are shown, using the same calendar cutoff as the aging buckets.
    */
-  static void attach(JSONArray rows) throws JSONException {
+  static void attach(JSONArray rows, String dueThrough) throws JSONException {
     List<JSONObject> docs = new ArrayList<>();
     for (int i = 0; i < rows.length(); i++) {
       JSONArray rowDocs = rows.getJSONObject(i).optJSONArray(KEY_DOCS);
@@ -63,14 +64,15 @@ final class AgingDueDates {
     if (docs.isEmpty()) {
       return;
     }
-    Map<String, JSONArray> byInvoice = load(docs);
+    Map<String, JSONArray> byInvoice = load(docs, dueThrough);
     for (JSONObject doc : docs) {
       JSONArray dueDates = byInvoice.get(doc.optString("invoiceId", ""));
       doc.put(KEY_DUE_DATES, dueDates == null ? new JSONArray() : dueDates);
     }
   }
 
-  private static Map<String, JSONArray> load(List<JSONObject> docs) throws JSONException {
+  private static Map<String, JSONArray> load(List<JSONObject> docs, String dueThrough)
+      throws JSONException {
     List<String> ids = new ArrayList<>();
     for (JSONObject doc : docs) {
       String id = doc.optString("invoiceId", null);
@@ -87,8 +89,12 @@ final class AgingDueDates {
         .setParameterList("ids", ids)
         .list();
     for (Object[] row : rows) {
+      String dueDate = (String) row[1];
+      if (dueThrough != null && (dueDate == null || dueDate.compareTo(dueThrough) > 0)) {
+        continue;
+      }
       JSONObject due = new JSONObject();
-      due.put("dueDate", row[1]);
+      due.put("dueDate", dueDate);
       due.put("outstanding", row[2] instanceof BigDecimal ? row[2] : new BigDecimal(String.valueOf(row[2])));
       byInvoice.computeIfAbsent(String.valueOf(row[0]), k -> new JSONArray()).put(due);
     }

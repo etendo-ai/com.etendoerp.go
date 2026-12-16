@@ -22,6 +22,7 @@ import static com.etendoerp.go.schemaforge.ocr.InboxDocument.K_VALIDATION;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Date;
 import java.util.Map;
 import java.util.Optional;
@@ -30,6 +31,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -50,6 +52,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrDocType;
 import com.etendoerp.go.schemaforge.ocr.OcrExtractionService;
 import com.etendoerp.go.schemaforge.ocr.OcrLookups;
 import com.etendoerp.go.schemaforge.ocr.OcrServiceClient;
+import com.etendoerp.go.schemaforge.ocr.OcrTimeoutException;
 import com.etendoerp.go.schemaforge.ocr.OcrUnavailableException;
 
 /**
@@ -58,17 +61,27 @@ import com.etendoerp.go.schemaforge.ocr.OcrUnavailableException;
  * leaves it in {@code PENDING_REVIEW} or {@code ERROR} with a code.
  *
  * <p><b>The {@code PROCESSING} row is the queue.</b> {@link #submit} is the fast path (an in-memory
- * executor, {@value #THREADS} daemon threads, queue of {@value #QUEUE_CAPACITY}); a full queue or a
- * restart loses nothing, because {@link #sweep} (run by {@code InvoiceInboxSweeperStartup}) re-submits
- * every row nobody is working on.</p>
+ * executor, {@value InvoiceInboxSettings#DEFAULT_WORKERS} daemon threads by default
+ * ({@code etendo.go.invoiceinbox.workers}, read once at startup), queue of {@value #QUEUE_CAPACITY});
+ * a full queue or a restart loses nothing, because {@link #sweep} (run by
+ * {@code InvoiceInboxSweeperStartup}) re-submits every row nobody is working on.</p>
  *
  * <p><b>One document, one isolated unit.</b> The row is claimed atomically with a lease (several
  * nodes may run), the OCR runs outside any transaction, the extraction is stored write-once before
  * the matching (a later pass never pays for the OCR twice), and the final write is one transaction
- * conditioned on the row still being {@code PROCESSING}. It never throws out of its thread. A
- * service failure retries {@value #RETRIES} times with a growing wait; an unexpected failure leaves
- * the row for the sweeper, and after {@value #MAX_ATTEMPTS} passes it ends as
- * {@code SERVICE_FAILURE}.</p>
+ * conditioned on the row still being {@code PROCESSING}. It never throws out of its thread.</p>
+ *
+ * <p><b>One pass, one OCR call; a worker never sleeps (ETP-6615).</b> A pass makes at most one OCR
+ * call, so the {@value #MAX_ATTEMPTS} passes the row is allowed ({@code processing_attempts}) bound the
+ * OCR calls of a document (and of each reprocess) to {@value #MAX_ATTEMPTS}; a pass that finds the
+ * extraction stored makes none. When the call fails in a way that may pass, the pass ends by releasing
+ * the row (lease cleared, row still {@code PROCESSING}) and the next pass is made runnable again: at once
+ * and on the same thread for a hung call ({@link OcrTimeoutException}), after
+ * {@code BACKOFF_SECONDS} through a scheduler (no thread held while it waits) for a 429, a 5xx or an I/O
+ * failure. Failing on the last allowed pass ends the row as {@code SERVICE_FAILURE}; an unexpected
+ * failure leaves the row for the sweeper, and after {@value #MAX_ATTEMPTS} passes it ends the same way.
+ * A retry waiting for its delay is only in memory: if the node dies, the sweeper makes the row runnable
+ * again (earlier than its backoff, which is harmless).</p>
  *
  * <p>It acts as the user who uploaded: the context is the row's user, client and organization with
  * the user's default role, in admin mode. It does not evaluate the feature flag: a {@code PROCESSING}
@@ -76,14 +89,20 @@ import com.etendoerp.go.schemaforge.ocr.OcrUnavailableException;
  */
 public final class InvoiceInboxProcessor {
 
-  static final int THREADS = 2;
   static final int QUEUE_CAPACITY = 200;
   static final int MAX_ATTEMPTS = 3;
   static final int LEASE_MINUTES = 10;
-  static final int RETRIES = 3;
   static final int SWEEP_BATCH = 50;
-  /** Seconds to wait before each OCR attempt of a pass. */
-  private static final long[] BACKOFF_SECONDS = { 0L, 15L, 45L };
+  /**
+   * Seconds a failing pass lets pass before the next one when the failure is not a hang: after the
+   * first pass 15 s, after the second 45 s (a third failure ends the row). A hung call retries at once.
+   */
+  static final long[] BACKOFF_SECONDS = { 15L, 45L };
+  /** What a pass answers when nothing is to be retried. */
+  private static final long NO_RETRY = -1L;
+  /** What a pass answers when the next pass must start at once, on the same thread. */
+  private static final long RETRY_NOW = 0L;
+  private static final String ERROR = "ERROR";
   private static final String ERR_UNREADABLE = "UNREADABLE";
   private static final String ERR_SERVICE = "SERVICE_FAILURE";
   private static final String SYSTEM_USER = "100";
@@ -94,32 +113,68 @@ public final class InvoiceInboxProcessor {
       InvoiceInboxIntake.TARGET_PURCHASE_INVOICE, SPEC_PURCHASE_INVOICE);
   private static final Logger log = LogManager.getLogger(InvoiceInboxProcessor.class);
 
-  /** Waits between OCR attempts; a seam so tests do not sleep. */
-  interface Sleeper {
+  /**
+   * Runs a task after a delay without holding a worker thread; a seam so tests run the delayed
+   * retries by hand.
+   */
+  interface RetryScheduler {
     /**
-     * Waits for the given time.
+     * Runs the task once, after the delay.
      *
-     * @param seconds how long to wait, in seconds
-     * @throws InterruptedException when the thread is interrupted while waiting
+     * @param task         what to run
+     * @param delaySeconds how long to wait, in seconds
      */
-    void sleep(long seconds) throws InterruptedException;
+    void schedule(Runnable task, long delaySeconds);
+
+    /** Drops what is still waiting. */
+    default void shutdown() {
+      // nothing to drop
+    }
+  }
+
+  /** The real scheduler: one daemon thread that only hands the id back to the pool. */
+  private static final class DaemonRetryScheduler implements RetryScheduler {
+    private final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1,
+        runnable -> {
+          Thread thread = new Thread(runnable, "invoice-inbox-retry");
+          thread.setDaemon(true);
+          return thread;
+        });
+
+    @Override
+    public void schedule(Runnable task, long delaySeconds) {
+      executor.schedule(task, delaySeconds, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public void shutdown() {
+      executor.shutdownNow();
+    }
   }
 
   private static final class Holder {
     static final InvoiceInboxProcessor INSTANCE = new InvoiceInboxProcessor(
-        new InvoiceInboxWorkStore(), new CopilotOcrServiceClient(), TimeUnit.SECONDS::sleep);
+        new InvoiceInboxWorkStore(),
+        new CopilotOcrServiceClient(Duration.ofSeconds(InvoiceInboxSettings.ocrBudgetSeconds())),
+        new DaemonRetryScheduler());
   }
 
   private final InvoiceInboxWorkStore store;
   private final OcrServiceClient client;
-  private final Sleeper sleeper;
+  private final RetryScheduler retryScheduler;
   private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
-  private final ExecutorService executor = buildExecutor();
+  /** Ids whose next pass is waiting for its backoff in the scheduler: the sweep leaves them alone. */
+  private final Set<String> retryPending = ConcurrentHashMap.newKeySet();
+  /** When each id was last made runnable on this node (nanoTime), for the queue time of a later pass. */
+  private final Map<String, Long> runnableSince = new ConcurrentHashMap<>();
+  private final ExecutorService executor;
 
-  InvoiceInboxProcessor(InvoiceInboxWorkStore store, OcrServiceClient client, Sleeper sleeper) {
+  InvoiceInboxProcessor(InvoiceInboxWorkStore store, OcrServiceClient client,
+      RetryScheduler retryScheduler) {
     this.store = store;
     this.client = client;
-    this.sleeper = sleeper;
+    this.retryScheduler = retryScheduler;
+    this.executor = buildExecutor(InvoiceInboxSettings.workers());
   }
 
   /**
@@ -142,16 +197,19 @@ public final class InvoiceInboxProcessor {
   /** Stops accepting work; what is in flight returns through its lease. */
   public static void shutdown() {
     Holder.INSTANCE.executor.shutdownNow();
+    Holder.INSTANCE.retryScheduler.shutdown();
   }
 
   void enqueue(String id) {
     if (id == null || !inFlight.add(id)) {
       return;
     }
+    runnableSince.put(id, System.nanoTime());
     try {
       executor.execute(() -> runOne(id));
     } catch (RejectedExecutionException e) {
       inFlight.remove(id);
+      runnableSince.remove(id);
       log.warn("Invoice inbox: queue full, {} waits for the sweeper", id);
     }
   }
@@ -164,7 +222,8 @@ public final class InvoiceInboxProcessor {
         log.warn("Invoice inbox: {} document(s) ended as {} after {} passes", failed, ERR_SERVICE,
             MAX_ATTEMPTS);
       }
-      store.stalledIds(MAX_ATTEMPTS, SWEEP_BATCH).forEach(this::enqueue);
+      store.stalledIds(MAX_ATTEMPTS, SWEEP_BATCH).stream().filter(id -> !retryPending.contains(id))
+          .forEach(this::enqueue);
     } catch (RuntimeException e) {
       log.warn("Invoice inbox: sweep failed: {}", e.getClass().getSimpleName());
     } finally {
@@ -173,44 +232,129 @@ public final class InvoiceInboxProcessor {
     }
   }
 
-  /** The worker side of one row: never throws, always leaves the session closed and the context clean. */
+  /**
+   * The worker side of one row: never throws, always leaves the session closed and the context clean.
+   * It runs passes while the answer is "retry at once" (a hung OCR call), each one claimed anew so the
+   * attempt count and the lease rules hold, and schedules the next one when the answer is "after a delay".
+   */
   void runOne(String id) {
+    long retry;
+    try {
+      do {
+        retry = onePass(id);
+        if (retry == RETRY_NOW) {
+          runnableSince.put(id, System.nanoTime());
+        }
+      } while (retry == RETRY_NOW && !Thread.currentThread().isInterrupted());
+    } finally {
+      inFlight.remove(id);
+    }
+    if (retry > 0) {
+      scheduleRetry(id, retry);
+    }
+  }
+
+  /**
+   * Hands the id back to the pool after the backoff, without holding a thread meanwhile. The sweep
+   * does not make it runnable before (on this node); a lost task is recovered by the sweep.
+   */
+  private void scheduleRetry(String id, long delaySeconds) {
+    retryPending.add(id);
+    try {
+      retryScheduler.schedule(() -> {
+        retryPending.remove(id);
+        enqueue(id);
+      }, delaySeconds);
+    } catch (RuntimeException e) {
+      retryPending.remove(id);
+      log.warn("Invoice inbox: could not schedule the retry of {}, the sweeper takes it: {}", id,
+          e.getClass().getSimpleName());
+    }
+  }
+
+  /**
+   * One claimed pass. Answers {@link #RETRY_NOW}, a delay in seconds (the row was released for a
+   * retry) or {@link #NO_RETRY}.
+   */
+  private long onePass(String id) {
+    Long runnableAt = runnableSince.remove(id);
+    Pass pass = null;
     try {
       OBContext.setOBContext(SYSTEM_USER, SYSTEM_ID, SYSTEM_ID, SYSTEM_ID);
       Claimed claimed = store.claim(id, LEASE_MINUTES, MAX_ATTEMPTS);
       if (claimed != null) {
-        processClaimed(id, claimed);
+        pass = new Pass(id);
+        pass.timing.claimed(claimed.attempts(), queueMillis(claimed, runnableAt));
+        processClaimed(id, claimed, pass);
       }
     } catch (InterruptedException e) {
+      // Shutdown: the row stays under its lease, nothing is ended or retried here.
       Thread.currentThread().interrupt();
+      if (pass != null) {
+        pass.stop(InvoiceInboxPassTiming.RESULT_RELEASED);
+      }
     } catch (Exception e) {
-      handleUnexpected(id, e);
+      boolean ended = handleUnexpected(id, e);
+      if (pass != null) {
+        pass.stop(ended ? ERROR : InvoiceInboxPassTiming.RESULT_RELEASED);
+      }
     } finally {
       rollbackQuietly();
       clearContext();
-      inFlight.remove(id);
+    }
+    if (pass == null) {
+      return NO_RETRY;
+    }
+    log.info(pass.timing.line());
+    return pass.retryDelaySeconds;
+  }
+
+  /** The wait of a pass: from the row for the first one, from when this node made it runnable for a later one. */
+  private static long queueMillis(Claimed claimed, Long runnableAt) {
+    if (claimed.attempts() <= 1) {
+      return claimed.queueMillis();
+    }
+    return runnableAt == null ? Claimed.UNKNOWN_QUEUE
+        : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - runnableAt);
+  }
+
+  /** What one pass accumulates besides the row: its timings and, when the row was released, the delay. */
+  static final class Pass {
+    final InvoiceInboxPassTiming timing;
+    long retryDelaySeconds = NO_RETRY;
+
+    Pass(String id) {
+      this.timing = new InvoiceInboxPassTiming(id);
+    }
+
+    /** The pass ends without a retry, with this result. */
+    void stop(String result) {
+      retryDelaySeconds = NO_RETRY;
+      timing.result(result);
     }
   }
 
-  private void handleUnexpected(String id, Exception e) {
+  /** @return {@code true} when the row was ended, {@code false} when it was released for the sweeper */
+  private boolean handleUnexpected(String id, Exception e) {
     log.warn("Invoice inbox: processing {} failed: {}", id, e.getClass().getSimpleName());
     rollbackQuietly();
     try {
       OBContext.setOBContext(SYSTEM_USER, SYSTEM_ID, SYSTEM_ID, SYSTEM_ID);
-      store.failOrRelease(id, MAX_ATTEMPTS);
+      return store.failOrRelease(id, MAX_ATTEMPTS);
     } catch (RuntimeException inner) {
       log.warn("Invoice inbox: could not close {}: {}", id, inner.getClass().getSimpleName());
+      return false;
     }
   }
 
-  private void processClaimed(String id, Claimed claimed)
+  private void processClaimed(String id, Claimed claimed, Pass pass)
       throws IOException, JSONException, InterruptedException {
     String spec = SPEC_BY_TARGET.get(claimed.targetType());
     Optional<OcrDocType> type = spec == null ? Optional.empty() : OcrConfig.get().forSpec(spec);
     String roleId = store.roleFor(claimed.userId(), claimed.clientId());
     if (type.isEmpty() || roleId == null) {
       log.warn("Invoice inbox: {} cannot be processed (no document type or no usable role)", id);
-      store.fail(id, ERR_SERVICE);
+      endWithError(id, ERR_SERVICE, pass);
       return;
     }
     OBContext.setOBContext(claimed.userId(), roleId, claimed.clientId(), claimed.orgId());
@@ -221,15 +365,21 @@ public final class InvoiceInboxProcessor {
     // is reachable.
     inAdminMode(() -> {
       if (claimed.reprocess()) {
-        reprocess(id, claimed, type.get());
+        reprocess(id, claimed, type.get(), pass);
         return null;
       }
-      JSONObject extraction = extractionOf(id, claimed, type.get());
+      JSONObject extraction = extractionOf(id, claimed, type.get(), pass);
       if (extraction != null) {
-        matchAndStore(id, extraction, type.get(), claimed.orgId());
+        matchAndStore(id, extraction, type.get(), claimed.orgId(), pass);
       }
       return null;
     });
+  }
+
+  /** Ends the row in {@code ERROR} with a code, and notes it in the pass. */
+  private void endWithError(String id, String code, Pass pass) {
+    store.fail(id, code);
+    pass.timing.result(ERROR);
   }
 
   /** The body of a step that runs in admin mode. */
@@ -248,13 +398,13 @@ public final class InvoiceInboxProcessor {
     }
   }
 
-  /** The stored extraction, or a fresh one (stored write-once); {@code null} when the row was ended. */
-  private JSONObject extractionOf(String id, Claimed claimed, OcrDocType type)
+  /** The stored extraction, or a fresh one (stored write-once); {@code null} when the row was ended or released. */
+  private JSONObject extractionOf(String id, Claimed claimed, OcrDocType type, Pass pass)
       throws IOException, JSONException, InterruptedException {
     if (claimed.extractedData() != null) {
       return new JSONObject(claimed.extractedData());
     }
-    JSONObject payload = readFresh(id, type);
+    JSONObject payload = readFresh(id, claimed, type, pass);
     if (payload != null) {
       store.storeExtracted(id, payload.toString());
     }
@@ -262,67 +412,87 @@ public final class InvoiceInboxProcessor {
   }
 
   /**
-   * Reads the main attachment with the OCR (one call, retried only when the failure may pass),
-   * outside any transaction. {@code null} when the row was ended as {@code UNREADABLE} or
-   * {@code SERVICE_FAILURE}; the caller stores the answer.
+   * Reads the main attachment with the OCR (ONE call per pass), outside any transaction. {@code null}
+   * when the row was ended as {@code UNREADABLE} or {@code SERVICE_FAILURE}, or released for a retry
+   * ({@link #afterServiceFailure}); the caller stores the answer.
    */
-  private JSONObject readFresh(String id, OcrDocType type)
+  private JSONObject readFresh(String id, Claimed claimed, OcrDocType type, Pass pass)
       throws IOException, JSONException, InterruptedException {
     File file = NeoAttachmentsHelper.copyMainAttachmentToTemp(IncomingDocument.TABLE_NAME, id);
     OBDal.getInstance().rollbackAndClose();
     if (file == null) {
-      store.fail(id, ERR_UNREADABLE);
+      endWithError(id, ERR_UNREADABLE, pass);
       return null;
     }
     try {
-      JSONObject payload = readWithRetries(file, type);
+      JSONObject payload = callOcr(file, type, pass);
       if (payload == null) {
-        store.fail(id, ERR_UNREADABLE);
+        endWithError(id, ERR_UNREADABLE, pass);
         return null;
       }
       payload.put("_meta", new JSONObject().put("docType", type.getSpec())
           .put("extractedAt", new Date().getTime()));
       return payload;
     } catch (OcrUnavailableException e) {
-      log.warn("Invoice inbox: the extraction service failed for {} (retryable: {})", id,
-          e.isRetryable());
-      store.fail(id, ERR_SERVICE);
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedException("interrupted while reading " + id);
+      }
+      afterServiceFailure(id, claimed, e, pass);
       return null;
     } finally {
       NeoAttachmentsHelper.cleanupTempFile(file);
     }
   }
 
-  /** Reads the document, retrying only failures that may pass; outside any transaction. */
-  private JSONObject readWithRetries(File file, OcrDocType type) throws OcrUnavailableException,
-      JSONException, InterruptedException {
-    OcrExtractionService service = new OcrExtractionService(client);
-    OcrUnavailableException last = null;
-    for (int attempt = 0; attempt < RETRIES; attempt++) {
-      sleeper.sleep(BACKOFF_SECONDS[attempt]);
-      try {
-        return service.extract(file, type);
-      } catch (OcrUnavailableException e) {
-        if (!e.isRetryable()) {
-          throw e;
-        }
-        last = e;
-      }
+  /** The one OCR call of the pass, timed. */
+  private JSONObject callOcr(File file, OcrDocType type, Pass pass)
+      throws OcrUnavailableException, JSONException {
+    long started = System.nanoTime();
+    try {
+      return new OcrExtractionService(client).extract(file, type);
+    } finally {
+      pass.timing.ocr(System.nanoTime() - started);
     }
-    throw last;
+  }
+
+  /**
+   * The OCR call failed. A failure that will not pass (a 4xx) or the last allowed pass ends the row as
+   * {@code SERVICE_FAILURE}; otherwise the row is released and the pass answers when the next one must
+   * run: at once for a hang (the next call is unrelated to it and a hung call cost a whole budget
+   * already), after {@link #BACKOFF_SECONDS} for the rest. No thread waits.
+   */
+  private void afterServiceFailure(String id, Claimed claimed, OcrUnavailableException e, Pass pass) {
+    boolean timeout = e instanceof OcrTimeoutException;
+    boolean passesLeft = claimed.attempts() < MAX_ATTEMPTS;
+    if (!e.isRetryable() || !passesLeft) {
+      log.warn("Invoice inbox: the extraction service failed for {} (retryable: {}, pass {} of {})",
+          id, e.isRetryable(), claimed.attempts(), MAX_ATTEMPTS);
+      endWithError(id, ERR_SERVICE, pass);
+      return;
+    }
+    long delay = timeout ? RETRY_NOW
+        : BACKOFF_SECONDS[(int) Math.min(claimed.attempts(), BACKOFF_SECONDS.length) - 1];
+    log.warn("Invoice inbox: the extraction service failed for {} ({}), pass {} of {}: retry {}", id,
+        timeout ? "timeout" : "error", claimed.attempts(), MAX_ATTEMPTS,
+        delay == RETRY_NOW ? "now" : "in " + delay + " s");
+    store.releaseForRetry(id);
+    pass.retryDelaySeconds = delay;
+    pass.timing.result(InvoiceInboxPassTiming.RESULT_RELEASED);
   }
 
   private void matchAndStore(String id, JSONObject extraction, OcrDocType type,
-      String orgId)
+      String orgId, Pass pass)
       throws JSONException {
     Optional<OcrLookups> lookups = OcrLookupsRegistry.forResolver(type.getResolver());
     if (lookups.isEmpty()) {
-      store.fail(id, ERR_SERVICE);
+      endWithError(id, ERR_SERVICE, pass);
       return;
     }
+    long started = System.nanoTime();
     JSONObject document = new InboxMatcher(lookups.get(), orgId).build(extraction);
     OBDal.getInstance().rollbackAndClose();
-    persist(id, document);
+    pass.timing.match(System.nanoTime() - started);
+    persist(id, document, pass);
   }
 
   /**
@@ -331,24 +501,32 @@ public final class InvoiceInboxProcessor {
    * that the matcher would not build from the PREVIOUS extraction: the baseline. When the new
    * reading fails the row ends in {@code ERROR} and keeps its stored document, edits included.
    */
-  private void reprocess(String id, Claimed claimed, OcrDocType type)
+  private void reprocess(String id, Claimed claimed, OcrDocType type, Pass pass)
       throws IOException, JSONException, InterruptedException {
-    JSONObject extraction = readFresh(id, type);
+    JSONObject extraction = readFresh(id, claimed, type, pass);
     if (extraction == null) {
       return;
     }
     Optional<OcrLookups> lookups = OcrLookupsRegistry.forResolver(type.getResolver());
     if (lookups.isEmpty()) {
-      store.fail(id, ERR_SERVICE);
+      endWithError(id, ERR_SERVICE, pass);
       return;
     }
+    long started = System.nanoTime();
+    // The structured-address flag is decided once; the previous reading is also built in the opposite
+    // layout, so a vendor stored before the flag changed (single line vs split) is not mistaken for an edit.
     InboxMatcher matcher = new InboxMatcher(lookups.get(), claimed.orgId());
-    JSONObject fresh = matcher.build(extraction);
-    JSONObject baseline = baselineOf(matcher, claimed.extractedData(), id);
+    boolean structured = matcher.structuredAddress();
+    InboxMatcher current = matcher.withStructuredAddress(structured);
+    InboxMatcher other = matcher.withStructuredAddress(!structured);
+    JSONObject fresh = current.build(extraction);
+    JSONObject baseline = baselineOf(current, claimed.extractedData(), id);
+    JSONObject otherBaseline = baselineOf(other, claimed.extractedData(), id);
     InvoiceInboxReprocessMerge.Result merged = InvoiceInboxReprocessMerge.merge(
-        parseOrNull(claimed.currentData()), baseline, fresh);
+        parseOrNull(claimed.currentData()), baseline, otherBaseline, fresh);
     OBDal.getInstance().rollbackAndClose();
-    persistReprocessed(id, merged, extraction, lookups.get());
+    pass.timing.match(System.nanoTime() - started);
+    persistReprocessed(id, merged, extraction, lookups.get(), pass);
   }
 
   /**
@@ -384,9 +562,11 @@ public final class InvoiceInboxProcessor {
    * review again ({@code reviewed} cleared). {@code ADJUSTED} is not touched: once set it stays.
    */
   private void persistReprocessed(String id, InvoiceInboxReprocessMerge.Result merged,
-      JSONObject extraction, OcrLookups lookups) throws JSONException {
+      JSONObject extraction, OcrLookups lookups, Pass pass) throws JSONException {
+    long started = System.nanoTime();
     if (!store.lockIfProcessing(id)) {
       OBDal.getInstance().rollbackAndClose();
+      pass.timing.result(InvoiceInboxPassTiming.RESULT_SKIPPED);
       return;
     }
     IncomingDocument row = OBDal.getInstance().get(IncomingDocument.class, id);
@@ -417,12 +597,21 @@ public final class InvoiceInboxProcessor {
     OBDal.getInstance().flush();
     store.closeExtraction(id);
     OBDal.getInstance().commitAndClose();
+    finishedPersist(pass, started, row.getStatus());
+  }
+
+  /** Notes in the pass how long the final write took and where the row ended. */
+  private static void finishedPersist(Pass pass, long startedNanos, String status) {
+    pass.timing.persist(System.nanoTime() - startedNanos);
+    pass.timing.result(status);
   }
 
   /** The final write: one transaction, only while the row is still {@code PROCESSING}. */
-  private void persist(String id, JSONObject document) throws JSONException {
+  private void persist(String id, JSONObject document, Pass pass) throws JSONException {
+    long started = System.nanoTime();
     if (!store.lockIfProcessing(id)) {
       OBDal.getInstance().rollbackAndClose();
+      pass.timing.result(InvoiceInboxPassTiming.RESULT_SKIPPED);
       return;
     }
     IncomingDocument row = OBDal.getInstance().get(IncomingDocument.class, id);
@@ -440,6 +629,7 @@ public final class InvoiceInboxProcessor {
     OBDal.getInstance().flush();
     store.closeExtraction(id);
     OBDal.getInstance().commitAndClose();
+    finishedPersist(pass, started, row.getStatus());
   }
 
   private static void clearContext() {
@@ -459,9 +649,10 @@ public final class InvoiceInboxProcessor {
     }
   }
 
-  private static ExecutorService buildExecutor() {
+  private static ExecutorService buildExecutor(int workers) {
     AtomicInteger counter = new AtomicInteger();
-    return new ThreadPoolExecutor(THREADS, THREADS, 60L, TimeUnit.SECONDS,
+    log.info("Invoice inbox: {} worker thread(s), queue of {}", workers, QUEUE_CAPACITY);
+    return new ThreadPoolExecutor(workers, workers, 60L, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(QUEUE_CAPACITY), runnable -> {
           Thread thread = new Thread(runnable, "invoice-inbox-" + counter.incrementAndGet());
           thread.setDaemon(true);

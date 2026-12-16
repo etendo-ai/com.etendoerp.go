@@ -121,6 +121,67 @@ public class InvoiceInboxWorkStoreIntegrationTest extends OBBaseTest {
   }
 
   @Test
+  public void aFirstPassClaimCarriesTheTimeTheRowWaitedSinceItWasCreated() {
+    String id = row(PROCESSING, 0);
+    update("UPDATE etgo_incoming_document SET created = now() - interval '120 seconds',"
+        + " updated = now() - interval '10 seconds' WHERE etgo_incoming_document_id = :id", id);
+
+    Claimed claimed = claim(id);
+
+    assertNotNull("the claim SELECT runs: no duplicate computed column alias", claimed);
+    assertEquals(1L, claimed.attempts());
+    assertQueueBetween(120_000L, 140_000L, claimed.queueMillis());
+  }
+
+  @Test
+  public void aReprocessClaimCarriesTheTimeSinceTheRequeueNotSinceTheUpload() {
+    String id = row(PROCESSING, 0);
+    update("UPDATE etgo_incoming_document SET created = now() - interval '3600 seconds',"
+        + " updated = now() - interval '30 seconds', error_detail = '"
+        + InvoiceInboxReprocess.MARKER.replace("'", "''") + "'"
+        + " WHERE etgo_incoming_document_id = :id", id);
+
+    Claimed claimed = claim(id);
+
+    assertNotNull(claimed);
+    assertTrue("the row is a reprocess pass", claimed.reprocess());
+    assertQueueBetween(30_000L, 50_000L, claimed.queueMillis());
+  }
+
+  @Test
+  public void aLaterPassCannotTellItsWaitFromTheRowAndSaysSo() {
+    String id = row(PROCESSING, 1);
+    update("UPDATE etgo_incoming_document SET created = now() - interval '600 seconds',"
+        + " updated = now() - interval '600 seconds', processing_lease = now() - interval '1 minute'"
+        + " WHERE etgo_incoming_document_id = :id", id);
+
+    Claimed claimed = claim(id);
+
+    assertNotNull(claimed);
+    assertEquals(2L, claimed.attempts());
+    assertEquals("the worker measures a later pass from when it made it runnable",
+        Claimed.UNKNOWN_QUEUE, claimed.queueMillis());
+  }
+
+  @Test
+  public void theQueueTimeIsComputedFromCreatedAndUpdatedNotFromTheExtractionClock() {
+    // the clock was started 5 s ago, the row was created 200 s ago: the queue is the 200 s
+    String id = timedRow(PROCESSING, 0, "0", 5);
+    update("UPDATE etgo_incoming_document SET created = now() - interval '200 seconds'"
+        + " WHERE etgo_incoming_document_id = :id", id);
+
+    Claimed claimed = claim(id);
+
+    assertNotNull(claimed);
+    assertQueueBetween(200_000L, 220_000L, claimed.queueMillis());
+  }
+
+  private static void assertQueueBetween(long min, long max, long actual) {
+    assertTrue("queue " + actual + " ms is below " + min, actual >= min);
+    assertTrue("queue " + actual + " ms is above " + max, actual <= max);
+  }
+
+  @Test
   public void aLiveLeaseKeepsEveryoneElseOut() {
     String id = row(PROCESSING, 0);
     assertNotNull(claim(id));
@@ -355,13 +416,69 @@ public class InvoiceInboxWorkStoreIntegrationTest extends OBBaseTest {
     String id = timedRow(PROCESSING, 0, "10", 20);
     String started = text("SELECT CAST(extraction_started AS text)" + SELECT_BY_ID, id);
 
-    store.failOrRelease(id, MAX_ATTEMPTS);
+    assertFalse("released, not ended", store.failOrRelease(id, MAX_ATTEMPTS));
     login();
 
     assertEquals("still processing", PROCESSING, text("SELECT status" + SELECT_BY_ID, id));
     assertBetween("nothing was added", "10", "10", extractionSeconds(id));
-    assertEquals("the start is the one of the pass that is still running", started,
+    assertEquals("the start is the one of the document that is still processing", started,
         text("SELECT CAST(extraction_started AS text)" + SELECT_BY_ID, id));
+    assertNull("the lease is released", text("SELECT processing_lease" + SELECT_BY_ID, id));
+  }
+
+  @Test
+  public void releaseForRetryKeepsTheClockRunningClearsTheLeaseAndKeepsTheRestOfTheRow() {
+    String id = timedRow(PROCESSING, 1, "10", 20);
+    update("UPDATE etgo_incoming_document SET processing_lease = now() + interval '10 minutes',"
+        + " extracted_data = 'kept' WHERE etgo_incoming_document_id = :id", id);
+    String started = text("SELECT CAST(extraction_started AS text)" + SELECT_BY_ID, id);
+    String updated = text("SELECT CAST(updated AS text)" + SELECT_BY_ID, id);
+
+    store.releaseForRetry(id);
+    login();
+
+    assertEquals(PROCESSING, text("SELECT status" + SELECT_BY_ID, id));
+    assertNull(text("SELECT processing_lease" + SELECT_BY_ID, id));
+    assertEquals("the pass is counted", 1L, number("SELECT processing_attempts" + SELECT_BY_ID, id));
+    assertBetween("nothing was added: the retry wait is still Processing time", "10", "10",
+        extractionSeconds(id));
+    assertEquals("the clock keeps running from the same start", started,
+        text("SELECT CAST(extraction_started AS text)" + SELECT_BY_ID, id));
+    assertEquals("kept", text("SELECT extracted_data" + SELECT_BY_ID, id));
+    assertEquals("UPDATED is never touched", updated,
+        text("SELECT CAST(updated AS text)" + SELECT_BY_ID, id));
+  }
+
+  @Test
+  public void releaseForRetryDoesNotTouchARowThatIsNoLongerProcessing() {
+    String id = timedRow("DISCARDED", 1, "8", 60);
+
+    store.releaseForRetry(id);
+    login();
+
+    assertBetween("untouched", "8", "8", extractionSeconds(id));
+    assertNotNull(text("SELECT extraction_started" + SELECT_BY_ID, id));
+  }
+
+  @Test
+  public void aClaimNeverTouchesTheClockSoTheWaitInTheQueueIsCounted() {
+    // started 120 s ago (the intake started it), then waited in the queue until this claim
+    String id = timedRow(PROCESSING, 0, "0", 120);
+    String started = text("SELECT CAST(extraction_started AS text)" + SELECT_BY_ID, id);
+
+    assertNotNull(claim(id));
+    login();
+
+    assertEquals("the claim leaves the start the intake gave", started,
+        text("SELECT CAST(extraction_started AS text)" + SELECT_BY_ID, id));
+    assertBetween("nothing is added by a claim", "0", "0", extractionSeconds(id));
+
+    store.fail(id, "UNREADABLE");
+    login();
+
+    assertBetween("the 120 s in the queue before the pass are part of the extraction time", "120",
+        "240", extractionSeconds(id));
+    assertNull("the exit stopped the clock", text("SELECT extraction_started" + SELECT_BY_ID, id));
   }
 
   @Test
@@ -496,7 +613,7 @@ public class InvoiceInboxWorkStoreIntegrationTest extends OBBaseTest {
   /** Runs a private final write of the worker, in admin mode as the worker does. */
   private void runFinalWrite(String name, Class<?>[] types, Object... args) throws Exception {
     InvoiceInboxProcessor processor = new InvoiceInboxProcessor(store,
-        org.mockito.Mockito.mock(OcrServiceClient.class), seconds -> { });
+        org.mockito.Mockito.mock(OcrServiceClient.class), (task, seconds) -> { });
     Method method = InvoiceInboxProcessor.class.getDeclaredMethod(name, types);
     method.setAccessible(true);
     OBContext.setAdminMode(false);
@@ -522,8 +639,9 @@ public class InvoiceInboxWorkStoreIntegrationTest extends OBBaseTest {
     String id = timedRow(PROCESSING, 1, "0", 30);
     String updatedBefore = text("SELECT CAST(updated AS text)" + SELECT_BY_ID, id);
 
-    runFinalWrite("persist", new Class<?>[] { String.class, JSONObject.class }, id,
-        minimalDocument());
+    runFinalWrite("persist", new Class<?>[] { String.class, JSONObject.class,
+        InvoiceInboxProcessor.Pass.class }, id, minimalDocument(),
+        new InvoiceInboxProcessor.Pass(id));
 
     assertTrue("the row left PROCESSING through the DAL write", !PROCESSING.equals(
         text("SELECT status" + SELECT_BY_ID, id)));
@@ -544,8 +662,9 @@ public class InvoiceInboxWorkStoreIntegrationTest extends OBBaseTest {
         minimalDocument());
     runFinalWrite("persistReprocessed", new Class<?>[] { String.class,
         InvoiceInboxReprocessMerge.Result.class, JSONObject.class,
-        com.etendoerp.go.schemaforge.ocr.OcrLookups.class }, id, merged,
-        new JSONObject("{\"document_no\":\"X-1\"}"), null);
+        com.etendoerp.go.schemaforge.ocr.OcrLookups.class, InvoiceInboxProcessor.Pass.class }, id,
+        merged, new JSONObject("{\"document_no\":\"X-1\"}"), null,
+        new InvoiceInboxProcessor.Pass(id));
 
     assertTrue(!PROCESSING.equals(text("SELECT status" + SELECT_BY_ID, id)));
     assertBetween("12.5 of the first pass + the 20 s of this one", "32.5", "120",

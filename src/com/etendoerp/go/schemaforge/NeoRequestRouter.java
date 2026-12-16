@@ -183,7 +183,8 @@ class NeoRequestRouter {
       return false;
     }
     if ("GET".equals(method)
-        && NeoCsvExportService.tryExport(handlerResult, handlerContext.getQueryParams(), response)) {
+        && NeoCsvExportService.tryExport(handlerResult, handlerContext.getQueryParams(),
+            request.getHeader("Accept-Language"), response)) {
       return true;
     }
     servlet.writeResponse(response, handlerResult);

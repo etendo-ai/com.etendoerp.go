@@ -137,7 +137,8 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
 
   /**
    * ETP-6361: adds the vendor state to every record of the LIST (the Proveedor cell's second line), see
-   * {@link InvoiceInboxVendorState}. Only a CRUD list read: a single record, the actions and the other
+   * {@link InvoiceInboxVendorState}, and (ETP-6615) the processing stage of the {@code PROCESSING} ones, see
+   * {@link InvoiceInboxStage}. Only a CRUD list read: a single record, the actions and the other
    * sub-endpoints (selectors, defaults, callouts...) are untouched.
    */
   @Override
@@ -150,13 +151,16 @@ public class InvoiceInboxHeaderHandler implements NeoHandler {
       return null;
     }
     InvoiceInboxVendorState.enrich(rows);
+    InvoiceInboxStage.enrich(rows);
     return NeoResponse.ok(context.getPreviousResult().getBody());
   }
 
   /** {@inheritDoc} The keys {@link #afterHandle} adds to a list record (see {@link InvoiceInboxVendorState}). */
   @Override
   public Set<String> responseEnrichedFields() {
-    return InvoiceInboxVendorState.RESPONSE_KEYS;
+    Set<String> keys = new java.util.HashSet<>(InvoiceInboxVendorState.RESPONSE_KEYS);
+    keys.addAll(InvoiceInboxStage.RESPONSE_KEYS);
+    return keys;
   }
 
   @Override

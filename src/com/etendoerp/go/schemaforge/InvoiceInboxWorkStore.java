@@ -44,6 +44,9 @@ class InvoiceInboxWorkStore {
 
   /** What the worker needs to know about a row it has just claimed. */
   static final class Claimed {
+    /** {@link #queueMillis()} when the wait of the pass could not be told. */
+    static final long UNKNOWN_QUEUE = -1L;
+
     private final String userId;
     private final String clientId;
     private final String orgId;
@@ -52,6 +55,8 @@ class InvoiceInboxWorkStore {
     private final String extractedData;
     /** Set only when this pass is a reprocess: the stored (possibly edited) document, maybe {@code null}. */
     private final Requeued requeued;
+    /** How long the row waited for this pass, in milliseconds; {@value #UNKNOWN_QUEUE} when not known. */
+    private long queueMillis = UNKNOWN_QUEUE;
 
     /** The part of a claimed row that only a reprocess pass reads. */
     private static final class Requeued {
@@ -109,6 +114,22 @@ class InvoiceInboxWorkStore {
       return attempts;
     }
 
+    /**
+     * How long the row waited for this pass, in milliseconds (ETP-6615 observability): for the first
+     * pass of an upload since its creation, for the first pass of a reprocess since it was requeued;
+     * a later pass is told by the worker, which knows when it made the row runnable again.
+     * {@value #UNKNOWN_QUEUE} when not known.
+     */
+    long queueMillis() {
+      return queueMillis;
+    }
+
+    /** Sets what {@link #queueMillis()} answers, returns this claim. */
+    Claimed withQueueMillis(long millis) {
+      this.queueMillis = millis;
+      return this;
+    }
+
     /** The stored extraction, {@code null} when the OCR has not run (or its answer was not kept). */
     String extractedData() {
       return extractedData;
@@ -130,7 +151,9 @@ class InvoiceInboxWorkStore {
 
   /**
    * Takes the row for this pass: sets the lease and counts the pass, only when it is still
-   * {@code PROCESSING}, unleased (or the lease expired) and under the pass cap.
+   * {@code PROCESSING}, unleased (or the lease expired) and under the pass cap. It does not touch
+   * the extraction clock (ETP-6615): that one runs from the upload (or the reprocess request) until the
+   * row leaves {@code PROCESSING}, queue wait included.
    *
    * @param id           the row id
    * @param leaseMinutes how long the lease lasts
@@ -150,16 +173,27 @@ class InvoiceInboxWorkStore {
       return null;
     }
     Object[] row = (Object[]) session.createNativeQuery("SELECT createdby, ad_client_id, ad_org_id,"
-        + " target_type, processing_attempts, extracted_data, current_data, error_detail FROM"
-        + " etgo_incoming_document"
+        + " target_type, processing_attempts, extracted_data, current_data, error_detail,"
+        + " EXTRACT(EPOCH FROM (now() - created)) * 1000 AS since_created_ms,"
+        + " EXTRACT(EPOCH FROM (now() - updated)) * 1000 AS since_updated_ms"
+        + " FROM etgo_incoming_document"
         + " WHERE etgo_incoming_document_id = :id").setParameter(P_ID, id).uniqueResult();
     OBDal.getInstance().commitAndClose();
-    if (InvoiceInboxReprocess.isMarker((String) row[7])) {
-      return Claimed.reprocessing((String) row[0], (String) row[1], (String) row[2],
-          (String) row[3], ((Number) row[4]).longValue(), (String) row[5], (String) row[6]);
-    }
-    return new Claimed((String) row[0], (String) row[1], (String) row[2], (String) row[3],
-        ((Number) row[4]).longValue(), (String) row[5]);
+    long attempts = ((Number) row[4]).longValue();
+    boolean reprocess = InvoiceInboxReprocess.isMarker((String) row[7]);
+    Claimed claimed = reprocess
+        ? Claimed.reprocessing((String) row[0], (String) row[1], (String) row[2], (String) row[3],
+            attempts, (String) row[5], (String) row[6])
+        : new Claimed((String) row[0], (String) row[1], (String) row[2], (String) row[3], attempts,
+            (String) row[5]);
+    // Only the first pass can tell its wait from the row: a later one was made runnable by the worker.
+    return attempts == 1 ? claimed.withQueueMillis(firstPassQueueMillis(row, reprocess)) : claimed;
+  }
+
+  /** The wait of a first pass: since the upload (created) or, for a reprocess, since the requeue (updated). */
+  private static long firstPassQueueMillis(Object[] row, boolean reprocess) {
+    Object since = reprocess ? row[9] : row[8];
+    return since == null ? Claimed.UNKNOWN_QUEUE : Math.max(0L, ((Number) since).longValue());
   }
 
   /**
@@ -211,8 +245,12 @@ class InvoiceInboxWorkStore {
   /**
    * After an unexpected failure: ends the row as {@code SERVICE_FAILURE} when this was its last
    * allowed pass, else releases the lease so the sweeper retries without waiting for it to expire.
+   * A released row is not an exit of {@code PROCESSING}: the extraction clock keeps running.
+   *
+   * @return {@code true} when the row was ended, {@code false} when it was released (or was no
+   *         longer {@code PROCESSING})
    */
-  void failOrRelease(String id, int maxAttempts) {
+  boolean failOrRelease(String id, int maxAttempts) {
     Session session = OBDal.getInstance().getSession();
     int failed = session.createNativeQuery("UPDATE etgo_incoming_document SET status = 'ERROR',"
         + " error_code = 'SERVICE_FAILURE', error_detail = NULL, processing_lease = NULL,"
@@ -221,11 +259,28 @@ class InvoiceInboxWorkStore {
         + " AND processing_attempts >= :max").setParameter(P_ID, id)
         .setParameter(P_MAX, maxAttempts).executeUpdate();
     if (failed == 0) {
-      session.createNativeQuery("UPDATE etgo_incoming_document SET processing_lease = NULL"
-          + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'")
-          .setParameter(P_ID, id).executeUpdate();
+      releaseLease(session, id);
     }
     OBDal.getInstance().commitAndClose();
+    return failed > 0;
+  }
+
+  /**
+   * Releases the row for a later pass of the same document (ETP-6615): the worker will not hold a pool
+   * thread while the service recovers. The row stays {@code PROCESSING} with its stored extraction,
+   * attempts and reprocess marker untouched; only the lease is cleared (so the next claim is allowed).
+   * The extraction clock keeps running: the document is still processing and the wait counts.
+   * Conditioned on {@code PROCESSING}: a row discarded meanwhile is not touched.
+   */
+  void releaseForRetry(String id) {
+    releaseLease(OBDal.getInstance().getSession(), id);
+    OBDal.getInstance().commitAndClose();
+  }
+
+  private static void releaseLease(Session session, String id) {
+    session.createNativeQuery("UPDATE etgo_incoming_document SET processing_lease = NULL"
+        + " WHERE etgo_incoming_document_id = :id AND status = 'PROCESSING'")
+        .setParameter(P_ID, id).executeUpdate();
   }
 
   /**
