@@ -378,7 +378,10 @@ caller of the header entity of an allowed window:
   (`AttributeTargetResolver#isEditable` with `CustomFieldTargets#lock`: always `true` for `NONE`; for `DOCUMENT` /
   `PROCESSED` the record is read through the session and judged on its `DocStatus` / `Processed` columns). It is the
   `editable` of "One record's custom fields" below, per row. The app's record tab (`CustomFieldsTab`) reads it; the
-  public API gateway does not expose it (not part of the `/api/v1` contract). Exact semantics:
+  public API gateway does not expose it (not part of the `/api/v1` contract): the gateway builds a resource's
+  attributes only from the fields of its public manifest (`filterOutboundRecord` in `@etendo-ai/api-gateway-core`,
+  called by `toJsonApiResource` in `schema_forge/gateway/src/public-api/public-api.controller.ts`), and no manifest
+  maps `_customFieldsEditable`; `_customFieldsVersion` reaches the client only inside the ETag. Exact semantics:
   - `DOCUMENT` (the default for a window without an explicit lock): `true` only when `DocStatus` is `DR` and, **if the
     table has a `Processed` column**, it is not `Y`. A table without `Processed` is judged on `DocStatus` alone.
   - `PROCESSED`: `true` only when `Processed` is not `Y`.
