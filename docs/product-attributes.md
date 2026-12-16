@@ -195,6 +195,13 @@ included, plus the read predicate), see "NEO contract".
   `invalid_value` with `messageKeys: [ETGO_CustomFieldInvalidDate]` or `[ETGO_CustomFieldInvalidNumber]` from the
   `attributeValue` pre-hook. It is refused here because the platform's JSON date parser is lenient and would roll an
   impossible date over (`2026-13-45` to `2027-02-14`).
+- **A text or list value holds at most 2000 characters** (ETP-6747): the field length of `textValue`
+  (`ETGO_ATTR_RECORD_VALUE.VALUE_TEXT`), read from the model by `ConfigurableAttributeRules.textValueMaxLength()`, so
+  widening the column needs no code change. A longer `textValue` answers 422 `invalid_value` with
+  `messageKeys: [ETGO_CustomFieldValueTooLong]`, a message that names the field and the limit ("Nota admite como
+  máximo 2.000 caracteres.") and `error.field: "textValue"`. It is checked before the DAL, whose own length check
+  answered a raw 500 `server_error` naming the column and echoing the value. Characters are counted as the DAL counts
+  them (UTF-16 units: an emoji counts as two).
 - **Clearing a value means deleting it.** An update that sends the typed field as `""`, blanks or `null` answers 422
   `business_rule` (`messageKeys: [ETGO_CustomFieldValueEmpty]`); send `DELETE .../attributeValue/<id>` instead. A
   value row always holds exactly one typed value.
@@ -450,6 +457,7 @@ update and delete of a value through every path, the single-value endpoint and b
 | a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
 | an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |
+| a text or list value longer than the text column, 2000 characters (ETP-6747) | 422 `invalid_value` (`ETGO_CustomFieldValueTooLong`, the message names the field and the limit) |
 | blank text, a non-string for `T`/`L` | 422 `business_rule` (`ETGO_CustomFieldValueEmpty` / `ETGO_CustomFieldValueTypeMismatch`) |
 | a list key that is not an active option | 422 `business_rule` (`ETGO_CustomFieldEnumValueNotOption`) |
 | `null` for an active mandatory field, or a write that leaves one without a value (ETP-6693) | 422 `business_rule` (`ETGO_CustomFieldMandatory`) |
