@@ -1134,10 +1134,7 @@ public class McpToolRouter {
     String recordId = args.getString("id");
     JSONObject fields = args.getJSONObject(McpConstants.PARAM_FIELDS);
     String updated = args.getString(McpConstants.PARAM_UPDATED);
-    if (StringUtils.isBlank(updated) || "null".equals(updated)) {
-      throw McpRoutingException.missingArgument(
-          "Missing required argument: " + McpConstants.PARAM_UPDATED, McpConstants.PARAM_UPDATED);
-    }
+    McpUpdatedToken.require(updated);
 
     SFSpec spec = McpToolRouterSupport.findActiveSpecByName(specName);
     SFEntity sfEntity = McpToolRouterSupport.resolveIncludedEntityOrExplain(spec, entityName);
