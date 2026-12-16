@@ -19,6 +19,7 @@ package com.etendoerp.go.schemaforge;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -49,7 +50,7 @@ import com.etendoerp.go.common.CorsUtils;
  *
  * Mapped to /sws/report-selectors/* via AD_MODEL_OBJECT registration.
  * Provides searchable selector data for report parameter inputs (currency,
- * bpartner, bpartner-customer, bpartner-vendor, product, product-all, warehouse, org, account, acctschema, year, tax, tax-category,
+ * bpartner, bpartner-customer, bpartner-vendor, product, product-all, product-stockable, warehouse, org, account, acctschema, year, tax, tax-category,
  * project).
  *
  * URL:
@@ -62,6 +63,7 @@ import com.etendoerp.go.common.CorsUtils;
  *   categoryIds           — comma-separated product category IDs to filter products (ETP-6417)
  *   roleOrgIds            — comma-separated org IDs accessible to the role
  *   ids                   — comma-separated record IDs (bpartner, bpartner-customer, bpartner-vendor, product, product-all,
+ *                           product-stockable,
  *                           warehouse, product-category, tax, tax-category): resolves exactly those
  *                           rows (same client/role scoping as the list), ignoring q and paging; used
  *                           to label a selection restored from a link. A blank or invalid list
@@ -93,7 +95,8 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final int MAX_IDS = 100;
   /** Selectors that answer `ids`; any other one refuses it rather than ignore it and list everything. */
   private static final Set<String> IDS_LOOKUP_TYPES = Set.of("bpartner", "bpartner-customer",
-      "bpartner-vendor", "product", "product-all", "warehouse", "product-category", "tax", "tax-category");
+      "bpartner-vendor", "product", "product-all", "product-stockable", "warehouse", "product-category", "tax",
+      "tax-category");
   private static final String ACTIVE_CLIENT_NAME_SEARCH = " AND ad_client_id = :"
       + PARAM_CLIENT_ID + " AND name ILIKE :" + PARAM_SEARCH;
   /**
@@ -339,6 +342,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
       case "bpartner-vendor":   return buildBpartnerQuery(req, "isvendor");
       case "product":    return buildProductQuery(req, true);
       case "product-all": return buildProductQuery(req, false);
+      case "product-stockable": return buildStockableProductQuery(req);
       case "warehouse":  return buildWarehouseQuery(req);
       case "product-category": return buildProductCategoryQuery(req);
       case "project":    return buildProjectQuery();
@@ -413,46 +417,97 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
    *     "product-all" (every product incl. services, scoped by the product's own org).
    */
   private SelectorQuery buildProductQuery(SelectorRequest req, boolean stockScoped) {
+    StringBuilder fromWhere = new StringBuilder(productBaseWhere(req));
+    if (stockScoped) {
+      for (String clause : stockHistoryClauses(req)) {
+        fromWhere.append(" AND ").append(clause);
+      }
+    } else if (!req.roleOrgIds.isEmpty()) {
+      fromWhere.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
+    }
+    appendProductCategoryAndIds(fromWhere, req);
+    return productSelectorQuery(fromWhere);
+  }
+
+  /**
+   * ETP-6711: "product-stockable" lists the products the Stock report can show: every active
+   * stockable product (isstocked = 'Y' and producttype = 'I', the criterion GO uses for stock) of the
+   * client, scoped by the product's own org, PLUS every product the "product" selector already offers
+   * (stock rows in scope), so no product pickable before stops being pickable. The org scope binds
+   * the stockable branch only, as the "product" selector scopes its stock branch by the locator.
+   */
+  private SelectorQuery buildStockableProductQuery(SelectorRequest req) {
+    StringBuilder fromWhere = new StringBuilder(productBaseWhere(req));
+    StringBuilder stockable = new StringBuilder(
+        "(m_product.isstocked = 'Y' AND m_product.producttype = 'I'");
+    if (!req.roleOrgIds.isEmpty()) {
+      stockable.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
+    }
+    if (req.selectedOrgId != null) {
+      stockable.append(" AND (ad_isorgincluded(m_product.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"
+          + " OR ad_isorgincluded(:selectedOrgId, m_product.ad_org_id, m_product.ad_client_id) <> -1)");
+    }
+    stockable.append(")");
+    List<String> history = stockHistoryClauses(req);
+    String historyBranch = history.isEmpty()
+        ? "EXISTS (SELECT 1 FROM m_storage_detail sd WHERE sd.m_product_id = m_product.m_product_id)"
+        : "(" + String.join(" AND ", history) + ")";
+    fromWhere.append(" AND (").append(stockable).append(" OR ").append(historyBranch).append(")");
+    appendProductCategoryAndIds(fromWhere, req);
+    return productSelectorQuery(fromWhere);
+  }
+
+  private static String productBaseWhere(SelectorRequest req) {
     // ETP-4967: excludes products classified under a category flagged
     // EM_Etgo_IsSystemCategory='Y' (e.g. ETGO_DTO, category "Discounts") — same exclusion as
     // every other product selector in the app, applied directly in SQL since this servlet builds
     // its own queries independently of NeoSelectorService.
-    StringBuilder fromWhere = new StringBuilder(
-        "FROM m_product WHERE " + activePredicate(req) + " AND ad_client_id = :clientId"
+    return "FROM m_product WHERE " + activePredicate(req) + " AND ad_client_id = :clientId"
         + " AND (name ILIKE :search OR value ILIKE :search)"
         + " AND NOT EXISTS (SELECT 1 FROM m_product_category mpc"
         + " WHERE mpc.m_product_category_id = m_product.m_product_category_id"
-        + " AND mpc.em_etgo_issystemcategory = 'Y')");
-    if (stockScoped && !req.warehouseIds.isEmpty()) {
-      fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
+        + " AND mpc.em_etgo_issystemcategory = 'Y')";
+  }
+
+  /**
+   * The "has stock rows in scope" conditions of the "product" selector, one EXISTS per active
+   * scope filter (warehouses, selected org, role orgs); empty when the request carries none.
+   */
+  private static List<String> stockHistoryClauses(SelectorRequest req) {
+    List<String> clauses = new ArrayList<>();
+    if (!req.warehouseIds.isEmpty()) {
+      clauses.add("EXISTS (SELECT 1 FROM m_storage_detail sd"
           + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
           + " WHERE sd.m_product_id = m_product.m_product_id"
           + " AND l.m_warehouse_id IN (:warehouseIds))");
     }
     // ETP-6417: the natural tree of the selected org (its descendants AND its parents, org '0' included), as the stock
     // report itself scopes it: onboarding warehouses and their locators live in '0', so descendants alone matched nothing.
-    if (stockScoped && req.selectedOrgId != null) {
-      fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
+    if (req.selectedOrgId != null) {
+      clauses.add("EXISTS (SELECT 1 FROM m_storage_detail sd"
           + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
           + " WHERE sd.m_product_id = m_product.m_product_id"
           + " AND (ad_isorgincluded(l.ad_org_id, :selectedOrgId, m_product.ad_client_id) <> -1"
           + " OR ad_isorgincluded(:selectedOrgId, l.ad_org_id, m_product.ad_client_id) <> -1))");
     }
     if (!req.roleOrgIds.isEmpty()) {
-      if (stockScoped) {
-        fromWhere.append(" AND EXISTS (SELECT 1 FROM m_storage_detail sd"
-            + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
-            + " WHERE sd.m_product_id = m_product.m_product_id"
-            + " AND l.ad_org_id IN (:roleOrgIds))");
-      } else {
-        fromWhere.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
-      }
+      clauses.add("EXISTS (SELECT 1 FROM m_storage_detail sd"
+          + " JOIN m_locator l ON l.m_locator_id = sd.m_locator_id"
+          + " WHERE sd.m_product_id = m_product.m_product_id"
+          + " AND l.ad_org_id IN (:roleOrgIds))");
     }
+    return clauses;
+  }
+
+  private void appendProductCategoryAndIds(StringBuilder fromWhere, SelectorRequest req) {
     // ETP-6417: the Stock report narrows its product picker to the categories chosen in its scope.
     if (!req.categoryIds.isEmpty()) {
       fromWhere.append(" AND m_product.m_product_category_id IN (:" + PARAM_CATEGORY_IDS + ")");
     }
     appendIdsFilter(fromWhere, "m_product_id", req);
+  }
+
+  private static SelectorQuery productSelectorQuery(StringBuilder fromWhere) {
     return new SelectorQuery(
         "SELECT m_product_id AS id, name, value || ' - ' || name AS label",
         fromWhere, "ORDER BY value, name", true);

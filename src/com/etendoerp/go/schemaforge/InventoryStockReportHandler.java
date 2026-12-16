@@ -25,8 +25,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
-import javax.inject.Named;
-
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -43,8 +41,15 @@ import com.etendoerp.go.schemaforge.util.NeoReportParam;
 
 /**
  * NeoHandler that returns inventory stock valuation data grouped by warehouse.
+ *
+ * <p>ETP-6711: with {@code includeZeroStock} the report also lists the stockable products
+ * ({@code isstocked = 'Y'} and {@code producttype = 'I'}) that never had a stock movement, in a
+ * second query. Those rows belong to no warehouse and carry {@code noStockHistory: true}.</p>
+ *
+ * <p>Bound by {@code @NeoExtension} since ETP-6711 (the report dispatch builds the context with
+ * {@code entityName = specName}, so spec and entity are both {@code inventory-stock-report}).</p>
  */
-@Named("inventoryStockReportHandler")
+@NeoExtension(spec = "inventory-stock-report", entity = "inventory-stock-report")
 public class InventoryStockReportHandler implements NeoHandler {
 
   private static final Logger log = LogManager.getLogger(InventoryStockReportHandler.class);
@@ -55,6 +60,8 @@ public class InventoryStockReportHandler implements NeoHandler {
   private static final String PARAM_INCLUDE_ZERO_STOCK = "includeZeroStock";
   /** The product id: the SQL parameter prefix and the row key that carries it. */
   private static final String KEY_PRODUCT_ID = "productId";
+  /** True on a row of a stockable product that never had a stock movement (ETP-6711). */
+  private static final String KEY_NO_STOCK_HISTORY = "noStockHistory";
 
   /**
    * The report's input contract (ETP-4793 / IMP-19).
@@ -84,9 +91,11 @@ public class InventoryStockReportHandler implements NeoHandler {
                 + "requested.categories {found, notFound} reports which ids were usable."),
         NeoReportParam.optional(PARAM_INCLUDE_ZERO_STOCK, NeoReportParam.TYPE_BOOLEAN,
             "Include product/warehouse pairs whose on-hand quantity is zero but that had stock "
-                + "movements in that warehouse. A product that never moved has no row even "
-                + "then; ask for it by M_Product_ID and read requested.products.noStock. "
-                + "Default: false.")));
+                + "movements in that warehouse. Also include the stockable products (stocked "
+                + "items) that never had a stock movement in any warehouse: those rows have no "
+                + "warehouse (null), quantity 0, no cost or valuation and noStockHistory = true; "
+                + "they are not affected by the warehouse filter. A requested product that never "
+                + "moved is reported under requested.products.noStock. Default: false.")));
   }
 
   @Override
@@ -208,10 +217,15 @@ public class InventoryStockReportHandler implements NeoHandler {
       bindOptionalParameters(query, productIds, warehouseIds, categoryIds);
 
       List<Object[]> rows = query.list();
+      List<Object[]> neverMoved = includeZeroStock
+          ? findNeverMovedStockableProducts(productIds, categoryIds, clientId, orgTree, language)
+          : List.of();
 
+      JSONArray data = mapRowsToJson(rows);
+      appendNeverMovedRows(data, neverMoved);
       JSONObject responseData = new JSONObject();
-      responseData.put("data", mapRowsToJson(rows));
-      responseData.put("count", rows.size());
+      responseData.put("data", data);
+      responseData.put("count", rows.size() + neverMoved.size());
       JSONObject requested = classifyRequestedIds(productIds, warehouseIds, categoryIds, rows,
           clientId, orgTree);
       if (requested.length() > 0) {
@@ -236,11 +250,7 @@ public class InventoryStockReportHandler implements NeoHandler {
    */
   private static void appendOptionalFilters(StringBuilder sql, List<String> productIds,
       List<String> warehouseIds, List<String> categoryIds) {
-    if (!productIds.isEmpty()) {
-      sql.append("  AND p.m_product_id IN (")
-          .append(buildNamedParams(KEY_PRODUCT_ID, productIds.size()))
-          .append(") ");
-    }
+    appendProductFilter(sql, productIds);
 
     if (!warehouseIds.isEmpty()) {
       sql.append("  AND wh.m_warehouse_id IN (")
@@ -248,6 +258,18 @@ public class InventoryStockReportHandler implements NeoHandler {
           .append(") ");
     }
 
+    appendCategoryFilter(sql, categoryIds);
+  }
+
+  private static void appendProductFilter(StringBuilder sql, List<String> productIds) {
+    if (!productIds.isEmpty()) {
+      sql.append("  AND p.m_product_id IN (")
+          .append(buildNamedParams(KEY_PRODUCT_ID, productIds.size()))
+          .append(") ");
+    }
+  }
+
+  private static void appendCategoryFilter(StringBuilder sql, List<String> categoryIds) {
     if (!categoryIds.isEmpty()) {
       sql.append("  AND p.m_product_category_id IN (")
           .append(buildNamedParams("categoryId", categoryIds.size()))
@@ -262,12 +284,17 @@ public class InventoryStockReportHandler implements NeoHandler {
    */
   private static void bindOptionalParameters(NativeQuery<Object[]> query, List<String> productIds,
       List<String> warehouseIds, List<String> categoryIds) {
-    for (int i = 0; i < productIds.size(); i++) {
-      query.setParameter(KEY_PRODUCT_ID + i, productIds.get(i));
-    }
+    bindProductAndCategoryParameters(query, productIds, categoryIds);
 
     for (int i = 0; i < warehouseIds.size(); i++) {
       query.setParameter("warehouseId" + i, warehouseIds.get(i));
+    }
+  }
+
+  private static void bindProductAndCategoryParameters(NativeQuery<?> query,
+      List<String> productIds, List<String> categoryIds) {
+    for (int i = 0; i < productIds.size(); i++) {
+      query.setParameter(KEY_PRODUCT_ID + i, productIds.get(i));
     }
 
     for (int i = 0; i < categoryIds.size(); i++) {
@@ -276,11 +303,71 @@ public class InventoryStockReportHandler implements NeoHandler {
   }
 
   /**
+   * ETP-6711: the active stockable products ({@code isstocked = 'Y'}, {@code producttype = 'I'})
+   * that have no {@code m_transaction} at all, in any warehouse. Same product-side visibility as
+   * the main query (client, org tree or org '0', no system category) and the same product and
+   * category filters, but never the warehouse filter: such a product belongs to no warehouse.
+   * Columns: category, search key, name, uom, product id.
+   */
+  private static List<Object[]> findNeverMovedStockableProducts(List<String> productIds,
+      List<String> categoryIds, String clientId, Set<String> orgTree, String language) {
+    StringBuilder sql = new StringBuilder("SELECT "
+        + "COALESCE(pc.name, '') AS category_name, "
+        + "p.value AS product_search_key, "
+        + "p.name AS product_name, "
+        + "COALESCE(uomt.name, uom.name, '') AS uom_name, "
+        + "p.m_product_id AS product_id "
+        + "FROM m_product p "
+        + "LEFT JOIN c_uom uom ON uom.c_uom_id = p.c_uom_id "
+        + "LEFT JOIN c_uom_trl uomt ON uomt.c_uom_id = uom.c_uom_id AND uomt.ad_language = :lang "
+        + "LEFT JOIN m_product_category pc ON pc.m_product_category_id = p.m_product_category_id "
+        + "WHERE p.ad_client_id = :clientId AND p.isactive = 'Y' "
+        + "  AND p.isstocked = 'Y' AND p.producttype = 'I' "
+        + "  AND (p.ad_org_id = '0' OR p.ad_org_id IN (:orgIds)) "
+        + "  AND COALESCE(pc.em_etgo_issystemcategory, 'N') <> 'Y' "
+        + "  AND NOT EXISTS (SELECT 1 FROM m_transaction t WHERE t.m_product_id = p.m_product_id) ");
+    appendProductFilter(sql, productIds);
+    appendCategoryFilter(sql, categoryIds);
+    sql.append("ORDER BY p.value, p.name");
+
+    NativeQuery<Object[]> query = OBDal.getInstance().getSession().createNativeQuery(sql.toString());
+    query.setParameter("clientId", clientId);
+    query.setParameterList("orgIds", orgTree);
+    query.setParameter("lang", language);
+    bindProductAndCategoryParameters(query, productIds, categoryIds);
+    return query.list();
+  }
+
+  /**
+   * Appends the never-moved products to the response data: no warehouse, zero quantity, no cost
+   * or valuation, flagged {@code noStockHistory}. Rows of the main query carry
+   * {@code noStockHistory: false}.
+   */
+  private static void appendNeverMovedRows(JSONArray data, List<Object[]> neverMoved)
+      throws JSONException {
+    for (Object[] row : neverMoved) {
+      JSONObject item = new JSONObject();
+      item.put("warehouse", JSONObject.NULL);
+      item.put("category", row[0]);
+      item.put("productSearchKey", row[1]);
+      item.put("product", row[2]);
+      item.put("uom", row[3]);
+      item.put("qtyOnHand", BigDecimal.ZERO);
+      item.put("unitCost", JSONObject.NULL);
+      item.put("totalValuation", JSONObject.NULL);
+      item.put(KEY_PRODUCT_ID, row[4]);
+      item.put(KEY_NO_STOCK_HISTORY, true);
+      data.put(item);
+    }
+  }
+
+  /**
    * ETP-5852 — an empty {@code data} array used to mean four different things (unknown id,
    * id of another org/tenant, product with no stock, product that never moved), and agents
    * could not tell them apart. For every filter the caller actually sent, this reports which
-   * ids were usable. The report rows themselves are untouched (ETP-5492's zero-stock rule
-   * stays): a requested product that is valid but produced no row is {@code noStock}.
+   * ids were usable. A requested product that is valid but produced no row is {@code noStock};
+   * a never-moved stockable product (ETP-6711) is also {@code noStock}, it has no stock to show,
+   * so {@code rows} here are the main query's rows only, never the never-moved ones.
    * "Usable" uses the visibility rules of the report query (client, active, org tree or org
    * '0', and the system-category exclusion), so {@code notFound} means "this id can never
    * produce a row here".
@@ -380,6 +467,7 @@ public class InventoryStockReportHandler implements NeoHandler {
       item.put("unitCost", row[6] == null ? JSONObject.NULL : toBigDecimal(row[6]));
       item.put("totalValuation", row[7] == null ? JSONObject.NULL : toBigDecimal(row[7]));
       item.put(KEY_PRODUCT_ID, row[8]);
+      item.put(KEY_NO_STOCK_HISTORY, false);
       data.put(item);
     }
     return data;

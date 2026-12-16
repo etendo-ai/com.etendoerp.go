@@ -36,7 +36,6 @@
     "InternalConsumptionLineHandler",
     "InventoryHandler",
     "InventoryLineHandler",
-    "InventoryStockReportHandler",
     "InvoiceExchangeRateHandler",
     "InvoiceLineHandler",
     "JournalEntriesReportHandler",
