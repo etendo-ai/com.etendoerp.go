@@ -44,6 +44,7 @@ import com.etendoerp.go.schemaforge.NeoExtensionSurface;
 import com.etendoerp.go.schemaforge.NeoEndpointType;
 import com.etendoerp.go.schemaforge.NeoErrorResponses;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoQueryParamGuard;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFSpec;
@@ -246,6 +247,12 @@ final class McpHookExecutor {
       if (value != null && !(value instanceof JSONObject) && !(value instanceof JSONArray)) {
         params.put(key, String.valueOf(value));
       }
+    }
+    // ETP-6712: a filter key is flattened into the provider's query params as is, so a key named
+    // like a list parameter (criteria, _sortBy, _summary) must pass the same gate as over REST.
+    String refused = NeoQueryParamGuard.findRefusedParameter(params);
+    if (refused != null) {
+      throw McpRequestRefusals.queryParameterNotAccepted(refused);
     }
     return params;
   }
