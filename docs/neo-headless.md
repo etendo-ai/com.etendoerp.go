@@ -1134,7 +1134,11 @@ the default sales/purchase tariff version (keyed by direction + client + current
 rule for any new use: the key carries everything the lookup reads, namespaced by the owning class, so
 two operations that would get different answers never share one. The memo is dropped whenever the
 DAL session changes — a process committing mid-batch closes it, and a DAL object loaded before that
-is detached. In an async job the answers that do not belong to a session also cross to the next
+is detached. A `session.clear()` (or `evict`) inside the batch, such as the one `NeoBatchJsonDataService`
+runs after each write, keeps the same session but detaches every object in it, so a remembered DAL
+object the current session no longer contains is dropped and reloaded on its next use (the reload
+counts as a miss) instead of being returned detached, where its first uninitialized lazy read throws
+`LazyInitializationException`. In an async job the answers that do not belong to a session also cross to the next
 committed rows and die with the job, and the DAL answers cross while the job keeps their session
 open (see "Per-job batch state" below).
 When the batch closes it logs one line with the hits and misses per namespace (owning class +
