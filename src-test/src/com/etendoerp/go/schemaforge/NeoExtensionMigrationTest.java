@@ -117,6 +117,7 @@ import com.etendoerp.go.schemaforge.util.NeoReportCallability;
  * @covers com.etendoerp.go.schemaforge.ContactsLocationAddressHandler
  * @covers com.etendoerp.go.schemaforge.ProductCostingHandler
  * @covers com.etendoerp.go.schemaforge.InventoryStockReportHandler
+ * @covers com.etendoerp.go.schemaforge.GeneralLedgerConfigurationHandler
  * @covers com.etendoerp.go.schemaforge.NeoRequestRouter
  * @covers com.etendoerp.go.schemaforge.util.NeoHandlerLookup
  * @covers com.etendoerp.go.schemaforge.util.NeoReportCallability
@@ -157,7 +158,10 @@ class NeoExtensionMigrationTest {
       new Binding(ProductCostingHandler.class, "product", "costing"),
       // ETP-6711: the stock report spec (report dispatch uses entityName = specName).
       new Binding(InventoryStockReportHandler.class, "inventory-stock-report",
-          "inventory-stock-report") };
+          "inventory-stock-report"),
+      // ETP-6561: the General Ledger configuration aggregate, its row's qualifier removed.
+      new Binding(GeneralLedgerConfigurationHandler.class, "general-ledger-configuration",
+          "General") };
 
   /** The bean classes to deploy in the mocked CDI container, one per migrated binding. */
   private static final List<Class<? extends NeoHandler>> MIGRATED_TYPES = Stream.of(MIGRATED)

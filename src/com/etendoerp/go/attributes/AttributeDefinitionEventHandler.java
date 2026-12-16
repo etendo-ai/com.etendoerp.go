@@ -45,7 +45,9 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * Definition-side rules of ETP-5977/ETP-6587: a definition belongs to a window (NEO spec) that accepts custom
  * fields ({@link CustomFieldTargets}); its AD table is derived from that window's header and never taken from the
  * request. Its type and window cannot change once values exist, and it cannot be deleted while it has values
- * (ETP-6588): deactivate it instead. It applies to every record of its window.
+ * (ETP-6588): deactivate it instead. Its code ({@code value}) matches {@link ConfigurableAttributeRules#CODE_PATTERN}
+ * and never changes after creation, values or not (ETP-6584: the public API keys values by it). It applies to every
+ * record of its window.
  */
 public class AttributeDefinitionEventHandler extends EntityPersistenceEventObserver {
 
@@ -132,8 +134,17 @@ public class AttributeDefinitionEventHandler extends EntityPersistenceEventObser
     event.setCurrentState(tableProp, table);
     String type = (String) event.getCurrentState(entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE));
     fail(ConfigurableAttributeRules.checkDefinitionType(type));
+    Property codeProp = entity.getProperty(ETGOAttrDef.PROPERTY_SEARCHKEY);
+    String code = (String) event.getCurrentState(codeProp);
+    if (!update) {
+      fail(ConfigurableAttributeRules.checkDefinitionCode(code));
+    }
     if (update) {
       EntityUpdateEvent u = (EntityUpdateEvent) event;
+      if (!java.util.Objects.equals(code, u.getPreviousState(codeProp))) {
+        // ETP-6584: always, with or without values; an existing code is never re-validated, only frozen.
+        throw MessageKeyedException.withArgs(ConfigurableAttributeRules.MSG_CODE_LOCKED);
+      }
       Property typeProp = entity.getProperty(ETGOAttrDef.PROPERTY_DATATYPE);
       boolean typeChanged = !type.equals(u.getPreviousState(typeProp));
       Object previousSpec = u.getPreviousState(specProp);

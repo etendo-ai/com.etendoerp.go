@@ -269,7 +269,7 @@ public class ProductAttributeQueryIntegrationTest extends WeldBaseTest {
 
   @Test
   public void businessPartnerSupportsGenericValueCrudAndAttributeFilterSort() {
-    String definitionId = newDefinitionForSpec("contacts", "bp-text", "T");
+    String definitionId = newDefinitionForSpec("contacts", "bp_text", "T");
     String first = existingBusinessPartner(0);
     String second = existingBusinessPartner(1);
     assertTrue("client A needs two business partners in readable organizations", first != null && second != null);
