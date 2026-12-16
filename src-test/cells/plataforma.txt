@@ -471,6 +471,7 @@ com.etendoerp.go.schemaforge.NeoProcessServiceValidationTest
 com.etendoerp.go.schemaforge.NeoPropertyPathsTest
 com.etendoerp.go.schemaforge.NeoPseudoSpecDispatcherTest
 com.etendoerp.go.schemaforge.NeoPublicApiUsageTest
+com.etendoerp.go.schemaforge.NeoQueryParamGuardTest
 com.etendoerp.go.schemaforge.NeoQuotaCreateCheckTest
 com.etendoerp.go.schemaforge.NeoQuotaWriteGateTest
 com.etendoerp.go.schemaforge.NeoReadPredicatesTest

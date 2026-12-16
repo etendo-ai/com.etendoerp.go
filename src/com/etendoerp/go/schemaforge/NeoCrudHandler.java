@@ -384,6 +384,9 @@ class NeoCrudHandler {
 
       return executeJsonServiceAndBuildResponse(
           context, adTab, dalEntityName, fieldFilter, jsonService, params);
+    } catch (NeoRefusalException e) {
+      // ETP-6712: a list parameter core would splice into the HQL (NeoQueryParamGuard).
+      return e.getResponse();
     } catch (MissingRequiredFieldsException e) {
       // ETP-3894: structured 400 lists the missing fields so the UI can highlight them.
       return buildMissingRequiredFieldsResponse(e);
@@ -546,6 +549,11 @@ class NeoCrudHandler {
     }
 
     normalizeBooleanCriteria(params, dalEntityName);
+    // ETP-6712: NeoServlet already refused these for every REST request; checked again here, on
+    // the map core reads, for the callers that reach this without one. Before the server's own
+    // where clause and default sort are added: those are not the client's. Writes are checked too:
+    // their query params reach core in the same map, and no write needs these forms either.
+    NeoQueryParamGuard.requireAcceptable(params);
 
     String parentId = context.getQueryParams() != null
         ? context.getQueryParams().get(PARAM_PARENT_ID)
@@ -1360,6 +1368,9 @@ class NeoCrudHandler {
       JSONObject envelope = new JSONObject();
       envelope.put("response", payload);
       return NeoResponse.ok(envelope);
+    } catch (NeoRefusalException e) {
+      // ETP-6712: a list parameter core would splice into the HQL (NeoQueryParamGuard).
+      return e.getResponse();
     } catch (Exception e) {
       log.error("Distinct fetch failed for {} / {}: {}",
           dalEntityName, resolvedProperty, e.getMessage(), e);

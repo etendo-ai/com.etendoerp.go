@@ -1,7 +1,5 @@
 {
   "legacyHandlers": [
-    "AgingPayableReportHandler",
-    "AgingReportHandler",
     "AmortizationHeaderHandler",
     "AmortizationLineHandler",
     "AssetsHandler",

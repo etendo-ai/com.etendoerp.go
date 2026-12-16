@@ -133,6 +133,33 @@ final class McpRequestRefusals {
   }
 
   /**
+   * An {@code orderBy} that is not a list of plain field names (ETP-6712): brackets, functions or
+   * extra words. Core would put part of it in the query text as is. The value is not echoed.
+   *
+   * @return the exception to throw
+   */
+  static McpRoutingException sortExpressionNotPlain() {
+    return McpRoutingException.unprocessable(
+        "orderBy accepts only field names, comma-separated, each optionally prefixed with '-' or "
+            + "followed by ' asc' / ' desc'. Nothing was read.",
+        "orderBy", List.of(), "Sort by plain field names, or drop orderBy.");
+  }
+
+  /**
+   * A list parameter forwarded to a customization ({@code etendo_widget} {@code params}, a read
+   * provider's flattened {@code filters}) in a form core would read as query text (ETP-6712,
+   * {@code NeoQueryParamGuard}). The value is not echoed.
+   *
+   * @param parameter the refused parameter name
+   * @return the exception to throw
+   */
+  static McpRoutingException queryParameterNotAccepted(String parameter) {
+    return McpRoutingException.unprocessable(
+        "Parameter '" + parameter + "' is not accepted in this form. Nothing was read.",
+        parameter, List.of(), "Drop the parameter, or send plain field names and values.");
+  }
+
+  /**
    * {@code allParents:true} sent together with {@code parentId} (ETP-5852).
    *
    * @return the exception to throw
