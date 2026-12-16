@@ -748,11 +748,11 @@ class NeoCrudHandler {
     String updated = body.optString(FIELD_UPDATED, null);
     if (StringUtils.isBlank(updated) || "null".equals(updated)) {
       NeoWriteRefusalLog.missingUpdated(context, FIELD_UPDATED);
-      return buildMissingUpdatedResponse();
+      return buildUpdatedTokenRefusal(true);
     }
     if (!NeoRecordVersion.isWellFormedToken(updated)) {
       NeoWriteRefusalLog.invalidUpdated(context, FIELD_UPDATED, updated);
-      return buildInvalidUpdatedResponse();
+      return buildUpdatedTokenRefusal(false);
     }
     return null;
   }
@@ -799,32 +799,8 @@ class NeoCrudHandler {
       "This record was modified by someone else after you read it. Your changes were not saved.";
 
   /**
-   * ETP-6561: the 400 for an update whose {@code updated} is present but not a timestamp. Same flat
-   * IMP-5 shape and status as {@link #buildMissingUpdatedResponse()}, its own discriminator. Refused
-   * here, before the concurrency check, because a token that cannot be parsed means the check would
-   * not run and core would then fail on the same value with a generic error.
-   */
-  private NeoResponse buildInvalidUpdatedResponse() {
-    try {
-      JSONObject errorObj = new JSONObject();
-      errorObj.put(KEY_STATUS, HttpServletResponse.SC_BAD_REQUEST);
-      errorObj.put(KEY_ERROR, "invalid_updated");
-      errorObj.put(KEY_DETAIL, "The '" + FIELD_UPDATED + "' value is not a timestamp. Updates must"
-          + " carry the '" + FIELD_UPDATED + "' value of the record exactly as it was read.");
-      errorObj.put(KEY_FIELD, FIELD_UPDATED);
-      errorObj.put(KEY_HINT, "Re-read the record (GET the same URL, or etendo_get) and send back the"
-          + " '" + FIELD_UPDATED + "' value it returns, verbatim and unmodified. Never invent it.");
-      errorObj.put(KEY_SEE_ALSO, "docs(topic:\"updating records\")");
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, errorObj);
-    } catch (Exception fallback) {
-      log.warn("Could not build invalid_updated body: {}", fallback.getMessage());
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
-          "The '" + FIELD_UPDATED + "' value is not a timestamp");
-    }
-  }
-
-  /**
-   * ETP-5073 / DOC-04: the structured 400 returned when an update omits {@code updated}.
+   * ETP-5073 / DOC-04: the structured 400 returned when an update omits {@code updated}
+   * ({@code missing}), or, since ETP-6561, sends one that is not a timestamp.
    *
    * <p>Uses the flat IMP-5 shape (status/error/detail/hint/seeAlso) that
    * {@link NeoReadOnlyFieldResponse#build(ReadOnlyFieldRejectedException)} also emits, so an MCP
@@ -834,27 +810,37 @@ class NeoCrudHandler {
    * existing caller and error-mapping layer already handles — the machine-readable code, not the
    * number, is what tells this apart from other 400s.
    */
-  private NeoResponse buildMissingUpdatedResponse() {
+  private NeoResponse buildUpdatedTokenRefusal(boolean missing) {
+    // ETP-6561: a token that is present but not a timestamp gets its own discriminator. Refused
+    // before the concurrency check, which could not run on it, and before core, which would then
+    // fail on the same value with a generic error.
+    String error = missing ? "missing_updated" : "invalid_updated";
     try {
       JSONObject errorObj = new JSONObject();
       errorObj.put(KEY_STATUS, HttpServletResponse.SC_BAD_REQUEST);
-      errorObj.put(KEY_ERROR, "missing_updated");
-      errorObj.put(KEY_DETAIL, "Updates must carry the '" + FIELD_UPDATED + "' value of the record"
-          + " as it was read, so the concurrency check can verify nobody else changed it in the"
-          + " meantime. The field is absent or null, so this write was refused rather than allowed"
-          + " to silently overwrite a concurrent edit.");
+      errorObj.put(KEY_ERROR, error);
+      errorObj.put(KEY_DETAIL, missing
+          ? "Updates must carry the '" + FIELD_UPDATED + "' value of the record as it was read, so"
+              + " the concurrency check can verify nobody else changed it in the meantime. The"
+              + " field is absent or null, so this write was refused rather than allowed to"
+              + " silently overwrite a concurrent edit."
+          : "The '" + FIELD_UPDATED + "' value is not a timestamp. Updates must carry the '"
+              + FIELD_UPDATED + "' value of the record exactly as it was read.");
       errorObj.put(KEY_FIELD, FIELD_UPDATED);
       errorObj.put(KEY_HINT, "Re-read the record (GET the same URL, or etendo_get) and send back the"
-          + " '" + FIELD_UPDATED + "' value it returns, verbatim and unmodified, alongside the"
-          + " fields you are changing.");
+          + " '" + FIELD_UPDATED + "' value it returns, verbatim and unmodified"
+          + (missing ? ", alongside the fields you are changing." : ". Never invent it."));
       errorObj.put(KEY_SEE_ALSO, "docs(topic:\"updating records\")");
       return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, errorObj);
     } catch (Exception fallback) {
-      log.warn("Could not build missing_updated body: {}", fallback.getMessage());
-      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST,
-          "Updates require the '" + FIELD_UPDATED + "' value of the record as it was read");
+      log.warn("Could not build {} body: {}", error, fallback.getMessage());
+      return NeoResponse.error(HttpServletResponse.SC_BAD_REQUEST, missing
+          ? "Updates require the '" + FIELD_UPDATED + "' value of the record as it was read"
+          : "The '" + FIELD_UPDATED + "' value is not a timestamp");
     }
   }
+
+
 
 
   /**

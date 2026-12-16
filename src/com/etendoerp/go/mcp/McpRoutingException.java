@@ -826,23 +826,6 @@ class McpRoutingException extends OBException {
         McpConstants.SEE_ALSO_WRITING).withExtras(extras);
   }
 
-  /**
-   * ETP-6561: the 422 for an {@code etendo_update} whose {@code updated} is not a timestamp (an
-   * agent that never read the record invents one). Names the field and the only remedy: read the
-   * record and echo its {@code updated} verbatim.
-   *
-   * @param field the argument carrying the token
-   * @return the exception to throw
-   */
-  static McpRoutingException invalidUpdated(String field) {
-    return new McpRoutingException("'" + field + "' is not a timestamp. Send the '" + field
-        + "' value of the record exactly as etendo_get returned it. Nothing was written.",
-        McpConstants.STATUS_UNPROCESSABLE, McpConstants.ERROR_VALIDATION, field, List.of(),
-        "Call etendo_get for this record and retry with its '" + field
-            + "' value, unmodified. Never invent or reformat it.",
-        McpConstants.SEE_ALSO_WRITING);
-  }
-
   static McpRoutingException missingArgument(String detail, String field) {
     return new McpRoutingException(detail, McpConstants.STATUS_UNPROCESSABLE,
         McpConstants.ERROR_VALIDATION, field, List.of(),

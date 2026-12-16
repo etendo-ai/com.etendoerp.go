@@ -148,6 +148,7 @@ com.etendoerp.go.mcp.McpToolTitlesTest
 com.etendoerp.go.mcp.McpUsageLoggerIdentityTest
 com.etendoerp.go.mcp.McpUsageLoggerInsertSqlTest
 com.etendoerp.go.mcp.McpUsageTenantQaTest
+com.etendoerp.go.mcp.McpUpdatedTokenTest
 com.etendoerp.go.mcp.McpVectorTextFallbackTest
 com.etendoerp.go.mcp.McpVerbsSectionTest
 com.etendoerp.go.mcp.McpWhoamiToolTest

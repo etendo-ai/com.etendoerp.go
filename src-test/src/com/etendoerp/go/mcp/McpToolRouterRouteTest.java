@@ -1813,20 +1813,18 @@ class McpToolRouterRouteTest {
       guardWaives();
       versionMock.when(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion
           .isWellFormedToken(any())).thenReturn(false);
-      for (String bad : new String[] { "x", "2026-10-22" }) {
-        JSONObject args = updateArgs(new JSONObject().put("sif", "v"));
-        args.put("updated", bad);
+      JSONObject args = updateArgs(new JSONObject().put("sif", "v"));
+      args.put("updated", "x");
 
-        JSONObject result = router.route("etendo_update", args, WRITE_SCOPES);
+      JSONObject result = router.route("etendo_update", args, WRITE_SCOPES);
 
-        assertTrue(result.getBoolean("isError"), result.toString());
-        JSONObject envelope = new JSONObject(contentText(result));
-        assertEquals(422, envelope.getInt("status"));
-        assertEquals("validation_error", envelope.getString("error"));
-        assertEquals("updated", envelope.getString("field"));
-        assertTrue(envelope.getString("detail").contains("not a timestamp"), envelope.toString());
-        assertTrue(envelope.getString("hint").contains("etendo_get"), envelope.toString());
-      }
+      assertTrue(result.getBoolean("isError"), result.toString());
+      JSONObject envelope = new JSONObject(contentText(result));
+      assertEquals(422, envelope.getInt("status"));
+      assertEquals("validation_error", envelope.getString("error"));
+      assertEquals("updated", envelope.getString("field"));
+      assertTrue(envelope.getString("detail").contains("not a timestamp"), envelope.toString());
+      assertTrue(envelope.getString("hint").contains("etendo_get"), envelope.toString());
       versionMock.verify(() -> com.etendoerp.go.schemaforge.util.NeoRecordVersion.isStale(
           anyString(), anyString(), anyString(), any()), never());
       dispatcherMock.verifyNoInteractions();

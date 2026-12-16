@@ -83,8 +83,6 @@ class McpRoutingExceptionRefusalTest {
         Arguments.of(McpRoutingException.parentUnresolvable("payment-out", "lines", "header",
             null), McpConstants.ERROR_PARENT_UNRESOLVABLE),
         Arguments.of(McpRoutingException.missingArgument("Missing id", "id"),
-            McpConstants.ERROR_VALIDATION),
-        Arguments.of(McpRoutingException.invalidUpdated("updated"),
             McpConstants.ERROR_VALIDATION));
   }
 
@@ -94,24 +92,6 @@ class McpRoutingExceptionRefusalTest {
       names.add("field" + i);
     }
     return names;
-  }
-
-  @Nested
-  @DisplayName("invalidUpdated (ETP-6561)")
-  class InvalidUpdated {
-
-    @Test
-    @DisplayName("is a 422 validation_error naming the field, pointing at etendo_get and the writing docs")
-    void shape() throws Exception {
-      JSONObject envelope = McpRoutingException.invalidUpdated("updated").toEnvelope();
-
-      assertEquals(McpConstants.STATUS_UNPROCESSABLE, envelope.getInt("status"));
-      assertEquals(McpConstants.ERROR_VALIDATION, envelope.getString("error"));
-      assertEquals("updated", envelope.getString("field"));
-      assertTrue(envelope.getString("detail").contains("not a timestamp"));
-      assertTrue(envelope.getString("hint").contains("etendo_get"));
-      assertEquals(McpConstants.SEE_ALSO_WRITING, envelope.getString("seeAlso"));
-    }
   }
 
   @Nested

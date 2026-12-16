@@ -220,6 +220,26 @@ class NeoCrudHandlerStaleRecordTest {
   }
 
   @Test
+  @DisplayName("control characters in a malformed `updated` never reach the log line")
+  void controlCharactersInUpdatedAreNotLogged() throws Exception {
+    TestLogCapture log = TestLogCapture.attachTo(NeoWriteRefusalLog.class, Level.ERROR);
+    NeoResponse response;
+    try {
+      response = invokeValidateUpdateRequest(
+          updateContext(RECORD_ID, bodyWithUpdated("x\nFAKE ERROR line\r")));
+    } finally {
+      log.detach();
+    }
+
+    assertEquals(HttpServletResponse.SC_BAD_REQUEST, response.getHttpStatus());
+    assertEquals("invalid_updated", response.getBody().getString("error"));
+    List<String> errors = log.messagesAt(Level.ERROR);
+    assertEquals(1, errors.size());
+    assertFalse(errors.get(0).contains("\n") || errors.get(0).contains("\r"), errors.get(0));
+    assertTrue(errors.get(0).contains("FAKE ERROR line"));
+  }
+
+  @Test
   @DisplayName("Z, offset-less and compact-offset tokens pass validation")
   void wellFormedTokenShapesPass() throws Exception {
     for (String token : new String[] { "2026-10-22T17:21:04.014+00:00", "2026-10-22T17:21:04Z",
