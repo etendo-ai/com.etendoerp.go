@@ -278,16 +278,4 @@ class FiscalSifRulesTest {
 
     assertEquals(onboarding.toString(), added.toString());
   }
-
-  @Test
-  void theEnvironmentFlagSetsTheProductionFieldOfSiiAndTicketBai() throws Exception {
-    assertEquals("N", FiscalSifRules.recordPayload("SII", "gipuzkoa", TODAY, false)
-        .getString("entornoDeProduccin"));
-    assertEquals("Y", FiscalSifRules.recordPayload("SII", "gipuzkoa", TODAY, true)
-        .getString("entornoDeProduccin"));
-    assertEquals("N", FiscalSifRules.recordPayload("TBAI", "gipuzkoa", TODAY, false)
-        .getString("productionEnv"));
-    assertEquals("Y", FiscalSifRules.recordPayload("SII", "gipuzkoa", TODAY)
-        .getString("entornoDeProduccin"), "a first activation stays in production");
-  }
 }

@@ -262,8 +262,7 @@ public class FiscalSystemConfigureAction {
       return activation.refusal;
     }
 
-    Map<String, JSONObject> payloads = payloadsFor(addingSii, system, activation.territory,
-        active);
+    Map<String, JSONObject> payloads = payloadsFor(addingSii, system, activation.territory);
     refusal = windowAccessRefusal(payloads);
     if (refusal != null) {
       return refusal;
@@ -319,20 +318,14 @@ public class FiscalSystemConfigureAction {
     return refusal != null ? Activation.refused(refusal) : Activation.in(territory);
   }
 
-  /**
-   * The body of every record to create, by record system. "Añadir SII" stores SII in the
-   * environment of the TicketBAI config it complements (test stays test); a first activation has
-   * no configuration to follow and creates production records.
-   */
-  private Map<String, JSONObject> payloadsFor(boolean addingSii, String system, String territory,
-      Map<String, String> active) throws JSONException {
+  /** The body of every record to create, by record system. */
+  private Map<String, JSONObject> payloadsFor(boolean addingSii, String system, String territory)
+      throws JSONException {
     String day = today.get().toString();
-    if (!addingSii) {
-      return FiscalSifRules.onboardingPayloads(system, territory, day);
-    }
-    boolean production = FiscalSifGuard.tbaiProductionEnvOf(active.get(FiscalSifRules.TBAI));
-    return Collections.singletonMap(FiscalSifRules.SII,
-        FiscalSifRules.recordPayload(FiscalSifRules.SII, territory, day, production));
+    return addingSii
+        ? Collections.singletonMap(FiscalSifRules.SII,
+            FiscalSifRules.recordPayload(FiscalSifRules.SII, territory, day))
+        : FiscalSifRules.onboardingPayloads(system, territory, day);
   }
 
   /**

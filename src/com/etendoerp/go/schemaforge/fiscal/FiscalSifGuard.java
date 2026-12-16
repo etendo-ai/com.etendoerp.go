@@ -275,22 +275,6 @@ public final class FiscalSifGuard {
   }
 
   /**
-   * Whether a TicketBAI config sends to the production environment ({@code PRODUCTION_ENV}).
-   * "Añadir SII" stores the SII record in this same environment. Only an explicit {@code N} is a
-   * test config: the column is mandatory and defaults to {@code Y}.
-   *
-   * @param recordId the {@code TBAI_CONFIG} id
-   * @return {@code false} only when the config is a test (non-production) one
-   */
-  public static boolean tbaiProductionEnvOf(String recordId) {
-    Object value = OBDal.getInstance().getSession()
-        .createNativeQuery("SELECT production_env FROM tbai_config WHERE tbai_config_id = :id")
-        .setParameter("id", recordId)
-        .uniqueResult();
-    return value == null || !"N".equals(value.toString());
-  }
-
-  /**
    * The TicketBAI territory ({@code ARABA}/{@code BIZKAIA}/{@code GIPUZKOA}) of a config.
    *
    * @param recordId the {@code TBAI_CONFIG} id

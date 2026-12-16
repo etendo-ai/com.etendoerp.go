@@ -412,30 +412,6 @@ class FiscalSystemConfigureActionTest {
   }
 
   @Test
-  void addingSiiToATestTicketBaiStoresSiiInTheTestEnvironment() throws Exception {
-    tables.active.put("tbai_config", "T");
-    tables.tbaiTerritory = "GIPUZKOA";
-    tables.tbaiProductionEnv = "N";
-
-    NeoResponse response = run(ORG, new JSONObject().put("system", "SII"));
-
-    assertEquals(200, response.getHttpStatus());
-    assertEquals("N", operation(0).getJSONObject("body").getString("entornoDeProduccin"));
-  }
-
-  @Test
-  void addingSiiToAProductionTicketBaiStoresSiiInProduction() throws Exception {
-    tables.active.put("tbai_config", "T");
-    tables.tbaiTerritory = "BIZKAIA";
-    tables.tbaiProductionEnv = "Y";
-
-    NeoResponse response = run("SII", "bizkaia");
-
-    assertEquals(200, response.getHttpStatus());
-    assertEquals("Y", operation(0).getJSONObject("body").getString("entornoDeProduccin"));
-  }
-
-  @Test
   void addingSiiToTicketBaiOfAnotherTerritoryIsRefused() throws Exception {
     tables.active.put("tbai_config", "T");
     tables.tbaiTerritory = "ARABA";
