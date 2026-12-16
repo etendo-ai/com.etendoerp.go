@@ -58,6 +58,19 @@ final class McpSortResolver {
   }
 
   /**
+   * The list's {@code _sortBy}: {@link #resolve} plus the {@code id} tie-break. An entity with no
+   * DAL model (never the case for a tab-backed list) keeps the order as given.
+   *
+   * @throws McpRoutingException 422 on {@code orderBy} for a field that does not resolve
+   */
+  static String sortByParameter(String orderBy, Entity dalEntity, SFEntity sfEntity,
+      NeoPropertyPaths paths, String entityName) {
+    String sortBy = dalEntity == null ? orderBy
+        : resolve(orderBy, dalEntity, sfEntity, paths, entityName);
+    return McpQuerySupport.withIdTieBreak(sortBy);
+  }
+
+  /**
    * The {@code orderBy} core should read: every field resolved, directions as {@code -} prefix.
    *
    * @param orderBy    the caller's {@code orderBy}, already checked as plain field names

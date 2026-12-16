@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Call-site guard: {@code etendo_list} settles the {@code orderBy} through {@link McpSortResolver}
- * (an unknown field is a 422, not a 500 or an unsorted page) and then adds the id tie-break.
+ * (an unknown field is a 422, not a 500 or an unsorted page), which also adds the id tie-break.
  *
  * <p>{@code handleList} is private and needs a live DAL and {@code DefaultJsonDataService} before
  * it reaches the sort (see {@code McpListTabWhereCallSiteTest}), so the wiring is guarded on the
@@ -37,12 +37,9 @@ import org.junit.jupiter.api.Test;
 @DisplayName("The MCP list resolves its orderBy before core reads it")
 class McpListSortCallSiteTest {
 
-  /** The resolved order, wrapped by the tie-break, is what core receives as the sort. */
-  private static final Pattern RESOLVED_THEN_TIE_BROKEN = Pattern.compile(
-      "SORTBY_PARAMETER\\s*,\\s*McpQuerySupport\\s*\\.\\s*withIdTieBreak\\s*\\(\\s*sortBy\\s*\\)");
-
-  private static final Pattern RESOLVER_CALL = Pattern.compile(
-      "McpSortResolver\\s*\\.\\s*resolve\\s*\\(\\s*orderBy\\s*,");
+  /** The resolver's result (resolved order plus the id tie-break) is what core receives as the sort. */
+  private static final Pattern SORT_PARAMETER_FROM_RESOLVER = Pattern.compile(
+      "SORTBY_PARAMETER\\s*,\\s*McpSortResolver\\s*\\.\\s*sortByParameter\\s*\\(\\s*orderBy\\s*,");
 
   private static String listBody() {
     return McpSourceScanner.methodBody(
@@ -52,16 +49,16 @@ class McpListSortCallSiteTest {
   @Test
   @DisplayName("handleList resolves the orderBy through McpSortResolver")
   void listResolvesTheOrderBy() {
-    assertTrue(RESOLVER_CALL.matcher(listBody()).find(),
-        "handleList no longer calls McpSortResolver.resolve(orderBy, ...): an unknown sort field"
-            + " would reach core again as a 500 or a silently unsorted page.");
+    assertTrue(listBody().contains("McpSortResolver.sortByParameter(orderBy"),
+        "handleList no longer calls McpSortResolver.sortByParameter(orderBy, ...): an unknown sort"
+            + " field would reach core again as a 500 or a silently unsorted page.");
   }
 
   @Test
   @DisplayName("the resolved order, with the id tie-break, is the sort core receives")
   void listSortsByTheResolvedOrderWithTheTieBreak() {
-    assertTrue(RESOLVED_THEN_TIE_BROKEN.matcher(listBody()).find(),
-        "handleList must pass McpQuerySupport.withIdTieBreak(sortBy), the resolved order, as"
-            + " _sortBy: the caller's raw orderBy would skip the resolution.");
+    assertTrue(SORT_PARAMETER_FROM_RESOLVER.matcher(listBody()).find(),
+        "handleList must put McpSortResolver.sortByParameter(orderBy, ...), the resolved order"
+            + " plus the id tie-break, in _sortBy: the caller's raw orderBy would skip the resolution.");
   }
 }

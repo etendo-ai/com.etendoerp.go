@@ -183,6 +183,42 @@ class McpSortResolverTest {
     assertEquals("nope", refusedField("name,nope"));
   }
 
+  @Test
+  @DisplayName("blank tokens are skipped, as if absent")
+  void skipsBlankTokens() {
+    resolvable("name", "searchKey");
+
+    assertEquals("name,-searchKey", resolve("name,,-searchKey"));
+    assertEquals("name", resolve(" , name"));
+  }
+
+  private String sortBy(String orderBy, Entity entity) {
+    querySupport.when(() -> McpQuerySupport.withIdTieBreak(any())).thenCallRealMethod();
+    return McpSortResolver.sortByParameter(orderBy, entity, sfEntity, paths, ENTITY_NAME);
+  }
+
+  @Test
+  @DisplayName("sortByParameter is the resolved order plus the id tie-break")
+  void sortByParameterResolvesThenTieBreaks() {
+    resolvable("name");
+
+    assertEquals("-name,id", sortBy("name desc", dalEntity));
+  }
+
+  @Test
+  @DisplayName("sortByParameter keeps the order as given, plus the tie-break, without a DAL entity")
+  void sortByParameterWithoutDalEntityDoesNotResolve() {
+    assertEquals("nope,id", sortBy("nope", null));
+  }
+
+  @Test
+  @DisplayName("sortByParameter propagates the 422 for an unknown field")
+  void sortByParameterRefusesAnUnknownField() {
+    McpRoutingException e = assertThrows(McpRoutingException.class, () -> sortBy("nope", dalEntity));
+
+    assertEquals("orderBy", e.getField());
+  }
+
   private String refusedField(String orderBy) {
     String message = refused(orderBy).getMessage();
     return message.substring(message.indexOf('\'') + 1, message.indexOf('\'', message.indexOf('\'') + 1));
