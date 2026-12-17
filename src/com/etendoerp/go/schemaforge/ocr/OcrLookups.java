@@ -987,6 +987,10 @@ public interface OcrLookups {
    * description instead of its usual three (ETP-6361): the invoice inbox re-ranks them by
    * whole-string similarity, which the search itself does not order by.
    *
+   * <p>This form also reaches lower search scores than the one-argument form (ETP-6364: the feed of
+   * the typo rule, see {@link InboxProductTypo}); the caller applies its own similarity floor, so the
+   * extra candidates are never listed as such.</p>
+   *
    * <p>Default: the usual answer, whatever the limit.</p>
    *
    * @param descriptions one per line, blank allowed
@@ -1005,6 +1009,22 @@ public interface OcrLookups {
    * @return an ordered list of matches for each line, or an empty optional when memory is disabled
    */
   default Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
+      List<String> descriptions) {
+    return Optional.empty();
+  }
+
+  /**
+   * Reads the product memory by PROXIMITY (ETP-6364): the products the vendor booked for texts that
+   * differ from the line's only by period noise ("(13 días)" and "(30 días)", see
+   * {@link InboxHistoryProximity}). Asked only for the lines whose identical-text history
+   * ({@link #productHistory}) found nothing.
+   *
+   * @param vendorId the linked vendor, nullable
+   * @param descriptions the source description of each OCR line
+   * @return an ordered list of products for each line (empty when none is near), or an empty optional
+   *         when memory is disabled
+   */
+  default Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
       List<String> descriptions) {
     return Optional.empty();
   }

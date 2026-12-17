@@ -53,6 +53,10 @@ final class InboxFakeLookups implements OcrLookups {
   List<List<Candidate>> products = new ArrayList<>();
   Optional<List<List<HistoryProduct>>> history = Optional.empty();
   String historyVendor;
+  /** The history by proximity (ETP-6364), one list per asked description; empty means no memory. */
+  Optional<List<List<HistoryProduct>>> near = Optional.empty();
+  /** The (vendor, descriptions) of each proximity ask, one entry per ask. */
+  final List<String> nearAsks = new ArrayList<>();
   /** Vendors the whole-name similarity search returns, whatever the text (ETP-6361). */
   List<ScoredParty> similar = new ArrayList<>();
   /** The (name, floor, limit) of each similarity search. */
@@ -69,6 +73,13 @@ final class InboxFakeLookups implements OcrLookups {
       List<String> descriptions) {
     historyVendor = vendorId;
     return history;
+  }
+
+  @Override
+  public Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
+      List<String> descriptions) {
+    nearAsks.add(vendorId + "|" + descriptions);
+    return near;
   }
   /** The tax answer for each requested rate (key: plain string of the rate, "" for no rate). */
   final Map<String, TaxAnswer> taxByRate = new HashMap<>();

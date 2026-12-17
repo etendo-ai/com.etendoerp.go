@@ -45,6 +45,8 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  * alone. The tax waits for the vendor's address and is asked once per rate.
  *
  * @covers com.etendoerp.go.schemaforge.ocr.InboxLineMatcher
+ * @covers com.etendoerp.go.schemaforge.ocr.InboxProductDecision
+ * @covers com.etendoerp.go.schemaforge.ocr.InboxProductTypo
  */
 class InboxLineMatcherTest {
 
@@ -211,6 +213,316 @@ class InboxLineMatcherTest {
 
     assertEquals("exact", product.getString("matchedBy"));
     assertEquals("P1", product.getString("id"));
+  }
+
+  // ---------------------------------------------------------------- typo fallback (ETP-6364)
+
+  /** A candidate the search reports with a score and a whole-string similarity, both as given. */
+  private static Candidate scored(String id, String name, String score, String text) {
+    return new Candidate(id, name, score, text, "fuzzy");
+  }
+
+  @Test
+  @DisplayName("ETP-6364: nothing reaches 50 % and exactly one candidate is one edit away: linked as suggested, no similarity, the candidate listed")
+  void aTypoIsPreselectedWithoutSimilarity() throws Exception {
+    // "Cervzea" is a transposition of "Cerveza", a search score of exactly 40.0 (the strict gate would
+    // have dropped it at 50)
+    JSONObject product = product("Cervzea", scored("P1", "Cerveza", "40.0", "40.0"),
+        scored("P2", "Jabón", "41", "20"));
+
+    assertEquals("linked", product.getString(STATE));
+    assertEquals("P1", product.getString("id"));
+    assertEquals("suggested", product.getString("matchedBy"));
+    assertFalse(product.has("similarity"), "no percentage for a typo");
+    JSONArray candidates = product.getJSONArray("candidates");
+    assertEquals(1, candidates.length());
+    assertEquals("P1", candidates.getJSONObject(0).getString("id"));
+    assertEquals("Cerveza", candidates.getJSONObject(0).getString("name"));
+    assertFalse(candidates.getJSONObject(0).has("similarity"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the typo is compared on the accent- and case-normalized name")
+  void theTypoIgnoresAccentsAndCase() throws Exception {
+    JSONObject product = product("cervzea", scored("P1", "Cerveza", "45", "45"));
+    assertEquals("P1", product.getString("id"));
+    assertEquals("P1", product("CÉRVEZ", scored("P1", "Cerveza", "45", "45")).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: two candidates within one edit are no proposal: a new product")
+  void twoTyposAreNoProposal() throws Exception {
+    JSONObject product = product("Cervexa", scored("P1", "Cerveza", "45", "45"),
+        scored("P2", "Cervera", "45", "45"));
+    assertEquals("new", product.getString(STATE));
+    assertEquals(0, product.getJSONArray("candidates").length());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: other numbers, another single-letter token or a different n-tilde are not a typo")
+  void theGuardsRejectTheTypo() throws Exception {
+    assertEquals("new", product("Discount 15%", scored("P1", "Discount 16%", "45", "45"))
+        .getString(STATE));
+    assertEquals("new", product("Discount 5%", scored("P1", "Discount 10%", "45", "45"))
+        .getString(STATE));
+    assertEquals("new", product("Service A", scored("P1", "Service B", "45", "45")).getString(STATE));
+    assertEquals("new", product("Mañana", scored("P1", "Manana", "45", "45")).getString(STATE));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: two edits are not a typo (long names are the ranking's business); at 63.6 % it stays ambiguous")
+  void twoEditsAreNotATypo() throws Exception {
+    JSONObject under = product("Zumo de Pera 0,5L", scored("P1", "Zumo de Piña 0,5L", "45", "45"));
+    assertEquals("new", under.getString(STATE));
+    // two plain substitutions (b/v and s/z), no n-tilde to reject it for another reason
+    assertEquals("new", product("Cerbesa", scored("P1", "Cerveza", "45", "45")).getString(STATE));
+    JSONObject doubtful = product("Zumo de Pera 0,5L",
+        scored("P1", "Zumo de Piña 0,5L", "64", "63.6"));
+    assertEquals("ambiguous", doubtful.getString(STATE));
+    assertTrue(doubtful.isNull("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: four characters are a typo only when the one edit is a transposition (Agau / AGAU for Agua)")
+  void aFourLetterTranspositionIsATypo() throws Exception {
+    JSONObject agau = product("Agau", scored("P1", "Agua", "40.0", "40.0"));
+    assertEquals("linked", agau.getString(STATE));
+    assertEquals("P1", agau.getString("id"));
+    assertEquals("suggested", agau.getString("matchedBy"));
+    assertFalse(agau.has("similarity"));
+    assertEquals("P1", product("AGAU", scored("P1", "Agua", "40.0", "40.0")).getString("id"));
+    assertEquals("P1", product("Auga", scored("P1", "Agua", "40.0", "40.0")).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: a four-character description that is not a transposition, or under four, is never a typo")
+  void aShortNonTranspositionIsNeverATypo() throws Exception {
+    // a substitution or a deletion on four characters is often ANOTHER word: Agus, Aqua, Agu
+    assertEquals("new", product("Agus", scored("P1", "Agua", "45", "45")).getString(STATE));
+    assertEquals("new", product("Aqua", scored("P1", "Agua", "45", "45")).getString(STATE));
+    assertEquals("new", product("Agu", scored("P1", "Agua", "45", "45")).getString(STATE));
+    assertEquals("new", product("Cerv", scored("P1", "Cerva", "45", "45")).getString(STATE));
+    assertEquals("new", product("Ag", scored("P1", "Aga", "45", "45")).getString(STATE));
+    // even a transposition is not trusted under four characters ("gau" for "gua")
+    assertEquals("new", product("Gau", scored("P1", "Gua", "45", "45")).getString(STATE));
+    // from five characters any single edit qualifies
+    assertEquals("P1", product("Aguaa", scored("P1", "Agua", "45", "45")).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the usual typos of a product name are linked as suggested: Cervzea, Fernte, Cervesa, in any case or accent")
+  void commonTyposAreSuggested() throws Exception {
+    assertEquals("P1", product("Cérvzea", scored("P1", "Cerveza", "45", "45")).getString("id"));
+    assertEquals("P1", product("CERVZEA", scored("P1", "Cerveza", "45", "45")).getString("id"));
+    assertEquals("P2", product("Fernte", scored("P2", "Fernet", "40.0", "40.0")).getString("id"));
+    assertEquals("P1", product("Cervesa", scored("P1", "Cerveza", "45", "45")).getString("id"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: Cervza scores 50.0 as a whole string: it stays ambiguous, the typo rule does not take it")
+  void aWholeStringFiftyStaysAmbiguous() throws Exception {
+    JSONObject product = product("Cervza", scored("P1", "Cerveza", "50", "50.0"));
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+    assertFalse(product.has("matchedBy"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the typo rule never runs when the ranking decided: exact, 70 %, 50-70 % and history stay as they were")
+  void theTypoNeverReplacesAnotherOutcome() throws Exception {
+    // 50-70 %: ambiguous, even with a unique one-edit candidate
+    JSONObject doubtful = product("Cerveza", scored("P1", "Cervezas", "70", "60"));
+    assertEquals("ambiguous", doubtful.getString(STATE));
+    // from 70 %: suggested WITH its similarity
+    JSONObject suggested = product("Cerveza", scored("P1", "Cervezas", "90", "75"));
+    assertEquals("linked", suggested.getString(STATE));
+    assertEquals(75.0, suggested.getDouble("similarity"), 0.0);
+    // a unique same name is exact
+    JSONObject exact = product("Cerveza", scored("P1", "Cerveza", "100", "100"),
+        scored("P2", "Cervezs", "50", "45"));
+    assertEquals("exact", exact.getString("matchedBy"));
+    // several booked products beat the typo
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("H1", "A", 2),
+        new HistoryProduct("H2", "B", 1))));
+    JSONObject history = product("Cervexa", scored("P1", "Cerveza", "45", "45"));
+    assertEquals("ambiguous", history.getString(STATE));
+    assertEquals(2, history.getJSONArray("candidates").length());
+  }
+
+  // ---------------------------------------------------------------- history by proximity (ETP-6364)
+
+  private static final String SUPPLIER = "SUPPLIER";
+
+  /** A line of a chosen vendor, with the identical-text history (none) and the near-text history. */
+  private JSONObject productWithNear(String description, List<HistoryProduct> near,
+      Candidate... candidates) throws Exception {
+    lookups.products = List.<List<Candidate>>of(List.of(candidates));
+    lookups.history = Optional.of(List.of(List.of()));
+    lookups.near = Optional.of(List.of(near));
+    return matcher.review(items(description), SUPPLIER, LOCATION, DATE).getJSONObject(0)
+        .getJSONObject(PRODUCT);
+  }
+
+  @Test
+  @DisplayName("ETP-6364: one product booked for a near text links as history, with the JSON of an identical history plus historyMatch similar")
+  void aNearHistoryLinksLikeAnIdenticalOne() throws Exception {
+    JSONObject near = productWithNear("Alquiler equipo (30 días)",
+        List.of(new HistoryProduct("P9", "Alquiler", 3)));
+    assertEquals("linked", near.getString(STATE));
+    assertEquals("P9", near.getString("id"));
+    assertEquals("Alquiler", near.getString("name"));
+    assertEquals("history", near.getString("matchedBy"));
+    assertEquals("similar", near.getString("historyMatch"));
+    assertFalse(near.has("similarity"));
+
+    lookups.near = Optional.empty();
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("P9", "Alquiler", 3))));
+    JSONObject identical = matcher.review(items("Alquiler equipo (30 días)"), SUPPLIER, LOCATION,
+        DATE).getJSONObject(0).getJSONObject(PRODUCT);
+    assertFalse(identical.has("historyMatch"), "an identical history carries no historyMatch");
+    near.remove("historyMatch");
+    assertEquals(identical.toString(), near.toString());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: several products booked for near texts are a choice: ambiguous, the booked ones listed in order")
+  void severalNearProductsAreAChoice() throws Exception {
+    JSONObject product = productWithNear("Servicio reparto (30 días)",
+        List.of(new HistoryProduct("P1", "Fernet", 2), new HistoryProduct("P2", "Cerveza", 1)));
+    assertEquals("ambiguous", product.getString(STATE));
+    assertTrue(product.isNull("id"));
+    JSONArray candidates = product.getJSONArray("candidates");
+    assertEquals(2, candidates.length());
+    assertEquals("P1", candidates.getJSONObject(0).getString("id"));
+    assertEquals("Fernet", candidates.getJSONObject(0).getString("name"));
+    assertEquals("P2", candidates.getJSONObject(1).getString("id"));
+    assertFalse(candidates.getJSONObject(0).has("similarity"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the identical history wins over proximity and the near history is not even asked")
+  void theIdenticalHistoryWinsOverProximity() throws Exception {
+    lookups.products = List.<List<Candidate>>of(List.of());
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("EXACT", "Potencia P1", 4))));
+    lookups.near = Optional.of(List.of(List.of(new HistoryProduct("NEAR", "Otro", 9))));
+    JSONObject product = matcher.review(items("Término de potencia P1 (30 días)"), SUPPLIER,
+        LOCATION, DATE).getJSONObject(0).getJSONObject(PRODUCT);
+    assertEquals("EXACT", product.getString("id"));
+    assertEquals("history", product.getString("matchedBy"));
+    assertTrue(lookups.nearAsks.isEmpty());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: a unique catalog name beats proximity; proximity beats a catalog suggestion and a doubtful candidate")
+  void proximityRanksBetweenExactAndSuggested() throws Exception {
+    List<HistoryProduct> near = List.of(new HistoryProduct("NEAR", "Booked", 2));
+    JSONObject exact = productWithNear("Cerveza", near,
+        scored("C1", "Cerveza", "100", "100"));
+    assertEquals("C1", exact.getString("id"));
+    assertEquals("exact", exact.getString("matchedBy"));
+
+    JSONObject over70 = productWithNear("Cerveza rubia 33", near,
+        scored("C1", "Cerveza rubia", "100", "72.5"));
+    assertEquals("NEAR", over70.getString("id"));
+    assertEquals("history", over70.getString("matchedBy"));
+    assertFalse(over70.has("similarity"));
+
+    JSONObject doubtful = productWithNear("Cerveza rubia 33 cl", near,
+        scored("C1", "Cerveza", "100", "60"));
+    assertEquals("NEAR", doubtful.getString("id"));
+    assertEquals("history", doubtful.getString("matchedBy"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: identical history with several products keeps the old flow: proximity is skipped")
+  void severalIdenticalProductsSkipProximity() throws Exception {
+    lookups.products = List.<List<Candidate>>of(List.of());
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("H1", "A", 2),
+        new HistoryProduct("H2", "B", 1))));
+    lookups.near = Optional.of(List.of(List.of(new HistoryProduct("NEAR", "Otro", 9))));
+    JSONObject product = matcher.review(items("Bebida"), SUPPLIER, LOCATION, DATE).getJSONObject(0)
+        .getJSONObject(PRODUCT);
+    assertEquals("ambiguous", product.getString(STATE));
+    assertEquals(2, product.getJSONArray("candidates").length());
+    assertEquals("H1", product.getJSONArray("candidates").getJSONObject(0).getString("id"));
+    assertTrue(lookups.nearAsks.isEmpty(), "proximity is only asked when the identical history is empty");
+  }
+
+  @Test
+  @DisplayName("ETP-6364: without a vendor, or for an entity with no memory, proximity is not consulted")
+  void proximityNeedsAVendorAndMemory() throws Exception {
+    lookups.products = List.<List<Candidate>>of(List.of());
+    lookups.history = Optional.of(List.of(List.of()));
+    lookups.near = Optional.of(List.of(List.of(new HistoryProduct("NEAR", "Otro", 9))));
+    JSONObject noVendor = matcher.review(items("Alquiler (30 días)"), null, LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+    assertEquals("new", noVendor.getString(STATE));
+    JSONObject blankVendor = matcher.review(items("Alquiler (30 días)"), "  ", LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+    assertEquals("new", blankVendor.getString(STATE));
+
+    lookups.history = Optional.empty();
+    JSONObject noMemory = matcher.review(items("Alquiler (30 días)"), SUPPLIER, LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+    assertEquals("new", noMemory.getString(STATE));
+    assertTrue(lookups.nearAsks.isEmpty());
+  }
+
+  @Test
+  @DisplayName("ETP-6364: proximity is asked once, only for the lines with no identical history, and answers land on their line")
+  void proximityIsAskedForTheOpenLinesOnly() throws Exception {
+    lookups.products = List.of(List.of(), List.of(), List.of());
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("H0", "Identical", 1)),
+        List.of(), List.of()));
+    lookups.near = Optional.of(List.of(List.of(new HistoryProduct("N1", "Near", 1)), List.of()));
+    JSONArray lines = matcher.review(items("A (1 día)", "B (2 días)", "C (3 días)"), SUPPLIER,
+        LOCATION, DATE);
+    assertEquals(List.of(SUPPLIER + "|[B (2 días), C (3 días)]"), lookups.nearAsks);
+    assertEquals("H0", lines.getJSONObject(0).getJSONObject(PRODUCT).getString("id"));
+    assertEquals("N1", lines.getJSONObject(1).getJSONObject(PRODUCT).getString("id"));
+    assertEquals("new", lines.getJSONObject(2).getJSONObject(PRODUCT).getString(STATE));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the typo rule never replaces a proximity link: a near history is linked first")
+  void proximityBeatsTheTypo() throws Exception {
+    JSONObject product = productWithNear("Cervzea",
+        List.of(new HistoryProduct("NEAR", "Booked", 1)), scored("P1", "Cerveza", "40.0", "40.0"));
+    assertEquals("NEAR", product.getString("id"));
+    assertEquals("history", product.getString("matchedBy"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364: the Bandeja JSON of the pre-existing outcomes keeps its exact shape")
+  void thePreexistingJsonShapeIsUnchanged() throws Exception {
+    JSONObject history = new JSONObject().put(STATE, "linked").put("id", "H1").put("name", "Hist")
+        .put("matchedBy", "history").put("candidates", new JSONArray());
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("H1", "Hist", 2))));
+    assertEquals(history.toString(), product("Cerveza").toString());
+
+    lookups.history = Optional.empty();
+    JSONObject exact = new JSONObject().put(STATE, "linked").put("id", "P1").put("name", "Cerveza")
+        .put("matchedBy", "exact").put("candidates", new JSONArray().put(new JSONObject()
+            .put("id", "P1").put("name", "Cerveza").put("similarity", 100.0)));
+    assertEquals(exact.toString(),
+        product("Cerveza", scored("P1", "Cerveza", "100", "100")).toString());
+
+    JSONObject suggested = new JSONObject().put(STATE, "linked").put("id", "P1")
+        .put("name", "Cervezas").put("matchedBy", "suggested").put("similarity", 75.0)
+        .put("candidates", new JSONArray().put(new JSONObject().put("id", "P1")
+            .put("name", "Cervezas").put("similarity", 75.0)));
+    assertEquals(suggested.toString(),
+        product("Cerveza", scored("P1", "Cervezas", "90", "75")).toString());
+
+    JSONObject doubtful = new JSONObject().put(STATE, "ambiguous").put("id", JSONObject.NULL)
+        .put("similarity", 60.0).put("candidates", new JSONArray().put(new JSONObject()
+            .put("id", "P1").put("name", "Cervezas").put("similarity", 60.0)));
+    assertEquals(doubtful.toString(),
+        product("Cerveza", scored("P1", "Cervezas", "70", "60")).toString());
+
+    JSONObject fresh = new JSONObject().put(STATE, "new").put("id", JSONObject.NULL)
+        .put("candidates", new JSONArray());
+    assertEquals(fresh.toString(), product("Cerveza").toString());
   }
 
   // ---------------------------------------------------------------- products (ETP-6361)
@@ -711,5 +1023,73 @@ class InboxLineMatcherTest {
 
     assertEquals(List.of(LOCATION + "|"), lookups.taxAsks);
     assertNull(lookups.taxDates.get(0));
+  }
+
+  // ---------------------------------------------------------------- historyMatch and number guard (ETP-6364)
+
+  @Test
+  @DisplayName("ETP-6364: only a history link through a near text says historyMatch; exact, suggested, doubtful and typo links do not")
+  void historyMatchIsOnlyForNearHistory() throws Exception {
+    assertFalse(productWithNear("Cerveza", List.of(), scored("C1", "Cerveza", "100", "100"))
+        .has("historyMatch"));
+    JSONObject suggested = productWithNear("Cerveza rubia 33", List.of(),
+        scored("C2", "Cerveza rubia", "100", "72.5"));
+    assertEquals("linked", suggested.getString(STATE));
+    assertFalse(suggested.has("historyMatch"));
+    JSONObject doubtful = productWithNear("Cerveza rubia 33 cl", List.of(),
+        scored("C3", "Cerveza", "100", "60"));
+    assertEquals("ambiguous", doubtful.getString(STATE));
+    assertFalse(doubtful.has("historyMatch"));
+    JSONObject typo = productWithNear("Cervzea", List.of(), scored("C4", "Cerveza", "40.0", "40.0"));
+    assertFalse(typo.has("historyMatch"));
+    // several near products are a choice, not a link: no historyMatch there either
+    JSONObject choice = productWithNear("Servicio (30 días)",
+        List.of(new HistoryProduct("P1", "Uno", 1), new HistoryProduct("P2", "Dos", 1)));
+    assertEquals("ambiguous", choice.getString(STATE));
+    assertFalse(choice.has("historyMatch"));
+  }
+
+  @Test
+  @DisplayName("ETP-6364 CP-9/CP-10: a 70 % candidate with other numbers is not preselected: ambiguous, listed, no id")
+  void anIncompatibleSuggestionIsNotPreselected() throws Exception {
+    String[][] pairs = { { "Archivadores A7", "Archivadores A4" },
+        { "Portaminas 0,5 mm", "Portaminas 0,7 mm" }, { "Notas 74 x 76", "Notas 76 x 76" } };
+    for (String[] pair : pairs) {
+      JSONObject product = productWithNear(pair[0], List.of(), scored("P1", pair[1], "100", "85"));
+      assertEquals("ambiguous", product.getString(STATE), pair[0]);
+      assertTrue(product.isNull("id"), pair[0]);
+      assertFalse(product.has("matchedBy"), pair[0]);
+      JSONArray candidates = product.getJSONArray("candidates");
+      assertEquals(1, candidates.length(), pair[0]);
+      assertEquals("P1", candidates.getJSONObject(0).getString("id"));
+      assertEquals(pair[1], candidates.getJSONObject(0).getString("name"));
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6364 CP-9/CP-10: compatible numbers keep the preselection (same numbers, a number on one side only)")
+  void aCompatibleSuggestionIsStillPreselected() throws Exception {
+    String[][] pairs = { { "Archivadores A4", "Archivadores A4 lomo ancho" },
+        { "Cerveza pack 12", "Cerveza" }, { "Notas 76 x 76", "Notas adhesivas 76 x 76" } };
+    for (String[] pair : pairs) {
+      JSONObject product = productWithNear(pair[0], List.of(), scored("P1", pair[1], "100", "85"));
+      assertEquals("linked", product.getString(STATE), pair[0]);
+      assertEquals("P1", product.getString("id"), pair[0]);
+    }
+  }
+
+  @Test
+  @DisplayName("ETP-6364 CP-9/CP-10: the guard does not touch an exact name or an identical history")
+  void theGuardLeavesExactAndHistoryAlone() throws Exception {
+    JSONObject exact = productWithNear("Archivadores A7", List.of(),
+        scored("P1", "Archivadores A7", "100", "100"), scored("P2", "Archivadores A4", "90", "90"));
+    assertEquals("exact", exact.getString("matchedBy"));
+    assertEquals("P1", exact.getString("id"));
+    lookups.products = List.<List<Candidate>>of(List.of(scored("P2", "Archivadores A4", "90", "90")));
+    lookups.history = Optional.of(List.of(List.of(new HistoryProduct("H1", "Archivadores A4", 3))));
+    JSONObject history = matcher.review(items("Archivadores A7"), SUPPLIER, LOCATION, DATE)
+        .getJSONObject(0).getJSONObject(PRODUCT);
+    assertEquals("history", history.getString("matchedBy"));
+    assertEquals("H1", history.getString("id"));
   }
 }
