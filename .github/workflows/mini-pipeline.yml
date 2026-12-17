@@ -71,7 +71,7 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      CORE_BRANCH: epic/ETP-3504
+      CORE_BRANCH: main
       MODULE_BRANCH: ${{ github.head_ref || github.ref_name }}
     steps:
       # The Jenkins pod starts Postgres with these off; a service container takes no arguments,

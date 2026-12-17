@@ -36,6 +36,7 @@ import org.codehaus.jettison.json.JSONObject;
 import org.hibernate.FlushMode;
 import org.hibernate.query.Query;
 import org.openbravo.base.exception.OBException;
+import org.openbravo.base.model.Entity;
 import org.openbravo.base.structure.BaseOBObject;
 import org.openbravo.dal.core.OBContext;
 import org.openbravo.dal.service.OBDal;
@@ -58,8 +59,9 @@ import com.etendoerp.go.schemaforge.data.SFSpec;
  * the window the session can read, active or not ({@code id}, {@code value} (the code), {@code name},
  * {@code dataType}, {@code mandatory}, {@code active}, {@code sequenceNumber}, and {@code options} of a list), and
  * on each row {@value #FIELD_VALUES} ({@code {definitionId: value}}, active values of active definitions only) and
- * {@value #FIELD_VERSION} ({@link #version}). Access follows the record's window: no access to the Settings window
- * is needed.</p>
+ * {@value #FIELD_VERSION} ({@link #version}) and {@value #FIELD_EDITABLE} (whether the window's lock rule lets the
+ * record's values change now, {@link AttributeTargetResolver#isEditable}). Access follows the record's window: no
+ * access to the Settings window is needed.</p>
  */
 public final class CustomFieldValuesPayload {
 
@@ -71,6 +73,11 @@ public final class CustomFieldValuesPayload {
   public static final String FIELD_VERSION = "_customFieldsVersion";
   /** The {@code response} member holding the window and its definitions. */
   public static final String FIELD_DEFINITIONS = "customFields";
+  /**
+   * ETP-6747: the row member telling whether the record's values can be written now, by its window's lock rule. Read
+   * by the app's custom-fields tab; the public API gateway does not expose it.
+   */
+  public static final String FIELD_EDITABLE = "_customFieldsEditable";
 
   private static final String FIELD_RESPONSE = "response";
   private static final String FIELD_DATA = "data";
@@ -121,6 +128,9 @@ public final class CustomFieldValuesPayload {
       List<String> recordIds = rows.stream().map(row -> row.optString(FIELD_ID, null))
           .filter(StringUtils::isNotBlank).collect(Collectors.toList());
       Map<String, Map<String, BaseOBObject>> values = activeValues(recordIds, activeIds, clients, orgs);
+      CustomFieldLock lock = CustomFieldTargets.lock(spec.getName());
+      Entity entity = lock == CustomFieldLock.NONE ? null
+          : AttributeTargetResolver.entity(CustomFieldTargets.table(spec));
       for (JSONObject row : rows) {
         String recordId = row.optString(FIELD_ID, null);
         if (StringUtils.isBlank(recordId)) {
@@ -134,6 +144,7 @@ public final class CustomFieldValuesPayload {
         }
         row.put(FIELD_VALUES, fields);
         row.put(FIELD_VERSION, version(activeIds, byDefinition));
+        row.put(FIELD_EDITABLE, editable(entity, lock, recordId));
       }
       JSONArray definitionsJson = definitionsJson(definitions);
       AttributeGridPayload.attachEnumOptions(definitionsJson,
@@ -211,6 +222,19 @@ public final class CustomFieldValuesPayload {
     } catch (NoSuchAlgorithmException e) {
       throw new OBException("SHA-256 is not available", e);
     }
+  }
+
+  /**
+   * Whether a row's values can be written now. A window without a lock needs no record; otherwise the record is read
+   * through the session (the response just read or wrote it, so it is normally cached) and an unreadable one is
+   * closed.
+   */
+  private static boolean editable(Entity entity, CustomFieldLock lock, String recordId) {
+    if (lock == CustomFieldLock.NONE) {
+      return true;
+    }
+    BaseOBObject target = (BaseOBObject) OBDal.getInstance().get(entity.getName(), recordId);
+    return target != null && AttributeTargetResolver.isEditable(target, lock);
   }
 
   private static boolean applies(NeoContext context, NeoResponse target) {

@@ -30,6 +30,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.openbravo.dal.service.OBDal;
+import org.openbravo.model.financialmgmt.calendar.Calendar;
 import org.openbravo.model.financialmgmt.calendar.PeriodControl;
 import org.openbravo.model.financialmgmt.calendar.Year;
 import org.openbravo.test.base.OBBaseTest;
@@ -133,6 +134,38 @@ public class YearCloseHandlerPeriodControlsIntegrationTest extends OBBaseTest {
     assertEquals("C", state(open).substring(0, 1));
     assertEquals("C", state(never).substring(0, 1));
     assertEquals("P", state(permanent).substring(0, 1));
+  }
+
+  @Test
+  public void existsDuplicateYearMatchesCalendarAndYearAndExcludesTheEditedYear() {
+    Object[] own = (Object[]) OBDal.getInstance().getSession().createQuery(
+        "select y.calendar.id, y.fiscalYear from " + Year.ENTITY_NAME + " y where y.id = :y")
+        .setParameter("y", year.getId()).uniqueResult();
+    String calendarId = (String) own[0];
+    String ownYear = (String) own[1];
+    @SuppressWarnings("unchecked")
+    List<String> others = OBDal.getInstance().getSession().createQuery(
+        "select y.fiscalYear from " + Year.ENTITY_NAME
+            + " y where y.calendar.id = :c and y.id <> :y").setParameter("c", calendarId)
+        .setParameter("y", year.getId()).setMaxResults(1).list();
+
+    assertTrue("create shape: existing year", handler.existsDuplicateYear(calendarId, ownYear, null));
+    @SuppressWarnings("unchecked")
+    List<String> otherCalendars = OBDal.getInstance().getSession().createQuery(
+        "select c.id from " + Calendar.ENTITY_NAME + " c where c.id <> :c and not exists ("
+            + "select 1 from " + Year.ENTITY_NAME + " y where y.calendar = c and y.fiscalYear = :fy)")
+        .setParameter("c", calendarId).setParameter("fy", ownYear).setMaxResults(1).list();
+    assertFalse("fixture needs a calendar without " + ownYear, otherCalendars.isEmpty());
+    assertFalse("create shape: same year in another calendar is not a duplicate",
+        handler.existsDuplicateYear(otherCalendars.get(0), ownYear, null));
+    assertFalse("create shape: unknown year", handler.existsDuplicateYear(calendarId, "1801", null));
+    assertFalse("update shape: own year is excluded",
+        handler.existsDuplicateYear(null, ownYear, year.getId()));
+    assertFalse("update shape: unknown year",
+        handler.existsDuplicateYear(null, "1801", year.getId()));
+    assertFalse("fixture needs a second year in the calendar", others.isEmpty());
+    assertTrue("update shape: another year of the same calendar",
+        handler.existsDuplicateYear(null, others.get(0), year.getId()));
   }
 
   private List<String> ids(String where, int max) {

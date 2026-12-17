@@ -363,6 +363,119 @@ public class YearCloseHandlerTest {
     assertNull(r);
   }
 
+  /** Handler whose duplicate-year HQL is replaced by a canned answer; records its arguments. */
+  private static class DuplicateStubHandler extends YearCloseHandler {
+    final boolean duplicate;
+    final List<String[]> checks = new java.util.ArrayList<>();
+
+    DuplicateStubHandler(boolean duplicate) {
+      this.duplicate = duplicate;
+    }
+
+    @Override
+    boolean existsDuplicateYear(String calendarId, String fiscalYear, String excludeYearId) {
+      checks.add(new String[] { calendarId, fiscalYear, excludeYearId });
+      return duplicate;
+    }
+  }
+
+  private static void withOrgCalendar(java.util.function.Consumer<MockedStatic<OBContext>> body) {
+    try (MockedStatic<OBContext> ctxMock = Mockito.mockStatic(OBContext.class)) {
+      OBContext obContext = mock(OBContext.class);
+      Organization organization = mock(Organization.class);
+      Calendar calendar = mock(Calendar.class);
+      ctxMock.when(OBContext::getOBContext).thenReturn(obContext);
+      when(obContext.getCurrentOrganization()).thenReturn(organization);
+      when(organization.getCalendar()).thenReturn(calendar);
+      when(calendar.getId()).thenReturn("organization-calendar-id");
+      body.accept(ctxMock);
+    }
+  }
+
+  private NeoContext buildFiscalCalendarUpdate(org.codehaus.jettison.json.JSONObject body) {
+    return NeoContext.builder()
+        .specName("fiscal-calendar").entityName("year")
+        .httpMethod("PATCH").endpointType(NeoEndpointType.CRUD)
+        .recordId(YEAR_ID).requestBody(body).build();
+  }
+
+  @Test
+  public void fiscalCalendarCreateWithDuplicateYearReturnsKeyed409() throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", "2026");
+    DuplicateStubHandler handler = new DuplicateStubHandler(true);
+    NeoResponse[] out = new NeoResponse[1];
+
+    withOrgCalendar(c -> out[0] = handler.handle(buildFiscalCalendarCreate(body)));
+
+    assertEquals(409, out[0].getHttpStatus());
+    org.codehaus.jettison.json.JSONObject error = out[0].getBody().getJSONObject("error");
+    assertEquals(409, error.getInt("status"));
+    assertEquals("duplicate_key", error.getString("code"));
+    assertEquals("Fiscal year 2026 already exists.", error.getString("message"));
+    assertEquals("ETGO_FiscalYearDuplicate", error.getJSONArray("messageKeys").getString(0));
+    assertEquals("2026", error.getJSONObject("messageParams").getString("fiscalYear"));
+    assertTrue(error.getString("hint").length() > 0);
+    assertEquals(1, handler.checks.size());
+    assertEquals(Arrays.asList("organization-calendar-id", "2026", null),
+        Arrays.asList(handler.checks.get(0)));
+    assertTrue("a rejected create must not inject the calendar", !body.has("calendar"));
+  }
+
+  @Test
+  public void fiscalCalendarCreateTrimsFiscalYearForTheCheckAndTheBody() throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", " 2026 ");
+    DuplicateStubHandler handler = new DuplicateStubHandler(false);
+    NeoResponse[] out = new NeoResponse[1];
+
+    withOrgCalendar(c -> out[0] = handler.handle(buildFiscalCalendarCreate(body)));
+
+    assertNull(out[0]);
+    assertEquals("2026", handler.checks.get(0)[1]);
+    assertEquals("2026", body.getString("fiscalYear"));
+    assertEquals("organization-calendar-id", body.getString("calendar"));
+  }
+
+  @Test
+  public void fiscalCalendarUpdateWithDuplicateYearReturnsKeyed409() throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", "2027");
+    DuplicateStubHandler handler = new DuplicateStubHandler(true);
+
+    NeoResponse response = handler.handle(buildFiscalCalendarUpdate(body));
+
+    assertEquals(409, response.getHttpStatus());
+    org.codehaus.jettison.json.JSONObject error = response.getBody().getJSONObject("error");
+    assertEquals("duplicate_key", error.getString("code"));
+    assertEquals("2027", error.getJSONObject("messageParams").getString("fiscalYear"));
+    assertEquals(Arrays.asList(null, "2027", YEAR_ID), Arrays.asList(handler.checks.get(0)));
+  }
+
+  @Test
+  public void fiscalCalendarUpdateWithoutDuplicateTrimsFiscalYearAndFallsThrough()
+      throws Exception {
+    org.codehaus.jettison.json.JSONObject body = new org.codehaus.jettison.json.JSONObject()
+        .put("fiscalYear", " 2027 ");
+    DuplicateStubHandler handler = new DuplicateStubHandler(false);
+
+    assertNull(handler.handle(buildFiscalCalendarUpdate(body)));
+
+    assertEquals("2027", body.getString("fiscalYear"));
+    assertEquals(Arrays.asList(null, "2027", YEAR_ID), Arrays.asList(handler.checks.get(0)));
+  }
+
+  @Test
+  public void fiscalCalendarUpdateWithoutFiscalYearNeverChecksForDuplicates() throws Exception {
+    DuplicateStubHandler handler = new DuplicateStubHandler(true);
+
+    NeoResponse response = handler.handle(buildFiscalCalendarUpdate(
+        new org.codehaus.jettison.json.JSONObject().put("description", "renamed")));
+
+    assertNull(response);
+    assertTrue(handler.checks.isEmpty());
+  }
+
   @Test
   public void fiscalCalendarCreateInjectsCurrentOrganizationCalendarAtLowerYearBoundary()
       throws Exception {
@@ -378,7 +491,7 @@ public class YearCloseHandlerTest {
       when(organization.getCalendar()).thenReturn(calendar);
       when(calendar.getId()).thenReturn("organization-calendar-id");
 
-      NeoResponse response = new YearCloseHandler().handle(buildFiscalCalendarCreate(body));
+      NeoResponse response = new DuplicateStubHandler(false).handle(buildFiscalCalendarCreate(body));
 
       assertNull(response);
       assertEquals("organization-calendar-id", body.getString("calendar"));
@@ -400,7 +513,7 @@ public class YearCloseHandlerTest {
       when(organization.getCalendar()).thenReturn(calendar);
       when(calendar.getId()).thenReturn("organization-calendar-id");
 
-      NeoResponse response = new YearCloseHandler().handle(buildFiscalCalendarCreate(body));
+      NeoResponse response = new DuplicateStubHandler(false).handle(buildFiscalCalendarCreate(body));
 
       assertNull(response);
       assertEquals("organization-calendar-id", body.getString("calendar"));
@@ -489,7 +602,7 @@ public class YearCloseHandlerTest {
       when(organization.getId()).thenReturn("child-org-with-no-direct-calendar");
       when(organization.getCalendar()).thenReturn(null);
 
-      NeoResponse response = new YearCloseHandler().handle(buildFiscalCalendarCreate(body));
+      NeoResponse response = new DuplicateStubHandler(false).handle(buildFiscalCalendarCreate(body));
 
       assertNull(response);
       assertEquals("ancestor-calendar-id", body.getString("calendar"));
@@ -572,7 +685,7 @@ public class YearCloseHandlerTest {
         .requestBody(new org.codehaus.jettison.json.JSONObject().put("fiscalYear", "2027"))
         .build();
 
-    assertNull(new YearCloseHandler().handle(context));
+    assertNull(new DuplicateStubHandler(false).handle(context));
   }
 
   @Test

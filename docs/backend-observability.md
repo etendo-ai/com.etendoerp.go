@@ -201,7 +201,8 @@ A new long-running endpoint gets its own explicit entry in the filter, with its 
 raise the general threshold, which would hide slow CRUD/NEO calls. The line is observational: the
 request always continues unchanged, and the line carries the threshold it was compared against.
 
-The line can carry an optional `[detail]` between the URL and `took`:
+The line can carry an optional `[detail]` between the URL and `took` (today only MCP sets one; NEO REST
+uses a second line, see below):
 
 ```
 Slow Etendo GO request: POST /sws/go/onboarding took 132034 ms (threshold 120000 ms)
@@ -212,7 +213,11 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
   `RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE` to a short `String`. The filter reads it only when
   the request exceeded its threshold (it never reads the body), replaces control characters, and cuts it
   to 200 characters (a cut detail ends in `...`). Without the attribute, or with a blank one, the line is
-  exactly the format above, so searches on non-MCP traffic keep matching.
+  exactly the format above without brackets.
+- `SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE` (ETP-6750) takes the same kind of summary, with the same
+  control-character and length rules, but leaves the slow line untouched and logs a second line at `warn`:
+  `Etendo GO slow-request detail: [<detail>] elapsed=<N>ms threshold=<T>ms`. Prefer it for a new detail: a bracket before `took` changes
+  what Datadog parses from the slow line (see *Datadog impact* below).
 - The detail must never hold arguments, filters, record ids, user or tenant data.
 - `McpServlet.doPost` (ETP-6560) sets it right after parsing the JSON-RPC message, before routing:
   `mcp method=<method>`, plus `tool=<tool> spec=<spec>` for `tools/call` (spec from
@@ -230,6 +235,28 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
 Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch ops=3 async=false specs=sales-order+business-partner] took 14210 ms (threshold 10000 ms)
 ```
 
+- **NEO REST (ETP-6750):** `NeoServlet` sets `neo method=<M> spec=<spec> entity=<entity>` on the separate
+  detail line (`SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE`) right after the path is parsed (entity omitted when the
+  route has none). The production layout (`config/log4j2-web.xml`, `%d [%t] %-5p %c - %m%n`) does not print
+  `rid`, so do not join the two lines by it (the same limit applies to the other `rid` correlations in this
+  section). The detail line is logged on the same thread right after the slow line: join them by thread name and
+  timestamp, and match its `elapsed=` with the slow line's `took`. A CRUD `DELETE` on the default path appends
+  ` remove=<ms>ms`: the time of core's `DefaultJsonDataService.remove`, i.e. its commits, the cascade of
+  child collections, the `EntityDeleteEvent` observers and the foreign-key checks, also when it fails. Values are
+  limited to `[A-Za-z0-9/_.:-]` and 64 characters. Never a record id, an action, the query string or the body.
+  Requests that fail before the path is parsed get no detail line; MCP keeps its bracketed detail.
+  Which phase inside `remove` dominates a slow `AD_User` delete is still open:
+  follow-up: Find the slow phase of the AD_User delete with production evidence
+
+```
+Slow Etendo GO request: DELETE /sws/neo/contacts/contact/<id> took 14870 ms (threshold 10000 ms)
+Etendo GO slow-request detail: [neo method=DELETE spec=contacts entity=contact remove=14210ms] elapsed=14870ms threshold=10000ms
+```
+
+- **Datadog impact:** none on the NEO slow line, whose text does not change, so the etendo-core log pipeline
+  keeps extracting `@etendo.request.duration_ms` and `@etendo.msg_key`, the field monitor 125091582
+  ("etendo-core: error NUEVO") groups by, stays as before. The detail line is `warn`, so that monitor
+  (`status:error`) does not count it. The pipeline is not in this repository.
 - **Batch breakdown:** `BatchService.executeBatch` (MCP synchronous batch, REST `/sws/neo/batch` and each
   row of an async job) logs one `warn` when a call takes longer than 10 s, on success and on failure:
   `[BATCH] slow batch: committed=<bool> <reached> of <n> op(s) reached in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
@@ -238,10 +265,11 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch o
   record id. Correlate it with the slow-request line through the request's `rid` (an async job row runs
   on a worker thread and has no `rid`). `log.debug` adds one line per operation. The invoice-inbox unit
   (`executeInCallerTransaction`) is not covered: the caller owns its commit.
-- **Datadog fingerprint change:** `etendo_batch` slow lines also change (`tool=etendo_batch ops=...`);
-  monitors on `tool=etendo_batch] took` must be adjusted.
-- **Datadog fingerprint change:** MCP slow lines no longer match `Slow Etendo GO request: POST /sws/mcp took`;
-  monitors and saved searches on that text must be adjusted, and Error Tracking may group them per tool/spec.
+- **Datadog impact of the MCP bracketed detail** (`etendo_batch` included): the slow lines sampled in
+  production with a `[mcp ...]` detail have no `@etendo.request.duration_ms`, so do not rely on that
+  attribute for `/sws/mcp`, and their `@etendo.msg_key` stops before the bracket, with a trailing space
+  (`... POST /etendo/sws/mcp `), so monitor 125091582 groups all of them together, whatever the tool.
+  Fixing both needs a change in the etendo-core log pipeline, which is not in this repository.
   Correlate a slow line with the call's other log lines through the request's `rid`.
 
 `SupportIntegrationClient.sendToAdk` logs each ADK call as `ADK /run for session <id> took N ms (status S)`

@@ -15,7 +15,6 @@ import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
 
-import com.etendoerp.go.schemaforge.util.NeoLanguage;
 
 /**
  * Generic file export for any NEO list GET. When a list request carries {@code export=csv} or
@@ -62,6 +61,8 @@ final class NeoCsvExportService {
   private static final String PARAM_FILENAME = "filename";
   private static final String DEFAULT_FILENAME = "export";
   private static final String UTF8_BOM = "\uFEFF";
+  /** Always ';', whatever the UI language (ETP-6719 QA). */
+  private static final char CSV_SEPARATOR = ';';
   private static final String CRLF = "\r\n";
   /**
    * Characters that make a spreadsheet interpret a cell as a formula. Beyond the classic
@@ -84,15 +85,11 @@ final class NeoCsvExportService {
    * <p>An unrecognized {@code export} value declines rather than guessing a format: the caller
    * then writes JSON, which is the same behaviour as before the param existed.
    *
-   * <p>{@code acceptLanguage} is the request's {@code Accept-Language} (the UI locale the frontend
-   * sends on every call): a Spanish one
-   * ({@code es_ES}, {@code es_AR}) writes the CSV with {@code ;} and a {@code ,} decimal, which a
-   * Spanish Excel opens in columns with numbers it can sum (ETP-6719); any other, or none, keeps
-   * {@code ,} and {@code .}. The raw header is read on purpose: the OBContext language only follows
-   * it when that language is active in AD_Language, and the UI locale is what the user sees.
+   * <p>The CSV is always written with {@code ;} and a {@code ,} decimal, whatever the UI language
+   * (ETP-6719 QA): a Spanish Excel opens it in columns with numbers it can sum.
    */
   static boolean tryExport(NeoResponse neoResponse, Map<String, String> queryParams,
-      String acceptLanguage, HttpServletResponse response) throws IOException {
+      HttpServletResponse response) throws IOException {
     if (queryParams == null) {
       return false;
     }
@@ -116,8 +113,7 @@ final class NeoCsvExportService {
       NeoXlsxExportWriter.write(table, filename, response);
       return true;
     }
-    writeCsvResponse(table, filename, response, StringUtils.startsWith(
-        NeoLanguage.fromAcceptLanguage(acceptLanguage), "es"));
+    writeCsvResponse(table, filename, response);
     return true;
   }
 
@@ -165,7 +161,7 @@ final class NeoCsvExportService {
    * that safe.
    */
   private static void writeCsvResponse(NeoExportTable table, String filename,
-      HttpServletResponse response, boolean spanish) throws IOException {
+      HttpServletResponse response) throws IOException {
     response.setStatus(HttpServletResponse.SC_OK);
     response.setContentType("text/csv; charset=UTF-8");
     response.setCharacterEncoding(StandardCharsets.UTF_8.name());
@@ -174,13 +170,12 @@ final class NeoCsvExportService {
     PrintWriter writer = response.getWriter();
     // Excel will not detect UTF-8 in a CSV without the BOM and mangles every accent.
     writer.write(UTF8_BOM);
-    writeCsv(writer, table, spanish);
+    writeCsv(writer, table);
     writer.flush();
   }
 
-  private static void writeCsv(PrintWriter writer, NeoExportTable table, boolean spanish) {
-    char separator = spanish ? ';' : ',';
-    writer.write(joinCsv(table.headers(), null, separator, spanish));
+  private static void writeCsv(PrintWriter writer, NeoExportTable table) {
+    writer.write(joinCsv(table.headers(), null));
     writer.write(CRLF);
 
     JSONArray rows = table.rows();
@@ -189,7 +184,7 @@ final class NeoCsvExportService {
       if (!table.isKept(row)) {
         continue;
       }
-      writer.write(joinCsv(table.cells(row), table, separator, spanish));
+      writer.write(joinCsv(table.cells(row), table));
       writer.write(CRLF);
     }
   }
@@ -199,19 +194,18 @@ final class NeoCsvExportService {
    * no apostrophe (ETP-6225): an apostrophe changes the value, so an exported file could not be
    * imported back. A phone-column value that is not a plain phone still goes through the
    * neutralization like any other cell. A plain number in a numeric column (ETP-6719) is written
-   * unquoted and never neutralized, in the locale's decimal: the apostrophe a leading {@code -}
+   * unquoted and never neutralized, with a decimal comma: the apostrophe a leading {@code -}
    * would get turns a negative amount into text.
    */
-  private static String joinCsv(List<String> values, NeoExportTable table, char separator,
-      boolean decimalComma) {
+  private static String joinCsv(List<String> values, NeoExportTable table) {
     StringBuilder line = new StringBuilder();
     for (int i = 0; i < values.size(); i++) {
       if (i > 0) {
-        line.append(separator);
+        line.append(CSV_SEPARATOR);
       }
       String value = values.get(i);
       if (table != null && table.isNumberCell(i, value)) {
-        line.append(decimalComma ? value.replace('.', ',') : value);
+        line.append(value.replace('.', ','));
         continue;
       }
       boolean plainPhone = table != null && table.isPhoneColumn(i) && NeoExportTable.isPlainPhone(value);

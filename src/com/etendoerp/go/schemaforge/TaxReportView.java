@@ -562,9 +562,9 @@ final class TaxReportView {
       doc.put("taxId", r.taxId);
       doc.put("taxName", r.taxName);
       doc.put(F_RATE, r.rate);
-      doc.put(F_TAX_BASE, r.taxBaseAmt);
-      doc.put(F_TAX_AMT, r.taxAmt);
-      doc.put(F_TOTAL_AMT, r.totalAmt);
+      doc.put(F_TAX_BASE, r.rounded(r.taxBaseAmt));
+      doc.put(F_TAX_AMT, r.rounded(r.taxAmt));
+      doc.put(F_TOTAL_AMT, r.rounded(r.totalAmt));
       invoices.put(doc);
     }
     return invoices;
@@ -577,7 +577,7 @@ final class TaxReportView {
   static Comparator<TaxRow> invoiceOrder(Options o) {
     Comparator<TaxRow> primary;
     if (SORT_AMOUNT.equals(o.sort)) {
-      primary = Comparator.comparing((TaxRow r) -> nzAmount(r.taxBaseAmt));
+      primary = Comparator.comparing((TaxRow r) -> nzAmount(r.rounded(r.taxBaseAmt)));
     } else if (o.acctDate) {
       primary = Comparator.comparing((TaxRow r) -> nz(r.acctDate));
     } else {
@@ -665,7 +665,9 @@ final class TaxReportView {
         total = total.add(v);
       }
     }
-    return total;
+    // ETP-6618: rows hold exact converted amounts; every total is rounded ONCE, here.
+    // Every row of one report shares the same scale, so it is read from the first row.
+    return rows.isEmpty() ? total : TaxRow.roundOnce(total, rows.get(0).scale);
   }
 
   private static int distinct(List<TaxRow> rows, Function<TaxRow, String> key) {

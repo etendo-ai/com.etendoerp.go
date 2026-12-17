@@ -121,6 +121,7 @@ public class YearCloseHandler implements NeoHandler {
   private static final String METHOD_POST = "POST";
   private static final String FIELD_FISCAL_YEAR = "fiscalYear";
   private static final String FIELD_CALENDAR = "calendar";
+  private static final String MSG_FISCAL_YEAR_DUPLICATE = "ETGO_FiscalYearDuplicate";
   private static final int MIN_FISCAL_YEAR = 1900;
   private static final int MAX_FISCAL_YEAR = 2999;
 
@@ -224,9 +225,14 @@ public class YearCloseHandler implements NeoHandler {
     if (calendar == null || calendar.getId() == null) {
       return NeoResponse.error(400, "The current organization has no fiscal calendar");
     }
+    if (existsDuplicateYear(calendar.getId(), fiscalYear, null)) {
+      return duplicateYear(fiscalYear);
+    }
     try {
       // C_Calendar_ID is a system field, so never honor a caller-provided calendar from this route.
       body.put(FIELD_CALENDAR, calendar.getId());
+      // Write back the trimmed value: the duplicate check ran on it, the INSERT must use the same.
+      body.put(FIELD_FISCAL_YEAR, fiscalYear);
       return null;
     } catch (org.codehaus.jettison.json.JSONException e) {
       log.error("Could not set fiscal calendar for organization {}", organization.getId(), e);
@@ -284,7 +290,68 @@ public class YearCloseHandler implements NeoHandler {
     if (!isValidFiscalYear(fiscalYear)) {
       return NeoResponse.error(400, "Fiscal Year must be a four-digit year between 1900 and 2999");
     }
+    if (existsDuplicateYear(null, fiscalYear, context.getRecordId())) {
+      return duplicateYear(fiscalYear);
+    }
+    try {
+      // Write back the trimmed value: the duplicate check ran on it, the UPDATE must use the same.
+      body.put(FIELD_FISCAL_YEAR, fiscalYear);
+    } catch (org.codehaus.jettison.json.JSONException e) {
+      log.error("Could not normalize fiscalYear for year {}", context.getRecordId(), e);
+      return NeoResponse.error(500, "Could not normalize the fiscal year");
+    }
     return null;
+  }
+
+  /**
+   * Whether another {@code C_Year} already holds {@code fiscalYear} in the calendar, i.e. whether
+   * the write would violate the {@code C_YEAR_NAME} unique constraint (calendar + year). Checked
+   * before the write so Hibernate never logs the 23505 as ERROR (ETP-6112).
+   *
+   * <p>Uses raw session HQL, which applies no OBDal client/organization/active filters, so the
+   * check matches the DB constraint exactly. Admin mode only keeps the entity-access checks out
+   * of the way. On create pass {@code calendarId}; on update pass
+   * {@code null} and the id of the edited year, whose own calendar is used and which is excluded.
+   * Package-private and non-final so tests can stub it, like {@link #invokeCreateRegFactAcct}.
+   */
+  boolean existsDuplicateYear(String calendarId, String fiscalYear, String excludeYearId) {
+    OBContext.setAdminMode(true);
+    try {
+      String hql = "select y.id from " + Year.ENTITY_NAME + " y where y.fiscalYear = :fiscalYear and ";
+      hql += calendarId != null ? "y.calendar.id = :calendarId"
+          : "y.id <> :excludeId and y.calendar.id = "
+              + "(select o.calendar.id from " + Year.ENTITY_NAME + " o where o.id = :excludeId)";
+      org.hibernate.query.Query<String> query = OBDal.getInstance().getSession()
+          .createQuery(hql, String.class)
+          .setParameter(FIELD_FISCAL_YEAR, fiscalYear);
+      if (calendarId != null) {
+        query.setParameter("calendarId", calendarId);
+      } else {
+        query.setParameter("excludeId", excludeYearId);
+      }
+      return !query.setMaxResults(1).list().isEmpty();
+    } finally {
+      OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * The keyed 409 for a duplicate fiscal year. {@code hint} is mandatory: the MCP handler-error
+   * path does not add the default duplicate_key hint.
+   */
+  private NeoResponse duplicateYear(String fiscalYear) {
+    NeoResponse response = NeoErrorResponses.toResponse(409, NeoErrorClassifier.CODE_DUPLICATE_KEY,
+        "Fiscal year " + fiscalYear + " already exists.", List.of(MSG_FISCAL_YEAR_DUPLICATE));
+    org.codehaus.jettison.json.JSONObject error = response.getBody().optJSONObject("error");
+    try {
+      error.put("messageParams",
+          new org.codehaus.jettison.json.JSONObject().put(FIELD_FISCAL_YEAR, fiscalYear));
+      error.put("hint", "Fiscal year " + fiscalYear + " already exists in this calendar. Do not"
+          + " create it again: find it with etendo_list (fiscal-calendar/year) and use it.");
+    } catch (org.codehaus.jettison.json.JSONException e) {
+      log.debug("Could not add the duplicate-year details: {}", e.getMessage());
+    }
+    return response;
   }
 
   private boolean isValidFiscalYear(String value) {
