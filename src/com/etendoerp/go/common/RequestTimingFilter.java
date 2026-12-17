@@ -186,22 +186,7 @@ public class RequestTimingFilter implements Filter {
         String uri = httpReq.getRequestURI();
         long limit = thresholdMillisFor(method, uri, httpReq.getContextPath());
         if (elapsedMillis > limit) {
-          String detail = readDetail(httpReq, SLOW_REQUEST_DETAIL_ATTRIBUTE);
-          if (detail == null) {
-            log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
-                method, buildFullUrl(uri, httpReq.getQueryString()), elapsedMillis, limit);
-          } else {
-            log.error("Slow Etendo GO request: {} {} [{}] took {} ms (threshold {} ms)",
-                method, buildFullUrl(uri, httpReq.getQueryString()), detail, elapsedMillis, limit);
-          }
-          String detailLine = readDetail(httpReq, SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE);
-          if (detailLine != null) {
-            // warn, not error: it must not count as a second error. Must not repeat the slow
-            // line's text either, so searches on it keep counting one line per request.
-            // elapsed= pairs it with the slow line: the production layout does not print the rid.
-            log.warn("Etendo GO slow-request detail: [{}] elapsed={}ms threshold={}ms", detailLine,
-                elapsedMillis, limit);
-          }
+          logSlowRequest(httpReq, method, uri, elapsedMillis, limit);
         }
       }
       // Pooled threads: never let an id leak into the next request (forwards/includes re-enter
@@ -211,6 +196,27 @@ public class RequestTimingFilter implements Filter {
       } else {
         ThreadContext.put(MDC_KEY, previousId);
       }
+    }
+  }
+
+  /** Logs the slow line and, when the servlet published one, its separate detail line. */
+  private static void logSlowRequest(HttpServletRequest httpReq, String method, String uri,
+      long elapsedMillis, long limit) {
+    String detail = readDetail(httpReq, SLOW_REQUEST_DETAIL_ATTRIBUTE);
+    if (detail == null) {
+      log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
+          method, buildFullUrl(uri, httpReq.getQueryString()), elapsedMillis, limit);
+    } else {
+      log.error("Slow Etendo GO request: {} {} [{}] took {} ms (threshold {} ms)",
+          method, buildFullUrl(uri, httpReq.getQueryString()), detail, elapsedMillis, limit);
+    }
+    String detailLine = readDetail(httpReq, SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE);
+    if (detailLine != null) {
+      // warn, not error: it must not count as a second error. Must not repeat the slow
+      // line's text either, so searches on it keep counting one line per request.
+      // elapsed= pairs it with the slow line: the production layout does not print the rid.
+      log.warn("Etendo GO slow-request detail: [{}] elapsed={}ms threshold={}ms", detailLine,
+          elapsedMillis, limit);
     }
   }
 
