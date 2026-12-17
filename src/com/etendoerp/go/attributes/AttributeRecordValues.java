@@ -259,10 +259,11 @@ public final class AttributeRecordValues {
       parsed.put(definition, null);
       return null;
     }
-    Object typed = AttributeValueInput.typed(definition.getDataType(), raw);
+    Object typed = AttributeValueInput.typed(definition.getDataType(), raw, definition.getName());
     if (typed instanceof AttributeValueInput.Refusal) {
       AttributeValueInput.Refusal refused = (AttributeValueInput.Refusal) typed;
-      return refusal(CustomFieldTargets.HTTP_UNPROCESSABLE, refused.code(), refused.messageKey(), key);
+      return refusal(CustomFieldTargets.HTTP_UNPROCESSABLE, refused.code(), refused.messageKey(), key,
+          refused.args().toArray());
     }
     parsed.put(definition, typed);
     return null;
@@ -403,8 +404,8 @@ public final class AttributeRecordValues {
   }
 
   /** A keyed refusal that names the offending key of {@code values} in {@code error.field}. */
-  private static NeoResponse refusal(int status, String code, String messageKey, String field) {
-    NeoResponse response = NeoErrorResponses.toResponse(status, code, NeoMessageText.text(messageKey),
+  private static NeoResponse refusal(int status, String code, String messageKey, String field, Object... args) {
+    NeoResponse response = NeoErrorResponses.toResponse(status, code, NeoMessageText.text(messageKey, args),
         List.of(messageKey));
     withField(response, field);
     return response;
