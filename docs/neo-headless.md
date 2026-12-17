@@ -8392,6 +8392,12 @@ this fix.
 > read providers forward, answering its `422 validation_error` as every MCP argument refusal does.
 > MCP has no `criteria` or `_summary` argument of its own; batch reads nothing.
 
+> **Cuentas list summary is whole-set on REST, page-based on MCP (ETP-6815).** On a REST list of
+> `financial-account/account`, `response.summary` is one grouped query over the whole filtered set
+> (§5.3.4, "Financial account list summary"); MCP `etendo_list` never goes through `handleDefault`,
+> so `NeoListAggregateQuery.of` is null there and `FinancialAccountHandler` aggregates the rows of
+> the returned page instead, active accounts only. Nothing in an MCP response says so.
+
 > **Product Movements sorted by the visible Type label is REST only (ETP-5908).** The REST list
 > of `product/transactions` honours `typeLabelOrder` (§5.3.4.a) when `_sortBy` starts with
 > `etgoDocKind`; MCP `etendo_list` never goes through `handleDefault`, ignores the parameter, and
@@ -11970,6 +11976,19 @@ A list response carries one page, so a total drawn next to it covers the loaded 
 - `RPVOID` is excluded everywhere. *Deposited* (`total`, `byMethod`, `byCurrency`) = `RPR, RPPC, RDNC, PPM, PWNC`, mirroring `paymentStatuses.js` (`PPM` counts as deposited; `ETGOERR` is pending). `RPAE` («awaiting execution», CP-54) is NOT deposited: the money has not moved, so it is never collected / paid in any breakdown and counts as pending, like `REM_SENT`. *Pending* = every other non-void status; `draftCount` = `pending.count`; `rowCount` = `total.count + pending.count`.
 - `approximate` = a non-zero foreign-currency subtotal was converted. `byCurrency` shows original amounts (never approximate), organization currency first, then amount descending. `byMethod` is sorted by converted amount descending.
 - Cost: one grouped scan per page request over the whole filtered set.
+
+**Financial account list summary** (`FinancialAccountHandler`, `@NeoExtension(spec = "financial-account", entity = "account")`; ETP-6815). `response.summary`, a sibling of `data`, feeds the Cuentas sidebar and covers the WHOLE filtered set, not the loaded page. `FinancialAccountListSummary` runs one grouped query over the same filters as the list (`NeoListAggregateQuery.of(context)`: criteria on `active`/`type`, advanced-filter conditions, read predicates, readable orgs), `select e.currency.id, e.currency.iSOCode, sum(e.currentBalance), count(case when e.eTGOPendingCount > 0 then 1 end) ... group by e.currency.id, e.currency.iSOCode`, groups ordered by balance descending then ISO. `FinancialAccountsPageHandler#buildSummaryFromGroups` folds the groups into the organization currency with `NeoCurrencyTotals` (same rules as the Financial Accounts page: today's rate, a missing rate excludes the currency and is listed, a zero subtotal skips the rate lookup). The shape is unchanged:
+
+```json
+{ "totalBalance":54321.00, "totalBalanceCurrencyIso":"EUR", "totalBalanceApproximate":true,
+  "missingRateCurrencies":["GBP"],
+  "byCurrency":[{"currencyIso":"EUR","total":32000.00}],
+  "pending":{"accountsWithPending":3,"suggestionsReady":0,"byRule":0} }
+```
+
+- **Filter literally.** There is no "active only" guard: the SPA's default Estado = Activa criterion already leaves archived accounts out, and choosing Archivada makes the sidebar show the archived balances. `accountsWithPending` counts accounts whose stored `EM_ETGO_Pending_Count` is greater than zero.
+- **Fallback.** When `NeoListAggregateQuery.of` is `null` (MCP) the summary is built from the rows of the page, active accounts only (the former behaviour, `FinancialAccountsPageHandler#buildSummary`). The `financial-accounts-page` R spec keeps using that page-based builder.
+- **Failure.** The grouped query runs last; a failure is logged and the `summary` key is omitted, the list still answers.
 
 **Document list totals** (`sales-quotation`, `sales-order`, `purchase-order`, `sales-invoice`, `purchase-invoice`; ETP-5757). `response.listTotals`, a sibling of `data`, replaces the client-side footer sum that mixed currencies. `DocumentListTotals` runs one grouped query over the whole filtered set (same filters as the grid, so quotation/order and sales/purchase are separated by the tab where clause, not the page) and folds each column into the organization currency at TODAY's rate (`NeoCurrencyTotals`). Present on every page, also an empty one; a failure is logged and the key omitted; MCP lists do not get it (`NeoListAggregateQuery.of` is `null`).
 
