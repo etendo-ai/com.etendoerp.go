@@ -10694,7 +10694,7 @@ A client that needs its own wording keys on `messageKeys`, never on the prose.
 | Group | Keys |
 |---|---|
 | Names Classic-only UI | `ETVFAC_invoice_type_rectifying`, `ETVFAC_reversed_invoice`, `AEAT349_CINVREV_CHECK`, `AEATSII_EmptyCertificatePath`, `TBAI_CertificateNotValid`, `AEATSII_InvoiceManualSending`, `AEAT390_MARSHALLERROR`, `AEAT303_Periodicity_NotValid`, `AEAT349_Periodicity_NotValid`, `AEAT303_Period_NotDetected`, `AEAT349_Period_NotDetected`, `ETVFAC_Missing_DocType_Config`, `AEATSII_SII_ACCRUAL_DATE_EMPTY`, `TBAI_ConfigNotFound` |
-| Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
+| Field named differently in GO | `ETVFAC_error_code_idtype`, `TBAI_EmptyNifCode`, `TBAI_EmptyPostalCode`, `TBAI_EmptyDir`, `TBAI_EmptyExemptionCause` (ETP-6759: the cause is edited in the tax SIF data, not an organization SIF configuration; the tax name is kept), `TBAI_WithholdingWithoutBase` (ETP-6759: same, for a line whose tax is only a withholding), `TBAI_IncompatibleRegimeKeys` (ETP-6759: the keys are kept), `AEATSII_NULL_FIELD_PUR` (names no field; ETP-6284) |
 | Misleading in both products, corrected in GO only | `TBAI_SetKey`, `TBAI_NullCertificate` |
 | PSD2 bank sync lines of the refresh-first sync (ETP-6500) | `PSD2_ConnectionWentInactive`, `PSD2_ConnectionStaleReconnect`, `PSD2_ImportDateBeyondMaxInterval`, `PSD2_ErrorRetrievingRransactionsForTheAccount`, `PSD2_NoActiveConnectionForAccount` |
 | Literal (no `AD_MESSAGE`) | `siiMissingInvoiceType`, `siiMissingDocumentNo`, `siiDuaRequiredImport`, `siiDuaRequiredCustomsSettlement`, `siiMultiDuaTaxLineDuaRequired`, `siiDuaDateAfterAccountingDate` (ETP-6284) |
@@ -18328,7 +18328,7 @@ Reactivating (`documentAction=RE`) a sales or purchase invoice whose payment-sch
 remittance is refused **before anything is touched** (before `ReactivationUnpost`): until now the SPA
 un-posted, then `RE` died on the `rem_remline_finpayschdet` foreign key (or Classic answered "La factura tiene
 pagos relacionados. <payment no>", the number of the payment, not of the remittance). The fiscal reason
-(ETP-5745) is evaluated first; the remittance one only when the fiscal one does not apply. Condition: an
+(ETP-5745) is evaluated first, then `tbaiSent` (ETP-6759, below); the remittance one only when neither applies. Condition: an
 **active** `REM_RemittanceLine` of a remittance whose `remittanceStatus` is not `AN` that points to the invoice
 by either path: `FIN_Payment_ScheduleDetail_ID` (draft remittance, `PE`) or `FIN_Payment_ID` (processed: the
 payment's details link back to the invoice's schedule details). It is a data fact, so it applies with or
@@ -18349,7 +18349,7 @@ without the `sepa-remittances` flag. It fails OPEN on a read error (`log.warn`).
   (`rl.paymentScheduleDetail.id in (...)`, `rl.payment.id in (...)`), so only the invoice side uses indexes. The line table is
   still scanned (an OR over two keys, and no index on `fin_payment_scheduledetail_id`; no DB change was made), which is cheap
   because it only holds remittance lines.
-- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `remittance` | `voidedPayments`
+- **GET** (`enrichReactivationBlock`): `reactivationBlockedReason` = `fiscal` | `tbaiSent` | `remittance` | `voidedPayments`
   whenever `reactivationBlocked` is `true` (it stays `true` for any reason); for `remittance`,
   `reactivationBlockedRemittances` = `[{id, documentNo, status}]` ordered by documentNo, and the fiscal fields
   are absent. The fiscal reason keeps its fields unchanged. For `voidedPayments`,
@@ -18378,6 +18378,21 @@ invoices alike, REST and MCP (same guard). It fails OPEN on a read error (`log.w
 - **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="voidedPayments"`, `reactivationBlockedPayments=[...]`.
 - **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
   reactivated: it has voided or returned payments (1000150)."
+
+**ETP-6759 — `tbaiSent`: the invoice was already sent to TicketBAI.** Evaluated right after the fiscal reason
+(ETP-5745), before the remittance one. Condition: `C_Invoice.EM_TBAI_ISSENT = 'Y'` (`Invoice#isTbaiIssent`) — exactly
+the condition of the TicketBAI module's `TBAI_REACTIVATE_INV` extension point, which raises `@TBAI_ReactivateInvoice@`
+inside `C_Invoice_Post`. Until now "Reactivar" was offered for a TicketBAI-accepted invoice, the reactivation un-posted
+it first (`ReactivationUnpost`) and the database then refused it. A rejected or failed TicketBAI send keeps the flag
+off, so that invoice stays reactivatable. Refused before `ReactivationUnpost`, on sales and purchase invoices alike,
+REST and MCP (same guard); fails OPEN on a read error. An invoice that is TicketBAI-accepted AND rectified keeps the
+`fiscal` reason (it names the rectificativas).
+- **422** (`checkReactivation`, same flat shape): `messageKeys=["ETGO_InvoiceReactivateTbaiSent"]` (a plain string
+  key, not an `AD_MESSAGE`; the SPA renders `backendError.invoiceReactivateTbaiSent`); no `messageParams`; English
+  `message` "This invoice cannot be reactivated because it has already been sent to TicketBAI."
+- **GET**: `reactivationBlocked=true`, `reactivationBlockedReason="tbaiSent"`, no other `reactivationBlocked*` field.
+- **Availability** (`InvoiceDocumentAvailability`): `documentAction:RE` is ruled out with "This invoice cannot be
+  reactivated: it has already been sent to TicketBAI."
 
 **MCP path only:** the hook is in `McpToolRouter.route` (`etendo_action` case), not in `handleAction` or `NeoButtonActionHelper`, so the REST action endpoint and the SPA (which
 un-posts on its own and then posts `documentAction RE` to `/sws/neo`) never reach it: a double un-post is impossible. A single call leaves the final commit of the
