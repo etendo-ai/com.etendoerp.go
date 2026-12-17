@@ -17,6 +17,9 @@
 
 package com.etendoerp.go.schemaforge.handlers;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -24,6 +27,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -45,6 +49,7 @@ import org.openbravo.service.json.JsonConstants;
 import com.etendoerp.go.schemaforge.NeoContext;
 import com.etendoerp.go.schemaforge.NeoExtension;
 import com.etendoerp.go.schemaforge.NeoHandler;
+import com.etendoerp.go.schemaforge.NeoMessageText;
 import com.etendoerp.go.schemaforge.NeoResponse;
 
 /**
@@ -92,6 +97,12 @@ import com.etendoerp.go.schemaforge.NeoResponse;
  * otherwise the write is refused with {@code 404 Record not found} before anything is stored; on
  * a read it must be readable, otherwise it is ignored and the session organization is used, the
  * same as a request without the param.
+ *
+ * <p><b>ETP-6727 — E7/E8 only under IGIC.</b> A write setting {@code etvfacExemptionCause} to
+ * E7 or E8 is refused with a 400 ({@code ETGO_TaxExemptionCauseOnlyIgic}) before anything is
+ * stored when the VERI*FACTU configuration of the write organization's legal entity declares a
+ * tax type other than IGIC (AEAT Validaciones v1.2.2 §15.5). The UI never offers them there; the
+ * check closes the MCP and REST paths, which reach this same handler.
  *
  * <h3>GET afterHandle — effective value (D5)</h3>
  * <p>Overwrites the 8 properties on every row of a {@code tax} GET response (single or list)
@@ -152,6 +163,16 @@ public class TaxSifOverrideHandler implements NeoHandler {
   private static final String MSG_RECORD_NOT_FOUND = "Record not found";
   private static final String SYSTEM_ORG_ID = "0";
 
+  // ETP-6727: exemption causes AEAT accepts only with VERI*FACTU tax type 03 (IGIC), and the
+  // catalog key (neo_hints_<lang>.properties, no AD_MESSAGE) of the 400 refusing them elsewhere.
+  private static final String FIELD_EXEMPTION_CAUSE = "etvfacExemptionCause";
+  private static final Set<String> IGIC_ONLY_EXEMPTION_CAUSES = Set.of("E7", "E8");
+  private static final String TAX_TYPE_IGIC = "03";
+  static final String MSG_CAUSE_ONLY_IGIC = "ETGO_TaxExemptionCauseOnlyIgic";
+  private static final String VERIFACTU_TAX_TYPE_SQL = "SELECT tax_type FROM "
+      + "etvfac_verifactu_config WHERE ad_org_id = ad_get_org_le_bu(?, 'LE')"
+      + " AND isactive = 'Y' LIMIT 1";
+
   // JSON field name (camelCase, as exposed on the `tax` entity contract) -> DB column, shared by
   // both c_tax and etsg_tax_sif_config (same column name on both tables). Confirmed against
   // artifacts/tax/contract.json in schema_forge, NOT guessed camelCase.
@@ -204,11 +225,16 @@ public class TaxSifOverrideHandler implements NeoHandler {
           + "caller, tax {} not saved", taxId);
       return NeoResponse.error(HttpServletResponse.SC_NOT_FOUND, MSG_RECORD_NOT_FOUND);
     }
+    // ETP-5229: resolve ONCE and reuse for the check, the write and the immediate read-back
+    // below, so a request carrying sifContextOrgId is fully self-consistent end to end.
+    String writeOrganizationId = resolveWriteOrganizationId(sifContextOrgId, obContext);
+    if (isIgicOnlyCauseOutsideIgic(body, writeOrganizationId)) {
+      log.warn("TaxSifOverrideHandler.handle: exemption cause E7/E8 outside IGIC, tax {} not "
+          + "saved", taxId);
+      return NeoMessageText.error(HttpServletResponse.SC_BAD_REQUEST, MSG_CAUSE_ONLY_IGIC);
+    }
     try {
       Map<String, String> overrideValues = extractAndStripOverrideFields(body);
-      // ETP-5229: resolve ONCE and reuse for both the write and the immediate read-back below,
-      // so a request carrying sifContextOrgId is fully self-consistent end to end.
-      String writeOrganizationId = resolveWriteOrganizationId(sifContextOrgId, obContext);
       OBContext.setAdminMode(true);
       try {
         upsertOverride(taxId, overrideValues, obContext, writeOrganizationId);
@@ -384,6 +410,47 @@ public class TaxSifOverrideHandler implements NeoHandler {
       return false;
     } finally {
       OBContext.restorePreviousMode();
+    }
+  }
+
+  /**
+   * ETP-6727: whether the body sets {@code etvfacExemptionCause} to E7 or E8 while the
+   * VERI*FACTU configuration of the write organization's legal entity declares a tax type other
+   * than IGIC ({@code 03}). AEAT Validaciones v1.2.2 §15.5 accepts E7 and E8 only with Impuesto
+   * {@code 03}; saving them elsewhere only defers the rejection to the invoice send. Without a
+   * VERI*FACTU configuration there is nothing to validate against, so nothing is refused.
+   */
+  private static boolean isIgicOnlyCauseOutsideIgic(JSONObject body, String writeOrganizationId) {
+    if (!body.has(FIELD_EXEMPTION_CAUSE) || body.isNull(FIELD_EXEMPTION_CAUSE)) {
+      return false;
+    }
+    String cause = StringUtils.trimToEmpty(body.optString(FIELD_EXEMPTION_CAUSE, null));
+    if (!IGIC_ONLY_EXEMPTION_CAUSES.contains(cause)) {
+      return false;
+    }
+    String taxType = resolveVerifactuTaxType(writeOrganizationId);
+    return taxType != null && !TAX_TYPE_IGIC.equals(taxType);
+  }
+
+  /**
+   * The {@code tax_type} of the active VERI*FACTU configuration of the organization's legal
+   * entity (01 IVA, 02 IPSI, 03 IGIC), or {@code null} when there is none. Read by plain SQL on
+   * the read-only connection, like {@code SalesRectificativeFiscalDefaults#configExists}: the
+   * VERI*FACTU module is not a declared dependency, and a failed read must neither abort the
+   * request's transaction nor refuse the write, so it answers {@code null}.
+   */
+  private static String resolveVerifactuTaxType(String organizationId) {
+    try {
+      Connection conn = OBDal.getReadOnlyInstance().getConnection();
+      try (PreparedStatement ps = conn.prepareStatement(VERIFACTU_TAX_TYPE_SQL)) {
+        ps.setString(1, organizationId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? StringUtils.trimToNull(rs.getString(1)) : null;
+        }
+      }
+    } catch (Exception e) {
+      log.debug("TaxSifOverrideHandler: VERI*FACTU tax type lookup failed: {}", e.getMessage());
+      return null;
     }
   }
 
