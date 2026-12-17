@@ -8333,6 +8333,22 @@ this fix.
 
 #### 4.12.9 `etendo_batch` is on again, and what still differs (ETP-5335 → ETP-5415)
 
+> **Tax Report (`tax-report`): converted amounts are rounded ONCE per aggregate, not per line (ETP-6618 / ETP-6744 CP-7).**
+> This is a declared divergence from Etendo Classic's OBMTR30 Invoice Tax Report
+> (`org.openbravo.module.invoiceTaxReportEnhanced30`, `Utility.java`), which converts every line through
+> `C_CURRENCY_CONVERT_RATE` (`ROUND(amount * rate, precision)`) and sums the rounded rows, and it makes the report
+> agree with the Modelo 303 (one rounding per box). `TaxReportHandler` no longer calls that function: the SQL
+> returns the exact `amount * rate` (document rate `crd.rate`, else `C_CURRENCY_RATE(from, to, date, NULL, client,
+> '0')`; a zero / NULL amount or an invoice already in the target currency is returned untouched, so a missing
+> rate still fails the side with the 422 `business_rule` of ETP-6659) and Java rounds HALF_UP to the target
+> currency's standard precision (`NeoCurrencyPrecision.scaleOfCurrencyId`) exactly once: every group total (tax,
+> category, rate, contact, side, KPI) is the rounded sum of the exact amounts. A detail row (`docs` /
+> `invoices`) shows its own amounts rounded, so a displayed row total can differ by 1 cent from the shown
+> group total (accepted: FV1000059, USD at 1.0754, 21.03 + 36.14 USD = 19.5555 + 33.6061 = 53.16 EUR, was 53.17).
+> An amount with no more decimals than the currency precision is left exactly as it is; anything beyond is rounded once, converted or not (a stored 5.445 in the target currency shows 5.45, as in the 303). It is the same on every channel (REST single, SPA
+> and MCP `generate_tax_report`, and the PDF / Excel / CSV export, which render the handler's answer); there is
+> no channel on which the report still rounds per line. Under the flag-off classic answer the same rule applies.
+
 > **Purchase auto-matching: every channel runs the engine, only the Inbox returns the per-line result (ETP-6520).**
 > Completing a purchase invoice links its lines to vendor receipt / order lines in a
 > `ProcessInvoiceHook.preProcess` (`InvoiceCompletionMatchingHook`), so REST (single and batch), MCP and the classic
