@@ -31,6 +31,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.hibernate.ObjectNotFoundException;
 import org.hibernate.criterion.Restrictions;
 import org.openbravo.base.model.Entity;
 import org.openbravo.base.model.ModelProvider;
@@ -487,14 +488,27 @@ public class NeoFieldFilter {
 
   /**
    * Resolves the DAL {@link Property} for the given SF field, or returns {@code null}
-   * if the field has no AD column or the column has no matching DAL property.
+   * if the field has no AD column or the column has no matching DAL property. A field whose
+   * {@code AD_COLUMN} row does not exist is skipped (WARN) so one orphan cannot disable the
+   * whole entity's filter.
    */
   private static Property resolveProperty(SFField sfField, Entity dalEntity, String dalEntityName) {
-    Column adColumn = sfField.getADColumn();
-    if (adColumn == null) {
+    String dbColumnName;
+    try {
+      Column adColumn = sfField.getADColumn();
+      if (adColumn == null) {
+        return null;
+      }
+      dbColumnName = adColumn.getDBColumnName();
+    } catch (ObjectNotFoundException e) {
+      // The ETGO_SF_FIELD row points to an AD_COLUMN row that does not exist in this database
+      // (e.g. a partial update.database). Skip this one field instead of letting forEntity fall
+      // back to an inactive filter for the whole entity.
+      // follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows
+      log.warn("Skipping ETGO_SF_FIELD {} of entity {}: its AD_COLUMN row does not exist ({})",
+          sfField.getId(), dalEntityName, e.getMessage());
       return null;
     }
-    String dbColumnName = adColumn.getDBColumnName();
     Property prop = dalEntity.getPropertyByColumnName(dbColumnName);
     if (prop == null) {
       log.debug("No DAL property found for column {} in entity {}", dbColumnName, dalEntityName);
