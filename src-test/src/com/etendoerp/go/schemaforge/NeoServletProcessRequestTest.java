@@ -248,7 +248,7 @@ class NeoServletProcessRequestTest {
     servlet.doDelete(request, response);
 
     org.mockito.Mockito.verify(request).setAttribute(
-        com.etendoerp.go.common.RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+        com.etendoerp.go.common.RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
         "neo method=DELETE spec=contacts entity=contact");
   }
 

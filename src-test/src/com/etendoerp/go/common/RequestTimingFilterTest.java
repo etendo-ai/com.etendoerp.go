@@ -430,6 +430,67 @@ class RequestTimingFilterTest {
         lines.get(0));
   }
 
+  private static final String LINE_DETAIL_KEY =
+      RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE;
+
+  @Test
+  @DisplayName("A separate-line detail leaves the slow line unchanged and adds one warn with it")
+  void separateLineDetailIsLoggedAsAWarnAfterTheUnchangedSlowLine() throws Exception {
+    when(httpRequest.getMethod()).thenReturn("DELETE");
+    when(httpRequest.getRequestURI()).thenReturn("/sws/neo/contacts/contact/ABC");
+    when(httpRequest.getAttribute(LINE_DETAIL_KEY))
+        .thenReturn("neo method=DELETE spec=contacts entity=contact remove=14210ms");
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.WARN);
+    try {
+      new RequestTimingFilter(ALWAYS_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+      List<String> errors = capture.messagesAt(Level.ERROR);
+      assertEquals(1, errors.size());
+      assertTrue(errors.get(0).matches("^Slow Etendo GO request: DELETE "
+          + "/sws/neo/contacts/contact/ABC took \\d+ ms \\(threshold -1 ms\\)$"), errors.get(0));
+      assertEquals(List.of("Etendo GO slow-request detail: "
+          + "[neo method=DELETE spec=contacts entity=contact remove=14210ms]"),
+          capture.messagesAt(Level.WARN));
+    } finally {
+      capture.detach();
+    }
+  }
+
+  @Test
+  @DisplayName("The separate detail line is cut at 200 chars and has no line breaks")
+  void separateLineDetailIsBoundedAndControlCharsRemoved() throws Exception {
+    StringBuilder big = new StringBuilder("neo method=x\nforged");
+    while (big.length() < 500) {
+      big.append('a');
+    }
+    when(httpRequest.getAttribute(LINE_DETAIL_KEY)).thenReturn(big.toString());
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.WARN);
+    try {
+      new RequestTimingFilter(ALWAYS_SLOW).doFilter(httpRequest, httpResponse, chain);
+
+      String line = capture.messagesAt(Level.WARN).get(0);
+      String bracket = line.substring(line.indexOf('[') + 1, line.indexOf(']'));
+      assertEquals(RequestTimingFilter.MAX_DETAIL_LENGTH, bracket.length());
+      assertTrue(bracket.endsWith("..."), bracket);
+      assertFalse(line.contains("\n"), line);
+    } finally {
+      capture.detach();
+    }
+  }
+
+  @Test
+  @DisplayName("A fast request never reads the separate-line detail nor warns")
+  void fastRequestNeverReadsTheSeparateLineDetail() throws Exception {
+    TestLogCapture capture = TestLogCapture.attachTo(RequestTimingFilter.class, Level.WARN);
+    try {
+      new RequestTimingFilter(NEVER_SLOW).doFilter(httpRequest, httpResponse, chain);
+      assertTrue(capture.messagesAt(Level.WARN).isEmpty());
+    } finally {
+      capture.detach();
+    }
+    verify(httpRequest, never()).getAttribute(LINE_DETAIL_KEY);
+  }
+
   @Test
   @DisplayName("A blank or non-String detail is ignored")
   void blankOrNonStringDetailIsIgnored() throws Exception {

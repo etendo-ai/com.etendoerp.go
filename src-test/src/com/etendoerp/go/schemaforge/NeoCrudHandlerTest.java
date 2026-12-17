@@ -441,7 +441,7 @@ class NeoCrudHandlerTest {
       when(table.getName()).thenReturn("ADUser");
       when(servlet.findEntity("SPEC-1", "contact")).thenReturn(entity);
       when(servlet.extractQueryParams(any())).thenReturn(new HashMap<>());
-      when(request.getAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE))
+      when(request.getAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE))
           .thenReturn("neo method=DELETE spec=contacts entity=contact");
       when(servlet.handleWithHooks(any(), any(), eq(request), eq(response)))
           .thenAnswer(inv -> {
@@ -469,7 +469,7 @@ class NeoCrudHandlerTest {
     @DisplayName("a REST DELETE appends the core remove time to the slow-request detail")
     void restDeleteAppendsTheRemoveTiming() throws Exception {
       HttpServletRequest request = runRestDelete(null);
-      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
           "neo method=DELETE spec=contacts entity=contact remove=7ms");
     }
 
@@ -477,7 +477,7 @@ class NeoCrudHandlerTest {
     @DisplayName("a REST DELETE that fails still appends the core remove time")
     void failedRestDeleteAppendsTheRemoveTiming() throws Exception {
       HttpServletRequest request = runRestDelete(new IllegalStateException("boom"));
-      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+      verify(request).setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
           "neo method=DELETE spec=contacts entity=contact remove=7ms");
     }
 

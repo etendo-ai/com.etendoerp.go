@@ -61,7 +61,8 @@ import org.apache.logging.log4j.ThreadContext;
  * call seen by the user — and by the support chat — can be found in the server logs.</p>
  *
  * <p>A servlet may add context to the slow-request line through the request attribute
- * {@link #SLOW_REQUEST_DETAIL_ATTRIBUTE}; the filter itself never reads the body.</p>
+ * {@link #SLOW_REQUEST_DETAIL_ATTRIBUTE}, or on a separate {@code warn} line through
+ * {@link #SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE}; the filter itself never reads the body.</p>
  */
 @WebFilter(urlPatterns = "/*")
 public class RequestTimingFilter implements Filter {
@@ -101,6 +102,13 @@ public class RequestTimingFilter implements Filter {
    */
   public static final String SLOW_REQUEST_DETAIL_ATTRIBUTE =
       "com.etendoerp.go.slowRequestDetail";
+  /**
+   * Like {@link #SLOW_REQUEST_DETAIL_ATTRIBUTE}, but the summary goes on a second {@code warn}
+   * line and the slow line keeps its exact text, so what the log pipeline parses from it (duration,
+   * message key) does not change (ETP-6750). The two lines share the request id.
+   */
+  public static final String SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE =
+      "com.etendoerp.go.slowRequestDetailLine";
   /** Upper bound of the detail, marker included; a cut detail ends in {@code ...}. */
   static final int MAX_DETAIL_LENGTH = 200;
   private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
@@ -177,13 +185,19 @@ public class RequestTimingFilter implements Filter {
         String uri = httpReq.getRequestURI();
         long limit = thresholdMillisFor(method, uri, httpReq.getContextPath());
         if (elapsedMillis > limit) {
-          String detail = readDetail(httpReq);
+          String detail = readDetail(httpReq, SLOW_REQUEST_DETAIL_ATTRIBUTE);
           if (detail == null) {
             log.error("Slow Etendo GO request: {} {} took {} ms (threshold {} ms)",
                 method, buildFullUrl(uri, httpReq.getQueryString()), elapsedMillis, limit);
           } else {
             log.error("Slow Etendo GO request: {} {} [{}] took {} ms (threshold {} ms)",
                 method, buildFullUrl(uri, httpReq.getQueryString()), detail, elapsedMillis, limit);
+          }
+          String detailLine = readDetail(httpReq, SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE);
+          if (detailLine != null) {
+            // warn, not error: it must not count as a second error. Must not repeat the slow
+            // line's text either, so searches on it keep counting one line per request.
+            log.warn("Etendo GO slow-request detail: [{}]", detailLine);
           }
         }
       }
@@ -246,8 +260,8 @@ public class RequestTimingFilter implements Filter {
   }
 
   /** The servlet's detail, control characters removed and bounded; null when absent or blank. */
-  static String readDetail(HttpServletRequest req) {
-    Object raw = req.getAttribute(SLOW_REQUEST_DETAIL_ATTRIBUTE);
+  static String readDetail(HttpServletRequest req, String attribute) {
+    Object raw = req.getAttribute(attribute);
     if (!(raw instanceof String)) {
       return null;
     }

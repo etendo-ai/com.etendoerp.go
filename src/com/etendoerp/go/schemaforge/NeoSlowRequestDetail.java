@@ -26,7 +26,7 @@ import com.etendoerp.go.common.LogSafe;
 import com.etendoerp.go.common.RequestTimingFilter;
 
 /**
- * Summary of a NEO REST request for the slow-request log line (ETP-6750): method, spec and entity
+ * Summary of a NEO REST request for the slow-request detail line (ETP-6750): method, spec and entity
  * of the route and, for a CRUD delete, the time spent in core's {@code remove}. Never the record
  * id, the action, the query string or the body.
  */
@@ -53,7 +53,8 @@ final class NeoSlowRequestDetail {
       if (StringUtils.isNotBlank(entity)) {
         detail.append(" entity=").append(LogSafe.sanitize(entity, MAX_VALUE));
       }
-      request.setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE, detail.toString());
+      request.setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
+          detail.toString());
     } catch (RuntimeException e) {
       log.debug("Could not publish the NEO slow-request detail", e);
     }
@@ -63,9 +64,9 @@ final class NeoSlowRequestDetail {
   static void appendRemoveTiming(HttpServletRequest request, NeoContext context) {
     try {
       Object millis = context == null ? null : context.getAttribute(REMOVE_MILLIS_ATTRIBUTE);
-      Object detail = request.getAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE);
+      Object detail = request.getAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE);
       if (millis instanceof Long && detail instanceof String) {
-        request.setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+        request.setAttribute(RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE,
             detail + " remove=" + millis + "ms");
       }
     } catch (RuntimeException e) {

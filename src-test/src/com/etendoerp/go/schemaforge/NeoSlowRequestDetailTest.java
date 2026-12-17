@@ -38,7 +38,8 @@ import com.etendoerp.go.common.RequestTimingFilter;
  */
 class NeoSlowRequestDetailTest {
 
-  private static final String ATTR = RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE;
+  // The separate-line attribute: NEO must not change the slow line itself.
+  private static final String ATTR = RequestTimingFilter.SLOW_REQUEST_DETAIL_LINE_ATTRIBUTE;
 
   private static NeoContext contextWith(Long millis) {
     NeoContext context = NeoContext.builder().httpMethod("DELETE").build();
