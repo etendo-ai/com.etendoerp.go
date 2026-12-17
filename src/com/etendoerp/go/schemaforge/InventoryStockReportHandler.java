@@ -58,6 +58,8 @@ public class InventoryStockReportHandler implements NeoHandler {
   private static final String PARAM_WAREHOUSE_ID = "M_Warehouse_ID";
   private static final String PARAM_CATEGORY_ID = "M_Product_Category_ID";
   private static final String PARAM_INCLUDE_ZERO_STOCK = "includeZeroStock";
+  private static final String PARAM_CLIENT_ID = "clientId";
+  private static final String PARAM_ORG_IDS = "orgIds";
   /** The product id: the SQL parameter prefix and the row key that carries it. */
   private static final String KEY_PRODUCT_ID = "productId";
   /** True on a row of a stockable product that never had a stock movement (ETP-6711). */
@@ -210,8 +212,8 @@ public class InventoryStockReportHandler implements NeoHandler {
           + "ORDER BY wh.name, p.value, p.name");
 
       NativeQuery<Object[]> query = OBDal.getInstance().getSession().createNativeQuery(sql.toString());
-      query.setParameter("clientId", clientId);
-      query.setParameterList("orgIds", orgTree);
+      query.setParameter(PARAM_CLIENT_ID, clientId);
+      query.setParameterList(PARAM_ORG_IDS, orgTree);
       query.setParameter("includeZeroStock", includeZeroStock);
       query.setParameter("lang", language);
       bindOptionalParameters(query, productIds, warehouseIds, categoryIds);
@@ -331,8 +333,8 @@ public class InventoryStockReportHandler implements NeoHandler {
     sql.append("ORDER BY p.value, p.name");
 
     NativeQuery<Object[]> query = OBDal.getInstance().getSession().createNativeQuery(sql.toString());
-    query.setParameter("clientId", clientId);
-    query.setParameterList("orgIds", orgTree);
+    query.setParameter(PARAM_CLIENT_ID, clientId);
+    query.setParameterList(PARAM_ORG_IDS, orgTree);
     query.setParameter("lang", language);
     bindProductAndCategoryParameters(query, productIds, categoryIds);
     return query.list();
@@ -427,8 +429,8 @@ public class InventoryStockReportHandler implements NeoHandler {
       Set<String> orgTree) {
     NativeQuery<?> query = OBDal.getInstance().getSession()
         .createNativeQuery(sqlPrefix + buildNamedParams("lookupId", ids.size()) + ")");
-    query.setParameter("clientId", clientId);
-    query.setParameterList("orgIds", orgTree);
+    query.setParameter(PARAM_CLIENT_ID, clientId);
+    query.setParameterList(PARAM_ORG_IDS, orgTree);
     for (int i = 0; i < ids.size(); i++) {
       query.setParameter("lookupId" + i, ids.get(i));
     }

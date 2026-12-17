@@ -83,6 +83,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   private static final int DEFAULT_LIMIT = 20;
   private static final int MAX_LIMIT = 1000;
   private static final String ORDER_BY_NAME = "ORDER BY name";
+  private static final String SQL_AND = " AND ";
   private static final String PARAM_SEARCH = "search";
   private static final String PARAM_CLIENT_ID = "clientId";
   private static final String PARAM_SELECTED_ORG_ID = "selectedOrgId";
@@ -408,7 +409,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
   /** `ids` narrows the rows the normal scoping already allows (a foreign id never resolves). */
   private void appendIdsFilter(StringBuilder fromWhere, String pkColumn, SelectorRequest req) {
     if (req.idsRequested && !req.ids.isEmpty()) {
-      fromWhere.append(" AND ").append(pkColumn).append(" IN (:").append(PARAM_IDS).append(")");
+      fromWhere.append(SQL_AND).append(pkColumn).append(" IN (:").append(PARAM_IDS).append(")");
     }
   }
 
@@ -420,7 +421,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     StringBuilder fromWhere = new StringBuilder(productBaseWhere(req));
     if (stockScoped) {
       for (String clause : stockHistoryClauses(req)) {
-        fromWhere.append(" AND ").append(clause);
+        fromWhere.append(SQL_AND).append(clause);
       }
     } else if (!req.roleOrgIds.isEmpty()) {
       fromWhere.append(" AND m_product.ad_org_id IN (:roleOrgIds)");
@@ -451,7 +452,7 @@ public class ReportSelectorsServlet extends HttpBaseServlet {
     List<String> history = stockHistoryClauses(req);
     String historyBranch = history.isEmpty()
         ? "EXISTS (SELECT 1 FROM m_storage_detail sd WHERE sd.m_product_id = m_product.m_product_id)"
-        : "(" + String.join(" AND ", history) + ")";
+        : "(" + String.join(SQL_AND, history) + ")";
     fromWhere.append(" AND (").append(stockable).append(" OR ").append(historyBranch).append(")");
     appendProductCategoryAndIds(fromWhere, req);
     return productSelectorQuery(fromWhere);
