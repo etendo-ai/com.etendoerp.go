@@ -2245,6 +2245,18 @@ class SupportConversationsServletTest {
       return conv;
     }
 
+    /** A case whose ticket key getter follows its setter, as the real entity does. */
+    private SupportConversation trackedCase(String key, String status) {
+      SupportConversation conv = openCase(key, false, status);
+      String[] current = { key };
+      when(conv.getJiraTicketKey()).thenAnswer(i -> current[0]);
+      org.mockito.Mockito.doAnswer(i -> {
+        current[0] = i.getArgument(0);
+        return null;
+      }).when(conv).setJiraTicketKey(any());
+      return conv;
+    }
+
     /** The Jira transport with a hook: sees every call before the fake answers it. */
     private SupportJiraEscalation.Transport hook(java.util.function.Consumer<String> onUrl, long createDelayMs) {
       SupportJiraEscalation.Transport fake = SupportJiraEscalation.transport;
@@ -2547,10 +2559,11 @@ class SupportConversationsServletTest {
       org.codehaus.jettison.json.JSONObject created = new org.codehaus.jettison.json.JSONObject(jira.calls.get(0).body);
       assertEquals("247", created.getString("requestTypeId"));
       assertTrue(created.getJSONObject("requestFieldValues").getString("summary").startsWith("[Sugerencia de producto]"));
-      // An idea is a ticket, not a hand-off: the case is not touched (no link, no takeover) and the ticket is
-      // not moved to "Work in progress" nor assigned, so nothing can read it as a person handling the chat.
-      verify(run.created, never()).setJiraTicketKey(anyString());
-      verify(run.created, never()).setHumanTakeover(anyBoolean());
+      // An idea is a ticket, not a hand-off: the case follows it (so Jira's comments and closure reach the chat)
+      // but there is no takeover, and the ticket is not moved to "Work in progress" nor assigned, so nothing
+      // can read it as a person handling the chat.
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created, never()).setHumanTakeover(true);
       assertTrue(jira.to("/transitions").isEmpty());
       assertTrue(jira.to("/assignee").isEmpty());
     }
@@ -2569,8 +2582,8 @@ class SupportConversationsServletTest {
       assertEquals("248", created.getString("requestTypeId"));
       assertTrue(created.getJSONObject("requestFieldValues").getString("summary")
           .startsWith("[Fallo reportado por el usuario]"));
-      verify(run.created, never()).setJiraTicketKey(anyString());
-      verify(run.created, never()).setHumanTakeover(anyBoolean());
+      verify(run.created).setJiraTicketKey("EGS-77");
+      verify(run.created, never()).setHumanTakeover(true);
       assertTrue(jira.to("/transitions").isEmpty());
       assertTrue(jira.to("/assignee").isEmpty());
 
@@ -2606,6 +2619,83 @@ class SupportConversationsServletTest {
       assertEquals("EGS-77", bug.json().getString("ticket"));
       assertEquals(2, jira.to("/rest/servicedeskapi/request").size(), "the bug is another ticket");
       verify(bug.existing, never()).setJiraTicketKey(anyString());
+    }
+
+
+    @Test
+    @DisplayName("A suggestion on a chat whose case has no ticket yet links the ticket and the reporter to that case, "
+        + "keeps it open and does NOT hand it to a person (the Jira webhook finds the chat by that key)")
+    void suggestionLinksTheCaseWithoutTakeover() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = trackedCase(null, "open");
+
+      run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
+
+      verify(run.response).setStatus(200);
+      verify(run.existing).setJiraTicketKey("EGS-77");
+      verify(run.existing).setJiraReporterAccountId("acc-reporter");
+      verify(run.existing, never()).setHumanTakeover(anyBoolean());
+      verify(run.existing, never()).setStatus(anyString());
+      assertTrue(jira.to("/transitions").isEmpty() && jira.to("/assignee").isEmpty());
+    }
+
+    @Test
+    @DisplayName("A suggestion on a closed case without ticket reopens it for the new ticket (so the comments show up)")
+    void suggestionReopensAClosedCaseWithoutTicket() throws Exception {
+      Run run = new Run();
+      run.roadmapFlag = true;
+      run.existing = openCase(null, false, "closed");
+
+      run.post("{\"reason\":\"Otra idea\",\"kind\":\"suggestion\"}");
+
+      verify(run.existing).setStatus("open");
+      verify(run.existing).setJiraTicketKey("EGS-77");
+    }
+
+    @Test
+    @DisplayName("Flag on (async): the job links a suggestion's ticket to the chat's EXISTING case (key + reporter), "
+        + "no takeover, and the notice still goes to the chat")
+    void asyncSuggestionLinksTheExistingCase() throws Exception {
+      Run run = verified();
+      run.existing = trackedCase(null, "open");
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.response).setStatus(202);
+      verify(run.existing).setJiraTicketKey("EGS-77");
+      verify(run.existing).setJiraReporterAccountId("acc-reporter");
+      verify(run.existing, never()).setHumanTakeover(true);
+      verify(run.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
+    }
+
+    @Test
+    @DisplayName("Flag on (async): a ticket found by the retry's search (no early link) is linked at the end, bug included")
+    void asyncRecoveredTicketIsLinked() throws Exception {
+      jira.createStatus = -1;
+      jira.searchReplies.add(new SupportJiraEscalation.Reply(200, "{\"issues\":[{\"key\":\"EGS-680\"}]}"));
+      Run run = verified();
+      run.existing = trackedCase(null, "open");
+
+      postAndRunJobs(run, "{\"reason\":\"El asistente se contradice\",\"kind\":\"bug\"}", false);
+
+      verify(run.existing).setJiraTicketKey("EGS-680");
+      verify(run.existing, never()).setHumanTakeover(true);
+    }
+
+    @Test
+    @DisplayName("Flag on (async): a case that already follows another ticket keeps it; the new suggestion is left unlinked "
+        + "and the reporter is not touched")
+    void asyncSuggestionDoesNotOverwriteAnotherTicket() throws Exception {
+      Run run = verified();
+      run.existing = openCase("EGS-5", false, "open");
+
+      postAndRunJobs(run, IDEA, false);
+
+      verify(run.existing, never()).setJiraTicketKey(anyString());
+      verify(run.existing, never()).setJiraReporterAccountId(anyString());
+      verify(run.existing, never()).setHumanTakeover(anyBoolean());
+      verify(run.message).setText("Abrimos el caso EGS-77 con tu sugerencia. Gracias.");
     }
 
     // --- flag support-jira-create-verify: accepted at once, the ticket is made in the background ---
@@ -2698,7 +2788,7 @@ class SupportConversationsServletTest {
       assertTrue(saved.indexOf(run.created) >= 0 && saved.indexOf(run.created) < saved.indexOf(run.message));
       verify(run.created, org.mockito.Mockito.atLeastOnce()).setHumanTakeover(false);
       verify(run.created, never()).setHumanTakeover(true);
-      verify(run.created, never()).setJiraTicketKey(anyString());
+      verify(run.created).setJiraTicketKey("EGS-77");
       verify(run.created, org.mockito.Mockito.atLeastOnce()).setUnread(true);
       assertTrue(jira.to("/transitions").isEmpty() && jira.to("/assignee").isEmpty());
     }
