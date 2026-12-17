@@ -11233,6 +11233,15 @@ the class javadoc in `YearCloseHandler.java` for the complete rationale. Treat t
 last-resort pattern, not a default — only reach for it once you've confirmed (not assumed) that
 `CallProcess` genuinely has no path for the process in question.
 
+**Fiscal-year duplicate refusal (ETP-6112).** `YearCloseHandler` checks the `C_YEAR_NAME` unique
+constraint (calendar + year) before writing, so the INSERT never runs and Hibernate no longer
+logs the `23505` as ERROR. Same body on REST and MCP (MCP flattens it as usual), so no §4.12.9
+divergence.
+
+| Rule | When | Answer |
+|---|---|---|
+| no other year of the same calendar has this `fiscalYear` (trimmed, which is also what is persisted) | create; update only when the body carries `fiscalYear` (excludes its own record; the calendar comes from the stored year) | 409, `duplicate_key`, `messageKeys: ["ETGO_FiscalYearDuplicate"]`, `messageParams.fiscalYear`, message `Fiscal year <fy> already exists.`, and a mandatory `hint` (the MCP handler-error path adds no default hint for `duplicate_key`). No AD_MESSAGE row: the key is only an identity |
+
 **Advanced pattern — hand-writing into a table an engine owns (`ProductCostingHandler`, ETP-5245):**
 `M_Costing` is the costing engine's own table. Exposing its tab for manual entry (the Product
 window's Cost tab) is only safe because the handler forces every column whose value is not the
