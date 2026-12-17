@@ -1096,7 +1096,7 @@ fi
 CMP_RC=0
 if [[ "$COMPARE_COVERAGE" == "true" ]]; then
   CMP_BRANCH="${BASE_REF#origin/}"
-  CMP_BRANCH="${CMP_BRANCH:-epic/ETP-3504}"
+  CMP_BRANCH="${CMP_BRANCH:-main}"
   GATE_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'this branch')"
 
   if [[ "$GATE_BRANCH" == "$CMP_BRANCH" ]]; then
