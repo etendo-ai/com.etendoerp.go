@@ -16008,7 +16008,15 @@ holds anything there (0, the VAT rate alone, the net of both): reading it showed
 -15%R» (parent rate 21) and persisted the bare net on «21%-24%R» (parent rate 0), on REST, MCP and
 the UI alike. The gross is `net × (1 + Σ children / 100)` rounded once, so it can differ by a cent
 from the order's tax lines, where core rounds each child on its own. Lines saved before the fix keep
-their stored gross until edited.
+their stored gross until edited (known limitation, no data-fix).
+
+**Invoices generated from a document (ETP-6323, QA CP-13).** The same rate applies when an
+invoice is generated from a quote, order or shipment: `InvoiceFromOrderSupport#calculateLineGross`
+(which backs `ensureLineGrossAmounts` and the line-gross fill of the generation actions) uses
+`TaxAmountCalculator.lineRate` instead of the tax's own `Rate`, so 100,00 under «21% -15%R» gives
+106,00 (before: 121,00) and 3 × 50 − 10 % under «21%-24%R» gives 130,95 (before: 135,00). The
+helper is shared by `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ImportOriginInvoiceLinesHandler`, `AbstractInvoiceLineImportHandler` and `ReturnInvoiceSupport`; plain
+taxes are unchanged. Lines generated or saved before the fix keep their stored gross until edited.
 
 ##### Changing the product of a line (ETP-6107)
 
