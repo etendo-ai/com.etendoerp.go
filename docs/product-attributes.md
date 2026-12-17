@@ -195,6 +195,13 @@ included, plus the read predicate), see "NEO contract".
   `invalid_value` with `messageKeys: [ETGO_CustomFieldInvalidDate]` or `[ETGO_CustomFieldInvalidNumber]` from the
   `attributeValue` pre-hook. It is refused here because the platform's JSON date parser is lenient and would roll an
   impossible date over (`2026-13-45` to `2027-02-14`).
+- **A text or list value holds at most 2000 characters** (ETP-6747): the field length of `textValue`
+  (`ETGO_ATTR_RECORD_VALUE.VALUE_TEXT`), read from the model by `ConfigurableAttributeRules.textValueMaxLength()`, so
+  widening the column needs no code change. A longer `textValue` answers 422 `invalid_value` with
+  `messageKeys: [ETGO_CustomFieldValueTooLong]`, a message that names the field and the limit ("Nota admite como
+  máximo 2.000 caracteres.") and `error.field: "textValue"`. It is checked before the DAL, whose own length check
+  answered a raw 500 `server_error` naming the column and echoing the value. Characters are counted as the DAL counts
+  them (UTF-16 units: an emoji counts as two).
 - **Clearing a value means deleting it.** An update that sends the typed field as `""`, blanks or `null` answers 422
   `business_rule` (`messageKeys: [ETGO_CustomFieldValueEmpty]`); send `DELETE .../attributeValue/<id>` instead. A
   value row always holds exactly one typed value.
@@ -367,9 +374,28 @@ caller of the header entity of an allowed window:
 - `_customFieldsVersion` is an opaque digest of the window's active definition ids and the id and `updated` of each of
   the record's active values (`CustomFieldValuesPayload#version`): it changes when a value is created, changed or
   deleted and when a definition is activated or deactivated, never otherwise. The public API puts it in the ETag.
+- On each row `_customFieldsEditable` (ETP-6747): whether the window's lock rule lets the record's values change now
+  (`AttributeTargetResolver#isEditable` with `CustomFieldTargets#lock`: always `true` for `NONE`; for `DOCUMENT` /
+  `PROCESSED` the record is read through the session and judged on its `DocStatus` / `Processed` columns). It is the
+  `editable` of "One record's custom fields" below, per row. The app's record tab (`CustomFieldsTab`) reads it; the
+  public API gateway does not expose it (not part of the `/api/v1` contract): the gateway builds a resource's
+  attributes only from the fields of its public manifest (`filterOutboundRecord` in `@etendo-ai/api-gateway-core`,
+  called by `toJsonApiResource` in `schema_forge/gateway/src/public-api/public-api.controller.ts`), and no manifest
+  maps `_customFieldsEditable`; `_customFieldsVersion` reaches the client only inside the ETag. Exact semantics:
+  - `DOCUMENT` (the default for a window without an explicit lock): `true` only when `DocStatus` is `DR` and, **if the
+    table has a `Processed` column**, it is not `Y`. A table without `Processed` is judged on `DocStatus` alone.
+  - `PROCESSED`: `true` only when `Processed` is not `Y`.
+  - It fails closed: a column the rule requires and the table lacks (`DocStatus` for `DOCUMENT`, `Processed` for
+    `PROCESSED`), or a record the session cannot read, gives `false`.
+  - **It reflects only the lock rule, never the role's window access.** A role with read-only access to the window
+    still gets `true` on a draft (or on any record of a `NONE` window); its write is refused by the record write
+    itself, which needs read-write access. A client must combine the flag with the window's access level to decide
+    whether to offer editing (the app's tab does: it is read-only without a locked hint when the window access is
+    read-only).
 - It never refuses, unlike `attrGrid`: with the flag off, on another entity or window, or on an error response it adds
   nothing (no `customFields` member). Its access is the record's window: the role needs no access to the Settings
-  window. It is served by `CustomFieldsListContributor` (`enrichList` / `enrichRead`) and on writes by the contributor
+  window. That is why the app's record tab reads and writes custom fields this way (ETP-6747): a manual role
+  without the Settings window (the `attribute-definition` spec) still fills the values of the windows it opens. It is served by `CustomFieldsListContributor` (`enrichList` / `enrichRead`) and on writes by the contributor
   below. It is not one of the attribute list parameters, so it is never refused on a read by id.
 
 **Write** — a REST `POST` / `PUT` / `PATCH` of that header entity (single, or a create inside `POST /sws/neo/batch`)
@@ -434,6 +460,7 @@ update and delete of a value through every path, the single-value endpoint and b
 | a key that is not a definition of the window (or another client's) | 422 `custom_field_unknown` (`ETGO_CustomFieldUnknown`) |
 | an inactive definition | 422 `business_rule` (`ETGO_CustomFieldDefinitionInactive`) |
 | malformed number or date | 422 `invalid_value` (`ETGO_CustomFieldInvalidNumber` / `ETGO_CustomFieldInvalidDate`) |
+| a text or list value longer than the text column, 2000 characters (ETP-6747) | 422 `invalid_value` (`ETGO_CustomFieldValueTooLong`, the message names the field and the limit) |
 | blank text, a non-string for `T`/`L` | 422 `business_rule` (`ETGO_CustomFieldValueEmpty` / `ETGO_CustomFieldValueTypeMismatch`) |
 | a list key that is not an active option | 422 `business_rule` (`ETGO_CustomFieldEnumValueNotOption`) |
 | `null` for an active mandatory field, or a write that leaves one without a value (ETP-6693) | 422 `business_rule` (`ETGO_CustomFieldMandatory`) |
