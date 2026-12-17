@@ -1342,6 +1342,14 @@ it never falls back to the session organization in silence. On a read (`GET`, an
 a write response) a param that is not a readable organization of the caller's client is ignored
 and the session organization is used, as when the param is absent.
 
+**E7/E8 only under IGIC (ETP-6727).** `TaxSifOverrideHandler` also refuses a `PUT`/`PATCH` whose
+body sets `etvfacExemptionCause` to `E7` or `E8` when the active VERI*FACTU config of the write
+organization's legal entity has a tax type other than `03` (IGIC), i.e. IVA or IPSI (AEAT
+*Validaciones* v1.2.2 §15.5): `400` with `ETGO_TaxExemptionCauseOnlyIgic`, before anything is
+written (neither the override nor `c_tax`). It applies on every channel (UI, REST, MCP). With no
+VERI*FACTU config, or if that lookup fails, the save is allowed; a `POST` is not checked (taxes
+are System rows), and the send-time validation still rejects E7/E8 outside IGIC.
+
 The rules below concern references supplied by the caller, separately from the target record.
 
 **References do not write secondary records.** Scalar FK values and direct `reference.id` keys
