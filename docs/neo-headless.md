@@ -982,9 +982,11 @@ exist in that database (a partial `update.database`, a push against an outdated 
 not applied). Reading the lazy column proxy threw Hibernate's `ObjectNotFoundException`, and the
 catch-all in `NeoFieldFilter.forEntity` answered with an inactive filter for the entity.
 
-**Behaviour now:** `NeoFieldFilter.resolveProperty` catches only `ObjectNotFoundException`, logs
-`WARN Skipping ETGO_SF_FIELD <id> of entity <dal entity>: its AD_COLUMN row does not exist (...)`
-and skips that one field; every other field keeps the filter active. Any other failure still logs
+**Behaviour now:** `NeoFieldFilter.resolveProperty` catches only `ObjectNotFoundException` and skips that one field;
+every other field keeps the filter active. The skip is reported at ERROR, once per (field, column)
+per hour per JVM, as
+`Skipping ETGO_SF_FIELD: its AD_COLUMN row does not exist [etgoSfFieldId=<id> adColumnId=<id> sfEntity=<name> dalEntity=<name> activeFields=<n>]`.
+See `docs/neo-field-orphan-ad-column.md` for the orphan SQL, the data fix and the monitor. Any other failure still logs
 the ERROR and disables the filter. Side effect: in an affected environment the entity goes from
 "unfiltered" to "filtered" (fewer keys, renamed keys, read-only protection), and the skipped field
 stays absent until the environment is repaired (`update.database` / import of the module).

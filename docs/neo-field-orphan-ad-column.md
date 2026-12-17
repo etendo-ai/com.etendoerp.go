@@ -44,4 +44,4 @@ SELECT count(*) FROM ad_column WHERE ad_column_id = 'AB30E5080A2D4BE89A3BDC0D2F9
 - Query: `logs("service:etendo-core status:error \"AD_COLUMN row does not exist\"").index("*").rollup("count").last("15m") > 0`
 - Optional pipeline category `error_known=neo-field-missing-column` matching the stable prefix
   `Skipping ETGO_SF_FIELD: its AD_COLUMN row does not exist`.
-- Until then, monitor 125091582 ("error NUEVO") already matches any ERROR.
+- Until then, monitor 125091582 ("error NUEVO") already matches any ERROR not classified as a known error (`@etendo.error_known:nuevo`).

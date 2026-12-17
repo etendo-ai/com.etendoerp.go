@@ -556,7 +556,7 @@ public class NeoFieldFilter {
   /**
    * Resolves the DAL {@link Property} for the given SF field, or returns {@code null}
    * if the field has no AD column or the column has no matching DAL property. A field whose
-   * {@code AD_COLUMN} row does not exist is skipped (WARN) so one orphan cannot disable the
+   * {@code AD_COLUMN} row does not exist is skipped (recorded and reported at ERROR by {@code logOrphanFields}) so one orphan cannot disable the
    * whole entity's filter.
    */
   private static Property resolveProperty(SFField sfField, Entity dalEntity, String dalEntityName,
