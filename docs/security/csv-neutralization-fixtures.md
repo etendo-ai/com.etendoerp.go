@@ -83,14 +83,14 @@ when its column is numeric AND its value is a plain number, `^-?\d+(\.\d+)?$` (o
 digits, optional dot decimals). Only that shape skips the table; it has no letters, so it cannot
 carry a function or DDE payload. The column type alone never skips it: in the Java export the type
 comes from the client's query string (`columns=key:Label:amount`). The plain number is then written
-in the request locale's decimal (`-57,27` for Spanish), unquoted.
+with a decimal comma (`-57,27`) in every UI language, unquoted.
 
-| Implementation | Numeric column | Input | Expected cell value (es_ES / en_US) |
+| Implementation | Numeric column | Input | Expected cell value (any UI language) |
 |---|---|---|---|
-| Java (`NeoExportTable.isNumberCell`) | `amount`, `decimal`, `price`, `quantity` | `-57.27` | `-57,27` / `-57.27` |
+| Java (`NeoExportTable.isNumberCell`) | `amount`, `decimal`, `price`, `quantity` | `-57.27` | `-57,27` |
 | Java | `amount` | `=SUM(A1)` | `'=SUM(A1)` (quoted) |
 | Java | any other type | `-57.27` | `'-57.27` (quoted) |
-| JS `csvNumber` / jsreport `csvNum` | the caller decides | `-57.27` | `-57,27` / `-57.27` |
+| JS `csvNumber` / jsreport `csvNum` | the caller decides | `-57.27` | `-57,27` |
 | JS `csvNumber` / jsreport `csvNum` | the caller decides | `-1+1` | `'-1+1` |
 
 The serialized fixtures additionally assert:
