@@ -390,8 +390,8 @@ class NeoCrudHandlerTest {
     }
 
     @Test
-    @DisplayName("ETP-6719: a GET export receives the request's Accept-Language header")
-    void getExportForwardsTheAcceptLanguageHeader() throws Exception {
+    @DisplayName("a GET export hands the hook response and query to the CSV service")
+    void getExportDelegatesToTheCsvService() throws Exception {
       SFSpec spec = mock(SFSpec.class);
       SFEntity entity = createMockEntity(true, false, false, false, false, false);
       Tab adTab = mock(Tab.class);
@@ -408,18 +408,16 @@ class NeoCrudHandlerTest {
       Map<String, String> query = new HashMap<>();
       query.put("export", "csv");
       when(servlet.extractQueryParams(any())).thenReturn(query);
-      when(request.getHeader("Accept-Language")).thenReturn("es-ES");
       NeoResponse hookResponse = NeoResponse.ok(new JSONObject());
       when(servlet.handleWithHooks(eq("orderHook"), any(), eq(request), eq(response)))
           .thenReturn(hookResponse);
 
       try (MockedStatic<NeoCsvExportService> csv = Mockito.mockStatic(NeoCsvExportService.class)) {
-        csv.when(() -> NeoCsvExportService.tryExport(any(), any(), any(), any())).thenReturn(true);
+        csv.when(() -> NeoCsvExportService.tryExport(any(), any(), any())).thenReturn(true);
 
         handler.handleWindowEntityCrud(spec, pathInfo, "GET", request, response);
 
-        csv.verify(() -> NeoCsvExportService.tryExport(eq(hookResponse), eq(query), eq("es-ES"),
-            eq(response)));
+        csv.verify(() -> NeoCsvExportService.tryExport(eq(hookResponse), eq(query), eq(response)));
       }
       verify(servlet, never()).writeResponse(any(), any());
     }

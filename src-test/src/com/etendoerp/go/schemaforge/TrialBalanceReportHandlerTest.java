@@ -115,13 +115,13 @@ class TrialBalanceReportHandlerTest {
   }
 
   @Test
-  @DisplayName("activity leaves O/R/C out by default and counts R/C before dateTo when asked")
+  @DisplayName("activity leaves O/R/C out by default and counts every O/R/C in the range when asked")
   void activityPredicateIsClassicByDefault() {
     String a = TrialBalanceReportHandler.ACTIVITY_PREDICATE;
 
     assertTrue(a.contains("NOT (fa.factaccttype = 'O' OR fa.factaccttype IN ('R', 'C'))"));
-    assertTrue(a.contains(":includeClosingEntries = true AND (fa.factaccttype NOT IN ('R', 'C') "
-        + "OR fa.dateacct < :dateTo)"));
+    assertTrue(a.contains("OR :includeClosingEntries = true"));
+    assertFalse(a.contains("< :dateTo"), "R/C dated on dateTo must count when the flag is on");
   }
 
   // -------------------------------------------------------------------------
