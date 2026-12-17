@@ -181,7 +181,6 @@ class InboxHistoryProximityTest {
     assertEquals(100.0, InboxHistoryProximity.similarityPercent("agua", "AGUA"), 0.0);
     assertEquals(0.0, InboxHistoryProximity.similarityPercent("", ""), 0.0);
     assertEquals(0.0, InboxHistoryProximity.similarityPercent("abc", "xyz"), 0.0);
-    // "agua": {"  a"," ag","agu","gua","ua "} against "agau": {"  a"," ag","aga","gau","au "}
     assertEquals(100.0 * 2 / 8, InboxHistoryProximity.similarityPercent("agua", "agau"), 1e-9);
   }
 

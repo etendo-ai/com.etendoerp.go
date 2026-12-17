@@ -33,7 +33,7 @@ import java.util.Optional;
  * {@link AddressState#UNKNOWN} / unknown flags, never an exception, because the review must still
  * answer. Nothing here creates or changes anything.</p>
  */
-public interface OcrLookups {
+public interface OcrLookups extends OcrSupplierMemory {
 
   /** A business partner as the selector lists it. */
   final class Party {
@@ -999,34 +999,6 @@ public interface OcrLookups {
    */
   default List<List<Candidate>> productCandidates(List<String> descriptions, int limit) {
     return productCandidates(descriptions);
-  }
-
-  /**
-   * Reads the product memory for OCR lines when their entity opts in.
-   *
-   * @param vendorId the linked vendor, nullable
-   * @param descriptions the source description of each OCR line
-   * @return an ordered list of matches for each line, or an empty optional when memory is disabled
-   */
-  default Optional<List<List<HistoryProduct>>> productHistory(String vendorId,
-      List<String> descriptions) {
-    return Optional.empty();
-  }
-
-  /**
-   * Reads the product memory by PROXIMITY (ETP-6364): the products the vendor booked for texts that
-   * differ from the line's only by period noise ("(13 días)" and "(30 días)", see
-   * {@link InboxHistoryProximity}). Asked only for the lines whose identical-text history
-   * ({@link #productHistory}) found nothing.
-   *
-   * @param vendorId the linked vendor, nullable
-   * @param descriptions the source description of each OCR line
-   * @return an ordered list of products for each line (empty when none is near), or an empty optional
-   *         when memory is disabled
-   */
-  default Optional<List<List<HistoryProduct>>> productHistoryNear(String vendorId,
-      List<String> descriptions) {
-    return Optional.empty();
   }
 
   /**

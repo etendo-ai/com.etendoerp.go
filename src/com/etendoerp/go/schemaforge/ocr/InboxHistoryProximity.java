@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import com.etendoerp.go.schemaforge.ocr.OcrLookups.HistoryProduct;
@@ -62,9 +63,14 @@ public final class InboxHistoryProximity {
   /** Most products returned per description, as for the identical-text history. */
   public static final int MAX_PRODUCTS = 3;
 
-  private static final Pattern PERIOD_NUMBER = Pattern.compile(
-      "(?<![\\p{L}\\p{N}])\\d+(?:[.,]\\d+)?(?=\\s*(?:dias?|mes|meses|semanas?|años?|anos?)"
-          + "(?![\\p{L}\\p{N}]))");
+  /** A number that does not continue a word or another number ("13", "0,5"). */
+  private static final Pattern NUMBER_START = Pattern.compile("(?<![\\p{L}\\p{N}])\\d+(?:[.,]\\d+)?");
+  /**
+   * A time unit ("dias", "mes", "semanas", "años") right after optional blanks and not continued by a
+   * letter or digit. CANON_EQ: the unit holds an n-tilde, so a decomposed one in the text still counts.
+   */
+  private static final Pattern TIME_UNIT = Pattern.compile(
+      "\\s*(?:dias?|mes(?:es)?|semanas?|a[ñn]os?)(?![\\p{L}\\p{N}])", Pattern.CANON_EQ);
   private static final Pattern TOKEN_SEPARATOR = Pattern.compile("[^\\p{L}\\p{N}]+");
   private static final String MASK = "#";
 
@@ -117,7 +123,47 @@ public final class InboxHistoryProximity {
      * @return the products, most frequent first, at most {@value #MAX_PRODUCTS}
      */
     public List<HistoryProduct> similar(String term) {
-      return similarIn(term, rows);
+      return similarIn(term);
+    }
+
+    private static boolean atLeast(Set<String> left, Set<String> right, int percent) {
+      int common = common(left, right);
+      int union = left.size() + right.size() - common;
+      return union > 0 && common * 100 >= percent * union;
+    }
+
+    private List<HistoryProduct> similarIn(String term) {
+      if (term == null || term.isEmpty()) {
+        return List.of();
+      }
+      String masked = mask(term);
+      Set<String> trigrams = trigrams(masked);
+      List<String> codes = codes(masked);
+      List<String> numbers = numbers(masked);
+      Map<String, int[]> counts = new LinkedHashMap<>();
+      Map<String, String> names = new LinkedHashMap<>();
+      Map<String, String> last = new LinkedHashMap<>();
+      for (Prepared row : rows) {
+        HistoryText text = row.text;
+        if (text.term.equals(term)) {
+          continue;
+        }
+        if (row.codes.equals(codes) && row.numbers.equals(numbers)
+            && atLeast(trigrams, row.trigrams, MIN_PERCENT)) {
+          counts.computeIfAbsent(text.productId, k -> new int[1])[0] += text.lineCount;
+          names.putIfAbsent(text.productId, text.productName);
+          last.merge(text.productId, text.lastDate, (a, b) -> a.compareTo(b) >= 0 ? a : b);
+        }
+      }
+      List<String> ids = new ArrayList<>(counts.keySet());
+      ids.sort(Comparator.comparing((String id) -> counts.get(id)[0]).reversed()
+          .thenComparing(last::get, Comparator.reverseOrder())
+          .thenComparing(Comparator.naturalOrder()));
+      List<HistoryProduct> out = new ArrayList<>();
+      for (String id : ids.subList(0, Math.min(ids.size(), MAX_PRODUCTS))) {
+        out.add(new HistoryProduct(id, names.get(id), counts.get(id)[0]));
+      }
+      return out;
     }
   }
 
@@ -164,40 +210,6 @@ public final class InboxHistoryProximity {
     return term == null || term.isEmpty() ? List.of() : prepare(corpus).similar(term);
   }
 
-  private static List<HistoryProduct> similarIn(String term, List<Prepared> rows) {
-    if (term == null || term.isEmpty()) {
-      return List.of();
-    }
-    String masked = mask(term);
-    Set<String> trigrams = trigrams(masked);
-    List<String> codes = codes(masked);
-    List<String> numbers = numbers(masked);
-    Map<String, int[]> counts = new LinkedHashMap<>();
-    Map<String, String> names = new LinkedHashMap<>();
-    Map<String, String> last = new LinkedHashMap<>();
-    for (Prepared row : rows) {
-      HistoryText text = row.text;
-      if (text.term.equals(term)) {
-        continue;
-      }
-      if (row.codes.equals(codes) && row.numbers.equals(numbers)
-          && atLeast(trigrams, row.trigrams, MIN_PERCENT)) {
-        counts.computeIfAbsent(text.productId, k -> new int[1])[0] += text.lineCount;
-        names.putIfAbsent(text.productId, text.productName);
-        last.merge(text.productId, text.lastDate, (a, b) -> a.compareTo(b) >= 0 ? a : b);
-      }
-    }
-    List<String> ids = new ArrayList<>(counts.keySet());
-    ids.sort(Comparator.comparing((String id) -> counts.get(id)[0]).reversed()
-        .thenComparing((String id) -> last.get(id), Comparator.reverseOrder())
-        .thenComparing(Comparator.naturalOrder()));
-    List<HistoryProduct> out = new ArrayList<>();
-    for (String id : ids.subList(0, Math.min(ids.size(), MAX_PRODUCTS))) {
-      out.add(new HistoryProduct(id, names.get(id), counts.get(id)[0]));
-    }
-    return out;
-  }
-
   /**
    * The text with its period noise masked: a number directly followed by a time unit becomes
    * {@code #} ("(13 dias)" gives "(# dias)").
@@ -206,7 +218,22 @@ public final class InboxHistoryProximity {
    * @return the masked text
    */
   static String mask(String normalized) {
-    return PERIOD_NUMBER.matcher(normalized).replaceAll(MASK);
+    Matcher number = NUMBER_START.matcher(normalized);
+    Matcher unit = TIME_UNIT.matcher(normalized);
+    StringBuilder out = new StringBuilder();
+    int copied = 0;
+    int from = 0;
+    while (from <= normalized.length() && number.find(from)) {
+      if (unit.region(number.end(), normalized.length()).lookingAt()) {
+        out.append(normalized, copied, number.start()).append(MASK);
+        copied = number.end();
+        from = copied;
+      } else {
+        // The number may still end a longer run ("12,5,5 años": "5 años" qualifies): retry one char on.
+        from = number.start() + 1;
+      }
+    }
+    return out.append(normalized, copied, normalized.length()).toString();
   }
 
   /** The tokens mixing letters and digits ("p1", "j629"), sorted so only the multiset counts. */
@@ -247,12 +274,6 @@ public final class InboxHistoryProximity {
     int common = common(left, right);
     int union = left.size() + right.size() - common;
     return union == 0 ? 0 : 100.0 * common / union;
-  }
-
-  private static boolean atLeast(Set<String> left, Set<String> right, int percent) {
-    int common = common(left, right);
-    int union = left.size() + right.size() - common;
-    return union > 0 && common * 100 >= percent * union;
   }
 
   private static int common(Set<String> left, Set<String> right) {

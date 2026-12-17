@@ -60,6 +60,7 @@ import com.etendoerp.go.schemaforge.ocr.OcrLookups.TaxAnswer;
  */
 final class OcrLineReview {
 
+  private static final String LINE_PREFIX = "line_";
   private static final String KEY_ID = "id";
   private static final String KEY_TYPE = "type";
   private static final String KEY_STATE = "state";
@@ -167,27 +168,39 @@ final class OcrLineReview {
       return;
     }
     // ETP-6364: the same decision as the invoice inbox, for a chosen vendor of an entity with memory.
-    Optional<List<List<HistoryProduct>>> history = memoryVendorId == null ? Optional.empty()
-        : lookups.productHistory(memoryVendorId, descriptions);
-    InboxProductDecision.Batch shared = history.isPresent()
-        ? InboxProductDecision.decideAll(lookups, memoryVendorId, history, descriptions) : null;
+    InboxProductDecision.Batch shared = sharedDecisions(memoryVendorId, descriptions);
     // ETP-6364: provisional only when the memory ran for a suggested vendor, never for a chosen one.
     boolean provisional = shared != null && chosenVendorId == null;
     List<List<Candidate>> candidates = shared == null ? lookups.productCandidates(descriptions)
         : List.of();
     for (int i = 0; i < items.size(); i++) {
-      ProductOutcome product;
-      if (shared != null) {
-        product = sharedProduct(i, shared.decisions().get(i));
-        if (provisional) {
-          product.decision.put(KEY_BASED_ON_SUGGESTED_VENDOR, true);
-        }
-      } else {
-        List<Candidate> forLine = i < candidates.size() ? candidates.get(i) : List.of();
-        product = legacyProduct(i, OcrJson.str(items.get(i), KEY_DESCRIPTION), forLine);
-      }
+      ProductOutcome product = shared != null ? provisionalOrChosen(i, shared, provisional)
+          : legacyProduct(i, OcrJson.str(items.get(i), KEY_DESCRIPTION), candidatesOf(candidates, i));
       reviewLine(i, items.get(i), product, locationId, invoiceDate);
     }
+  }
+
+  private static List<Candidate> candidatesOf(List<List<Candidate>> candidates, int index) {
+    return index < candidates.size() ? candidates.get(index) : List.of();
+  }
+
+  /** The shared decision of every line, {@code null} without a memory vendor or for an entity without memory. */
+  private InboxProductDecision.Batch sharedDecisions(String memoryVendorId,
+      List<String> descriptions) {
+    Optional<List<List<HistoryProduct>>> history = memoryVendorId == null ? Optional.empty()
+        : lookups.productHistory(memoryVendorId, descriptions);
+    return history.isPresent()
+        ? InboxProductDecision.decideAll(lookups, memoryVendorId, history, descriptions) : null;
+  }
+
+  /** The product of a line from the shared decision, flagged when the vendor is only a suggestion. */
+  private static ProductOutcome provisionalOrChosen(int index, InboxProductDecision.Batch shared,
+      boolean provisional) throws JSONException {
+    ProductOutcome product = sharedProduct(index, shared.decisions().get(index));
+    if (provisional) {
+      product.decision.put(KEY_BASED_ON_SUGGESTED_VENDOR, true);
+    }
+    return product;
   }
 
   private void reviewLine(int index, JSONObject item, ProductOutcome product, String locationId,
@@ -239,7 +252,7 @@ final class OcrLineReview {
         || kind == InboxProductDecision.Kind.EXACT;
     boolean typo = kind == InboxProductDecision.Kind.TYPO;
     boolean suggested = kind == InboxProductDecision.Kind.SUGGESTED || typo;
-    JSONObject decision = new JSONObject().put(KEY_ID, "line_" + index + "_product")
+    JSONObject decision = new JSONObject().put(KEY_ID, LINE_PREFIX + index + "_product")
         .put(KEY_TYPE, "product").put(KEY_INDEX, index)
         .put(KEY_STATE, stateOf(auto, suggested))
         .put(KEY_BLOCKING, !auto);
@@ -302,7 +315,7 @@ final class OcrLineReview {
 
   private JSONObject productDecision(int index, OcrProductMatch match, List<Candidate> candidates)
       throws JSONException {
-    JSONObject decision = new JSONObject().put(KEY_ID, "line_" + index + "_product")
+    JSONObject decision = new JSONObject().put(KEY_ID, LINE_PREFIX + index + "_product")
         .put(KEY_TYPE, "product").put(KEY_INDEX, index).put(KEY_STATE, match.state().code())
         .put(KEY_BLOCKING, match.state() != OcrProductMatch.State.AUTO_MATCHED);
     if (match.chosen() != null) {
@@ -334,7 +347,7 @@ final class OcrLineReview {
 
   private JSONObject taxDecision(int index, BigDecimal rate, String locationId, String invoiceDate)
       throws JSONException {
-    JSONObject decision = new JSONObject().put(KEY_ID, "line_" + index + "_tax")
+    JSONObject decision = new JSONObject().put(KEY_ID, LINE_PREFIX + index + "_tax")
         .put(KEY_TYPE, "tax").put(KEY_INDEX, index).put(KEY_BLOCKING, false);
     if (rate == null) {
       return decision.put(KEY_STATE, "no_rate").put(KEY_EXPLANATION, "No tax rate is printed on "
