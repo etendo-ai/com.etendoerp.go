@@ -18,6 +18,7 @@
 package com.etendoerp.go.schemaforge;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -113,9 +114,6 @@ public class TaxReportHandler implements NeoHandler {
 
   /** The {@code bpNameType} that reads {@code c_bpartner.name}, the Razón Social GO shows. */
   private static final String BP_NAME_COMMERCIAL = "commercial";
-
-  /** Amount columns run through C_CURRENCY_CONVERT_RATE: tax base, tax amount, document total. */
-  private static final int CONVERTED_AMOUNT_COLUMNS = 3;
 
   // ---- JSON field name constants ----
   private static final String F_TAX_NAME  = "taxName";
@@ -383,7 +381,9 @@ public class TaxReportHandler implements NeoHandler {
     appendOptionalFilters(sql, params, p);
     sql.append("ORDER BY t.name, bp.name, i.documentno");
 
-    return executeQuery(sql.toString(), params);
+    int scale = cc.convertCurrency ? NeoCurrencyPrecision.scaleOfCurrencyId(p.currencyId)
+        : TaxRow.NO_ROUNDING;
+    return executeQuery(sql.toString(), params, scale);
   }
 
   private static String resolveBpNameCol(String bpNameType) {
@@ -398,26 +398,33 @@ public class TaxReportHandler implements NeoHandler {
     String  taxBaseCol  = "it.taxbaseamt";
     String  taxAmtCol   = "it.taxamt";
     String  totalCol    = "i.grandtotal";
-    String  rateDocJoin = "";
+    String  rateJoin    = "";
   }
 
   // Amounts are stored in the DOCUMENT's currency, so invoices issued in a foreign
   // currency have to be converted to the currency the user picked before they can be
   // summed together. Without this, a USD invoice and a EUR invoice were added up raw.
   //
-  // Mirrors Etendo Classic's OBMTR30 Invoice Tax Report
-  // (com.etendoerp.verifactu.report.OBMTR30_InvoiceTaxReportJRCustom -> MTRRecord):
-  // same function, same arguments, and the same preference for an invoice-specific
-  // rate (c_conversion_rate_document) over the general one (c_conversion_rate).
-  // The conversion date is the report's own date column — accounting date by default —
-  // which is what Classic uses too, NOT dateinvoiced.
+  // ETP-6618 / ETP-6744 (CP-7): DELIBERATE DIVERGENCE from Etendo Classic's OBMTR30 Invoice Tax
+  // Report (org.openbravo.module.invoiceTaxReportEnhanced30, Utility.java), which rounds EVERY
+  // converted line through C_CURRENCY_CONVERT_RATE (ROUND(amount*rate, precision)) and then sums
+  // the rounded rows. Here the conversion is NOT rounded per line: the SQL returns the exact
+  // converted amount and the rounding happens ONCE per aggregate in Java, like the Modelo 303
+  // does per box (see TaxRow.rounded and sum). Two 21 % taxes of an invoice in USD (21.03 and
+  // 36.14, 1 EUR = 1.0754 USD) are 19.5555 + 33.6061 = 53.1616 -> 53.16, where per-line rounding
+  // gave 19.56 + 33.61 = 53.17. The rate lookup itself is the same as Classic's:
+  //   - the invoice-specific rate (c_conversion_rate_document, crd.rate) wins over the general
+  //     one, which is C_CURRENCY_RATE(from, to, date, NULL, client, '0') (rateType NULL = Spot,
+  //     org '0' = client level, both as OBMTR30 passes them);
+  //   - the conversion date is the report's own date column — accounting date by default —
+  //     NOT dateinvoiced, as Classic.
+  // The conversion keeps C_CURRENCY_CONVERT_RATE's shortcuts: a zero or NULL amount, or an
+  // invoice already in the target currency, is returned untouched (so no rate is looked up and
+  // none can be missing). C_CURRENCY_RATE raises the same 'no conversion rate' error the old
+  // call did, so a missing rate still fails the side with a 422 business_rule (ETP-6659).
   //
   // follow-up: Decide the tax report behaviour when an exchange rate is missing
   // (today a missing rate fails the side with a 422 business_rule, ETP-6659).
-  // Two behaviours of C_CURRENCY_CONVERT_RATE this relies on:
-  //   - source == target returns the amount untouched (invoices already in the target
-  //     currency keep their exact value, no rounding), and
-  //   - a NULL rate delegates to the standard c_conversion_rate lookup ('S'/Spot).
   // A NULL target currency would blank out every amount, so the raw columns are only
   // emitted when there is truly no currency to convert to — parseParams already fell back
   // to the org's general-ledger currency, then the client's, so in practice that is only the
@@ -429,15 +436,18 @@ public class TaxReportHandler implements NeoHandler {
       cc.taxBaseCol = currencyConvert("it.taxbaseamt", dateColumn);
       cc.taxAmtCol  = currencyConvert("it.taxamt",     dateColumn);
       cc.totalCol   = currencyConvert("i.grandtotal",  dateColumn);
-      // Constrained to this invoice's exact currency pair so the join can never match
-      // more than one row and silently duplicate the invoice (which would inflate every
-      // total). Classic instead lets the join fan out and filters afterwards in its
+      // cv carries the target currency and the client ONCE (two placeholders), so the three
+      // converted columns and the document-rate join read them instead of binding them again.
+      // The document-rate join is constrained to this invoice's exact currency pair so it can
+      // never match more than one row and silently duplicate the invoice (which would inflate
+      // every total). Classic instead lets the join fan out and filters afterwards in its
       // WHERE; restricting it here is equivalent for a matching rate and safer.
-      cc.rateDocJoin =
+      cc.rateJoin =
+          "  CROSS JOIN (SELECT CAST(? AS VARCHAR) AS cur_to, CAST(? AS VARCHAR) AS client_id) cv " +
           "  LEFT JOIN c_conversion_rate_document crd " +
           "    ON crd.c_invoice_id      = i.c_invoice_id " +
           "   AND crd.c_currency_id     = i.c_currency_id " +
-          "   AND crd.c_currency_id_to  = ? " +
+          "   AND crd.c_currency_id_to  = cv.cur_to " +
           "   AND crd.isactive          = 'Y' ";
     }
     return cc;
@@ -499,11 +509,11 @@ public class TaxReportHandler implements NeoHandler {
         "  LEFT JOIN c_location loc ON loc.c_location_id = bpl.c_location_id " +
         "  LEFT JOIN c_country ctry ON ctry.c_country_id = loc.c_country_id " +
         "  LEFT JOIN c_region reg   ON reg.c_region_id = loc.c_region_id " +
-        cc.rateDocJoin +
-        // Placed AFTER rateDocJoin on purpose: placeholders are positional (see
+        cc.rateJoin +
+        // Placed AFTER rateJoin on purpose: placeholders are positional (see
         // appendBaseParams' comment), so this '?' must land between the conversion
         // params and the WHERE params. Putting the join up next to c_country instead
-        // would silently shift every conversion binding by one.
+        // would silently shift every conversion binding by two.
         "  LEFT JOIN c_country_trl ctryt ON ctryt.c_country_id = ctry.c_country_id " +
         "    AND ctryt.ad_language = ? " +
         // Same positional-param discipline as ctryt above — this join and its
@@ -521,19 +531,16 @@ public class TaxReportHandler implements NeoHandler {
     );
   }
 
-  // Placeholders are positional, and the conversion ones live in the SELECT list and
-  // the join — both of which come BEFORE the WHERE — so they must be bound first.
-  // Order: (currency, client) per converted column, in SELECT order, then the join's
-  // target currency, then the c_country_trl language, then the WHERE params.
+  // Placeholders are positional, and the conversion ones live in the FROM clause (the cv
+  // derived table, the SELECT list has none) — which comes BEFORE the WHERE — so they must be
+  // bound first. Order: (target currency, client) once, then the c_country_trl language, then
+  // the ad_ref_list_trl language, then the WHERE params.
   private static void appendBaseParams(ConversionClauses cc, String isSOTrx, ReportParams p,
       List<Object> params) {
     String clientId = OBContext.getOBContext().getCurrentClient().getId();
     if (cc.convertCurrency) {
-      for (int i = 0; i < CONVERTED_AMOUNT_COLUMNS; i++) {
-        params.add(p.currencyId);
-        params.add(clientId);
-      }
       params.add(p.currencyId);
+      params.add(clientId);
     }
 
     // c_country_trl's language (ETP-5013) — the GO locale NeoAuthenticator already
@@ -577,7 +584,8 @@ public class TaxReportHandler implements NeoHandler {
   }
 
 
-  private static List<TaxRow> executeQuery(String sql, List<Object> params) throws SQLException, JSONException {
+  private static List<TaxRow> executeQuery(String sql, List<Object> params, int scale)
+      throws SQLException, JSONException {
     Connection conn = OBDal.getInstance().getConnection();
     List<TaxRow> rows = new ArrayList<>();
 
@@ -587,14 +595,14 @@ public class TaxReportHandler implements NeoHandler {
       }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          rows.add(mapRow(rs));
+          rows.add(mapRow(rs, scale));
         }
       }
     }
     return rows;
   }
 
-  private static TaxRow mapRow(ResultSet rs) throws JSONException, SQLException {
+  private static TaxRow mapRow(ResultSet rs, int scale) throws JSONException, SQLException {
     TaxRow row         = new TaxRow();
     row.taxId          = rs.getString("tax_id");
     row.taxName        = rs.getString("tax_name");
@@ -616,6 +624,7 @@ public class TaxReportHandler implements NeoHandler {
     row.taxBaseAmt     = nullSafe(rs.getBigDecimal("tax_base_amt"));
     row.taxAmt         = nullSafe(rs.getBigDecimal("tax_amt"));
     row.totalAmt       = nullSafe(rs.getBigDecimal("total_amt"));
+    row.scale          = scale;
     return row;
   }
 
@@ -695,9 +704,9 @@ public class TaxReportHandler implements NeoHandler {
       doc.put(F_PARTNER,   r.bPartner);
       doc.put("bpCountry", r.bpCountry);
       doc.put("bpRegion",  r.bpRegion);
-      doc.put(F_TAX_BASE,  r.taxBaseAmt);
-      doc.put(F_TAX_AMT,   r.taxAmt);
-      doc.put(F_TOTAL_AMT, r.totalAmt);
+      doc.put(F_TAX_BASE,  r.rounded(r.taxBaseAmt));
+      doc.put(F_TAX_AMT,   r.rounded(r.taxAmt));
+      doc.put(F_TOTAL_AMT, r.rounded(r.totalAmt));
       docs.put(doc);
     }
     return docs;
@@ -865,24 +874,25 @@ public class TaxReportHandler implements NeoHandler {
   }
 
   /**
-   * Wraps an amount column in the standard Openbravo currency conversion, from the
-   * invoice's own currency to the currency selected in the report filter.
+   * Converts an amount column from the invoice's own currency to the report's target currency
+   * WITHOUT rounding (ETP-6618): the exact {@code amount * rate}, so the aggregates can be rounded
+   * once. Same rate as {@code C_CURRENCY_CONVERT_RATE} (see the comment above
+   * {@link #buildConversionClauses}), same shortcuts: a NULL or zero amount, or an invoice already
+   * in the target currency, is returned untouched and looks up no rate.
    *
-   * <p>Argument order is fixed by the function's signature
-   * (src-db/database/model/functions/C_CURRENCY_CONVERT_RATE.xml):
-   * {@code (amount, currencyFrom, currencyTo, date, rateType, client, org, rate)}.
-   * {@code rateType} is NULL so the lookup falls back to Spot, and {@code org} is '0'
-   * (client level) — both matching what Classic's OBMTR30 report passes.
-   *
-   * <p>Emits two positional placeholders: the target currency and the client id.
+   * <p>Reads {@code cv.cur_to} and {@code cv.client_id} from the derived table of
+   * {@link #buildConversionClauses} and the document rate from {@code crd}; emits no placeholder.
    *
    * @param amountExpr column holding the amount in the document's currency
    * @param dateColumn date the exchange rate is looked up at — the report's own date
    *                   column, so it follows the "Date Type" filter just like Classic
    */
   private static String currencyConvert(String amountExpr, String dateColumn) {
-    return "C_CURRENCY_CONVERT_RATE(" + amountExpr + ", i.c_currency_id, ?, "
-        + dateColumn + ", NULL, ?, '0', crd.rate)";
+    return "CASE WHEN COALESCE(" + amountExpr + ", 0) = 0 OR i.c_currency_id = cv.cur_to "
+        + "THEN " + amountExpr + " "
+        + "ELSE " + amountExpr + " * COALESCE(crd.rate, "
+        + "C_CURRENCY_RATE(i.c_currency_id, cv.cur_to, " + dateColumn
+        + ", NULL, cv.client_id, '0')) END";
   }
 
   /**
@@ -1003,7 +1013,8 @@ public class TaxReportHandler implements NeoHandler {
       }
       total = total.add(val);
     }
-    return total;
+    // ETP-6618: the rows hold the exact converted amounts; the aggregate is rounded ONCE here.
+    return rows.isEmpty() ? total : TaxRow.roundOnce(total, rows.get(0).scale);
   }
 
   private static BigDecimal nullSafe(BigDecimal v) {
@@ -1092,8 +1103,32 @@ public class TaxReportHandler implements NeoHandler {
     String     docIsRectificative;
     String     docDate;
     String     acctDate;
+    /** Exact converted amounts (ETP-6618): never rounded per row; see {@link #rounded}. */
     BigDecimal taxBaseAmt;
     BigDecimal taxAmt;
     BigDecimal totalAmt;
+    /** Decimals the amounts are shown / totalled at: the target currency's, or no rounding. */
+    int        scale = NO_ROUNDING;
+
+    /** {@link #scale} of a report with no target currency: amounts are left as they are. */
+    static final int NO_ROUNDING = Integer.MAX_VALUE;
+
+    /**
+     * {@code v} rounded to the report currency's precision, HALF_UP, only when it has more
+     * decimals (so an amount already in that currency is left exactly as stored). Every total is
+     * {@code roundOnce(sum of the exact amounts)}; a detail row is shown with this too.
+     *
+     * @param v the exact amount, or {@code null}
+     * @param scale decimals to round to, or {@link #NO_ROUNDING}
+     * @return the rounded amount, {@code null} when {@code v} is
+     */
+    static BigDecimal roundOnce(BigDecimal v, int scale) {
+      return v != null && v.scale() > scale ? v.setScale(scale, RoundingMode.HALF_UP) : v;
+    }
+
+    /** This row's amount {@code v} as shown: see {@link #roundOnce}. */
+    BigDecimal rounded(BigDecimal v) {
+      return roundOnce(v, scale);
+    }
   }
 }
