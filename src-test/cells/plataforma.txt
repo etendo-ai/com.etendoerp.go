@@ -502,6 +502,7 @@ com.etendoerp.go.schemaforge.NeoSessionAccountIdentityTest
 com.etendoerp.go.schemaforge.NeoSessionBrandingUpdatedTest
 com.etendoerp.go.schemaforge.NeoSimSearchEndpointTest
 com.etendoerp.go.schemaforge.NeoSingleFieldDefaultTest
+com.etendoerp.go.schemaforge.NeoSlowRequestDetailTest
 com.etendoerp.go.schemaforge.NeoStagedAttachmentTest
 com.etendoerp.go.schemaforge.NeoStagedDocumentsTest
 com.etendoerp.go.schemaforge.NeoSubEndpointDispatcherTest
@@ -692,6 +693,7 @@ com.etendoerp.go.support.SupportJiraWebhookHandlerTest
 com.etendoerp.go.support.SupportRegexRewritesTest
 com.etendoerp.go.support.SupportRoadmapTest
 com.etendoerp.go.support.SupportUserFeaturesTest
+com.etendoerp.go.supportaccess.JdbcSupportAccessStoreTest
 com.etendoerp.go.supportaccess.SupportAccessGuardTest
 com.etendoerp.go.supportaccess.SupportAccessServiceTest
 com.etendoerp.go.supportaccess.SupportHandoffServiceTest
