@@ -24,9 +24,14 @@ import java.time.format.DateTimeParseException;
 import java.util.Date;
 import java.util.regex.Pattern;
 
+import org.openbravo.base.model.ModelProvider;
+
+import com.etendoerp.go.schemaforge.data.ETGOAttrRecordValue;
+
 /**
  * Pure type rules for window-scoped custom fields. Every refusal is a {@code neo_hints} message key: the event
  * handlers throw it as a {@code MessageKeyedException}, which NEO answers 422 with the key in {@code messageKeys}.
+ * The one model read is {@link #textValueMaxLength()}, the length of the text value column.
  */
 public final class ConfigurableAttributeRules {
 
@@ -61,6 +66,11 @@ public final class ConfigurableAttributeRules {
   public static final String MSG_VALUE_TYPE_MISMATCH = "ETGO_CustomFieldValueTypeMismatch";
   /** No value, or an empty/blank text: a value is cleared by deleting it. */
   public static final String MSG_VALUE_EMPTY = "ETGO_CustomFieldValueEmpty";
+  /**
+   * ETP-6747: a text or list value longer than the text value column ({@link #textValueMaxLength()}); {0} the field
+   * name, {1} the maximum number of characters.
+   */
+  public static final String MSG_VALUE_TOO_LONG = "ETGO_CustomFieldValueTooLong";
   /** The date text is not a real yyyy-MM-dd date. */
   public static final String MSG_INVALID_DATE = "ETGO_CustomFieldInvalidDate";
   /** The number text is not a number. */
@@ -198,6 +208,33 @@ public final class ConfigurableAttributeRules {
       return MSG_INVALID_DATE;
     }
     return null;
+  }
+
+  /**
+   * The most characters a text or list value holds: the field length of {@code textValue} in the model
+   * ({@code ETGO_ATTR_RECORD_VALUE.VALUE_TEXT}). Read from the model, not repeated here, so a wider column needs no
+   * code change. The DAL refuses a longer value with a raw "Value too long" exception that names the column and
+   * echoes the value: every write path checks {@link #checkTextLength} before it sets the value.
+   *
+   * @return the field length of the text value column
+   */
+  public static int textValueMaxLength() {
+    return ModelProvider.getInstance()
+        .getEntity(ETGOAttrRecordValue.ENTITY_NAME)
+        .getProperty(ETGOAttrRecordValue.PROPERTY_TEXTVALUE)
+        .getFieldLength();
+  }
+
+  /**
+   * ETP-6747: checks that a text fits the text value column. Counts as the DAL does ({@link String#length()}), so a
+   * text this accepts is never refused by the DAL.
+   *
+   * @param text      the text as sent, or {@code null}; anything but a {@code String} is left to the type checks
+   * @param maxLength the most characters accepted, see {@link #textValueMaxLength()}
+   * @return {@link #MSG_VALUE_TOO_LONG}, or null when the text fits or is not a text
+   */
+  public static String checkTextLength(Object text, int maxLength) {
+    return text instanceof String && ((String) text).length() > maxLength ? MSG_VALUE_TOO_LONG : null;
   }
 
   private static boolean isDecimal(Object value) {

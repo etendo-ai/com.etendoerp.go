@@ -32,6 +32,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -286,6 +289,56 @@ class TaxSifOverrideHandlerTest {
 
     // null tells the caller "let the default CRUD process the (now SIF-free) remaining body".
     assertNull(result);
+  }
+
+  // ── handle() — E7/E8 only with VERI*FACTU tax type IGIC (ETP-6727) ──────────
+
+  /** Stubs the VERI*FACTU tax type of the write organization's legal entity. */
+  private void stubVerifactuTaxType(String taxType) throws Exception {
+    OBDal readOnlyDal = mock(OBDal.class);
+    Connection connection = mock(Connection.class);
+    PreparedStatement statement = mock(PreparedStatement.class);
+    ResultSet resultSet = mock(ResultSet.class);
+    obDalStatic.when(OBDal::getReadOnlyInstance).thenReturn(readOnlyDal);
+    when(readOnlyDal.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(argThat(sql -> sql.contains("FROM etvfac_verifactu_config"))))
+        .thenReturn(statement);
+    when(statement.executeQuery()).thenReturn(resultSet);
+    when(resultSet.next()).thenReturn(taxType != null);
+    when(resultSet.getString(1)).thenReturn(taxType);
+  }
+
+  /**
+   * ETP-6727 repro: AEAT Validaciones v1.2.2 §15.5 accepts exemption causes E7 and E8 only with
+   * tax type 03 (IGIC). An agent saved E7 through the MCP for an organization whose VERI*FACTU
+   * configuration declares IPSI (02); the invoice later failed at send time. The write is
+   * refused with a 400 and nothing is stored, neither the override nor the plain c_tax field.
+   */
+  @Test
+  void handleRefusesExemptionCauseE7WhenTheVerifactuTaxTypeIsNotIgic() throws Exception {
+    stubUpsertQuery();
+    stubVerifactuTaxType("02");
+    JSONObject body = new JSONObject().put("name", "IPSI exento")
+        .put("etvfacExemptionCause", "E7");
+
+    NeoResponse result = handler.handle(patchContext(body).build());
+
+    assertEquals(400, result.getHttpStatus());
+    assertEquals("ETGO_TaxExemptionCauseOnlyIgic", result.getBody().getJSONObject("error")
+        .getJSONArray("messageKeys").getString(0));
+    verify(mockSession, never()).createNativeQuery(
+        argThat(sql -> sql != null && sql.startsWith("INSERT INTO etsg_tax_sif_config")));
+  }
+
+  /** ETP-6727: E8 under an IGIC VERI*FACTU configuration is saved as before. */
+  @Test
+  void handleAcceptsExemptionCauseE8WhenTheVerifactuTaxTypeIsIgic() throws Exception {
+    NativeQuery<?> upsertQuery = stubUpsertQuery();
+    stubVerifactuTaxType("03");
+
+    handler.handle(patchContext(new JSONObject().put("etvfacExemptionCause", "E8")).build());
+
+    verify((NativeQuery) upsertQuery).setParameter("em_etvfac_exemption_cause", "E8");
   }
 
   // ── consumesTargetWrite() — ETP-6062 ─────────────────────────────────────────
