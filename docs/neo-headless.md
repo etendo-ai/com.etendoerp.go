@@ -971,6 +971,35 @@ way would be a write permission grant, not a response projection, so the two are
 separate. `queryParams` is `null` for every existing 2-arg call site (write paths, tests), which is
 a no-op for `includeRequestedExtraProperties`.
 
+#### 4.3.5b A field whose `AD_COLUMN` row is missing is skipped, not the whole entity's filter (ETP-6703)
+
+**Symptom:** `Error building field filter for entity header: No row with the given identifier exists`
+logged repeatedly, and the entity served with no field filtering at all (no hiding, no API-key
+renaming, no read-only protection, no IMP-28 clause-2 rejection).
+
+**Cause:** an `ETGO_SF_FIELD` row whose `AD_COLUMN_ID` points to an `AD_COLUMN` row that does not
+exist in that database (a partial `update.database`, a push against an outdated module, the FK
+not applied). Reading the lazy column proxy threw Hibernate's `ObjectNotFoundException`, and the
+catch-all in `NeoFieldFilter.forEntity` answered with an inactive filter for the entity.
+
+**Behaviour now:** `NeoFieldFilter.resolveProperty` catches only `ObjectNotFoundException`, logs
+`WARN Skipping ETGO_SF_FIELD <id> of entity <dal entity>: its AD_COLUMN row does not exist (...)`
+and skips that one field; every other field keeps the filter active. Any other failure still logs
+the ERROR and disables the filter. Side effect: in an affected environment the entity goes from
+"unfiltered" to "filtered" (fewer keys, renamed keys, read-only protection), and the skipped field
+stays absent until the environment is repaired (`update.database` / import of the module).
+
+Find orphans with:
+
+```sql
+SELECT f.etgo_sf_field_id, f.ad_column_id
+FROM etgo_sf_field f LEFT JOIN ad_column c ON c.ad_column_id = f.ad_column_id
+WHERE f.ad_column_id IS NOT NULL AND c.ad_column_id IS NULL;
+```
+
+Other readers of `SFField.getADColumn()` (MCP schema building, defaults, selectors) are not
+guarded yet: follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows.
+
 #### 4.3.6 An `@SQL=` foreign-key default never resolves to another tenant's row (ETP-5682)
 
 Some core `AD_Column` defaults query a client-scoped table with no `AD_Client_ID` filter. The one
