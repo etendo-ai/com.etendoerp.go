@@ -6,7 +6,9 @@
 # Tests comunes a ventas y compras (src-test/cells/compartidos/ventas-compras.txt)
 @incluye ventas-compras
 
-# --- con mocks (79)
+# --- con mocks (81)
+com.etendoerp.go.inboundmail.InboundMimeMessageTest
+com.etendoerp.go.inboundmail.InvoiceMailSettingsEndpointTest
 com.etendoerp.go.schemaforge.AgingPayableReportHandlerTest
 com.etendoerp.go.schemaforge.CreateGoodsReceiptHandlerTest
 com.etendoerp.go.schemaforge.CreatePurchaseInvoiceHandlerTest

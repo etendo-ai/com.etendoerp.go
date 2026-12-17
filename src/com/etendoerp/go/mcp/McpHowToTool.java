@@ -157,7 +157,8 @@ final class McpHowToTool {
    * @return the MCP tool result
    */
   static JSONObject handle() {
-    return handle(McpRoutinesFlag.isEnabled(), () -> new McpRoutineJdbcStore().list(Owner.current()));
+    return handle(McpToolProfile.routinesOffered(),
+        () -> new McpRoutineJdbcStore().list(Owner.current()));
   }
 
   /**

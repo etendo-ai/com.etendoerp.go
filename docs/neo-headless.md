@@ -499,7 +499,7 @@ Optional query params (all but `export` are optional):
 | `filename=Name` | Download filename. The extension always follows the **format**, not the request: `filename=contacts-export.csv` with `export=xlsx` streams `contacts-export.xlsx`. The client deliberately sends one name for both formats, since the format is chosen at click time. |
 | `valueMaps={"col":{"raw":"Label"}}` | Per-column value translation, applied after the value is read and formatted. Lets a caller export an AD-coded column as the word a human reads — and re-types on an import round trip — instead of its stored code (`etgoIsperson` `false` → `Empresa`, `oBTIKTaxIDKey` `6` → `Otro documento probatorio`). A value with no entry is written unchanged; a **blank cell is never translated** (empty means "this row says nothing about the field", which is how the import reads it back); malformed JSON degrades to raw codes rather than failing the export. |
 
-**Locale and number cells (ETP-6719).** The CSV follows the request's raw `Accept-Language` (the UI locale the frontend sends on every call): Spanish (`es_*`) writes `;` between columns and `,` as the decimal, anything else `,` and `.`; the file starts with the UTF-8 BOM. A cell in an `amount`/`decimal`/`price`/`quantity` column whose value is a plain number (`-?\d+(\.\d+)?`, after `BigDecimal.toPlainString`) is written unquoted and **not** formula-neutralized, so `-57,27` stays a number; the type alone never skips the neutralization (`NeoExportTable.isNumberCell`), since it comes from the query string.
+**Separator and number cells (ETP-6719).** The CSV always writes `;` between columns and `,` as the decimal, whatever the UI language (QA: the CSV must not depend on the language; `Accept-Language` is no longer read); the file starts with the UTF-8 BOM. A cell in an `amount`/`decimal`/`price`/`quantity` column whose value is a plain number (`-?\d+(\.\d+)?`, after `BigDecimal.toPlainString`) is written unquoted and **not** formula-neutralized, so `-57,27` stays a number; the type alone never skips the neutralization (`NeoExportTable.isNumberCell`), since it comes from the query string.
 
 **xlsx specifics (ETP-4997).** `export=xlsx` is served by `NeoXlsxExportWriter` (`SXSSFWorkbook`, sliding row window, so a 5000-row export never materializes in the JVM). Three properties a caller can rely on, and a maintainer must not break:
 
@@ -11233,6 +11233,15 @@ the class javadoc in `YearCloseHandler.java` for the complete rationale. Treat t
 last-resort pattern, not a default — only reach for it once you've confirmed (not assumed) that
 `CallProcess` genuinely has no path for the process in question.
 
+**Fiscal-year duplicate refusal (ETP-6112).** `YearCloseHandler` checks the `C_YEAR_NAME` unique
+constraint (calendar + year) before writing, so the INSERT never runs and Hibernate no longer
+logs the `23505` as ERROR. Same body on REST and MCP (MCP flattens it as usual), so no §4.12.9
+divergence.
+
+| Rule | When | Answer |
+|---|---|---|
+| no other year of the same calendar has this `fiscalYear` (trimmed, which is also what is persisted) | create; update only when the body carries `fiscalYear` (excludes its own record; the calendar comes from the stored year) | 409, `duplicate_key`, `messageKeys: ["ETGO_FiscalYearDuplicate"]`, `messageParams.fiscalYear`, message `Fiscal year <fy> already exists.`, and a mandatory `hint` (the MCP handler-error path adds no default hint for `duplicate_key`). No AD_MESSAGE row: the key is only an identity |
+
 **Advanced pattern — hand-writing into a table an engine owns (`ProductCostingHandler`, ETP-5245):**
 `M_Costing` is the costing engine's own table. Exposing its tab for manual entry (the Product
 window's Cost tab) is only safe because the handler forces every column whose value is not the
@@ -13511,8 +13520,8 @@ table already uses — adding a spec/entity row did not change that report's acc
 added a second, MCP-reachable way to run it. **Drift risk:** each is now a dual implementation
 (Node/SQL-placeholder for the SPA, Java/bind-parameter for MCP) of the same query.
 ETP-6065 (Classic year-close semantics): `generate_report_trial_balance` takes `includeClosingEntries`
-(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, except R/C dated
-on or after `dateTo`), and `generate_balance_sheet` counts R/C entries only when dated before each end
+(default false: movements exclude O/R/C entries; true counts O/R/C inside the range, those dated
+`dateTo` included), and `generate_balance_sheet` counts R/C entries only when dated before each end
 date in force; both mirror `report-contract.json`. `generate_report_general_ledger` lists every entry type.
 `report-trial-balance` additionally ports `report-grouping.js`'s row-folding post-processing (as
 `TrialBalanceFolding`); `report-journal-entries` nests its own flat SQL result into one object per
@@ -15999,7 +16008,15 @@ holds anything there (0, the VAT rate alone, the net of both): reading it showed
 -15%R» (parent rate 21) and persisted the bare net on «21%-24%R» (parent rate 0), on REST, MCP and
 the UI alike. The gross is `net × (1 + Σ children / 100)` rounded once, so it can differ by a cent
 from the order's tax lines, where core rounds each child on its own. Lines saved before the fix keep
-their stored gross until edited.
+their stored gross until edited (known limitation, no data-fix).
+
+**Invoices generated from a document (ETP-6323, QA CP-13).** The same rate applies when an
+invoice is generated from a quote, order or shipment: `InvoiceFromOrderSupport#calculateLineGross`
+(which backs `ensureLineGrossAmounts` and the line-gross fill of the generation actions) uses
+`TaxAmountCalculator.lineRate` instead of the tax's own `Rate`, so 100,00 under «21% -15%R» gives
+106,00 (before: 121,00) and 3 × 50 − 10 % under «21%-24%R» gives 130,95 (before: 135,00). The
+helper is shared by `CreateDraftInvoiceHandler`, `CreatePurchaseInvoiceHandler`, `ImportOriginInvoiceLinesHandler`, `AbstractInvoiceLineImportHandler` and `ReturnInvoiceSupport`; plain
+taxes are unchanged. Lines generated or saved before the fix keep their stored gross until edited.
 
 ##### Changing the product of a line (ETP-6107)
 
@@ -19897,6 +19914,15 @@ off the tool is neither listed nor routed (`tool_disabled`). Design and decision
 and `run` take `return`, and a step with `etendo_action` is planned and confirmed on every call (see **Plan and
 confirm** below), with the rules of §4.12.47. They first shipped as the `steps` form of `etendo_batch`
 (ETP-6567), which ETP-6694 removed together with its flag `mcp-batch-steps`.
+
+**Not on the directory connector (ETP-6583).** The connector listed in the Claude and ChatGPT directories
+points at `/mcp?profile=directory` (`McpToolProfile`): only the tools those directories approved. Both refuse a
+single tool that runs reads and writes of any kind, so under that profile `etendo_routine` is not listed whatever
+its flag says, a call by name answers `tool_disabled` (`McpRouterErrorBodies.routinesNotOffered`),
+`etendo_how_to` carries neither the routines guide nor the routines in its description, and `etendo_batch` stops
+pointing at it. The profile is read from the query string on every request and cleared when the request ends;
+without it (or with any other value, the match is exact) the flag alone decides. Adding a tool to this profile
+changes the listed connector, which the directories must review again.
 
 | `mode` | Arguments | What it does |
 |---|---|---|
