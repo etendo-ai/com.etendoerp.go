@@ -23,6 +23,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.text.Normalizer;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -34,7 +35,7 @@ final class InboundMailStore {
 
   enum State {
     READY, INVALID_ALIAS, AMBIGUOUS_ALIAS, REJECTED_AUTHENTICATION, REJECTED_CONTENT,
-    INDETERMINATE, MISSING_NOTIFICATION, DELIVERED
+    INDETERMINATE, MISSING_NOTIFICATION, DELIVERED, REJECTED_INVOICE, DELIVERY_FAILED
   }
 
   record Organization(String clientId, String orgId) {
@@ -54,8 +55,11 @@ final class InboundMailStore {
   Receipt register(Connection connection, String environment, SesReceipt notification)
       throws SQLException {
     Route route = resolve(connection, notification);
+    // A nonexistent mailbox needs only an idempotency record, never the SMTP envelope.
+    String recipients = route.state() == State.INVALID_ALIAS ? null
+        : new JSONArray(notification.recipients()).toString();
     return save(connection, environment, notification.messageId(), notification.objectKey(),
-        new JSONArray(notification.recipients()).toString(), route.state(), route.organization());
+        recipients, route.state(), route.organization());
   }
 
   Receipt registerMissingNotification(Connection connection, String environment, String messageId,
@@ -143,26 +147,148 @@ final class InboundMailStore {
     }
   }
 
-  /** Generate an opaque stable alias on first enablement and retain it across disablement. */
-  String enableAlias(Connection connection, Organization organization, String domain)
-      throws SQLException {
-    String normalizedDomain = domain.toLowerCase(Locale.ROOT);
-    if (normalizedDomain.length() > 221
-        || !normalizedDomain.matches("[a-z0-9-]++(?:\\.[a-z0-9-]++)++")) {
+  static final class AliasTaken extends SQLException {
+    private static final long serialVersionUID = 1L;
+  }
+
+  private static int maxLength(String domain) {
+    if (domain.length() > 221 || !domain.matches("[a-z0-9-]++(?:\\.[a-z0-9-]++)++")) {
       throw new IllegalArgumentException("Invalid inbound mail domain");
     }
+    return Math.min(64, 253 - domain.length());
+  }
+
+  static String localPart(String value, String domain) {
+    String normalized = value.trim().toLowerCase(Locale.ROOT);
+    if (normalized.length() > maxLength(domain)
+        || !normalized.matches("[a-z0-9]++(?:[._-][a-z0-9]++)*+")) {
+      throw new IllegalArgumentException("Invalid mail alias");
+    }
+    return normalized;
+  }
+
+  static String candidate(String name, String domain, int attempt) {
+    String slug = Normalizer.normalize(name, Normalizer.Form.NFKD)
+        .toLowerCase(Locale.ROOT).replaceAll("\\p{M}+", "")
+        .replaceAll("[^a-z0-9]+", ".").replaceAll("^\\.|\\.$", "");
+    if (slug.isEmpty()) {
+      slug = "invoices";
+    }
+    String suffix = attempt == 1 ? "" : "." + attempt;
+    int length = Math.min(slug.length(), maxLength(domain) - suffix.length());
+    return slug.substring(0, length).replaceFirst("\\.$", "") + suffix;
+  }
+
+  private static boolean taken(Connection connection, Organization scope, String address)
+      throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement("""
+        SELECT 1 FROM (
+          SELECT ad_client_id, ad_org_id FROM etgo_mail_alias WHERE address = ?
+          UNION ALL
+          SELECT ad_client_id, ad_org_id FROM etgo_mail_reservation WHERE address = ?
+        ) owners WHERE ad_client_id <> ? OR ad_org_id <> ?
+        """)) {
+      statement.setString(1, address);
+      statement.setString(2, address);
+      statement.setString(3, scope.clientId());
+      statement.setString(4, scope.orgId());
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  // Keep every previous address bound to its original owner, even after a rename.
+  private static void reserve(Connection connection, Organization scope, String address)
+      throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement("""
+        INSERT INTO etgo_mail_reservation
+            (etgo_mail_reservation_id, ad_client_id, ad_org_id, address)
+        VALUES (?, ?, ?, ?) ON CONFLICT (address) DO NOTHING
+        """)) {
+      statement.setString(1, newId());
+      statement.setString(2, scope.clientId());
+      statement.setString(3, scope.orgId());
+      statement.setString(4, address);
+      statement.executeUpdate();
+    }
+    if (taken(connection, scope, address)) {
+      throw new AliasTaken();
+    }
+  }
+
+  static String suggestion(Connection connection, Organization scope, String domain,
+      String name) throws SQLException {
+    for (int i = 1; i <= 100; i++) {
+      String part = candidate(name, domain, i);
+      if (!taken(connection, scope, part + "@" + domain)) {
+        return part;
+      }
+    }
+    return candidate(name, domain, 100 + java.util.concurrent.ThreadLocalRandom.current()
+        .nextInt(1_000_000));
+  }
+
+  String enableAlias(Connection connection, Organization organization, String domain)
+      throws SQLException {
+    return enableAlias(connection, organization, domain, null);
+  }
+
+  String enableAlias(Connection connection, Organization organization, String domain,
+      String requested) throws SQLException {
+    String normalizedDomain = domain.toLowerCase(Locale.ROOT);
+    String name;
+    // Serialize changes for one organization, including first activation without an alias row.
+    try (PreparedStatement statement = connection.prepareStatement("""
+        SELECT name FROM ad_org WHERE ad_client_id = ? AND ad_org_id = ? AND isactive = 'Y'
+        FOR UPDATE
+        """)) {
+      statement.setString(1, organization.clientId());
+      statement.setString(2, organization.orgId());
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Invalid organization");
+        }
+        name = rows.getString(1);
+      }
+    }
+    String previous = null;
+    try (PreparedStatement statement = connection.prepareStatement("""
+        SELECT address FROM etgo_mail_alias WHERE ad_client_id = ? AND ad_org_id = ?
+        """)) {
+      statement.setString(1, organization.clientId());
+      statement.setString(2, organization.orgId());
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          previous = rows.getString(1);
+        }
+      }
+    }
+    String address = previous;
+    if (requested != null) {
+      address = localPart(requested, normalizedDomain) + "@" + normalizedDomain;
+    } else if (previous == null) {
+      address = suggestion(connection, organization, normalizedDomain, name) + "@" + normalizedDomain;
+    }
+    if (taken(connection, organization, address)) {
+      throw new AliasTaken();
+    }
+    if (previous != null && !previous.equals(address)) {
+      reserve(connection, organization, previous);
+    }
+    reserve(connection, organization, address);
     try (PreparedStatement statement = connection.prepareStatement("""
         INSERT INTO etgo_mail_alias (etgo_mail_alias_id, ad_client_id, ad_org_id, address)
         SELECT ?, org.ad_client_id, org.ad_org_id, ?
           FROM ad_org org JOIN ad_client client ON client.ad_client_id = org.ad_client_id
          WHERE org.ad_client_id = ? AND org.ad_org_id = ? AND org.ad_org_id <> '0'
            AND client.ad_client_id <> '0' AND org.isactive = 'Y' AND client.isactive = 'Y'
-        ON CONFLICT (ad_org_id) DO UPDATE SET isactive = 'Y', updated = now()
+        ON CONFLICT (ad_org_id) DO UPDATE SET address = EXCLUDED.address, isactive = 'Y', updated = now()
         WHERE etgo_mail_alias.ad_client_id = EXCLUDED.ad_client_id
         RETURNING address
         """)) {
       statement.setString(1, newId());
-      statement.setString(2, newId() + "@" + normalizedDomain);
+      statement.setString(2, address);
       statement.setString(3, organization.clientId());
       statement.setString(4, organization.orgId());
       try (ResultSet rows = statement.executeQuery()) {

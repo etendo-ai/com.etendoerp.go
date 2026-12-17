@@ -283,7 +283,7 @@ public class InvoiceInboxIntakeIntegrationTest extends WeldBaseTest {
           assertFalse(Arrays.asList(context.getReadableOrganizations()).contains(TestConstants.Orgs.US));
           assertTrue(attachment.isFile());
           return answer;
-        }, seconds -> { });
+        }, (task, seconds) -> { throw new AssertionError("Unexpected OCR retry"); });
     processor.runOne(result.incomingDocumentId());
 
     login();

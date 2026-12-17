@@ -21,6 +21,7 @@ package com.etendoerp.go.inboundmail;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -90,6 +91,20 @@ public class InboundMailStoreIntegrationTest extends OBBaseTest {
   }
 
   @Test
+  public void reservesCurrentAndFormerAliasesForTheirOriginalOrganization() throws SQLException {
+    String domain = "inbound.example.org";
+    String local = "invoice." + environment.substring(5, 13);
+    String original = store.enableAlias(connection, SPAIN, domain, local);
+    assertThrows(InboundMailStore.AliasTaken.class,
+        () -> store.enableAlias(connection, US, domain, local));
+    assertEquals(local + ".2", InboundMailStore.suggestion(connection, US, domain, local));
+    store.enableAlias(connection, SPAIN, domain, local + ".new");
+    assertThrows(InboundMailStore.AliasTaken.class,
+        () -> store.enableAlias(connection, US, domain, local));
+    assertEquals(original, store.enableAlias(connection, SPAIN, domain, local));
+  }
+
+  @Test
   public void keepsStableAliasesAndRoutesOnlyToTheEnvelopeOrganization() throws SQLException {
     String spain = store.enableAlias(connection, SPAIN, "inbound.example.org");
     assertEquals(spain, store.enableAlias(connection, SPAIN, "inbound.example.org"));
@@ -124,11 +139,47 @@ public class InboundMailStoreIntegrationTest extends OBBaseTest {
   }
 
   @Test
+  public void reconciliationPreservesTerminalInvoiceFailures() throws SQLException {
+    String alias = store.enableAlias(connection, SPAIN, "inbound.example.org");
+    for (String state : List.of("REJECTED_INVOICE", "DELIVERY_FAILED")) {
+      String id = "failure-" + state;
+      store.register(connection, environment, notification(id, List.of(alias)));
+      try (var update = connection.prepareStatement("""
+          UPDATE etgo_mail_receipt SET receipt_state = ?
+           WHERE environment_key = ? AND ses_message_id = ?
+          """)) {
+        update.setString(1, state);
+        update.setString(2, environment);
+        update.setString(3, id);
+        assertEquals(1, update.executeUpdate());
+      }
+      Receipt receipt = store.registerMissingNotification(connection, environment, id, "mail/" + id);
+      assertEquals(state, receipt.state().name());
+      assertEquals(SPAIN, receipt.organization());
+    }
+  }
+
+  @Test
   public void leavesUnknownRecipientsInPlatformDiagnostics() throws SQLException {
     Receipt receipt = store.register(connection, environment,
         notification("unknown", List.of("unknown@inbound.example.org")));
     assertEquals(State.INVALID_ALIAS, receipt.state());
     assertEquals("0", receipt.organization().clientId());
+    assertEquals("0", receipt.organization().orgId());
+    assertEquals(receipt, store.registerMissingNotification(connection, environment,
+        "unknown", "mail/unknown"));
+    try (var query = connection.prepareStatement("""
+        SELECT count(*) FROM etgo_mail_receipt
+         WHERE environment_key = ? AND ses_message_id = 'unknown'
+           AND envelope_recipients IS NULL AND invoice_sender IS NULL
+           AND invoice_results IS NULL AND invoice_attempts = 0
+        """)) {
+      query.setString(1, environment);
+      try (var rows = query.executeQuery()) {
+        assertTrue(rows.next());
+        assertEquals(1, rows.getInt(1));
+      }
+    }
   }
 
   @Test

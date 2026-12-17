@@ -25,6 +25,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
@@ -39,6 +40,7 @@ import org.openbravo.dal.service.OBDal;
 
 import com.etendoerp.go.common.GoRuntimeProperties;
 import com.etendoerp.go.inboundmail.InboundMailStore.Organization;
+import com.etendoerp.go.schemaforge.InvoiceInboxFlag;
 import com.etendoerp.go.schemaforge.NeoResponse;
 import com.etendoerp.go.schemaforge.util.NeoAccessHelper;
 
@@ -51,7 +53,7 @@ public final class InvoiceMailSettingsEndpoint {
   private static final String SENDERS = "senders";
 
   /**
-   * Returns or updates mail settings for an organization the caller may administer.
+   * Returns or updates mail settings for the active session organization only.
    *
    * @param request authenticated NEO request
    * @return the settings and bounded history, or an HTTP error response
@@ -63,27 +65,29 @@ public final class InvoiceMailSettingsEndpoint {
     if (!"GET".equals(method) && !write) {
       return NeoResponse.error(405, "Invoice mail settings support GET and PUT");
     }
-    OBContext context = OBContext.getOBContext();
-    if (!admin(context)) {
-      return NeoResponse.error(403, "Not allowed to administer organization email");
+    if (!InvoiceInboxFlag.isEnabled()) {
+      return NeoResponse.error(403, "Invoice Inbox is disabled");
     }
-    String clientId = context.getCurrentClient().getId();
+    OBContext context = OBContext.getOBContext();
+    if (!authorized(context, request.getParameter("orgId"), write)) {
+      return NeoResponse.error(403, "Not allowed to administer mail for this organization");
+    }
+    Organization scope = new Organization(context.getCurrentClient().getId(),
+        context.getCurrentOrganization().getId());
     try {
+      int offset = write ? 0 : historyOffset(request.getParameter("historyOffset"));
       Connection connection = OBDal.getInstance().getConnection(false);
-      JSONArray organizations = organizations(connection, context, clientId);
-      String orgId = requestedOrganization(request.getParameter("orgId"), write, context,
-          organizations);
-      if (!authorized(context, orgId)) {
-        return NeoResponse.error(403, "Not allowed to administer mail for this organization");
+      String orgName = activeName(connection, scope);
+      if (orgName == null) {
+        return NeoResponse.error(403, "The current organization is unavailable");
       }
-      Organization scope = new Organization(clientId, orgId);
       if (write) {
         NeoResponse refusal = save(request, connection, scope, context.getUser().getId());
         if (refusal != null) {
           return refusal;
         }
       }
-      JSONObject reply = read(connection, scope).put("organizations", organizations);
+      JSONObject reply = read(connection, scope, offset, orgName);
       if (write) {
         OBDal.getInstance().commitAndClose();
       }
@@ -91,6 +95,10 @@ public final class InvoiceMailSettingsEndpoint {
     } catch (JSONException | InboundMimeMessage.Rejected | IllegalArgumentException e) {
       OBDal.getInstance().rollbackAndClose();
       return NeoResponse.error(400, "Invalid invoice mail settings");
+    } catch (InboundMailStore.AliasTaken e) {
+      OBDal.getInstance().rollbackAndClose();
+      return NeoResponse.error(409, new JSONObject(java.util.Map.of(
+          "code", "alias_taken", "message", "This email address is unavailable")));
     } catch (SQLException e) {
       OBDal.getInstance().rollbackAndClose();
       LOG.warn("Could not access invoice mail settings ({})", e.getClass().getSimpleName());
@@ -98,21 +106,27 @@ public final class InvoiceMailSettingsEndpoint {
     }
   }
 
-  private static String requestedOrganization(String selected, boolean write, OBContext context,
-      JSONArray organizations) throws JSONException {
-    if (selected != null || write) {
-      return selected;
+  static int historyOffset(String parameter) {
+    int offset = parameter == null ? 0 : Integer.parseInt(parameter);
+    if (offset < 0) {
+      throw new IllegalArgumentException("Invalid history offset");
     }
-    String current = context.getCurrentOrganization().getId();
-    if (authorized(context, current)) {
-      return current;
-    }
-    return organizations.length() == 0 ? null : organizations.getJSONObject(0).getString("id");
+    return offset;
   }
 
-  static boolean authorized(OBContext context, String orgId) {
-    return orgId != null && !"0".equals(orgId) && admin(context)
-        && context.getWritableOrganizations().contains(orgId);
+  private static String domain() {
+    return GoRuntimeProperties.readValue("etendo.go.inbound.mail.domain",
+        "ETGO_INBOUND_MAIL_DOMAIN", "").trim().toLowerCase(Locale.ROOT);
+  }
+
+  static boolean authorized(OBContext context, String selected, boolean write) {
+    if (!admin(context) || context.getCurrentOrganization() == null) {
+      return false;
+    }
+    String current = context.getCurrentOrganization().getId();
+    return current != null && !"0".equals(current)
+        && (selected == null ? !write : current.equals(selected))
+        && context.getWritableOrganizations().contains(current);
   }
 
   private static boolean admin(OBContext context) {
@@ -121,26 +135,14 @@ public final class InvoiceMailSettingsEndpoint {
         && NeoAccessHelper.isAdminOrClientAdmin(context.getRole());
   }
 
-  private static JSONArray organizations(Connection connection, OBContext context, String clientId)
-      throws SQLException, JSONException {
-    JSONArray options = new JSONArray();
-    try (PreparedStatement statement = connection.prepareStatement("""
-        SELECT ad_org_id, name FROM ad_org
-         WHERE ad_client_id = ? AND ad_org_id <> '0' AND isactive = 'Y'
-         ORDER BY name, ad_org_id
-        """)) {
-      statement.setString(1, clientId);
+  private static String activeName(Connection connection, Organization scope) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(
+        "SELECT name FROM ad_org WHERE ad_client_id = ? AND ad_org_id = ? AND isactive = 'Y'")) {
+      bindScope(statement, scope, 1);
       try (ResultSet rows = statement.executeQuery()) {
-        Set<String> writable = context.getWritableOrganizations();
-        while (rows.next()) {
-          String id = rows.getString(1);
-          if (writable.contains(id)) {
-            options.put(new JSONObject().put("id", id).put("name", rows.getString(2)));
-          }
-        }
+        return rows.next() ? rows.getString(1) : null;
       }
     }
-    return options;
   }
 
   private NeoResponse save(HttpServletRequest request, Connection connection, Organization scope,
@@ -155,13 +157,15 @@ public final class InvoiceMailSettingsEndpoint {
     }
     String senders = normalizeSenders(body.getJSONArray(SENDERS));
     boolean enabled = body.getBoolean(ENABLED);
-    if (enabled) {
-      String domain = GoRuntimeProperties.readValue("etendo.go.inbound.mail.domain",
-          "ETGO_INBOUND_MAIL_DOMAIN", "").trim();
+    if (enabled || body.has("localPart")) {
+      if (body.has("localPart") && !(body.opt("localPart") instanceof String)) {
+        throw new IllegalArgumentException("Invalid local part");
+      }
+      String domain = domain();
       if (domain.isEmpty()) {
         return NeoResponse.error(409, "Organization email is unavailable in this environment");
       }
-      new InboundMailStore().enableAlias(connection, scope, domain);
+      new InboundMailStore().enableAlias(connection, scope, domain, body.optString("localPart", null));
     }
     try (PreparedStatement statement = connection.prepareStatement("""
         UPDATE etgo_mail_alias SET isactive = ?, invoice_senders = ?, updatedby = ?, updated = now()
@@ -191,10 +195,12 @@ public final class InvoiceMailSettingsEndpoint {
     return new JSONArray(senders).toString();
   }
 
-  private static JSONObject read(Connection connection, Organization scope)
+  private static JSONObject read(Connection connection, Organization scope, int offset,
+      String orgName)
       throws SQLException, JSONException {
+    String domain = domain();
     JSONObject settings = new JSONObject().put("orgId", scope.orgId()).put(ENABLED, false)
-        .put("address", JSONObject.NULL).put("deliveryReady", false)
+        .put("domain", domain).put("address", JSONObject.NULL).put("deliveryReady", false)
         .put(SENDERS, new JSONArray());
     try (PreparedStatement statement = connection.prepareStatement("""
         SELECT alias.address, alias.isactive, alias.invoice_senders,
@@ -215,24 +221,36 @@ public final class InvoiceMailSettingsEndpoint {
         }
       }
     }
-    return settings.put("history", history(connection, scope));
+    settings.put("orgName", orgName);
+    if (!domain.isEmpty() && settings.isNull("address")) {
+      settings.put("suggestedLocalPart",
+          InboundMailStore.suggestion(connection, scope, domain, orgName));
+    }
+    return history(connection, scope, settings, offset);
   }
 
-  private static JSONArray history(Connection connection, Organization scope)
+  static JSONObject history(Connection connection, Organization scope,
+      JSONObject settings, int offset)
       throws SQLException, JSONException {
     JSONArray history = new JSONArray();
+    boolean hasMore = false;
     String environment = GoRuntimeProperties.readValue("etendo.go.inbound.mail.environment",
         "ETGO_INBOUND_MAIL_ENVIRONMENT", "").trim();
     try (PreparedStatement statement = connection.prepareStatement("""
         SELECT ses_message_id, created, receipt_state, invoice_sender, invoice_reason, invoice_results
           FROM etgo_mail_receipt
          WHERE ad_client_id = ? AND ad_org_id = ? AND environment_key = ?
-         ORDER BY created DESC, etgo_mail_receipt_id DESC LIMIT 50
+         ORDER BY created DESC, etgo_mail_receipt_id DESC LIMIT 51 OFFSET ?
         """)) {
       bindScope(statement, scope, 1);
       statement.setString(3, environment);
+      statement.setInt(4, offset);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
+          if (history.length() == 50) {
+            hasMore = true;
+            break;
+          }
           String results = rows.getString(6);
           history.put(new JSONObject().put("id", rows.getString(1))
               .put("receivedAt", rows.getTimestamp(2).toInstant().toString())
@@ -242,7 +260,7 @@ public final class InvoiceMailSettingsEndpoint {
         }
       }
     }
-    return history;
+    return settings.put("history", history).put("historyOffset", offset).put("hasMore", hasMore);
   }
 
   private static void bindScope(PreparedStatement statement, Organization scope, int offset)
