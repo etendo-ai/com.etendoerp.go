@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.LogManager;
@@ -281,7 +283,8 @@ public class NeoFieldFilter {
 
       NeoPropertyPaths.Builder pathBuilder = NeoPropertyPaths.builder(dalEntity);
       processFieldMappings(allFields, dalEntity, included, writable, rejectableOnCreate,
-          apiKeyMap, propToApiMap, dalEntityName, entityHasHandler, pathBuilder);
+          apiKeyMap, propToApiMap, dalEntityName, entityHasHandler, pathBuilder,
+          sfEntity.getName());
       NeoPropertyPaths paths = pathBuilder.build(propToApiMap.values());
 
       // Always include "id" — it's needed for record identification
@@ -332,7 +335,71 @@ public class NeoFieldFilter {
   private static void processFieldMappings(List<SFField> fields, Entity dalEntity,
       Set<String> included, Set<String> writable, Set<String> rejectableOnCreate,
       Map<String, String> apiKeyMap, Map<String, String> propToApiMap,
-      String dalEntityName, boolean entityHasHandler, NeoPropertyPaths.Builder pathBuilder) {
+      String dalEntityName, boolean entityHasHandler, NeoPropertyPaths.Builder pathBuilder,
+      String sfEntityName) {
+    List<OrphanField> orphans = new ArrayList<>();
+    try {
+      mapFields(fields, dalEntity, included, writable, rejectableOnCreate, apiKeyMap, propToApiMap,
+          dalEntityName, entityHasHandler, pathBuilder, orphans);
+    } finally {
+      logOrphanFields(orphans, sfEntityName, dalEntityName, fields.size() - orphans.size());
+    }
+  }
+
+  /** An {@code ETGO_SF_FIELD} whose {@code AD_COLUMN} row does not exist (ETP-6814). */
+  private static final class OrphanField {
+    private final String fieldId;
+    private final String columnId;
+
+    private OrphanField(String fieldId, String columnId) {
+      this.fieldId = fieldId;
+      this.columnId = columnId;
+    }
+  }
+
+  /** Minimum time between two ERROR reports of the same orphan (field, column) pair. */
+  static final long ORPHAN_LOG_INTERVAL_MILLIS = 60L * 60L * 1000L;
+
+  private static final Map<String, Long> ORPHAN_LAST_LOGGED = new ConcurrentHashMap<>();
+  private static LongSupplier orphanClock = System::currentTimeMillis;
+
+  /** Test hook: replaces the clock and forgets what was already reported. */
+  static void resetOrphanLogState(LongSupplier clock) {
+    orphanClock = clock;
+    ORPHAN_LAST_LOGGED.clear();
+  }
+
+  /**
+   * Reports each skipped orphan at ERROR, once per (field, column) per
+   * {@link #ORPHAN_LOG_INTERVAL_MILLIS}, so the "error NUEVO" Datadog monitor picks it up without
+   * a per-request flood. The message is {@code key=value} so the log pipeline can parse it. Never
+   * throws: a logging failure must not disable the filter.
+   */
+  private static void logOrphanFields(List<OrphanField> orphans, String sfEntityName,
+      String dalEntityName, int activeFields) {
+    for (OrphanField orphan : orphans) {
+      try {
+        long now = orphanClock.getAsLong();
+        String key = orphan.fieldId + "|" + orphan.columnId;
+        Long last = ORPHAN_LAST_LOGGED.get(key);
+        if (last != null && now - last < ORPHAN_LOG_INTERVAL_MILLIS) {
+          continue;
+        }
+        ORPHAN_LAST_LOGGED.put(key, now);
+        log.error("Skipping ETGO_SF_FIELD: its AD_COLUMN row does not exist "
+            + "[etgoSfFieldId={} adColumnId={} sfEntity={} dalEntity={} activeFields={}]",
+            orphan.fieldId, orphan.columnId, sfEntityName, dalEntityName, activeFields);
+      } catch (RuntimeException e) {
+        // never let reporting break the filter
+      }
+    }
+  }
+
+  private static void mapFields(List<SFField> fields, Entity dalEntity,
+      Set<String> included, Set<String> writable, Set<String> rejectableOnCreate,
+      Map<String, String> apiKeyMap, Map<String, String> propToApiMap,
+      String dalEntityName, boolean entityHasHandler, NeoPropertyPaths.Builder pathBuilder,
+      List<OrphanField> orphans) {
     for (SFField sfField : fields) {
       // push-to-neo.js stores the frontend field name (e.g. "unitPrice") in
       // javaQualifier. DefaultJsonDataService expects the DAL property name
@@ -344,7 +411,7 @@ public class NeoFieldFilter {
       String qualifier = apiKeyOf(sfField);
       String propertyPath = propertyPathOf(sfField);
       Property prop = propertyPath == null
-          ? resolveProperty(sfField, dalEntity, dalEntityName)
+          ? resolveProperty(sfField, dalEntity, dalEntityName, orphans)
           : null;
       if (propertyPath != null) {
         collectPropertyPath(pathBuilder, sfField, qualifier, propertyPath);
@@ -492,7 +559,8 @@ public class NeoFieldFilter {
    * {@code AD_COLUMN} row does not exist is skipped (WARN) so one orphan cannot disable the
    * whole entity's filter.
    */
-  private static Property resolveProperty(SFField sfField, Entity dalEntity, String dalEntityName) {
+  private static Property resolveProperty(SFField sfField, Entity dalEntity, String dalEntityName,
+      List<OrphanField> orphans) {
     String dbColumnName;
     try {
       Column adColumn = sfField.getADColumn();
@@ -503,10 +571,10 @@ public class NeoFieldFilter {
     } catch (ObjectNotFoundException e) {
       // The ETGO_SF_FIELD row points to an AD_COLUMN row that does not exist in this database
       // (e.g. a partial update.database). Skip this one field instead of letting forEntity fall
-      // back to an inactive filter for the whole entity.
+      // back to an inactive filter for the whole entity. The skip is reported at ERROR (ETP-6814)
+      // once the loop knows how many fields stay active: see logOrphanFields.
       // follow-up: Harden other ETGO_SF_FIELD AD_COLUMN readers against orphan rows
-      log.warn("Skipping ETGO_SF_FIELD {} of entity {}: its AD_COLUMN row does not exist ({})",
-          sfField.getId(), dalEntityName, e.getMessage());
+      orphans.add(new OrphanField(sfField.getId(), String.valueOf(e.getIdentifier())));
       return null;
     }
     Property prop = dalEntity.getPropertyByColumnName(dbColumnName);

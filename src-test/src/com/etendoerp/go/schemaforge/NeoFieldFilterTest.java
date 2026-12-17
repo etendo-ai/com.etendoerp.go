@@ -35,9 +35,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
+import org.apache.logging.log4j.Level;
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -55,6 +58,7 @@ import org.openbravo.model.ad.ui.Tab;
 import org.openbravo.model.common.invoice.Invoice;
 import org.openbravo.service.json.JsonConstants;
 
+import com.etendoerp.go.mcp.LogCapture;
 import com.etendoerp.go.schemaforge.data.SFEntity;
 import com.etendoerp.go.schemaforge.data.SFField;
 
@@ -1460,6 +1464,73 @@ class NeoFieldFilterTest {
       JSONObject filtered = filter.filterCreateRequest(create);
       assertFalse(filtered.has("siiPendingRecords"),
           "the orphan is dropped, and not rejected by clause 2");
+    }
+
+    private List<String> errorMessagesWhile(Runnable action) {
+      try (LogCapture capture = new LogCapture(NeoFieldFilter.class)) {
+        action.run();
+        return capture.events().stream()
+            .filter(e -> e.getLevel() == Level.ERROR)
+            .map(e -> e.getMessage().getFormattedMessage())
+            .collect(Collectors.toList());
+      }
+    }
+
+    @Test
+    @DisplayName("the orphan is reported at ERROR with its identifiers and the active field count")
+    void reportsTheOrphanAtErrorWithIdentifiers() {
+      NeoFieldFilter.resetOrphanLogState(() -> 1_000L);
+
+      List<String> errors = errorMessagesWhile(
+          () -> build(List.of(validField(), orphanField(missingRow()))));
+
+      assertEquals(1, errors.size());
+      String message = errors.get(0);
+      assertTrue(message.contains("AD_COLUMN row does not exist"), message);
+      assertTrue(message.contains("etgoSfFieldId=FIELD-ORPHAN"), message);
+      assertTrue(message.contains("adColumnId=AB30E5080A2D4BE89A3BDC0D2F9D09B4"), message);
+      assertTrue(message.contains("sfEntity=header"), message);
+      assertTrue(message.contains("dalEntity=Invoice"), message);
+      assertTrue(message.contains("activeFields=1"), message);
+    }
+
+    @Test
+    @DisplayName("the same orphan is reported once per period, and again after it")
+    void reportsTheSameOrphanOncePerPeriod() {
+      long[] now = {1_000L};
+      NeoFieldFilter.resetOrphanLogState(() -> now[0]);
+      List<SFField> rows = List.of(validField(), orphanField(missingRow()));
+
+      List<String> first = errorMessagesWhile(() -> build(rows));
+      now[0] += NeoFieldFilter.ORPHAN_LOG_INTERVAL_MILLIS - 1;
+      List<String> withinPeriod = errorMessagesWhile(() -> build(rows));
+      now[0] += 1;
+      List<String> afterPeriod = errorMessagesWhile(() -> build(rows));
+
+      assertEquals(1, first.size());
+      assertTrue(withinPeriod.isEmpty(), "a repeat inside the period must not log again");
+      assertEquals(1, afterPeriod.size());
+    }
+
+    @Test
+    @DisplayName("a clock failure while reporting never disables the filter")
+    void reportingFailureDoesNotBreakTheFilter() throws Exception {
+      NeoFieldFilter.resetOrphanLogState(() -> {
+        throw new IllegalStateException("clock");
+      });
+
+      NeoFieldFilter filter = build(List.of(validField(), orphanField(missingRow())));
+
+      JSONObject row = new JSONObject().put("id", "I-1").put("notConfigured", "x");
+      JSONObject response = new JSONObject().put("response",
+          new JSONObject().put("data", new JSONArray().put(row)));
+      filter.filterGetResponse(response);
+      assertFalse(row.has("notConfigured"), "the filter is still active");
+    }
+
+    @AfterEach
+    void restoreClock() {
+      NeoFieldFilter.resetOrphanLogState(System::currentTimeMillis);
     }
 
     @Test
