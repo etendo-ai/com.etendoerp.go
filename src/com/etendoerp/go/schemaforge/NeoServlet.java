@@ -213,6 +213,8 @@ public class NeoServlet extends HttpBaseServlet {
     if (pathInfo == null) {
       return;
     }
+    // ETP-6750: what a slow line of this request says (method, spec, entity; never ids).
+    NeoSlowRequestDetail.publishRoute(request, method, pathInfo.specName, pathInfo.entityName);
 
     // ETP-6278: the route of this request (neo_spec / neo_entity) for every log line it
     // produces, the catch-all below included; restored on close, also when the dispatch throws.

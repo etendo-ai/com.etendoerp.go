@@ -1057,6 +1057,60 @@ class NeoCrudHandlerTest {
     void postDoesNotRemember() throws Exception {
       assertTrue(run("POST", "REC-1").isEmpty());
     }
+
+    /** Runs a default-path DELETE whose core remove answers (or throws) and returns the context. */
+    private NeoContext runDelete(Throwable removeFailure) throws Exception {
+      org.openbravo.service.json.DefaultJsonDataService json;
+      try (MockedStatic<org.openbravo.base.weld.WeldUtils> weld =
+          mockStatic(org.openbravo.base.weld.WeldUtils.class)) {
+        json = mock(org.openbravo.service.json.DefaultJsonDataService.class);
+      }
+      if (removeFailure != null) {
+        when(json.remove(any())).thenThrow(removeFailure);
+      } else {
+        when(json.remove(any())).thenReturn("{\"response\":{\"status\":0,\"data\":[]}}");
+      }
+      NeoContext context = buildContext("DELETE", "REC-1", tab(), null, null, null);
+      try (MockedStatic<BatchService> batch = mockStatic(BatchService.class);
+          MockedStatic<NeoFieldFilter> filter = mockStatic(NeoFieldFilter.class);
+          MockedStatic<NeoParentTabFilterResolver> parent =
+              mockStatic(NeoParentTabFilterResolver.class);
+          MockedStatic<NeoTabDefaultSort> sort = mockStatic(NeoTabDefaultSort.class)) {
+        batch.when(BatchService::currentJsonService).thenReturn(json);
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString(), any()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        filter.when(() -> NeoFieldFilter.forEntity(any(), anyString()))
+            .thenReturn(mock(NeoFieldFilter.class));
+        try {
+          handler.handleDefault(context);
+        } catch (RuntimeException expected) {
+          // the failure of core's remove is the scenario; the timing must be recorded anyway
+        }
+      }
+      return context;
+    }
+
+    @Test
+    @DisplayName("a DELETE records the milliseconds spent in core remove (ETP-6750)")
+    void deleteRecordsTheRemoveTiming() throws Exception {
+      Object millis = runDelete(null).getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE);
+      assertTrue(millis instanceof Long && (Long) millis >= 0L);
+    }
+
+    @Test
+    @DisplayName("a DELETE whose core remove throws still records the timing (ETP-6750)")
+    void failedDeleteRecordsTheRemoveTiming() throws Exception {
+      Object millis = runDelete(new IllegalStateException("boom"))
+          .getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE);
+      assertTrue(millis instanceof Long);
+    }
+
+    @Test
+    @DisplayName("a GET never records a remove timing (ETP-6750)")
+    void getDoesNotRecordTheRemoveTiming() throws Exception {
+      NeoContext context = buildContext("GET", "REC-1", tab(), null, null, null);
+      assertEquals(null, context.getAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE));
+    }
   }
 
   // -------------------------------------------------------------------------

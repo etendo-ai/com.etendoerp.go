@@ -239,6 +239,32 @@ class NeoServletProcessRequestTest {
   }
 
   @Test
+  void theRouteIsPublishedAsTheSlowRequestDetailWithoutIdsActionsQueryOrBody() throws Exception {
+    when(routers.constructed().get(0).parseRequestPath(any(), any()))
+        .thenReturn(new NeoServlet.NeoPathInfo("contacts", "contact", "REC-SECRET-1"));
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getQueryString()).thenReturn("name=hunter2");
+
+    servlet.doDelete(request, response);
+
+    org.mockito.Mockito.verify(request).setAttribute(
+        com.etendoerp.go.common.RequestTimingFilter.SLOW_REQUEST_DETAIL_ATTRIBUTE,
+        "neo method=DELETE spec=contacts entity=contact");
+  }
+
+  @Test
+  void aFailingDetailPublicationDoesNotChangeTheRoutedCall() throws Exception {
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    doThrow(new IllegalStateException("no attributes")).when(request)
+        .setAttribute(anyString(), any());
+
+    servlet.doDelete(request, response);
+
+    org.mockito.Mockito.verify(routers.constructed().get(0))
+        .handleSpecRequest(any(), anyString(), any(), any());
+  }
+
+  @Test
   void theKpiRequestContextIsClearedWhenTheRoutedCallThrows() throws Exception {
     routedCallThrows(new IllegalStateException("boom"));
 

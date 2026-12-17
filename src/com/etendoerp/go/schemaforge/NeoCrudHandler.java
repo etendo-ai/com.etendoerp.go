@@ -217,7 +217,12 @@ class NeoCrudHandler {
       }
       warnOnClientReadOnlyFields(neoContext);
     }
-    NeoResponse neoResponse = dispatchCrudRequest(entity, neoContext, request, response);
+    NeoResponse neoResponse;
+    try {
+      neoResponse = dispatchCrudRequest(entity, neoContext, request, response);
+    } finally {
+      NeoSlowRequestDetail.appendRemoveTiming(request, neoContext);
+    }
     if (neoResponse != null) {
       // Generic file export: when the GET carries export=csv or export=xlsx, stream the rows
       // the handler produced as a file attachment instead of the JSON envelope.
@@ -666,9 +671,18 @@ class NeoCrudHandler {
         result = executeUpdate(context, dalEntityName, fieldFilter, jsonService, params);
         break;
       }
-      case METHOD_DELETE:
-        result = jsonService.remove(params);
+      case METHOD_DELETE: {
+        // follow-up: Core remove timing in the slow-request detail of MCP and batch deletes
+        long removeStartedAt = System.nanoTime();
+        try {
+          result = jsonService.remove(params);
+        } finally {
+          // ETP-6750: only recorded; the slow-request detail reads it (NeoSlowRequestDetail).
+          context.setAttribute(NeoSlowRequestDetail.REMOVE_MILLIS_ATTRIBUTE,
+              (System.nanoTime() - removeStartedAt) / 1_000_000L);
+        }
         break;
+      }
       default:
         return NeoResponse.error(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
             "Unsupported method: " + context.getHttpMethod());

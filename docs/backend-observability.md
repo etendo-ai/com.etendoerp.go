@@ -230,6 +230,21 @@ Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_list sp
 Slow Etendo GO request: POST /sws/mcp [mcp method=tools/call tool=etendo_batch ops=3 async=false specs=sales-order+business-partner] took 14210 ms (threshold 10000 ms)
 ```
 
+- **NEO REST (ETP-6750):** `NeoServlet` sets `neo method=<M> spec=<spec> entity=<entity>` right after the
+  path is parsed (entity omitted when the route has none). A CRUD `DELETE` on the default path appends
+  ` remove=<ms>ms`: the time of core's `DefaultJsonDataService.remove`, i.e. its commits, the cascade of
+  child collections, the `EntityDeleteEvent` observers and the foreign-key checks, also when it fails. Values are
+  limited to `[A-Za-z0-9/_.:-]` and 64 characters. Never a record id, an action, the query string or the body.
+  Requests that fail before the path is parsed keep the plain line; MCP and batch keep their own detail.
+  Which phase inside `remove` dominates a slow `AD_User` delete is still open:
+  follow-up: Find the slow phase of the AD_User delete with production evidence
+
+```
+Slow Etendo GO request: DELETE /sws/neo/contacts/contact/<id> [neo method=DELETE spec=contacts entity=contact remove=14210ms] took 14870 ms (threshold 10000 ms)
+```
+
+- **Datadog fingerprint change:** NEO REST slow lines now carry `[neo ...]`; monitors and saved searches on
+  `Slow Etendo GO request: <method> /sws/neo/... took` must be adjusted.
 - **Batch breakdown:** `BatchService.executeBatch` (MCP synchronous batch, REST `/sws/neo/batch` and each
   row of an async job) logs one `warn` when a call takes longer than 10 s, on success and on failure:
   `[BATCH] slow batch: committed=<bool> <reached> of <n> op(s) reached in <T> ms (preprocess <a> ms, write <b> ms, commit <c> ms); slowest op index <i> spec=<s> entity=<e> took <d> ms; specs=<a+b>`.
